@@ -64,7 +64,11 @@ fn single_transaction(conn: &mut Connection, entries: &[Entry]) {
         .unwrap();
     for entry in entries {
         let ordinal = entry.ordinal as i64;
-        delete_fts_range(&tx, "s", ordinal, ordinal, -1).unwrap();
+        tx.execute(
+            "DELETE FROM message_history_fts WHERE session_id='s' AND CAST(message_ordinal AS INTEGER)=?1",
+            [ordinal],
+        )
+        .unwrap();
         tx.execute(
             "DELETE FROM message_fts_rowid_map WHERE session_id='s' AND message_ordinal=?1",
             [ordinal],
@@ -75,7 +79,12 @@ fn single_transaction(conn: &mut Connection, entries: &[Entry]) {
             [ordinal],
         )
         .unwrap();
-        insert(&tx, "mock", "s", &PreparedEntry::new(entry)).unwrap();
+        insert(
+            &tx,
+            &StorageName::own("mock", "s"),
+            &PreparedEntry::new(entry),
+        )
+        .unwrap();
     }
     tx.commit().unwrap();
 }
@@ -106,7 +115,7 @@ fn legacy_duplicate(conn: &Connection) {
 fn search_hits(conn: &Connection) -> Vec<MessageHit> {
     search(
         conn,
-        "s",
+        &StorageName::own("mock", "s"),
         &Query {
             text: "zirconium",
             limit: 251,
@@ -327,7 +336,7 @@ fn reconcile_reader_pairs_new_rows_with_the_new_coverage_generation() {
         committed.recv_timeout(Duration::from_secs(5)).unwrap();
         // SQLite already exposes this committed row, but a coverage reader
         // must wait because the generation has not advanced yet.
-        let held = reader_generation.0.try_lock().is_err();
+        let held = reader_generation.generation.try_lock().is_err();
         let visible = search_hits(&read);
         sampled.send((held, visible)).unwrap();
         reader_generation.snapshot(|| search_hits(&read))

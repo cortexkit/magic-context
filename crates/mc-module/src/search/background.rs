@@ -13,13 +13,14 @@ use tokio::sync::Notify;
 use crate::client::RunnerClient;
 use crate::context_db::ContextDb;
 use crate::reads::EntryReader;
+use crate::storage_name::storage_of;
 
 const PAGE_ENTRIES: u64 = 200;
 const PAGE_BYTES: u64 = 64 * 1024;
 const PAGES_PER_BATCH: usize = 4;
 const ACTIVITY_INTERVAL: Duration = Duration::from_secs(60);
 
-use super::messages::{end_stopped, read_hold, write_hold, WriteOutcome};
+use super::messages::{end_stopped, read_hold, write_hold, write_name, WriteOutcome, LEFT_BEHIND};
 use crate::agent_data::gate::LocalMoveHold;
 
 #[derive(Debug)]
@@ -762,33 +763,65 @@ fn truncate_chunk(
     key: &SessionRef,
     from: u64,
 ) -> rusqlite::Result<Progress<bool>> {
+    use super::messages::row_map::delete_mapped;
+
     let from = from.max(1);
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    if let Some(hold) = write_hold(&tx, &key.harness, &key.session)? {
-        end_stopped(tx, hold)?;
-        return Ok(Progress::Stopped(hold));
-    }
+    let (name, legacy, tx) = loop {
+        let Some(name) = storage_of(conn, &key.harness, &key.session)? else {
+            return Ok(Progress::Stopped(LEFT_BEHIND));
+        };
+        let legacy = index.legacy_rows(conn, name.id())?.truncation_page(
+            conn,
+            name.id(),
+            from as i64,
+            PAGE_ENTRIES as usize,
+        )?;
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        match write_name(&tx, &key.harness, &key.session)? {
+            Err(hold) => {
+                end_stopped(tx, hold)?;
+                return Ok(Progress::Stopped(hold));
+            }
+            // A move changed where the chat's rows are: read them again.
+            Ok(now) if now != name => continue,
+            Ok(_) => break (name, legacy, tx),
+        }
+    };
     tx.execute("INSERT INTO message_history_index (session_id,last_indexed_ordinal,dirty_floor_ordinal,updated_at,harness) VALUES (?1,0,?2,0,?3) ON CONFLICT(session_id) DO UPDATE SET last_indexed_ordinal=MIN(last_indexed_ordinal,excluded.dirty_floor_ordinal-1), dirty_floor_ordinal=excluded.dirty_floor_ordinal", params![key.session, from as i64, key.harness])?;
-    let end: Option<i64> = tx.query_row("SELECT MAX(message_ordinal) FROM (SELECT message_ordinal FROM message_history_source WHERE session_id=?1 AND message_ordinal>=?2 ORDER BY message_ordinal LIMIT ?3)", params![key.session,from as i64,crate::store::bind_unsigned(PAGE_ENTRIES)?], |r| r.get(0))?;
-    let (legacy_remains, mut index_changed) = super::messages::delete_fts_range(
-        &tx,
-        &key.session,
-        from as i64,
-        end.unwrap_or(i64::MAX),
-        PAGE_ENTRIES as i64,
-    )?;
-    if let Some(end) = end {
-        index_changed |= tx.execute("DELETE FROM message_fts_rowid_map WHERE session_id=?1 AND message_ordinal BETWEEN ?2 AND ?3", params![key.session,from as i64,end])? > 0;
-        tx.execute("DELETE FROM message_history_source WHERE session_id=?1 AND message_ordinal BETWEEN ?2 AND ?3", params![key.session,from as i64,end])?;
+    let mut through = i64::MAX;
+    // Imported text can have a map entry without a source record. Bound both
+    // tables so that either kind of suffix takes multiple small commits.
+    for table in ["message_history_source", "message_fts_rowid_map"] {
+        let bound: Option<i64> = tx
+            .prepare_cached(&format!(
+                "SELECT MAX(message_ordinal) FROM (SELECT message_ordinal FROM {table}
+             WHERE session_id=?1 AND message_ordinal>=?2 ORDER BY message_ordinal LIMIT ?3)"
+            ))?
+            .query_row(
+                params![
+                    name.id(),
+                    from as i64,
+                    crate::store::bind_unsigned(PAGE_ENTRIES)?
+                ],
+                |r| r.get(0),
+            )?;
+        through = through.min(bound.unwrap_or(i64::MAX));
     }
-    let remains: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM message_history_source WHERE session_id=?1 AND message_ordinal>=?2)", params![key.session,from as i64], |r|r.get(0))?;
+    let index_changed = delete_mapped(&tx, name.id(), from as i64, through)?;
+    let (legacy_remains, legacy_changed) =
+        legacy.delete(&tx, name.id(), from as i64, through, PAGE_ENTRIES as usize)?;
+    let legacy_remains = legacy_remains || legacy.has_after(through);
+    tx.execute("DELETE FROM message_history_source WHERE session_id=?1 AND message_ordinal BETWEEN ?2 AND ?3", params![name.id(),from as i64,through])?;
+    let remains: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM message_history_source WHERE session_id=?1 AND message_ordinal>=?2)
+        OR EXISTS(SELECT 1 FROM message_fts_rowid_map WHERE session_id=?1 AND message_ordinal>=?2)", params![name.id(),from as i64], |r|r.get(0))?;
     if !remains && !legacy_remains {
         tx.execute(
             "UPDATE message_history_index SET dirty_floor_ordinal=0 WHERE session_id=?1",
             [&key.session],
         )?;
     }
-    index.commit(tx, index_changed)?;
+    index.commit(tx, index_changed || legacy_changed)?;
     Ok(Progress::Indexed(!remains && !legacy_remains))
 }
 
@@ -797,4 +830,6 @@ fn truncate_chunk(
 mod tests;
 
 #[cfg(test)]
-pub(crate) use tests::{exercise_move_marks, index_moved_window, replace_move_test_suffix};
+pub(crate) use tests::{
+    exercise_move_marks, index_moved_window, replace_move_test_suffix, truncate,
+};

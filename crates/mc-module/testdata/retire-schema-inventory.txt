@@ -2,6 +2,7 @@
 # store table disposition columns reason
 # Regenerate with MC_REGENERATE_RETIRE_INVENTORY=<path>, then review every change.
 context attribution_facts kept body,fact_id,published_at_ms,recorded_at_ms,seq ids for the spend record, no chat text
+context chat_storage_names deleted harness,session_id,storage_harness,storage_session_id where the session's message search rows are stored
 context compartment_chunk_embeddings deleted chunk_hash,compartment_id,created_at,dims,end_ordinal,harness,id,model_id,project_path,session_id,start_ordinal,vector,window_index the session's summaries and rows derived from them
 context compartment_events deleted at_compartment,compartment_id,created_at,fields_json,harness,id,kind,session_id the session's summaries and rows derived from them
 context compartment_history_versions deleted generation,rewrite_version,seeded,session_id,version the session's summaries and rows derived from them

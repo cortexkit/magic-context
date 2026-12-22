@@ -716,6 +716,7 @@ async fn stop_session_manifest_and_role_describe_declare_the_provider_capability
             cp::COMPACTION_HOST_FRAME_PROVIDES,
             cp::COMPACTION_HOST_FRAMES_PROVIDES,
             cp::COMPACTION_SIGNED_FLOOR_PROVIDES,
+            cp::COMPACTION_SEALED_HISTORY_PROVIDES,
             cp::COMPACTION_NOTES_TOKENS_PROVIDES,
             cp::COMPACTION_LIMITS_PROVIDES,
             cp::COMPACTION_MEDIA_LIMITS_PROVIDES,

@@ -181,3 +181,34 @@ async fn a_snapshot_of_a_closed_chat_id_is_refused() {
     let refused = snapshot::read(&mut f.conn(), &key("s1")).unwrap_err();
     assert!(refused.contains("retired agent"), "{refused}");
 }
+
+/// A chat whose earlier history is stored under the name it had before a
+/// harness switch is refused before anything of the cut is frozen, with a
+/// code of its own.
+#[tokio::test]
+async fn a_chat_stored_under_an_earlier_name_is_not_archived_or_moved() {
+    let f = Fixture::new();
+    for session in ["s1", "s2"] {
+        f.bind(session);
+        f.settle(session).await;
+    }
+    crate::storage_name::set(
+        &f.conn(),
+        (HARNESS, "s2"),
+        &crate::storage_name::StorageName::own("broca", "before"),
+    )
+    .unwrap();
+    let refused = f.prepare(CUT, &["s1", "s2"]).await.unwrap_err();
+    assert_eq!(refused.code, RefusalCode::ParticipantFailed);
+    assert_eq!(
+        refused.detail,
+        Some(json!({"reason": "sealed_history_not_carried"}))
+    );
+    assert!(!refused.code.retryable());
+    assert!(!refused.message.contains("before/"), "{}", refused.message);
+    assert_eq!((f.moving("s1"), f.moving("s2")), (None, None));
+    // The writer asks again: the switch can land after the first look.
+    let refused = snapshot::read(&mut f.conn(), &key("s2")).unwrap_err();
+    assert!(refused.contains("switched harness"), "{refused}");
+    f.prepare(CUT, &["s1"]).await.unwrap();
+}

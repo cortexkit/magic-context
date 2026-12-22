@@ -221,6 +221,67 @@ fn context_read_uses_frozen_summary_attribution_after_the_stretch_row_is_gone() 
     assert_eq!(fixture.read("context.summaries", pending), newest);
 }
 
+/// A switch to another harness can leave two summaries on the same messages:
+/// both on one it made of two, or both on the two it made of that one again.
+/// The one a printed stretch replaces is not the other.
+#[test]
+fn newest_summaries_keep_one_that_shares_its_messages_with_a_printed_stretch() {
+    for (start, end) in [(20, 20), (12, 13)] {
+        let fixture = Fixture::new();
+        let conn = crate::sqlite_checkpoint::open_context(
+            fixture.reader.context.as_ref().unwrap(),
+            Default::default(),
+        )
+        .unwrap();
+        conn.execute("DELETE FROM compartments", []).unwrap();
+        for (sequence, start, end) in [(1, 1, start - 1), (2, start, end), (3, start, end)] {
+            conn.execute(
+                "INSERT INTO compartments(session_id,harness,sequence,start_message,end_message,title,content,p1,created_at)
+                 VALUES('plugin','opencode',?1,?2,?3,?4,'text','text',0)",
+                params![sequence, start, end, format!("Summary {sequence}")],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO history_stretches(session_id,harness,stretch_index,first_sequence,last_sequence,first_message,last_message,members,input_tokens,input_fingerprint,created_at)
+             VALUES('plugin','opencode',1,1,2,1,?1,2,10,'input',0)",
+            [end],
+        )
+        .unwrap();
+        let baseline = head::Baseline {
+            printed_stretches: vec![crate::summary::stretch::print::PrintedStretch {
+                stretch_index: 1,
+                first_message: 1,
+                last_message: end,
+                level: 1,
+                tokens: 10,
+            }]
+            .into(),
+            ..Default::default()
+        };
+        crate::store::Store::open(fixture.reader.store.as_ref().unwrap())
+            .unwrap()
+            .save(
+                &SessionRef::new("test", "opencode", "plugin"),
+                &crate::store::Durable {
+                    baseline: Some(Arc::new(baseline)),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut newest = params();
+        newest["newest"] = json!(5);
+        let answer = fixture.read("context.summaries", newest);
+        let shown: Vec<_> = answer["summaries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|summary| summary["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(shown, ["3"], "{start}-{end}");
+    }
+}
+
 #[test]
 #[ignore = "manual read-cost measurement"]
 fn folded_summary_read_cost() {

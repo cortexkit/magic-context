@@ -28,6 +28,7 @@ use super::listing::RetiredChat;
 use super::tables::{Scope, DELETED};
 use crate::agent_data::journal::Import;
 use crate::move_batches::quoted;
+use crate::storage_name;
 
 /// Every holder of one chat id found on this computer.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -79,7 +80,30 @@ pub(crate) fn harness_tables(conn: &Connection) -> rusqlite::Result<Vec<String>>
 /// index on `session_id` when there is one, else by bounded rowid pages, so
 /// no single read holds a snapshot of a large table for long. Plain reads:
 /// never run inside a write transaction.
+///
+/// A message table's rows are looked up under the names they are stored
+/// under and count for the chat they belong to now, under its current
+/// harness: a chat id left behind by a switch holds none of them. Rows of
+/// another harness under the same storage id can't be told apart in the
+/// full-text index, so that harness counts as a holder of its own.
 pub(crate) fn table_harnesses(
+    conn: &Connection,
+    table: &str,
+    session: &str,
+) -> rusqlite::Result<BTreeSet<String>> {
+    if !storage_name::TABLES.contains(&table) {
+        return harnesses_under(conn, table, session);
+    }
+    let mut found = BTreeSet::new();
+    for id in storage_name::ids_of_chat(conn, session)? {
+        for harness in harnesses_under(conn, table, id.as_str())? {
+            found.insert(storage_name::current_of(conn, &harness, id.as_str())?.0);
+        }
+    }
+    Ok(found)
+}
+
+fn harnesses_under(
     conn: &Connection,
     table: &str,
     session: &str,

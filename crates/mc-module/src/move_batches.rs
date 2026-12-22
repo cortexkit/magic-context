@@ -15,6 +15,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
 
+use crate::storage_name::{StorageId, StorageName};
+
 mod checkpoints;
 mod fts;
 mod scores;
@@ -45,7 +47,7 @@ pub(crate) use fts::ordinal_update;
 pub(crate) use fts::{
     body_bytes as fts_body_bytes, DELETE as FTS_DELETE, PHASE as FTS_PHASE,
     PUBLIC_UPDATE as FTS_PUBLIC_ORDINAL_UPDATE, REKEY as FTS_REKEY,
-    REKEY_CONTENT as FTS_REKEY_CONTENT,
+    REKEY_CLOSED as FTS_REKEY_CLOSED, REKEY_CONTENT as FTS_REKEY_CONTENT,
 };
 
 const BATCH_WRITES: usize = 32;
@@ -92,19 +94,15 @@ pub(crate) fn quoted(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-/// Completed backfills provide an indexed session -> FTS rowid lookup. Older
-/// stores may contain unmapped rows: walk bounded rowid pages in autocommit
-/// mode, releasing each read snapshot before reading the next page. Old
-/// stores also hold index rows with no chat id or no message id: a row with
-/// no chat id is no chat's and is passed over, and one with no message id is
-/// returned with an empty one, so neither stops a delete half way.
+/// Use the map and any missing rowids found by comparing it to the FTS5
+/// row-size table. Walk rowid pages when that check cannot establish coverage.
 pub(crate) fn message_rows(
     conn: &Connection,
-    session: &str,
+    id: &StorageId,
 ) -> rusqlite::Result<Vec<(i64, String)>> {
     // Deleting or counting these rows does not need the message position.
     // Columns in the full-text index are untyped and can hold non-integers.
-    Ok(discover_message_rows(conn, session, false)?
+    Ok(discover_message_rows(conn, id, false, false)?
         .0
         .into_iter()
         .map(|row| (row.id, row.mid))
@@ -113,88 +111,97 @@ pub(crate) fn message_rows(
 
 pub(crate) fn message_rows_with_positions(
     conn: &Connection,
-    session: &str,
+    id: &StorageId,
 ) -> rusqlite::Result<Vec<SearchRow>> {
-    discover_message_rows(conn, session, true).map(|(rows, _)| rows)
+    discover_message_rows(conn, id, true, false).map(|(rows, _)| rows)
 }
 
 /// Rowids of the chat's search rows and of unowned rows encountered by the
 /// legacy walk. The retire reports the latter once across its whole round.
 pub(crate) fn message_rowids_for_retire(
     conn: &Connection,
-    session: &str,
+    id: &StorageId,
 ) -> rusqlite::Result<(Vec<i64>, Vec<i64>)> {
-    let (rows, unowned) = discover_message_rows(conn, session, false)?;
+    let (rows, unowned) = discover_message_rows(conn, id, false, false)?;
     Ok((rows.into_iter().map(|row| row.id).collect(), unowned))
 }
 
 fn discover_message_rows(
     conn: &Connection,
-    session: &str,
+    id: &StorageId,
     with_positions: bool,
+    with_body: bool,
 ) -> rusqlite::Result<(Vec<SearchRow>, Vec<i64>)> {
-    let mapped = conn
-        .query_row(
-            "SELECT completed FROM message_fts_rowid_map_backfill_state WHERE id=1",
-            [],
-            |r| r.get::<_, bool>(0),
-        )
-        .optional()?
-        .unwrap_or(false);
-    if mapped {
-        let ordinal = if with_positions {
-            "f.message_ordinal"
-        } else {
-            "0"
-        };
-        let mut found = Vec::new();
-        let mut cursor = i64::MIN;
-        let mut relation = ">=";
-        loop {
-            let rows: Vec<SearchRow> = conn
-                .prepare(&format!(
-                    "SELECT f.rowid, f.message_id, {ordinal} FROM message_fts_rowid_map m
-                JOIN message_history_fts f ON f.rowid=m.fts_rowid
-                WHERE m.session_id=?1 AND f.session_id=?1 AND m.fts_rowid {relation} ?2
-                ORDER BY m.fts_rowid LIMIT {DISCOVERY_ROWS}"
-                ))?
-                .query_map(params![session, cursor], SearchRow::read)?
-                .collect::<Result<_, _>>()?;
-            if rows.is_empty() {
-                break;
-            }
-            cursor = rows.last().unwrap().id;
-            relation = ">";
-            found.extend(rows);
-        }
-        return Ok((found, Vec::new()));
-    }
-    let mut found = Vec::new();
-    let mut unowned = Vec::new();
-    let mut cursor = i64::MIN;
-    let mut relation = ">=";
+    // Read the map and its coverage result in the same snapshot.
+    let snapshot = conn
+        .is_autocommit()
+        .then(|| conn.unchecked_transaction())
+        .transpose()?;
     let ordinal = if with_positions {
         "message_ordinal"
     } else {
         "0"
     };
+    let body_bytes = if with_body {
+        "COALESCE(length(CAST(content AS BLOB)),0)"
+    } else {
+        "0"
+    };
+    use crate::search::messages::row_map::session_unmapped;
+    if let Some(extra) = session_unmapped(conn, id)? {
+        let ordinal = if with_positions {
+            "f.message_ordinal"
+        } else {
+            "0"
+        };
+        let columns = format!("f.rowid, f.message_id, {ordinal}, {body_bytes}");
+        let mut found: Vec<_> = conn
+            .prepare(&format!(
+                "SELECT {columns} FROM message_fts_rowid_map m CROSS JOIN message_history_fts f
+             WHERE m.session_id=?1 AND f.session_id=?1 AND f.rowid=m.fts_rowid"
+            ))?
+            .query_map([id], SearchRow::read_body)?
+            .collect::<Result<_, _>>()?;
+        if !extra.is_empty() {
+            let mut probe = conn.prepare(&format!(
+                "SELECT {columns} FROM message_history_fts f WHERE f.session_id=?1 AND f.rowid=?2"
+            ))?;
+            for rowid in extra.iter() {
+                found.extend(
+                    probe
+                        .query_row(params![id, rowid], SearchRow::read_body)
+                        .optional()?,
+                );
+            }
+        }
+        found.sort_unstable_by_key(|row| row.id);
+        found.dedup_by_key(|row| row.id);
+        return Ok((found, Vec::new()));
+    }
+    drop(snapshot);
+    let mut found = Vec::new();
+    let mut unowned = Vec::new();
+    let mut cursor = i64::MIN;
+    let mut relation = ">=";
     loop {
         let mut statement = conn.prepare(&format!(
-            "SELECT rowid, message_id, {ordinal}, session_id FROM message_history_fts WHERE rowid {relation} ?1 ORDER BY rowid LIMIT {DISCOVERY_ROWS}"))?;
-        let mut page = statement.query([cursor])?;
+             "SELECT rowid, message_id, {ordinal}, session_id,
+                     CASE WHEN session_id=?2 THEN {body_bytes} ELSE 0 END
+              FROM message_history_fts WHERE rowid {relation} ?1 ORDER BY rowid LIMIT {DISCOVERY_ROWS}"))?;
+        let mut page = statement.query(params![cursor, id])?;
         let mut advanced = false;
         while let Some(row) = page.next()? {
             advanced = true;
             cursor = row.get(0)?;
             let owner = row.get_ref(3)?;
             match owner.as_str() {
-                Ok(owner) if owner == session => found.push(SearchRow {
+                Ok(owner) if owner == id.as_str() => found.push(SearchRow {
                     id: cursor,
                     // Legacy discovery tolerates a non-text message id;
                     // mapped discovery still requires text from the writer.
                     mid: row.get_ref(1)?.as_str().unwrap_or_default().to_owned(),
                     ordinal: row.get::<_, Option<_>>(2)?.unwrap_or_default(),
-                    body_bytes: 0,
+                    body_bytes: crate::store::read_unsigned(row, 4)?,
                 }),
                 Ok(_) => (),
                 Err(_) if owner == rusqlite::types::ValueRef::Null => (),
@@ -207,6 +214,27 @@ fn discover_message_rows(
         relation = ">";
     }
     Ok((found, unowned))
+}
+
+pub(crate) const MAPPED_FTS_EXISTS: &str = "SELECT EXISTS(
+    SELECT 1 FROM message_fts_rowid_map m CROSS JOIN message_history_fts f
+    WHERE m.session_id=?1 AND f.rowid=m.fts_rowid AND f.session_id=?1)";
+pub(crate) fn message_rows_exist(conn: &Connection, id: &StorageId) -> rusqlite::Result<bool> {
+    let _snapshot = conn
+        .is_autocommit()
+        .then(|| conn.unchecked_transaction())
+        .transpose()?;
+    if conn.query_row(MAPPED_FTS_EXISTS, [id], |row| row.get::<_, bool>(0))? {
+        return Ok(true);
+    }
+    match crate::search::messages::row_map::session_unmapped(conn, id)? {
+        Some(extra) => Ok(!extra.is_empty()),
+        None => conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM message_history_fts WHERE session_id=?1)",
+            [id],
+            |row| row.get(0),
+        ),
+    }
 }
 
 pub(crate) struct SearchRow {
@@ -225,43 +253,140 @@ impl SearchRow {
             body_bytes: 0,
         })
     }
+
+    fn read_body(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        let mut found = Self::read(row)?;
+        found.body_bytes = crate::store::read_unsigned(row, 3)?;
+        Ok(found)
+    }
 }
 
 /// Include rows displaced from the rowid map by an index replacement.
 pub(crate) fn all_message_rows(
     conn: &Connection,
-    session: &str,
+    id: &StorageId,
 ) -> rusqlite::Result<Vec<SearchRow>> {
-    conn.prepare(
-        "SELECT rowid, message_id, message_ordinal FROM message_history_fts WHERE session_id=?1 ORDER BY rowid",
-    )?
-    .query_map([session], SearchRow::read)?
-    .collect()
+    message_rows_with_positions(conn, id)
 }
 
 pub(crate) fn all_message_rows_for_rewrite(
     conn: &Connection,
-    session: &str,
+    id: &StorageId,
 ) -> rusqlite::Result<Vec<SearchRow>> {
-    conn.prepare(
-        "SELECT rowid, message_id, message_ordinal, COALESCE(length(CAST(content AS BLOB)),0)
-        FROM message_history_fts WHERE session_id=?1 ORDER BY rowid",
-    )?
-    .query_map([session], |row| {
-        let mut found = SearchRow::read(row)?;
-        found.body_bytes = crate::store::read_unsigned(row, 3)?;
-        Ok(found)
-    })?
-    .collect()
+    discover_message_rows(conn, id, true, true).map(|(rows, _)| rows)
+}
+
+#[cfg(test)]
+mod message_discovery_tests {
+    use super::*;
+    use crate::search::messages::row_map_tests::assert_fts_seeks;
+
+    fn store(completed: bool) -> Connection {
+        let conn = crate::context_db::ContextDb::fresh_in_memory();
+        conn.execute(
+            "UPDATE message_fts_rowid_map_backfill_state SET completed=?1",
+            [completed],
+        )
+        .unwrap();
+        conn.execute_batch("INSERT INTO message_history_fts(rowid,session_id,message_id,message_ordinal,role,content) VALUES
+            (10,'chat','first',1,'user','first'), (12,'chat','second',2,'user','second'),
+            (14,'elsewhere','third',1,'user','other chat');
+            INSERT INTO message_fts_rowid_map(session_id,message_ordinal,fts_rowid) VALUES ('chat',1,10),('elsewhere',1,14);").unwrap();
+        conn
+    }
+
+    #[test]
+    fn move_count_uses_rowid_seeks_for_mapped_and_unmapped_rows() {
+        for completed in [true, false] {
+            let mut conn = store(completed);
+            let found = assert_fts_seeks(&mut conn, true, |conn| {
+                all_message_rows(conn, &StorageId::own("chat")).unwrap()
+            });
+            assert_eq!(found.iter().map(|r| r.id).collect::<Vec<_>>(), [10, 12]);
+        }
+    }
+
+    #[test]
+    fn move_rewrite_sizes_mapped_and_unmapped_rows_by_rowid() {
+        for completed in [true, false] {
+            let mut conn = store(completed);
+            let found = assert_fts_seeks(&mut conn, true, |conn| {
+                all_message_rows_for_rewrite(conn, &StorageId::own("chat")).unwrap()
+            });
+            assert_eq!(
+                found
+                    .into_iter()
+                    .map(|r| (r.id, r.body_bytes))
+                    .collect::<Vec<_>>(),
+                [(10, 5), (12, 6)]
+            );
+        }
+    }
+
+    #[test]
+    fn mapped_and_unmapped_ownership_evidence_uses_only_rowid_seeks() {
+        let mut conn = store(true);
+        assert_fts_seeks(&mut conn, true, |conn| {
+            assert!(message_rows_exist(conn, &StorageId::own("chat")).unwrap());
+            assert!(message_rows_exist(conn, &StorageId::own("elsewhere")).unwrap());
+            conn.execute(
+                "DELETE FROM message_fts_rowid_map WHERE session_id='chat'",
+                [],
+            )
+            .unwrap();
+            assert!(message_rows_exist(conn, &StorageId::own("chat")).unwrap());
+            assert!(!message_rows_exist(conn, &StorageId::own("absent")).unwrap());
+        });
+    }
+
+    #[test]
+    fn erase_discovers_and_deletes_legacy_text_without_a_predicate_scan() {
+        check_removal(false);
+    }
+
+    #[test]
+    fn retire_discovers_and_deletes_legacy_text_without_a_predicate_scan() {
+        check_removal(true);
+    }
+
+    fn check_removal(retire: bool) {
+        for completed in [true, false] {
+            let mut conn = store(completed);
+            assert_fts_seeks(&mut conn, true, |conn| {
+                if retire {
+                    crate::retire::delete::delete_session(
+                        conn,
+                        crate::retire::delete::Target {
+                            session: "chat",
+                            agent: "fixture-agent",
+                        },
+                    )
+                    .unwrap();
+                } else {
+                    crate::retire::delete::erase_chat(conn, "chat", "mock".to_owned(), None)
+                        .unwrap();
+                }
+            });
+            let rowid: i64 = conn
+                .query_row("SELECT rowid FROM message_history_fts", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(rowid, 14);
+            assert_eq!(
+                conn.query_row("SELECT fts_rowid FROM message_fts_rowid_map", [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                14
+            );
+        }
+    }
 }
 
 pub(crate) fn search_source_rows(
     conn: &Connection,
-    harness: &str,
-    session: &str,
+    name: &StorageName,
 ) -> rusqlite::Result<Vec<SearchRow>> {
     conn.prepare("SELECT rowid, message_id, message_ordinal FROM message_history_source WHERE session_id = ?1 AND harness = ?2")?
-        .query_map(params![session, harness], SearchRow::read)?.collect()
+        .query_map(params![name.id(), name.harness()], SearchRow::read)?.collect()
 }
 
 pub(crate) const SEARCH_SKIP_ROWS: &str = "SELECT key,value FROM schema_migrations_meta
@@ -354,7 +479,11 @@ pub(crate) struct Plan {
     stretch_coordinates: RefCell<std::collections::BTreeMap<i64, StretchCoordinates>>,
     /// The chat ids the plan moves rows out of or into.
     guarded: RefCell<Vec<String>>,
+    cleanup_revision: Cell<Option<i64>>,
 }
+
+pub(crate) const CLEANUP_CHANGED: &str =
+    "move_plan_changed: message index cleanup changed the offline plan";
 
 /// The field of a plan's progress record naming the chat ids it re-keys
 /// ([`Plan::guard`]).
@@ -565,6 +694,13 @@ impl Plan {
         self.stage_inner(conn, key, record, None)
     }
 
+    pub(crate) fn watch_cleanup(&self, conn: &Connection) -> Result<(), String> {
+        let revision = crate::search::messages::row_map::cleanup::revision(conn)
+            .map_err(|error| error.to_string())?;
+        self.cleanup_revision.set(Some(revision));
+        Ok(())
+    }
+
     pub(crate) fn stage_guarded(
         self,
         conn: &mut Connection,
@@ -610,22 +746,38 @@ impl Plan {
                     crate::retire::rows::name_plan(tx, &guarded, key).map_err(|e| e.to_string())?;
                 }
                 // A new plan has no old names to release. Only look up the
-                // previous record when the key is already in use.
+                // previous record when the insert does not take. Cleanup
+                // can fill a missing rowid-map entry before the plan takes
+                // its hold. Check the revision in the write that saves it.
+                let revision = self.cleanup_revision.get();
+                let revision_key = crate::search::messages::row_map::cleanup::REVISION;
                 let inserted = tx.execute(
-                    "INSERT INTO schema_migrations_meta(key,value) VALUES (?1,?2) ON CONFLICT(key) DO NOTHING",
-                    params![key, stage_bytes],
+                    "INSERT INTO schema_migrations_meta(key,value) SELECT ?1,?2
+                     WHERE ?3 IS NULL OR COALESCE((SELECT CAST(value AS INTEGER) FROM schema_migrations_meta WHERE key=?4),0)=?3
+                     ON CONFLICT(key) DO NOTHING",
+                    params![key, stage_bytes, revision, revision_key],
                 ).map_err(|error| error.to_string())?;
                 if inserted > 0 {
                     return Ok(false);
                 }
-                if let Some(prior) = crate::move_batches::record(tx, key)?.filter(|prior| prior["state"] == "staging") {
+                let Some(prior) = crate::move_batches::record(tx, key)? else {
+                    return Err(CLEANUP_CHANGED.into());
+                };
+                if prior["state"] == "staging" {
+                    let updated = tx.execute(
+                        "UPDATE schema_migrations_meta SET value=?2 WHERE key=?1 AND
+                         (?3 IS NULL OR COALESCE((SELECT CAST(value AS INTEGER) FROM schema_migrations_meta WHERE key=?4),0)=?3)",
+                        params![key, stage_bytes, revision, revision_key],
+                    ).map_err(|error| error.to_string())?;
+                    if updated == 0 {
+                        return Err(CLEANUP_CHANGED.into());
+                    }
                     // A replacement may name fewer chats than the old plan.
                     // Release the names that the replacement won't carry.
                     let current = guarded_of(&record);
                     let mut removed = guarded_of(&prior);
                     removed.retain(|id| !current.contains(id));
                     release_progress_names(tx, key, &removed)?;
-                    save(tx, key, &record)?;
                     return Ok(true);
                 }
             }

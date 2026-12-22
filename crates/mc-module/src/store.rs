@@ -189,8 +189,8 @@ pub struct Durable {
     /// A summary was published that no view the runner took shows yet.
     #[serde(default)]
     pub summary_unshown: bool,
-    /// For a session moved onto its runner, the entry its first view cut
-    /// through: no later view may cut before it. Left out of the saved text
+    /// For a moved session, the last entry the destination cannot load: no
+    /// later view may cut before it. Left out of the saved text
     /// for every other session, so their rows don't change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub move_floor: Option<crate::session::MoveFloor>,
@@ -217,6 +217,25 @@ pub struct Durable {
     /// saved text while there is none; an older build ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary_witness: Option<crate::session::stand_in::SummaryWitness>,
+}
+
+impl Durable {
+    /// Accepting an offer updates the saved cut and drains its queued drops
+    /// before the runner applies the view. A move starts from the applied
+    /// cut, with drops carried only by later offers still waiting to land.
+    pub(crate) fn move_frozen_state(&self) -> (Option<u64>, crate::move_in::closed::QueuedDrops) {
+        let mut pending = self
+            .unconfirmed
+            .iter()
+            .filter(|offer| offer.view.version > self.newest_applied)
+            .peekable();
+        let cut = pending
+            .peek()
+            .map_or(self.cut, |offer| offer.move_prior_cut());
+        let mut queued = self.queued.clone();
+        queued.extend(pending.flat_map(|offer| offer.move_unapplied_drops().cloned()));
+        (cut, queued)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1063,6 +1082,19 @@ impl Store {
             params![harness, session],
             read_cut,
         )
+    }
+
+    pub(crate) fn move_border_differs(
+        &self,
+        key: &SessionRef,
+        ordinal: u64,
+        mid: &str,
+    ) -> Result<bool, String> {
+        self.lock().query_row(
+            "SELECT EXISTS(SELECT 1 FROM app_read_message_index WHERE runner=?1 AND harness=?2 AND session=?3 AND ordinal=?4 AND message_id!=?5)
+                 OR EXISTS(SELECT 1 FROM app_read_messages WHERE runner=?1 AND harness=?2 AND session=?3 AND ordinal=?4 AND message_id!=?5)",
+            params![key.runner, key.harness, key.session, bind_unsigned(ordinal).map_err(|error| error.to_string())?, mid], |row| row.get(0),
+        ).map_err(|error| error.to_string())
     }
 
     pub(crate) fn has_saved_wrapup_target(&self, key: &SessionRef) -> bool {

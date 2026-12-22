@@ -91,4 +91,4 @@ pub(crate) fn assert_readback(connection: &Connection, kind: &str) {
 
 #[cfg(test)]
 #[path = "sqlite_checkpoint_tests.rs"]
-mod tests;
+pub(crate) mod tests;

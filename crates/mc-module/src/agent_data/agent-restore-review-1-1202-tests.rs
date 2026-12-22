@@ -521,7 +521,14 @@ async fn audit_q2_older_archive_over_newer_leaves_decided_publications_and_newer
         .await
         .unwrap();
     assert_eq!(
-        crate::search::messages::app_page(&a.conn(), "s1", "alpha", 0, 10).len(),
+        crate::search::messages::app_page(
+            &a.conn(),
+            &crate::storage_name::StorageId::own("s1"),
+            "alpha",
+            0,
+            10
+        )
+        .len(),
         1,
         "same-lineage restore keeps the search rows"
     );
@@ -684,7 +691,16 @@ async fn audit_q2_older_archive_over_newer_leaves_decided_publications_and_newer
             entry.name
         );
     }
-    let search = |word| crate::search::messages::app_page(&a.conn(), "s1", word, 0, 10).len();
+    let search = |word| {
+        crate::search::messages::app_page(
+            &a.conn(),
+            &crate::storage_name::StorageId::own("s1"),
+            word,
+            0,
+            10,
+        )
+        .len()
+    };
     assert_eq!(search("bravo"), 0);
     assert_eq!(search("charlie"), 0);
     assert_eq!(search("alpha"), 0);
@@ -1559,6 +1575,7 @@ async fn audit_q5_describe_no_runner_bytes_and_live_db_version_mismatch() {
             formats::format(117),
             formats::format(118),
             formats::format(119),
+            formats::format(120),
             current
         ])
     );

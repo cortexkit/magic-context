@@ -60,7 +60,7 @@ use tokio::sync::watch;
 use crate::agent_data::gate::{Retired, SwitchKind};
 use crate::client::RunnerClient;
 use crate::module::Module;
-use crate::move_in::MoveRequest;
+use crate::move_in::MoveList;
 use crate::routing::Router;
 
 pub mod list;
@@ -894,7 +894,7 @@ fn try_read(switch: &Switch) -> Result<tokio::sync::OwnedSemaphorePermit, Refusa
 }
 
 /// Read the list by reference, check it and parse it.
-async fn read_list<C>(module: &Module<C>, params: &MoveParams) -> Result<MoveRequest, Refusal>
+async fn read_list<C>(module: &Module<C>, params: &MoveParams) -> Result<MoveList, Refusal>
 where
     C: RunnerClient + Router + Send + Sync + 'static,
 {
@@ -1153,7 +1153,7 @@ where
     let Some((context_db, sessions_db)) = module.store_paths() else {
         return Ok(None);
     };
-    let read = |list: Option<MoveRequest>| {
+    let read = |list: Option<MoveList>| {
         let context_db = context_db.clone();
         let sessions_db = sessions_db.clone();
         let params = params.clone();
@@ -1189,7 +1189,7 @@ fn stored_reply(
     context_db: &std::path::Path,
     sessions_db: &std::path::Path,
     params: &MoveParams,
-    list: Option<&MoveRequest>,
+    list: Option<&MoveList>,
 ) -> Result<Option<StoredMoveReply>, Refusal> {
     #[cfg(test)]
     if NO_STORED_ANSWER.load(std::sync::atomic::Ordering::SeqCst) {
@@ -1276,12 +1276,7 @@ fn stored_reply(
     }
     let list_tag_floor = match list {
         Some(list) => {
-            if list
-                .messages
-                .as_deref()
-                .map(crate::move_renumber::Numbering::runner_checksum)
-                != Some(receipt.checksum)
-            {
+            if list.messages_checksum() != Some(receipt.checksum) {
                 return Ok(None);
             }
             list.list_tag_floor()
@@ -1322,6 +1317,11 @@ fn run_answer(moved: &crate::move_in::Moved) -> Value {
     });
     if moved.source_advanced {
         answer["source_advanced"] = true.into();
+    }
+    if let Some(stats) = moved.closed {
+        answer["edits_carried"] = stats.edits_carried.into();
+        answer["originals_restored"] = stats.originals_restored.into();
+        answer["prompt_tokens"] = stats.prompt_tokens.into();
     }
     answer
 }
@@ -1615,6 +1615,7 @@ where
     let request = read_list(module, &params).await?;
     let (context_db, sessions_db) = module.store_paths().ok_or_else(store_unavailable)?;
     let switch_id = params.switch_id.clone();
+    let config = module.settings();
     let answer = tokio::task::spawn_blocking(move || {
         #[cfg(test)]
         before_store_work();
@@ -1652,8 +1653,8 @@ where
             }
             summaries
         };
-        let report = crate::move_in::inspect_runner_list_at(
-            &db, &store, &request, Some(&params.source.runner),
+        let report = crate::move_in::inspect_move_list(
+            &db, &store, &request, &params.source.runner, &config,
         )
         .map_err(|error| Refusal::new(list::LIST_UNREADABLE, error, None))?;
         let hidden = report.hidden_unsummarized;
@@ -1673,7 +1674,13 @@ where
                 .iter()
                 .filter(|row| row.entry.is_some())
                 .count();
-            json!({"state": "done", "ok": true, "messages": messages, "summaries": summaries, "hidden_unsummarized": hidden})
+            let mut answer = json!({"state": "done", "ok": true, "messages": messages, "summaries": summaries, "hidden_unsummarized": hidden});
+            if let Some(stats) = report.closed {
+                answer["edits_carried"] = stats.edits_carried.into();
+                answer["originals_restored"] = stats.originals_restored.into();
+                answer["prompt_tokens"] = stats.prompt_tokens.into();
+            }
+            answer
         } else {
             for (kind, message) in report.details_with_kinds() {
                 tracing::info!(switch_id = %params.switch_id, kind, detail = message,
@@ -1911,6 +1918,8 @@ where
             if standing != Standing::Unstarted {
                 return Ok(None);
             }
+            crate::move_in::validate_closed_start(conn, &store, &request, &work.source.runner)
+                .map_err(mover_refusal)?;
             let prior: Option<String> = conn
                 .query_row(
                     "SELECT value FROM schema_migrations_meta WHERE key = ?1",
@@ -1937,10 +1946,7 @@ where
                 version: RECORD_VERSION,
                 to: work.destination.clone(),
                 list_sha256: work.list.sha256.clone(),
-                messages_checksum: request
-                    .messages
-                    .as_deref()
-                    .map(crate::move_renumber::Numbering::runner_checksum),
+                messages_checksum: request.messages_checksum(),
                 list_tag_floor: Some(request.list_tag_floor()),
             };
             conn.execute(
@@ -1972,9 +1978,14 @@ where
         // The mover's own records change what the gate will answer for both
         // names once learned; its start and end wake whoever follows them.
         gate.wake(&names);
-        let moved =
-            crate::move_in::move_in_from_runner(db, &store, &config, &request, &work.source.runner)
-                .map_err(mover_refusal);
+        let moved = crate::move_in::move_list_from_runner(
+            db,
+            &store,
+            &config,
+            &request,
+            &work.source.runner,
+        )
+        .map_err(mover_refusal);
         gate.wake(&names);
         if moved.is_ok() {
             if let Some(put_back) = &mut put_back {
@@ -2032,15 +2043,20 @@ where
 /// line is `move_failed` with its text.
 const MOVER_CODES: &[&str] = &[
     "added_row_first",
+    "border_mismatch",
+    "border_past_cut",
     CHAT_HELD,
     "context_wal_required",
     "fact_link_crosses_publications",
+    "first_request_too_large",
+    "first_view_invalid",
     "harness_conflict",
     "history_head_unavailable",
     "incoming_move_unfinished",
     "invalid_messages",
     "invalid_request",
     "invalid_search_skip",
+    "message_id_repeated",
     "move_checkpoint_failed",
     "move_in_progress",
     "move_plan_changed",
@@ -2063,6 +2079,7 @@ const MOVER_CODES: &[&str] = &[
     "session_moved",
     "session_moving",
     "session_not_summarized",
+    "source_incomplete",
     "state_read_failed",
     "state_save_failed",
     "store_in_use",
@@ -2072,6 +2089,7 @@ const MOVER_CODES: &[&str] = &[
     "summary_covers_no_runner_entry",
     "target_exists",
     "translated_move_requires_new_session",
+    "view_mismatch",
 ];
 
 /// The mover's error line as a refusal: its own code when it is one of

@@ -103,6 +103,12 @@ pub struct Index {
     /// The ordinal of the newest held entry marked `numbers_unknown`. Kept
     /// as entries arrive so a pass need not scan the whole window for it.
     numbers_unknown_through: Option<u64>,
+    /// Where the runner last said its closed messages end (compaction
+    /// contract SH1).
+    sealed_through: Option<u64>,
+    /// The furthest message that closing, or taking back into use, has
+    /// changed while this index was held.
+    resealed_through: Option<u64>,
 }
 
 /// An empty index that holds the whole transcript, from its first entry.
@@ -189,6 +195,8 @@ impl Index {
             positions: Default::default(),
             summary_changed: Some(base),
             numbers_unknown_through: None,
+            sealed_through: None,
+            resealed_through: None,
         }
     }
 
@@ -217,6 +225,18 @@ impl Index {
     /// (compaction contract T11).
     pub fn numbers_unknown_through(&self) -> Option<&Entry> {
         self.at(self.numbers_unknown_through?)
+    }
+
+    /// Take the runner's statement of where its closed messages end. Closing
+    /// a message, and taking it back into use, gives its parts other ids and
+    /// can change its digest and role, but it stays the same message
+    /// (compaction contract SH4, SH6). The runner closes nothing after the
+    /// applied cut, so that is at most the message the index starts with.
+    pub fn note_sealed_through(&mut self, through: Option<u64>) {
+        if self.sealed_through != through {
+            self.resealed_through = self.resealed_through.max(self.sealed_through).max(through);
+            self.sealed_through = through;
+        }
     }
 
     /// Find the newest marked entry again after entries were removed or
@@ -440,7 +460,12 @@ impl Index {
             // rides on that result (compaction contract P5), even when the
             // host stored the result in a later message.
             let newest = entry.ordinal + 1 == next;
-            if held.mid == entry.mid && (newest || only_tool_results_changed(held, &entry)) {
+            let resealed = self
+                .resealed_through
+                .is_some_and(|through| entry.ordinal <= through);
+            if held.mid == entry.mid
+                && (newest || resealed || only_tool_results_changed(held, &entry))
+            {
                 self.summary_changed = Some(
                     self.summary_changed
                         .map_or(entry.ordinal, |old| old.min(entry.ordinal)),
@@ -887,6 +912,47 @@ mod tests {
         let mut edited = served;
         edited.parts[0].digest = entry(9, "z", "other").parts[0].digest.clone();
         assert_eq!(index.extend([edited]), Extend::Diverged);
+    }
+
+    #[test]
+    fn a_closed_copy_of_a_held_message_is_the_same_message() {
+        let closed = |ordinal: u64, mid: &str| {
+            let mut entry = entry(ordinal, mid, "x");
+            entry.role = Role::User;
+            entry.parts[0].id = "0".into();
+            entry.digest = cortexkit_role_compaction::read::entry_digest(
+                entry.role.clone(),
+                entry.notice.as_ref(),
+                &entry.parts,
+            );
+            entry
+        };
+        let held = || {
+            let mut index = Index::starting_at(4);
+            let mut cut = entry(4, "d", "x");
+            cut.role = Role::System;
+            index.extend([cut, entry(5, "e", "y"), entry(6, "f", "z")]);
+            index
+        };
+        // Without the runner's word, other part ids are another content.
+        assert_eq!(held().extend([closed(4, "d")]), Extend::Diverged);
+
+        let mut index = held();
+        index.app_changes();
+        index.note_sealed_through(Some(4));
+        assert_eq!(index.extend([closed(4, "d")]), Extend::Continued);
+        assert_eq!(index.entries()[0], closed(4, "d"));
+        assert_eq!(index.app_changes().1, vec![4]);
+        assert_eq!(index.cursor().unwrap().mid, "f");
+        // Another id there, or a change after the closed messages, is a
+        // change of the transcript as before.
+        assert_eq!(index.clone().extend([closed(4, "other")]), Extend::Diverged);
+        assert_eq!(index.clone().extend([closed(5, "e")]), Extend::Diverged);
+
+        // Taken back into use, the message has its earlier part ids again.
+        index.note_sealed_through(None);
+        assert_eq!(index.extend([entry(4, "d", "x")]), Extend::Continued);
+        assert_eq!(index.entries()[0], entry(4, "d", "x"));
     }
 
     #[test]

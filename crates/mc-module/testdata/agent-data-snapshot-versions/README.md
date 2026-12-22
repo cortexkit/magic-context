@@ -39,3 +39,10 @@ current store.
   the prepared snapshot in `../agent-data-legacy-move-journal.json`:
   `3b7990fab921039df430dfa91de863ef262e297c8323d55497526bdbe09a444f`.
   Migration 120 adds only local removal state; the carried tables are unchanged.
+- `context-db-120.snapshot`: the same seeded chat in a schema 120 database,
+  recorded on Linux using the ignored `record_context_120_snapshot` test
+  with `MC_RECORD_CONTEXT_120` set to the output path. Its SHA-256 is the one
+  `release_tests.rs` pinned while the build was at version 120:
+  `af6cfbf7dd9a60bb1f1e8ede734bbc3e9dd1fd996585065f504df7ec63b02f5e`.
+  Migration 121 adds only the names under which moved chats' message rows are
+  stored on this computer; the carried tables are unchanged.

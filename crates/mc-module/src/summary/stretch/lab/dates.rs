@@ -40,7 +40,13 @@ pub(super) fn date(
         .collect();
 
     let days = db.with_connection(|conn| {
-        let searched = search_times(conn, &key.harness, &key.session, &unsaved);
+        let name = crate::storage_name::storage_of(conn, &key.harness, &key.session)
+            .ok()
+            .flatten();
+        let searched = name
+            .as_ref()
+            .map(|name| search_times(conn, name, &unsaved))
+            .unwrap_or_default();
         let exact = |number, id: &str| {
             saved
                 .get(id)
@@ -50,7 +56,10 @@ pub(super) fn date(
         };
         let times = StoredTimes {
             saved: |near| sessions.and_then(|store| store.message_time_near(key, near)),
-            searched: |near| search_time_near(conn, &key.harness, &key.session, near),
+            searched: |near| {
+                name.as_ref()
+                    .and_then(|name| search_time_near(conn, name, near))
+            },
         };
         rows.iter()
             .map(|row| {

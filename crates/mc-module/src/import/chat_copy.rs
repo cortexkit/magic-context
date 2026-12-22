@@ -14,6 +14,7 @@ use super::tags::TagPlan;
 use super::wire::{Destination, RunParams, Source};
 use crate::legacy_projects::IMPORT_BATCH;
 use crate::move_renumber::{detached_summary, HostMessage};
+use crate::storage_name::{self, storage_of, StorageName};
 
 /// Row ids of winning legacy tags that have queued drops. The plugin queues
 /// by tag number, not the unrelated SQLite primary key returned here. This
@@ -64,7 +65,14 @@ pub fn copy(
     let target = &request.destination;
     let mut reset_note_anchors = 0;
     if let Some(snapshot) = snapshot {
+        let stored = own_storage(db, target)?.ok_or_else(|| {
+            storage_name::refused(
+                "target_exists: the destination id keeps the rows of a chat that switched harness"
+                    .into(),
+            )
+        })?;
         let copier = Chat {
+            stored,
             snapshot,
             request,
             positions,
@@ -94,10 +102,38 @@ pub fn copy(
     Ok(())
 }
 
+/// The name an import into `target` stores the chat's messages under, which
+/// is the destination's own: `None` when that id keeps another chat's rows.
+fn own_storage(db: &Connection, target: &Destination) -> rusqlite::Result<Option<StorageName>> {
+    Ok(storage_of(db, &target.harness, &target.session)?
+        .filter(|name| name.session() == target.session))
+}
+
 /// Delete only this import's payload. The caller must still hold the session
 /// id across harnesses and prove that its unfinished record owns the rows.
 pub fn clear_partial(db: &mut Connection, target: &Destination) -> rusqlite::Result<()> {
+    // Capture the held chat's FTS rowids before the map deletion phase.
+    // A copy interrupted before its pointer phase can also have unmapped text.
+    // If the destination id keeps another chat's rows, none is this import's.
+    let name = own_storage(db, target)?;
+    let fts = match &name {
+        Some(name) => crate::move_batches::message_rowids_for_retire(db, name.id())?.0,
+        None => Vec::new(),
+    };
     for (table, key, filter) in PARTIAL_TABLES {
+        if name.is_none() && storage_name::TABLES.contains(table) {
+            continue;
+        }
+        if *table == "message_history_fts" {
+            batches(db, fts.iter().copied().map(Ok), |tx, rowid| {
+                tx.prepare_cached(
+                    "DELETE FROM message_history_fts WHERE rowid=?1 AND session_id=?2",
+                )?
+                .execute(params![rowid, name.as_ref().map(StorageName::id)])?;
+                Ok(())
+            })?;
+            continue;
+        }
         let select = key.trim_start_matches('(').trim_end_matches(')');
         let sql = format!(
             "DELETE FROM {table} WHERE session_id=?1 {filter} AND {key} IN (
@@ -117,6 +153,10 @@ pub fn clear_partial(db: &mut Connection, target: &Destination) -> rusqlite::Res
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "chat_copy_tests.rs"]
+mod tests;
 
 // Foreign keys and delete triggers require children first, then the state
 // that tags, compartments and collection chunks update on deletion.
@@ -191,6 +231,8 @@ fn insert(
 }
 
 struct Chat<'a, 'rows> {
+    /// The name the destination's messages are stored under.
+    stored: StorageName,
     snapshot: &'a Connection,
     request: &'a RunParams,
     positions: &'a Positions<'rows>,
@@ -423,7 +465,10 @@ impl Chat<'_, '_> {
             });
         batches(db, rows, |tx, (mapped, data)| {
             insert(tx, "tags", &format!("session_id,harness,message_id,tool_owner_message_id,tag_number,status,drop_mode,{DATA}"),
-                self.identity().into_iter().chain(mapped), data)?;
+                [self.stored.session().to_owned().into(), self.stored.harness().to_owned().into()]
+                    .into_iter()
+                    .chain(mapped),
+                data)?;
             Ok(())
         })
     }
@@ -780,21 +825,21 @@ impl Chat<'_, '_> {
         let mut indexed = BTreeMap::new();
         batches(db, prepared, |tx, (ordinal, content, mut row)| {
             tx.execute("INSERT INTO message_history_fts(session_id,message_ordinal,message_id,role,content)
-                         VALUES (?1,?2,?3,?4,?5)", params![self.target().session, ordinal, row.mid, row.role, crate::cjk::cjk_split(&content).as_ref()])?;
+                         VALUES (?1,?2,?3,?4,?5)", params![self.stored.id(), ordinal, row.mid, row.role, crate::cjk::cjk_split(&content).as_ref()])?;
             row.id = tx.last_insert_rowid();
             indexed.insert(ordinal, row);
             Ok(())
         })?;
-        // Each pointer row is counted in its own batch, not as an auxiliary
-        // write on the source FTS row. An omitted or dangling pointer stays out.
+        // The import's pointer phase also maps retained text from a source
+        // without a pointer. Its timestamp and watermark are still unknown.
         batches(
             db,
             indexed
                 .iter()
-                .filter_map(|(&ordinal, row)| Some(Ok((ordinal, row.id, row.mapped_time?)))),
+                .map(|(&ordinal, row)| Ok((ordinal, row.id, row.mapped_time.flatten()))),
             |tx, (ordinal, id, time)| {
                 tx.execute("INSERT INTO message_fts_rowid_map(session_id,message_ordinal,fts_rowid,message_time_ms)
-                            VALUES (?1,?2,?3,?4)", params![self.target().session, ordinal, id, time])?;
+                            VALUES (?1,?2,?3,?4)", params![self.stored.id(), ordinal, id, time])?;
                 Ok(())
             },
         )?;
@@ -844,7 +889,7 @@ impl Chat<'_, '_> {
             }
             tx.execute("INSERT INTO message_history_source(session_id,harness,message_id,message_ordinal,
                 source_version,normalized_content_hash,role,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
-                params![self.target().session, self.target().harness, mid, ordinal, version, hash, role, row.updated_at])?;
+                params![self.stored.id(), self.stored.harness(), mid, ordinal, version, hash, role, row.updated_at])?;
             Ok(())
         })?;
         self.search_progress(db, &indexed)

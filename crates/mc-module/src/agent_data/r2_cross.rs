@@ -227,8 +227,8 @@ async fn r2_cross_plain_move_back_over_closed_copy() {
         .filter_map(|line| line.strip_prefix("R2MOVE stable "))
         .collect();
     // Only the archive replies and journal hashes that embed their schema
-    // 120 snapshot headers differ. Keep every other line of the old witness.
-    for line in include_str!("../../testdata/harness-change-move/cross-schema-120.txt").lines() {
+    // 121 snapshot headers differ. Keep every other line of the old witness.
+    for line in include_str!("../../testdata/harness-change-move/cross-schema-121.txt").lines() {
         let (key, _) = line.split_once(' ').unwrap();
         let previous = expected
             .iter_mut()

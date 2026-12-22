@@ -392,49 +392,60 @@ struct Snapshot {
 /// Only those rows are read: a long-lived head keeps thousands of summaries.
 /// A row has content as [`render::DecayRenderCompartment::is_no_content`]
 /// says, so rows that only advance coverage are skipped, as the history head
-/// skips them.
+/// skips them. `stretched` is the last stretch the head prints, by its index
+/// and last message; the summaries it replaces are left out. A summary that
+/// ends on that same message and isn't part of the stretch stays: a switch
+/// to another harness can make two summaries cover one message.
 fn newest_summaries(
     conn: &Connection,
     harness: &str,
     session: &str,
     count: u64,
-    stretched_through: Option<i64>,
+    stretched: Option<(i64, i64)>,
 ) -> rusqlite::Result<Vec<StoredCompartment>> {
     let limit = crate::store::bind_unsigned(count)?;
+    let (stretch, stretched_through) = stretched.unzip();
     let mut statement = conn.prepare(
         "SELECT sequence, start_message, end_message, COALESCE(start_message_id, ''),
                 COALESCE(end_message_id, ''), title, content, p1, p2, p3, p4,
                 importance, episode_type, legacy, created_at
            FROM compartments
           WHERE session_id = ?1 AND harness = ?2
-            AND (?4 IS NULL OR end_message > ?4)
+            AND (?4 IS NULL OR end_message > ?4
+                 OR (end_message = ?4 AND sequence > (
+                       SELECT last_sequence FROM history_stretches
+                        WHERE session_id = ?1 AND harness = ?2 AND stretch_index = ?5
+                          AND last_message = ?4)))
             AND (title <> '' OR content <> '' OR COALESCE(p1, '') <> ''
                  OR COALESCE(p2, '') <> '' OR COALESCE(p3, '') <> '' OR COALESCE(p4, '') <> '')
           ORDER BY sequence DESC
           LIMIT ?3",
     )?;
     let mut rows = statement
-        .query_map(params![session, harness, limit, stretched_through], |row| {
-            Ok(StoredCompartment {
-                sequence: row.get(0)?,
-                start_message: row.get(1)?,
-                end_message: row.get(2)?,
-                start_message_id: row.get(3)?,
-                end_message_id: row.get(4)?,
-                start_date: None,
-                end_date: None,
-                title: row.get(5)?,
-                content: row.get(6)?,
-                p1: row.get(7)?,
-                p2: row.get(8)?,
-                p3: row.get(9)?,
-                p4: row.get(10)?,
-                importance: row.get(11)?,
-                episode_type: row.get(12)?,
-                legacy: row.get(13)?,
-                created_at: row.get(14)?,
-            })
-        })?
+        .query_map(
+            params![session, harness, limit, stretched_through, stretch],
+            |row| {
+                Ok(StoredCompartment {
+                    sequence: row.get(0)?,
+                    start_message: row.get(1)?,
+                    end_message: row.get(2)?,
+                    start_message_id: row.get(3)?,
+                    end_message_id: row.get(4)?,
+                    start_date: None,
+                    end_date: None,
+                    title: row.get(5)?,
+                    content: row.get(6)?,
+                    p1: row.get(7)?,
+                    p2: row.get(8)?,
+                    p3: row.get(9)?,
+                    p4: row.get(10)?,
+                    importance: row.get(11)?,
+                    episode_type: row.get(12)?,
+                    legacy: row.get(13)?,
+                    created_at: row.get(14)?,
+                })
+            },
+        )?
         .collect::<Result<Vec<_>, _>>()?;
     rows.reverse();
     Ok(rows)
@@ -484,7 +495,7 @@ impl Reader {
         let mut held = false;
         let mut memory_context: Option<crate::memory_profile::MemoryContext> = None;
         let mut shown_summaries = None;
-        let mut stretched_through = None;
+        let mut stretched = None;
         let (mut model, mut usable): (Option<String>, u64) = tx.query_row(
             "SELECT COALESCE(NULLIF(last_observed_model_key,''),NULLIF(cached_m0_model_key,'')), MAX(0, CASE WHEN detected_context_limit > 0 THEN detected_context_limit ELSE last_usage_context_limit END) FROM session_meta WHERE harness=?1 AND session_id=?2",
             params![harness, session], |row| Ok((row.get(0)?, crate::store::read_unsigned(row, 1)?)),
@@ -502,6 +513,7 @@ impl Reader {
             let mut statement = store_tx.prepare(&format!(
                 "SELECT json_extract(state,'$.compaction[1]'),
                         CASE WHEN ?3 THEN json_extract(state, applied || '.summary_items') END,
+                        CASE WHEN ?4 THEN json_extract(state, applied || '.printed_stretches[#-1].stretch_index') END,
                         CASE WHEN ?4 THEN json_extract(state, applied || '.printed_stretches[#-1].last_message') END
                    FROM ({states})",
             )).map_err(|_| unavailable())?;
@@ -517,7 +529,8 @@ impl Reader {
                         Ok((
                             row.get::<_, Option<String>>(0)?,
                             row.get::<_, Option<String>>(1)?,
-                            row.get::<_, Option<i64>>(2)?,
+                            row.get::<_, Option<i64>>(2)?
+                                .zip(row.get::<_, Option<i64>>(3)?),
                         ))
                     },
                 )
@@ -527,7 +540,7 @@ impl Reader {
             if rows.len() > 1 {
                 return Err(unavailable());
             }
-            if let Some((conditions, items, through)) = rows.first() {
+            if let Some((conditions, items, last_stretch)) = rows.first() {
                 if let Some(text) = conditions {
                     let conditions: Conditions =
                         serde_json::from_str(text).map_err(|_| unavailable())?;
@@ -542,7 +555,7 @@ impl Reader {
                     .map(serde_json::from_str)
                     .transpose()
                     .map_err(|_| unavailable())?;
-                stretched_through = *through;
+                stretched = *last_stretch;
             }
             held = !rows.is_empty();
             drop(statement);
@@ -617,10 +630,8 @@ impl Reader {
             Some("front") => {}
             None => {
                 snapshot.summaries = match newest {
-                    Some(count) => {
-                        newest_summaries(&tx, harness, session, count, stretched_through)
-                            .map_err(|_| unavailable())?
-                    }
+                    Some(count) => newest_summaries(&tx, harness, session, count, stretched)
+                        .map_err(|_| unavailable())?,
                     None => ContextDb::read_compartments(&tx, harness, session)
                         .map_err(|_| unavailable())?,
                 }

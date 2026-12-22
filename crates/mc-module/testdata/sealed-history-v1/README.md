@@ -1,0 +1,44 @@
+# Sealed history wire samples
+
+All ids and text are made up.
+
+- `move-single.json` maps the runner sample's one exported message into its destination row and carries destination Setup settings, a project folder and a tag floor.
+- `move-empty.json` ends at the border, with no source or destination entries in use.
+- `move-chat.json` carries the applied cut and a text replacement on an entry after the border.
+- `move-split.json` maps one source text part into two consecutive destination rows.
+- `move-added-between-split.json` allows a destination-added row between two rows from the same source entry.
+- `move-merged.json` maps two source entries into one destination row even when their source part ids match.
+- `move-unmapped.json` attaches a source-only entry to the previous destination row with an empty target list.
+- `move-unmapped-first.json` attaches a source-only entry at the start to the first destination row.
+- `move-unmapped-alone.json` accepts a source entry alone in a row when none of its parts has a destination counterpart.
+- `move-repeated-call-id.json` maps two distinct call occurrences with the same provider call id.
+- `move-reordered-results.json` keeps separate result-only rows with empty `parts`; the second call returned before the first.
+- `move-attachment.json` maps a renamed attachment by its id inside the destination tool part.
+- `move-added.json` leaves `source` absent on a row written by the destination.
+- `bad-version.json` uses an unsupported version (`ListVersionUnsupported`).
+- `bad-newest.json` names a different destination mid than the last row (`NewestMismatch`).
+- `bad-source-runner-entries.json` sets `source_runner_entries` to false (`list_unreadable`).
+- `bad-missing-window.json` omits the required destination `context_window` (`list_unreadable`).
+- `bad-before-newest.json` uses the version 1 member `before_newest`, unknown in version 2 (`list_unreadable`).
+- `bad-destination-order.json` starts the destination with a gap (`DestinationOrder`).
+- `bad-source-incomplete.json` ends before the source newest entry (`SourceIncomplete`).
+- `bad-source-jump.json` jumps a source ordinal (`SourceIncomplete`).
+- `bad-source-back.json` goes back to the border in source order (`SourceIncomplete`).
+- `bad-source-mid.json` gives a repeated source ordinal a different mid (`SourceIncomplete`).
+- `bad-source-twice.json` names one source entry twice in a row (`SourceIncomplete`).
+- `bad-empty-source.json` uses an empty array instead of omitting `source` (`SourceIncomplete`).
+- `bad-target.json` names a missing part in `to` (`PartMapping`).
+- `bad-target-repeated.json` names the same destination part twice from one source part (`PartMapping`).
+- `bad-target-twice.json` names one destination part from two source parts (`PartMapping`).
+- `bad-part-twice.json` names one source part twice in a row (`PartMapping`).
+- `bad-attachment-target.json` uses a part id rather than its attachment id (`PartMapping`).
+- `bad-unmapped-late.json` lists an unmapped part only on a later row for its source (`UnmappedPart`).
+- `bad-unmapped-and-mapped.json` lists a part as unmapped even though a later row maps it (`UnmappedPart`).
+- `bad-destination-mid.json` repeats a destination mid (`MessageIdRepeated`).
+- `bad-border-mid.json` reuses the border mid for a destination row (`MessageIdRepeated`).
+- `bad-unknown-member.json` adds an unknown part-mapping member (`list_unreadable`).
+- `setup-ordinary.json` announces a transcript without entries served with sealed part ids.
+- `notice-ordinary.json` reports a new entry without an announced sealed border.
+- `setup-sealed.json` announces a transcript with entries served with sealed part ids.
+- `notice-sealed.json` reports a new entry with an announced sealed border.
+- `SHA256SUMS` pins these files and this README by SHA-256.

@@ -12,6 +12,7 @@ pub mod positions;
 pub mod project;
 mod project_tables;
 mod records;
+pub(crate) use records::{search_import_claims_destination, search_import_holds};
 pub mod run;
 pub mod scan;
 pub mod service;

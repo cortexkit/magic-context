@@ -618,3 +618,35 @@ fn a_failed_save_at_a_cut_moves_a_day_to_the_nearest_message_once() {
     drop((session, cold, conn));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// A chat that switched harness dates its summaries from the times stored
+/// under its earlier name; the name it left has none.
+#[test]
+fn a_chat_that_switched_harness_keeps_its_summary_dates() {
+    let dir = scratch("head-dates-switched");
+    let (mut session, settings) = timed_head(&dir, |_| 0);
+    execute(
+        &session,
+        &format!(
+            "INSERT INTO message_fts_rowid_map (session_id, message_ordinal, fts_rowid, message_time_ms)
+             VALUES ('earlier', 1, 1, {}), ('earlier', 3, 3, {}), ('earlier', 10, 10, {});
+             INSERT INTO chat_storage_names VALUES ('{}', '{}', 'earlier', 'pi');",
+            time_of(1),
+            time_of(3),
+            time_of(10),
+            session.key.session,
+            session.key.harness,
+        ),
+    );
+    build(&mut session, &settings).unwrap();
+    let m0 = shown(&session, head::M0_ID);
+    for heading in [
+        "## 1-4 · 2026-03-01 · Work 1",
+        "## 9-12 · 2026-03-04 · Work 3",
+    ] {
+        assert!(m0.contains(heading), "{heading}: {m0}");
+    }
+    assert!(!m0.contains("earlier"), "{m0}");
+    drop(session);
+    std::fs::remove_dir_all(dir).unwrap();
+}

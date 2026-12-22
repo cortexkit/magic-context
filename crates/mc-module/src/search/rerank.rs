@@ -32,6 +32,7 @@ use serde_json::{json, Value};
 use tokio::time::Instant;
 
 use super::Hit;
+use crate::storage_name::StorageId;
 use crate::synapse_catalog::{self as catalog_diagnostics, Cause as DiagnosticCause};
 use crate::vault::{Keyed, Sent};
 
@@ -392,10 +393,13 @@ fn first_line(text: &str) -> &str {
 }
 
 /// `candidateTexts`: each candidate's document, from its stored text rather
-/// than the shortened preview the hit carries.
+/// than the shortened preview the hit carries. The document names the chat
+/// by its current id `session`; `stored` is where its messages are, `None`
+/// when the chat has none.
 pub(super) fn candidate_texts(
     conn: &Connection,
     session: &str,
+    stored: Option<&StorageId>,
     project: &str,
     reader: &super::MemoryReader,
     pool: &[Hit],
@@ -474,7 +478,7 @@ pub(super) fn candidate_texts(
                             "SELECT f.content FROM message_fts_rowid_map m
                                JOIN message_history_fts f ON f.rowid = m.fts_rowid
                               WHERE m.session_id = ?1 AND m.message_ordinal = ?2 AND f.message_id = ?3",
-                            params![session, message.number, message.message_id],
+                            params![stored, message.number, message.message_id],
                             |row| row.get(0),
                         )
                         .optional()
@@ -499,7 +503,7 @@ pub(super) fn candidate_texts(
                     );
                     (
                         chunk.title.clone(),
-                        chunk_text(conn, session, chunk.window.0.max(chunk.start), chunk.window.1.min(chunk.end)),
+                        chunk_text(conn, stored, chunk.window.0.max(chunk.start), chunk.window.1.min(chunk.end)),
                     )
                 }
             };
@@ -522,7 +526,7 @@ fn source_name(hit: &Hit) -> &'static str {
 /// `buildCanonicalChunkTextFromFts`: the summarized messages as lines of
 /// `[ordinals] U:` or `A:`, consecutive messages of one role joined with
 /// ` / `.
-fn chunk_text(conn: &Connection, session: &str, start: i64, end: i64) -> String {
+fn chunk_text(conn: &Connection, stored: Option<&StorageId>, start: i64, end: i64) -> String {
     if end < start {
         return String::new();
     }
@@ -535,7 +539,7 @@ fn chunk_text(conn: &Connection, session: &str, start: i64, end: i64) -> String 
                  AND fts.session_id = ?1 AND fts.role IN ('user', 'assistant')
               ORDER BY map.message_ordinal ASC",
         )?;
-        let rows = statement.query_map(params![session, start, end], |row| {
+        let rows = statement.query_map(params![stored, start, end], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })?;
         rows.collect()
@@ -1486,11 +1490,27 @@ mod tests {
             model_id: "model",
             chunk_model_id: "model",
         };
-        let chunks = super::super::sources::search_chunks(&conn, "s", "p", 1, 2, None, semantic)
-            .into_iter()
-            .map(Hit::Chunk)
-            .collect::<Vec<_>>();
-        let docs = candidate_texts(&conn, "s", "p", &Default::default(), &chunks);
+        let chunks = super::super::sources::search_chunks(
+            &conn,
+            "s",
+            Some(&StorageId::own("s")),
+            "p",
+            1,
+            2,
+            None,
+            semantic,
+        )
+        .into_iter()
+        .map(Hit::Chunk)
+        .collect::<Vec<_>>();
+        let docs = candidate_texts(
+            &conn,
+            "s",
+            Some(&StorageId::own("s")),
+            "p",
+            &Default::default(),
+            &chunks,
+        );
         assert_eq!(docs.len(), 1);
         let doc = docs[0].as_deref().unwrap();
         assert!(doc.contains("uniquemariner"), "{doc}");
@@ -1517,6 +1537,7 @@ mod tests {
             candidate_texts(
                 &conn,
                 "s",
+                None,
                 "p",
                 &Default::default(),
                 std::slice::from_ref(&hit),

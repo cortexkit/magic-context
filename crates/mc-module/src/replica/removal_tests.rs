@@ -356,7 +356,7 @@ async fn project_removal_abandons_an_old_fleet_batch_without_starving_later_tomb
         json!([{"group":"memories_shared","scope":"all_computers","status":"done",
         "deleted":BATCH,"kept_changed":0,"tombstones_sent":0,"not_sent":BATCH}])
     );
-    crate::context_db::check_rollback_context_120(&a.db.path).unwrap();
+    crate::context_migrations::removal_120::check_rollback_on_a_copy(&a.db.path).unwrap();
 }
 
 #[tokio::test]

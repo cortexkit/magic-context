@@ -17,6 +17,7 @@ use super::lab::HistorySearchTiming;
 use super::messages::{DateRange, Query};
 use super::text::{preview, relaxed_fts_query, sanitize_fts_query};
 use crate::embedding;
+use crate::storage_name::StorageId;
 
 /// A lane's score when only one of its full-text and semantic halves matched.
 const SINGLE_SOURCE_PENALTY: f64 = 0.8;
@@ -1192,16 +1193,21 @@ pub(super) type ChunkTie<'a> = &'a dyn Fn(&ChunkHit, &ChunkHit) -> Ordering;
 
 struct ChunkSession<'a> {
     id: &'a str,
+    /// Where the session's message times are; `None` when it has none.
+    stored: Option<&'a StorageId>,
     check_harness: bool,
     tie: Option<ChunkTie<'a>>,
 }
 
 /// The session's summaries ranked by how close their best chunk is to the
 /// query, up to `cutoff` (later messages are in the model's view). A date
-/// range keeps summaries whose messages overlap it.
+/// range keeps summaries whose messages overlap it, by the times stored
+/// under `stored`.
+#[allow(clippy::too_many_arguments)]
 pub fn search_chunks(
     conn: &Connection,
     session: &str,
+    stored: Option<&StorageId>,
     project: &str,
     limit: usize,
     cutoff: i64,
@@ -1212,6 +1218,7 @@ pub fn search_chunks(
         conn,
         ChunkSession {
             id: session,
+            stored,
             check_harness: false,
             tie: None,
         },
@@ -1223,9 +1230,11 @@ pub fn search_chunks(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn search_chunks_in_project(
     conn: &Connection,
     session: &str,
+    stored: Option<&StorageId>,
     project: &str,
     limit: usize,
     dates: Option<DateRange>,
@@ -1236,6 +1245,7 @@ pub(super) fn search_chunks_in_project(
         conn,
         ChunkSession {
             id: session,
+            stored,
             check_harness: true,
             tie,
         },
@@ -1285,9 +1295,9 @@ fn search_chunks_scoped(
                FROM compartment_chunk_embeddings e
                JOIN compartments c ON c.id = e.compartment_id
                LEFT JOIN message_fts_rowid_map start_map
-                 ON start_map.session_id = c.session_id AND start_map.message_ordinal = c.start_message
+                 ON start_map.session_id = ?5 AND start_map.message_ordinal = c.start_message
                LEFT JOIN message_fts_rowid_map end_map
-                 ON end_map.session_id = c.session_id AND end_map.message_ordinal = c.end_message
+                 ON end_map.session_id = ?5 AND end_map.message_ordinal = c.end_message
                WHERE e.session_id = ?1 AND e.project_path = ?2 AND e.model_id = ?3
                  AND (?4 = 0 OR (e.session_id = c.session_id AND e.harness = c.harness AND EXISTS (
                        SELECT 1 FROM session_projects p WHERE p.session_id = c.session_id
@@ -1299,7 +1309,8 @@ fn search_chunks_scoped(
                 session.id,
                 project,
                 semantic.chunk_model_id,
-                session.check_harness
+                session.check_harness,
+                session.stored
             ],
             |row| -> rusqlite::Result<Row> {
                 Ok((

@@ -175,7 +175,16 @@ fn chunk_search_matches_collecting_reference() {
     let reverse_id =
         |left: &ChunkHit, right: &ChunkHit| right.compartment_id.cmp(&left.compartment_id);
     let all = SUMMARIES as usize + 1;
-    let full = search_chunks(&conn, SESSION, PROJECT, all, cutoff, None, semantic);
+    let full = search_chunks(
+        &conn,
+        SESSION,
+        Some(&StorageId::own(SESSION)),
+        PROJECT,
+        all,
+        cutoff,
+        None,
+        semantic,
+    );
     assert!(full.len() > 200);
     assert_eq!((full[0].compartment_id, full[1].compartment_id), (1, 2));
     assert_eq!(full[0].window, (stride + 3, stride + 4));
@@ -187,13 +196,31 @@ fn chunk_search_matches_collecting_reference() {
     for id in [3, 4, 5, 250, SUMMARIES] {
         assert!(!ids.contains(&id));
     }
-    let dated = search_chunks(&conn, SESSION, PROJECT, all, cutoff, Some(dates), semantic);
+    let dated = search_chunks(
+        &conn,
+        SESSION,
+        Some(&StorageId::own(SESSION)),
+        PROJECT,
+        all,
+        cutoff,
+        Some(dates),
+        semantic,
+    );
     let ids: Vec<_> = dated.iter().map(|hit| hit.compartment_id).collect();
     assert!(ids.contains(&1) && ids.contains(&200));
     assert!(!ids.contains(&7) && !ids.contains(&8) && !ids.contains(&201));
     let project_first = |tie| {
-        search_chunks_in_project(&conn, SESSION, PROJECT, 1, Some(dates), semantic, tie)[0]
-            .compartment_id
+        search_chunks_in_project(
+            &conn,
+            SESSION,
+            Some(&StorageId::own(SESSION)),
+            PROJECT,
+            1,
+            Some(dates),
+            semantic,
+            tie,
+        )[0]
+        .compartment_id
     };
     assert_eq!(project_first(None), 1);
     assert_eq!(project_first(Some(&reverse_id)), 2);
@@ -201,11 +228,21 @@ fn chunk_search_matches_collecting_reference() {
     for limit in [0, 1, 5, all] {
         for dates in [None, Some(dates)] {
             compare_hits(
-                search_chunks(&conn, SESSION, PROJECT, limit, cutoff, dates, semantic),
+                search_chunks(
+                    &conn,
+                    SESSION,
+                    Some(&StorageId::own(SESSION)),
+                    PROJECT,
+                    limit,
+                    cutoff,
+                    dates,
+                    semantic,
+                ),
                 search_chunks_collecting_reference(
                     &conn,
                     ChunkSession {
                         id: SESSION,
+                        stored: Some(&StorageId::own(SESSION)),
                         check_harness: false,
                         tie: None,
                     },
@@ -218,11 +255,21 @@ fn chunk_search_matches_collecting_reference() {
             );
             for tie in [None, Some(&reverse_id as ChunkTie<'_>)] {
                 compare_hits(
-                    search_chunks_in_project(&conn, SESSION, PROJECT, limit, dates, semantic, tie),
+                    search_chunks_in_project(
+                        &conn,
+                        SESSION,
+                        Some(&StorageId::own(SESSION)),
+                        PROJECT,
+                        limit,
+                        dates,
+                        semantic,
+                        tie,
+                    ),
                     search_chunks_collecting_reference(
                         &conn,
                         ChunkSession {
                             id: SESSION,
+                            stored: Some(&StorageId::own(SESSION)),
                             check_harness: true,
                             tie,
                         },
@@ -243,7 +290,16 @@ fn chunk_search_holds_at_most_one_raw_blob() {
     let mut conn = Connection::open_in_memory().unwrap();
     seed_chunks(&mut conn, SUMMARIES, CHUNKS, &QUERY, true);
     COUNTS.set(Some(BlobCounts::default()));
-    let hits = search_chunks(&conn, SESSION, PROJECT, 1, i64::MAX, None, semantic(&QUERY));
+    let hits = search_chunks(
+        &conn,
+        SESSION,
+        Some(&StorageId::own(SESSION)),
+        PROJECT,
+        1,
+        i64::MAX,
+        None,
+        semantic(&QUERY),
+    );
     let counts = COUNTS.take().unwrap();
     assert_eq!(hits.len(), 1);
     assert_eq!(
@@ -264,6 +320,7 @@ fn chunk_search_discards_hits_when_a_later_row_cannot_be_read() {
         search_chunks(
             &conn,
             SESSION,
+            Some(&StorageId::own(SESSION)),
             PROJECT,
             5,
             CHUNKS * 2 + 1,
@@ -302,6 +359,7 @@ fn measure_chunk_search() {
             &conn,
             ChunkSession {
                 id: SESSION,
+                stored: Some(&StorageId::own(SESSION)),
                 check_harness: false,
                 tie: None,
             },
@@ -311,7 +369,16 @@ fn measure_chunk_search() {
             None,
             semantic,
         ),
-        "streaming" => search_chunks(&conn, SESSION, PROJECT, 25, i64::MAX, None, semantic),
+        "streaming" => search_chunks(
+            &conn,
+            SESSION,
+            Some(&StorageId::own(SESSION)),
+            PROJECT,
+            25,
+            i64::MAX,
+            None,
+            semantic,
+        ),
         _ => panic!("expected seed, collecting, or streaming"),
     };
     eprintln!(

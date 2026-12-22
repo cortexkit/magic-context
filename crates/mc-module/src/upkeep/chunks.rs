@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::chunk_embedding::{self, FtsRow, Window};
+use crate::storage_name::{storage_of, StorageId};
 
 const SCAN_PAGE: i64 = 64;
 const VECTOR_BATCH: usize = 16;
@@ -73,7 +74,11 @@ fn source(conn: &Connection, id: i64) -> rusqlite::Result<Option<Source>> {
         )
         .optional()?;
     if let Some(source) = &mut source {
-        if !mapped(conn, &source.session, source.start, source.end)? {
+        // A name the chat left has no messages to embed.
+        let Some(name) = storage_of(conn, &source.harness, &source.session)? else {
+            return Ok(None);
+        };
+        if !mapped(conn, name.id(), source.start, source.end)? {
             return Ok(None);
         }
         let mut statement = conn.prepare_cached(
@@ -84,7 +89,7 @@ fn source(conn: &Connection, id: i64) -> rusqlite::Result<Option<Source>> {
                AND fts.role IN ('user', 'assistant') ORDER BY map.message_ordinal ASC",
         )?;
         source.rows = statement
-            .query_map(params![source.session, source.start, source.end], |row| {
+            .query_map(params![name.id(), source.start, source.end], |row| {
                 Ok(FtsRow {
                     ordinal: row.get(0)?,
                     role: row.get(1)?,
@@ -96,7 +101,7 @@ fn source(conn: &Connection, id: i64) -> rusqlite::Result<Option<Source>> {
     Ok(source)
 }
 
-fn mapped(conn: &Connection, session: &str, start: i64, end: i64) -> rusqlite::Result<bool> {
+fn mapped(conn: &Connection, stored: &StorageId, start: i64, end: i64) -> rusqlite::Result<bool> {
     if end < start {
         return Ok(true);
     }
@@ -115,7 +120,7 @@ fn mapped(conn: &Connection, session: &str, start: i64, end: i64) -> rusqlite::R
          FROM message_history_source source LEFT JOIN message_fts_rowid_map map
            ON map.session_id = source.session_id AND map.message_ordinal = source.message_ordinal
          WHERE source.session_id = ?2 AND source.message_ordinal BETWEEN ?3 AND ?4",
-        params![empty_hash, session, start, end], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        params![empty_hash, stored, start, end], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
     Ok(count == end - start + 1 && expected == mapped)
 }

@@ -116,6 +116,20 @@ pub fn rollback_context_120(path: &Path) -> Result<(), String> {
     tx.commit().map_err(|error| error.to_string())
 }
 
+/// [`check_rollback_context_120`] for a store of the current schema, asked
+/// of a copy taken back to 120 first.
+#[cfg(test)]
+pub(crate) fn check_rollback_on_a_copy(path: &Path) -> Result<(), String> {
+    let dir = tempfile::tempdir().unwrap();
+    let copy = dir.path().join("mc.db");
+    Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .unwrap()
+        .execute("VACUUM INTO ?1", [copy.to_str().unwrap()])
+        .unwrap();
+    super::storage_names_121::rollback_context_121(&copy)?;
+    check_rollback_context_120(&copy)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -140,6 +154,7 @@ mod tests {
                 VALUES ('digest','pj-test',1234,'[]','issuer');",
         )).unwrap();
         drop(db);
+        crate::context_db::rollback_context_121(&path).unwrap();
         for rollback in [check_rollback_context_120, rollback_context_120] {
             let reason = rollback(&path).unwrap_err();
             assert!(
@@ -158,6 +173,7 @@ mod tests {
         })
         .unwrap();
         drop(db);
+        crate::context_db::rollback_context_121(&path).unwrap();
         check_rollback_context_120(&path).unwrap();
         rollback_context_120(&path).unwrap();
         crate::context_db::check_rollback_context_119(&path).unwrap();
@@ -193,16 +209,41 @@ mod tests {
         ).unwrap();
         drop(conn);
 
-        let db = ContextDb::open(&path).unwrap();
-        db.with_connection(|conn| {
-            assert_eq!(crate::context_db::live_schema_version(conn).unwrap(), VERSION);
-            assert_eq!(schema(conn), schema(&ContextDb::fresh_in_memory()));
+        let mut conn = crate::sqlite_checkpoint::open_context(&path, OpenFlags::default()).unwrap();
+        upgrade_through(&mut conn, 119, VERSION as u32).unwrap();
+        let mut fresh = crate::sqlite_checkpoint::open_context(
+            &dir.path().join("fresh.db"),
+            OpenFlags::default(),
+        )
+        .unwrap();
+        fresh
+            .execute_batch(&FRESH_SCHEMA.replace(":applied_at", "0"))
+            .unwrap();
+        upgrade_through(&mut fresh, i64::from(PLUGIN_SCHEMA_VERSION), VERSION as u32).unwrap();
+        {
+            assert_eq!(
+                crate::context_db::live_schema_version(&conn).unwrap(),
+                VERSION
+            );
+            assert_eq!(schema(&conn), schema(&fresh));
             let rows = conn.prepare(
                 "SELECT review_digest, expires_at_ms, groups_json IS NULL FROM project_removal_reviews ORDER BY review_digest",
             ).unwrap().query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, bool>(2)?)))
                 .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
-            assert_eq!(rows, [("note".into(), 1234, true), ("old-local".into(), 1234, true), ("old-shared".into(), 1234, true)]);
-            assert_eq!(conn.query_row("SELECT stream_seq FROM replica_state", [], |row| row.get::<_, i64>(0)).unwrap(), 123);
-        });
+            assert_eq!(
+                rows,
+                [
+                    ("note".into(), 1234, true),
+                    ("old-local".into(), 1234, true),
+                    ("old-shared".into(), 1234, true)
+                ]
+            );
+            assert_eq!(
+                conn.query_row("SELECT stream_seq FROM replica_state", [], |row| row
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                123
+            );
+        }
     }
 }

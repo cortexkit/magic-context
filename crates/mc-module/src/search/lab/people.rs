@@ -4,6 +4,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 
 use super::{messages, show, text, History};
+use crate::storage_name::StorageId;
 
 // MATCH makes FTS5 walk the user-role postings instead of scanning all history.
 // Keep exact equality because the tokenizer can also match roles such as `users`.
@@ -46,13 +47,15 @@ impl PersonSnapshot {
                 PRIMARY KEY(session_id, message_ordinal, fts_rowid));
             CREATE TABLE message_history_index (session_id TEXT PRIMARY KEY, last_indexed_ordinal INTEGER);").map_err(show)?;
         let tx = index.transaction().map_err(show)?;
+        // The projection keeps each row's stored id, so one storage name
+        // finds a chat's messages here and in the store it was taken from.
         let sessions: Vec<_> = history
             .sessions
             .iter()
             .filter(|s| !s.ambiguous)
-            .map(|s| s.id.as_str())
+            .filter_map(|s| s.stored.as_ref())
             .collect();
-        for session in &sessions {
+        for session in sessions.iter().map(|name| name.chat()) {
             let watermark = messages::watermark(source, session).map_err(show)?;
             tx.execute(
                 "INSERT INTO message_history_index VALUES (?1, ?2)",
@@ -64,7 +67,13 @@ impl PersonSnapshot {
         let mut bytes = 0;
         if !sessions.is_empty() {
             let mut statement = source.prepare(PERSON_ROWS_SQL).map_err(show)?;
-            let selected = serde_json::to_string(&sessions).expect("session IDs serialize");
+            let selected = serde_json::to_string(
+                &sessions
+                    .iter()
+                    .map(|name| name.session())
+                    .collect::<Vec<_>>(),
+            )
+            .expect("session IDs serialize");
             let mut source_rows = statement.query([selected]).map_err(show)?;
             let mut insert = tx.prepare("INSERT INTO message_history_fts(rowid, session_id, message_ordinal, message_id, role, content)
                 VALUES (?1, ?2, ?3, ?4, 'user', ?5)").map_err(show)?;
@@ -149,7 +158,7 @@ mod tests;
 
 pub(super) fn message(
     conn: &Connection,
-    session: &str,
+    stored: &StorageId,
     number: i64,
 ) -> Result<Option<(String, Option<i64>)>, String> {
     let mapped: Option<(String, String, Option<i64>)> = conn
@@ -158,7 +167,7 @@ pub(super) fn message(
            JOIN message_history_fts AS f ON f.rowid=m.fts_rowid
            WHERE m.session_id=?1 AND m.message_ordinal=?2
              AND f.session_id=?1 AND CAST(f.message_ordinal AS INTEGER)=?2",
-            params![session, number],
+            params![stored, number],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()
@@ -174,7 +183,7 @@ pub(super) fn message(
         WHERE f.session_id=?1 AND CAST(f.message_ordinal AS INTEGER)=?2 AND f.role='user' LIMIT 2",
         )
         .map_err(show)?;
-    let mut rows = statement.query(params![session, number]).map_err(show)?;
+    let mut rows = statement.query(params![stored, number]).map_err(show)?;
     let Some(row) = rows.next().map_err(show)? else {
         return Ok(None);
     };

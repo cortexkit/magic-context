@@ -972,7 +972,7 @@ async fn omp_offset_import_is_searchable_once_per_message_after_setup() {
     let db = f.db();
     let hits = messages::search(
         &db,
-        "target",
+        &mc_module::storage_name::StorageName::own("oh-my-pi", "target"),
         &Query {
             text: "zirconium",
             limit: 10,

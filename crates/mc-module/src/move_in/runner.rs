@@ -1,13 +1,16 @@
-//! A runner move keeps the source's durable view available for rollback, but
-//! reuses none of its cached edits: destination part identities are different.
+//! Runner moves keep the source's durable state for rollback. A closed list
+//! also names the destination counterparts of the source's applied edits.
 
 use super::*;
 use crate::move_batches::{self, Plan};
 use crate::move_renumber::Numbering;
+use crate::storage_name::{StorageId, StorageName};
 use serde_json::{json, Value};
 use std::cell::RefCell;
 
+mod closed_plan;
 mod snapshot;
+use super::list::Sealed;
 
 #[cfg(test)]
 type MoveHook = Box<dyn FnOnce()>;
@@ -51,6 +54,7 @@ enum Prepared {
 
 struct RunnerMove<'a> {
     request: &'a MoveRequest,
+    sealed: Option<&'a Sealed>,
     source_runner: Option<&'a str>,
     source: &'a str,
     session_id: &'a str,
@@ -66,6 +70,7 @@ impl<'a> RunnerMove<'a> {
         let session_id = request.source_session.as_deref().unwrap_or(&target.session);
         Self {
             request,
+            sealed: None,
             source_runner,
             source,
             session_id,
@@ -73,6 +78,50 @@ impl<'a> RunnerMove<'a> {
             from_fence: fence_key(source, session_id),
             to_fence: fence_key(&target.harness, &target.session),
         }
+    }
+
+    fn with_closed(mut self, sealed: Option<&'a Sealed>) -> Self {
+        self.sealed = sealed;
+        self
+    }
+
+    /// Whose saved state the chat has at the source. Offline the name must
+    /// identify one runner; a choice between two would be a guess.
+    fn source_state(&self, store: &Store) -> Result<Option<SessionRef>, String> {
+        let runner = match self.source_runner {
+            Some(runner) => runner.to_owned(),
+            None => {
+                let mut holders = store
+                    .session_holders(self.session_id)?
+                    .into_iter()
+                    .filter(|(_, harness)| harness == self.source);
+                match (holders.next(), holders.next()) {
+                    (Some((runner, _)), None) => runner,
+                    _ => return Ok(None),
+                }
+            }
+        };
+        Ok(Some(SessionRef::new(runner, self.source, self.session_id)))
+    }
+
+    /// The project the first view renders its memories and docs for. A move
+    /// doesn't change it, so a list that names none means the source chat's.
+    fn project(&self, store: &Store) -> Result<Option<Project>, String> {
+        if self.request.project.is_some() {
+            return Ok(self.request.project.clone());
+        }
+        Ok(self
+            .source_state(store)?
+            .and_then(|key| store.load(&key))
+            .and_then(|state| state.setup_scope)
+            .and_then(|scope| scope.project))
+    }
+
+    fn checksum(&self, messages: &[crate::move_renumber::HostMessage]) -> String {
+        self.sealed.map_or_else(
+            || Numbering::runner_checksum(messages),
+            |sealed| sealed.checksum.clone(),
+        )
     }
 
     fn check_entry(&self, conn: &Connection, path: &std::path::Path) -> Result<(), String> {
@@ -213,7 +262,7 @@ impl<'a> RunnerMove<'a> {
             .request
             .messages
             .as_deref()
-            .map(Numbering::runner_checksum)
+            .map(|messages| self.checksum(messages))
             .ok_or_else(refused)?;
         let progress = move_batches::record(conn, &self.progress_key)?.ok_or_else(refused)?;
         if progress["state"] != "done"
@@ -277,7 +326,7 @@ impl<'a> RunnerMove<'a> {
     ) -> Result<Value, String> {
         let record = move_batches::record(conn, &self.progress_key)?
             .ok_or("move_progress_invalid: a moving chat has no executable plan")?;
-        if record["checksum"] != Numbering::runner_checksum(messages)
+        if record["checksum"] != self.checksum(messages)
             || record["target"] != json!(self.request.session)
         {
             return Err("renumber_conflict: source runner already has a move with a different transcript or destination".into());
@@ -291,8 +340,9 @@ impl<'a> RunnerMove<'a> {
             return Ok(());
         }
         let messages = self.request.messages.as_deref().unwrap_or_default();
+        let border = self.sealed.map_or(0, |sealed| sealed.closed.border.ordinal);
         let unchanged = messages.iter().enumerate().all(|(i, row)| {
-            let entry = Some(i as u64 + 1);
+            let entry = Some(border + i as u64 + 1);
             row.entry == entry
                 && row.source_entry == Some(entry)
                 && !row.added
@@ -307,18 +357,24 @@ impl<'a> RunnerMove<'a> {
         let mut statement = conn
             .prepare(
                 "SELECT message_ordinal,message_id FROM message_history_source
-             WHERE session_id=?1 AND harness=?2 AND message_ordinal BETWEEN 1 AND ?3",
+             WHERE session_id=?1 AND harness=?2 AND message_ordinal>?4 AND message_ordinal<=?3",
             )
             .map_err(|error| error.to_string())?;
         let stored = statement
             .query_map(
-                params![self.session_id, self.source, messages.len() as i64],
+                params![
+                    self.session_id,
+                    self.source,
+                    crate::store::bind_unsigned(border.saturating_add(messages.len() as u64))
+                        .map_err(|error| error.to_string())?,
+                    crate::store::bind_unsigned(border).map_err(|error| error.to_string())?
+                ],
                 |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
             )
             .map_err(|error| error.to_string())?;
         for row in stored {
             let (ordinal, mid) = row.map_err(|error| error.to_string())?;
-            if messages[ordinal as usize - 1].mid != mid {
+            if messages[ordinal as usize - border as usize - 1].mid != mid {
                 return Err(format!("session_id_kept: stored message id differs at position {ordinal}; use a new session id"));
             }
         }
@@ -336,6 +392,7 @@ impl<'a> RunnerMove<'a> {
         }
         let Self {
             request,
+            sealed,
             source_runner,
             source,
             session_id,
@@ -362,11 +419,21 @@ impl<'a> RunnerMove<'a> {
             .ok_or_else(|| format!("unknown preset `{}`", request.preset))?;
         let old_progress =
             move_batches::record(conn, progress_key)?.filter(|record| record["state"] != "staging");
+        let closed_source = sealed
+            .map(|sealed| self.check_closed(conn, store, sealed))
+            .transpose()?;
         if old_progress.is_none() {
             self.check_shared_search_key(conn)?;
         }
-        let numbering =
-            Numbering::runner_for_move(messages, &request.newest, request.changes_name())?;
+        let numbering = match sealed {
+            Some(sealed) => Numbering::runner_closed(
+                messages,
+                &request.newest,
+                &sealed.closed.border,
+                &sealed.checksum,
+            )?,
+            None => Numbering::runner_for_move(messages, &request.newest, request.changes_name())?,
+        };
         if numbering.translates_ids() && !request.changes_name() {
             return Err("translated_move_requires_new_session: source and destination harness/session keys must differ".into());
         }
@@ -376,7 +443,9 @@ impl<'a> RunnerMove<'a> {
             to_fence,
             source,
             session_id,
-            &target.runner,
+            closed_source
+                .as_ref()
+                .map_or(target.runner.as_str(), |source| source.runner.as_str()),
         )?;
         check_incoming_moves(
             conn,
@@ -416,8 +485,18 @@ impl<'a> RunnerMove<'a> {
             "SELECT end_message FROM compartments WHERE session_id=?1 AND harness=?2 ORDER BY sequence DESC LIMIT 1",
             params![session_id, source], |row| row.get(0),
         ).optional().map_err(|e| e.to_string())?;
-        let cut = last.and_then(|end| numbering.runner_cut(end));
-        let source_cut = if numbering.translates_ids() {
+        let cut = match sealed.zip(closed_source.as_ref()) {
+            Some((sealed, state)) => Some(closed_plan::first_cut(
+                conn,
+                (source, session_id),
+                &sealed.closed,
+                state.cut,
+            )?),
+            None => last.and_then(|end| numbering.runner_cut(end)),
+        };
+        let source_cut = if let Some(state) = &closed_source {
+            Some(state.cut)
+        } else if numbering.translates_ids() {
             store
                 .move_source_cut(*source_runner, source, session_id)
                 .map_err(|error| format!("state_read_failed: {error}"))?
@@ -452,6 +531,8 @@ impl<'a> RunnerMove<'a> {
                 &numbering,
                 &record,
                 &plan.moved_times(),
+                closed_source.map(|source| source.queued),
+                self.project(store)?,
             )
         })
         .transpose()?
@@ -465,9 +546,11 @@ pub(super) fn inspect(
     store: &Store,
     request: &MoveRequest,
     source_runner: Option<&str>,
+    sealed: Option<&Sealed>,
+    config: &Config,
 ) -> crate::move_renumber::RunnerMoveObstacles {
     let report = RefCell::new(crate::move_renumber::RunnerMoveObstacles::default());
-    let movement = RunnerMove::new(request, source_runner);
+    let movement = RunnerMove::new(request, source_runner).with_closed(sealed);
     let prepared = db.with_connection(|conn| {
         if request.changes_name() {
             movement.check_entry(conn, &db.path)?;
@@ -490,15 +573,20 @@ pub(super) fn inspect(
             report.consolidated_blocks = record["consolidated_blocks"].as_u64().unwrap_or(0);
             if let Some(preview) = preview {
                 let rendered = ContextDb::open_for_move(&db.path).and_then(|reader| {
-                    preview.render(
-                        Arc::new(reader),
-                        &crate::pass::Settings::default().into(),
-                        request,
-                        &record,
-                    )
+                    preview.render(Arc::new(reader), config, request, &record, sealed)
                 });
-                if let Err(error) = rendered {
-                    report.record("history_head_unavailable", 1, error);
+                match rendered {
+                    Ok(prepared) => report.closed = prepared.reply.closed,
+                    Err(error) => {
+                        let code = if sealed.is_some() {
+                            error
+                                .split_once(':')
+                                .map_or("first_view_invalid", |(code, _)| code)
+                        } else {
+                            "history_head_unavailable"
+                        };
+                        report.record(code, 1, error.clone());
+                    }
                 }
             }
         }
@@ -507,8 +595,22 @@ pub(super) fn inspect(
             report.unmapped_search_rows = record["unmapped_search_rows"].as_u64().unwrap_or(0);
             report.fallback_ranges = record["fallback_ranges"].as_u64().unwrap_or(0);
             report.consolidated_blocks = record["consolidated_blocks"].as_u64().unwrap_or(0);
+            if sealed.is_some() {
+                let saved = db.with_connection(|conn| {
+                    let marker = movement
+                        .moving(conn)?
+                        .ok_or("move_progress_invalid: expected a prepared view")?;
+                    serde_json::from_value::<Moved>(marker["prepared"]["reply"].clone())
+                        .map(|reply| reply.closed)
+                        .map_err(|error| format!("move_progress_invalid: saved reply: {error}"))
+                });
+                match saved {
+                    Ok(stats) => report.closed = stats,
+                    Err(error) => report.record("move_progress_invalid", 1, error),
+                }
+            }
         }
-        Ok(Prepared::Reply(_)) => {}
+        Ok(Prepared::Reply(reply)) => report.closed = reply.closed,
         Err(error) => {
             let code = error
                 .split_once(':')
@@ -526,8 +628,19 @@ pub(super) fn move_in(
     request: &MoveRequest,
     source_runner: Option<&str>,
 ) -> Result<Moved, String> {
+    move_in_list(db, store, config, request, source_runner, None)
+}
+
+pub(super) fn move_in_list(
+    db: ContextDb,
+    store: &Store,
+    config: &Config,
+    request: &MoveRequest,
+    source_runner: Option<&str>,
+    sealed: Option<&Sealed>,
+) -> Result<Moved, String> {
     let db = Arc::new(db);
-    let movement = RunnerMove::new(request, source_runner);
+    let movement = RunnerMove::new(request, source_runner).with_closed(sealed);
     let result = run(&db, store, config, &movement);
     result.map_err(|error| {
         // The status in the database, not whether the caller got past a
@@ -536,13 +649,26 @@ pub(super) fn move_in(
             db.with_connection(|conn| {
                 let active = movement.moving(conn).ok().flatten().is_some();
                 active && move_batches::record(conn,&movement.progress_key).ok().flatten()
-                    .is_some_and(|record| record["checksum"] == Numbering::runner_checksum(messages))
+                    .is_some_and(|record| record["checksum"] == movement.checksum(messages))
             })
         });
         if started {
             format!("{MOVE_INCOMPLETE} The chat is held. Rerun the same move request to finish it. {error}")
         } else { error }
     })
+}
+
+pub(crate) fn validate_closed_start(
+    conn: &Connection,
+    store: &Store,
+    list: &MoveList,
+    source_runner: &str,
+) -> Result<(), String> {
+    let movement = RunnerMove::new(list, Some(source_runner));
+    if let Some(sealed) = list.sealed() {
+        movement.check_closed(conn, store, sealed)?;
+    }
+    Ok(())
 }
 
 fn run(
@@ -564,11 +690,14 @@ fn run(
         if let Some(reply) = movement.finished_reply(conn, store)? {
             return Ok::<_, String>((Prepared::Reply(reply), None));
         }
-        for key in abandoned_stages(
+        let stages = abandoned_stages(
             conn,
             [(source, session_id), (&target.harness, &target.session)],
-        )? {
-            move_batches::discard_staging(conn, &key, None)?;
+        )?;
+        if movement.sealed.is_none() {
+            for key in &stages {
+                move_batches::discard_staging(conn, key, None)?;
+            }
         }
         let tx = conn.transaction().map_err(|error| error.to_string())?;
         let prepared = movement.prepare(&tx, store, None)?;
@@ -581,6 +710,12 @@ fn run(
         } else {
             None
         };
+        drop(tx);
+        if movement.sealed.is_some() {
+            for key in &stages {
+                move_batches::discard_staging(conn, key, None)?;
+            }
+        }
         Ok((prepared, stamp))
     })?;
     let (progress, previous_move, prepared_view) = match prepared {
@@ -633,7 +768,7 @@ fn run(
             (record, previous, view)
         }
         Prepared::Start(plan, record, previous, Some(preview)) => {
-            let view = preview.render(Arc::clone(db), config, request, &record)?;
+            let view = preview.render(Arc::clone(db), config, request, &record, movement.sealed)?;
             let stamp = fingerprint.expect("a prepared guarded move has a source fingerprint");
             let mut marker = json!({"version":3,"state":"moving","source_runner_entries":true,
                 "runner":target.runner,"harness":target.harness,"session":target.session,
@@ -658,7 +793,14 @@ fn run(
                 }
                 movement.check_shared_search_key(tx)?;
                 stamp.revalidate(tx,(source,session_id))?;
-                if check_fences(tx,from_fence,to_fence,source,session_id,&target.runner)? != previous {
+                let runner = if movement.sealed.is_some() {
+                    // Incoming ownership belongs to the source runner, not
+                    // the runner receiving the chat in this move.
+                    movement.source_runner.or_else(|| previous.as_ref().and_then(|fence| fence["runner"].as_str())).unwrap_or(&target.runner)
+                } else {
+                    &target.runner
+                };
+                if check_fences(tx,from_fence,to_fence,source,session_id,runner)? != previous {
                     return Err("move_source_changed: the source fence changed while the move plan was staged".into());
                 }
                 check_destination(tx,(source,session_id),(&target.harness,&target.session),true,Some(&stamp))?;
@@ -695,7 +837,13 @@ fn run(
                 mut session,
                 settings,
                 cut,
-            } = snapshot::SessionInputs::new(Arc::clone(db), config, request, &progress)?;
+            } = snapshot::SessionInputs::new(
+                Arc::clone(db),
+                config,
+                request,
+                &progress,
+                movement.project(store)?,
+            )?;
             session.load_summaries();
             let view = session.first_view_after_move(
                 &settings,
@@ -711,6 +859,7 @@ fn run(
                     consolidated_blocks: progress["consolidated_blocks"].as_u64().unwrap_or(0),
                     late_source_rows: Default::default(),
                     source_advanced: false,
+                    closed: None,
                 },
                 durable: session.durable(),
                 moved_at: request.now,
@@ -765,6 +914,10 @@ fn run(
     });
     if let Some(hidden) = progress["hidden_unsummarized"].as_u64() {
         fence["hidden_unsummarized"] = hidden.into();
+    }
+    if let Some(sealed) = movement.sealed {
+        let border = &sealed.closed.border;
+        fence["move_floor"] = json!({"ordinal": border.ordinal, "mid": border.mid});
     }
     if let Some(previous_move) = previous_move {
         fence["previous_move"] = previous_move;
@@ -834,8 +987,10 @@ fn run(
                 super::refuse_retired(tx, session_id)?;
             }
             let late = if guarded {
-                let mut late =
-                    snapshot::clean_late_source(tx, (source, session_id), target, request)?;
+                let mut late = snapshot::clean_late_source(
+                    tx, (source, session_id), target, request,
+                    movement.sealed.map_or(0, |sealed| sealed.closed.border.ordinal as i64),
+                )?;
                 let current = move_batches::record(tx, &movement.progress_key)?;
                 late.record_search_advance(
                     current
@@ -993,15 +1148,30 @@ fn check_destination(
         }
     }
     for (table, column, harness) in tables(conn)? {
-        // Planning checks physical FTS rows. This later recheck holds the
-        // writer lock, so it checks their indexed map instead.
-        if stamp.is_some() && table == "message_history_fts" {
-            continue;
-        }
         // A harness-only move leaves harnessless rows under their current
         // session id. It likewise must not treat its own harness row as a
         // collision just because a unique index shares the session id.
         if !harness && source.1 == target.1 {
+            continue;
+        }
+        if table == "message_history_fts" {
+            // Planning sees legacy rows too. New rows must have map entries,
+            // except while a move or import owns its destination. Check
+            // those reservations and the map without reading FTS at activation.
+            let occupied = if stamp.is_some() {
+                crate::import::search_import_claims_destination(conn, target.0, target.1)
+                    .map_err(|error| error.to_string())?
+                    || unfinished_search_plan_owns(conn, target)?
+            } else {
+                move_batches::message_rows_exist(conn, &StorageId::own(target.1))
+                    .map_err(|error| error.to_string())?
+            };
+            if occupied {
+                return Err(format!(
+                    "target_exists: {table} already holds rows under {}/{}",
+                    target.0, target.1
+                ));
+            }
             continue;
         }
         let scope = destination_scope(
@@ -1025,6 +1195,56 @@ fn check_destination(
         }
     }
     Ok(())
+}
+
+// The retire index groups plan names by the bare chat id. A plan with a
+// known harness only reserves its own name. Full-text rows have no harness.
+fn unfinished_search_plan_owns(conn: &Connection, target: (&str, &str)) -> Result<bool, String> {
+    let plans =
+        crate::retire::rows::unfinished_plans(conn, target.1).map_err(|error| error.to_string())?;
+    for key in plans {
+        if let Some(raw) = key.strip_prefix(crate::agent_data::install::KEY_PREFIX) {
+            if let Ok([_, harness, session]) = serde_json::from_str::<[String; 3]>(raw) {
+                if (harness.as_str(), session.as_str()) != target {
+                    continue;
+                }
+            }
+        } else if let Some(source) = key
+            .strip_prefix(PROGRESS_PREFIX)
+            .and_then(|raw| raw.split_once(':'))
+        {
+            if source != target {
+                if let Some(plan) = move_batches::record(conn, &key)? {
+                    let name = &plan["target"];
+                    if let (Some(harness), Some(session)) =
+                        (name["harness"].as_str(), name["session"].as_str())
+                    {
+                        if (harness, session) != target {
+                            continue;
+                        }
+                    }
+                }
+            }
+        } else if let Some(name) = key
+            .strip_prefix(crate::move_renumber::PROGRESS_PREFIX)
+            .and_then(|raw| raw.split_once(':'))
+        {
+            if name != target {
+                continue;
+            }
+        } else if key == crate::move_in::rekey_progress_key(target.1) {
+            if let Some(plan) = move_batches::record(conn, &key)? {
+                if let (Some(from), Some(to)) = (plan["from"].as_str(), plan["to"].as_str()) {
+                    if target.0 != from && target.0 != to {
+                        continue;
+                    }
+                }
+            }
+        }
+        // A plan with no readable name remains a conservative bare-id hold.
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 fn plan_rekey(
@@ -1112,7 +1332,13 @@ fn plan_rekey(
             )?;
             continue;
         }
-        let rows: Vec<i64> = if harness {
+        let rows: Vec<i64> = if table == "message_history_fts" {
+            move_batches::message_rows(conn, &StorageId::own(source))
+                .map_err(|error| error.to_string())?
+                .into_iter()
+                .map(|(rowid, _)| rowid)
+                .collect()
+        } else if harness {
             move_batches::harness_rows(conn, &table, source)?
                 .into_iter()
                 .filter_map(|(id, h)| (h == from).then_some(id))
@@ -1415,7 +1641,7 @@ fn verify_source(
         }
     }
     let found: u64 = if translated {
-        move_batches::search_source_rows(conn, to, target)
+        move_batches::search_source_rows(conn, &StorageName::own(to, target))
             .map_err(|e| e.to_string())?
             .len() as u64
     } else {
@@ -1437,7 +1663,9 @@ fn verify_source(
     } else {
         move_batches::message_rows_with_positions
     };
-    let found = rows(conn, target).map_err(|e| e.to_string())?.len() as u64;
+    let found = rows(conn, &StorageId::own(target))
+        .map_err(|e| e.to_string())?
+        .len() as u64;
     if progress["search_rows"]
         .as_u64()
         .is_some_and(|expected| expected != found)
@@ -1455,6 +1683,11 @@ fn source_row_count(
     from: &str,
     source: &str,
 ) -> Result<usize, String> {
+    if table == "message_history_fts" {
+        return move_batches::message_rows(conn, &StorageId::own(source))
+            .map(|rows| rows.len())
+            .map_err(|error| error.to_string());
+    }
     let filter = if harness {
         format!("{column}=?1 AND harness=?2")
     } else {
@@ -1469,6 +1702,19 @@ fn source_row_count(
         |row| crate::store::read_unsigned(row, 0),
     )
     .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+#[test]
+fn runner_move_final_verification_reads_search_rows_by_rowid() {
+    let mut conn = ContextDb::fresh_in_memory();
+    conn.execute_batch("INSERT INTO message_history_fts(rowid,session_id,message_id,message_ordinal,role,content)
+        VALUES(11,'destination','m1',1,'user','message');
+        INSERT INTO message_fts_rowid_map(session_id,message_ordinal,fts_rowid) VALUES('destination',1,11);").unwrap();
+    let progress = json!({"search_rows":1,"source_rows":0});
+    crate::search::messages::row_map_tests::assert_fts_seeks(&mut conn, true, |conn| {
+        verify_source(conn, "pi", "source", "mock", "destination", &progress, true).unwrap();
+    });
 }
 
 fn check_fences(
@@ -1588,6 +1834,7 @@ pub(super) fn render_rekeyed_for_test(
         &crate::pass::Settings::default().into(),
         request,
         progress,
+        request.project.clone(),
     )?;
     session.load_summaries();
     let view = session
@@ -1602,5 +1849,6 @@ pub(super) fn render_rekeyed_for_test(
         consolidated_blocks: progress["consolidated_blocks"].as_u64().unwrap_or(0),
         late_source_rows: Default::default(),
         source_advanced: false,
+        closed: None,
     })
 }

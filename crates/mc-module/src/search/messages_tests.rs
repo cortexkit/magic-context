@@ -74,7 +74,7 @@ fn a_legacy_index_hit_needs_a_match_outside_the_appended_hint() {
     let find = |text| {
         search(
             &conn,
-            "legacy",
+            &StorageName::own("mock", "legacy"),
             &Query {
                 text,
                 limit: 10,
@@ -91,7 +91,7 @@ fn a_legacy_index_hit_needs_a_match_outside_the_appended_hint() {
     assert_eq!(
         count_live_matches(
             &conn,
-            "legacy",
+            &StorageId::own("legacy"),
             "privateaardvark",
             0,
             None,
@@ -152,7 +152,7 @@ fn person_facing_new_message_is_searchable_under_the_assistant_role() {
     let find = |text| {
         search(
             &conn,
-            "spoken",
+            &StorageName::own("mock", "spoken"),
             &Query {
                 text,
                 limit: 10,
@@ -299,7 +299,14 @@ fn reach_follows_the_rowid_map_coverage() {
     coverage.for_snapshot(0);
     let reached: Vec<Reach> = SESSIONS
         .iter()
-        .map(|session| reach(&conn, &mut coverage, session, None))
+        .map(|session| {
+            reach(
+                &conn,
+                &mut coverage,
+                &StorageName::own("mock", session),
+                None,
+            )
+        })
         .collect();
     // A session with rows the map lacks is screened by those rows' rowids
     // besides its mapped ones: here, every one of them, in order.
@@ -334,8 +341,24 @@ fn reach_follows_the_rowid_map_coverage() {
     assert_eq!(coverage.scans(), 1);
     // A dated read joins the map anyway, so it is always screened.
     let dates = Some(DateRange { from: 0, to: 1 });
-    assert_eq!(reach(&conn, &mut coverage, "legacy", dates), Reach::Mapped);
-    assert_eq!(reach(&conn, &mut coverage, "fresh", dates), Reach::Nothing);
+    assert_eq!(
+        reach(
+            &conn,
+            &mut coverage,
+            &StorageName::own("mock", "legacy"),
+            dates
+        ),
+        Reach::Mapped
+    );
+    assert_eq!(
+        reach(
+            &conn,
+            &mut coverage,
+            &StorageName::own("mock", "fresh"),
+            dates
+        ),
+        Reach::Nothing
+    );
     conn.execute_batch("COMMIT").unwrap();
 }
 
@@ -349,7 +372,12 @@ fn screened_and_unscreened_reads_find_the_same_messages_in_every_session() {
         for query in QUERIES {
             let probes = super::super::text::literal_probes(query);
             for (cutoff, visible, dates) in filters() {
-                let reach = reach(&conn, &mut coverage, session, dates);
+                let reach = reach(
+                    &conn,
+                    &mut coverage,
+                    &StorageName::own("mock", session),
+                    dates,
+                );
                 let wanted = Query {
                     text: query,
                     limit: 30,
@@ -358,11 +386,18 @@ fn screened_and_unscreened_reads_find_the_same_messages_in_every_session() {
                     visible: visible.as_ref(),
                 };
                 for relaxed in [true, false] {
-                    let screened =
-                        search_at(&conn, session, &wanted, &[30, 75], cutoff, relaxed, &reach);
+                    let screened = search_at(
+                        &conn,
+                        &StorageName::own("mock", session),
+                        &wanted,
+                        &[30, 75],
+                        cutoff,
+                        relaxed,
+                        &reach,
+                    );
                     let unscreened = search_at(
                         &conn,
-                        session,
+                        &StorageName::own("mock", session),
                         &wanted,
                         &[30, 75],
                         cutoff,
@@ -378,7 +413,7 @@ fn screened_and_unscreened_reads_find_the_same_messages_in_every_session() {
                 assert_eq!(
                     count_live_matches(
                         &conn,
-                        session,
+                        &StorageId::own(session),
                         query,
                         cutoff,
                         dates,
@@ -387,7 +422,7 @@ fn screened_and_unscreened_reads_find_the_same_messages_in_every_session() {
                     ),
                     count_live_matches(
                         &conn,
-                        session,
+                        &StorageId::own(session),
                         query,
                         cutoff,
                         dates,
@@ -412,7 +447,12 @@ fn one_read_at_two_depths_equals_two_searches() {
         for query in QUERIES {
             let probes = super::super::text::literal_probes(query);
             for (cutoff, visible, dates) in filters() {
-                let reach = reach(&conn, &mut coverage, session, dates);
+                let reach = reach(
+                    &conn,
+                    &mut coverage,
+                    &StorageName::own("mock", session),
+                    dates,
+                );
                 let wanted = |limit| Query {
                     text: query,
                     limit,
@@ -423,7 +463,7 @@ fn one_read_at_two_depths_equals_two_searches() {
                 for (shallow, deep) in [(30, 75), (12, 75), (75, 30)] {
                     let both = search_at(
                         &conn,
-                        session,
+                        &StorageName::own("mock", session),
                         &wanted(shallow),
                         &[shallow, deep],
                         cutoff,
@@ -433,8 +473,8 @@ fn one_read_at_two_depths_equals_two_searches() {
                     assert_eq!(
                         both,
                         [
-                            search(&conn, session, &wanted(shallow), cutoff, true, &reach),
-                            search(&conn, session, &wanted(deep), cutoff, true, &reach),
+                            search(&conn, &StorageName::own("mock", session), &wanted(shallow), cutoff, true, &reach),
+                            search(&conn, &StorageName::own("mock", session), &wanted(deep), cutoff, true, &reach),
                         ],
                         "{session} {query:?} {shallow}/{deep} cutoff {cutoff} {visible:?} {dates:?}"
                     );
@@ -505,7 +545,7 @@ fn ranked_refill_loads_each_stored_match_once() {
         );
     }
     let within = Within {
-        session: "legacy",
+        id: &StorageId::own("legacy"),
         cutoff: 100,
         dates: None,
         visible: None,
@@ -546,12 +586,25 @@ fn a_partly_mapped_session_loads_only_its_own_stored_rows() {
             "{session}: {own} of {everywhere}"
         );
         conn.execute_batch("BEGIN").unwrap();
-        let reach = reach(&conn, &mut Coverage::default(), session, None);
+        let reach = reach(
+            &conn,
+            &mut Coverage::default(),
+            &StorageName::own("mock", session),
+            None,
+        );
         // The two counts of `count_live_matches` each load every match they
         // test for its session once.
         let loads = |conn: &mut Connection, reach: &Reach| {
             row_loads_during(conn, |conn| {
-                count_live_matches(conn, session, "alpha", 20, None, None, reach);
+                count_live_matches(
+                    conn,
+                    &StorageId::own(session),
+                    "alpha",
+                    20,
+                    None,
+                    None,
+                    reach,
+                );
             })
         };
         assert_eq!(loads(&mut conn, &reach), 2 * own, "{session} {reach:?}");
@@ -650,7 +703,7 @@ fn an_unrelated_memory_retrieval_commit_does_not_rescan_message_coverage() {
     });
     let ask = || {
         db.with_search_reader(|conn, coverage| {
-            assert!(coverage.complete(conn, "mapped"));
+            assert!(coverage.complete(conn, &StorageId::own("mapped")));
             coverage.scans()
         })
     };
@@ -674,7 +727,12 @@ fn paired_appends_keep_the_coverage_proof_and_match_a_fresh_search() {
     let store = Store::new();
     let db = &store._db;
     let ask = |session: &str| {
-        db.with_search_reader(|conn, coverage| (coverage.complete(conn, session), coverage.scans()))
+        db.with_search_reader(|conn, coverage| {
+            (
+                coverage.complete(conn, &StorageId::own(session)),
+                coverage.scans(),
+            )
+        })
     };
     assert_eq!(ask("neighbour"), (true, 1));
     assert_eq!(ask("partly"), (false, 1));
@@ -703,13 +761,21 @@ fn paired_appends_keep_the_coverage_proof_and_match_a_fresh_search() {
     .unwrap();
     assert_eq!(ask("neighbour"), (true, 1));
     db.with_search_reader(|conn, coverage| {
-        let cached = screened_reach(conn, coverage, "neighbour");
-        let fresh = screened_reach(conn, &mut Coverage::default(), "neighbour");
+        let cached = screened_reach(conn, coverage, &StorageId::own("neighbour"));
+        let fresh = screened_reach(conn, &mut Coverage::default(), &StorageId::own("neighbour"));
         let page = |reach| {
-            app_page_with_reach(conn, "neighbour", "alpha beta", None, 0, 51, reach)
-                .into_iter()
-                .map(|(hit, _)| hit)
-                .collect::<Vec<_>>()
+            app_page_with_reach(
+                conn,
+                &StorageId::own("neighbour"),
+                "alpha beta",
+                None,
+                0,
+                51,
+                reach,
+            )
+            .into_iter()
+            .map(|(hit, _)| hit)
+            .collect::<Vec<_>>()
         };
         assert_eq!(page(&cached), page(&fresh));
         assert!(page(&cached).iter().any(|hit| hit.number == 51));
@@ -794,7 +860,12 @@ fn an_unmapped_index_commit_invalidates_the_next_readers_coverage_proof() {
     let store = Store::new();
     let db = &store._db;
     let ask = |session: &str| {
-        db.with_search_reader(|conn, coverage| (coverage.complete(conn, session), coverage.scans()))
+        db.with_search_reader(|conn, coverage| {
+            (
+                coverage.complete(conn, &StorageId::own(session)),
+                coverage.scans(),
+            )
+        })
     };
     let mut writer =
         crate::sqlite_checkpoint::open_context(&store.path, Default::default()).unwrap();
@@ -805,15 +876,15 @@ fn an_unmapped_index_commit_invalidates_the_next_readers_coverage_proof() {
         let tx = writer.transaction().unwrap();
         write(&tx, "neighbour", 52, "alpha beta", false);
         db.message_index.commit(tx, true).unwrap();
-        assert!(coverage.complete(conn, "neighbour"));
+        assert!(coverage.complete(conn, &StorageId::own("neighbour")));
         assert_eq!(coverage.scans(), 1);
     });
     assert_eq!(ask("neighbour"), (false, 2));
     // A connection that can write proves again on every read.
     let mut own = Coverage::default();
     writer.execute_batch("BEGIN").unwrap();
-    assert!(own.complete(&writer, "mapped"));
-    assert!(own.complete(&writer, "mapped"));
+    assert!(own.complete(&writer, &StorageId::own("mapped")));
+    assert!(own.complete(&writer, &StorageId::own("mapped")));
     writer.execute_batch("COMMIT").unwrap();
     assert_eq!(own.scans(), 2);
 }

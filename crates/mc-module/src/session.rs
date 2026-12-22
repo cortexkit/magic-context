@@ -576,6 +576,16 @@ pub struct Unconfirmed {
     handed_over_ms: Option<i64>,
 }
 
+impl Unconfirmed {
+    pub(crate) fn move_prior_cut(&self) -> Option<u64> {
+        self.before.cut
+    }
+
+    pub(crate) fn move_unapplied_drops(&self) -> impl Iterator<Item = &lanes::PartKey> {
+        self.covered.iter().chain(&self.cut_covered)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct KeepWait {
     call_ordinal: u64,
@@ -1401,6 +1411,13 @@ mod app_projection;
 #[path = "move_floor.rs"]
 mod move_floor;
 pub use move_floor::MoveFloor;
+#[cfg(test)]
+pub(crate) fn test_move_floor_breach(
+    floor: &MoveFloor,
+    cut: Option<(&str, Option<u64>)>,
+) -> Option<String> {
+    move_floor::breach(floor, cut)
+}
 
 #[path = "signed_floor.rs"]
 mod signed_floor;

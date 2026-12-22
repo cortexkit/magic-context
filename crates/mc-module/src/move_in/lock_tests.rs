@@ -17,6 +17,9 @@ pub(crate) mod writer;
 #[path = "translated_tests.rs"]
 mod translated_tests;
 
+#[path = "closed_move_tests.rs"]
+mod closed_move_tests;
+
 #[path = "compat_tests.rs"]
 mod compat_tests;
 
@@ -482,10 +485,10 @@ fn fts_metadata_fast_path_and_public_fallback_preserve_search_and_integrity() {
             }
             let update = crate::move_batches::ordinal_update(conn).unwrap();
             assert_eq!(update.contains("_content"), !public);
-            let other_before = crate::search::messages::app_page(conn,"other-1","parser",0,500);
+            let other_before = crate::search::messages::app_page(conn,&crate::storage_name::StorageId::own("other-1"),"parser",0,500);
             renumber(conn,"opencode","moving",&numbering).unwrap();
             conn.execute("INSERT INTO message_history_fts(message_history_fts) VALUES('integrity-check')",[]).unwrap();
-            let hits = crate::search::messages::app_page(conn,"moving","parser",0,100);
+            let hits = crate::search::messages::app_page(conn,&crate::storage_name::StorageId::own("moving"),"parser",0,100);
             assert_eq!(hits.len(),65);
             for hit in hits {
                 let expected = hit.message_id.strip_prefix('m').unwrap().parse::<i64>().unwrap();
@@ -494,7 +497,7 @@ fn fts_metadata_fast_path_and_public_fallback_preserve_search_and_integrity() {
             let plain: Vec<i64> = conn.prepare("SELECT message_ordinal FROM message_history_fts WHERE message_history_fts MATCH 'parser' AND session_id='moving' ORDER BY CAST(message_ordinal AS INTEGER)").unwrap()
                 .query_map([],|r| r.get(0)).unwrap().collect::<Result<_,_>>().unwrap();
             assert_eq!(plain,(1..=65).collect::<Vec<_>>());
-            let other_after = crate::search::messages::app_page(conn,"other-1","parser",0,500);
+            let other_after = crate::search::messages::app_page(conn,&crate::storage_name::StorageId::own("other-1"),"parser",0,500);
             assert_eq!(other_after,other_before);
         });
     }

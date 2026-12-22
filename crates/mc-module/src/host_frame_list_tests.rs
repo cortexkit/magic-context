@@ -145,13 +145,26 @@ async fn two_frames() {
     let mut conn = crate::context_db::ContextDb::fresh_in_memory();
     crate::search::messages::index(&mut conn, "mock", "session", &[entry]).unwrap();
     for query in ["blue", "brass"] {
-        let rows = crate::search::messages::app_page(&conn, "session", query, 0, 10);
+        let rows = crate::search::messages::app_page(
+            &conn,
+            &crate::storage_name::StorageId::own("session"),
+            query,
+            0,
+            10,
+        );
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].role, "user");
         assert_eq!(rows[0].content, format!("{BLUE} {BRASS}"));
     }
     for query in ["unlocked", "alongside"] {
-        assert!(crate::search::messages::app_page(&conn, "session", query, 0, 10).is_empty());
+        assert!(crate::search::messages::app_page(
+            &conn,
+            &crate::storage_name::StorageId::own("session"),
+            query,
+            0,
+            10
+        )
+        .is_empty());
     }
 }
 

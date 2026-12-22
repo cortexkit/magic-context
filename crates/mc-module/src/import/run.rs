@@ -481,6 +481,14 @@ fn require_vacant(
     {
         return Err(target_exists());
     }
+    // An id that keeps the rows of a chat that switched harness is taken even
+    // when no row of a table this check reads carries it now.
+    if crate::storage_name::storage_of(db, &dest.harness, &dest.session)
+        .map_err(db_error)?
+        .is_none_or(|name| name.session() != dest.session)
+    {
+        return Err(target_exists());
+    }
     let own = prior.filter(|record| record.target.session == dest.session);
     for (table, column, has_harness) in crate::move_in::session_row_tables(db)
         .map_err(internal)?
@@ -505,6 +513,17 @@ fn require_vacant(
             Some(_) => "AND harness IS NOT ?2",
             None => "AND ?2 IS ?2",
         };
+        if table == "message_history_fts" {
+            if crate::move_batches::message_rows_exist(
+                db,
+                &crate::storage_name::StorageId::own(&dest.session),
+            )
+            .map_err(db_error)?
+            {
+                return Err(target_exists());
+            }
+            continue;
+        }
         let sql = format!(
             "SELECT EXISTS(SELECT 1 FROM {} WHERE {}=?1 {excluded})",
             crate::move_batches::quoted(&table),

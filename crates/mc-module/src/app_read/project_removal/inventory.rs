@@ -7,6 +7,7 @@ use std::collections::HashSet;
 
 use super::{json, Chat, Digest, Group, Item, Scope, Sha256, Value};
 use crate::retire::tables::{self, Scope as ChatScope};
+use crate::storage_name;
 
 pub(super) fn read(
     context: &Connection,
@@ -340,17 +341,13 @@ fn read_chats(
     }
     group.counts.insert("chats", chats.len());
     for chat in &mut chats {
-        let ids = if excluded_ids.contains(&chat.session_id) {
-            Vec::new()
-        } else {
-            vec![&chat.session_id]
-        };
-        let keys = json!({
-            "project": project,
-            "pairs": [[&chat.harness, &chat.session_id]],
-            "ids": ids,
-        })
-        .to_string();
+        let keys = chat_keys(
+            context,
+            project,
+            &chat.harness,
+            &chat.session_id,
+            !excluded_ids.contains(&chat.session_id),
+        )?;
         let start = group.items.len();
         read_chat_rows(
             context,
@@ -363,6 +360,38 @@ fn read_chats(
     }
     group.chats = Some(chats);
     Ok(())
+}
+
+/// What [`read_chat_rows`] selects one chat's rows by: its current name, and
+/// the name its rows of the message tables are stored under. `by_id` is
+/// false when another chat shares the id, which leaves out the tables that
+/// know a chat by its id alone.
+fn chat_keys(
+    context: &Connection,
+    project: &str,
+    harness: &str,
+    session: &str,
+    by_id: bool,
+) -> rusqlite::Result<String> {
+    let stored = storage_name::storage_of(context, harness, session)?;
+    let ids: Vec<&str> = by_id.then_some(session).into_iter().collect();
+    let stored_ids: Vec<&str> = stored
+        .iter()
+        .filter(|_| by_id)
+        .map(|name| name.session())
+        .collect();
+    let stored_pairs: Vec<[&str; 2]> = stored
+        .iter()
+        .map(|name| [name.harness(), name.session()])
+        .collect();
+    Ok(json!({
+        "project": project,
+        "pairs": [[harness, session]],
+        "ids": ids,
+        "stored_pairs": stored_pairs,
+        "stored_ids": stored_ids,
+    })
+    .to_string())
 }
 
 fn read_chat_rows(
@@ -380,20 +409,26 @@ fn read_chat_rows(
             "compartments" | "recomp_compartments" => Some("summaries"),
             _ => None,
         };
+        let stored = storage_name::TABLES.contains(&table.name);
         let selection = match table.scope {
             ChatScope::Harness(filter) => {
-                let belongs = chat_pair("r.harness", "r.session_id");
+                let belongs = if stored {
+                    stored_pair("r.harness", "r.session_id")
+                } else {
+                    chat_pair("r.harness", "r.session_id")
+                };
                 if filter.is_empty() {
                     belongs
                 } else {
                     format!("({filter}) AND {belongs}")
                 }
             }
+            ChatScope::Session if stored => stored_id("r.session_id"),
             ChatScope::Session => chat_id("r.session_id"),
             ChatScope::SourceSession | ChatScope::Publication => chat_id("r.source_session_id"),
             ChatScope::MessageText => format!(
                 "r.rowid IN (SELECT m.fts_rowid FROM message_fts_rowid_map m WHERE {})",
-                chat_id("m.session_id")
+                stored_id("m.session_id")
             ),
             ChatScope::OfPublication => in_publication(),
             ChatScope::FactLink => format!(
@@ -486,8 +521,7 @@ pub(super) fn read_chat(
     if owners > 0 && (owners, matches) != (1, 1) {
         return Ok(CurrentChat::Unowned);
     }
-    let keys =
-        json!({"project": project, "pairs": [[harness, session]], "ids": [session]}).to_string();
+    let keys = chat_keys(context, project, harness, session, true)?;
     let mut group = Group::new("chats", Scope::ThisComputer, &[]);
     read_chat_rows(context, sessions, [harness, session], &keys, &mut group)?;
     let mut evidence = Group::new("chats", Scope::ThisComputer, &[]);
@@ -536,6 +570,24 @@ fn chat_id(id: &str) -> String {
     format!(
         "{id} IN (SELECT value FROM json_each(?1, '$.ids'))
           AND {id} NOT IN (SELECT p.session_id FROM session_projects p WHERE p.project_path <> (?1 ->> 'project'))"
+    )
+}
+
+/// [`chat_pair`] for a message table, whose rows carry the storage name.
+fn stored_pair(harness: &str, id: &str) -> String {
+    format!(
+        "({harness}, {id}) IN (SELECT value ->> 0, value ->> 1 FROM json_each(?1, '$.stored_pairs'))"
+    )
+}
+
+/// [`chat_id`] for a message table: the rows carry the storage id, and the
+/// chat's current id must be this project's alone, as there.
+fn stored_id(id: &str) -> String {
+    format!(
+        "{id} IN (SELECT value FROM json_each(?1, '$.stored_ids'))
+          AND NOT EXISTS (SELECT 1 FROM session_projects p
+                WHERE p.session_id IN (SELECT value FROM json_each(?1, '$.ids'))
+                  AND p.project_path <> (?1 ->> 'project'))"
     )
 }
 

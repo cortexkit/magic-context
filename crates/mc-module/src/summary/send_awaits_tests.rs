@@ -3,12 +3,10 @@
 //! A send stored during Model Runner's restart drain answers `pending` with a
 //! new `send_awaits` member (`party: "runner"`, `reason: "runner_restart"`,
 //! `since_ms`, `deadline_ms`) on `session.send` and `session.send_status`
-//! (llm-runner 0.10.27 §9). The module decodes those replies with llm-runner
-//! 0.10.12's `SendReply`, which has no such member: its hand-written
-//! `Deserialize` impl reads only the members it knows and ignores the rest,
-//! so the new member must decode exactly like the old replies, with the same
-//! send-wait outcome. These tests pin that case by case, through the same
-//! types and classifier production uses — no test-local decoders.
+//! (llm-runner 0.10.27 §9). `SendReply` keeps that member, and the send wait
+//! doesn't act on it: such a reply must lead to the same outcome as one
+//! without it. These tests pin that case by case, through the same types and
+//! classifier production uses — no test-local decoders.
 //!
 //! The `before` and `after` captures are different runs, so their opaque
 //! `submission_id` and `run_id` values differ. What is pinned is the
@@ -78,9 +76,8 @@ fn assert_same_outcome(before: &SendReply, after: &SendReply, case: &str) {
     );
 }
 
-/// The new member arrives on the wire but is ignored, never stored: decoding
-/// keeps every known member and drops what it does not know.
-fn assert_send_awaits_ignored(after: &SendReply, name: &str) {
+/// The member arrives on the wire and decodes to what the runner wrote.
+fn assert_send_awaits_kept(after: &SendReply, name: &str) {
     let wire = answer(name);
     let awaits = wire
         .get("send_awaits")
@@ -115,13 +112,7 @@ fn assert_send_awaits_ignored(after: &SendReply, name: &str) {
         "{name}: send_awaits.deadline_ms"
     );
     let decoded = serde_json::to_value(after).expect("a reply serializes");
-    assert!(
-        !decoded
-            .as_object()
-            .expect("a reply is an object")
-            .contains_key("send_awaits"),
-        "{name}: the unknown member is ignored, not kept"
-    );
+    assert_eq!(&decoded["send_awaits"], awaits, "{name}: send_awaits");
 }
 
 #[test]
@@ -148,7 +139,7 @@ fn send_awaits_drain_pending_waits_like_before() {
             "{file}: before names its submission"
         );
         assert!(before.run_id.is_none(), "{file}: before names no run");
-        assert_send_awaits_ignored(&after, &format!("after/{file}"));
+        assert_send_awaits_kept(&after, &format!("after/{file}"));
         assert_same_outcome(&before, &after, file);
         // No run to follow: the wait loop replays the identical send id until
         // the runner names one.
@@ -180,7 +171,7 @@ fn send_awaits_recovered_pending_waits_like_before() {
             "{file}: before names its submission"
         );
         assert!(before.run_id.is_none(), "{file}: before names no run");
-        assert_send_awaits_ignored(&after, &format!("after/{file}"));
+        assert_send_awaits_kept(&after, &format!("after/{file}"));
         assert_same_outcome(&before, &after, file);
         assert_eq!(named_send_run(&after), None, "{file}: still waiting");
     }

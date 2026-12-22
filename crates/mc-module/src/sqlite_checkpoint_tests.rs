@@ -97,6 +97,16 @@ fn production_source(
     strings_comments: &regex::Regex,
     test_items: &regex::Regex,
 ) -> String {
+    production_source_and_tests(source, strings_comments, test_items).0
+}
+
+/// The production code of `source` with strings and comments blanked, and
+/// the byte ranges of its test items.
+fn production_source_and_tests(
+    source: &str,
+    strings_comments: &regex::Regex,
+    test_items: &regex::Regex,
+) -> (String, Vec<std::ops::RangeInclusive<usize>>) {
     let mut code = source.as_bytes().to_owned();
     let blank = |bytes: &mut [u8]| {
         for byte in bytes {
@@ -120,13 +130,33 @@ fn production_source(
             }
         })
         .collect();
-    for range in ranges {
-        blank(&mut code[range]);
+    for range in &ranges {
+        blank(&mut code[range.clone()]);
     }
-    String::from_utf8(code).unwrap()
+    (String::from_utf8(code).unwrap(), ranges)
 }
 
-fn fixture_source(path: &str) -> bool {
+/// The string literals of `source` outside its test items, quotes included.
+pub(crate) fn production_strings(source: &str) -> Vec<String> {
+    let (tokens, test_items) = scanners();
+    let (_, tests) = production_source_and_tests(source, &tokens, &test_items);
+    tokens
+        .find_iter(source)
+        .filter(|token| tests.iter().all(|range| !range.contains(&token.start())))
+        .map(|token| token.as_str().to_owned())
+        .filter(|token| !token.starts_with('/') && !token.starts_with('\''))
+        .collect()
+}
+
+/// What matches a string or comment, and what starts a test item.
+fn scanners() -> (regex::Regex, regex::Regex) {
+    use regex::Regex;
+    let text = Regex::new(r####"(?s)r###".*?"###|r##".*?"##|r#".*?"#|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])'|//[^\n]*|/\*.*?\*/"####).unwrap();
+    let test_items = Regex::new(r"(?m)^\s*#\[cfg\(test\)\]\s*(?:#\[[^\]\n]+\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:mod|fn|impl)\b[^;{]*[;{]").unwrap();
+    (text, test_items)
+}
+
+pub(crate) fn fixture_source(path: &str) -> bool {
     let path = Path::new(path);
     let test_name = |name: &str| {
         matches!(name, "test" | "tests" | "test_support")
@@ -154,6 +184,8 @@ fn fixture_source(path: &str) -> bool {
             | "legacy_projects/r2_joins_perf.rs"
             | "move_in/finished_store_pin.rs"
             | "retire/metadata_test_guard.rs"
+            | "agent_data/r2_trial.rs"
+            | "search/message_row_map_cleanup_measurement.rs"
     ) || rehearsal_support(path.to_str().unwrap())
 }
 
@@ -222,8 +254,7 @@ fn rehearsal_support_files_are_imported_only_by_the_test_module() {
 #[test]
 fn checkpoint_policy_is_the_only_raw_writable_open_for_existing_stores() {
     use regex::Regex;
-    let text = Regex::new(r####"(?s)r###".*?"###|r##".*?"##|r#".*?"#|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])'|//[^\n]*|/\*.*?\*/"####).unwrap();
-    let test_items = Regex::new(r"(?m)^\s*#\[cfg\(test\)\]\s*(?:#\[[^\]\n]+\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:mod|fn|impl)\b[^;{]*[;{]").unwrap();
+    let (text, test_items) = scanners();
     let open = Regex::new(r"\b(\w+)\s*::\s*open(?:_with_flags(?:_and_vfs)?)?\s*\(").unwrap();
     let alias =
         Regex::new(r"\bConnection\s+as\s+(\w+)|\btype\s+(\w+)\s*=\s*(?:rusqlite::)?Connection\s*;")

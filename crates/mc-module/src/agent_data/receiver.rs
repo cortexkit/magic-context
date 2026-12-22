@@ -555,6 +555,14 @@ struct Checked {
     expected: Option<String>,
 }
 
+/// Why a snapshot can't be installed over the session's local rows.
+enum NotHere {
+    /// An unfinished move on this computer is still rewriting the chat.
+    Moving,
+    /// The chat's message index is not under its own name.
+    Sealed,
+}
+
 async fn check_local(
     db: &Path,
     r: &Ref,
@@ -582,7 +590,12 @@ async fn check_local(
         if install::mover_holds(&tx, &SessionRef::new(
             &snapshot.header.runner, &snapshot.header.harness, &snapshot.header.session,
         ))? {
-            return Ok(None);
+            return Ok(Err(NotHere::Moving));
+        }
+        if snapshot::sealed_history(&tx, &snapshot.header.harness, &snapshot.header.session)
+            .map_err(|error| error.to_string())?
+        {
+            return Ok(Err(NotHere::Sealed));
         }
         let form = BaselineForm::of_saved(baseline.as_deref());
         let local = snapshot::local_on(&tx, &snapshot, mode.discards_lineage(), form)?;
@@ -598,11 +611,18 @@ async fn check_local(
             Ok((plan, expected))
         });
         tx.finish().map_err(|error| error.to_string())?;
-        Ok(Some((local, state, fit)))
+        Ok(Ok((local, state, fit)))
     })
     .await?;
-    let Some((local, state, fit)) = outcome else {
-        return Err(held_by_mover(r));
+    let (local, state, fit) = match outcome {
+        Ok(checked) => checked,
+        Err(NotHere::Moving) => return Err(held_by_mover(r)),
+        Err(NotHere::Sealed) => {
+            return Err(super::source::sealed_history(format!(
+                "session {} can't be installed over: a harness switch on this computer keeps the earlier history of that chat, or of the chat that went on from it, under this name",
+                label(&session)
+            )))
+        }
     };
     log_empty_baseline(&local, recorded, comparison_cut, &session);
     if state != DivergedState::AtCut {

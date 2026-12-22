@@ -1,0 +1,223 @@
+use super::*;
+use crate::move_in::closed::{sources, Closed, QueuedDrops};
+use cortexkit_role_compaction::{part::PartBody, view::EditOp};
+use std::collections::{HashMap, HashSet};
+
+pub(super) struct SourceView {
+    pub runner: String,
+    pub cut: u64,
+    pub queued: QueuedDrops,
+}
+
+impl RunnerMove<'_> {
+    pub(super) fn check_closed(
+        &self,
+        conn: &Connection,
+        store: &Store,
+        sealed: &Sealed,
+    ) -> Result<SourceView, String> {
+        let closed = &sealed.closed;
+        let mismatch = || {
+            "view_mismatch: expected the newest view the source runner reported applying".to_owned()
+        };
+        if sealed.has_view && (!closed.view.verify() || closed.view.version == 0) {
+            return Err(mismatch());
+        }
+        let key = self.source_state(store)?.ok_or_else(mismatch)?;
+        let state = store
+            .load(&key)
+            .filter(|state| state.newest_applied == closed.view.version)
+            .ok_or_else(mismatch)?;
+        let (cut, queued) = state.move_frozen_state();
+        let cut = if sealed.has_view { cut.unwrap_or(0) } else { 0 };
+        let border = &closed.border;
+        if border.ordinal > cut {
+            return Err(format!(
+                "border_past_cut: border {} is past the source cut {cut}",
+                border.ordinal
+            ));
+        }
+        let ordinal =
+            crate::store::bind_unsigned(border.ordinal).map_err(|error| error.to_string())?;
+        let stored_mismatch: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM compartments WHERE session_id=?1 AND harness=?2 AND
+                        ((start_message=?3 AND start_message_id IS NOT ?4) OR
+                         (end_message=?3 AND end_message_id IS NOT ?4)))
+                 OR EXISTS(SELECT 1 FROM message_history_source WHERE session_id=?1 AND harness=?2
+                          AND message_ordinal=?3 AND message_id IS NOT ?4)
+                 OR EXISTS(SELECT 1 FROM message_fts_rowid_map m
+                           JOIN message_history_fts f ON f.rowid=m.fts_rowid AND f.session_id=m.session_id
+                           WHERE m.session_id=?1 AND m.message_ordinal=?3 AND f.message_id IS NOT ?4)",
+            params![self.session_id, self.source, ordinal, border.mid], |row| row.get(0),
+        ).map_err(|error| error.to_string())?;
+        if stored_mismatch
+            || store.move_border_differs(&key, border.ordinal, &border.mid)?
+            || state.summary_witness.as_ref().is_some_and(|witness| {
+                (witness.cut_ordinal == border.ordinal && witness.cut_mid != border.mid)
+                    || (witness.next_ordinal == border.ordinal && witness.next_mid != border.mid)
+            })
+        {
+            return Err(format!(
+                "border_mismatch: a stored row at {} does not name {}",
+                border.ordinal, border.mid
+            ));
+        }
+        let mut lookup = conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM message_history_source
+            WHERE session_id=?1 AND harness=?2 AND message_id=?3 AND message_ordinal<=?4)",
+            )
+            .map_err(|error| error.to_string())?;
+        let mut seen = HashSet::new();
+        for mid in closed.kept.iter().flat_map(|row| {
+            std::iter::once(row.entry.mid.as_str())
+                .chain(sources(row).iter().map(|message| message.mid.as_str()))
+        }) {
+            if seen.insert(mid)
+                && (mid == border.mid
+                    || lookup
+                        .query_row(params![self.session_id, self.source, mid, ordinal], |row| {
+                            row.get::<_, bool>(0)
+                        })
+                        .map_err(|error| error.to_string())?)
+            {
+                return Err(format!(
+                    "message_id_repeated: message {mid} already belongs to closed history"
+                ));
+            }
+        }
+        if closed.kept.is_empty() {
+            return Err("first_view_invalid: no destination message after the border".into());
+        }
+        let stated_cut = closed
+            .view
+            .edits
+            .iter()
+            .filter_map(|edit| match &edit.op {
+                EditOp::Cut { through } => Some(through.as_str()),
+                _ => None,
+            })
+            .next_back();
+        let cut_mid = if cut == border.ordinal {
+            Some(border.mid.as_str())
+        } else {
+            closed
+                .kept
+                .iter()
+                .flat_map(sources)
+                .find(|message| message.ordinal == cut)
+                .map(|message| message.mid.as_str())
+        };
+        if stated_cut.is_none() || stated_cut != cut_mid {
+            return Err(mismatch());
+        }
+        Ok(SourceView {
+            runner: key.runner,
+            cut,
+            queued,
+        })
+    }
+}
+
+/// Extend coverage only through consecutive written summaries. A merged
+/// entry is safe to cut only if all of its source messages are covered.
+pub(super) fn first_cut<'a>(
+    conn: &Connection,
+    source: (&str, &str),
+    closed: &'a Closed,
+    applied: u64,
+) -> Result<(u64, &'a str), String> {
+    let mut covered = applied;
+    let mut statement = conn
+        .prepare(
+            "SELECT start_message,end_message FROM compartments WHERE harness=?1 AND session_id=?2
+         AND start_message>0 AND end_message>?3 ORDER BY start_message",
+        )
+        .map_err(|error| error.to_string())?;
+    let summaries = statement
+        .query_map(
+            params![
+                source.0,
+                source.1,
+                crate::store::bind_unsigned(applied).map_err(|error| error.to_string())?
+            ],
+            |row| {
+                Ok((
+                    crate::store::read_unsigned::<u64>(row, 0)?,
+                    crate::store::read_unsigned::<u64>(row, 1)?,
+                ))
+            },
+        )
+        .map_err(|error| error.to_string())?;
+    for range in summaries {
+        let (start, end) = range.map_err(|error| error.to_string())?;
+        if start > covered.saturating_add(1) {
+            break;
+        }
+        covered = covered.max(end);
+    }
+    let covered_rows = closed
+        .kept
+        .iter()
+        .take(closed.kept.len().saturating_sub(1))
+        .take_while(|row| !sources(row).iter().any(|message| message.ordinal > covered))
+        .count();
+    let cut = avoid_split_tool(closed, covered_rows);
+    Ok(cut.checked_sub(1).map_or(
+        (closed.border.ordinal, closed.border.mid.as_str()),
+        |index| {
+            let entry = &closed.kept[index].entry;
+            (entry.ordinal, entry.mid.as_str())
+        },
+    ))
+}
+
+fn avoid_split_tool(closed: &Closed, mut cut: usize) -> usize {
+    if cut == 0 {
+        return cut;
+    }
+    let mut first_tool = HashMap::new();
+    for (index, row) in closed.kept.iter().enumerate().take(cut) {
+        let tool_ids: HashSet<_> = row
+            .entry
+            .parts
+            .iter()
+            .filter(|part| matches!(part.body, PartBody::Tool(_)))
+            .map(|part| part.id.as_str())
+            .collect();
+        for source in sources(row) {
+            if source
+                .parts
+                .iter()
+                .flat_map(|part| &part.to)
+                .any(|id| tool_ids.contains(id.as_str()))
+            {
+                first_tool.entry(source.ordinal).or_insert(index);
+            }
+        }
+    }
+    // A results-only continuation can extend any call of the same source
+    // message. Backing up before that call can expose another continuation;
+    // scan each newly exposed result row once.
+    let mut scanned = closed.kept.len();
+    while cut < scanned {
+        let from = cut;
+        for (index, row) in closed.kept.iter().enumerate().take(scanned).skip(from) {
+            // Only the first source can repeat across rows. A newly seen
+            // source with no compact parts does not stand for a tool result.
+            if let Some(source) = sources(row)
+                .first()
+                .filter(|source| source.parts.is_empty())
+            {
+                if let Some(&tool) = first_tool
+                    .get(&source.ordinal)
+                    .filter(|&&tool| tool < index)
+                {
+                    cut = cut.min(tool);
+                }
+            }
+        }
+        scanned = from;
+    }
+    cut
+}

@@ -1943,6 +1943,7 @@ async fn review5_control_q6_q7_migration_114_full_shape_rollback_and_three_earli
     // and refuses `deleted` and `parked` unless `give_up_deleted = true`.
     {
         let conn = Connection::open(&upg_path).unwrap();
+        crate::context_migrations::tests_114::add_storage_names(&conn);
         assert!(rows::begin_delete(&conn, GONE, RETIRED, 1).unwrap());
     }
     assert!(crate::context_db::check_rollback_context_114_with(&upg_path, true).is_err());

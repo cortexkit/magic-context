@@ -20,6 +20,9 @@ use serde_json::json;
 #[path = "numbers_unknown_review_tests.rs"]
 mod review;
 
+#[path = "sealed_through_tests.rs"]
+mod sealed_through_tests;
+
 const ENTRIES: &str =
     include_str!("../testdata/compaction-0.4.5-numbers-unknown/entries-numbers-unknown.json");
 const NOTICE: &str = include_str!(

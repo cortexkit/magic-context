@@ -30,7 +30,7 @@ use cortexkit_role_compaction::view::{
     AppliedViewAnswer, ApplyViewAnswer, ApplyViewRequest, Edit, EditOp, View, ViewRefusal,
 };
 use cortexkit_role_compaction::wire::{codes, Refusal};
-use cortexkit_role_compaction::SignedFloor;
+use cortexkit_role_compaction::{SealedThrough, SignedFloor, COMPACTION_SEALED_HISTORY_PROVIDES};
 use cortexkit_role_llm_runner::delivery_order::{Mode, Template, TemplateUse};
 use cortexkit_role_llm_runner::run::{RunResult, RunResultRequest};
 use cortexkit_role_llm_runner::send::{
@@ -341,6 +341,12 @@ struct State {
     /// The provider declared `compaction-signed-floor/v1`, so Setup and
     /// conditions name the signed floor.
     provider_signed_floor: bool,
+    /// The provider declared `compaction-sealed-history/v1`, so Setup and
+    /// notices name the last closed entry.
+    provider_sealed_history: bool,
+    /// The last closed entry: the parts of it and of every entry before it
+    /// are named by their positions.
+    sealed_through: Option<SealedThrough>,
     /// The entry id of the signed floor: the newest entry when the tool set
     /// last changed on a route with prefix-bound signed reasoning. Signed
     /// reasoning at or before it is stripped from every request.
@@ -501,6 +507,12 @@ impl State {
             }));
         }
         drops
+    }
+
+    fn stated_seal(&self) -> Option<SealedThrough> {
+        self.sealed_through
+            .clone()
+            .filter(|_| self.provider_sealed_history)
     }
 
     fn latest_version(&self) -> u64 {
@@ -871,6 +883,26 @@ impl Host {
         self.lock().config.session.clone()
     }
 
+    /// Close every entry through `ordinal`, as a runner does with messages
+    /// the applied view cuts: their parts are named by their positions from
+    /// now on, and the next notice and Setup say so. The mock never takes a
+    /// closed entry back into use, so a script must not undo into one.
+    pub fn seal(&self, ordinal: u64) {
+        let mut state = self.lock();
+        let entries = state.transcript.entries();
+        let cut = state.applied.as_ref().and_then(|view| {
+            view.edits.iter().find_map(|edit| match &edit.op {
+                EditOp::Cut { through } => entries.iter().find(|entry| entry.mid == *through),
+                _ => None,
+            })
+        });
+        assert!(
+            cut.is_some_and(|cut| ordinal <= cut.ordinal) && state.pending.is_none(),
+            "a runner closes only what its applied view cuts, and no view may be waiting"
+        );
+        state.sealed_through = Some(state.transcript.seal(ordinal));
+    }
+
     /// The transcript as stored, for assertions.
     pub fn entries(&self) -> Vec<Entry> {
         self.lock().transcript.entries().to_vec()
@@ -930,18 +962,34 @@ const COLD_RIDE_DEADLINE_MS: u64 = 30_000;
 impl<P: Provider> Runner<P> {
     /// Start a session: Setup, nothing else.
     pub async fn start(config: SessionConfig, provider: P) -> Result<Self, CallError> {
-        Self::start_with_observations(config, provider, false).await
+        Self::start_from(config, provider, false, None).await
+    }
+
+    /// Start a session whose transcript already holds `entries`, with `view`
+    /// as its current view: a chat another runner served until now. The
+    /// entries keep their ids and numbers. New numbers continue above
+    /// [`SessionConfig::tag_checkpoint`], as after a move. The entries
+    /// through `sealed` are closed (see [`Host::seal`]).
+    pub async fn start_with_history(
+        config: SessionConfig,
+        entries: Vec<Entry>,
+        sealed: SealedThrough,
+        view: View,
+        provider: P,
+    ) -> Result<Self, CallError> {
+        Self::start_from(config, provider, false, Some((entries, sealed, view))).await
     }
 
     /// Enable payload/timing capture without changing the scenario or its clock.
     pub async fn start_observed(config: SessionConfig, provider: P) -> Result<Self, CallError> {
-        Self::start_with_observations(config, provider, true).await
+        Self::start_from(config, provider, true, None).await
     }
 
-    async fn start_with_observations(
+    async fn start_from(
         config: SessionConfig,
         provider: P,
         observe: bool,
+        history: Option<(Vec<Entry>, SealedThrough, View)>,
     ) -> Result<Self, CallError> {
         let model = MockModel::new(config.kind, config.cache_ttl_ms);
         let mut transcript = Transcript::new(config.tag_checkpoint);
@@ -984,6 +1032,12 @@ impl<P: Provider> Runner<P> {
             );
             applied = Some(moved.view.clone());
         }
+        let mut sealed_through = None;
+        if let Some((entries, sealed, view)) = history {
+            transcript = Transcript::with_entries(entries, config.tag_checkpoint);
+            sealed_through = Some(sealed);
+            applied = Some(view);
+        }
         let state = State {
             notice_keep: false,
             temperature: false,
@@ -991,6 +1045,8 @@ impl<P: Provider> Runner<P> {
             provider_entry_speaks_for: false,
             provider_omission: false,
             provider_signed_floor: false,
+            provider_sealed_history: false,
+            sealed_through,
             signed_floor: None,
             tools_revision: 0,
             observations: observe.then(|| ObservationLog {
@@ -1064,6 +1120,9 @@ impl<P: Provider> Runner<P> {
             state.provider_signed_floor =
                 cortexkit_role_compaction::provides_signed_floor(&provides);
             state.provider_omission = cortexkit_role_compaction::provides_omitted_parts(&provides);
+            state.provider_sealed_history = provides
+                .iter()
+                .any(|name| name == COMPACTION_SEALED_HISTORY_PROVIDES);
             let mut request = SetupRequest::new(
                 state.config.preset.clone(),
                 state.config.model.clone(),
@@ -1081,6 +1140,7 @@ impl<P: Provider> Runner<P> {
                 request =
                     request.with_signed_floor(SignedFloor::new(floor), state.provider_signed_floor);
             }
+            request.sealed_through = state.stated_seal();
             request
         };
         let started = Instant::now();
@@ -1889,6 +1949,7 @@ impl<P: Provider> Runner<P> {
             }
             request.applied_view = state.applied.as_ref().map(View::applied);
             request.events = std::mem::take(&mut state.events);
+            request.sealed_through = state.stated_seal();
             if size <= ENTRIES_BUDGET_BYTES {
                 request.entries = entries;
             }

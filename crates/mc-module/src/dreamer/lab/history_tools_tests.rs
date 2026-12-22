@@ -203,10 +203,15 @@ fn ordinary_message_lane_and_fused_history_keep_their_fixture_output() {
         chunk_model_id: "model",
     };
     let mut coverage = messages::Coverage::default();
-    let reach = messages::reach(&conn, &mut coverage, "session-p", None);
+    let reach = messages::reach(
+        &conn,
+        &mut coverage,
+        &crate::storage_name::StorageName::own("mock", "session-p"),
+        None,
+    );
     let short = messages::search_at(
         &conn,
-        "session-p",
+        &crate::storage_name::StorageName::own("mock", "session-p"),
         &messages::Query {
             text: "sharedterm",
             limit: 3,

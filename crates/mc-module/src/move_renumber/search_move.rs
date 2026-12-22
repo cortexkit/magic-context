@@ -1,5 +1,6 @@
 use super::{Failure, Rewrite, Step};
 use crate::move_batches::{self, SearchRow};
+use crate::storage_name::StorageName;
 use rusqlite::params;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -26,9 +27,10 @@ impl Rewrite<'_> {
     pub(super) fn translated_search(
         &self,
         (harness, session): (&str, &str),
-        rows: Vec<SearchRow>,
+        mut rows: Vec<SearchRow>,
         mapped: SearchMap,
     ) -> Step {
+        let closed_rows = self.rename_closed_search((harness, session), &mut rows)?;
         // Prefer the mapped FTS row for each source message. A leftover with
         // no mapped replacement is still that message's searchable text.
         let mut current = HashMap::<&str, &SearchRow>::new();
@@ -135,7 +137,7 @@ impl Rewrite<'_> {
                 )?;
             }
         }
-        self.stats.borrow_mut()["search_rows"] = survivors.len().into();
+        self.stats.borrow_mut()["search_rows"] = (survivors.len() + closed_rows).into();
 
         self.plan.phase("renumber/message_fts_rowid_map/delete");
         // Delete only the source session's maps. In particular a dangling
@@ -146,6 +148,9 @@ impl Rewrite<'_> {
             .query_map([self.session], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?
             .collect::<Result<_, _>>()?;
         for (id, fts_rowid, ordinal) in ids {
+            if self.numbering.closed_ordinal(ordinal) {
+                continue;
+            }
             // If the source's search indexer replaced a pointer, leave the
             // replacement reachable for the final old-session cleanup.
             self.plan.execute(
@@ -169,13 +174,85 @@ impl Rewrite<'_> {
         self.search_skips(Some((harness, session)))
     }
 
+    fn rename_closed_search(
+        &self,
+        (harness, session): (&str, &str),
+        rows: &mut Vec<SearchRow>,
+    ) -> Result<usize, Failure> {
+        let Some(border) = self.numbering.closed_through() else {
+            return Ok(0);
+        };
+        self.plan.phase(move_batches::FTS_PHASE);
+        let mut count = 0;
+        for row in rows
+            .iter()
+            .filter(|row| self.numbering.closed_ordinal(row.ordinal))
+        {
+            self.plan.execute_search(
+                move_batches::FTS_REKEY_CLOSED,
+                params![session, row.id, self.session, row.ordinal, row.mid],
+                row.body_bytes,
+            )?;
+            count += 1;
+        }
+        rows.retain(|row| !self.numbering.closed_ordinal(row.ordinal));
+        self.plan.phase("renumber/message_fts_rowid_map/closed");
+        let mut maps = self.conn.prepare(
+            "SELECT rowid,fts_rowid,message_ordinal,message_time_ms FROM message_fts_rowid_map
+             WHERE session_id=?1 AND message_ordinal BETWEEN 1 AND ?2 ORDER BY message_ordinal",
+        )?;
+        let maps = maps.query_map(params![self.session, border], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+            ))
+        })?;
+        for row in maps {
+            let (id, fts_rowid, ordinal, time) = row?;
+            self.plan.note_moved_time(ordinal, time);
+            self.plan.execute(
+                "UPDATE message_fts_rowid_map SET session_id=?1 WHERE rowid=?2 AND session_id=?3 AND fts_rowid=?4 AND message_ordinal=?5
+                 AND EXISTS (SELECT 1 FROM message_history_fts WHERE rowid=?4 AND session_id=?1 AND message_ordinal=?5)",
+                params![session, id, self.session, fts_rowid, ordinal],
+            )?;
+        }
+        self.plan.phase("renumber/message_history_source/closed");
+        let mut sources = self.conn.prepare(
+            "SELECT rowid,message_ordinal,message_id FROM message_history_source
+             WHERE session_id=?1 AND harness=?2 AND message_ordinal BETWEEN 1 AND ?3 ORDER BY message_ordinal",
+        )?;
+        let sources = sources.query_map(params![self.session, self.harness, border], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in sources {
+            let (id, ordinal, mid) = row?;
+            self.plan.execute(
+                "UPDATE message_history_source SET session_id=?1,harness=?2 WHERE rowid=?3 AND session_id=?4 AND harness=?5 AND message_ordinal=?6 AND message_id=?7",
+                params![session, harness, id, self.session, self.harness, ordinal, mid],
+            )?;
+        }
+        Ok(count)
+    }
+
     fn translated_search_source(
         &self,
         (harness, session): (&str, &str),
         survivors: &BTreeMap<u64, i64>,
         mut joined: BTreeMap<u64, (String, String)>,
     ) -> Step {
-        let sources = move_batches::search_source_rows(self.conn, self.harness, self.session)?;
+        let mut sources = move_batches::search_source_rows(
+            self.conn,
+            &StorageName::own(self.harness, self.session),
+        )?;
+        let before = sources.len();
+        sources.retain(|row| !self.numbering.closed_ordinal(row.ordinal));
+        let closed_count = before - sources.len();
         let mut kept = BTreeMap::<u64, (bool, i64, &SearchRow)>::new();
         for row in &sources {
             if self.numbering.left_out_by_runner(row.ordinal) {
@@ -252,7 +329,7 @@ impl Rewrite<'_> {
             }
         }
         self.plan.phase("renumber/message_history_source");
-        let mut count = kept.len();
+        let mut count = kept.len() + closed_count;
         for (entry, (merged, _, row)) in kept {
             let mid = self.numbering.destination_mid(entry as i64);
             let fts_rowid = survivors.get(&entry);

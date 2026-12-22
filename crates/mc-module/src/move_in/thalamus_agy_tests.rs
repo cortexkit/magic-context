@@ -154,3 +154,108 @@ fn an_opencode2_to_agy_move_installs_with_a_cut_before_the_newest_step() {
 fn a_claude_code_to_agy_move_installs_with_a_cut_before_the_newest_step() {
     installs_with_a_cut_before_the_newest_step(CLAUDE_CODE);
 }
+
+fn move_recorded_rows_after_a_closed_border(bytes: &[u8]) {
+    use crate::move_in::{inspect_move_list, move_list_from_runner, MoveList};
+    use cortexkit_role_compaction::{
+        part::{Part, PartBody},
+        read::{Entry, Role},
+        view::{Edit, EditOp, View},
+    };
+    use serde_json::{json, Value};
+
+    let mut wire: Value = serde_json::from_slice(bytes).unwrap();
+    let mut last_source = json!({"ordinal":1,"mid":"closed"});
+    let mut sealed_rows = Vec::new();
+    for row in wire["messages"].as_array_mut().unwrap() {
+        let ordinal = row["entry"].as_u64().unwrap() + 1;
+        let mid = row["mid"].as_str().unwrap();
+        let mut part = Part::new(
+            "p",
+            PartBody::Text {
+                text: "Fixture entry".into(),
+            },
+        );
+        part.tag = Some(ordinal);
+        let entry = Entry::new(
+            ordinal,
+            mid,
+            Role::User,
+            ordinal * 1000,
+            vec![part.compact()],
+        );
+        let from = if let Some(source) = row["source_entry"].as_u64() {
+            let source = source + 1;
+            let mid = row["source_mid"].as_str().unwrap();
+            last_source = json!({"ordinal":source,"mid":mid});
+            vec![json!({"ordinal":source,"mid":mid,"parts":[{"id":"p","to":["p"]}]})]
+        } else {
+            // Recorded result steps used to carry no source ordinal. The
+            // sealed list names the source they continue.
+            let mut continued = last_source.clone();
+            continued["parts"] = json!([]);
+            vec![continued]
+        };
+        sealed_rows.push(json!({"entry":entry,"source":from}));
+        row["entry"] = ordinal.into();
+        if let Some(source) = row["source_entry"].as_u64() {
+            row["source_entry"] = (source + 1).into();
+        }
+    }
+    wire["newest"]["ordinal"] = (wire["newest"]["ordinal"].as_u64().unwrap() + 1).into();
+    let legacy: MoveRequest = serde_json::from_value(wire.clone()).unwrap();
+    let fixture = seeded(&legacy);
+    let source = source(&legacy);
+    fixture
+        .context()
+        .execute(
+            "UPDATE compartments SET start_message=1,start_message_id='closed'
+         WHERE session_id=?1 AND harness=?2 AND sequence=1",
+            params![source.session, source.harness],
+        )
+        .unwrap();
+    let store = Store::open_for_move(&fixture.path("sessions.db")).unwrap();
+    let mut state = store.load(&source).unwrap();
+    state.cut = Some(1);
+    state.newest_applied = 3;
+    store.save(&source, &state).unwrap();
+
+    wire["list_version"] = 2.into();
+    wire["sealed_through"] = json!({"ordinal":1,"mid":"closed","tag_checkpoint":1});
+    wire["source_newest"] = last_source;
+    wire["view"] = json!(View::seal(
+        3,
+        vec![Edit::new(
+            3,
+            EditOp::Cut {
+                through: "closed".into()
+            }
+        )]
+    ));
+    wire["messages"] = json!(sealed_rows);
+    let list = MoveList::from_slice(&serde_json::to_vec(&wire).unwrap()).unwrap();
+    let config = crate::pass::Settings::default().into();
+    let db = ContextDb::open_for_move(&fixture.path("context.db")).unwrap();
+    let checked = inspect_move_list(&db, &store, &list, &source.runner, &config).unwrap();
+    assert!(checked.details.is_empty(), "{:?}", checked.details);
+    let moved = move_list_from_runner(db, &store, &config, &list, &source.runner).unwrap();
+    assert_eq!(
+        through(&moved),
+        Some(destination_mid(&legacy, legacy.newest.ordinal - 1))
+    );
+    assert_eq!(moved.tag_checkpoint, legacy.newest.ordinal);
+    assert_eq!(
+        store.load(&legacy.session).unwrap().move_floor.unwrap().mid,
+        "closed"
+    );
+}
+
+#[test]
+fn closed_move_replays_the_recorded_opencode2_to_agy_rows() {
+    move_recorded_rows_after_a_closed_border(OPENCODE2);
+}
+
+#[test]
+fn closed_move_replays_the_recorded_claude_code_to_agy_rows() {
+    move_recorded_rows_after_a_closed_border(CLAUDE_CODE);
+}

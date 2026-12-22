@@ -73,7 +73,10 @@ pub(super) fn summary_db(last: u64) -> (tempfile::TempDir, std::path::PathBuf, C
 }
 
 pub(super) fn replica(context: Option<Connection>) -> Replica {
-    let s = fixture();
+    replica_of(fixture(), context)
+}
+
+fn replica_of(s: Snapshot, context: Option<Connection>) -> Replica {
     Replica {
         cache: Default::default(),
         boundaries: HashMap::new(),
@@ -275,6 +278,40 @@ fn states_distinguishes_raw_dropped_summarized_and_outside_and_is_conditional() 
                 .code,
             "invalid_params"
         );
+    }
+}
+
+/// A switch to another harness can leave two summaries on the same messages.
+#[test]
+fn states_list_every_summary_that_covers_a_message() {
+    let summary = |sequence: i64, start: i64, end: i64| summaries::Summary {
+        sequence,
+        first_message_id: format!("m{start}").into(),
+        last_message_id: format!("m{end}").into(),
+        first_message_ordinal: start,
+        last_message_ordinal: end,
+        at_ms: [None; 2],
+    };
+    for (ranges, asked) in [([(1, 1), (1, 1)], "m1"), ([(1, 2), (1, 2)], "m2")] {
+        let mut snapshot = fixture();
+        snapshot.compartments = ranges
+            .iter()
+            .zip(1..)
+            .map(|(&(start, end), sequence)| summary(sequence, start, end))
+            .chain([summary(3, 3, 3)])
+            .collect();
+        let mut replica = replica_of(snapshot, None);
+        let value = replica
+            .read("context.states", &request(json!({"message_ids":[asked]})))
+            .unwrap();
+        assert_eq!(value["messages"][0]["compartment_id"], "1");
+        let listed: Vec<_> = value["compartments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|summary| summary["compartment_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(listed, ["1", "2"], "{ranges:?}");
     }
 }
 

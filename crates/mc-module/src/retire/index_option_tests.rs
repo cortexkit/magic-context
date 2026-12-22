@@ -212,7 +212,7 @@ pub(crate) fn assert_cut_count(test: &str, found: usize, pinned: usize) {
 #[test]
 fn the_shards_cover_every_cut_once() {
     for shards in [SHARDS, SMALL_CHAT_SHARDS] {
-        for cuts in [1, 2, 3, 70, 102, 105, 108] {
+        for cuts in [1, 2, 3, 71, 103, 106, 109] {
             let all: Vec<usize> = (1..=shards)
                 .flat_map(|shard| shard_cuts_of(cuts, shards, shard))
                 .collect();
@@ -247,7 +247,7 @@ impl CutTimes {
 
 /// The cuts of the small chat's delete below, pinned ([`assert_cut_count`]),
 /// and the shards it is split into.
-const SMALL_CHAT_CUTS: usize = 70;
+const SMALL_CHAT_CUTS: usize = 71;
 const SMALL_CHAT_SHARDS: usize = 5;
 
 /// A small chat (two summaries, a few tags, three messages) cut after every
@@ -295,7 +295,7 @@ fn every_cut_of_a_small_chat_resumes_on_a_fresh_connection_5() {
 }
 
 /// The cuts of the larger chat's delete below, pinned ([`assert_cut_count`]).
-const LARGE_CHAT_CUTS: usize = 102;
+const LARGE_CHAT_CUTS: usize = 103;
 
 /// A larger chat (thirty messages under a second harness besides its other
 /// rows) cut after each of its commits: the cuts of one shard.

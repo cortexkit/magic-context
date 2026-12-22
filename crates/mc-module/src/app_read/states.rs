@@ -3,8 +3,9 @@ use super::*;
 /// The row `context.states` returns for message `mid`: its stored row, or
 /// an outside row for a message the replica holds no row of, placed by
 /// `ordinal` when that is known. A message a summary covers reads as
-/// summarized.
-pub(super) fn message_state(snapshot: &Snapshot, mid: &str, ordinal: Option<u64>) -> Value {
+/// summarized, by the oldest summary that covers it. Also returns the
+/// message's ordinal, `u64::MAX` when nothing places it.
+pub(super) fn message_state(snapshot: &Snapshot, mid: &str, ordinal: Option<u64>) -> (u64, Value) {
     let (ordinal, mut row) = match snapshot.messages.get(mid) {
         Some(message) => (message.ordinal, message.row.to_value(mid)),
         None => (
@@ -38,5 +39,5 @@ pub(super) fn message_state(snapshot: &Snapshot, mid: &str, ordinal: Option<u64>
         row["parts"]["stamped"] = json!(0);
         row["parts"]["dropped"] = json!(0);
     }
-    row
+    (ordinal, row)
 }

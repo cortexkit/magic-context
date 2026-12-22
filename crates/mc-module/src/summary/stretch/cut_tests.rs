@@ -195,6 +195,55 @@ fn a_later_move_carries_detached_history_and_the_stretch_over_mapped_rows() {
         .all(|row| row.start_message == 0 && row.end_message == 0));
 }
 
+/// A switch to another harness can leave two summaries on the same messages.
+/// A border between them puts each in its own stretch, by its sequence.
+#[test]
+fn a_border_between_summaries_of_the_same_messages_keeps_both() {
+    for (start, end) in [(20, 20), (12, 13)] {
+        let (_temp, db) = store();
+        let at = |sequence, start, end, body| ValidatedCompartment {
+            start_message: start,
+            end_message: end,
+            ..row(sequence, body)
+        };
+        append(
+            &db,
+            &[
+                at(1, 1, start - 1, "alpha"),
+                at(2, start, end, "beta"),
+                at(3, start, end, "gamma"),
+                at(4, end + 1, end + 9, &"delta ".repeat(40)),
+            ],
+        );
+        let input = |range: std::ops::Range<usize>| {
+            writer_input(&db.compartments(HARNESS, SESSION).unwrap()[range])
+        };
+        // Two summaries fit in a stretch, a third doesn't.
+        let target = mc_tokenizer::estimate_tokens(&input(0..2)) as u64;
+        cut(&db, target, 2);
+        let saved = db.history_stretches(HARNESS, SESSION).unwrap();
+        let ranges: Vec<_> = saved
+            .iter()
+            .map(|s| {
+                (
+                    (s.first_sequence, s.last_sequence),
+                    (s.first_message, s.last_message),
+                    s.members,
+                )
+            })
+            .collect();
+        let (start, end) = (start as i64, end as i64);
+        assert_eq!(ranges[0], ((1, 2), (1, end), 2));
+        assert_eq!(ranges[1].0 .0, 3);
+        assert_eq!(ranges[1].1 .0, start);
+        assert_eq!(saved[0].input_fingerprint, fingerprint(&input(0..2)));
+        let summaries = db.compartments(HARNESS, SESSION).unwrap();
+        assert!(saved
+            .iter()
+            .all(|stretch| stretch.matches_input(&summaries)));
+    }
+}
+
 #[test]
 fn exact_candidate_and_oversized_summary_close_only_with_lookahead() {
     let (_temp, db) = store();

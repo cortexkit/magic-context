@@ -1,0 +1,6 @@
+a.journal 6e1100d8e72c11fb5f5042712b2d02ee94197f232747e9fdd66bcf96afd9405c
+b.journal 2f584d112a170f573dfa2c4c4260242561f9f1b97aa88bdaa5e6ae5ac19bfafc
+back.import {"items":[{"digest":"98091896971af3ba967980936acbe4cb410193651143e9ecc1d4d09dd98a6afa","endOffset":7200,"sessionRef":"ea0ae29bb13b0fe0b53482b22a6fd57f"}]}
+back.prepare {"external":[],"items":[{"digest":"98091896971af3ba967980936acbe4cb410193651143e9ecc1d4d09dd98a6afa","endOffset":7200,"format":"mc-agent-data-session/1+context.db/121","frozen":true,"ref":"s1","ref_kind":"pi-session","sessionRef":"ea0ae29bb13b0fe0b53482b22a6fd57f","stream":"reserved:magic-context"}]}
+out.import {"items":[{"digest":"ca50ec8bdbbc0dca82f0caa2a8033a2412322e4344a584e3a14f293d09dbdc06","endOffset":3600,"sessionRef":"ea0ae29bb13b0fe0b53482b22a6fd57f"}]}
+out.prepare {"external":[],"items":[{"digest":"ca50ec8bdbbc0dca82f0caa2a8033a2412322e4344a584e3a14f293d09dbdc06","endOffset":3600,"format":"mc-agent-data-session/1+context.db/121","frozen":true,"ref":"s1","ref_kind":"pi-session","sessionRef":"ea0ae29bb13b0fe0b53482b22a6fd57f","stream":"reserved:magic-context"}]}

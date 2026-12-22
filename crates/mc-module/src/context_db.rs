@@ -30,6 +30,9 @@ pub use crate::context_migrations::removal_120::{
     check_rollback_context_120, rollback_context_120,
 };
 pub use crate::context_migrations::retire_114::Fence as RetireFence;
+pub use crate::context_migrations::storage_names_121::{
+    check_rollback_context_121, rollback_context_121,
+};
 pub use crate::context_migrations::{
     check_rollback_context_113, check_rollback_context_114, check_rollback_context_114_with,
     check_rollback_context_115, check_rollback_context_115_with, check_rollback_context_116,

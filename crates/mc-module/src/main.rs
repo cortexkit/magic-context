@@ -325,6 +325,28 @@ fn run_cli(mut args: &[OsString], started: tokio::time::Instant) -> CliResult {
                 }
             }
         }
+        Command::Rollback121 => {
+            let (path, check) = match rollback_args(args.iter().cloned()) {
+                Ok(parsed) => parsed,
+                Err(error) => return Ok(usage_error(command, error)),
+            };
+            use mc_module::context_db;
+            let result = if check {
+                context_db::check_rollback_context_121(&path)
+            } else {
+                context_db::rollback_context_121(&path)
+            };
+            match result {
+                Ok(()) if check => {
+                    println!("{}: would downgrade schema 121 to 120", path.display())
+                }
+                Ok(()) => println!("{}: downgraded schema 121 to 120", path.display()),
+                Err(error) => {
+                    eprintln!("ck-mc rollback-context-121: {}: {error}", path.display());
+                    return Ok(ExitCode::FAILURE);
+                }
+            }
+        }
         Command::Doctor | Command::DoctorManifest | Command::DoctorCheck | Command::DoctorFix => {
             return Ok(mc_module::doctor::run(&original_args[1..]))
         }
@@ -855,10 +877,12 @@ fn move_in() -> CliResult {
     if !context_path.exists() {
         return Err(MISSING_STORE.into());
     }
-    let request = serde_json::from_reader(std::io::stdin())?;
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::stdin().lock(), &mut bytes)?;
+    let request = mc_module::move_in::MoveList::from_slice(&bytes)?;
     // An invalid body needs neither a command log nor an open store.
     run_logged(|| {
-        if let Err(error) = move_in_request(context_path, request) {
+        if let Err(error) = move_in_list_request(context_path, request) {
             if let Some(incomplete) = error.downcast_ref::<IncompleteMove>() {
                 eprintln!(
                     "{}",
@@ -877,9 +901,17 @@ thread_local! {
     static AFTER_HOST_IMPORT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(test)]
 fn move_in_request(
     context_path: PathBuf,
     request: mc_module::move_in::MoveRequest,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    move_in_list_request(context_path, request.into())
+}
+
+fn move_in_list_request(
+    context_path: PathBuf,
+    request: mc_module::move_in::MoveList,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     request.check_runner_move_name()?;
     // A standalone-host import does not publish provisional mover fences.
@@ -926,7 +958,7 @@ fn move_in_request(
     // applied, or the defaults.
     #[cfg(feature = "managed-settings")]
     let settings = settings.managed_offline(&data_dir(&context_path));
-    let moved = mc_module::move_in::move_in(db, &store, &Config::Files(settings), &request)
+    let moved = mc_module::move_in::move_in_list(db, &store, &Config::Files(settings), &request)
         .map_err(|error| -> Box<dyn Error + Send + Sync> {
             match error.strip_prefix(mc_module::move_in::MOVE_INCOMPLETE) {
                 Some(message) => Box::new(IncompleteMove(message.trim_start().into())),
@@ -1001,7 +1033,17 @@ fn tag_floor(harness: &str, session: &str) -> Result<(), Box<dyn Error + Send + 
     let conn =
         rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
-    let (tag_floor, tags) = mc_module::move_in::tag_floor(&conn, harness, session)?;
+    use mc_module::storage_name::{storage_of, store_has_names, StorageName};
+    let name = if store_has_names(&conn)? {
+        storage_of(&conn, harness, session)?
+    } else {
+        Some(StorageName::own(harness, session))
+    };
+    let (tag_floor, tags) = match &name {
+        Some(name) => mc_module::move_in::tag_floor(&conn, name.harness(), name.session())?,
+        // The chat went on under another name and took its tags along.
+        None => (0, 0),
+    };
     println!(
         "{}",
         serde_json::json!({"harness": harness, "session": session, "tag_floor": tag_floor, "tags": tags})
@@ -1050,6 +1092,7 @@ mod rollback_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mc.db");
         drop(ContextDb::create(&path).unwrap());
+        mc_module::context_db::rollback_context_121(&path).unwrap();
         mc_module::context_db::rollback_context_120(&path).unwrap();
         mc_module::context_db::rollback_context_119(&path).unwrap();
         mc_module::context_db::rollback_context_118(&path).unwrap();
@@ -1170,6 +1213,7 @@ mod tests {
             "rollback-context-118",
             "rollback-context-119",
             "rollback-context-120",
+            "rollback-context-121",
             "rollback-context-117",
             "rollback-context-116",
             "rollback-context-115",

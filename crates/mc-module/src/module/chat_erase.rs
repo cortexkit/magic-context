@@ -605,15 +605,7 @@ async fn read_context_evidence(
                     |row| row.get::<_, Option<i64>>(0),
                 )
                 .optional()?;
-            let indexed: bool = if no_context_holder {
-                conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM message_history_fts WHERE session_id=?1)",
-                    [&owned.session],
-                    |row| row.get(0),
-                )?
-            } else {
-                false
-            };
+            let indexed = index_ownership(conn, &owned.session, no_context_holder)?;
             Ok((
                 rows::Stamp::read_all(conn, &owned.session)?,
                 marker,
@@ -640,6 +632,21 @@ async fn read_context_evidence(
     evidence.record_stamps(request, stamps)?;
     evidence.exists |= indexed;
     Ok(())
+}
+
+fn index_ownership(
+    conn: &rusqlite::Connection,
+    session: &str,
+    no_context_holder: bool,
+) -> rusqlite::Result<bool> {
+    if no_context_holder {
+        for id in crate::storage_name::ids_of_chat(conn, session)? {
+            if crate::move_batches::message_rows_exist(conn, &id)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(test)]

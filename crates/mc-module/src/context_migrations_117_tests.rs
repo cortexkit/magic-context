@@ -164,7 +164,8 @@ fn cjk_token_phrases_match_in_all_four_indexes() {
                     );
                 }
             }
-            let hits = messages::app_page(conn, "s", word, 0, 20);
+            let hits =
+                messages::app_page(conn, &crate::storage_name::StorageId::own("s"), word, 0, 20);
             assert!(!format!("{hits:?}").contains('\u{2063}'));
             assert!(
                 hits.iter().any(|hit| hit.content == body),
@@ -234,7 +235,14 @@ fn cjk_live_writers_insert_update_and_remove_postings() {
         assert_eq!(ids(&conn, index, &text::sanitize_fts_query("中文")), [1]);
     }
     assert_eq!(
-        messages::app_page(&conn, "live", "中文", 0, 10)[0].content,
+        messages::app_page(
+            &conn,
+            &crate::storage_name::StorageId::own("live"),
+            "中文",
+            0,
+            10
+        )[0]
+        .content,
         "x中文b"
     );
     conn.execute_batch(
@@ -253,7 +261,14 @@ fn cjk_live_writers_insert_update_and_remove_postings() {
         assert!(ids(&conn, index, &text::sanitize_fts_query("中文")).is_empty());
     }
     assert_eq!(
-        messages::app_page(&conn, "live", "학교", 0, 10)[0].content,
+        messages::app_page(
+            &conn,
+            &crate::storage_name::StorageId::own("live"),
+            "학교",
+            0,
+            10
+        )[0]
+        .content,
         "x학교b"
     );
     conn.execute_batch("DELETE FROM memories; DELETE FROM primers; DELETE FROM git_commits;")
@@ -363,6 +378,7 @@ fn cjk_rollback_restores_116_schema_and_rows_on_a_copy() {
         .contains(&2))
     });
     drop(migrated);
+    crate::context_db::rollback_context_121(&copy).unwrap();
     crate::context_db::rollback_context_120(&copy).unwrap();
     crate::context_db::rollback_context_119(&copy).unwrap();
     crate::context_db::rollback_context_118(&copy).unwrap();
@@ -654,6 +670,7 @@ fn review_cjk_117_upgrade_walk_and_rollback_round_trip_exactly() {
     drop(db);
     later_writes(&pristine, false);
 
+    crate::context_db::rollback_context_121(&path).unwrap();
     crate::context_db::rollback_context_120(&path).unwrap();
     crate::context_db::rollback_context_119(&path).unwrap();
     crate::context_db::rollback_context_118(&path).unwrap();
@@ -878,6 +895,7 @@ fn review_cjk_117_rollback_leaves_no_planner_table_behind() {
         assert!(schema(conn).iter().all(|(name, _)| name != "sqlite_stat4"));
     });
     drop(migrated);
+    crate::context_db::rollback_context_121(&path).unwrap();
     crate::context_db::rollback_context_120(&path).unwrap();
     crate::context_db::rollback_context_119(&path).unwrap();
     crate::context_db::rollback_context_118(&path).unwrap();

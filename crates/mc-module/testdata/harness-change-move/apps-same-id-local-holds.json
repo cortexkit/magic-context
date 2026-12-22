@@ -10,7 +10,7 @@
           "managed": true,
           "messages": [
             {
-              "bytes": 114,
+              "bytes": 201,
               "sections": [
                 {
                   "bytes": 114,
@@ -24,10 +24,26 @@
                   ],
                   "kind": "history",
                   "tokens": 34
+                },
+                {
+                  "bytes": 85,
+                  "index": 1,
+                  "items": [
+                    {
+                      "category": "PROJECT_RULES",
+                      "id": 1,
+                      "len": 17,
+                      "start": 33,
+                      "tokens": 5
+                    }
+                  ],
+                  "kind": "memory",
+                  "level": "project",
+                  "tokens": 31
                 }
               ],
               "slot": "baseline",
-              "tokens": 34
+              "tokens": 67
             },
             {
               "bytes": 90,
@@ -466,7 +482,7 @@
           "managed": true,
           "messages": [
             {
-              "bytes": 114,
+              "bytes": 201,
               "sections": [
                 {
                   "bytes": 114,
@@ -480,10 +496,26 @@
                   ],
                   "kind": "history",
                   "tokens": 34
+                },
+                {
+                  "bytes": 85,
+                  "index": 1,
+                  "items": [
+                    {
+                      "category": "PROJECT_RULES",
+                      "id": 1,
+                      "len": 17,
+                      "start": 33,
+                      "tokens": 5
+                    }
+                  ],
+                  "kind": "memory",
+                  "level": "project",
+                  "tokens": 31
                 }
               ],
               "slot": "baseline",
-              "tokens": 34
+              "tokens": 67
             },
             {
               "bytes": 90,
@@ -954,7 +986,7 @@
           "managed": true,
           "messages": [
             {
-              "bytes": 114,
+              "bytes": 201,
               "sections": [
                 {
                   "bytes": 114,
@@ -968,10 +1000,26 @@
                   ],
                   "kind": "history",
                   "tokens": 34
+                },
+                {
+                  "bytes": 85,
+                  "index": 1,
+                  "items": [
+                    {
+                      "category": "PROJECT_RULES",
+                      "id": 1,
+                      "len": 17,
+                      "start": 33,
+                      "tokens": 5
+                    }
+                  ],
+                  "kind": "memory",
+                  "level": "project",
+                  "tokens": 31
                 }
               ],
               "slot": "baseline",
-              "tokens": 34
+              "tokens": 67
             },
             {
               "bytes": 90,

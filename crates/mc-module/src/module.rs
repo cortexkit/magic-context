@@ -1922,6 +1922,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         tokio::spawn(async move {
             tokio::time::sleep(crate::upkeep::BOOT_QUIET).await;
             let mut stalled = crate::move_in::stalled::Warnings::default();
+            let mut fts_done = false;
             loop {
                 stalled
                     .check(path.clone(), now_ms(), std::time::Instant::now)
@@ -1929,12 +1930,20 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 if let Some(db) = module.inner.db.clone() {
                     // Idle stores must forget expired reviews even when no
                     // operator asks for another review or for status.
-                    let _ = tokio::task::spawn_blocking(move || {
-                        db.with_connection(|conn| {
+                    fts_done = tokio::task::spawn_blocking(move || {
+                        let done = fts_done
+                            || crate::search::messages::row_map::cleanup::run(
+                                &db.path,
+                                &db.message_index,
+                            )
+                            .unwrap_or(false);
+                        let _ = db.with_connection(|conn| {
                             crate::app_read::project_removal::sweep(conn, now_ms())
-                        })
+                        });
+                        done
                     })
-                    .await;
+                    .await
+                    .unwrap_or(fts_done);
                 }
                 module.run_upkeep().await;
                 tokio::time::sleep(crate::upkeep::INTERVAL).await;

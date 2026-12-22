@@ -25,6 +25,7 @@ use serde_json::{json, Map, Value};
 use super::moved::{self, Install, Mark, Reassigned, Scope, SessionKey, Table, MOVED, NOT_MOVED};
 use super::snapshot::{quoted, scope_sql, stored, table_scope_sql, BaselineForm, Snapshot};
 use crate::move_batches::{self, Plan};
+use crate::storage_name::StorageId;
 
 /// The key the install's plan and progress are saved under.
 pub(crate) const KEY_PREFIX: &str = "agent_data_install:";
@@ -516,6 +517,28 @@ fn deletes(
     scope: &str,
     args: &[&str],
 ) -> Result<(), String> {
+    if table == "message_history_fts" {
+        let [session] = args else {
+            return Err("search index install deletion requires one chat id".into());
+        };
+        // `check_local` refused a chat whose rows are under another name.
+        let (rowids, _) =
+            crate::move_batches::message_rowids_for_retire(conn, &StorageId::own(session))
+                .map_err(|error| error.to_string())?;
+        // Already-saved pre-upgrade plans still replay their session predicate
+        // delete; only newly prepared plans carry explicit rowids.
+        for rowid in rowids {
+            steps.push(Step {
+                phase: "agent_data/delete/message_history_fts".into(),
+                sql: "DELETE FROM message_history_fts WHERE rowid=?1 AND session_id=?2".into(),
+                args: vec![
+                    SqlValue::Integer(rowid),
+                    SqlValue::Text((*session).to_owned()),
+                ],
+            });
+        }
+        return Ok(());
+    }
     let quoted_table = quoted(table);
     let count: i64 = conn
         .query_row(
@@ -715,3 +738,7 @@ fn resolve(
         conditions.join(" AND ")
     )
 }
+
+#[cfg(test)]
+#[path = "install_search_delete_tests.rs"]
+mod search_delete_tests;

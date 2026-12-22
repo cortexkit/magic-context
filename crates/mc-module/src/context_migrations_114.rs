@@ -26,6 +26,9 @@ use crate::retire::rows::CLOSED_STATES;
 pub(crate) enum Keyed {
     /// `session_id` (with or without a harness column).
     Session,
+    /// `session_id` of a message table, which holds the name the chat's rows
+    /// are stored under ([`crate::storage_name`]).
+    Stored,
     /// `source_session_id`.
     SourceSession,
     /// `publication_id` of one of the chat's publications.
@@ -56,15 +59,15 @@ pub(crate) const FENCED: &[(&str, Keyed, &str)] = &[
     // not identified. The cost is accepted because it applies only from a
     // retire until the next start. Measure before adding a per-row trigger
     // to another upsert table.
-    ("message_fts_rowid_map", Keyed::Session, ""),
-    ("message_history_source", Keyed::Session, ""),
+    ("message_fts_rowid_map", Keyed::Stored, ""),
+    ("message_history_source", Keyed::Stored, ""),
     ("message_history_index", Keyed::Session, ""),
     ("synapse_batch_ledger", Keyed::Session, ""),
     ("embedding_measurement_corpus", Keyed::Session, ""),
     ("pending_ops", Keyed::Session, ""),
     ("source_contents", Keyed::Session, ""),
     ("tool_owner_backfill_state", Keyed::Session, ""),
-    ("tags", Keyed::Session, ""),
+    ("tags", Keyed::Stored, ""),
     ("session_meta_chunks", Keyed::Session, ""),
     ("session_meta_collection_revisions", Keyed::Session, ""),
     ("session_render_cache", Keyed::Session, ""),
@@ -103,6 +106,7 @@ pub(crate) const FENCED: &[(&str, Keyed, &str)] = &[
     ("subagent_invocations", Keyed::Session, ""),
     ("transform_decisions", Keyed::Session, ""),
     ("pending_session_cleanup", Keyed::Session, ""),
+    (crate::retire::tables::STORAGE_NAMES, Keyed::Session, ""),
 ];
 
 /// Tables a delete writes through its own triggers: deleting a tag rewrites
@@ -122,10 +126,26 @@ pub(crate) fn fence_trigger(table: &str) -> String {
     format!("retire_fence_{table}")
 }
 
+/// The chat a message table's row belongs to now.
+macro_rules! stored_chat {
+    ($row:literal) => {
+        concat!(
+            "COALESCE((SELECT s.session_id FROM chat_storage_names s WHERE s.storage_session_id = ",
+            $row,
+            ".session_id LIMIT 1), ",
+            $row,
+            ".session_id)"
+        )
+    };
+}
+
 /// The chat id expression of a new row of a table keyed `keyed`.
 fn chat(keyed: Keyed) -> &'static str {
     match keyed {
         Keyed::Session => "NEW.session_id",
+        // A name a switch left behind can be closed while its rows, stored
+        // for the chat that went on, still grow.
+        Keyed::Stored => stored_chat!("NEW"),
         Keyed::SourceSession => "NEW.source_session_id",
         Keyed::Publication => {
             "(SELECT p.source_session_id FROM memory_publications p
@@ -272,6 +292,22 @@ pub(crate) fn session_agent_114(tx: &Transaction) -> rusqlite::Result<()> {
     )
 }
 
+/// Drop the fence's triggers on the tables keyed by storage name, in the
+/// caller's transaction. A migration does this when it adds or removes the
+/// table their text reads; [`settle`] puts them back in this build's text
+/// while a delete is unfinished.
+pub(crate) fn drop_stored_fence(conn: &Connection) -> rusqlite::Result<()> {
+    for (table, ..) in FENCED
+        .iter()
+        .filter(|(_, keyed, _)| matches!(keyed, Keyed::Stored))
+    {
+        for name in [fence_trigger(table), rekey_trigger(table)] {
+            conn.execute_batch(&format!("DROP TRIGGER IF EXISTS \"{name}\""))?;
+        }
+    }
+    Ok(())
+}
+
 /// Create the fence's triggers that are missing, in the caller's
 /// transaction.
 pub(crate) fn create_fence(conn: &Connection) -> rusqlite::Result<()> {
@@ -324,7 +360,7 @@ fn rekey_fence_sql(
     keyed: Keyed,
 ) -> rusqlite::Result<Option<String>> {
     let column = match keyed {
-        Keyed::Session => "session_id",
+        Keyed::Session | Keyed::Stored => "session_id",
         Keyed::SourceSession => "source_session_id",
         Keyed::Publication | Keyed::FactLink => return Ok(None),
     };
@@ -349,8 +385,14 @@ fn rekey_fence_sql(
          WHEN {changed} AND ({old} OR {new})
          BEGIN SELECT RAISE(ABORT, 'session_retired: a retire closed this chat id; nothing was re-keyed'); END;",
         trigger = rekey_trigger(table),
-        old = crate::retire::rows::closed_sql(&format!("OLD.{column}")),
-        new = crate::retire::rows::closed_sql(&format!("NEW.{column}")),
+        old = crate::retire::rows::closed_sql(&match keyed {
+            Keyed::Stored => stored_chat!("OLD").to_owned(),
+            _ => format!("OLD.{column}"),
+        }),
+        new = crate::retire::rows::closed_sql(&match keyed {
+            Keyed::Stored => stored_chat!("NEW").to_owned(),
+            _ => format!("NEW.{column}"),
+        }),
     )))
 }
 
@@ -493,7 +535,9 @@ pub(crate) fn triggers() -> Vec<String> {
         .chain(
             FENCED
                 .iter()
-                .filter(|(_, keyed, _)| matches!(keyed, Keyed::Session | Keyed::SourceSession))
+                .filter(|(_, keyed, _)| {
+                    matches!(keyed, Keyed::Session | Keyed::Stored | Keyed::SourceSession)
+                })
                 .map(|(table, ..)| rekey_trigger(table)),
         )
         .collect()
@@ -517,7 +561,9 @@ pub(crate) fn triggers_with_tables() -> Vec<(String, String)> {
         .chain(
             FENCED
                 .iter()
-                .filter(|(_, keyed, _)| matches!(keyed, Keyed::Session | Keyed::SourceSession))
+                .filter(|(_, keyed, _)| {
+                    matches!(keyed, Keyed::Session | Keyed::Stored | Keyed::SourceSession)
+                })
                 .map(|(table, ..)| (rekey_trigger(table), (*table).to_owned())),
         )
         .collect();

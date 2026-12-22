@@ -679,7 +679,14 @@ fn lanes(
         timed(|| sources::search_primers(conn, PROJECT, query, TIER, None, semantic, None));
     stages.push(("primers", took));
     let probes = search::text::literal_probes(query);
-    let (reach, took) = timed(|| messages::reach(conn, coverage, case.session, None));
+    let (reach, took) = timed(|| {
+        messages::reach(
+            conn,
+            coverage,
+            &mc_module::storage_name::StorageName::own("mock", case.session),
+            None,
+        )
+    });
     stages.push((
         "messages: reach (rowid-map coverage, kept per connection)",
         took,
@@ -687,7 +694,7 @@ fn lanes(
     let (_, took) = timed(|| {
         messages::count_live_matches(
             conn,
-            case.session,
+            &mc_module::storage_name::StorageId::own(case.session),
             query,
             case.cutoff,
             None,
@@ -708,7 +715,7 @@ fn lanes(
     let (_, took) = timed(|| {
         messages::search_at(
             conn,
-            case.session,
+            &mc_module::storage_name::StorageName::own("mock", case.session),
             &wanted,
             depths,
             case.cutoff,
@@ -729,6 +736,7 @@ fn lanes(
             sources::search_chunks(
                 conn,
                 case.session,
+                Some(&mc_module::storage_name::StorageId::own(case.session)),
                 PROJECT,
                 lane_tier,
                 case.cutoff,
@@ -774,8 +782,14 @@ fn message_diagnostics(conn: &Connection, case: &Case, query: &str, prototype: b
         dates: None,
         visible: case.visible.as_ref(),
     };
-    let (reach, proof_took) =
-        timed(|| messages::reach(conn, &mut messages::Coverage::default(), case.session, None));
+    let (reach, proof_took) = timed(|| {
+        messages::reach(
+            conn,
+            &mut messages::Coverage::default(),
+            &mc_module::storage_name::StorageName::own("mock", case.session),
+            None,
+        )
+    });
     println!(
         "MESSAGES {} | {query} | reach {reach:?}, with a fresh rowid-map coverage proof: {:.0} ms",
         case.label,
@@ -786,14 +800,31 @@ fn message_diagnostics(conn: &Connection, case: &Case, query: &str, prototype: b
         ("unscreened", &messages::Reach::Unmapped),
     ] {
         let (strict_hits, strict_took) = timed(|| {
-            messages::search(conn, case.session, &wanted, case.cutoff, false, reach).len()
+            messages::search(
+                conn,
+                &mc_module::storage_name::StorageName::own("mock", case.session),
+                &wanted,
+                case.cutoff,
+                false,
+                reach,
+            )
+            .len()
         });
-        let (all_hits, all_took) =
-            timed(|| messages::search(conn, case.session, &wanted, case.cutoff, true, reach).len());
+        let (all_hits, all_took) = timed(|| {
+            messages::search(
+                conn,
+                &mc_module::storage_name::StorageName::own("mock", case.session),
+                &wanted,
+                case.cutoff,
+                true,
+                reach,
+            )
+            .len()
+        });
         let (_, both_took) = timed(|| {
             messages::search_at(
                 conn,
-                case.session,
+                &mc_module::storage_name::StorageName::own("mock", case.session),
                 &wanted,
                 &[TIER, 75],
                 case.cutoff,
@@ -811,7 +842,7 @@ fn message_diagnostics(conn: &Connection, case: &Case, query: &str, prototype: b
     }
     let same = messages::search_at(
         conn,
-        case.session,
+        &mc_module::storage_name::StorageName::own("mock", case.session),
         &wanted,
         &[TIER, 75],
         case.cutoff,
@@ -819,7 +850,7 @@ fn message_diagnostics(conn: &Connection, case: &Case, query: &str, prototype: b
         &reach,
     ) == messages::search_at(
         conn,
-        case.session,
+        &mc_module::storage_name::StorageName::own("mock", case.session),
         &wanted,
         &[TIER, 75],
         case.cutoff,

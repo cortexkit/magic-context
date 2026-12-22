@@ -493,7 +493,7 @@ async fn upkeep_chunk_rows_match_search_and_leave_standalone_sessions_untouched(
         assert_eq!(fields.9, 1234);
         let vector = crate::embedding::decode(&fields.8).unwrap();
         assert_eq!(vector, vec![3.0, 4.0]);
-        let hits = crate::search::sources::search_chunks(conn, "managed", "project", 10, 3, None, crate::search::sources::Semantic { vector: &vector, model_id: &provider.model_id(), chunk_model_id: &model });
+        let hits = crate::search::sources::search_chunks(conn, "managed", Some(&crate::storage_name::StorageId::own("managed")), "project", 10, 3, None, crate::search::sources::Semantic { vector: &vector, model_id: &provider.model_id(), chunk_model_id: &model });
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].compartment_id, own);
     });
@@ -673,4 +673,43 @@ async fn upkeep_uses_mapped_raw_conversation_before_summary_fallback() {
     assert_eq!(upkeep(&db, Some(provider), &owned).await.chunks_embedded, 1);
     assert_ne!(row_dump(&db, own), first);
     assert!(inputs.lock().unwrap()[1][0].ends_with("[3] A: Changed raw text."));
+}
+
+/// A chat that switched harness is embedded from the messages stored under
+/// its earlier name, exactly as its twin is.
+#[tokio::test]
+async fn a_chat_that_switched_harness_is_embedded_as_its_twin() {
+    use crate::storage_name::chat_tests::{Twins, NOW, PROJECT};
+    let twins = Twins::new();
+    let (provider, inputs) = endpoint(Box::new(|| {})).await;
+    let mut saved = Vec::new();
+    for db in [&twins.moved, &twins.plain] {
+        // Once with the coverage check that counts source and map rows.
+        db.with_connection(|conn| {
+            conn.execute(
+                "UPDATE message_fts_rowid_map_backfill_state SET completed = 0",
+                [],
+            )
+            .unwrap()
+        });
+        inputs.lock().unwrap().clear();
+        let report = run_project_scoped(
+            db,
+            PROJECT,
+            Path::new("."),
+            &Plan {
+                memory: false,
+                embedding: Some(provider.clone()),
+                git: None,
+            },
+            &|| 1234,
+            &|| vec![(NOW.0.into(), NOW.1.into())],
+        )
+        .await;
+        assert_eq!(report.chunk_summaries_embedded, 2);
+        let texts = inputs.lock().unwrap().clone();
+        assert!(format!("{texts:?}").contains("page 5"), "{texts:?}");
+        saved.push((texts, row_dump(db, 1), row_dump(db, 2)));
+    }
+    assert_eq!(saved[0], saved[1]);
 }

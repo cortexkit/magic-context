@@ -18,6 +18,8 @@ use std::collections::{BTreeSet, HashMap};
 
 use rusqlite::{params, Connection, OptionalExtension};
 
+use crate::storage_name::StorageName;
+
 /// A session's timed messages, looked up by message number.
 pub(crate) trait TimedMessages {
     type Time: Copy;
@@ -100,8 +102,7 @@ impl Near {
 /// worst earlier than the true one.
 pub(crate) fn search_time_near(
     conn: &Connection,
-    harness: &str,
-    session: &str,
+    name: &StorageName,
     near: Near,
 ) -> Option<(i64, u64)> {
     let sql = |order: &str| {
@@ -123,9 +124,10 @@ pub(crate) fn search_time_near(
     conn.prepare_cached(&sql)
         .and_then(|mut statement| {
             statement
-                .query_row(params![session, near.low, near.high, harness], |row| {
-                    Ok((row.get(0)?, row.get::<_, i64>(1)?))
-                })
+                .query_row(
+                    params![name.id(), near.low, near.high, name.harness()],
+                    |row| Ok((row.get(0)?, row.get::<_, i64>(1)?)),
+                )
                 .optional()
         })
         .ok()
@@ -236,8 +238,7 @@ pub(crate) fn utc_day(ms: u64) -> Option<String> {
 /// a time unknown or 0 is left out, as is every time when the read fails.
 pub(crate) fn search_times(
     conn: &Connection,
-    harness: &str,
-    session: &str,
+    name: &StorageName,
     boundaries: &[(i64, &str)],
 ) -> HashMap<(i64, String), u64> {
     if boundaries.is_empty() {
@@ -260,7 +261,7 @@ pub(crate) fn search_times(
               WHERE map.session_id = ?1
                 AND map.message_ordinal IN (SELECT value FROM json_each(?2))",
         )?;
-        let mut rows = statement.query(params![session, wanted, harness])?;
+        let mut rows = statement.query(params![name.id(), wanted, name.harness()])?;
         while let Some(row) = rows.next()? {
             let entry = found.entry(row.get(0)?).or_default();
             entry.0 = row.get(1)?;
@@ -368,7 +369,7 @@ mod tests {
                        ('s', 'b', 8, 'd', 'h', 'user', 'pi', 0);",
         )
         .unwrap();
-        let near = |near: Near| search_time_near(&conn, "mock", "s", near);
+        let near = |near: Near| search_time_near(&conn, &StorageName::own("mock", "s"), near);
         assert_eq!(near(Near::first_in(3, 9)), Some((4, 400)));
         // 8 is another harness's message, 5 and 6 have no time.
         assert_eq!(near(Near::last_in(3, 9)), Some((4, 400)));
@@ -423,8 +424,7 @@ mod tests {
         .unwrap();
         let times = search_times(
             &conn,
-            "mock",
-            "s",
+            &StorageName::own("mock", "s"),
             &[
                 (1, "m1"),
                 (2, "m2"),
@@ -440,7 +440,7 @@ mod tests {
         );
         // An empty id is matched by number alone.
         assert_eq!(
-            search_times(&conn, "mock", "s", &[(2, "")]),
+            search_times(&conn, &StorageName::own("mock", "s"), &[(2, "")]),
             HashMap::from([((2, String::new()), 1_772_755_200_000)])
         );
     }

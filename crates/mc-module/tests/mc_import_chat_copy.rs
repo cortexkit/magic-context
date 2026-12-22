@@ -99,6 +99,36 @@ fn copy(
 }
 
 #[test]
+fn import_maps_retained_legacy_text_without_inventing_a_timestamp() {
+    let mut snapshot = legacy();
+    snapshot
+        .execute_batch(
+            "INSERT INTO message_history_fts(session_id,message_ordinal,message_id,role,content)
+        VALUES ('old',1,'old-a','user','legacy searchable text');",
+        )
+        .unwrap();
+    let list = list(json!([
+        {"mid":"a", "source_mid":"old-a", "entry":1, "pi":{"type":"message","role":"user"}}
+    ]));
+    let run = run("oh-my-pi", "oh-my-pi");
+    let positions = positions::build(&mut snapshot, &run.source, &list, None).unwrap();
+    let tags = tags::build(Some(&snapshot), &run.source, &positions, run.floor).unwrap();
+    with_destination(|db| {
+        chat_copy::copy(db, Some(&snapshot), &run, &positions, &tags, 42).unwrap();
+        assert_eq!(
+            string(
+                db,
+                "SELECT f.content||':'||typeof(m.message_time_ms)
+            FROM message_fts_rowid_map m JOIN message_history_fts f ON f.rowid=m.fts_rowid
+              AND f.session_id=m.session_id AND f.message_ordinal=m.message_ordinal
+            WHERE m.session_id='new' AND m.message_ordinal=1 AND f.message_id='a'"
+            ),
+            "legacy searchable text:null"
+        );
+    });
+}
+
+#[test]
 fn copies_omp_payload_using_destination_part_keys_and_fresh_ids() {
     let mut snapshot = legacy();
     snapshot.execute_batch("INSERT INTO compartments(id,session_id,harness,sequence,start_message,end_message,
@@ -533,7 +563,7 @@ fn omp_search_only_chat_is_indexed_again_and_keeps_its_note() {
         messages::index(db, "oh-my-pi", "new", &[entry]).unwrap();
         let hits = messages::search(
             db,
-            "new",
+            &mc_module::storage_name::StorageName::own("oh-my-pi", "new"),
             &Query {
                 text: "zirconium",
                 limit: 5,

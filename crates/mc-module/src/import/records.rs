@@ -71,11 +71,44 @@ pub(super) fn unfinished(conn: &Connection) -> rusqlite::Result<Vec<Record>> {
     .collect()
 }
 
+const ACTIVE_IMPORT: &str =
+    "SELECT 1 FROM mc_import_records WHERE state IN ('finishing','in_progress')";
+
+pub(crate) fn search_import_holds(
+    conn: &Connection,
+    session: &str,
+    include_source: bool,
+) -> rusqlite::Result<bool> {
+    let condition = if include_source {
+        "(source_session=?1 OR destination_session=?1)"
+    } else {
+        "destination_session=?1"
+    };
+    conn.prepare_cached(&format!("SELECT EXISTS({ACTIVE_IMPORT} AND {condition})"))?
+        .query_row([session], |row| row.get(0))
+}
+
+pub(crate) fn search_import_claims_destination(
+    conn: &Connection,
+    harness: &str,
+    session: &str,
+) -> rusqlite::Result<bool> {
+    conn.prepare_cached(&format!(
+        "SELECT EXISTS({ACTIVE_IMPORT} AND destination_session=?1 AND destination_harness=?2)"
+    ))?
+    .query_row(params![session, harness], |row| row.get(0))
+}
+
 /// A durable reservation counts even when the owner has committed no chat rows.
 pub(super) fn claimed(conn: &Connection, source: &Source, id: &str) -> rusqlite::Result<bool> {
-    conn.query_row("SELECT EXISTS(SELECT 1 FROM mc_import_records WHERE destination_session=?1
-        AND state IN ('finishing','in_progress') AND NOT (source_harness=?2 AND source_session=?3))",
-        params![id, source.harness, source.session], |row| row.get(0))
+    conn.query_row(
+        &format!(
+            "SELECT EXISTS({ACTIVE_IMPORT} AND destination_session=?1
+        AND NOT (source_harness=?2 AND source_session=?3))"
+        ),
+        params![id, source.harness, source.session],
+        |row| row.get(0),
+    )
 }
 
 pub(super) fn retirement(

@@ -131,6 +131,10 @@ pub(super) fn apply_startup_control(control: Control, pair: &Pair) -> Result<()>
 }
 
 fn populate(dir: &Path) -> Result<Pair> {
+    populate_with_large(dir, 128)
+}
+
+fn populate_with_large(dir: &Path, large: i64) -> Result<Pair> {
     let context = dir.join("context.db");
     let sessions = dir.join("sessions.db");
     let db = ContextDb::create_for_tests(&context)?;
@@ -138,8 +142,9 @@ fn populate(dir: &Path) -> Result<Pair> {
     let mut conn = crate::sqlite_checkpoint::open_context(&context, Default::default())?;
     let journal_path = crate::agent_data::journal::path(&context);
     let journal = Journal::load(journal_path.clone());
+    let large_summaries = [(1, 25), (26, 60), (61, large as u64 - 1)];
     for (chat, size, ranges) in [
-        (LARGE, 128, &[(1, 25), (26, 60), (61, 127)][..]),
+        (LARGE, large, large_summaries.as_slice()),
         (TAIL, 24, &[(1, 7)][..]),
         (CLAUDE, 18, &[(1, 17)][..]),
         (BROCA, 14, &[(1, 13)][..]),
@@ -407,6 +412,96 @@ fn measure(pair: &Pair) -> Result<()> {
         let tx = conn.transaction()?;
         seed_other_search_chunk(&tx, 25_000, first, offset);
         tx.commit()?;
+    }
+    Ok(())
+}
+
+/// Time the move service on the generated rehearsal stores, with enough
+/// indexed messages to measure the cost of reading unrelated chats.
+#[test]
+#[ignore = "measure index, move, and erase on a generated 1.5 million row search store"]
+fn harness_switch_measure_search_store_operations() -> Result<()> {
+    use cortexkit_role_compaction::{
+        part::{Part, PartBody},
+        read::{Entry, Role},
+    };
+
+    std::fs::create_dir_all(scratch_root())?;
+    let scratch = scratch_root().canonicalize()?;
+    let fixture = tempfile::tempdir_in(&scratch)?;
+    let pair = populate_with_large(fixture.path(), 25_000)?;
+    measure(&pair)?;
+
+    let entry = |body: &str| {
+        Entry::new(
+            1,
+            "measured-reply",
+            Role::Assistant,
+            1,
+            vec![Part::new("p", PartBody::Text { text: body.into() })],
+        )
+    };
+    let mut conn = crate::sqlite_checkpoint::open_context(&pair.context, Default::default())?;
+    // The baseline and candidate use a completely mapped corpus. Seed the
+    // cleanup result to measure steady state rather than one-time upkeep.
+    conn.execute("INSERT INTO schema_migrations_meta(key,value) VALUES ('message_fts_rowid_cleanup_done','1')", [])?;
+    crate::search::messages::index(
+        &mut conn,
+        "mock",
+        "index-measurement",
+        &[entry("short reply")],
+    )?;
+    let count: i64 = conn.query_row(
+        "SELECT count(*) FROM message_history_fts_docsize",
+        [],
+        |r| r.get(0),
+    )?;
+    println!("index corpus: {count} rows");
+    drop(conn);
+    {
+        let meter = timing::Meter::for_path(&pair.context);
+        let conn = crate::sqlite_checkpoint::open_context(&pair.context, Default::default())?;
+        let mut conn = timing::attach_on_open(conn, &pair.context);
+        let started = Instant::now();
+        crate::search::messages::index(
+            &mut conn,
+            "mock",
+            "index-measurement",
+            &[entry("short reply now has more words")],
+        )?;
+        let (writes, hold) = meter.result();
+        println!(
+            "index elapsed_ms={:.3} writes={writes} held_ms={:.3}",
+            millis(started.elapsed()),
+            millis(hold)
+        );
+    }
+    {
+        let meter = timing::Meter::for_path(&pair.context);
+        let conn = crate::sqlite_checkpoint::open_context(&pair.context, Default::default())?;
+        let mut conn = timing::attach_on_open(conn, &pair.context);
+        let started = Instant::now();
+        crate::retire::delete::erase_chat(&mut conn, TAIL.1, TAIL.0.to_owned(), None)?;
+        let (writes, hold) = meter.result();
+        println!(
+            "erase messages=24 elapsed_ms={:.3} writes={writes} longest_hold_ms={:.3}",
+            millis(started.elapsed()),
+            millis(hold)
+        );
+    }
+    let output = tempfile::tempdir_in(&scratch)?;
+    let report = run(
+        from_fixture(&pair, &scratch)?,
+        output.path(),
+        Select::Chats(vec![name(CLAUDE), name(LARGE)]),
+        targets(Some("pi"))?,
+        Control::None,
+        Level::Content,
+    )?;
+    assert_eq!(report.rows.len(), 2);
+    for row in report.rows {
+        assert_eq!(row.run["code"], "done", "{}: {:?}", row.chat, row.run);
+        assert!([18, 25_000].contains(&row.messages));
     }
     Ok(())
 }

@@ -28,6 +28,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rusqlite::Connection;
 use serde_json::Value;
 
+use crate::storage_name::{storage_of, StorageName};
 use messages::{DateRange, MessageHit};
 use sources::{ChunkHit, CommitHit, MemoryHit, MemoryLevel, MemoryOwners, NoteHit, PrimerHit};
 
@@ -972,22 +973,30 @@ fn collect(
         stamps.mark("primer");
     }
     if active("message") {
+        // The chat's messages may be stored under an earlier name of it. A
+        // name the chat left has no messages of its own.
+        let name = storage_of(conn, scope.harness, scope.session)
+            .map_err(|error| format!("Error: could not read the message index: {error}"))?;
         let scans = coverage.scans();
-        let reach = messages::reach(conn, coverage, scope.session, dates);
+        let reach = name.as_ref().map_or(messages::Reach::Nothing, |name| {
+            messages::reach(conn, coverage, name, dates)
+        });
         stamps.mark_detail(
             "message_reach",
             reach_detail(&reach, coverage.scans() > scans),
         );
         if explicit {
-            diagnostics.live_message_matches = messages::count_live_matches(
-                conn,
-                scope.session,
-                query,
-                scope.cutoff,
-                dates,
-                scope.visible_messages.as_ref(),
-                &reach,
-            );
+            diagnostics.live_message_matches = name.as_ref().map_or(0, |name| {
+                messages::count_live_matches(
+                    conn,
+                    name.id(),
+                    query,
+                    scope.cutoff,
+                    dates,
+                    scope.visible_messages.as_ref(),
+                    &reach,
+                )
+            });
             diagnostics.visibility_from_view = scope.visible_messages.is_some();
             stamps.mark("message_count");
         }
@@ -999,16 +1008,13 @@ fn collect(
         } else {
             &[tier]
         };
-        let mut depths = messages::search_at(
-            conn,
-            scope.session,
-            &wanted,
-            depths,
-            scope.cutoff,
-            explicit,
-            &reach,
-        )
-        .into_iter();
+        let mut depths = name
+            .as_ref()
+            .map(|name| {
+                messages::search_at(conn, name, &wanted, depths, scope.cutoff, explicit, &reach)
+            })
+            .unwrap_or_default()
+            .into_iter();
         stamps.mark_detail("message_fts", probes_detail(probes.len()));
         let found = depths.next().unwrap_or_default();
         let deeper = depths.next().unwrap_or_default();
@@ -1017,6 +1023,7 @@ fn collect(
                 let chunks = sources::search_chunks(
                     conn,
                     scope.session,
+                    name.as_ref().map(StorageName::id),
                     project,
                     lane_tier,
                     scope.cutoff,
@@ -1174,9 +1181,12 @@ pub fn prepare_stamped(
     };
     let texts = match scope.project {
         Some(project) if !candidates.is_empty() => {
+            let name = storage_of(conn, scope.harness, scope.session)
+                .map_err(|error| format!("Error: could not read the message index: {error}"))?;
             let texts = rerank::candidate_texts(
                 conn,
                 scope.session,
+                name.as_ref().map(StorageName::id),
                 project,
                 &scope.memory_reader,
                 &candidates,
@@ -1454,6 +1464,7 @@ mod tests {
         let chunks = sources::search_chunks(
             &db,
             "chat",
+            Some(&crate::storage_name::StorageId::own("chat")),
             "project",
             10,
             i64::MAX,

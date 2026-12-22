@@ -247,3 +247,36 @@ fn a_summary_run_under_way_reads_its_references_after_a_revert_reaches_them() {
     drop(session);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// A switch to another harness can leave two summaries on the same messages.
+/// A revert that removes one of those messages takes both summaries, in the
+/// session and in `context.db`; one that lands after them takes neither.
+#[test]
+fn a_revert_into_a_message_two_summaries_cover_forgets_both() {
+    for (start, end) in [(7, 7), (6, 7)] {
+        for (from, left) in [(end, 1), (end + 1, 3)] {
+            let (dir, mut session, settings) = released("review-shared-range");
+            execute(
+                &session,
+                &format!(
+                    "DELETE FROM compartments WHERE sequence = 4;
+                     UPDATE compartments SET start_message = {start}, end_message = {end}
+                       WHERE sequence IN (2, 3);"
+                ),
+            );
+            session.load_summaries();
+            build(&mut session, &settings);
+            session.forget_summaries_from(from);
+            assert_eq!(session.summaries.len(), left, "{start}-{end} from {from}");
+            let stored = session
+                .db
+                .as_ref()
+                .unwrap()
+                .compartments("mock", "s1")
+                .unwrap();
+            assert_eq!(stored.len(), left, "{start}-{end} from {from}");
+            drop(session);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+}

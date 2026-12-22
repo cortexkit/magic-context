@@ -306,3 +306,29 @@ fn move_in_checkpoint_matches_tag_floor_without_a_request_floor() {
     assert_eq!(moved.tag_checkpoint, floor);
     assert_eq!(moved.tag_checkpoint, 42);
 }
+
+/// A chat that switched harness kept its tags under its earlier name; that
+/// name has none of its own any more.
+#[test]
+fn tag_floor_follows_a_chat_through_its_harness_switch() {
+    let root = tempfile::tempdir().unwrap();
+    let path = fixture(root.path());
+    let conn = open_connection(&path, Default::default()).unwrap();
+    mc_module::storage_name::set(
+        &conn,
+        ("broca", "now"),
+        &mc_module::storage_name::StorageName::own("opencode", "s1"),
+    )
+    .unwrap();
+    drop(conn);
+    assert_eq!(
+        answer(run(root.path(), "broca", "now")),
+        json!({"harness": "broca", "session": "now", "tag_floor": 42, "tags": 3})
+    );
+    assert_eq!(answer(run(root.path(), "opencode", "s1"))["tag_floor"], 0);
+    // A store no ck-mc of this version has upgraded yet has no mapping.
+    let conn = open_connection(&path, Default::default()).unwrap();
+    conn.execute_batch("DROP TABLE chat_storage_names").unwrap();
+    drop(conn);
+    assert_eq!(answer(run(root.path(), "opencode", "s1"))["tag_floor"], 42);
+}

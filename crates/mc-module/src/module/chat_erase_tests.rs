@@ -291,7 +291,9 @@ async fn project_removal_finishes_a_retired_chat_that_keeps_only_identity_eviden
         assert_eq!(held.len(), 1);
         assert_eq!(held[0].kind, ProjectChatFailureKind::RetireHoldsChat);
         assert_eq!(chat_progress(&db), ("deleting".into(), 0, 0));
-        assert!(crate::context_db::check_rollback_context_120(&db.path).is_err());
+        assert!(
+            crate::context_migrations::removal_120::check_rollback_on_a_copy(&db.path).is_err()
+        );
 
         db.with_connection(|conn| {
             let records = crate::retire::move_records::MoveRecords::read(conn).unwrap();
@@ -318,7 +320,7 @@ async fn project_removal_finishes_a_retired_chat_that_keeps_only_identity_eviden
             .await
             .unwrap();
         assert_eq!(chat_progress(&db), ("done".into(), 2, 0));
-        crate::context_db::check_rollback_context_120(&db.path).unwrap();
+        crate::context_migrations::removal_120::check_rollback_on_a_copy(&db.path).unwrap();
         drop(dir);
     }
 }
@@ -506,4 +508,139 @@ async fn project_removal_takes_write_lock_before_checking_chat_revision() {
         Err(Some(rusqlite::ErrorCode::DatabaseBusy))
     );
     assert_eq!(chat_progress(&db), ("done".into(), 2, 0));
+}
+#[test]
+fn chat_erase_index_only_evidence_uses_rowids() {
+    let mut conn = crate::context_db::ContextDb::fresh_in_memory();
+    conn.execute(
+        "INSERT INTO message_history_fts(session_id,message_id,message_ordinal,role,content)
+        VALUES ('chat','one',1,'user','only index evidence')",
+        [],
+    )
+    .unwrap();
+    crate::search::messages::row_map_tests::assert_fts_seeks(&mut conn, true, |conn| {
+        assert!(super::index_ownership(conn, "chat", true).unwrap());
+        assert!(!super::index_ownership(conn, "elsewhere", true).unwrap());
+    });
+}
+
+/// `chat.erase` for the session a harness switch left answers as for a chat
+/// this computer never held, and for the chat that went on it erases the
+/// rows stored under that earlier name.
+#[tokio::test]
+async fn chat_erase_follows_a_chat_through_its_harness_switch() {
+    use crate::storage_name::chat_tests::{rows_of, Twins, LEFT, NOW};
+    let twins = Twins::new();
+    twins.moved.with_connection(|conn| {
+        conn.execute(
+            "UPDATE session_meta SET is_subagent = ?2 WHERE session_id = ?1",
+            rusqlite::params![NOW.1, HistorySource::CleanSlate.column_value()],
+        )
+        .unwrap()
+    });
+    let db = &twins.moved;
+    let dir = tempfile::tempdir().unwrap();
+    let module = Module::new(
+        crate::transport::SubcRunnerClient::new(
+            dir.path().join("unused.sock"),
+            Arc::new(crate::child_scopes::ChildScopes::new("test")),
+        ),
+        Settings::default(),
+        Some(ContextDb::open(&db.path).unwrap()),
+        None,
+    );
+    let erase = |name: (&str, &str)| {
+        module.erase_chat(Request {
+            harness: name.0.into(),
+            session: name.1.into(),
+        })
+    };
+    let rows = db.with_connection(|conn| rows_of(conn, LEFT.1));
+    assert!(rows > 0);
+    let unknown = erase(("pi", "never-seen")).await.unwrap();
+    assert_eq!(erase(LEFT).await.unwrap(), unknown);
+    assert_eq!(db.with_connection(|conn| rows_of(conn, LEFT.1)), rows);
+
+    assert_eq!(erase(NOW).await.unwrap(), json!({"erased": true}));
+    db.with_connection(|conn| {
+        for name in [LEFT, NOW] {
+            assert_eq!(rows_of(conn, name.1), 0, "{name:?}");
+        }
+        let mapped: i64 = conn
+            .query_row("SELECT count(*) FROM chat_storage_names", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(mapped, 0);
+    });
+}
+
+/// A project removal reviews and erases the rows of a chat that switched
+/// harness, and one of the session it left takes none of them.
+#[tokio::test]
+async fn project_removal_follows_a_chat_through_its_harness_switch() {
+    use crate::storage_name::chat_tests::{rows_of, Twins, LEFT, NOW, PROJECT};
+    for removed in [NOW, LEFT] {
+        let twins = Twins::new();
+        let db = &twins.moved;
+        let project = if removed == NOW {
+            PROJECT
+        } else {
+            db.with_connection(|conn| {
+                conn.execute(
+                    "INSERT INTO session_projects(session_id,harness,project_path,updated_at) VALUES (?1,?2,'pj-left',1)",
+                    [LEFT.1, LEFT.0],
+                )
+                .unwrap()
+            });
+            "pj-left"
+        };
+        let review =
+            project_removal::review(db, None, project, BOX_ID, State::Disabled, 100).unwrap();
+        let reviewed: i64 = db.with_connection(|conn| {
+            conn.query_row(
+                "SELECT count(*) FROM project_removal_reviews, json_each(groups_json) g,
+                    json_each(g.value, '$.chats') c, json_each(c.value, '$.items') i
+                  WHERE i.value ->> 'kind' IN ('message_history_fts','message_fts_rowid_map','message_history_source','tags')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        });
+        let rows = db.with_connection(|conn| rows_of(conn, LEFT.1));
+        assert_eq!(reviewed, if removed == NOW { rows } else { 0 });
+        // The review's reply names no chat by an earlier name.
+        assert_eq!(review.to_string().contains(LEFT.1), removed == LEFT);
+        let removal = receipt::Receipt {
+            removal_id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+            project_id: project.into(),
+            removed_at_ms: 101,
+            owners: vec![receipt::Owner {
+                computer: BOX_ID.into(),
+                module: crate::MODULE_ID.into(),
+                scope: Scope::ThisComputer,
+                review_digest: review["review_digest"].as_str().unwrap().into(),
+                selected: vec!["chats".into()],
+                shared_with: None,
+            }],
+        };
+        project_removal::local::apply_with_sharing(db, &removal, BOX_ID, 101, || false).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let module = Module::new(
+            crate::transport::SubcRunnerClient::new(
+                dir.path().join("unused.sock"),
+                Arc::new(crate::child_scopes::ChildScopes::new("test")),
+            ),
+            Settings::default(),
+            Some(ContextDb::open(&db.path).unwrap()),
+            None,
+        );
+        module
+            .erase_reviewed_project_chats(db, &removal, BOX_ID)
+            .await
+            .unwrap();
+        assert_eq!(chat_progress(db), ("done".into(), 1, 0), "{removed:?}");
+        let left = db.with_connection(|conn| rows_of(conn, LEFT.1));
+        assert_eq!(left, if removed == NOW { 0 } else { rows }, "{removed:?}");
+    }
 }

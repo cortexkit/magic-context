@@ -37,6 +37,8 @@ pub(crate) enum Scope {
     /// `session_id`, in a table with no harness column.
     Session,
     /// The full-text message index, through its rowid map, a page at a time.
+    /// It and the other tables of [`crate::storage_name::TABLES`] hold the
+    /// chat's rows under its storage name.
     /// Each full-text row goes with its map row in the same transaction.
     MessageText,
     /// A publication of the session: `source_session_id`.
@@ -108,6 +110,10 @@ const fn deleted(
         reason,
     }
 }
+
+/// The table that says under which earlier name a chat's rows of the four
+/// message tables are stored ([`crate::storage_name`]).
+pub(crate) const STORAGE_NAMES: &str = "chat_storage_names";
 
 const H: Scope = Scope::Harness("");
 const S: Scope = Scope::Session;
@@ -230,6 +236,9 @@ pub(crate) const DELETED: &[Deleted] = &[
     deleted("subagent_invocations", H, ALL, RUNS),
     deleted("transform_decisions", H, ALL, RUNS),
     deleted("pending_session_cleanup", H, ALL, "a queued cleanup of the session, which this deletion does"),
+    // Last: until then a delete that starts again finds the chat's rows of
+    // the message tables through it.
+    deleted(STORAGE_NAMES, H, ALL, "where the session's message search rows are stored"),
 ];
 
 pub(crate) struct ImportScrub {

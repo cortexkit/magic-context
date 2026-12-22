@@ -250,3 +250,25 @@ fn harness_only_keeps_search_and_map_rowids_including_a_late_replacement() {
         assert!(moved.late_source_rows.is_empty() && !moved.source_advanced);
     }
 }
+
+#[test]
+fn harness_only_move_pairs_free_numbers_and_removes_displaced_text() {
+    let fixture = Fixture::new();
+    let conn = fixture.context();
+    conn.execute("INSERT INTO message_history_fts(rowid,session_id,message_id,message_ordinal,role,content) VALUES
+        (11,?1,'oc-1',1,'user','mapped'),(12,?1,'oc-1',1,'user','displaced'),(13,?1,'oc-2',2,'user','recoverable')", [SOURCE]).unwrap();
+    conn.execute(
+        "INSERT INTO message_fts_rowid_map(session_id,message_ordinal,fts_rowid) VALUES (?1,1,11)",
+        [SOURCE],
+    )
+    .unwrap();
+    conn.execute("INSERT INTO message_history_source(session_id,message_id,message_ordinal,harness,source_version,normalized_content_hash,role,updated_at)
+        VALUES (?1,'oc-1',1,'opencode2','','','user',0)", [SOURCE]).unwrap();
+    fixture.run(&kept_session(same_id())).unwrap();
+    let pairs = conn.prepare("SELECT f.rowid,m.fts_rowid FROM message_history_fts f
+        LEFT JOIN message_fts_rowid_map m ON m.session_id=f.session_id AND m.message_ordinal=f.message_ordinal
+        WHERE f.session_id=?1 ORDER BY f.rowid").unwrap()
+        .query_map([SOURCE], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?))).unwrap()
+        .collect::<Result<Vec<_>, _>>().unwrap();
+    assert_eq!(pairs, [(11, Some(11)), (13, Some(13))]);
+}

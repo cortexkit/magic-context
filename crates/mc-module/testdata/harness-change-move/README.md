@@ -19,9 +19,10 @@ its reads and lists to that recording byte for byte.
 
 App recordings normalize only `as_of_ms` and process-specific watch cursors.
 
-At schema 120, the expected current-build outputs are pinned in
+At schema 121, the expected current-build outputs are pinned in
 `quiet-operations.sha256` (whole context and session stores),
 `same-id-bytes.sha256` and `legacy-resume.sha256` (projected rows and replies).
-They account for the three new removal tables and the review issuer column.
-`cross-schema-120.txt` pins only the replies and journal hashes that embed
+They account for the three removal tables and the review issuer column of
+schema 120, and for the `chat_storage_names` table of schema 121.
+`cross-schema-121.txt` pins only the replies and journal hashes that embed
 the new snapshot header; the rest still uses the original cross-move witness.

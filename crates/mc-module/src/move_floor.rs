@@ -19,7 +19,7 @@
 
 use super::*;
 
-/// The entry a moved session's first view cut through.
+/// The oldest cut a moved session's destination can serve.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MoveFloor {
     /// The entry's ordinal, in the runner's numbering.
@@ -71,7 +71,7 @@ pub(super) fn breach(floor: &MoveFloor, cut: Option<(&str, Option<u64>)>) -> Opt
 }
 
 impl Session {
-    /// Record the cut of a moved session's first view as its floor.
+    /// Record how much history a moved session's destination cannot serve.
     pub(super) fn set_move_floor(&mut self, cut: Option<(u64, &str)>) {
         self.move_floor = cut.map(|(ordinal, mid)| MoveFloor {
             ordinal,
@@ -302,8 +302,8 @@ impl Session {
 
     /// Setup: take the move floor from the session's move fence when its
     /// saved state has none, as for a session moved before ck-mc kept the
-    /// floor there. The fence names the cut entry by id only, so the runner
-    /// places it. A session never moved, or one moved with no cut, has no
+    /// floor there. An older fence names the cut entry by id only, so the
+    /// runner places it. A session never moved, or one moved with no cut, has no
     /// floor. If the entry can't be placed, views publish as they did
     /// before the floor existed, and the next Setup tries again.
     pub(super) async fn load_move_floor<C: RunnerClient>(&mut self, client: &C) {
@@ -336,6 +336,13 @@ impl Session {
                 .as_str()
                 .is_none_or(|runner| runner == self.key.runner);
         if !names_this_session {
+            return;
+        }
+        if let (Some(ordinal), Some(mid)) = (
+            record["move_floor"]["ordinal"].as_u64(),
+            record["move_floor"]["mid"].as_str(),
+        ) {
+            self.set_move_floor(Some((ordinal, mid)));
             return;
         }
         let Some(mid) = record["cut"].as_str() else {

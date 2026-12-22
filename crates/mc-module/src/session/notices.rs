@@ -284,6 +284,8 @@ impl Session {
             self.index_ready = false;
             return None;
         }
+        self.index
+            .note_sealed_through(notice.sealed_through.as_ref().map(|at| at.ordinal));
         // No newest entry: the transcript is empty, and the read empties the
         // index.
         let extended = self

@@ -1,8 +1,10 @@
 //! The raw-message lane: the message index in `mc.db` and the search over it.
 //!
-//! Rows are keyed by host session id and message number (the runner's
-//! one-based ordinal), as the plugin keys them, so an imported session can
-//! search any index rows carried over from the plugin. Only user and
+//! Rows are keyed by the session id they were first written under
+//! ([`crate::storage_name`]) and message number (the runner's one-based
+//! ordinal), as the plugin keys them, so an imported session can search any
+//! index rows carried over from the plugin. How far a session is indexed
+//! (`message_history_index`) is kept under its current id. Only user and
 //! assistant text (including words sent through a tool) is indexed; tool
 //! output, reasoning, notices and agent relays are not.
 
@@ -16,6 +18,7 @@ use cortexkit_role_compaction::read::{Entry, Role};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 use crate::spoken::{self, Format};
+use crate::storage_name::{storage_of, StorageId, StorageName};
 
 use super::text::{
     contains_probe_verbatim, indexable_content, indexable_fragments, matched_snippet, preview,
@@ -24,6 +27,9 @@ use super::text::{
 
 #[path = "message_excerpt.rs"]
 mod excerpt;
+#[path = "message_row_map.rs"]
+pub(crate) mod row_map;
+use row_map::{delete_mapped, LegacyRows};
 
 /// Messages indexed in one transaction, so a long first catch-up never holds
 /// the write lock long.
@@ -122,6 +128,14 @@ mod reconcile_tests;
 mod statement_tests;
 
 #[cfg(test)]
+#[path = "message_row_map_tests.rs"]
+pub(crate) mod row_map_tests;
+
+#[cfg(test)]
+#[path = "message_index_pairing_faults_tests.rs"]
+mod pairing_faults_tests;
+
+#[cfg(test)]
 #[path = "text_budget_tests.rs"]
 mod text_budget_tests;
 
@@ -147,7 +161,7 @@ mod attribution_tests {
     fn fragment_hits(conn: &Connection, words: &str) -> Vec<MessageHit> {
         search(
             conn,
-            "s",
+            &StorageName::own("mock", "s"),
             &Query {
                 text: words,
                 limit: 5,
@@ -326,12 +340,12 @@ mod attribution_tests {
             .unwrap();
         assert_eq!(marked.digest, digest);
         super::reconcile(&mut conn, &Default::default(), "mock", "s", &[marked]).unwrap();
-        let hits = super::app_page(&conn, "s", "sapphire", 0, 10);
+        let hits = super::app_page(&conn, &StorageId::own("s"), "sapphire", 0, 10);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].role, "user");
         assert_eq!(hits[0].content, words);
-        assert!(super::app_page(&conn, "s", "alongside", 0, 10).is_empty());
-        assert!(super::app_page(&conn, "s", "working", 0, 10).is_empty());
+        assert!(super::app_page(&conn, &StorageId::own("s"), "alongside", 0, 10).is_empty());
+        assert!(super::app_page(&conn, &StorageId::own("s"), "working", 0, 10).is_empty());
     }
 
     #[test]
@@ -373,8 +387,11 @@ mod attribution_tests {
         )
         .unwrap();
         assert_eq!(super::content_of(&entry), "actual instruction");
-        assert!(super::app_page(&conn, "s", "hostmarker", 0, 10).is_empty());
-        assert_eq!(super::app_page(&conn, "s", "instruction", 0, 10).len(), 1);
+        assert!(super::app_page(&conn, &StorageId::own("s"), "hostmarker", 0, 10).is_empty());
+        assert_eq!(
+            super::app_page(&conn, &StorageId::own("s"), "instruction", 0, 10).len(),
+            1
+        );
     }
 
     #[test]
@@ -417,21 +434,19 @@ pub(crate) fn watermark(conn: &Connection, session: &str) -> rusqlite::Result<i6
         .unwrap_or(0))
 }
 
-fn delete_from(conn: &Connection, session: &str, from_number: i64) -> rusqlite::Result<bool> {
-    let fts = conn.execute(
-        "DELETE FROM message_history_fts
-          WHERE session_id = ?1 AND CAST(message_ordinal AS INTEGER) >= ?2",
-        params![session, from_number],
-    )?;
-    let map = conn.execute(
-        "DELETE FROM message_fts_rowid_map WHERE session_id = ?1 AND message_ordinal >= ?2",
-        params![session, from_number],
-    )?;
+fn delete_from(
+    conn: &Connection,
+    name: &StorageName,
+    from_number: i64,
+    legacy: &LegacyRows,
+) -> rusqlite::Result<bool> {
+    let mapped = delete_mapped(conn, name.id(), from_number, i64::MAX)?;
+    let (_, legacy) = legacy.delete(conn, name.id(), from_number, i64::MAX, usize::MAX)?;
     conn.execute(
         "DELETE FROM message_history_source WHERE session_id = ?1 AND message_ordinal >= ?2",
-        params![session, from_number],
+        params![name.id(), from_number],
     )?;
-    Ok(fts + map > 0)
+    Ok(mapped || legacy)
 }
 
 fn set_watermark(
@@ -448,33 +463,6 @@ fn set_watermark(
         params![session, number, now_ms(), harness],
     )?;
     Ok(())
-}
-
-/// A partially backfilled map cannot reach every legacy FTS row. Match the
-/// plugin's rowid-watermark sweep as well as deleting the mapped rows.
-/// Return whether legacy rows remain and whether any FTS row was deleted.
-pub(super) fn delete_fts_range(
-    conn: &Connection,
-    session: &str,
-    from: i64,
-    through: i64,
-    limit: i64,
-) -> rusqlite::Result<(bool, bool)> {
-    let mapped = conn.execute("DELETE FROM message_history_fts WHERE rowid IN (SELECT fts_rowid FROM message_fts_rowid_map WHERE session_id=?1 AND message_ordinal BETWEEN ?2 AND ?3)",params![session,from,through])?;
-    let (watermark, completed): (i64, bool) = conn
-        .query_row(
-            "SELECT watermark_rowid,completed FROM message_fts_rowid_map_backfill_state WHERE id=1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?
-        .unwrap_or((0, false));
-    if completed {
-        return Ok((false, mapped > 0));
-    }
-    let legacy = conn.execute("DELETE FROM message_history_fts WHERE rowid IN (SELECT rowid FROM message_history_fts WHERE rowid>?1 AND session_id=?2 AND CAST(message_ordinal AS INTEGER) BETWEEN ?3 AND ?4 LIMIT ?5)",params![watermark,session,from,through,limit])?;
-    let remains = conn.query_row("SELECT EXISTS(SELECT 1 FROM message_history_fts WHERE rowid>?1 AND session_id=?2 AND CAST(message_ordinal AS INTEGER) BETWEEN ?3 AND ?4)",params![watermark,session,from,through],|r|r.get(0))?;
-    Ok((remains, mapped + legacy > 0))
 }
 
 /// Setup checks the supplied entries after a restart without rebuilding unchanged
@@ -515,6 +503,9 @@ fn reconcile_batches(
     entries: &[Entry],
     byte_limit: usize,
 ) -> rusqlite::Result<WriteOutcome> {
+    let Some(name) = storage_of(conn, harness, session)? else {
+        return Ok(WriteOutcome::Stopped(LEFT_BEHIND));
+    };
     let mark = watermark(conn, session)?.max(0) as u64;
     let mut changed = Vec::new();
     {
@@ -523,7 +514,7 @@ fn reconcile_batches(
         )?;
         for entry in entries.iter().filter(|entry| entry.ordinal <= mark) {
             let stored: Option<(String, String, String, String)> = source
-                .query_row(params![session, entry.ordinal as i64], |r| {
+                .query_row(params![name.id(), entry.ordinal as i64], |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
                 })
                 .optional()?;
@@ -544,16 +535,23 @@ fn reconcile_batches(
     let mut changed = changed.into_iter().map(PreparedEntry::new).peekable();
     let mut prepared = VecDeque::new();
     let mut limit = RECONCILE_MAX_ROWS;
+    let mut legacy = None;
     loop {
         let count = fill_batch(&mut prepared, &mut changed, limit, byte_limit);
         if count == 0 {
             break;
         }
+        let legacy = match &mut legacy {
+            Some(legacy) => legacy,
+            slot => slot.insert(generation.legacy_rows(conn, name.id())?),
+        };
         #[cfg(test)]
         let wrapper_started = Instant::now();
         let (reconcile, timing) = crate::write_lock_timing::immediate(conn, |tx| {
-            if let Some(hold) = write_hold(tx, harness, session)? {
-                return Ok(Err(hold));
+            match write_name(tx, harness, session)? {
+                Err(hold) => return Ok(Err(Some(hold))),
+                Ok(now) if now != name => return Ok(Err(None)),
+                Ok(_) => (),
             }
             let started = Instant::now();
             let mut index_changed = false;
@@ -561,7 +559,7 @@ fn reconcile_batches(
             let mut text_bytes = 0;
             while rows < count {
                 let prepared = prepared.pop_front().unwrap();
-                index_changed |= replace_reconciled(tx, harness, session, &prepared)?;
+                index_changed |= replace_reconciled(tx, &name, &prepared, legacy)?;
                 rows += 1;
                 text_bytes += prepared.indexed().len();
                 if reconcile_budget_used(started) {
@@ -577,7 +575,11 @@ fn reconcile_batches(
         })?;
         let (rows, _text_bytes, advance_generation) = match reconcile {
             Ok(written) => written,
-            Err(hold) => return Ok(WriteOutcome::Stopped(hold)),
+            Err(Some(hold)) => return Ok(WriteOutcome::Stopped(hold)),
+            // The rows compared above are no longer this chat's.
+            Err(None) => {
+                return reconcile_batches(conn, generation, harness, session, entries, byte_limit)
+            }
         };
         if let Some(mut generation) = advance_generation {
             *generation += 1;
@@ -614,30 +616,27 @@ fn reconcile_batch_size(rows: usize, held: Duration) -> usize {
 
 fn replace_reconciled(
     tx: &Connection,
-    harness: &str,
-    session: &str,
+    name: &StorageName,
     prepared: &PreparedEntry<'_>,
+    legacy: &LegacyRows,
 ) -> rusqlite::Result<bool> {
     let entry = prepared.entry;
     let number = entry.ordinal as i64;
-    let mut index_changed = delete_fts_range(tx, session, number, number, -1)?.1;
-    index_changed |= tx.execute(
-        "DELETE FROM message_fts_rowid_map WHERE session_id=?1 AND message_ordinal=?2",
-        params![session, number],
-    )? > 0;
+    let mut index_changed = delete_mapped(tx, name.id(), number, number)?;
+    index_changed |= legacy.delete(tx, name.id(), number, number, usize::MAX)?.1;
     tx.execute(
         "DELETE FROM message_history_source WHERE session_id=?1 AND message_ordinal=?2",
-        params![session, number],
+        params![name.id(), number],
     )?;
-    Ok(index_changed | insert(tx, harness, session, prepared)?)
+    Ok(index_changed | insert(tx, name, prepared)?)
 }
 
 fn insert(
     conn: &Connection,
-    harness: &str,
-    session: &str,
+    name: &StorageName,
     prepared: &PreparedEntry<'_>,
 ) -> rusqlite::Result<bool> {
+    let session = name.id();
     let entry = prepared.entry;
     let content = &prepared.content;
     let number = entry.ordinal as i64;
@@ -656,10 +655,10 @@ fn insert(
             normalized_content_hash = excluded.normalized_content_hash, role = excluded.role,
             updated_at = excluded.updated_at",
     )?
-    .execute(params![session, entry.mid, number, entry.digest.to_string(), content_hash(content), role, harness, now_ms()])?;
+    .execute(params![session, entry.mid, number, entry.digest.to_string(), content_hash(content), role, name.harness(), now_ms()])?;
     drop(source_timing);
     if content.is_empty() {
-        return Ok(false);
+        return delete_mapped(conn, session, number, number);
     }
     let fts_timing = crate::notice_cost_timing::span("search.fts_insert");
     conn.prepare_cached(
@@ -683,8 +682,15 @@ fn insert(
         )?
         .execute(params![session, number, rowid, entry.written_at as i64])?;
     if mapped == 0 {
-        // Unlike a paired append, replacing a map entry can leave its old
-        // FTS row without a map entry.
+        // A dangling pointer can happen to name the row just inserted; in
+        // that case refresh the pointer without deleting the new text.
+        conn.prepare_cached(
+            "DELETE FROM message_history_fts
+            WHERE rowid=(SELECT fts_rowid FROM message_fts_rowid_map
+                         WHERE session_id=?1 AND message_ordinal=?2)
+              AND session_id=?1 AND CAST(message_ordinal AS INTEGER)=?2 AND rowid<>?3",
+        )?
+        .execute(params![session, number, rowid])?;
         conn.prepare_cached(
             "UPDATE message_fts_rowid_map SET fts_rowid = ?3, message_time_ms = ?4
              WHERE session_id = ?1 AND message_ordinal = ?2",
@@ -774,6 +780,25 @@ pub(super) fn write_hold(
     move_hold(tx, harness, session)
 }
 
+/// What a write for a chat's name left behind by a switch answers: its rows
+/// belong to the chat that went on ([`crate::storage_name`]).
+pub(super) const LEFT_BEHIND: crate::agent_data::gate::LocalMoveHold =
+    crate::agent_data::gate::LocalMoveHold::Away;
+
+/// [`write_hold`]'s question, and the name the chat's index rows are stored
+/// under when it may write them. Every transaction that writes the message
+/// tables asks, since a move in another process changes both answers.
+pub(super) fn write_name(
+    tx: &Connection,
+    harness: &str,
+    session: &str,
+) -> rusqlite::Result<Result<StorageName, crate::agent_data::gate::LocalMoveHold>> {
+    if let Some(hold) = write_hold(tx, harness, session)? {
+        return Ok(Err(hold));
+    }
+    Ok(storage_of(tx, harness, session)?.ok_or(LEFT_BEHIND))
+}
+
 /// End a write transaction that [`write_hold`] stopped. On a retire's
 /// answer `write_hold` counted the refused write on the chat's retire row,
 /// and only that count is committed; a move's answer wrote nothing, and the
@@ -861,17 +886,66 @@ fn index_batches(
         if count == 0 {
             break;
         }
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let boundary = |mark| {
+            prepared
+                .iter()
+                .take(count)
+                .any(|p| p.entry.ordinal as i64 == mark)
+        };
         #[cfg(any(test, feature = "context-db-timing"))]
-        let clock = crate::search_write_timing::Clock::start();
-        if let Some(hold) = write_hold(&tx, harness, session)? {
-            end_stopped(tx, hold)?;
-            return Ok(WriteOutcome::Stopped(hold));
-        }
+        let clock;
+        // The rows the map lacks, with the name they were looked up under.
+        let load = |conn: &Connection| -> rusqlite::Result<Option<(StorageName, LegacyRows)>> {
+            storage_of(conn, harness, session)?
+                .map(|name| {
+                    let rows = generation.legacy_rows(conn, name.id())?;
+                    Ok((name, rows))
+                })
+                .transpose()
+        };
+        let before = watermark(conn, session)?;
+        let collect = boundary(before)
+            && match storage_of(conn, harness, session)? {
+                Some(name) => !row_map::has_number(conn, name.id(), before)?,
+                None => false,
+            };
+        let mut legacy = if collect { load(conn)? } else { None };
+        let (tx, name, legacy, mut mark) = loop {
+            let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            #[cfg(any(test, feature = "context-db-timing"))]
+            let started = crate::search_write_timing::Clock::start();
+            let name = match write_name(&tx, harness, session)? {
+                Ok(name) => name,
+                Err(hold) => {
+                    end_stopped(tx, hold)?;
+                    return Ok(WriteOutcome::Stopped(hold));
+                }
+            };
+            let mark = watermark(&tx, session)?;
+            let chosen = if !boundary(mark) || row_map::has_number(&tx, name.id(), mark)? {
+                Some(LegacyRows::default())
+            } else {
+                legacy
+                    .take()
+                    .filter(|(read, _)| *read == name)
+                    .map(|(_, rows)| rows)
+            };
+            if let Some(chosen) = chosen {
+                #[cfg(any(test, feature = "context-db-timing"))]
+                {
+                    clock = started;
+                }
+                break (tx, name, chosen, mark);
+            }
+            drop(tx);
+            // A concurrent writer moved the boundary to an unmapped number,
+            // or a move changed where the chat's rows are. Load the chat's
+            // candidates off-lock, then recheck both.
+            legacy = load(conn)?;
+        };
         let mut index_changed = false;
         #[cfg(any(test, feature = "context-db-timing"))]
         let (mut rows, mut text_bytes) = (0, 0);
-        let mut mark = watermark(&tx, session)?;
         for prepared in prepared.drain(..count) {
             let entry = prepared.entry;
             let number = entry.ordinal as i64;
@@ -896,7 +970,7 @@ fn index_batches(
                     .query_row(
                         "SELECT message_id, normalized_content_hash, role FROM message_history_source
                           WHERE session_id = ?1 AND message_ordinal = ?2",
-                        params![session, number],
+                        params![name.id(), number],
                         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                     )
                     .optional()?;
@@ -908,9 +982,9 @@ fn index_batches(
                 }) {
                     continue;
                 }
-                index_changed |= delete_from(&tx, session, number)?;
+                index_changed |= delete_from(&tx, &name, number, &legacy)?;
             }
-            index_changed |= insert(&tx, harness, session, &prepared)?;
+            index_changed |= insert(&tx, &name, &prepared)?;
             #[cfg(any(test, feature = "context-db-timing"))]
             {
                 rows += 1;
@@ -996,16 +1070,42 @@ pub fn forget_from(
     session: &str,
     from_ordinal: u64,
 ) -> rusqlite::Result<()> {
+    forget_with_generation(
+        conn,
+        &IndexGeneration::default(),
+        harness,
+        session,
+        from_ordinal,
+    )
+}
+
+fn forget_with_generation(
+    conn: &mut Connection,
+    generation: &IndexGeneration,
+    harness: &str,
+    session: &str,
+    from_ordinal: u64,
+) -> rusqlite::Result<()> {
     let from_number = from_ordinal as i64;
+    let Some(name) = storage_of(conn, harness, session)? else {
+        return Ok(());
+    };
+    let legacy = generation.legacy_rows(conn, name.id())?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if let Some(hold) = write_hold(&tx, harness, session)? {
-        return end_stopped(tx, hold);
+    match write_name(&tx, harness, session)? {
+        Err(hold) => return end_stopped(tx, hold),
+        // A move changed where the chat's rows are since they were looked up.
+        Ok(now) if now != name => {
+            drop(tx);
+            return forget_with_generation(conn, generation, harness, session, from_ordinal);
+        }
+        Ok(_) => (),
     }
+    let changed = delete_from(&tx, &name, from_number, &legacy)?;
     if watermark(&tx, session)? >= from_number {
-        delete_from(&tx, session, from_number)?;
         set_watermark(&tx, harness, session, from_number - 1)?;
     }
-    tx.commit()
+    generation.commit(tx, changed)
 }
 
 /// One generation for a single ck-mc process's index writers and readers.
@@ -1016,13 +1116,37 @@ pub fn forget_from(
 /// Pair commits that can change that set with the reader's first SQLite
 /// read, so a WAL snapshot cannot cache coverage for a different generation.
 #[derive(Default)]
-pub(crate) struct IndexGeneration(std::sync::Mutex<u64>);
+pub(crate) struct IndexGeneration {
+    generation: std::sync::Mutex<u64>,
+    legacy: std::sync::Mutex<Option<row_map::LegacyIndex>>,
+}
 
 impl IndexGeneration {
     fn lock(&self) -> std::sync::MutexGuard<'_, u64> {
-        self.0
+        self.generation
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Load the store's legacy rowids once, independently of the lock used
+    /// to pair readers' generations with write commits.
+    pub(super) fn legacy_rows(
+        &self,
+        conn: &Connection,
+        id: &StorageId,
+    ) -> rusqlite::Result<LegacyRows> {
+        if row_map::cleanup_done(conn)? {
+            return Ok(LegacyRows::default());
+        }
+        let mut index = self
+            .legacy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let index = match &mut *index {
+            Some(index) => index,
+            slot => slot.insert(row_map::LegacyIndex::read(conn)?),
+        };
+        Ok(index.for_chat(id))
     }
 
     pub(crate) fn snapshot<T>(&self, read_first: impl FnOnce() -> T) -> (u64, T) {
@@ -1152,8 +1276,7 @@ fn unmapped_rowids(reach: &Reach) -> Option<rusqlite::types::Value> {
 
 /// Above this many unmapped full-text rows the coverage proof gives up and
 /// every session keeps the unscreened query. Finding a row's session reads
-/// its stored content, and a store whose rows the plugin has not yet mapped
-/// can have millions of them.
+/// its stored row, and an older store can have millions of unmapped rows.
 const UNMAPPED_LIMIT: usize = 10_000;
 
 /// Which full-text rows of the store are missing from
@@ -1161,7 +1284,9 @@ const UNMAPPED_LIMIT: usize = 10_000;
 /// connection. This is the TypeScript plugin's coverage check
 /// (`message-fts-session-filter.ts`), which screens a session by its mapped
 /// rowids only when no physical row of the store whose rowid the map lacks
-/// belongs to it. Here a session that owns such rows is screened too, by
+/// belongs to it. The background row-map cleanup checks chat and ordinal
+/// mismatches; search deliberately checks only rowids. A session that owns
+/// missing rowids is screened by
 /// its mapped rowids and those rows' rowids ([`Reach::Partly`]). The plugin
 /// finds those rows with SQL `EXCEPT`, which takes about two seconds on a
 /// store of two million messages; here the map's rowids are sorted and
@@ -1195,16 +1320,16 @@ impl Coverage {
         self.generation = Some(generation);
     }
 
-    /// Whether every full-text row of `session` has its rowid in the map.
-    pub fn complete(&mut self, conn: &Connection, session: &str) -> bool {
-        self.unmapped(conn, session)
+    /// Whether every full-text row stored under `id` has its rowid in the map.
+    pub fn complete(&mut self, conn: &Connection, id: &StorageId) -> bool {
+        self.unmapped(conn, id)
             .is_some_and(|rowids| rowids.is_empty())
     }
 
-    /// The rowids of `session`'s full-text rows that the map lacks, in
-    /// ascending order (empty when the map has them all), or `None` when no
+    /// The rowids of the full-text rows stored under `id` that the map
+    /// lacks, in ascending order (empty when the map has them all), or `None` when no
     /// proof could be made.
-    pub fn unmapped(&mut self, conn: &Connection, session: &str) -> Option<Arc<[i64]>> {
+    pub fn unmapped(&mut self, conn: &Connection, id: &StorageId) -> Option<Arc<[i64]>> {
         if self.generation.is_none()
             || self
                 .proof
@@ -1220,7 +1345,7 @@ impl Coverage {
         match self.proof.as_ref().map(|proof| &proof.incomplete) {
             Some(Incomplete::Sessions(sessions)) => Some(
                 sessions
-                    .get(session)
+                    .get(id.as_str())
                     .cloned()
                     .unwrap_or_else(|| Arc::from([])),
             ),
@@ -1236,37 +1361,70 @@ impl Coverage {
 
 /// The full-text rows whose rowid the map lacks, by the session owning each.
 fn unmapped_sessions(conn: &Connection) -> rusqlite::Result<Incomplete> {
-    let mut mapped: Vec<i64> = conn
-        .prepare("SELECT fts_rowid FROM message_fts_rowid_map")?
-        .query_map([], |row| row.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    mapped.sort_unstable();
-    let mut mapped = mapped.into_iter().peekable();
-    // FTS5 keeps one row-size entry per physical row, keyed by its rowid.
-    let mut statement = conn.prepare("SELECT id FROM message_history_fts_docsize ORDER BY id")?;
-    let mut rows = statement.query([])?;
+    let _snapshot = conn
+        .is_autocommit()
+        .then(|| conn.unchecked_transaction())
+        .transpose()?;
+    let first = row_map::cleanup::unscanned_start(conn)?;
     let mut missing = Vec::new();
-    while let Some(row) = rows.next()? {
-        let id: i64 = row.get(0)?;
-        while mapped.next_if(|rowid| *rowid < id).is_some() {}
-        if mapped.peek() != Some(&id) {
-            if missing.len() == UNMAPPED_LIMIT {
-                return Ok(Incomplete::All);
+    if let Some(first) = first {
+        // The size table and the rowid index are narrow; visiting the text
+        // table for every paired row would dominate a search on cold pages.
+        let mut map = conn.prepare_cached(
+            "SELECT fts_rowid FROM message_fts_rowid_map
+            WHERE fts_rowid>=?1 ORDER BY fts_rowid",
+        )?;
+        let mut docsize = conn.prepare_cached(
+            "SELECT id FROM message_history_fts_docsize
+            WHERE id>=?1 ORDER BY id",
+        )?;
+        let mut mapped = map.query([first])?;
+        let mut docs = docsize.query([first])?;
+        let mut next = mapped.next()?.map(|row| row.get::<_, i64>(0)).transpose()?;
+        while let Some(row) = docs.next()? {
+            let id = row.get::<_, i64>(0)?;
+            while next.is_some_and(|rowid| rowid < id) {
+                next = mapped.next()?.map(|row| row.get(0)).transpose()?;
             }
-            missing.push(id);
+            if next != Some(id) {
+                if missing.len() == UNMAPPED_LIMIT {
+                    return Ok(Incomplete::All);
+                }
+                missing.push(id);
+            }
         }
     }
-    drop(rows);
-    let mut owner = conn.prepare("SELECT session_id FROM message_history_fts WHERE rowid = ?1")?;
+    let deferred = row_map::cleanup::deferred_rowids(conn)?;
+    if !deferred.is_empty() {
+        let mut check = conn.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM message_history_fts_docsize
+            WHERE id=?1 AND NOT EXISTS (SELECT 1 FROM message_fts_rowid_map WHERE fts_rowid=?1))",
+        )?;
+        for id in deferred {
+            if first.is_some_and(|first| id >= first) {
+                continue;
+            }
+            if check.query_row([id], |row| row.get::<_, bool>(0))? {
+                if missing.len() == UNMAPPED_LIMIT {
+                    return Ok(Incomplete::All);
+                }
+                missing.push(id);
+            }
+        }
+    }
+    if missing.is_empty() {
+        return Ok(Incomplete::Sessions(HashMap::new()));
+    }
+    missing.sort_unstable();
+    let mut owner =
+        conn.prepare_cached("SELECT c0 FROM message_history_fts_content WHERE id=?1")?;
     let mut sessions: HashMap<String, Vec<i64>> = HashMap::new();
-    // `missing` is in ascending order, so each session's list is too.
     for id in missing {
-        let session: Option<rusqlite::types::Value> =
-            owner.query_row(params![id], |row| row.get(0)).optional()?;
-        // Searches bind the session as text, which never equals a stored
-        // value of another type.
-        if let Some(rusqlite::types::Value::Text(session)) = session {
-            sessions.entry(session).or_default().push(id);
+        let mut rows = owner.query([id])?;
+        if let Some(row) = rows.next()? {
+            if let Ok(session) = row.get_ref(0)?.as_str() {
+                sessions.entry(session.to_owned()).or_default().push(id);
+            }
         }
     }
     Ok(Incomplete::Sessions(
@@ -1277,35 +1435,40 @@ fn unmapped_sessions(conn: &Connection) -> rusqlite::Result<Incomplete> {
     ))
 }
 
-/// How the message lane reaches `session`'s rows. A dated read joins the
-/// rowid map anyway, so it only ever finds mapped rows and can always be
-/// screened by them alone, as the plugin does.
+/// How the message lane reaches the rows of the chat stored under `name`. A
+/// dated read joins the rowid map anyway, so it only ever finds mapped rows
+/// and can always be screened by them alone, as the plugin does.
 pub fn reach(
     conn: &Connection,
     coverage: &mut Coverage,
-    session: &str,
+    name: &StorageName,
     dates: Option<DateRange>,
 ) -> Reach {
     let mapped = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM message_fts_rowid_map WHERE session_id = ?1)",
-        params![session],
+        params![name.id()],
         |row| row.get::<_, bool>(0),
     );
     match mapped {
         // Every writer of the index maps each row it adds and raises the
         // session's watermark in the same transaction.
-        Ok(false) if watermark(conn, session).is_ok_and(|mark| mark <= 0) => return Reach::Nothing,
+        Ok(false) if watermark(conn, name.chat()).is_ok_and(|mark| mark <= 0) => {
+            return Reach::Nothing
+        }
         Ok(_) => {}
         Err(_) => return Reach::Unmapped,
     }
     if dates.is_some() {
         return Reach::Mapped;
     }
-    screened_reach(conn, coverage, session)
+    screened_reach(conn, coverage, name.id())
 }
 
-pub(crate) fn screened_reach(conn: &Connection, coverage: &mut Coverage, session: &str) -> Reach {
-    match coverage.unmapped(conn, session) {
+pub(crate) fn screened_reach(conn: &Connection, coverage: &mut Coverage, id: &StorageId) -> Reach {
+    if row_map::stable_pairs(conn, id).unwrap_or(false) {
+        return Reach::Mapped;
+    }
+    match coverage.unmapped(conn, id) {
         Some(rowids) if rowids.is_empty() => Reach::Mapped,
         Some(rowids) => Reach::Partly(rowids),
         None => Reach::Unmapped,
@@ -1315,7 +1478,7 @@ pub(crate) fn screened_reach(conn: &Connection, coverage: &mut Coverage, session
 /// The session and filters every full-text read of one search shares.
 #[derive(Clone, Copy)]
 struct Within<'a> {
-    session: &'a str,
+    id: &'a StorageId,
     /// The newest message number a read may return.
     cutoff: i64,
     dates: Option<DateRange>,
@@ -1435,7 +1598,7 @@ fn query_raw_after(
         let visible = serde_json::to_string(&within.visible.cloned().unwrap_or_default())
             .expect("ordinals serialize");
         let mut values: Vec<rusqlite::types::Value> = vec![
-            within.session.to_owned().into(),
+            within.id.as_str().to_owned().into(),
             matching.into(),
             within.cutoff.into(),
             within.dates.map(|dates| dates.from).into(),
@@ -1518,12 +1681,12 @@ fn window(raw: &[Row], fetch: usize, within: Within) -> Vec<Row> {
 /// read uses [`app_page_with_reach`] to continue from a ranked position.
 pub fn app_page(
     conn: &Connection,
-    session: &str,
+    id: &StorageId,
     text: &str,
     offset: usize,
     limit: usize,
 ) -> Vec<MessageHit> {
-    app_rows(conn, session, text, offset, None, limit, &Reach::Unmapped)
+    app_rows(conn, id, text, offset, None, limit, &Reach::Unmapped)
         .iter()
         .enumerate()
         .map(|(index, row)| hit(row, text, 1.0 / (offset + index + 1) as f64))
@@ -1540,14 +1703,14 @@ pub(crate) struct AppPosition {
 
 pub(crate) fn app_page_with_reach(
     conn: &Connection,
-    session: &str,
+    id: &StorageId,
     text: &str,
     after: Option<AppPosition>,
     seen: usize,
     limit: usize,
     reach: &Reach,
 ) -> Vec<(MessageHit, AppPosition)> {
-    app_rows(conn, session, text, 0, after, limit, reach)
+    app_rows(conn, id, text, 0, after, limit, reach)
         .into_iter()
         .enumerate()
         .map(|(index, row)| {
@@ -1563,7 +1726,7 @@ pub(crate) fn app_page_with_reach(
 
 fn app_rows(
     conn: &Connection,
-    session: &str,
+    id: &StorageId,
     text: &str,
     offset: usize,
     after: Option<AppPosition>,
@@ -1571,7 +1734,7 @@ fn app_rows(
     reach: &Reach,
 ) -> Vec<Row> {
     let within = Within {
-        session,
+        id,
         cutoff: i64::MAX,
         dates: None,
         visible: None,
@@ -1630,7 +1793,7 @@ fn count_matches(conn: &Connection, within: Within, fts: &str, visible_count: bo
                 screen(within.reach, 7)
             ),
             vec![
-                within.session.to_owned().into(),
+                within.id.as_str().to_owned().into(),
                 matching.into(),
                 dates.from.into(),
                 dates.to.into(),
@@ -1647,7 +1810,7 @@ fn count_matches(conn: &Connection, within: Within, fts: &str, visible_count: bo
                 screen(within.reach, 5)
             ),
             vec![
-                within.session.to_owned().into(),
+                within.id.as_str().to_owned().into(),
                 matching.into(),
                 within.cutoff.into(),
                 visible.into(),
@@ -1688,7 +1851,7 @@ fn count_matches(conn: &Connection, within: Within, fts: &str, visible_count: bo
 /// they were left out because the model already sees them.
 pub fn count_live_matches(
     conn: &Connection,
-    session: &str,
+    id: &StorageId,
     query: &str,
     cutoff: i64,
     dates: Option<DateRange>,
@@ -1697,7 +1860,7 @@ pub fn count_live_matches(
 ) -> u64 {
     let fts = sanitize_fts_query(query.trim());
     let eligible = Within {
-        session,
+        id,
         cutoff,
         dates,
         visible,
@@ -1738,29 +1901,21 @@ fn hit(row: &Row, query: &str, score: f64) -> MessageHit {
     }
 }
 
-/// Search the session's messages up to message `cutoff`. With no probes,
-/// the ANDed query ranks alone (falling back to its ORed form when
+/// Search the messages of the chat stored under `name`, up to message
+/// `cutoff`. With no probes, the ANDed query ranks alone (falling back to its ORed form when
 /// `relaxed` and it found nothing); with probes, the query and each probe
 /// rank separately and fuse, each probe weighted by how rare it is.
 pub fn search(
     conn: &Connection,
-    session: &str,
+    name: &StorageName,
     wanted: &Query,
     cutoff: i64,
     relaxed: bool,
     reach: &Reach,
 ) -> Vec<MessageHit> {
-    search_at(
-        conn,
-        session,
-        wanted,
-        &[wanted.limit],
-        cutoff,
-        relaxed,
-        reach,
-    )
-    .pop()
-    .unwrap_or_default()
+    search_at(conn, name, wanted, &[wanted.limit], cutoff, relaxed, reach)
+        .pop()
+        .unwrap_or_default()
 }
 
 /// [`search`] at several depths from one set of reads: for each of
@@ -1770,20 +1925,20 @@ pub fn search(
 /// list equals a separate search at that limit.
 pub fn search_at(
     conn: &Connection,
-    session: &str,
+    name: &StorageName,
     wanted: &Query,
     limits: &[usize],
     cutoff: i64,
     relaxed: bool,
     reach: &Reach,
 ) -> Vec<Vec<MessageHit>> {
-    search_at_with_role(conn, session, wanted, limits, cutoff, relaxed, reach, None)
+    search_at_with_role(conn, name, wanted, limits, cutoff, relaxed, reach, None)
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn search_at_with_role(
     conn: &Connection,
-    session: &str,
+    name: &StorageName,
     wanted: &Query,
     limits: &[usize],
     cutoff: i64,
@@ -1802,7 +1957,7 @@ pub(super) fn search_at_with_role(
         return limits.iter().map(|_| Vec::new()).collect();
     }
     let within = Within {
-        session,
+        id: name.id(),
         cutoff,
         dates,
         visible,
@@ -1834,7 +1989,7 @@ pub(super) fn search_at_with_role(
             })
             .collect();
     }
-    let corpus = watermark(conn, session).unwrap_or(0).min(cutoff.max(0)) as f64;
+    let corpus = watermark(conn, name.chat()).unwrap_or(0).min(cutoff.max(0)) as f64;
     let mut lists: Vec<(Vec<Row>, f64)> = Vec::new();
     if !base.is_empty() {
         lists.push((read(&base), 1.0));

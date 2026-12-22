@@ -199,6 +199,7 @@ pub mod engram_catalog;
 #[cfg(test)]
 mod log_manifest_tests;
 pub mod private_permissions;
+pub mod storage_name;
 pub mod storage_paths;
 #[cfg(test)]
 pub(crate) mod test_log;

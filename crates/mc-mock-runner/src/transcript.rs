@@ -15,6 +15,7 @@ use cortexkit_role_compaction::read::{
 };
 use cortexkit_role_compaction::view::AppliedView;
 use cortexkit_role_compaction::wire::Refusal;
+use cortexkit_role_compaction::SealedThrough;
 
 #[derive(Clone, Debug)]
 pub struct Transcript {
@@ -49,6 +50,45 @@ impl Transcript {
             next_mid: 1,
             markers: Vec::new(),
         }
+    }
+
+    /// A transcript that already holds `entries`, whose numbers go up to
+    /// `checkpoint` or less. The next number is `checkpoint + 1`, also when
+    /// the entries hold fewer numbered parts than that.
+    pub fn with_entries(entries: Vec<Entry>, checkpoint: u64) -> Self {
+        let numbered = entries
+            .iter()
+            .flat_map(|entry| &entry.parts)
+            .filter(|part| part.tag.is_some())
+            .count() as u64;
+        let newest_mid = entries
+            .iter()
+            .filter_map(|entry| entry.mid.strip_prefix("msg")?.parse::<u64>().ok())
+            .max()
+            .unwrap_or(0);
+        Self {
+            checkpoint: checkpoint
+                .checked_sub(numbered)
+                .expect("the checkpoint is at least the number of numbered parts"),
+            next_mid: newest_mid.max(entries.len() as u64) + 1,
+            entries,
+            markers: Vec::new(),
+        }
+    }
+
+    /// Name the parts of every entry through `ordinal` by their positions,
+    /// and return the last of those entries with the highest number so far.
+    pub(crate) fn seal(&mut self, ordinal: u64) -> SealedThrough {
+        let mut checkpoint = 0;
+        for entry in &mut self.entries[..ordinal as usize] {
+            for (position, part) in entry.parts.iter_mut().enumerate() {
+                part.id = position.to_string();
+                checkpoint = checkpoint.max(part.tag.unwrap_or(0));
+            }
+            entry.digest = entry_digest(entry.role.clone(), entry.notice.as_ref(), &entry.parts);
+        }
+        let last = &self.entries[ordinal as usize - 1];
+        SealedThrough::new(last.ordinal, last.mid.clone(), checkpoint)
     }
 
     /// Write a compaction marker covering every message through `mid`, as a

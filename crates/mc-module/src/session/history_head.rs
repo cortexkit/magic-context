@@ -532,6 +532,15 @@ impl Session {
         self.render_head_for(settings, true)
     }
 
+    /// The name this chat's message index is stored under, or `None` when it
+    /// has none. A read that fails dates no message, as a failed read of the
+    /// index itself does.
+    fn stored_name(&self, conn: &rusqlite::Connection) -> Option<crate::storage_name::StorageName> {
+        crate::storage_name::storage_of(conn, &self.key.harness, &self.key.session)
+            .ok()
+            .flatten()
+    }
+
     /// Fill in the days each of `rows` shows in its heading: the UTC days
     /// its first and last message were written ([`crate::summary::dates`]).
     /// Each time comes from the first place that knows it: the transcript
@@ -593,12 +602,9 @@ impl Session {
             .collect();
         let searched: HashMap<(i64, String), u64> = match &self.db {
             Some(db) if !unsaved.is_empty() => db.with_connection(|conn| {
-                crate::summary::dates::search_times(
-                    conn,
-                    &self.key.harness,
-                    &self.key.session,
-                    &unsaved,
-                )
+                self.stored_name(conn)
+                    .map(|name| crate::summary::dates::search_times(conn, &name, &unsaved))
+                    .unwrap_or_default()
             }),
             _ => HashMap::new(),
         };
@@ -627,6 +633,7 @@ impl Session {
             .collect();
         if !undated.is_empty() {
             let mut resolve = |conn: Option<&rusqlite::Connection>| {
+                let stored = conn.and_then(|conn| Some((conn, self.stored_name(conn)?)));
                 let times = crate::summary::dates::StoredTimes {
                     saved: |near| {
                         self.store
@@ -634,13 +641,8 @@ impl Session {
                             .and_then(|store| store.message_time_near(&self.key, near))
                     },
                     searched: |near| {
-                        conn.and_then(|conn| {
-                            crate::summary::dates::search_time_near(
-                                conn,
-                                &self.key.harness,
-                                &self.key.session,
-                                near,
-                            )
+                        stored.as_ref().and_then(|(conn, name)| {
+                            crate::summary::dates::search_time_near(conn, name, near)
                         })
                     },
                 };

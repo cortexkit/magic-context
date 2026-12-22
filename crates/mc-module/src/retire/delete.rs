@@ -17,8 +17,14 @@
 //! retire decided beforehand that everything stored under that id is the
 //! retired agent's ([`super::decide`]). Only the tables in
 //! [`super::tables`] are touched.
+//!
+//! The four large message tables are the exception to "keyed by its chat
+//! id": a chat that switched harness keeps its rows there under an earlier
+//! name ([`crate::storage_name`]). Those rows go with the chat, and the chat
+//! id a switch left behind deletes none of them. The mapping that finds them
+//! goes last, so a delete cut off part way still finds the rest.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -28,11 +34,12 @@ use super::{
     metadata,
     move_records::MoveRecords,
     rows::Stamp,
-    tables::{ImportAction, Scope, DELETED, IMPORT_SCRUB},
+    tables::{ImportAction, Scope, DELETED, IMPORT_SCRUB, STORAGE_NAMES},
 };
 use crate::move_batches::{
     harness_rows, message_rowids_for_retire, quoted, write_window_open, Writer,
 };
+use crate::storage_name::{self, StorageId};
 
 /// A retired-chat check may walk the legacy search table for several chats.
 /// Count a malformed owner by rowid so those walks do not count it twice.
@@ -104,12 +111,65 @@ pub(crate) struct Target<'a> {
 }
 
 /// One kind of row write a step makes.
+#[derive(Clone)]
 struct Step {
     table: String,
     scope: Scope,
     /// The table has no rowid (`WITHOUT ROWID`); its rows are deleted by
     /// their key, a bounded chunk at a time.
     keyed: bool,
+}
+
+/// Whose rows of a step's table go, checked again for every row.
+enum Owner<'a> {
+    /// The rows are keyed by the chat's current id.
+    Chat(&'a str),
+    /// The rows of a message table stored under `id`. It must still be the
+    /// chat's when each row goes: a harness switch that committed meanwhile
+    /// gave them to another chat.
+    Stored { chat: &'a str, id: StorageId },
+    /// The rows of a message table that carry this chat id belong to the chat
+    /// that went on from it: this one has none.
+    LeftBehind,
+}
+
+impl<'a> Owner<'a> {
+    /// The owners of the step's rows, one for each id the chat's are under.
+    fn of(conn: &Connection, step: &Step, chat: &'a str) -> Result<Vec<Self>, String> {
+        if !storage_name::TABLES.contains(&step.table.as_str()) {
+            return Ok(vec![Self::Chat(chat)]);
+        }
+        let mut owners: Vec<_> = storage_name::ids_of_chat(conn, chat)
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .map(|id| Self::Stored { chat, id })
+            .collect();
+        if owners.is_empty() {
+            owners.push(Self::LeftBehind);
+        }
+        Ok(owners)
+    }
+
+    /// The id the rows carry.
+    fn key(&self) -> Option<&str> {
+        match self {
+            Self::Chat(chat) => Some(chat),
+            Self::Stored { id, .. } => Some(id.as_str()),
+            Self::LeftBehind => None,
+        }
+    }
+
+    fn check(&self, tx: &Connection) -> Result<(), String> {
+        let Self::Stored { chat, id } = self else {
+            return Ok(());
+        };
+        let ids = storage_name::ids_of_chat(tx, chat).map_err(|error| error.to_string())?;
+        if ids.contains(id) {
+            Ok(())
+        } else {
+            Err("the chat's message rows went to another chat during the delete".into())
+        }
+    }
 }
 
 /// Delete every row of the chat that [`super::tables`] says goes, under
@@ -267,7 +327,6 @@ fn delete_overwriting(
     }
     let steps = steps(conn)?;
     let mut removed = Removed::default();
-    scrub_import(conn, session, &mut removed)?;
     let staging = super::move_records::remove_staging(conn, session, harnesses)?;
     removed.rows += staging.rows;
     removed.orphan_move_batches = staging.orphan_batches;
@@ -291,7 +350,13 @@ fn delete_overwriting(
     if let Purpose::Retire(agent) = purpose {
         delete_agent_memory(conn, agent, &mut removed)?;
     }
+    let mut owned = Vec::new();
     for step in steps {
+        for owner in Owner::of(conn, &step, session)? {
+            owned.push((step.clone(), owner));
+        }
+    }
+    for (step, owner) in owned {
         if matches!(purpose, Purpose::ProjectRemoval)
             && matches!(
                 step.table.as_str(),
@@ -307,6 +372,12 @@ fn delete_overwriting(
             // for a retry even when there is no saved runner state.
             continue;
         }
+        if matches!(purpose, Purpose::Erase(_) | Purpose::ProjectRemoval)
+            && step.table == STORAGE_NAMES
+        {
+            // Goes with the ownership proof at the very end.
+            continue;
+        }
         if step.scope == Scope::Publication {
             // The chat's kept classification rows lose their excerpt
             // before the publications go; neither depends on the other.
@@ -319,15 +390,14 @@ fn delete_overwriting(
         let rows = if matches!(purpose, Purpose::Erase(_) | Purpose::ProjectRemoval)
             && step.scope == Scope::MessageText
         {
-            // Check the FTS table itself during chat.erase, so even a stray
-            // row missing from the rowid map is erased.
-            conn.prepare("SELECT rowid FROM message_history_fts WHERE session_id=?1 ORDER BY rowid")
-                .and_then(|mut statement| {
-                    statement.query_map([session], |row| row.get(0))?.collect()
-                })
-                .map_err(|error| error.to_string())?
+            match &owner {
+                Owner::Stored { id, .. } => message_rowids_for_retire(conn, id)
+                    .map(|(rows, _)| rows)
+                    .map_err(|error| error.to_string())?,
+                Owner::Chat(_) | Owner::LeftBehind => Vec::new(),
+            }
         } else {
-            discover(conn, &step, session, search_owners)?
+            discover(conn, &step, &owner, search_owners)?
         };
         if step.scope == Scope::MessageText {
             // FTS5 otherwise keeps a deleted row's words in the index's
@@ -362,7 +432,7 @@ fn delete_overwriting(
             // retire is rare and other writers wait rather than fail. If it
             // ever matters, the fix is a cap on the message text bytes per
             // transaction.
-            let applied = apply(conn, &step, &rows, session, &mut removed);
+            let applied = apply(conn, &step, &rows, &owner, &mut removed);
             let off = secure_delete(conn, false);
             applied?;
             off?;
@@ -374,8 +444,11 @@ fn delete_overwriting(
             )?;
             continue;
         }
-        apply(conn, &step, &rows, session, &mut removed)?;
+        apply(conn, &step, &rows, &owner, &mut removed)?;
     }
+    // Keep an unfinished import visible to search-row discovery until the
+    // text is gone. A retry must still find text written before its map phase.
+    scrub_import(conn, session, &mut removed)?;
     {
         // The rescore's records name chats by id alone.
         let snapshots = super::rescore::snapshots(conn, session).map_err(|e| e.to_string())?;
@@ -567,6 +640,8 @@ fn delete_overwriting(
         removed.rows += tx
             .execute("DELETE FROM session_meta WHERE session_id=?1", [session])
             .map_err(|error| error.to_string())? as u64;
+        removed.rows +=
+            storage_name::clear_chat_id(&tx, session).map_err(|error| error.to_string())? as u64;
         tx.commit().map_err(|error| error.to_string())?;
     }
     Ok(removed)
@@ -737,29 +812,65 @@ fn steps(conn: &Connection) -> Result<Vec<Step>, String> {
 /// Turn FTS5's `secure-delete` option of the message search index on or
 /// off.
 fn secure_delete(conn: &Connection, on: bool) -> Result<(), String> {
+    set_message_secure_delete(conn, on)
+        .map_err(|error| format!("message_history_fts secure-delete: {error}"))
+}
+
+fn set_message_secure_delete(conn: &Connection, on: bool) -> rusqlite::Result<()> {
     conn.execute(
         "INSERT INTO message_history_fts(message_history_fts, rank) VALUES ('secure-delete', ?1)",
         [i64::from(on)],
     )
     .map(|_| ())
-    .map_err(|error| format!("message_history_fts secure-delete: {error}"))
 }
 
 /// Turn FTS5's `secure-delete` option of the message search index off when
 /// its stored setting says it is on; otherwise write nothing.
 fn secure_delete_off(conn: &Connection) -> Result<(), String> {
-    let on: Option<i64> = conn
-        .query_row(
-            "SELECT CAST(v AS INTEGER) FROM message_history_fts_config WHERE k = 'secure-delete'",
-            [],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(|error| format!("message_history_fts secure-delete: {error}"))?;
-    if on.unwrap_or(0) != 0 {
+    if message_secure_delete(conn)
+        .map_err(|error| format!("message_history_fts secure-delete: {error}"))?
+    {
         secure_delete(conn, false)?;
     }
     Ok(())
+}
+
+pub(crate) fn message_secure_delete(conn: &Connection) -> rusqlite::Result<bool> {
+    let on = conn
+        .query_row(
+            "SELECT CAST(v AS INTEGER) FROM message_history_fts_config WHERE k = 'secure-delete'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?;
+    Ok(on.unwrap_or(0) != 0)
+}
+
+/// Upkeep can find an unmatched row after the retire has released its writer.
+/// Apply the same erasure to its content and terms without changing another
+/// retire's current FTS setting. The caller owns an immediate transaction.
+pub(crate) fn delete_retired_text(
+    conn: &Connection,
+    rowid: i64,
+    id: &StorageId,
+) -> rusqlite::Result<()> {
+    let before = conn.pragma_query_value(None, "secure_delete", |row| row.get::<_, i64>(0))?;
+    conn.pragma_update(None, "secure_delete", 1)?;
+    let deleted = (|| {
+        let restore_fts_option = !message_secure_delete(conn)?;
+        if restore_fts_option {
+            set_message_secure_delete(conn, true)?;
+        }
+        conn.prepare_cached("DELETE FROM message_history_fts WHERE rowid=?1 AND session_id=?2")?
+            .execute(rusqlite::params![rowid, id])?;
+        if restore_fts_option {
+            set_message_secure_delete(conn, false)?;
+        }
+        Ok::<(), rusqlite::Error>(())
+    })();
+    let restored = conn.pragma_update(None, "secure_delete", before);
+    deleted?;
+    restored
 }
 
 fn indexed_by_session(conn: &Connection, table: &str) -> Result<bool, String> {
@@ -780,9 +891,12 @@ const PUBLICATIONS: &str =
 fn discover(
     conn: &Connection,
     step: &Step,
-    session: &str,
+    owner: &Owner<'_>,
     search_owners: &SearchOwnerWarnings,
 ) -> Result<Vec<i64>, String> {
+    let Some(session) = owner.key() else {
+        return Ok(Vec::new());
+    };
     let rowids = |sql: &str| -> Result<Vec<i64>, String> {
         conn.prepare(sql)
             .and_then(|mut statement| statement.query_map([session], |row| row.get(0))?.collect())
@@ -790,14 +904,20 @@ fn discover(
     };
     let table = quoted(&step.table);
     match step.scope {
+        Scope::Harness(_) if matches!(owner, Owner::Stored { .. }) => {
+            stored_harness_rows(conn, step, owner)
+        }
         Scope::Harness(_) => Ok(harness_rows(conn, &step.table, session)?
             .into_iter()
             .map(|(rowid, _)| rowid)
             .collect()),
         Scope::Session => session_rows(conn, &step.table, session),
         Scope::MessageText => {
+            let Owner::Stored { id, .. } = owner else {
+                return Err("the message text is keyed by its storage name".into());
+            };
             let (rows, unowned) =
-                message_rowids_for_retire(conn, session).map_err(|error| error.to_string())?;
+                message_rowids_for_retire(conn, id).map_err(|error| error.to_string())?;
             search_owners
                 .0
                 .lock()
@@ -813,6 +933,34 @@ fn discover(
         )),
         Scope::FactLink => rowids(&format!("SELECT rowid FROM {table} WHERE {}", FACT_LINK)),
     }
+}
+
+/// The rowids of a message table with a harness column that the chat owns: a
+/// row another harness wrote under the same id is not the chat's.
+fn stored_harness_rows(
+    conn: &Connection,
+    step: &Step,
+    owner: &Owner<'_>,
+) -> Result<Vec<i64>, String> {
+    let Owner::Stored { chat, id } = owner else {
+        return Ok(Vec::new());
+    };
+    let mut ours: BTreeMap<String, bool> = BTreeMap::new();
+    let mut rows = Vec::new();
+    for (rowid, harness) in harness_rows(conn, &step.table, id.as_str())? {
+        let own = match ours.get(&harness) {
+            Some(&own) => own,
+            None => {
+                let (_, current) = storage_name::current_of(conn, &harness, id.as_str())
+                    .map_err(|error| error.to_string())?;
+                *ours.entry(harness).or_insert(current == *chat)
+            }
+        };
+        if own {
+            rows.push(rowid);
+        }
+    }
+    Ok(rows)
 }
 
 /// The rowids of a table's rows of the session, for a table without a
@@ -893,12 +1041,21 @@ fn apply(
     conn: &mut Connection,
     step: &Step,
     rows: &[i64],
-    session: &str,
+    owner: &Owner<'_>,
     removed: &mut Removed,
 ) -> Result<(), String> {
+    let Some(session) = owner.key() else {
+        return Ok(());
+    };
+    // Deleting a tag makes the store's trigger write the `session_meta` row
+    // of the id the tag carries. When that id is an earlier name of the chat,
+    // no row was there and none may be left.
+    let foreign_tag =
+        step.table == "tags" && matches!(owner, Owner::Stored { chat, id } if id.as_str() != *chat);
     let statements = statements(step);
     let phase = format!("retire/{}", step.table);
     let deleted = batched(conn, &phase, rows, removed, |tx, rowid| {
+        owner.check(tx)?;
         if step.table == "compartments" {
             let id: Option<i64> = tx
                 .prepare_cached(
@@ -917,6 +1074,7 @@ fn apply(
                 None => Ok(0),
             };
         }
+        let had_meta = foreign_tag && has_session_meta(tx, session)?;
         let mut deleted = 0;
         for sql in &statements {
             let mut statement = tx.prepare_cached(sql).map_err(|e| e.to_string())?;
@@ -925,10 +1083,21 @@ fn apply(
                 .map_err(|e| format!("{}: {e}", step.table))?;
             deleted += changed as u64;
         }
+        if foreign_tag && !had_meta {
+            tx.prepare_cached("DELETE FROM session_meta WHERE session_id = ?1")
+                .and_then(|mut statement| statement.execute([session]))
+                .map_err(|error| error.to_string())?;
+        }
         Ok(deleted)
     })?;
     removed.rows += deleted;
     Ok(())
+}
+
+fn has_session_meta(conn: &Connection, session: &str) -> Result<bool, String> {
+    conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM session_meta WHERE session_id = ?1)")
+        .and_then(|mut statement| statement.query_row([session], |row| row.get(0)))
+        .map_err(|error| error.to_string())
 }
 
 /// How many rows one statement of [`apply_keyed`] deletes at most.

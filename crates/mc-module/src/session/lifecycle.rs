@@ -944,6 +944,8 @@ impl Session {
         self.child_harness = request.child_harness.clone();
         self.view_anchor = request.view_anchor == Some(true);
         self.undeliverable_reminders.clear();
+        self.index
+            .note_sealed_through(request.sealed_through.as_ref().map(|at| at.ordinal));
         self.notice_keep = false;
         self.notice_keep = client.notice_keep(&self.key).await;
         self.project = route.project.clone();

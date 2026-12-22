@@ -1,5 +1,6 @@
 use super::*;
 use crate::search::messages::{self, AppPosition};
+use crate::storage_name::storage_of;
 use rusqlite::OptionalExtension;
 
 const PAGE_SIZE: usize = 50;
@@ -77,7 +78,13 @@ impl Replica {
                 "The message index belongs to another harness.",
             ));
         }
-        let mixed: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM message_history_source WHERE session_id=?1 AND harness<>?2)", params![key.session,key.harness], |row| row.get(0)).map_err(|_| unavailable())?;
+        // The rows can carry an earlier name of this chat. A name the chat
+        // left has none.
+        let name = storage_of(conn, &key.harness, &key.session).map_err(|_| unavailable())?;
+        let mixed: bool = match &name {
+            Some(name) => conn.query_row("SELECT EXISTS(SELECT 1 FROM message_history_source WHERE session_id=?1 AND harness<>?2)", params![name.id(),name.harness()], |row| row.get(0)).map_err(|_| unavailable())?,
+            None => false,
+        };
         if mixed {
             return Err(error(
                 "session_ambiguous",
@@ -105,16 +112,18 @@ impl Replica {
         // progress for this session. Narrow the search to the session's rows
         // through the rowid map only when the map is known to hold every row
         // of the session; otherwise search unscreened.
-        let reach = messages::screened_reach(conn, &mut coverage, &key.session);
-        let hits = messages::app_page_with_reach(
-            conn,
-            &key.session,
-            query,
-            after,
-            seen,
-            PAGE_SIZE + 1,
-            &reach,
-        );
+        let hits = name.as_ref().map_or_else(Vec::new, |name| {
+            let reach = messages::screened_reach(conn, &mut coverage, name.id());
+            messages::app_page_with_reach(
+                conn,
+                name.id(),
+                query,
+                after,
+                seen,
+                PAGE_SIZE + 1,
+                &reach,
+            )
+        });
         // A new match ahead of the cursor no longer shifts the next page.
         // The ranking score depends on the shared corpus, though: rescoring
         // may still move a hit across the boundary, making it repeat or disappear.
@@ -129,7 +138,7 @@ impl Replica {
             )
         });
         let hits: Vec<Value> = hits.into_iter().take(PAGE_SIZE).map(|(hit, _)| {
-            let at_ms: Option<i64> = conn.query_row("SELECT message_time_ms FROM message_fts_rowid_map WHERE session_id=?1 AND message_ordinal=?2", params![key.session, hit.number], |row| row.get(0)).ok().flatten();
+            let at_ms: Option<i64> = conn.query_row("SELECT message_time_ms FROM message_fts_rowid_map WHERE session_id=?1 AND message_ordinal=?2", params![name.as_ref().map(|name| name.id()), hit.number], |row| row.get(0)).ok().flatten();
             let compartment = snapshot.compartments.iter().find(|c| c.first_message_ordinal <= hit.number && c.last_message_ordinal >= hit.number);
             json!({"session":key, "message_id":hit.message_id, "role":hit.role, "at_ms":at_ms, "snippet":hit.content, "match_ranges":match_ranges(&hit.content, query), "source":"message", "ordinal":hit.number, "score":hit.score, "compartment_id":compartment.map(|c| c.id()), "agent_id":null, "agent_resolution":"client", "project":null, "project_source":null, "ref":null})
         }).collect();

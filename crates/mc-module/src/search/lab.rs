@@ -13,6 +13,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::{messages, rerank, sources, text, Hit};
+use crate::storage_name::{storage_of, StorageId, StorageName};
 
 mod people;
 pub(crate) use people::PersonSnapshot;
@@ -510,28 +511,37 @@ impl HistoryScope {
     pub(crate) fn contains(&self, session: &str) -> bool {
         self.sessions.contains_key(session)
     }
+
+    /// Where the raw messages of `session`, a chat in the scope, are.
+    fn raw(&self, conn: &Connection, project: &str, session: &str) -> Result<RawChat, String> {
+        let harness = self
+            .sessions
+            .get(session)
+            .map_or("", |entry| entry.harness.as_str());
+        RawChat::read(conn, project, harness, session)
+    }
 }
 
 struct HistorySession {
+    /// The chat's current id, which hits and references name.
     id: String,
+    /// Where its raw messages are; `None` when the store has none of it.
+    stored: Option<StorageName>,
     ambiguous: bool,
     times: IndexedTimes,
 }
 
 impl HistorySession {
-    fn load(conn: &Connection, project: &str, id: String) -> Result<Self, String> {
-        let ambiguous = raw_is_ambiguous(conn, project, &id)?;
+    fn load(conn: &Connection, project: &str, harness: &str, id: String) -> Result<Self, String> {
+        let raw = RawChat::read(conn, project, harness, &id)?;
         // Two hosts (OpenCode and Pi, say) can each have a session with this
         // ID. The message-time map is keyed by session ID alone, so it cannot
         // say which host's message a timestamp belongs to.
-        let times = if ambiguous {
-            IndexedTimes::default()
-        } else {
-            IndexedTimes::load(conn, &id)?
-        };
+        let times = IndexedTimes::of(conn, &raw)?;
         Ok(Self {
             id,
-            ambiguous,
+            stored: raw.stored,
+            ambiguous: raw.ambiguous,
             times,
         })
     }
@@ -586,10 +596,9 @@ impl History {
             };
             scope
                 .sessions
-                .keys()
-                .filter(|id| !workers.contains(*id))
-                .cloned()
-                .map(|id| HistorySession::load(conn, project, id))
+                .iter()
+                .filter(|(id, _)| !workers.contains(*id))
+                .map(|(id, entry)| HistorySession::load(conn, project, &entry.harness, id.clone()))
                 .collect::<Result<_, _>>()?
         } else {
             Vec::new()
@@ -734,8 +743,8 @@ impl History {
                             &messages::Reach::Mapped,
                             messages::LabRole::Person,
                         )?);
-                        if include_agent {
-                            let reach = messages::reach(conn, coverage, &session.id, dates);
+                        if let Some(name) = session.stored.as_ref().filter(|_| include_agent) {
+                            let reach = messages::reach(conn, coverage, name, dates);
                             agents.extend(raw_hits(
                                 conn,
                                 session,
@@ -1139,18 +1148,46 @@ fn worker_sessions(conn: &Connection, project: &str) -> Result<BTreeSet<String>,
     .map_err(show)
 }
 
-fn raw_is_ambiguous(conn: &Connection, project: &str, session: &str) -> Result<bool, String> {
-    // Raw message indexes cannot separate harnesses. Inspect the indexed
-    // records for this id once per frozen copy, even when a second harness has
-    // its own evidence but has not been entered in the project map.
-    conn.query_row(
-        "WITH mapped AS (SELECT harness FROM session_projects WHERE session_id=?1 AND project_path=?2)
-         SELECT EXISTS(SELECT 1 FROM session_projects WHERE session_id=?1 AND project_path<>?2)
-             OR EXISTS(SELECT 1 FROM compartments WHERE session_id=?1 AND harness NOT IN mapped)
-             OR EXISTS(SELECT 1 FROM message_history_index WHERE session_id=?1 AND harness NOT IN mapped)
-             OR EXISTS(SELECT 1 FROM message_history_source WHERE session_id=?1 AND harness NOT IN mapped)",
-        params![session, project], |row| row.get(0),
-    ).map_err(show)
+/// Where one chat's raw messages are, and whether another chat's may be
+/// mixed with them.
+struct RawChat {
+    stored: Option<StorageName>,
+    ambiguous: bool,
+}
+
+impl RawChat {
+    fn read(
+        conn: &Connection,
+        project: &str,
+        harness: &str,
+        session: &str,
+    ) -> Result<Self, String> {
+        let stored = storage_of(conn, harness, session).map_err(show)?;
+        // Raw message indexes cannot separate harnesses. Inspect the indexed
+        // records for this id once per frozen copy, even when a second harness has
+        // its own evidence but has not been entered in the project map. The
+        // records of the messages themselves carry the storage name.
+        let ambiguous = conn.query_row(
+            "WITH mapped AS (SELECT harness FROM session_projects WHERE session_id=?1 AND project_path=?2)
+             SELECT EXISTS(SELECT 1 FROM session_projects WHERE session_id=?1 AND project_path<>?2)
+                 OR EXISTS(SELECT 1 FROM compartments WHERE session_id=?1 AND harness NOT IN mapped)
+                 OR EXISTS(SELECT 1 FROM message_history_index WHERE session_id=?1 AND harness NOT IN mapped)
+                 OR EXISTS(SELECT 1 FROM message_history_source WHERE session_id=?3 AND harness<>?4)",
+            params![
+                session,
+                project,
+                stored.as_ref().map(StorageName::session),
+                stored.as_ref().map(StorageName::harness)
+            ],
+            |row| row.get(0),
+        ).map_err(show)?;
+        Ok(Self { stored, ambiguous })
+    }
+
+    /// The chat's own messages, when they can be told from another chat's.
+    fn own(&self) -> Option<&StorageName> {
+        self.stored.as_ref().filter(|_| !self.ambiguous)
+    }
 }
 
 fn raw_hits(
@@ -1160,9 +1197,12 @@ fn raw_hits(
     reach: &messages::Reach,
     role: messages::LabRole,
 ) -> Result<Vec<Evidence>, String> {
+    let Some(name) = &session.stored else {
+        return Ok(Vec::new());
+    };
     let list = messages::search_at_with_role(
         conn,
-        &session.id,
+        name,
         query,
         &[query.limit],
         i64::MAX,
@@ -1179,7 +1219,7 @@ fn raw_hits(
         .enumerate()
         .map(|(rank, hit)| {
             let (time, content): (Option<i64>, String) = details
-                .query_row(params![session.id, hit.number, hit.message_id], |row| {
+                .query_row(params![name.id(), hit.number, hit.message_id], |row| {
                     Ok((row.get(0)?, row.get(1)?))
                 })
                 .optional()
@@ -1193,6 +1233,7 @@ fn raw_hits(
                 rank: contribution(rank),
                 rerank_score: None,
                 session: Some(session.id.clone()),
+                stored: Some(name.id().clone()),
                 hit: Hit::Message(hit),
             })
         })
@@ -1220,7 +1261,14 @@ impl SummaryRange {
 struct IndexedTimes(Vec<(i64, DateTime<Utc>)>);
 
 impl IndexedTimes {
-    fn load(conn: &Connection, session: &str) -> Result<Self, String> {
+    /// The times of the chat's own messages. The message-time map is keyed by
+    /// session ID alone, so a mixed ID gives none.
+    fn of(conn: &Connection, raw: &RawChat) -> Result<Self, String> {
+        raw.own()
+            .map_or_else(|| Ok(Self::default()), |name| Self::load(conn, name.id()))
+    }
+
+    fn load(conn: &Connection, stored: &StorageId) -> Result<Self, String> {
         // The frozen store never changes during the run. Read the usable times
         // once, in ordinal order, for all later summary searches in this session.
         let mut statement = conn
@@ -1229,7 +1277,7 @@ impl IndexedTimes {
                   WHERE session_id = ?1 AND message_time_ms > 0 ORDER BY message_ordinal",
             )
             .map_err(show)?;
-        let mut rows = statement.query([session]).map_err(show)?;
+        let mut rows = statement.query([stored]).map_err(show)?;
         let mut times = Vec::new();
         while let Some(row) = rows.next().map_err(show)? {
             if let Some(time) = DateTime::from_timestamp_millis(row.get(1).map_err(show)?) {
@@ -1316,29 +1364,25 @@ impl Timeline {
         session: &str,
         for_origin: bool,
     ) -> Result<Option<Self>, String> {
-        let mapped: i64 = conn
+        let (mapped, harness): (i64, Option<String>) = conn
             .query_row(
                 &format!(
-                    "SELECT CASE WHEN MAX({}) THEN 0 ELSE COUNT(DISTINCT p.harness) END
+                    "SELECT CASE WHEN MAX({}) THEN 0 ELSE COUNT(DISTINCT p.harness) END, MIN(p.harness)
                      FROM session_projects p WHERE p.project_path = ?1 AND p.session_id = ?2",
                     crate::preset::HistorySource::is_clean_slate("p"),
                 ),
                 params![project, session],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .map_err(show)?;
-        if mapped != 1 {
+        let Some(harness) = harness.filter(|_| mapped == 1) else {
             return Ok(None);
-        }
-        let ambiguous = raw_is_ambiguous(conn, project, session)?;
-        if ambiguous && for_origin {
-            return Ok(None);
-        }
-        let times = if ambiguous {
-            IndexedTimes::default()
-        } else {
-            IndexedTimes::load(conn, session)?
         };
+        let raw = RawChat::read(conn, project, &harness, session)?;
+        if raw.ambiguous && for_origin {
+            return Ok(None);
+        }
+        let times = IndexedTimes::of(conn, &raw)?;
         let mut statement = conn
             .prepare_cached(
                 "SELECT c.id, c.start_message, c.end_message, c.title FROM compartments c
@@ -1601,9 +1645,11 @@ impl HistoryScope {
         let (start, end) = match position {
             Position::Summary(start, end) => (start, end),
             Position::Person(number) => {
-                if raw_is_ambiguous(conn, project, session)?
-                    || people::message(conn, session, number)?.is_none()
-                {
+                let raw = self.raw(conn, project, session)?;
+                let Some(name) = raw.own() else {
+                    return Err(invalid());
+                };
+                if people::message(conn, name.id(), number)?.is_none() {
                     return Err(invalid());
                 }
                 return self.reference(session, number).ok_or_else(invalid);
@@ -1726,10 +1772,11 @@ pub(crate) fn history_read(
     let mut prefix = String::new();
     let mut opened_person = None;
     if let Some(Position::Person(number)) = exact {
-        if raw_is_ambiguous(conn, project, session)? {
+        let raw = scope.raw(conn, project, session)?;
+        let Some(name) = raw.own() else {
             return Err(ref_error());
-        }
-        let Some((body, date)) = people::message(conn, session, number)? else {
+        };
+        let Some((body, date)) = people::message(conn, name.id(), number)? else {
             return Err(ref_error());
         };
         if offset == 0 {
@@ -1932,6 +1979,7 @@ fn summary_hits(
                 sources::search_chunks_in_project(
                     conn,
                     &session.id,
+                    session.stored.as_ref().map(StorageName::id),
                     project,
                     limit + excluded,
                     None,
@@ -1973,6 +2021,7 @@ fn summary_hits(
             rerank_score: None,
             hit: Hit::Chunk(hit),
             session: Some(session.id.clone()),
+            stored: None,
         })
         .collect())
 }
@@ -2051,7 +2100,10 @@ fn lexical_summaries(
 #[derive(Clone)]
 struct Evidence {
     hit: Hit,
+    /// The hit's chat by its current id, the only one a reply names.
     session: Option<String>,
+    /// Where a message hit's text is.
+    stored: Option<StorageId>,
     date: EvidenceDate,
     headline: Option<String>,
     order: i64,
@@ -2097,6 +2149,7 @@ impl Evidence {
             headline: Some(text::preview(hit.content.lines().next().unwrap_or(""))),
             hit: Hit::Commit(hit),
             session: None,
+            stored: None,
             order: 0,
             rank: 0.0,
             rerank_score: None,
@@ -2146,7 +2199,7 @@ impl Evidence {
                         "SELECT f.content FROM message_fts_rowid_map m
                        JOIN message_history_fts f ON f.rowid = m.fts_rowid
                       WHERE m.session_id = ?1 AND m.message_ordinal = ?2 AND f.message_id = ?3",
-                        params![self.session, hit.number, hit.message_id],
+                        params![self.stored, hit.number, hit.message_id],
                         |row| row.get(0),
                     )
                     .optional()
@@ -2163,6 +2216,7 @@ impl Evidence {
             Hit::Commit(_) => Ok(rerank::candidate_texts(
                 conn,
                 "",
+                None,
                 project,
                 &Default::default(),
                 std::slice::from_ref(&self.hit),
@@ -2348,7 +2402,7 @@ mod tests {
         let search = |conn, reach| {
             messages::search_at_with_role(
                 conn,
-                "lab",
+                &StorageName::own("mock", "lab"),
                 &wanted,
                 &[4],
                 i64::MAX,
@@ -2418,6 +2472,7 @@ mod tests {
                                 snippet: Some("Matches the query.".into()),
                             }),
                             session: Some("lab".into()),
+                            stored: None,
                             date: EvidenceDate::Instant(Some(ordinal * 1000)),
                             headline: None,
                             order: ordinal,
@@ -2606,12 +2661,30 @@ mod tests {
             snippet: None,
         });
         assert_eq!(
-            sources::search_chunks(&conn, "s", "p", 4, i64::MAX, None, semantic),
+            sources::search_chunks(
+                &conn,
+                "s",
+                Some(&StorageId::own("s")),
+                "p",
+                4,
+                i64::MAX,
+                None,
+                semantic
+            ),
             expected,
             "ordinary summary search must still prefer lower ordinals on a score tie"
         );
         assert_eq!(
-            sources::search_chunks_in_project(&conn, "s", "p", 4, None, semantic, None),
+            sources::search_chunks_in_project(
+                &conn,
+                "s",
+                Some(&StorageId::own("s")),
+                "p",
+                4,
+                None,
+                semantic,
+                None
+            ),
             expected,
             "lab summary search with no date tie-break must also keep its original rank"
         );

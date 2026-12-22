@@ -52,6 +52,10 @@ use crate::route::{Project, Route};
 use crate::session::Session;
 use crate::store::Store;
 
+pub mod closed;
+mod closed_edits;
+mod list;
+pub use list::MoveList;
 mod runner;
 pub(crate) use runner::tables as session_row_tables;
 pub(crate) mod stalled;
@@ -177,8 +181,37 @@ pub(crate) fn inspect_runner_list_at(
     if !request.source_runner_entries {
         return Err("invalid_request: runner inspection requires source_runner_entries".into());
     }
-    Ok(runner::inspect(db, store, request, source_runner))
+    Ok(runner::inspect(
+        db,
+        store,
+        request,
+        source_runner,
+        None,
+        &crate::pass::Settings::default().into(),
+    ))
 }
+
+pub(crate) fn inspect_move_list(
+    db: &ContextDb,
+    store: &Store,
+    list: &MoveList,
+    source_runner: &str,
+    config: &Config,
+) -> Result<crate::move_renumber::RunnerMoveObstacles, String> {
+    match list.sealed() {
+        Some(sealed) => Ok(runner::inspect(
+            db,
+            store,
+            list,
+            Some(source_runner),
+            Some(sealed),
+            config,
+        )),
+        None => inspect_runner_list_at(db, store, list, Some(source_runner)),
+    }
+}
+
+pub(crate) use runner::validate_closed_start;
 
 /// What the runner's move tool installs. `ck-mc move-in` prints it as JSON.
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
@@ -208,6 +241,17 @@ pub struct Moved {
     /// Some late row names a source message absent from the move list.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub source_advanced: bool,
+    #[serde(flatten, default)]
+    pub closed: Option<ClosedStats>,
+}
+
+/// Measurements of the first view of a move with closed history.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct ClosedStats {
+    pub edits_carried: u64,
+    pub originals_restored: u64,
+    /// A lower bound: the list does not include the system prompt or tools.
+    pub prompt_tokens: u64,
 }
 
 pub const MOVE_INCOMPLETE: &str = "move_incomplete:";
@@ -491,7 +535,20 @@ pub fn move_in(
         consolidated_blocks: 0,
         late_source_rows: Default::default(),
         source_advanced: false,
+        closed: None,
     })
+}
+
+pub fn move_in_list(
+    db: ContextDb,
+    store: &Store,
+    config: &Config,
+    list: &MoveList,
+) -> Result<Moved, String> {
+    match list.sealed() {
+        Some(sealed) => runner::move_in_list(db, store, config, list, None, Some(sealed)),
+        None => move_in(db, store, config, list),
+    }
 }
 
 pub(crate) fn move_in_from_runner(
@@ -503,6 +560,21 @@ pub(crate) fn move_in_from_runner(
 ) -> Result<Moved, String> {
     request.check_runner_move_name()?;
     runner::move_in(db, store, config, request, Some(source_runner))
+}
+
+pub(crate) fn move_list_from_runner(
+    db: ContextDb,
+    store: &Store,
+    config: &Config,
+    list: &MoveList,
+    source_runner: &str,
+) -> Result<Moved, String> {
+    match list.sealed() {
+        Some(sealed) => {
+            runner::move_in_list(db, store, config, list, Some(source_runner), Some(sealed))
+        }
+        None => move_in_from_runner(db, store, config, list, source_runner),
+    }
 }
 
 /// The refusal [`refuse_retired`] gives.
@@ -612,9 +684,12 @@ fn verify_source_unchanged(
             }
         }
         if let Some(expected) = progress["search_rows"].as_u64() {
-            let found = crate::move_batches::message_rows(conn, session)
-                .map_err(|e| e.to_string())?
-                .len() as u64;
+            let found = crate::move_batches::message_rows(
+                conn,
+                &crate::storage_name::StorageId::own(session),
+            )
+            .map_err(|e| e.to_string())?
+            .len() as u64;
             if found != expected {
                 return Err(source_changed(
                     session,

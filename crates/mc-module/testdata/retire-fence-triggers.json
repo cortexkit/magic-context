@@ -1,5 +1,9 @@
 [
   [
+    "retire_fence_chat_storage_names",
+    "chat_storage_names"
+  ],
+  [
     "retire_fence_compartment_chunk_embeddings",
     "compartment_chunk_embeddings"
   ],
@@ -170,6 +174,10 @@
   [
     "retire_fence_recomp_facts",
     "recomp_facts"
+  ],
+  [
+    "retire_fence_rekey_chat_storage_names",
+    "chat_storage_names"
   ],
   [
     "retire_fence_rekey_compartment_chunk_embeddings",

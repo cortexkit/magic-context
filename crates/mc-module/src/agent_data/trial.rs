@@ -2,11 +2,12 @@
 //! makes the install irreversible. The trial reads one chat and writes only
 //! to memory; a large archive never takes the live store's write lock.
 
-use rusqlite::{params_from_iter, Connection, ErrorCode};
+use rusqlite::{params, params_from_iter, Connection, ErrorCode};
 
 use super::install;
 use super::moved::{Install, Scope, SessionKey, MOVED, NOT_MOVED, OWNED_PUBLICATIONS};
 use super::snapshot::{fingerprint_for, quoted, table_scope_sql, BaselineForm, Snapshot};
+use crate::storage_name::StorageId;
 
 #[cfg(test)]
 #[path = "r2_trial.rs"]
@@ -156,6 +157,12 @@ fn copy_chat(
         copy(live, trial, table.name, &scope, both)?;
     }
     for table in NOT_MOVED {
+        if table.name == "message_history_fts" && discard_lineage {
+            // The install plan addresses these rows by rowid. The trial
+            // needs those same rowids, not ids allocated by its empty FTS.
+            copy_search(live, trial, session)?;
+            continue;
+        }
         match table.install {
             Install::DeletedWithCompartments => copy(
                 live,
@@ -191,6 +198,35 @@ fn copy_chat(
         &[session],
     )?;
     copy(live, trial, "context_privilege_state", "id = 1", &[])
+}
+
+fn copy_search(live: &Connection, trial: &Connection, session: &str) -> rusqlite::Result<()> {
+    let (rowids, _) =
+        crate::move_batches::message_rowids_for_retire(live, &StorageId::own(session))?;
+    let mut read = live.prepare(
+        "SELECT message_id, message_ordinal, role, content FROM message_history_fts
+        WHERE rowid=?1 AND session_id=?2",
+    )?;
+    let mut write = trial.prepare(
+        "INSERT INTO message_history_fts(rowid,session_id,message_id,message_ordinal,role,content)
+        VALUES (?1,?2,?3,?4,?5,?6)",
+    )?;
+    for rowid in rowids {
+        let payload = read.query_row(params![rowid, session], |row| {
+            (0..4)
+                .map(|column| row.get::<_, rusqlite::types::Value>(column))
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })?;
+        write.execute(params![
+            rowid,
+            session,
+            &payload[0],
+            &payload[1],
+            &payload[2],
+            &payload[3]
+        ])?;
+    }
+    Ok(())
 }
 
 fn copy(
@@ -229,6 +265,26 @@ mod tests {
     use rusqlite::params;
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn restore_trial_keeps_rowids_addressed_by_the_install_plan() {
+        let live = crate::context_db::ContextDb::fresh_in_memory();
+        let trial = crate::context_db::ContextDb::fresh_in_memory();
+        live.execute_batch("INSERT INTO message_history_fts(rowid,session_id,message_id,message_ordinal,role,content) VALUES
+            (332,'restore','m1',1,'user','old words'),(448,'elsewhere','other',1,'user','other words');
+            INSERT INTO message_fts_rowid_map(session_id,message_ordinal,fts_rowid) VALUES ('restore',1,332),('elsewhere',1,448);").unwrap();
+        copy_search(&live, &trial, "restore").unwrap();
+        assert_eq!(
+            trial
+                .query_row(
+                    "SELECT rowid,session_id FROM message_history_fts",
+                    [],
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                )
+                .unwrap(),
+            (332, "restore".into())
+        );
+    }
 
     const INSERT: &str = "INSERT INTO compartments(session_id,harness,sequence,start_message,end_message,title,content,created_at)
                  VALUES ('chat','pi',?1,?1,?1,'summary',?2,0)";

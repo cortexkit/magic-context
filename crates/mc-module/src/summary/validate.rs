@@ -972,34 +972,36 @@ pub(super) fn validate_historian_output_for_run(
 
 /// Validate already-persisted ranges before appending new output.
 ///
-/// This store-pure check anchors at the first stored compartment: only the live-aware
-/// fold can decide whether that first start matches the session's true first message.
+/// The check sees only the stored ranges, so it takes the first one's start as given:
+/// whether that is the session's first message is for code that knows the transcript.
+///
+/// A stored range may overlap the one before it, as long as neither its start nor its
+/// end lies before that one's. A switch to another harness makes such ranges: when it
+/// writes two messages as one, a summary that ended on the first and one that began on
+/// the second both cover the new message, and when a later switch splits that message
+/// again, both cover both pieces. New output still starts after the last stored end.
 pub fn validate_stored_compartments(compartments: &[StoredCompartmentRange]) -> Option<String> {
-    let first = compartments.first()?;
-    if first.end_message < first.start_message {
-        return Some(format!(
-            "invalid range {}-{}",
-            first.start_message, first.end_message
-        ));
-    }
-
-    let mut previous_end = first.end_message;
-    for compartment in &compartments[1..] {
+    let mut previous: Option<&StoredCompartmentRange> = None;
+    for compartment in compartments {
         if compartment.end_message < compartment.start_message {
             return Some(format!(
                 "invalid range {}-{}",
                 compartment.start_message, compartment.end_message
             ));
         }
-        if compartment.start_message <= previous_end {
+        if let Some(previous) = previous.filter(|previous| {
+            compartment.start_message < previous.start_message
+                || compartment.end_message < previous.end_message
+        }) {
             return Some(format!(
-                "overlap before message {} (saw {}-{})",
-                previous_end.saturating_add(1),
+                "range {}-{} goes back before {}-{}",
                 compartment.start_message,
-                compartment.end_message
+                compartment.end_message,
+                previous.start_message,
+                previous.end_message
             ));
         }
-        previous_end = compartment.end_message;
+        previous = Some(compartment);
     }
 
     None
@@ -2421,19 +2423,37 @@ full narrative
             None,
             "store-pure validation cannot distinguish retired ordinals from gaps",
         );
+    }
 
-        let overlap = validate_stored_compartments(&[
-            StoredCompartmentRange {
-                start_message: 0,
-                end_message: 4,
-            },
-            StoredCompartmentRange {
-                start_message: 4,
-                end_message: 6,
-            },
-        ])
-        .expect("overlap rejected");
-        assert!(overlap.contains("overlap before message 5"));
+    #[test]
+    fn stored_compartments_may_share_messages_but_never_go_back() {
+        let check = |ranges: &[(u64, u64)]| {
+            let ranges: Vec<_> = ranges
+                .iter()
+                .map(|&(start_message, end_message)| StoredCompartmentRange {
+                    start_message,
+                    end_message,
+                })
+                .collect();
+            validate_stored_compartments(&ranges)
+        };
+        for shared in [
+            &[(1, 19), (20, 20), (20, 20), (21, 30)][..],
+            &[(1, 11), (12, 13), (12, 13), (14, 20)],
+            &[(0, 4), (4, 6)],
+            &[(1, 5), (3, 8)],
+        ] {
+            assert_eq!(check(shared), None, "{shared:?}");
+        }
+        assert_eq!(
+            check(&[(1, 5), (3, 4)]).as_deref(),
+            Some("range 3-4 goes back before 1-5")
+        );
+        assert_eq!(
+            check(&[(4, 6), (3, 8)]).as_deref(),
+            Some("range 3-8 goes back before 4-6")
+        );
+        assert_eq!(check(&[(6, 5)]).as_deref(), Some("invalid range 6-5"));
     }
 
     #[test]

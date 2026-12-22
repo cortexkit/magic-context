@@ -1360,7 +1360,14 @@ async fn person_facing_setup_reprojects_existing_search_rows_without_changing_th
     let before_ordinary = stored(&conn, "ordinary");
     let before_spoken = stored(&conn, "spoken");
     assert_eq!(before_spoken.0, spoken.digest.to_string());
-    assert!(messages::app_page(&conn, &f.key.session, "sapphire", 0, 10).is_empty());
+    assert!(messages::app_page(
+        &conn,
+        &crate::storage_name::StorageId::own(&f.key.session),
+        "sapphire",
+        0,
+        10
+    )
+    .is_empty());
 
     let module = Module::new(
         (*f.client).clone(),
@@ -1390,7 +1397,14 @@ async fn person_facing_setup_reprojects_existing_search_rows_without_changing_th
         .unwrap();
     module.idle(&f.key).await.unwrap();
     assert_eq!(
-        messages::app_page(&conn, &f.key.session, "sapphire", 0, 10).len(),
+        messages::app_page(
+            &conn,
+            &crate::storage_name::StorageId::own(&f.key.session),
+            "sapphire",
+            0,
+            10
+        )
+        .len(),
         1
     );
     let after_spoken = stored(&conn, "spoken");
@@ -1477,4 +1491,41 @@ async fn setup_reconciles_an_older_changed_tool_even_when_the_tip_id_did_not_cha
         (5, 4),
         "tool-only output remains excluded from FTS, with one source row per entry"
     );
+}
+#[test]
+fn truncate_removes_legacy_text_without_a_scan_under_the_write_lock() {
+    use crate::search::messages::row_map_tests::assert_fts_seeks;
+
+    let mut conn = crate::context_db::ContextDb::fresh_in_memory();
+    conn.execute_batch("UPDATE message_fts_rowid_map_backfill_state SET completed=0;
+        INSERT INTO message_history_fts(rowid,session_id,message_id,message_ordinal,role,content)
+        VALUES (11,'chat','m1',1,'user','keep'),(12,'chat','m2',2,'user','mapped old'),(13,'chat','m3',3,'user','unmapped old');
+        INSERT INTO message_fts_rowid_map(session_id,message_ordinal,fts_rowid) VALUES ('chat',1,11),('chat',2,12);").unwrap();
+    let key = cortexkit_role_compaction::read::SessionRef::new("runner", "mock", "chat");
+    assert_fts_seeks(&mut conn, false, |conn| {
+        assert!(matches!(
+            super::truncate_chunk(conn, &Default::default(), &key, 2).unwrap(),
+            super::Progress::Indexed(false)
+        ));
+        assert!(matches!(
+            super::truncate_chunk(conn, &Default::default(), &key, 2).unwrap(),
+            super::Progress::Indexed(true)
+        ));
+    });
+    let rowid: i64 = conn
+        .query_row("SELECT rowid FROM message_history_fts", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rowid, 11);
+}
+
+/// Truncate the session's index from `from` on, as a revert does, in as many
+/// steps as it takes.
+pub(crate) fn truncate(conn: &mut Connection, key: &SessionRef, from: u64) {
+    let generation = super::super::messages::IndexGeneration::default();
+    for _ in 0..100 {
+        if let Progress::Indexed(true) = truncate_chunk(conn, &generation, key, from).unwrap() {
+            return;
+        }
+    }
+    panic!("the truncation never finished");
 }

@@ -39,6 +39,8 @@ mod agent_surface;
 mod app_read;
 #[path = "scenarios/clock_note.rs"]
 mod clock_note;
+#[path = "scenarios/closed_switch.rs"]
+mod closed_switch;
 #[path = "support/lifecycle_scenarios.rs"]
 mod lifecycle_scenarios;
 #[path = "scenarios/one_summarizer.rs"]
@@ -147,6 +149,8 @@ struct HostClient {
     runner_capabilities: Arc<mc_module::runner_capabilities::RunnerCapabilities>,
     describe: Arc<Mutex<Option<Result<Value, String>>>>,
     reminder_attempts: Arc<Mutex<Vec<ReminderAttempt>>>,
+    /// The move lists the runner serves for a harness switch, by id.
+    move_lists: Arc<Mutex<std::collections::BTreeMap<String, Vec<u8>>>>,
 }
 
 /// What ck-mc asked the stand-in routing provider, and what it answers.
@@ -353,6 +357,34 @@ impl RunnerClient for HostClient {
 
     async fn applied_view(&self, _: &SessionRef) -> Result<AppliedViewAnswer, ClientError> {
         Ok(self.host()?.applied_view())
+    }
+
+    async fn harness_move_list_page(
+        &self,
+        _: &SessionRef,
+        request: Value,
+    ) -> Result<Vec<u8>, ClientError> {
+        use base64::Engine;
+
+        let id = request["list_id"].as_str().unwrap();
+        let offset = request["offset"].as_u64().unwrap() as usize;
+        let lists = self.move_lists.lock().unwrap();
+        let Some(list) = lists.get(id) else {
+            return Err(ClientError::refused(
+                "harness_move_list_gone",
+                "no such list",
+            ));
+        };
+        let end = list
+            .len()
+            .min(offset + request["limit"].as_u64().unwrap() as usize);
+        let page = json!({
+            "list_id": id,
+            "offset": offset,
+            "data_base64": base64::engine::general_purpose::STANDARD.encode(&list[offset..end]),
+            "next_offset": (end < list.len()).then_some(end),
+        });
+        Ok(serde_json::to_vec(&page).unwrap())
     }
 
     // Sends and runs go through their wire form, as llm-runner carries

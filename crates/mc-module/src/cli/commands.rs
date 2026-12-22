@@ -205,6 +205,17 @@ commands! {
         usage_exit: 1,
         ..Spec::level("rollback-context-120", Command::Root, "Prepare a context store for a build that does not act on project removals.")
     },
+    Rollback121 => Spec {
+        synopsis: "--db PATH [--check]",
+        writes: "Downgrades mc.db from schema 121 to 120. Stop every program using the store first.",
+        options: &[
+            ("--db PATH", "Select the mc.db to downgrade."),
+            ("--check", "Verify the preconditions without changing the store's content; SQLite may create its -wal and -shm files next to it."),
+        ],
+        notes: "Refused while a chat that switched harness keeps its message index under an earlier name. Run it before rollback-context-120 when going back further.",
+        usage_exit: 1,
+        ..Spec::level("rollback-context-121", Command::Root, "Prepare a context store for a build that stores every chat's message index under the chat's current name.")
+    },
     TagFloor => Spec {
         synopsis: "--harness <harness> --session <session id> [--json]",
         options: &[

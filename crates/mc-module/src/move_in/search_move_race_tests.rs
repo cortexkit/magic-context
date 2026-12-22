@@ -463,9 +463,122 @@ fn unmapped_late_text_is_not_an_advancement_or_a_count() {
     assert!(reply.late_source_rows.is_empty());
 }
 
+#[test]
+fn cleanup_deletes_late_unmapped_text_under_a_vacated_source() {
+    for reverse_first in [false, true] {
+        let fixture = Fixture::new();
+        let forward = request(FORWARD);
+        let reverse = request(REVERSE);
+        run_to_start(&fixture, &forward);
+        fixture.context().execute("INSERT INTO message_history_fts(session_id,message_id,message_ordinal,role,content)
+            VALUES (?1,'late-orphan',99,'user','late unmapped words')", [SOURCE]).unwrap();
+        fixture.run(&forward).unwrap();
+        if reverse_first {
+            fixture.run(&reverse).unwrap();
+        }
+        let conn = fixture.context();
+        assert!(crate::move_batches::message_rows_exist(
+            &conn,
+            &crate::storage_name::StorageId::own(SOURCE)
+        )
+        .unwrap());
+        assert!(crate::search::messages::row_map::cleanup::run(
+            &fixture.path("context.db"),
+            &Default::default()
+        )
+        .unwrap());
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM message_history_fts WHERE session_id=?1",
+                [SOURCE],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM message_fts_rowid_map WHERE session_id=?1",
+                [SOURCE],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+        if !reverse_first {
+            fixture.run(&reverse).unwrap();
+        }
+    }
+}
+
+#[test]
+fn move_check_and_run_refuse_an_unmapped_destination_on_both_backfills() {
+    for complete in [true, false] {
+        let fixture = Fixture::new();
+        let req = request(FORWARD);
+        let conn = fixture.context();
+        conn.execute(
+            "UPDATE message_fts_rowid_map_backfill_state SET completed=?1",
+            [complete],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message_history_fts(session_id,message_id,message_ordinal,role,content)
+            VALUES (?1,'destination-orphan',1,'user','destination owns this')",
+            [&req.session.session],
+        )
+        .unwrap();
+        assert!(fixture.inspect(&req).counts.contains_key("target_exists"));
+        fixture.refuses_unchanged(&req, "target_exists: message_history_fts");
+    }
+}
+
+#[test]
+fn runner_move_refuses_an_import_or_plan_that_claims_the_destination_at_activation() {
+    for (importing, same_harness) in [(true, true), (false, true), (true, false), (false, false)] {
+        let fixture = Fixture::new();
+        let req = request(FORWARD);
+        let target = req.session.session.clone();
+        let harness = if same_harness {
+            req.session.harness.clone()
+        } else {
+            "mock".to_owned()
+        };
+        let path = fixture.path("context.db");
+        crate::move_batches::BEFORE_MOVE_START.with_borrow_mut(|hook| {
+            *hook = Some(Box::new(move || {
+                let conn = Connection::open(path).unwrap();
+                if importing {
+                    conn.execute("INSERT INTO mc_import_records(source_harness,source_session,destination_harness,destination_session,state)
+                        VALUES ('pi','old',?1,?2,'in_progress')", params![harness, target]).unwrap();
+                } else {
+                    let key = crate::move_in::runner_progress_key("pi", "competing-source");
+                    conn.execute("INSERT INTO schema_migrations_meta(key,value) VALUES (?1,?2)", params![key,
+                        serde_json::json!({"state":"applying", "target":{"harness":harness,"session":target}}).to_string()]).unwrap();
+                    crate::retire::rows::name_plan(&conn, &[target], &key).unwrap();
+                }
+            }));
+        });
+        if same_harness {
+            let error = fixture
+                .run(&req)
+                .expect_err("destination reservation at activation must refuse");
+            assert!(
+                error.contains("target_exists: message_history_fts"),
+                "{error}"
+            );
+        } else {
+            fixture
+                .run(&req)
+                .expect("a claim under another harness is not this destination");
+        }
+    }
+}
+
 #[derive(Default)]
 struct FtsWrites {
     active: bool,
+    include_reads: bool,
     statements: std::collections::BTreeSet<String>,
 }
 
@@ -484,7 +597,7 @@ fn trace_fts_writes(event: rusqlite::trace::TraceEvent<'_>) {
     FTS_WRITES.with_borrow_mut(|state| match sql.trim() {
         "BEGIN IMMEDIATE" => state.active = true,
         "COMMIT" | "ROLLBACK" => state.active = false,
-        _ if state.active
+        _ if (state.active || state.include_reads)
             && sql
                 .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
                 .any(|word| word == "message_history_fts") =>
@@ -493,6 +606,38 @@ fn trace_fts_writes(event: rusqlite::trace::TraceEvent<'_>) {
         }
         _ => {}
     });
+}
+
+#[test]
+fn runner_move_destination_check_and_plan_do_not_scan_full_text() {
+    let fixture = Fixture::new();
+    fixture.carry_rows();
+    let db = ContextDb::open_for_move(&fixture.path("context.db")).unwrap();
+    db.with_connection(|conn| {
+        conn.execute(
+            "UPDATE message_fts_rowid_map_backfill_state SET completed=1",
+            [],
+        )
+        .unwrap();
+        conn.trace_v2(
+            rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(trace_fts_writes),
+        )
+        .unwrap();
+    });
+    FTS_WRITES.with_borrow_mut(|state| {
+        *state = FtsWrites {
+            include_reads: true,
+            ..FtsWrites::default()
+        }
+    });
+    let store = Store::open_for_move(&fixture.path("sessions.db")).unwrap();
+    let req = request(FORWARD);
+    let report = crate::move_in::inspect_runner_list(&db, &store, &req).unwrap();
+    assert!(!report.counts.contains_key("target_exists"));
+    assert_captured_fts_seeks(&fixture.context());
+    move_in(db, &store, &crate::pass::Settings::default().into(), &req).unwrap();
+    assert_captured_fts_seeks(&fixture.context());
 }
 
 #[test]
@@ -520,12 +665,16 @@ fn guarded_runner_move_fts_statements_seek_by_rowid_under_the_write_lock() {
         &request(FORWARD),
     )
     .unwrap();
+    assert_captured_fts_seeks(&fixture.context());
+}
+
+fn assert_captured_fts_seeks(conn: &Connection) {
     let statements = FTS_WRITES.with_borrow_mut(|state| std::mem::take(&mut state.statements));
     assert!(
         !statements.is_empty(),
         "the probe must see the actual FTS write statements"
     );
-    let conn = fixture.context();
+    let mut virtual_queries = 0;
     for sql in statements {
         assert!(
             !sql.starts_with("SELECT rowid,* FROM \"message_history_fts\""),
@@ -543,11 +692,16 @@ fn guarded_runner_move_fts_statements_seek_by_rowid_under_the_write_lock() {
             .unwrap();
         let scans: Vec<_> = plan
             .iter()
-            .filter(|line| line.contains("VIRTUAL TABLE INDEX"))
+            .filter(|line| line.contains("VIRTUAL TABLE INDEX") && !line.contains("json_each"))
             .collect();
         assert!(
-            !scans.is_empty() && scans.iter().all(|line| line.contains(":=")),
+            scans.iter().all(|line| line.contains(":=")),
             "FTS must be reached by rowid, not scanned: {sql}; {plan:?}"
         );
+        virtual_queries += scans.len();
     }
+    assert!(
+        virtual_queries > 0,
+        "the probe must see actual FTS row lookups"
+    );
 }

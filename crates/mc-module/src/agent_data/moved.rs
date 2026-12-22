@@ -623,6 +623,11 @@ pub const NOT_MOVED: &[NotMoved] = &[
         install: Install::Untouched(NO_MOVED_ROWS),
     },
     NotMoved {
+        name: "chat_storage_names",
+        reason: "where this machine's message index of a chat that switched harness is stored; the chat itself is refused before anything of it is read",
+        install: Install::Untouched("a chat with a mapping is refused before an install is planned"),
+    },
+    NotMoved {
         name: "compartment_chunk_embeddings",
         reason: "chunk vectors of the summaries for message-history search; the receiver embeds its summaries again",
         install: Install::DeletedWithCompartments,

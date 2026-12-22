@@ -187,11 +187,23 @@ async fn cut_each<H: Host>(
     Ok(prepared)
 }
 
+/// Refuse a chat whose earlier history is filed under another name. The
+/// contract lists every refusal code there is and has none for it. Another would
+/// go out as `unavailable`, which a driver retries. `participant_failed` ends
+/// the operation on every step and has a place for this module's own code.
+pub(super) fn sealed_history(message: String) -> ErrorBody {
+    ErrorBody::with_participant_failed_detail(
+        ParticipantFailedDetail::new(snapshot::SEALED_HISTORY),
+        message,
+    )
+}
+
 fn snapshot_refusal(error: snapshot::ReadError) -> ErrorBody {
     match error {
         error @ snapshot::ReadError::InexactInteger { .. } => {
             ErrorBody::new(RefusalCode::NotExportable, error.to_string())
         }
+        error @ snapshot::ReadError::SealedHistory { .. } => sealed_history(error.to_string()),
         snapshot::ReadError::Store(error) => unavailable(format!("mc.db: {error}")),
     }
 }

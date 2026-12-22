@@ -811,6 +811,38 @@ pub(crate) mod tests {
         assert_eq!(out, "## 1-9 · T\nVERBOSE");
     }
 
+    /// A switch to another harness can leave two summaries on the same
+    /// messages. Each keeps its text, its heading and its title line.
+    #[test]
+    fn summaries_of_the_same_messages_are_both_shown() {
+        for (start, end) in [(20, 20), (12, 13)] {
+            let day = |mut c: DecayRenderCompartment| {
+                c.start_date = Some("2026-12-22".into());
+                c.end_date = Some("2026-12-22".into());
+                c
+            };
+            let rows = [
+                day(comp(start, end, "First", "one", 50)),
+                day(comp(start, end, "Second", "two", 50)),
+            ];
+            assert_eq!(
+                render_decayed_compartments(&rows, 60_000.0, no_guard),
+                format!(
+                    "## {start}-{end} · 2026-12-22 · First\none\n\n## {start}-{end} · 2026-12-22 · Second\ntwo"
+                )
+            );
+            let shown: Vec<_> = rows.iter().collect();
+            assert_eq!(
+                group_header(&shown, Heading { first: 0, last: 1 }),
+                format!("## {start}-{end} · 2026-12-22")
+            );
+            assert_eq!(
+                rows.each_ref().map(group_line),
+                [format!("- {start}: First"), format!("- {start}: Second")]
+            );
+        }
+    }
+
     #[test]
     fn title_tier_is_the_heading_and_tier_six_is_omitted() {
         // Tier 5 used to mean "archived" here; it is now the title-only form,

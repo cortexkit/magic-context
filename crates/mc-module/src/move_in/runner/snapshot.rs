@@ -9,6 +9,8 @@ pub(super) struct Preview {
     summaries: Vec<StoredCompartment>,
     stretches: Vec<HistoryStretch>,
     tag_checkpoint: u64,
+    queued: Option<closed::QueuedDrops>,
+    project: Option<Project>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -57,6 +59,7 @@ pub(super) fn clean_late_source(
     (from, source): (&str, &str),
     target: &SessionRef,
     request: &MoveRequest,
+    closed_through: i64,
 ) -> Result<LateSource, String> {
     let mut late = LateSource::default();
     let mut mids = HashSet::new();
@@ -69,7 +72,7 @@ pub(super) fn clean_late_source(
     }
     if source != target.session {
         (late.advanced, late.removed_search_rows) =
-            clean_mapped_search(conn, source, &mids, &ordinals)?;
+            clean_mapped_search(conn, source, &mids, &ordinals, closed_through)?;
     }
     for (table, owner, harness) in tables(conn)? {
         if matches!(
@@ -101,11 +104,16 @@ pub(super) fn clean_late_source(
             "?2 IS NOT NULL"
         };
         let filter = format!("{owner}=?1 AND {scope}");
+        let closed_fields = if closed_through > 0 {
+            ", 'start_message','end_message','source_compartment_start','source_compartment_end'"
+        } else {
+            ""
+        };
         let mut columns = conn
             .prepare(
-                "SELECT name FROM pragma_table_info(?1) WHERE name IN (
-            'message_id','start_message_id','end_message_id','source_start_message_id','source_end_message_id',
-            'message_ordinal','last_indexed_ordinal','save_ordinal')",
+                &format!("SELECT name FROM pragma_table_info(?1) WHERE name IN (
+             'message_id','start_message_id','end_message_id','source_start_message_id','source_end_message_id',
+             'message_ordinal','last_indexed_ordinal','save_ordinal'{closed_fields})"),
             )
             .map_err(sql_error)?;
         let fields = columns
@@ -114,6 +122,20 @@ pub(super) fn clean_late_source(
             .collect::<Result<Vec<_>, _>>()
             .map_err(sql_error)?;
         if !late.advanced && !fields.is_empty() {
+            let closed_positions: Vec<_> = fields
+                .iter()
+                .map(|field| {
+                    match field.as_str() {
+                        "message_id" => Some("message_ordinal"),
+                        "start_message_id" => Some("start_message"),
+                        "end_message_id" => Some("end_message"),
+                        "source_start_message_id" => Some("source_compartment_start"),
+                        "source_end_message_id" => Some("source_compartment_end"),
+                        _ => None,
+                    }
+                    .and_then(|ordinal| fields.iter().position(|field| field == ordinal))
+                })
+                .collect();
             let select = fields
                 .iter()
                 .map(|field| move_batches::quoted(field))
@@ -127,11 +149,18 @@ pub(super) fn clean_late_source(
                 for (i, field) in fields.iter().enumerate() {
                     let unknown = match row.get_ref(i).map_err(sql_error)? {
                         ValueRef::Text(mid) => {
-                            !mid.is_empty()
+                            let closed = closed_positions[i].is_some_and(|position| {
+                                row.get::<_, i64>(position)
+                                    .is_ok_and(|ordinal| (1..=closed_through).contains(&ordinal))
+                            });
+                            !closed
+                                && !mid.is_empty()
                                 && std::str::from_utf8(mid).map_or(true, |mid| !mids.contains(mid))
                         }
                         ValueRef::Integer(ordinal) if field.ends_with("_ordinal") => {
-                            ordinal != 0 && !ordinals.contains(&ordinal)
+                            ordinal != 0
+                                && !(1..=closed_through).contains(&ordinal)
+                                && !ordinals.contains(&ordinal)
                         }
                         _ => false,
                     };
@@ -161,11 +190,13 @@ pub(super) fn clean_late_source(
             .prepare(move_batches::SEARCH_SKIP_ROWS)
             .map_err(sql_error)?;
         let keys = stmt
-            .query_map(params![low, high], |row| row.get::<_, String>(0))
+            .query_map(params![low, high], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
             .map_err(sql_error)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(sql_error)?;
-        for key in keys {
+        for (key, value) in keys {
             let Some(names) = key
                 .strip_prefix("message_index_skip:")
                 .and_then(|value| serde_json::from_str::<[String; 2]>(value).ok())
@@ -173,7 +204,12 @@ pub(super) fn clean_late_source(
                 continue;
             };
             if names[0] == source {
-                late.advanced |= !mids.contains(names[1].as_str());
+                let closed = closed_through > 0
+                    && serde_json::from_str::<Value>(&value)
+                        .ok()
+                        .and_then(|record| record["ordinal"].as_i64())
+                        .is_some_and(|ordinal| (1..=closed_through).contains(&ordinal));
+                late.advanced |= !closed && !mids.contains(names[1].as_str());
                 conn.execute("DELETE FROM schema_migrations_meta WHERE key=?1", [&key])
                     .map_err(sql_error)?;
             }
@@ -187,6 +223,7 @@ fn clean_mapped_search(
     source: &str,
     mids: &HashSet<&str>,
     ordinals: &HashSet<i64>,
+    closed_through: i64,
 ) -> Result<(bool, usize), String> {
     let mut statement = conn.prepare("SELECT m.message_ordinal, f.message_id FROM message_fts_rowid_map m
          LEFT JOIN message_history_fts f ON f.rowid=m.fts_rowid AND f.session_id=m.session_id WHERE m.session_id=?1").map_err(sql_error)?;
@@ -198,8 +235,9 @@ fn clean_mapped_search(
     let mut advanced = false;
     for row in rows {
         let (ordinal, mid) = row.map_err(sql_error)?;
-        advanced |=
-            !ordinals.contains(&ordinal) || mid.as_deref().is_some_and(|mid| !mids.contains(mid));
+        advanced |= !(1..=closed_through).contains(&ordinal)
+            && (!ordinals.contains(&ordinal)
+                || mid.as_deref().is_some_and(|mid| !mids.contains(mid)));
     }
     // The map bounds the FTS lookups. A dangling map row does not grant
     // ownership of the physical rowid it points to.
@@ -229,6 +267,8 @@ impl Preview {
         numbering: &Numbering,
         progress: &Value,
         timed: &BTreeMap<i64, u64>,
+        queued: Option<closed::QueuedDrops>,
+        project: Option<Project>,
     ) -> Result<Self, String> {
         let before = ContextDb::read_compartments(conn, harness, session).map_err(head_error)?;
         let mut summaries = before.clone();
@@ -273,6 +313,8 @@ impl Preview {
             summaries,
             stretches,
             tag_checkpoint: tag_floor(conn, harness, session)?.0,
+            queued,
+            project,
         })
     }
 
@@ -282,18 +324,66 @@ impl Preview {
         config: &Config,
         request: &MoveRequest,
         progress: &Value,
+        sealed: Option<&Sealed>,
     ) -> Result<PreparedView, String> {
         let SessionInputs {
             mut session,
             settings,
             cut,
-        } = SessionInputs::new(db, config, request, progress)?;
-        let view = session.prepare_move_view(
-            &settings,
-            cut.as_ref().map(|(n, mid)| (*n, mid.as_str())),
-            self.summaries,
-            &self.stretches,
-        )?;
+        } = SessionInputs::new(db, config, request, progress, self.project)?;
+        let cut = cut.as_ref().map(|(n, mid)| (*n, mid.as_str()));
+        let mut waiting = closed::QueuedDrops::new();
+        let (view, closed) = if let Some(sealed) = sealed {
+            let closed = &sealed.closed;
+            let border = &closed.border;
+            let cut = cut.ok_or("first_view_invalid: a closed move must have a cut")?;
+            let carried = closed_edits::carry(closed, cut.0, &self.queued.unwrap_or_default())
+                .map_err(|error| {
+                    if error.starts_with("source_incomplete:") {
+                        error
+                    } else {
+                        format!("first_view_invalid: {error}")
+                    }
+                })?;
+            waiting = carried.waiting;
+            let edits_carried = carried.ops.len() as u64;
+            let view = session.prepare_closed_move_view(
+                &settings,
+                cut,
+                border,
+                self.summaries,
+                &self.stretches,
+                carried.ops,
+            )?;
+            closed_edits::check_view(&view, &closed.kept, Some(cut), &request.rules)
+                .map_err(|error| format!("first_view_invalid: {error}"))?;
+            let counter = crate::count::Counter::for_model(Some(&format!(
+                "{}/{}",
+                request.model.provider, request.model.model
+            )));
+            let prompt_tokens = closed_edits::prompt_tokens(&view, &closed.kept, cut.0, counter);
+            let usable = request
+                .context_window
+                .saturating_sub(request.output_reserve);
+            if prompt_tokens > usable {
+                return Err(format!("first_request_too_large: the first view needs at least {prompt_tokens} tokens, but the usable window is {usable}"));
+            }
+            (
+                view,
+                Some(ClosedStats {
+                    edits_carried,
+                    originals_restored: carried.restored,
+                    prompt_tokens,
+                }),
+            )
+        } else {
+            (
+                session.prepare_move_view(&settings, cut, self.summaries, &self.stretches)?,
+                None,
+            )
+        };
+        let mut durable = session.durable();
+        durable.queued.extend(waiting);
         Ok(PreparedView {
             reply: Moved {
                 view,
@@ -304,8 +394,9 @@ impl Preview {
                 consolidated_blocks: progress["consolidated_blocks"].as_u64().unwrap_or(0),
                 late_source_rows: Default::default(),
                 source_advanced: false,
+                closed,
             },
-            durable: session.durable(),
+            durable,
             moved_at: request.now,
         })
     }
@@ -327,6 +418,7 @@ impl SessionInputs {
         config: &Config,
         request: &MoveRequest,
         progress: &Value,
+        project: Option<Project>,
     ) -> Result<Self, String> {
         let features = preset::features(&request.preset)
             .ok_or_else(|| format!("unknown preset `{}`", request.preset))?;
@@ -340,15 +432,16 @@ impl SessionInputs {
             request.now,
         )
         .with_newest(request.newest.clone());
+        let root = project.as_ref().map(|project| project.root.clone());
         let route = Route {
             session: request.session.clone(),
-            project: request.project.clone(),
-            workdir: request.project.as_ref().map(|p| p.root.clone()),
+            project,
+            workdir: root.clone(),
             agent_id: None,
         };
         let session = Session::new(&route, &setup, features, Some(db));
         let settings = config.resolve(
-            request.project.as_ref().map(|p| p.root.as_str()),
+            root.as_deref(),
             &format!("{}/{}", request.model.provider, request.model.model),
             request
                 .context_window

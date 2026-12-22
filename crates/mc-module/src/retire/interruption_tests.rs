@@ -77,7 +77,7 @@ fn normalize(map: &mut BTreeMap<String, Vec<String>>) {
 
 /// The commits of the retire below, pinned
 /// ([`super::index_option_tests::assert_cut_count`]).
-const RETIRE_CUTS: usize = 105;
+const RETIRE_CUTS: usize = 106;
 
 /// A retire cut at a commit of `context.db` and restarted ends in the
 /// store an uninterrupted retire leaves: the cuts of one shard

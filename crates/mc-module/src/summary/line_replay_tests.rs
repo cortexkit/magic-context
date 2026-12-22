@@ -257,7 +257,8 @@ fn date(
         })
         .filter(|(_, mid)| !times.contains_key(*mid))
         .collect();
-    let searched = crate::summary::dates::search_times(conn, harness, session, &unsaved);
+    let name = crate::storage_name::StorageName::own(harness, session);
+    let searched = crate::summary::dates::search_times(conn, &name, &unsaved);
     let day = |number: i64, mid: &str| {
         times
             .get(mid)
@@ -290,7 +291,7 @@ fn date(
             let (saved, runner) = (saved?, runner.as_deref()?);
             crate::summary::dates::saved_time_near(saved, (runner, harness, session), near)
         },
-        searched: |near| crate::summary::dates::search_time_near(conn, harness, session, near),
+        searched: |near| crate::summary::dates::search_time_near(conn, &name, near),
     };
     let days: Vec<_> = rows
         .iter()

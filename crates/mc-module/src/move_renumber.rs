@@ -79,6 +79,8 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::storage_name::{StorageId, StorageName};
+
 /// A detached summary covers no native entries: its range is `0..0` and
 /// both endpoint ids are empty. Import writes this for history before an Oh
 /// My Pi reset, in sequence before any summary that covers runner messages.
@@ -424,6 +426,8 @@ pub struct Numbering {
     source_by_mid: HashMap<String, i64>,
     merged: HashMap<i64, u64>,
     changes_ids: bool,
+    /// An implicit identity range, not a row per already closed message.
+    closed_through: i64,
 }
 
 pub(crate) type PiSummaryRange = (i64, i64, i64, String, String);
@@ -448,21 +452,44 @@ impl Numbering {
         newest: &Cursor,
         changes_name: bool,
     ) -> Result<Self, String> {
+        Self::runner_rows(messages, newest, changes_name, None)
+    }
+
+    pub(crate) fn runner_closed(
+        messages: &[HostMessage],
+        newest: &Cursor,
+        border: &crate::move_in::closed::SealedThrough,
+        checksum: &str,
+    ) -> Result<Self, String> {
+        let mut numbering = Self::runner_rows(messages, newest, true, Some(border))?;
+        numbering.checksum = checksum.to_owned();
+        Ok(numbering)
+    }
+
+    fn runner_rows(
+        messages: &[HostMessage],
+        newest: &Cursor,
+        changes_name: bool,
+        border: Option<&crate::move_in::closed::SealedThrough>,
+    ) -> Result<Self, String> {
         let mut by_plugin: Vec<Numbered> = Vec::new();
         let mut source_ordinals = HashMap::new();
         let mut source_by_mid = HashMap::new();
         let mut merged = HashMap::new();
         let mut by_mid = HashMap::new();
         let mut source_marker_mids = HashSet::new();
-        let translates_ids = messages.iter().any(|message| message.source_mid.is_some());
+        let translates_ids = messages.iter().any(|message| {
+            message.source_mid.is_some() || (border.is_some() && message.merged_into.is_some())
+        });
         let own_entries: HashSet<u64> = messages
             .iter()
             .filter(|row| !row.added)
             .filter_map(|row| row.entry)
             .collect();
         let mut destination_ids = HashMap::new();
-        let mut last_entry = 0;
-        let mut last_source = 0;
+        let closed_through = border.map_or(0, |border| border.ordinal);
+        let mut last_entry = closed_through;
+        let mut last_source = closed_through;
         let mut owner: Option<usize> = None;
         for message in messages {
             let before = last_entry;
@@ -499,10 +526,15 @@ impl Numbering {
                 ));
             }
             if message.added {
-                if source.is_some() || message.entry.is_none() || owner.is_none() {
+                if source.is_some()
+                    || message.entry.is_none()
+                    || (owner.is_none() && border.is_none())
+                {
                     return Err(format!("invalid_messages: added row {} must follow a source entry and have only a target entry", message.mid));
                 }
-                by_plugin[owner.unwrap()].covers(message.entry);
+                if let Some(owner) = owner {
+                    by_plugin[owner].covers(message.entry);
+                }
             } else if let Some(source) = source {
                 if source <= last_source || source > i64::MAX as u64 {
                     return Err(
@@ -528,7 +560,18 @@ impl Numbering {
                     merged.insert(source as i64, entry);
                 }
                 owner = Some(by_plugin.len());
-                by_plugin.push(Numbered::new(source_mid, message.entry));
+                let mut numbered = Numbered::new(source_mid, message.entry);
+                if border.is_some() {
+                    if let Some(first) = message.merged_into {
+                        numbered.covers(Some(first));
+                        numbered.covers(Some(last_entry));
+                    }
+                }
+                by_plugin.push(numbered);
+            } else if border.is_some() && message.entry.is_some() {
+                let owner = owner
+                    .ok_or("invalid_messages: a continued destination row has no source owner")?;
+                by_plugin[owner].covers(message.entry);
             } else {
                 if translates_ids {
                     source_marker_mids.insert(source_mid.to_owned());
@@ -548,13 +591,17 @@ impl Numbering {
             .keys()
             .min()
             .map(|&first| (first, last_source as i64));
+        let mut runner_mids = runner_mids(messages);
+        if let Some(border) = border {
+            runner_mids.insert(border.ordinal, border.mid.clone());
+        }
         Ok(Self {
             by_plugin,
             has_added: messages.iter().any(|message| message.added),
             by_mid,
             source_marker_mids,
             destination_ids,
-            runner_mids: runner_mids(messages),
+            runner_mids,
             checksum: Self::runner_checksum(messages),
             alignment_warnings: Vec::new(),
             source_ordinals: Some(source_ordinals),
@@ -563,6 +610,7 @@ impl Numbering {
             source_by_mid,
             merged,
             changes_ids: translates_ids,
+            closed_through: closed_through as i64,
         })
     }
 
@@ -638,6 +686,7 @@ impl Numbering {
             source_by_mid: HashMap::new(),
             merged: HashMap::new(),
             changes_ids: false,
+            closed_through: 0,
         })
     }
 
@@ -746,6 +795,7 @@ impl Numbering {
             source_by_mid: HashMap::new(),
             merged: HashMap::new(),
             changes_ids: false,
+            closed_through: 0,
         })
     }
 
@@ -992,6 +1042,14 @@ impl Numbering {
         self.changes_ids || !self.merged.is_empty()
     }
 
+    pub(crate) fn closed_ordinal(&self, ordinal: i64) -> bool {
+        (1..=self.closed_through).contains(&ordinal)
+    }
+
+    pub(crate) fn closed_through(&self) -> Option<i64> {
+        (self.closed_through > 0).then_some(self.closed_through)
+    }
+
     pub(crate) fn preview_summary(
         &self,
         summary: &mut crate::context_db::StoredCompartment,
@@ -1206,6 +1264,14 @@ impl Numbering {
     /// is outside the transcript or covers no entry. A runner source map can
     /// omit rows inside the range, but it must name both boundaries.
     pub(crate) fn range(&self, start: i64, end: i64) -> Option<(i64, i64)> {
+        if start > 0 && end >= start && self.closed_ordinal(start) {
+            if self.closed_ordinal(end) {
+                return Some((start, end));
+            }
+            return self
+                .range(self.closed_through + 1, end)
+                .map(|(_, last)| (start, last));
+        }
         if start < 1 || end < start || self.at(end).is_none() {
             return None;
         }
@@ -1227,13 +1293,19 @@ impl Numbering {
     /// the first entry. A position past the transcript's end maps to its last
     /// entry.
     fn position(&self, ordinal: i64) -> i64 {
+        if self.closed_ordinal(ordinal) {
+            return ordinal;
+        }
         if let Some(ordinals) = &self.source_ordinals {
             return ordinals
                 .iter()
                 .filter(|(source, _)| **source <= ordinal)
                 .filter_map(|(_, &index)| self.by_plugin[index].through)
                 .max()
-                .map_or(0, |entry| entry as i64);
+                .map_or_else(
+                    || ordinal.min(self.closed_through).max(0),
+                    |entry| entry as i64,
+                );
         }
         let Ok(ordinal) = usize::try_from(ordinal) else {
             return 0;
@@ -1300,6 +1372,9 @@ impl Numbering {
     /// Keep host ids for represented messages (including Pi's virtual user
     /// messages), but replace an entry-less endpoint with a covered runner id.
     fn endpoint<'a>(&'a self, ordinal: i64, entry: i64, stored: &'a str) -> Option<&'a str> {
+        if self.closed_ordinal(ordinal) {
+            return Some(stored);
+        }
         if self.translates_ids() {
             return self.destination_mid(entry);
         }
@@ -1463,13 +1538,19 @@ pub(crate) fn renumber_for_move(
             return Ok(());
         }
     }
-    let plan = crate::move_batches::Plan::default();
-    plan.guard(&[session]);
-    if let Some((_, to)) = destination {
-        plan.guard(&[to]);
+    for _ in 0..4 {
+        let plan = crate::move_batches::Plan::default();
+        plan.guard(&[session]);
+        if let Some((_, to)) = destination {
+            plan.guard(&[to]);
+        }
+        let record = plan_renumber(conn, harness, session, numbering, &plan, None)?;
+        match plan.stage(conn, &key, record) {
+            Err(error) if error == crate::move_batches::CLEANUP_CHANGED => continue,
+            result => return result,
+        }
     }
-    let record = plan_renumber(conn, harness, session, numbering, &plan, None)?;
-    plan.stage(conn, &key, record)
+    Err(crate::move_batches::CLEANUP_CHANGED.into())
 }
 
 pub(crate) fn plan_renumber(
@@ -1480,6 +1561,7 @@ pub(crate) fn plan_renumber(
     plan: &crate::move_batches::Plan,
     destination: Option<(&str, &str)>,
 ) -> Result<Value, String> {
+    plan.watch_cleanup(conn)?;
     plan_with_report(
         conn,
         (harness, session),
@@ -1543,6 +1625,8 @@ pub struct RunnerMoveObstacles {
     pub fallback_ranges: u64,
     pub consolidated_blocks: u64,
     #[serde(skip)]
+    pub(crate) closed: Option<crate::move_in::ClosedStats>,
+    #[serde(skip)]
     detail_kinds: Vec<String>,
 }
 
@@ -1564,6 +1648,7 @@ impl Default for RunnerMoveObstacles {
             unmapped_search_rows: 0,
             fallback_ranges: 0,
             consolidated_blocks: 0,
+            closed: None,
             detail_kinds: Vec::new(),
         }
     }
@@ -1916,14 +2001,19 @@ impl Rewrite<'_> {
             .iter()
             .map(|&(_, _, start, end, _, _)| self.numbering.range(start, end))
             .collect();
-        let gaps = self.numbering.translated_newest.map(|newest| {
-            let ordinary = Self::ordinary_summary_gaps(newest, ranges.iter().copied().flatten());
-            let merge_targets = self.uncovered_merges(
-                rows.iter().map(|&(_, _, start, end, _, _)| (start, end)),
-                newest,
-            );
-            self.classify_summary_gaps(ordinary, merge_targets)
-        });
+        let gaps = self
+            .numbering
+            .translated_newest
+            .filter(|_| self.numbering.closed_through().is_none())
+            .map(|newest| {
+                let ordinary =
+                    Self::ordinary_summary_gaps(newest, ranges.iter().copied().flatten());
+                let merge_targets = self.uncovered_merges(
+                    rows.iter().map(|&(_, _, start, end, _, _)| (start, end)),
+                    newest,
+                );
+                self.classify_summary_gaps(ordinary, merge_targets)
+            });
         let by_sequence: HashMap<_, _> = rows
             .iter()
             .zip(ranges.iter().copied())
@@ -1941,8 +2031,15 @@ impl Rewrite<'_> {
         for (&(id, sequence, start, end, ref start_id, ref end_id), range) in
             rows.iter().zip(ranges)
         {
+            if self.numbering.closed_ordinal(start)
+                && self.numbering.closed_ordinal(end)
+                && start <= end
+            {
+                continue;
+            }
             if self.numbering.source_ordinals.is_some()
-                && (self.numbering.at(start).is_none() || self.numbering.at(end).is_none())
+                && ((!self.numbering.closed_ordinal(start) && self.numbering.at(start).is_none())
+                    || self.numbering.at(end).is_none())
             {
                 self.obstacle(
                     "ordinal_unmapped",
@@ -1957,7 +2054,8 @@ impl Rewrite<'_> {
                 let actual = self.numbering.mid(ordinal);
                 // A number kept for a message the Pi branch no longer reaches
                 // has nothing to compare; its message is gone from the file.
-                if self.numbering.unreachable(ordinal)
+                if self.numbering.closed_ordinal(ordinal)
+                    || self.numbering.unreachable(ordinal)
                     || stored.is_empty()
                     || actual == Some(stored)
                 {
@@ -2311,7 +2409,7 @@ impl Rewrite<'_> {
         source: &'a str,
         entry: Option<i64>,
     ) -> Result<&'a str, Failure> {
-        if source.is_empty() {
+        if source.is_empty() || entry.is_some_and(|entry| self.numbering.closed_ordinal(entry)) {
             return Ok(source);
         }
         // A numbered citation follows the mapped range, including an added
@@ -2420,6 +2518,14 @@ impl Rewrite<'_> {
             })?
             .collect::<Result<_, _>>()?;
         for (id, ordinal, depth) in &rows {
+            if self.numbering.closed_ordinal(*ordinal) {
+                let (harness, session) = self.destination.unwrap_or((self.harness, self.session));
+                self.plan.execute(
+                    "UPDATE compression_depth SET session_id=?1,harness=?2 WHERE rowid=?3 AND session_id=?4 AND harness=?5",
+                    params![session, harness, id, self.session, self.harness],
+                )?;
+                continue;
+            }
             self.plan.execute(
                 "DELETE FROM compression_depth WHERE rowid=?1 AND session_id=?2 AND harness=?3 AND message_ordinal=?4 AND depth=?5",
                 params![id, self.session, self.harness, ordinal, depth],
@@ -2427,6 +2533,9 @@ impl Rewrite<'_> {
         }
         self.plan.phase("renumber/compression_depth/insert");
         for (_, ordinal, depth) in rows {
+            if self.numbering.closed_ordinal(ordinal) {
+                continue;
+            }
             let Some(numbered) = self.numbering.at(ordinal) else {
                 self.obstacle(
                     "ordinal_unmapped",
@@ -2463,6 +2572,9 @@ impl Rewrite<'_> {
             })?
             .collect::<Result<_, _>>()?;
         for (id, anchor) in notes {
+            if self.numbering.closed_ordinal(anchor) {
+                continue;
+            }
             self.check_position("note anchor", anchor)?;
             self.plan.execute(
                 "UPDATE notes SET anchor_ordinal = ?1 WHERE id = ?2 AND session_id=?3 AND harness=?4",
@@ -2503,6 +2615,7 @@ impl Rewrite<'_> {
     fn check_position(&self, what: &str, ordinal: i64) -> Step {
         if self.numbering.source_ordinals.is_some()
             && ordinal != 0
+            && !self.numbering.closed_ordinal(ordinal)
             && self.numbering.at(ordinal).is_none()
         {
             return self.obstacle("ordinal_unmapped", 1, self.unmapped(what, ordinal, ordinal));
@@ -2558,9 +2671,34 @@ impl Rewrite<'_> {
                 .is_some_and(|(_, session)| session == self.session)
         {
             // A harness-only move has the same search positions under the
-            // same session key. Leave the shared FTS and map rows in place
-            // while the source's search indexer may still replace them. The generic
-            // owner rewrite handles the tables that do carry a harness.
+            // same session key. Leave paired rows in place while the source's
+            // indexer may still replace them. Adopt unpaired legacy rows
+            // without replacing a pointer that the indexer already wrote.
+            let mapped = self.search_map()?;
+            self.plan.phase("renumber/message_fts_rowid_map/adopt");
+            for row in crate::move_batches::message_rows_with_positions(
+                self.conn,
+                &StorageId::own(self.session),
+            )? {
+                if self.numbering.closed_ordinal(row.ordinal) || mapped.contains_key(&row.id) {
+                    continue;
+                }
+                let args = params![self.session, row.ordinal, row.id, row.mid];
+                self.plan.execute(
+                    "INSERT INTO message_fts_rowid_map (session_id,message_ordinal,fts_rowid)
+                     SELECT ?1,?2,?3 WHERE EXISTS (SELECT 1 FROM message_history_fts
+                         WHERE rowid=?3 AND session_id=?1 AND message_ordinal=?2 AND message_id=?4)
+                     ON CONFLICT(session_id,message_ordinal) DO NOTHING",
+                    args,
+                )?;
+                self.plan.execute(
+                    "DELETE FROM message_history_fts WHERE rowid=?3 AND session_id=?1
+                       AND message_ordinal=?2 AND message_id=?4
+                       AND NOT EXISTS (SELECT 1 FROM message_fts_rowid_map
+                           WHERE session_id=?1 AND message_ordinal=?2 AND fts_rowid=?3)",
+                    args,
+                )?;
+            }
             let mut stmt = self.conn.prepare("SELECT message_ordinal,message_time_ms FROM message_fts_rowid_map WHERE session_id=?1")?;
             let rows = stmt.query_map([self.session], |row| Ok((row.get(0)?, row.get(1)?)))?;
             for row in rows {
@@ -2570,8 +2708,10 @@ impl Rewrite<'_> {
             return Ok(());
         }
         self.plan.phase("renumber/message_history_source");
-        let sources =
-            crate::move_batches::search_source_rows(self.conn, self.harness, self.session)?;
+        let sources = crate::move_batches::search_source_rows(
+            self.conn,
+            &StorageName::own(self.harness, self.session),
+        )?;
         self.stats.borrow_mut()["source_rows"] = sources
             .iter()
             .filter(|row| {
@@ -2584,7 +2724,10 @@ impl Rewrite<'_> {
         // row's old id without colliding with the source primary key.
         let translated = self.destination.filter(|_| self.numbering.translates_ids());
         if let Some(target) = translated {
-            let rows = crate::move_batches::all_message_rows_for_rewrite(self.conn, self.session)?;
+            let rows = crate::move_batches::all_message_rows_for_rewrite(
+                self.conn,
+                &StorageId::own(self.session),
+            )?;
             let mapped = self.search_map()?;
             let leftovers = rows
                 .iter()
@@ -2628,7 +2771,10 @@ impl Rewrite<'_> {
             };
         }
         self.plan.phase(crate::move_batches::FTS_PHASE);
-        let rows = crate::move_batches::message_rows_with_positions(self.conn, self.session)?;
+        let rows = crate::move_batches::message_rows_with_positions(
+            self.conn,
+            &StorageId::own(self.session),
+        )?;
         let ordinal_update = crate::move_batches::ordinal_update(self.conn)?;
         // A message can hold two search rows: an old indexer filed a row
         // under the id of the message after it (seen on a real head). The map
@@ -2647,6 +2793,7 @@ impl Rewrite<'_> {
             }
         }
         self.stats.borrow_mut()["search_rows"] = newest.len().into();
+        let mut surviving_mids = HashMap::new();
         let mut done = HashSet::new();
         for crate::move_batches::SearchRow {
             id: rowid,
@@ -2659,6 +2806,9 @@ impl Rewrite<'_> {
                 continue;
             }
             let entry = self.numbering.entry_of(&mid).flatten();
+            if entry.is_some_and(|entry| newest.get(&entry) == Some(&rowid)) {
+                surviving_mids.insert(rowid, mid.clone());
+            }
             match entry.filter(|entry| newest.get(entry) == Some(&rowid)) {
                 Some(entry) if ordinal_update == crate::move_batches::FTS_PUBLIC_ORDINAL_UPDATE => {
                     self.plan.execute_search(
@@ -2691,53 +2841,41 @@ impl Rewrite<'_> {
         // The rowid map points each message number at its search row; it
         // follows the rows it points at.
         self.plan.phase("renumber/message_fts_rowid_map/delete");
-        type MapRow = (i64, i64, Option<i64>, Option<String>, i64);
+        type MapRow = (i64, i64, Option<i64>, i64);
         let mapped: Vec<MapRow> = self
             .conn
             .prepare(
-                "SELECT m.rowid, m.fts_rowid, m.message_time_ms, f.message_id, m.message_ordinal
-                 FROM message_fts_rowid_map m
-                 LEFT JOIN message_history_fts f ON f.rowid = m.fts_rowid
-                 WHERE m.session_id = ?1",
+                "SELECT rowid, fts_rowid, message_time_ms, message_ordinal
+                 FROM message_fts_rowid_map WHERE session_id=?1",
             )?
             .query_map(params![self.session], |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                ))
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
             })?
             .collect::<Result<_, _>>()?;
-        for (id, rowid, _, _, ordinal) in &mapped {
+        for (id, rowid, _, ordinal) in &mapped {
             self.plan.execute(
                  "DELETE FROM message_fts_rowid_map WHERE rowid=?1 AND session_id=?2 AND fts_rowid=?3 AND message_ordinal=?4",
                  params![id, self.session, rowid, ordinal],
             )?;
         }
         self.plan.phase("renumber/message_fts_rowid_map/insert");
-        // The plan's statements run after this read, so a search row the
-        // move deletes is still here: only the row kept for each entry gets a
-        // map row.
-        let mut kept = HashSet::new();
-        for (_, rowid, time, mid, _) in mapped {
-            let entry = mid
-                .as_deref()
-                .and_then(|mid| self.numbering.entry_of(mid).flatten())
-                .filter(|entry| newest.get(entry) == Some(&rowid));
-            if let Some(ordinal) = entry
-                .map(|n| n as i64)
-                .filter(|ordinal| kept.insert(*ordinal))
-            {
-                self.plan.note_moved_time(ordinal, time);
-                self.plan.execute(
-                    "INSERT INTO message_fts_rowid_map (session_id, message_ordinal, fts_rowid, message_time_ms)
+        // Map each survivor, even when its old row did not have a pointer.
+        let times: HashMap<_, _> = mapped
+            .into_iter()
+            .map(|(_, rowid, time, _)| (rowid, time))
+            .collect();
+        let ordered: BTreeMap<_, _> = newest.into_iter().collect();
+        for (entry, rowid) in ordered {
+            let ordinal = entry as i64;
+            let time = times.get(&rowid).copied().flatten();
+            let mid = &surviving_mids[&rowid];
+            self.plan.note_moved_time(ordinal, time);
+            self.plan.execute(
+                "INSERT INTO message_fts_rowid_map (session_id, message_ordinal, fts_rowid, message_time_ms)
                       SELECT ?1,?2,?3,?4 WHERE EXISTS (
                           SELECT 1 FROM message_history_fts WHERE rowid=?3 AND session_id=?5 AND message_ordinal=?2 AND message_id=?6)",
-                     params![self.destination.map_or(self.session, |(_, session)| session), ordinal, rowid, time, self.session, mid],
-                )?;
-            }
+                params![self.destination.map_or(self.session, |(_, session)| session), ordinal, rowid, time, self.session, mid],
+            )?;
         }
         self.search_skips(translated)
     }
@@ -2772,6 +2910,17 @@ impl Rewrite<'_> {
             let entry = self.numbering.entry_of(mid).flatten();
             if let Ok(record) = serde_json::from_str::<Value>(&value) {
                 if let Some(ordinal) = record["ordinal"].as_i64() {
+                    if self.numbering.closed_ordinal(ordinal) {
+                        if let Some((_, session)) = self
+                            .destination
+                            .filter(|(_, session)| *session != self.session)
+                        {
+                            let target_key =
+                                format!("message_index_skip:{}", serde_json::json!([session, mid]));
+                            self.plan.execute("UPDATE schema_migrations_meta SET key=?1 WHERE key=?2 AND value=?3", params![target_key, key, value])?;
+                        }
+                        continue;
+                    }
                     self.check_position("search skip", ordinal)?;
                 }
             }

@@ -9,6 +9,7 @@
 use std::future::Future;
 
 use base64::Engine;
+use cortexkit_role_compaction::move_list;
 use cortexkit_role_compaction::read::SessionRef;
 use cortexkit_role_compaction::wire::Refusal;
 use serde::Deserialize;
@@ -17,7 +18,7 @@ use sha2::{Digest, Sha256};
 
 use super::{Chat, ListRef};
 use crate::client::{ClientError, RunnerClient};
-use crate::move_in::MoveRequest;
+use crate::move_in::MoveList;
 
 /// The runner method that serves one page of a sealed move list.
 pub const LIST_PAGE: &str = "harness_move.list_page";
@@ -250,13 +251,23 @@ fn runner_refusal(chat: &SessionRef, list: &ListRef, offset: u64, code: Option<&
 /// exactly the call's `source` chat to its `destination` chat, under a new
 /// name: this service makes only moves that change the chat's name, whose
 /// stores the mover opens without any startup write.
-pub(crate) fn parse(
-    bytes: &[u8],
-    source: &Chat,
-    destination: &Chat,
-) -> Result<MoveRequest, Refusal> {
-    let request: MoveRequest = serde_json::from_slice(bytes)
-        .map_err(|error| unreadable(format!("The list is not a move request: {error}"), None))?;
+pub(crate) fn parse(bytes: &[u8], source: &Chat, destination: &Chat) -> Result<MoveList, Refusal> {
+    let request = MoveList::from_slice(bytes).map_err(|error| {
+        let (code, detail) = error.split_once(": ").unwrap_or((LIST_UNREADABLE, &error));
+        let code = [
+            move_list::LIST_VERSION_UNSUPPORTED,
+            move_list::SOURCE_INCOMPLETE,
+            move_list::MESSAGE_ID_REPEATED,
+        ]
+        .into_iter()
+        .find(|known| *known == code)
+        .unwrap_or(LIST_UNREADABLE);
+        Refusal::new(
+            code,
+            format!("The list is not a move request: {detail}"),
+            None,
+        )
+    })?;
     if !request.source_runner_entries {
         return Err(unreadable(
             "The list is not a move between two runners' chats (source_runner_entries is not set).",

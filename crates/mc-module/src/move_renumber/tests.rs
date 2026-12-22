@@ -301,7 +301,11 @@ fn a_message_indexed_twice_keeps_its_newest_search_row() {
     let progress = crate::move_batches::record(&store.conn(), &record_key(HARNESS, SESSION))
         .unwrap()
         .unwrap();
-    let mapped = crate::move_batches::message_rows(&store.conn(), SESSION).unwrap();
+    let mapped = crate::move_batches::message_rows(
+        &store.conn(),
+        &crate::storage_name::StorageId::own(SESSION),
+    )
+    .unwrap();
     assert_eq!(progress["search_rows"], mapped.len() as u64);
     assert_eq!(mapped.len(), 2);
 }

@@ -412,7 +412,7 @@ fn a_delete_removes_the_chat_under_every_harness() {
 
 /// The cuts of [`interrupted_delete_shard`]'s delete, pinned
 /// ([`super::index_option_tests::assert_cut_count`]).
-const INTERRUPTED_DELETE_CUTS: usize = 108;
+const INTERRUPTED_DELETE_CUTS: usize = 109;
 
 /// A delete cut off after any of its write transactions, then run again,
 /// ends in exactly the state one uninterrupted run leaves: the cuts of one

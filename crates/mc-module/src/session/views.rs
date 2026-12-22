@@ -244,6 +244,31 @@ impl Session {
         self.first_move_view(settings, cut, Some(stretches))
     }
 
+    pub(crate) fn prepare_closed_move_view(
+        &mut self,
+        settings: &Settings,
+        cut: (u64, &str),
+        border: &crate::move_in::closed::SealedThrough,
+        summaries: Vec<crate::context_db::StoredCompartment>,
+        stretches: &[crate::summary::stretch::HistoryStretch],
+        tail: Vec<EditOp>,
+    ) -> Result<View, String> {
+        self.summaries.replace(summaries);
+        self.app_projection.summaries_dirty = true;
+        self.fold_due = true;
+        let ops = self.render_head_with_stretches(settings, false, Some(stretches));
+        if self.next_baseline.is_none() || !ops.iter().any(head::is_head) {
+            return Err(
+                "history_head_unavailable: cannot render the moved session's history head".into(),
+            );
+        }
+        let view = self.seal_first_move_view(Some(cut), ops, tail);
+        // The mover installs this view. Only history through the border is
+        // unavailable on the destination; the remaining cut can be rebuilt.
+        self.set_move_floor(Some((border.ordinal, &border.mid)));
+        Ok(view)
+    }
+
     fn first_move_view(
         &mut self,
         settings: &Settings,

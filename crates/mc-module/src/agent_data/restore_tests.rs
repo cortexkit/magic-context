@@ -676,7 +676,14 @@ async fn every_older_readable_version_has_a_recorded_snapshot_that_installs() {
             // archive, the ordinary writer indexes the runner's original text.
             let mut conn = c.conn();
             assert!(!header.rows.contains_key("message_history_fts"));
-            assert!(crate::search::messages::app_page(&conn, &session, "中文", 0, 10).is_empty());
+            assert!(crate::search::messages::app_page(
+                &conn,
+                &crate::storage_name::StorageId::own(&session),
+                "中文",
+                0,
+                10
+            )
+            .is_empty());
             let entry = Entry::new(
                 1,
                 "cjk-witness",
@@ -690,10 +697,71 @@ async fn every_older_readable_version_has_a_recorded_snapshot_that_installs() {
                 )],
             );
             crate::search::messages::index(&mut conn, &header.harness, &session, &[entry]).unwrap();
-            let hits = crate::search::messages::app_page(&conn, &session, "中文", 0, 10);
+            let hits = crate::search::messages::app_page(
+                &conn,
+                &crate::storage_name::StorageId::own(&session),
+                "中文",
+                0,
+                10,
+            );
             assert!(hits.iter().any(|hit| hit.content == "a中文b"), "{hits:?}");
         }
     }
+}
+
+/// An archive is not installed over a chat stored under an earlier name, nor
+/// over a name whose rows belong to the chat that went on from it.
+#[tokio::test]
+async fn a_restore_leaves_the_rows_of_a_chat_that_switched_harness() {
+    use crate::storage_name::{set, StorageName};
+    let (a, c) = machines(&["s1"]);
+    let bytes = {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("context.db");
+        drop(crate::context_db::ContextDb::create_for_tests(&path).unwrap());
+        let mut conn =
+            crate::sqlite_checkpoint::open_context(&path, rusqlite::OpenFlags::default()).unwrap();
+        seed(&conn, "s1", PROJECT);
+        snapshot::read(&mut conn, &key("s1")).unwrap().bytes
+    };
+    seal_snapshot(&a.shared, RESTORE, "s1", &bytes);
+    let harness = key("s1").harness;
+    for (current, stored) in [
+        (("broca", "went-on"), (harness.as_str(), "s1")),
+        ((harness.as_str(), "s1"), ("broca", "before")),
+    ] {
+        let conn = c.conn();
+        conn.execute("DELETE FROM chat_storage_names", []).unwrap();
+        set(&conn, current, &StorageName::own(stored.0, stored.1)).unwrap();
+        conn.execute("DELETE FROM message_fts_rowid_map", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO message_fts_rowid_map(session_id,message_ordinal,fts_rowid) VALUES (?1,1,1)",
+            [stored.1],
+        )
+        .unwrap();
+        drop(conn);
+        let refused = c
+            .restore("import", RESTORE, None, &["s1"])
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refused.detail,
+            Some(json!({"reason": "sealed_history_not_carried"})),
+            "{current:?}"
+        );
+        let rows: i64 = c
+            .conn()
+            .query_row("SELECT count(*) FROM message_fts_rowid_map", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(rows, 1, "{current:?}");
+    }
+    c.conn()
+        .execute("DELETE FROM chat_storage_names", [])
+        .unwrap();
+    c.restore("import", RESTORE, None, &["s1"]).await.unwrap();
 }
 
 #[test]
@@ -710,11 +778,21 @@ fn record_context_119_snapshot() {
     record_context_snapshot(output, 119);
 }
 
+#[test]
+#[ignore = "records the schema 120 archive fixture when MC_RECORD_CONTEXT_120 is set"]
+fn record_context_120_snapshot() {
+    let output = std::env::var_os("MC_RECORD_CONTEXT_120").expect("snapshot output path");
+    record_context_snapshot(output, 120);
+}
+
 fn record_context_snapshot(output: std::ffi::OsString, version: i64) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("context.db");
     drop(crate::context_db::ContextDb::create_for_tests(&path).unwrap());
-    crate::context_db::rollback_context_120(&path).unwrap();
+    crate::context_db::rollback_context_121(&path).unwrap();
+    if version < 120 {
+        crate::context_db::rollback_context_120(&path).unwrap();
+    }
     if version == 118 {
         crate::context_db::rollback_context_119(&path).unwrap();
     }
