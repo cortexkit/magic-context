@@ -12,6 +12,7 @@ use tokio::time::Instant;
 use super::{catalog::Catalog, Report, PUSH_TIMEOUT, RETRY_FIRST, RETRY_MAX};
 
 const VERDICT_TIMEOUT: Duration = Duration::from_millis(300);
+const FALLBACK_NANODOLLARS_PER_INPUT_TOKEN: u64 = 60;
 
 pub(crate) const SKIPPED: &str = "spending_limit";
 pub(crate) const NOTICE: &str =
@@ -153,11 +154,16 @@ impl Budget {
             // again without delaying the drains of other projects.
             return Err(());
         }
-        let estimate = catalog.estimate(
-            &report.provider,
-            report.model.as_deref(),
-            work.estimated_input_tokens(),
-        );
+        let tokens = work.estimated_input_tokens();
+        let estimate = catalog
+            .estimate(&report.provider, report.model.as_deref(), tokens)
+            .await;
+        // The budget wire requires est_cost_nanos even without a catalog price.
+        let estimate = estimate.unwrap_or_else(|| {
+            tokens
+                .saturating_mul(FALLBACK_NANODOLLARS_PER_INPUT_TOKEN)
+                .min(wire::MAX_NANOS)
+        });
         let mut request =
             wire::VerdictRequest::new(report.producer_ref.clone(), work.kind(), estimate)
                 .with_card(CardPolicy::Never)

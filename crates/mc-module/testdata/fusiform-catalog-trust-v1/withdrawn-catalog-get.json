@@ -1,0 +1,1 @@
+{"code":"catalog_withdrawn","detail":{"trust":{"format":"cortexkit-catalog-trust/v1","id":"c7c97470c44bc940714e10b66cbe3f48","key_list_seq":1,"reason":"fixture signer withdrawn","since_ms":1797886658456,"state":"withdrawn"}},"message":"Model Catalog trust was withdrawn; no catalog data was served"}
