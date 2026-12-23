@@ -9,6 +9,7 @@ use super::gate::{self, Kind, Row, TextError, Verdict};
 use super::lines::Lines;
 use super::mirror::WatchedFile;
 use super::session::display;
+use super::siblings::{self, Siblings};
 use crate::memory_categories::Categories;
 use crate::memory_profile::visibility::Reader;
 use crate::summary::two_pass::envelope::end_of_date_ms;
@@ -374,6 +375,18 @@ pub(crate) fn accept(
         }
         verdict.new_text = Some(content.to_owned());
     }
+    let mut evidence: Value = serde_json::from_str(&p.evidence).map_err(display)?;
+    if let Some(other) =
+        siblings::text_changed_by(&evidence).filter(|_| !edited && verdict.new_text.is_some())
+    {
+        // Each of the two texts was written for the memory's earlier text, so
+        // this one doesn't have what the accepted one added. Only somebody who
+        // reads both can put them together.
+        let target = verdict.into.unwrap_or(memory);
+        return Err(format!(
+            "Error: Proposal {number} would overwrite the text that proposal {other} of the same keeper run gave memory {target}. It stays open: read memory {target}, then accept it again with content set to one text that keeps both."
+        ));
+    }
     if let Some(text) = verdict.new_text.as_deref() {
         let target = survivor
             .as_ref()
@@ -392,12 +405,19 @@ pub(crate) fn accept(
         }
     }
 
-    let mut evidence: Value = serde_json::from_str(&p.evidence).map_err(display)?;
     let evidence_fields = evidence
         .as_object_mut()
         .ok_or("Invalid keeper proposal evidence")?;
     evidence_fields.insert("proposal_id".into(), json!(number));
     evidence_fields.insert("accepted_with_edit".into(), json!(edited));
+    let siblings = match verdict.kind {
+        Kind::Rewrite | Kind::Shorten | Kind::End => Some(&source),
+        Kind::Merge => survivor.as_ref().map(|(row, _)| row),
+        _ => None,
+    }
+    .map(|row| Siblings::read(&tx, number, &row.memory))
+    .transpose()
+    .map_err(display)?;
     // Close the accepted proposal before writing either row, so their revision
     // bumps supersede other open proposals but not the one being accepted.
     close(&tx, number, "accepted")?;
@@ -415,6 +435,9 @@ pub(crate) fn accept(
     )
     .map_err(display)?
     .ok_or("Error: The proposal could not be recorded; nothing was changed.")?;
+    if let Some(siblings) = siblings {
+        siblings.reopen(&tx, number).map_err(display)?;
+    }
     tx.commit().map_err(display)?;
     let edit = if edited { " with edited text" } else { "" };
     Ok(format!(
@@ -459,3 +482,7 @@ pub(crate) fn recheck_watches(
 #[cfg(test)]
 #[path = "proposals_tests.rs"]
 pub(crate) mod tests;
+
+#[cfg(test)]
+#[path = "siblings_tests.rs"]
+mod siblings_tests;

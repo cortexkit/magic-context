@@ -4,7 +4,7 @@ use crate::dreamer::git_path::canonicalize_for_git;
 use crate::memory_tool::{self, Reply};
 use crate::memory_writes::{get_memory, normalized_hash, person, MemoryRow, Writer};
 
-const PROJECT: &str = "keeper-project";
+pub(super) const PROJECT: &str = "keeper-project";
 const NOW: i64 = 1_796_889_600_000;
 const WRITER: Writer<'_> = Writer {
     harness: "opencode",
@@ -26,13 +26,13 @@ fn policy() -> Policy<'static> {
     }
 }
 
-struct Fixture {
+pub(super) struct Fixture {
     _root: tempfile::TempDir,
-    conn: Connection,
+    pub(super) conn: Connection,
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("context.db");
         drop(crate::context_db::ContextDb::create_for_tests(&path).unwrap());
@@ -42,7 +42,7 @@ impl Fixture {
         Self { _root: root, conn }
     }
 
-    fn memory(&self, id: i64, category: &str, content: &str) {
+    pub(super) fn memory(&self, id: i64, category: &str, content: &str) {
         let tag = category
             .split_once(':')
             .unwrap()
@@ -57,7 +57,13 @@ impl Fixture {
         ).unwrap();
     }
 
-    fn proposal(&self, id: i64, kind: &str, fields: Value, watched: &[WatchedFile]) -> i64 {
+    pub(super) fn proposal(
+        &self,
+        id: i64,
+        kind: &str,
+        fields: Value,
+        watched: &[WatchedFile],
+    ) -> i64 {
         let mut payload = json!({"id": id,"verdict": kind,"confidence":89,"note":"Judged."});
         payload
             .as_object_mut()
@@ -82,22 +88,26 @@ impl Fixture {
         )
     }
 
-    fn scalar<T: rusqlite::types::FromSql>(&self, sql: &str, params: impl rusqlite::Params) -> T {
+    pub(super) fn scalar<T: rusqlite::types::FromSql>(
+        &self,
+        sql: &str,
+        params: impl rusqlite::Params,
+    ) -> T {
         self.conn.query_row(sql, params, |r| r.get(0)).unwrap()
     }
 
-    fn row(&self, id: i64) -> MemoryRow {
+    pub(super) fn row(&self, id: i64) -> MemoryRow {
         get_memory(&self.conn, id).unwrap().unwrap()
     }
 
-    fn status(&self, number: i64) -> String {
+    pub(super) fn status(&self, number: i64) -> String {
         self.scalar(
             "SELECT status FROM keeper_proposals WHERE proposal_id=?1",
             [number],
         )
     }
 
-    fn call(&mut self, input: Value) -> Result<Reply, String> {
+    pub(super) fn call(&mut self, input: Value) -> Result<Reply, String> {
         memory_tool::call_with_keeper(
             &mut self.conn,
             &WRITER,
