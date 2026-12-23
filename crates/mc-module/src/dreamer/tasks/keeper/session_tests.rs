@@ -1420,7 +1420,7 @@ async fn keeper_history_search_interrupts_sql_and_returns_its_reader() {
             "DROP TABLE message_history_index;
          CREATE VIEW message_history_index AS SELECT 'history' AS session_id,
           (WITH RECURSIVE n(x) AS (SELECT 0 UNION ALL SELECT x+1 FROM n WHERE x<50000000)
-           SELECT sum(x) FROM n) AS last_indexed_ordinal;",
+           SELECT sum(x) FROM n) AS last_indexed_ordinal, 0 AS dirty_floor_ordinal;",
         )
     })
     .unwrap();
