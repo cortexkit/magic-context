@@ -57,11 +57,11 @@ describe.skipIf(process.platform === "win32")("the host's own command", () => {
         process.env.MC_STANDIN_MODE = "late-grandchild";
         const controller = new AbortController();
         const end = runHostCommand("1.2.3", { signal: controller.signal });
-        // The second run is the process started by the first; it writes a second later.
+        // The second run is the process started by the first; it changes the settings one second later.
         await waitFor(() => sandbox.commandRuns().length === 2);
         controller.abort();
         expect(await end).toEqual({ kind: "failed", reason: "cancelled" });
-        await Bun.sleep(1500);
+        await Bun.sleep(1500); // timing-ok: a survivor writes after 1 s; a slow runner cannot make this fail
         expect(read(file)).toBe(before);
     }, 20_000);
 

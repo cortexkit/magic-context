@@ -91,6 +91,7 @@ switch (mode) {
         process.on("SIGTERM", async () => {
             await sleep(300);
             patchBoth();
+            appendFileSync(process.env.MC_STANDIN_RECORD!, '["written"]\n');
             process.exit(0);
         });
         appendFileSync(process.env.MC_STANDIN_RECORD!, '["ready"]\n');

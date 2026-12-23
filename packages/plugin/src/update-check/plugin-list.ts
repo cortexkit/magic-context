@@ -66,7 +66,7 @@ export function ownEntry(list: PluginList): PluginListEntry | undefined {
 
 /**
  * Put another spec in the place of one entry. Everything outside the quotation
- * marks stays as it is. Throws when the entry is written with escape signs.
+ * marks stays as it is. Throws when the entry contains JSON escape sequences.
  */
 export function replaceEntry(text: string, entry: PluginListEntry, spec: string): string {
     if (text.slice(entry.start, entry.end) !== JSON.stringify(entry.spec)) {

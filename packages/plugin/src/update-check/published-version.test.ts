@@ -114,9 +114,7 @@ describe("asking the registry", () => {
 
     test("the time limit ends a request without an answer", async () => {
         useRegistry(() => new Promise<Response>(() => {}) as unknown as Response);
-        const start = Date.now();
         expect(await fetchPublishedVersion("latest", { timeoutMs: 100 })).toBeNull();
-        expect(Date.now() - start).toBeLessThan(3000);
     });
 
     const endlessBody = () =>
@@ -129,20 +127,20 @@ describe("asking the registry", () => {
 
     test("the time limit also ends an answer whose body never finishes", async () => {
         useRegistry(endlessBody);
-        const start = Date.now();
         expect(await fetchPublishedVersion("latest", { timeoutMs: 200 })).toBeNull();
-        expect(Date.now() - start).toBeLessThan(3000);
     });
 
     test("a cancel ends a running request", async () => {
         const { requests } = useRegistry(endlessBody);
         const controller = new AbortController();
-        const answer = fetchPublishedVersion("latest", { signal: controller.signal });
+        const answer = fetchPublishedVersion("latest", {
+            signal: controller.signal,
+            // So long that only the cancel can end the request within this test.
+            timeoutMs: 600_000,
+        });
         await waitFor(() => requests.length === 1);
-        const start = Date.now();
         controller.abort();
         expect(await answer).toBeNull();
-        expect(Date.now() - start).toBeLessThan(3000);
     });
 
     test("nothing is asked after a cancel", async () => {

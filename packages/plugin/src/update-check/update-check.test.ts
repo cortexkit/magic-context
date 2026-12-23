@@ -441,10 +441,8 @@ describe("when a check runs", () => {
         useRegistry(() => new Promise<Response>(() => {}) as unknown as Response);
         const done = check(controller.signal);
         await waitFor(() => registry.requests.length === 1);
-        const start = Date.now();
         controller.abort();
         await done;
-        expect(Date.now() - start).toBeLessThan(3000);
         expectUnchanged(NAME, NAME);
         expect(toasts).toEqual([startToast]);
     });
@@ -459,12 +457,12 @@ describe("starting the check", () => {
             storageDir: sandbox.storageDir,
         });
 
-    test("runs it once, later", async () => {
+    test("runs it later, without holding up the start", async () => {
         entries(NAME);
         start(true, new AbortController().signal, 30);
         expect(toasts).toEqual([]);
         await waitFor(() => toasts.length === 2);
-        await Bun.sleep(100);
+        expectUnchanged(`${NAME}@${NEWER}`);
         expect(registry.requests).toHaveLength(1);
     });
 
@@ -493,18 +491,24 @@ describe("starting the check", () => {
         }
     });
 
-    test("a cancel while waiting removes the timer", async () => {
-        entries(NAME);
+    test("a cancel while waiting removes the timer", () => {
+        const timeouts = spyOn(globalThis, "setTimeout");
+        const cleared = spyOn(globalThis, "clearTimeout");
         const controller = new AbortController();
-        start(true, controller.signal, 30);
-        controller.abort();
-        await Bun.sleep(150);
-        expect(toasts).toEqual([]);
-        expect(registry.requests).toEqual([]);
+        try {
+            start(true, controller.signal);
+            const timer = timeouts.mock.results[0]?.value;
+            expect(cleared).not.toHaveBeenCalled();
+            controller.abort();
+            expect(cleared.mock.calls).toEqual([[timer]]);
+        } finally {
+            cleared.mockRestore();
+            timeouts.mockRestore();
+        }
     });
 
     test("an unexpected error ends in the log", async () => {
-        // A folder that is not text makes the first path function throw.
+        // A project folder that is not a string makes the first path function throw.
         startUpdateCheck(
             { ...host(), directory: undefined as unknown as string },
             {

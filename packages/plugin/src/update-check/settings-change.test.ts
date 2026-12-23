@@ -40,7 +40,7 @@ afterEach(() => {
     sandbox.cleanup();
 });
 
-/** Update the entries that decide now on both sides. */
+/** Update the entries that OpenCode uses for the server and the TUI. */
 function update(
     options: { signal?: AbortSignal; isInEffect?: () => boolean; timeoutMs?: number } = {},
 ) {
@@ -336,7 +336,7 @@ describe.skipIf(!posix)("the host's own command", () => {
         await waitFor(() => sandbox.commandRuns().length === 2);
         controller.abort();
         expect((await result).ok).toBe(false);
-        await Bun.sleep(700);
+        await waitFor(() => sandbox.commandRuns().length === 3);
         expect(read(server) + read(tui)).not.toContain(NEWER);
     }, 20_000);
 

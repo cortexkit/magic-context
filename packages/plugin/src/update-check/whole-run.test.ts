@@ -301,7 +301,7 @@ describe.skipIf(process.platform === "win32")("a whole run of the plugin", () =>
                 { autoUpdate: false, prepare: bothGlobal },
                 async ({ requests, titles, log }) => {
                     await waitFor(() => log().includes("total"), STEP_LIMIT_MS);
-                    await Bun.sleep(7000);
+                    await Bun.sleep(7000); // timing-ok: a check would start after 5 s; a slow runner cannot make this fail
                     expect(requests).toEqual([]);
                     expect(titles).toEqual([]);
                 },
