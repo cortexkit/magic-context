@@ -925,6 +925,7 @@ function buildPiPreparedStructure(
 					piOmpVoiceRows(messages, ompHostVersion),
 					model.api,
 					ompHostVersion,
+					model,
 				)
 			: messages,
 		model,

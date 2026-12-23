@@ -1,9 +1,14 @@
 import { ompVersionBefore } from "./pi-harness-kind";
+import {
+	flattenPiRichText,
+	piPlainRichTextPartText,
+} from "./rich-text-parts-pi";
 
 // Oh My Pi's prompts/steering/user-interjection.md, byte-identical in 18.10.4,
 // 18.12.3, 18.12.6, 19.4.2 and 19.4.3. The host applies it after the context
-// hook to every steering user message, to a collaboration guest's prompt and,
-// from 19.4.2, to a skill prompt sent while the agent works.
+// hook to every steering user message, to a collaboration guest's prompt, from
+// 19.4.2 to a skill prompt sent while the agent works and from 19.8.2 to a
+// request /btw passes to the main session.
 export const PI_OMP_STEERING_TEMPLATE =
 	"<system-notice>\nUser interjection during work: priority; supersedes conflicting prior instructions. Re-read; ensure current work reflects user intent.\n</system-notice>\n{{message}}\n";
 
@@ -36,14 +41,15 @@ export function piOmpRenderNotice(
 // is kept byte for byte; the template's own final newline after it is
 // dropped. A value with no non-whitespace leaves only the template's lines.
 // Only the notice templates pinned here are passed in: each holds the
-// placeholder alone on its last line, with literal lines the engine keeps as
-// they are.
+// placeholder alone on its last line, with lines in front of it that the engine
+// keeps as they are. The voice notice can quote speech there, which may contain
+// the placeholder's text, so the last occurrence is the placeholder.
 function interpolateVerbatim(
 	template: string,
 	placeholder: string,
 	text: string,
 ): string {
-	const head = template.slice(0, template.indexOf(placeholder));
+	const head = template.slice(0, template.lastIndexOf(placeholder));
 	const lines = text.split("\n");
 	let first = 0;
 	let last = lines.length - 1;
@@ -124,12 +130,98 @@ function formatAfterInterpolation(
 }
 
 /**
+ * Whether Oh My Pi turns this custom message into a steering user message, as
+ * wrapSteeringForModel does right after the context hook (pi-coding-agent
+ * session/messages.ts, isSteeringUserMessage): a collaboration guest's prompt
+ * and, from 19.8.2, a request that /btw passes to the main session
+ * ("btw-inject"; 19.8.2 to 19.8.12 :764-771). 19.8.1 and earlier send the latter
+ * like any other custom message.
+ */
+export function piOmpSteeringCustom(
+	message: Record<string, unknown>,
+	ompHostVersion?: string,
+): boolean {
+	return (
+		message.role === "custom" &&
+		message.attribution === "user" &&
+		(message.customType === "collab-prompt" ||
+			(message.customType === "btw-inject" &&
+				!ompVersionBefore(ompHostVersion, [19, 8, 2])))
+	);
+}
+
+/**
+ * The rich text Oh My Pi builds a user-invoked skill prompt's row from, or
+ * undefined when it sends the message's own content. From 19.4.2 details hold
+ * the skill's body when it contains a secret, and the arguments when they
+ * contain a chip (extensibility/skills.ts buildSkillPromptMessage). The content
+ * then lacks that part and can be empty (session/messages.ts
+ * skillPromptModelRichText, 19.8.10 :1108-1115).
+ */
+export function piOmpSkillRichText(
+	message: Record<string, unknown>,
+	ompHostVersion?: string,
+): readonly unknown[] | undefined {
+	const details = object(message.details);
+	const body = details?.bodyRichText;
+	const args = details?.argsRichText;
+	if (
+		(body === undefined && args === undefined) ||
+		ompVersionBefore(ompHostVersion, [19, 4, 2])
+	)
+		return undefined;
+	return args === undefined ? [body] : [body ?? textOf(message.content), args];
+}
+
+/** The text blocks of a message as the host joins them (getArrayContentText). */
+function textOf(content: unknown): string {
+	if (typeof content === "string") return content;
+	return Array.isArray(content)
+		? content
+				.filter((part) => object(part)?.type === "text")
+				.map((part) => object(part)?.text)
+				.join("\n")
+		: "";
+}
+
+/**
+ * The content of the row Oh My Pi sends for a user-invoked skill prompt, for
+ * its shape only: which blocks it has and whether its text is blank, not the
+ * exact text (session/messages.ts, convertToLlm case "custom", 19.8.10
+ * :1312-1326). From 19.4.2 rich text, or a prompt sent while the agent works,
+ * makes the row one text with the images behind it.
+ */
+export function piOmpSkillContent(
+	message: Record<string, unknown>,
+	content: readonly unknown[],
+	ompHostVersion?: string,
+): readonly unknown[] {
+	const steering =
+		!!object(message.details)?.steering &&
+		!ompVersionBefore(ompHostVersion, [19, 4, 2]);
+	const rich = piOmpSkillRichText(message, ompHostVersion);
+	if (!rich && !steering) return content;
+	const text = rich
+		? flattenPiRichText(rich)
+				.map((part) => piPlainRichTextPartText(part) ?? "Rendered chip")
+				.join("")
+		: textOf(message.content);
+	return [
+		{
+			type: "text",
+			text: steering && text ? "User interjection envelope" : text,
+		},
+		...content.filter((part) => object(part)?.type === "image"),
+	];
+}
+
+/**
  * The user row Oh My Pi sends for a user-attributed custom message, for the
  * kinds whose exact bytes are modelled; undefined for any other kind or shape.
  * pi-coding-agent session/messages.ts, convertToLlm case "custom" (19.4.3
  * :1266-1298; 18.18.6 :1185-1205):
  * - "collab-prompt" is a steering user message on every host that can chain
- *   (the interjection notice since 15.9.1);
+ *   (the interjection notice since 15.9.1), "btw-inject" from 19.8.2;
  * - "skill-prompt" is a user row with the message's own content. From 19.4.2
  *   a skill prompt queued while the agent works carries details.steering
  *   (agent-session.ts #queueCustomMessage) and gets the interjection notice.
@@ -156,7 +248,7 @@ export function piOmpUserCustomRow(
 	)
 		return undefined;
 	let steering: boolean;
-	if (message.customType === "collab-prompt") steering = true;
+	if (piOmpSteeringCustom(message, ompHostVersion)) steering = true;
 	else if (message.customType === "skill-prompt") {
 		const details =
 			message.details === undefined ? {} : object(message.details);
@@ -190,15 +282,7 @@ export function piOmpUserHistory(
 ): Record<string, unknown> {
 	if (message.role !== "user" || message.steering !== true) return message;
 	const content = message.content;
-	const text =
-		typeof content === "string"
-			? content
-			: Array.isArray(content)
-				? content
-						.filter((part) => object(part)?.type === "text")
-						.map((part) => object(part)?.text)
-						.join("\n")
-				: "";
+	const text = textOf(content);
 	if (!text.length) return message;
 	const { steering: _steering, ...rest } = message;
 	const wrapped = piOmpRenderNotice(

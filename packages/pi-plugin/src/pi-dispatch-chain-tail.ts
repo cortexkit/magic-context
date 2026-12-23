@@ -2,6 +2,7 @@ import {
 	piAgentHistory,
 	piIsDeveloperHistory,
 	piOmpExcludedCustom,
+	piOmpIncomingAgentMessage,
 } from "./pi-dispatch-agent-history";
 import { piOmitsTruncatedAssistant } from "./pi-dispatch-assistant-history";
 import type { PiChatHistoryModel } from "./pi-dispatch-chat-history";
@@ -243,9 +244,16 @@ export function piEncodeChainTail(
 		if (message.role === "custom" || message.role === "hookMessage") {
 			// The context hook sees the persisted custom message, before OMP turns
 			// it into a provider row. A message the host leaves out has no row.
-			if (piOmpExcludedCustom(message, ompHostVersion)) continue;
+			if (piOmpExcludedCustom(message, ompHostVersion, model)) continue;
 			if (typeof message.customType !== "string") return undefined;
-			if (message.attribution === "user") {
+			if (piOmpIncomingAgentMessage(message, ompHostVersion)) {
+				// One user row on every Responses provider, images included.
+				const row = object(
+					piAgentHistory([message], model.api, ompHostVersion)[0],
+				);
+				if (!row) return undefined;
+				message = row;
+			} else if (message.attribution === "user") {
 				// Only the user-attributed kinds whose exact row is modelled; any
 				// other kind may wrap its text differently.
 				const row =
@@ -265,21 +273,11 @@ export function piEncodeChainTail(
 					!piIsDeveloperHistory(developer)
 				)
 					return undefined;
-				// OMP's coding-agent conversion turns an incoming IRC notice into a
-				// user row from 18.18.9 on every Responses provider (messages.ts,
-				// case "custom": ircIncoming). Earlier hosts send it as a generic
-				// custom row, which Codex encodes as developer. Other
-				// agent-attributed custom messages stay developer rows on Codex.
-				const ircIncomingAsUser =
-					message.role === "custom" &&
-					message.customType === "irc:incoming" &&
-					!ompVersionBefore(ompHostVersion, [18, 18, 9]);
+				// Codex keeps the developer role of these rows; plain and Azure
+				// Responses send them as user.
 				message = {
 					...developer,
-					role:
-						model.api === "openai-codex-responses" && !ircIncomingAsUser
-							? "developer"
-							: "user",
+					role: model.api === "openai-codex-responses" ? "developer" : "user",
 				};
 			}
 		}

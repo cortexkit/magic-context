@@ -222,14 +222,14 @@ export function piOmpRenderedContent(value: unknown): unknown {
 		case "custom":
 			if (
 				message.attribution === "user" &&
-				message.customType === "collab-prompt"
+				["collab-prompt", "btw-inject"].includes(String(message.customType))
 			) {
 				const content =
 					typeof message.content === "string"
 						? [{ type: "text", text: message.content }]
 						: message.content;
 				if (!Array.isArray(content))
-					throw new Error("unreadable collaboration prompt");
+					throw new Error("unreadable steering prompt");
 				const text = content
 					.flatMap((value) =>
 						typeof record(value)?.text === "string"
@@ -329,7 +329,9 @@ export function piOmpSessionTexts(value: unknown): string[] {
 			const isUserPrompt =
 				message.role === "custom" &&
 				message.attribution === "user" &&
-				["collab-prompt", "skill-prompt"].includes(String(message.customType));
+				["collab-prompt", "btw-inject", "skill-prompt"].includes(
+					String(message.customType),
+				);
 			if (
 				!isUserPrompt &&
 				["custom", "hookMessage"].includes(String(message.role)) &&

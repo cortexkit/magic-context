@@ -1,4 +1,8 @@
-import { piOmpUserHistory } from "./pi-dispatch-omp-user";
+import {
+	piOmpSkillContent,
+	piOmpSteeringCustom,
+	piOmpUserHistory,
+} from "./pi-dispatch-omp-user";
 import { ompVersionBefore } from "./pi-harness-kind";
 
 function object(value: unknown): Record<string, unknown> | undefined {
@@ -37,34 +41,96 @@ export function piIsDeveloperHistory(
 	);
 }
 
+/** The fields of the receiving model that decide whether it is sent quoted reasoning. */
+interface ThinkingReader {
+	api?: string;
+	id?: string;
+	provider?: string;
+	identity?: unknown;
+}
+
+/**
+ * Whether Oh My Pi leaves out its quote of interrupted thinking. From 19.2.0 a
+ * model that refuses reasoning quoted back to it gets no row for the
+ * "interrupted-thinking" message an earlier model's turn left in the session
+ * (pi-coding-agent session/messages.ts, convertMessageAt: 19.2.0 :1218,
+ * 19.8.10 :1552). The host asks its model catalogue (snapcompact.ts
+ * readerIncludesThinking), whose rule is the same from 19.2.0 to 19.8.10: every
+ * model of class "anthropic", and GitLab Duo's Claude models. The host stores
+ * the class on the model it hands to extensions; without it the row is
+ * expected, as on an older host. Kiro has its own plan for this row.
+ */
+function ompDropsThinkingQuote(
+	message: Record<string, unknown>,
+	ompHostVersion: string | undefined,
+	model: ThinkingReader | undefined,
+): boolean {
+	return (
+		message.role === "custom" &&
+		message.customType === "interrupted-thinking" &&
+		model !== undefined &&
+		model.api !== "kiro-api" &&
+		(object(model.identity)?.class === "anthropic" ||
+			(model.provider === "gitlab-duo" &&
+				/^duo-chat-(?:opus|sonnet|haiku)-/.test(model.id ?? ""))) &&
+		!ompVersionBefore(ompHostVersion, [19, 2, 0])
+	);
+}
+
 /**
  * Whether Oh My Pi sends no row for this message. From 19.0.0 its conversion
  * drops a custom message marked excludeFromContext (pi-coding-agent
  * session/messages.ts, convertToLlm case "custom": 19.4.3 :1267); 18.22.2 and
  * earlier send it like any other custom message. hookMessage has no such test.
- * A collaboration guest's prompt is the exception: the host turns it into a
- * steering user message (wrapSteeringForModel, which sdk.ts runs before
- * convertToLlm) whatever its flag says, so it is always sent.
+ * A steering custom message is the exception: the host turns it into a user
+ * message (wrapSteeringForModel, which sdk.ts runs before convertToLlm)
+ * whatever its flag says, so it is always sent. A model that may not read
+ * quoted reasoning gets no row for such a quote either; see
+ * ompDropsThinkingQuote.
  */
 export function piOmpExcludedCustom(
+	message: Record<string, unknown>,
+	ompHostVersion?: string,
+	model?: ThinkingReader,
+): boolean {
+	return (
+		(message.role === "custom" &&
+			message.excludeFromContext === true &&
+			!piOmpSteeringCustom(message, ompHostVersion) &&
+			!ompVersionBefore(ompHostVersion, [19, 0, 0])) ||
+		ompDropsThinkingQuote(message, ompHostVersion, model)
+	);
+}
+
+/**
+ * Whether Oh My Pi sends this message as a user turn that another agent wrote.
+ * From 18.18.9 an "irc:incoming" custom message becomes one user row with
+ * attribution "agent" that keeps all its content, text and images together,
+ * whatever attribution the message has (pi-coding-agent session/messages.ts,
+ * convertToLlm case "custom": 18.18.9 :1193, 19.8.10 :1311). 18.18.8 and
+ * earlier send it like any other custom message, as a developer row. An
+ * unreadable version is a current host, so the message is a user row there.
+ */
+export function piOmpIncomingAgentMessage(
 	message: Record<string, unknown>,
 	ompHostVersion?: string,
 ): boolean {
 	return (
 		message.role === "custom" &&
-		message.excludeFromContext === true &&
-		!(
-			message.customType === "collab-prompt" && message.attribution === "user"
-		) &&
-		!ompVersionBefore(ompHostVersion, [19, 0, 0])
+		message.customType === "irc:incoming" &&
+		!ompVersionBefore(ompHostVersion, [18, 18, 9])
 	);
 }
 
-/** Map Oh My Pi custom messages and compaction summaries to their outgoing row shapes. */
+/**
+ * Map Oh My Pi custom messages and compaction summaries to their outgoing row
+ * shapes. `model` is the receiving model, for the rows that depend on it.
+ */
 export function piAgentHistory(
 	messages: readonly unknown[],
 	api?: string,
 	ompHostVersion?: string,
+	model?: ThinkingReader,
 ): unknown[] {
 	return messages.flatMap((value): unknown[] => {
 		const message = object(value);
@@ -73,7 +139,7 @@ export function piAgentHistory(
 			return [piOmpUserHistory(message, ompHostVersion)];
 		// Left out before the host's transform, so it neither takes a position
 		// nor closes a tool-call window.
-		if (piOmpExcludedCustom(message, ompHostVersion)) return [];
+		if (piOmpExcludedCustom(message, ompHostVersion, model)) return [];
 		if (message.role === "fileMention") {
 			if (!api || !CHECKED_FILE_MENTION_APIS.has(api)) return [value];
 			if (!Array.isArray(message.files)) return [value];
@@ -150,9 +216,11 @@ export function piAgentHistory(
 			typeof message.content === "string"
 				? [{ type: "text", text: message.content }]
 				: message.content;
+		if (piOmpIncomingAgentMessage(message, ompHostVersion))
+			return [{ ...message, role: "user", attribution: "agent", content }];
 		const userInvoked =
 			message.role === "custom" && message.attribution === "user";
-		if (userInvoked && message.customType === "collab-prompt") {
+		if (piOmpSteeringCustom(message, ompHostVersion)) {
 			const text = content
 				.filter((part) => object(part)?.type === "text")
 				.map((part) => object(part)?.text)
@@ -173,7 +241,14 @@ export function piAgentHistory(
 			];
 		}
 		if (userInvoked && message.customType === "skill-prompt")
-			return [{ ...message, role: "user", content }];
+			return [
+				{
+					...message,
+					role: "user",
+					[PI_HISTORY_ORIGIN]: message,
+					content: piOmpSkillContent(message, content, ompHostVersion),
+				},
+			];
 		const images = content.filter((part) => object(part)?.type === "image");
 		// Most provider serializers encode developer arrays as user conversation
 		// rows. Ollama instead sends developer content not attributed to the user

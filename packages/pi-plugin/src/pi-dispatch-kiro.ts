@@ -5,7 +5,10 @@ import {
 	type PiKiroTextFailure,
 	type PiKiroToken,
 } from "./pi-dispatch-kiro-text";
-import { PI_OMP_STEERING_TEMPLATE } from "./pi-dispatch-omp-user";
+import {
+	PI_OMP_STEERING_TEMPLATE,
+	piOmpSkillRichText,
+} from "./pi-dispatch-omp-user";
 import { PI_OMP_RICH_TEXT_SINCE } from "./pi-dispatch-rich-text-row";
 import { ompVersionBefore } from "./pi-harness-kind";
 import {
@@ -600,6 +603,23 @@ function userTokens(
 	// piAgentHistory turned the role of these messages into "user" already.
 	const userCustom =
 		typeof origin.customType === "string" && origin.attribution === "user";
+	const rich =
+		userCustom &&
+		origin.role === "custom" &&
+		origin.customType === "skill-prompt"
+			? piOmpSkillRichText(origin, ompHostVersion)
+			: undefined;
+	if (rich) {
+		const blocks = media();
+		return {
+			tokens: [
+				{ any: [[], [SYSTEM_NOTICE]] },
+				...richTokens(rich),
+				...blocks.tokens,
+			],
+			images: blocks.images,
+		};
+	}
 	const body = contentTokens(
 		userCustom ? origin.content : content,
 		ompHostVersion,
