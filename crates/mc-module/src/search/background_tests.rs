@@ -1162,6 +1162,24 @@ async fn failed_database_write_retries_without_advancing_the_watermark() {
     f.assert_rows(17);
 }
 
+/// A chat that goes quiet gets no further mark, so a batch that gave up on a
+/// busy store would leave its newest messages out of search.
+#[tokio::test]
+async fn a_lock_held_longer_than_the_foreground_waits_loses_no_message() {
+    let f = Fixture::new(17);
+    let worker = f.worker();
+    let locked = Connection::open(&f.path).unwrap();
+    locked.execute_batch("BEGIN IMMEDIATE;").unwrap();
+    worker.mark(&f.key, f.client.mark(None));
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(3 * crate::context_db::CONTEXT_BUSY_TIMEOUT);
+        locked.execute_batch("ROLLBACK;").unwrap();
+    });
+    worker.idle(&f.key).await.unwrap();
+    release.join().unwrap();
+    f.assert_rows(17);
+}
+
 #[tokio::test]
 async fn failed_reconcile_keeps_its_mark_until_the_retry_finishes() {
     let f = Fixture::new(251);

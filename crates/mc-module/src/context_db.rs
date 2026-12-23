@@ -302,6 +302,11 @@ fn placeholders(count: usize) -> String {
 /// How long a mc.db statement waits for another process's write lock.
 pub(crate) const CONTEXT_BUSY_TIMEOUT: Duration = Duration::from_millis(250);
 
+/// The same wait for the background writer. It has a thread of its own, so
+/// nobody waits with it, and a chat whose batch fails is indexed only when its
+/// next message comes: until then search misses the newest ones.
+const BACKGROUND_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
 pub struct ContextDb {
     pub(crate) path: std::path::PathBuf,
     connection: Mutex<Connection>,
@@ -442,7 +447,12 @@ impl ContextDb {
     /// The background indexer must never change the shared store's mode. Its
     /// foreground owner establishes WAL first; a legacy mode stays retryable.
     pub(crate) fn open_background(path: &Path) -> Result<Self, String> {
-        Self::open_writable(path, false, false)
+        let db = Self::open_writable(path, false, false)?;
+        db.with_connection(|conn| {
+            conn.busy_timeout(BACKGROUND_BUSY_TIMEOUT)
+                .map_err(|error| error.to_string())
+        })?;
+        Ok(db)
     }
 
     fn open_writable(path: &Path, establish_wal: bool, offline_move: bool) -> Result<Self, String> {
