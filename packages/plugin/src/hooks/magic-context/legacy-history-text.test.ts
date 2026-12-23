@@ -89,13 +89,22 @@ describe("a pass that serves m[0]/m[1]", () => {
     type Frozen = NonNullable<Parameters<typeof prepareCompartmentInjection>[8]>;
     const cases: Record<
         string,
-        { rows: CompartmentInput[]; window: [number, number]; frozen?: Frozen; busting?: boolean }
+        {
+            rows: CompartmentInput[];
+            window: [number, number];
+            frozen?: Frozen;
+            busting?: boolean;
+            /** The end the first pass reports, and the first message left in the window. */
+            cut: [string | null | undefined, string];
+        }
     > = {
         "first render cuts at the newest compartment": {
+            cut: ["m3", "m4"],
             rows: [compartment(1), compartment(2), compartment(3)],
             window: [1, 6],
         },
         "a compartment that stops inside its last message keeps that message": {
+            cut: ["m2", "m2"],
             rows: [
                 compartment(1),
                 compartment(2, { endBlockIndex: 0 }),
@@ -104,6 +113,7 @@ describe("a pass that serves m[0]/m[1]", () => {
             window: [1, 6],
         },
         "newer compartments without an end id are skipped": {
+            cut: ["m1", "m2"],
             rows: [
                 compartment(1),
                 ...Array.from({ length: 12 }, (_, index) =>
@@ -113,27 +123,31 @@ describe("a pass that serves m[0]/m[1]", () => {
             window: [1, 6],
         },
         "no compartment has an end id": {
+            cut: ["", "m1"],
             rows: [compartment(1, { endMessageId: "" })],
             window: [1, 6],
         },
         "a saved boundary wins over newer compartments": {
+            cut: ["m2", "m2"],
             rows: [compartment(1), compartment(2), compartment(3)],
             window: [1, 6],
             frozen: { hasCachedM0: true, boundary: "m2", partial: true },
             busting: false,
         },
         "a saved pair without a boundary cuts nothing": {
+            cut: ["", "m1"],
             rows: [compartment(1), compartment(2)],
             window: [1, 6],
             frozen: { hasCachedM0: true, boundary: null, partial: false },
         },
         "the window starts after the boundary": {
+            cut: [null, "m4"],
             rows: [compartment(1), compartment(2)],
             window: [4, 9],
         },
-        "no compartments and no memories": { rows: [], window: [1, 3] },
+        "no compartments and no memories": { rows: [], window: [1, 3], cut: [undefined, "m1"] },
     };
-    for (const [name, { rows, window, frozen, busting }] of Object.entries(cases)) {
+    for (const [name, { rows, window, frozen, busting, cut }] of Object.entries(cases)) {
         test(`cuts like a legacy pass and leaves its text out: ${name}`, () => {
             appendCompartments(db, SESSION, rows);
             const run = (servesHistoryPair: boolean) => {
@@ -159,6 +173,7 @@ describe("a pass that serves m[0]/m[1]", () => {
             };
             const legacy = run(false);
             const pair = run(true);
+            expect([pair.results[0]?.compartmentEndMessageId, pair.live[0]?.info.id]).toEqual(cut);
             for (const result of legacy.results)
                 if (result)
                     expect(result.block).toBe(
@@ -334,6 +349,42 @@ test("compartment ends are the rows a full read returns, newest first", () => {
             }))
             .reverse(),
     );
+});
+
+test("a compartment published while a pass prepares doesn't move its cut", () => {
+    appendCompartments(db, SESSION, [compartment(1), compartment(2)]);
+    const prepare = db.prepare.bind(db);
+    let published = false;
+    // The pass reads the memory block after its first read of the compartment ends
+    // and before its second.
+    const spy = spyOn(db, "prepare").mockImplementation((sql: string) => {
+        if (sql.includes("memory_block_cache") && !published) {
+            published = true;
+            appendCompartments(db, SESSION, [compartment(3, { endBlockIndex: 0 })]);
+        }
+        return prepare(sql);
+    });
+    const live = messages(1, 6);
+    try {
+        const prepared = prepareCompartmentInjection(
+            db,
+            SESSION,
+            live,
+            true,
+            [],
+            "/project",
+            undefined,
+            false,
+            undefined,
+            undefined,
+            true,
+        );
+        expect(published).toBe(true);
+        expect(prepared).toMatchObject({ compartmentEndMessage: 2, compartmentEndMessageId: "m2" });
+        expect(live[0]?.info.id).toBe("m3");
+    } finally {
+        spy.mockRestore();
+    }
 });
 
 test("a session that loses its directory gets the history its cached entry stands for", () => {
