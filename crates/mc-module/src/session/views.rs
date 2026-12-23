@@ -610,6 +610,12 @@ impl Session {
             }
             return (None, 0);
         }
+        // A flush refreshes the delta after the baseline and never makes a
+        // baseline, except when summaries wait for the first one: the cut
+        // that shows them rewrites the prompt anyway, and the chat may stay
+        // below every threshold that would. Such a flush is a full rebuild.
+        let flush = flush && !self.flush_makes_first_baseline();
+        self.next_flush = flush;
         self.next_keep = keep.cloned();
         self.retire_banned_queued();
         self.app_cause = if over_limit.is_some() {

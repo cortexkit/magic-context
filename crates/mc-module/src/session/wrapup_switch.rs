@@ -3,8 +3,8 @@
 //! with keep 0, without its preview round trip and without its command
 //! answer (that record belongs to the person's request id).
 
-use super::wrapup::Target;
 use super::*;
+use crate::app_read::summarizer::Ending;
 
 /// Why a wrap-up cannot start now, in the code's own terms. The service maps
 /// every variant to a wire word in one table
@@ -69,7 +69,9 @@ pub(crate) enum SwitchWrapup {
     /// A wrap-up up to the newest message is the chat's target: accepted now
     /// (`fresh`), or already saved with that very target.
     Scheduled { total_messages: u64, fresh: bool },
-    /// Everything is summarized; the last summary ends at this message.
+    /// Everything is summarized; the last summary ends at this message. The
+    /// caller asks nothing more after this answer, so the worker first hands
+    /// over the view that shows the summaries, if one is due.
     NothingToDo { through_message_id: Option<String> },
 }
 
@@ -110,10 +112,8 @@ impl Session {
             .find(|entry| entry.ordinal < until)
             .is_some_and(|last| {
                 self.wrapup_target
-                    == Some(Target {
-                        until,
-                        last_mid: last.mid.clone(),
-                    })
+                    .as_ref()
+                    .is_some_and(|target| target.same_end(until, &last.mid))
             });
         if same {
             if let Some(wrapup) = self
@@ -121,29 +121,186 @@ impl Session {
                 .as_ref()
                 .and_then(|status| status.wrapup.as_ref())
             {
+                let total_messages = wrapup.total_messages;
+                self.claim_wrapup_for_switch()?;
                 return Ok(SwitchWrapup::Scheduled {
-                    total_messages: wrapup.total_messages,
+                    total_messages,
                     fresh: false,
                 });
             }
         }
-        let total_messages = self.accept_wrapup(settings, 0, None).map_err(|error| {
-            // Answered `not_ready` with `retry: true`; a store that keeps
-            // failing shows here and in `ck doctor`'s log read. Ids and the
-            // error's code only, never the store's text.
-            tracing::error!(
-                runner = %self.key.runner,
-                harness = %self.key.harness,
-                session = %self.key.session,
-                error = %error.code,
-                "ck-mc: harness switch: wrapup.start could not save the wrap-up target"
-            );
-            SwitchWrapupRefusal::SaveFailed
-        })?;
+        let total_messages = self
+            .accept_wrapup(settings, 0, true, None)
+            .map_err(|error| self.target_not_saved(&error.code))?;
         Ok(SwitchWrapup::Scheduled {
             total_messages,
             fresh: true,
         })
+    }
+
+    /// Make the chat's wrap-up the harness switch's: a person's that ends at
+    /// the same message goes on under the switch's rule, which hands its view
+    /// over. Saved before `wrapup.start` answers.
+    fn claim_wrapup_for_switch(&mut self) -> Result<(), SwitchWrapupRefusal> {
+        let Some(target) = self.wrapup_target.as_mut().filter(|target| !target.switch) else {
+            return Ok(());
+        };
+        target.switch = true;
+        if self.save().is_err() {
+            if let Some(target) = &mut self.wrapup_target {
+                target.switch = false;
+            }
+            return Err(self.target_not_saved("unavailable"));
+        }
+        Ok(())
+    }
+
+    fn target_not_saved(&self, code: &str) -> SwitchWrapupRefusal {
+        // Answered `not_ready` with `retry: true`; a store that keeps
+        // failing shows here and in `ck doctor`'s log read. Ids and the
+        // error's code only, never the store's text.
+        tracing::error!(
+            runner = %self.key.runner,
+            harness = %self.key.harness,
+            session = %self.key.session,
+            error = %code,
+            "ck-mc: harness switch: wrapup.start could not save the wrap-up target"
+        );
+        SwitchWrapupRefusal::SaveFailed
+    }
+
+    /// Whether the summaries reach the target of a harness switch's wrap-up
+    /// and only the handover of their view is left before it ends.
+    pub(crate) fn switch_view_pending(&self) -> bool {
+        self.wrapup_target.as_ref().is_some_and(|target| {
+            target.switch && self.summarized_through().map_or(1, |n| n + 1) >= target.until
+        })
+    }
+
+    /// The scope the chat's last Setup named, for a read made on behalf of a
+    /// chat restored from its saved state.
+    pub(crate) fn saved_route(&self) -> Route {
+        Route {
+            session: self.key.clone(),
+            project: self.project.clone(),
+            workdir: self.workdir.clone(),
+            agent_id: self.agent_id.clone(),
+        }
+    }
+
+    pub(crate) fn features(&self) -> Features {
+        self.features
+    }
+
+    /// Whether the memory context may lack what only a Setup reads: none is
+    /// loaded, or the chat belongs to an agent and no project and doesn't
+    /// know the agent's own memories, which no saved state records.
+    pub(crate) fn lacks_setup_memory_context(&self) -> bool {
+        !self.has_memory_context()
+            || (self.project.is_none()
+                && self.agent_id.is_some()
+                && self.workspace_head().is_none())
+    }
+
+    /// Whether the runner may hold no view that shows all summaries: the
+    /// newest view does not show them, or the runner never said it holds
+    /// that view (its answer was lost, or ck-mc restarted since).
+    pub(crate) fn switch_view_due(&self) -> bool {
+        self.view_unanswered() || self.summaries_await_view()
+    }
+
+    fn view_unanswered(&self) -> bool {
+        self.unconfirmed
+            .last()
+            .is_some_and(|pending| !pending.accepted)
+    }
+
+    /// Give the runner the view that shows the chat's summaries, for a
+    /// harness switch, and end the wrap-up that waited for it. Without this
+    /// they would wait for the next request that rewrites the prompt anyway,
+    /// and a chat being closed for a switch sends none: the runner could seal
+    /// its history only up to the old view's cut. The switch writes the whole
+    /// prompt anew in any case, so this view is a full rebuild, as after a
+    /// changed prefix: a first or new baseline, the cut at the end of the
+    /// summaries, queued drops and routine clean-up.
+    ///
+    /// The runner's answer decides nothing here. An accepted view is applied
+    /// at the switch's freeze, a refused one is rolled back and the switch
+    /// goes on with the old cut, and one without an answer within the runner
+    /// call's timeout stays handed over, as for every other view. A chat whose
+    /// transcript or applied view can't be read now is tried again on the
+    /// wrap-up's retry timer; once that gives up, the wrap-up ends without a
+    /// view.
+    pub(crate) async fn hand_over_switch_view<C: RunnerClient>(
+        &mut self,
+        client: &C,
+        settings: &Settings,
+    ) {
+        use SwitchWrapupRefusal as Why;
+        self.switch_bring_up(client).await;
+        if self.view_unanswered() && self.switch_unmanaged().is_none() {
+            self.offer_unconfirmed_again(client, StatedView::Older)
+                .await;
+            // A refusal of a view that cut puts the old cut back, and the
+            // messages after it are read again.
+            self.switch_bring_up(client).await;
+        }
+        let now = crate::summary::account_wait::now_ms();
+        match self.switch_unmanaged() {
+            None => {
+                if self.summaries_await_view() {
+                    self.publish_switch_view(client, settings).await;
+                }
+                // The chat began to move while the view was built: whoever
+                // moves it owns it now, and the wrap-up stays as saved.
+                if self.build_move_hold.take().is_some() {
+                    return;
+                }
+            }
+            Some(Why::IndexNotReady | Why::ViewUnknown | Why::ViewPending)
+                if self.switch_view_pending()
+                    && self
+                        .wrapup_retry
+                        .as_ref()
+                        .is_some_and(|retry| retry.has_tries(now)) =>
+            {
+                self.wrapup_timer_ready = true;
+                return;
+            }
+            Some(why) => tracing::warn!(
+                session = %self.key.session,
+                reason = ?why,
+                "ck-mc: harness switch: no view shows the wrap-up's summaries; the switch goes on with the old cut"
+            ),
+        }
+        if self.switch_view_pending() {
+            if let Some(target) = &self.wrapup_target {
+                let ending = Ending::Finished {
+                    through_message_id: target.last_mid.clone(),
+                };
+                self.end_wrapup(ending, now);
+            }
+        }
+    }
+
+    async fn publish_switch_view<C: RunnerClient>(&mut self, client: &C, settings: &Settings) {
+        self.read_texts_for_build(client).await;
+        let (fold_due, latched) = (self.fold_due, self.emergency_latched);
+        self.fold_due = true;
+        // A `ctx_keep` waiting for the next rebuild lands in this one.
+        let kept = self.ready_keep(false).cloned();
+        let (view, _) = self.build(settings, None, true, kept.as_ref());
+        let delivered = match view {
+            Some(view) => self.publish(client, view).await,
+            None => false,
+        };
+        if !delivered {
+            // Only the switch asked for this rebuild. Left due, the fold
+            // would rewrite the cached prompt on a later pass that would
+            // otherwise only add to it.
+            self.fold_due &= fold_due;
+            self.emergency_latched = latched;
+        }
     }
 
     /// The reason the runner gave when it refused this module as the chat's

@@ -30,6 +30,9 @@ mod wrapup_runner;
 #[path = "user_commands_owner_tests.rs"]
 mod owner;
 
+#[path = "user_commands_first_baseline_tests.rs"]
+mod first_baseline;
+
 impl crate::routing::Router for Client {
     async fn select(
         &self,

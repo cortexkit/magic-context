@@ -57,40 +57,57 @@ impl Session {
                 })
             })
         } else {
-            let summarized = self
-                .summaries
-                .last()
-                .map(|last| last.end_message_id.clone());
-            // Entries through the numbers floor that render nothing a
-            // summary would keep are cut past without one.
-            match self.numbers_covered.as_ref().filter(|covered| {
-                self.index.ordinal_of(&covered.mid) == Some(covered.ordinal)
-                    && self
-                        .summarized_through()
-                        .is_none_or(|reach| reach < covered.ordinal)
-            }) {
-                Some(covered) => Some(covered.mid.clone()),
-                None => summarized,
-            }
+            self.summarized_cut_message()
         };
-        let cut = through.and_then(|through| {
-            // The cut message held only by its anchor ends the cut the runner
-            // already applies: no running call can sit there, and it is in
-            // the request as that cut, so it ends this cut as it is.
-            if let Some(anchor) = self.index.cut_anchor().filter(|a| a.mid == through) {
-                return Some((anchor.ordinal, anchor.mid.clone()));
-            }
-            let entries = self.index.entries();
-            let end = entries.iter().position(|entry| entry.mid == through)?;
-            // Where the real cut message would end the cut (the newest entry
-            // before a running call, or before the message the request ends
-            // on), the anchor ends it: it stands first in the index, as the
-            // cut the runner already applies.
-            let anchor = self
-                .index
-                .cut_anchor()
-                .map(|anchor| (anchor.ordinal, anchor.mid.clone()));
-            let from_entries = || -> Option<(u64, String)> {
+        let cut = through.and_then(|through| self.cut_ending(through));
+        if let Some((_, through)) = &cut {
+            ops.push(EditOp::Cut {
+                through: through.clone(),
+            });
+        }
+        (ops, cut.map(|(ordinal, _)| ordinal))
+    }
+
+    /// The message the next view's cut should end on: the newest summary's
+    /// last one.
+    fn summarized_cut_message(&self) -> Option<String> {
+        let summarized = self
+            .summaries
+            .last()
+            .map(|last| last.end_message_id.clone());
+        // Entries through the numbers floor that render nothing a
+        // summary would keep are cut past without one.
+        match self.numbers_covered.as_ref().filter(|covered| {
+            self.index.ordinal_of(&covered.mid) == Some(covered.ordinal)
+                && self
+                    .summarized_through()
+                    .is_none_or(|reach| reach < covered.ordinal)
+        }) {
+            Some(covered) => Some(covered.mid.clone()),
+            None => summarized,
+        }
+    }
+
+    /// Where a cut through the message `through` can end: its ordinal and
+    /// message id, or `None` when no cut is possible.
+    fn cut_ending(&self, through: String) -> Option<(u64, String)> {
+        // The cut message held only by its anchor ends the cut the runner
+        // already applies: no running call can sit there, and it is in
+        // the request as that cut, so it ends this cut as it is.
+        if let Some(anchor) = self.index.cut_anchor().filter(|a| a.mid == through) {
+            return Some((anchor.ordinal, anchor.mid.clone()));
+        }
+        let entries = self.index.entries();
+        let end = entries.iter().position(|entry| entry.mid == through)?;
+        // Where the real cut message would end the cut (the newest entry
+        // before a running call, or before the message the request ends
+        // on), the anchor ends it: it stands first in the index, as the
+        // cut the runner already applies.
+        let anchor = self
+            .index
+            .cut_anchor()
+            .map(|anchor| (anchor.ordinal, anchor.mid.clone()));
+        let from_entries = || -> Option<(u64, String)> {
             // A tool still running can't be cut (compaction contract W6.5),
             // yet the summarizer reads past a call left running long ago, as
             // the plugin does. The cut then stops before it, so views keep
@@ -140,15 +157,28 @@ impl Session {
                 .iter()
                 .rfind(|entry| !crate::neutral::is_absent_from_request(entry))?;
             Some((before.ordinal, before.mid.clone()))
-            };
-            from_entries().or(anchor)
-        });
-        if let Some((_, through)) = &cut {
-            ops.push(EditOp::Cut {
-                through: through.clone(),
-            });
-        }
-        (ops, cut.map(|(ordinal, _)| ordinal))
+        };
+        from_entries().or(anchor)
+    }
+
+    /// Whether summaries wait for a view: one was published since the last
+    /// view the runner took, or the chat has no view, or its view cuts
+    /// earlier than the summaries allow. A cut can stop short of the newest
+    /// summary (a tool call still running, the message the request ends on),
+    /// so it is compared with the cut the next view would have.
+    pub(super) fn summaries_await_view(&self) -> bool {
+        !self.summaries.is_empty()
+            && (self.summary_unshown
+                || self.latest.is_none()
+                || self
+                    .summarized_cut_message()
+                    .and_then(|through| self.cut_ending(through))
+                    .is_some_and(|(ordinal, _)| self.cut.is_none_or(|cut| cut < ordinal)))
+    }
+
+    /// Whether a person's flush makes the chat's first baseline now.
+    pub(super) fn flush_makes_first_baseline(&self) -> bool {
+        self.features.summarizer && self.baseline.is_none() && self.summaries_await_view()
     }
 
     /// The history head's edits: `m[0]` (kept unless a fold is due) and
@@ -187,7 +217,8 @@ impl Session {
         let _timing = crate::notice_cost_timing::span("head.render");
         self.release_summary_bodies();
         // A manual flush refreshes only the delta. A missing baseline waits
-        // for the normal first render, which is the path allowed to create it.
+        // for the normal first render, which is the path allowed to create it
+        // (a flush that finds summaries waiting for it renders that way).
         if flush && self.baseline.is_none() {
             return self.head_as_shown("a flush cannot create a baseline");
         }

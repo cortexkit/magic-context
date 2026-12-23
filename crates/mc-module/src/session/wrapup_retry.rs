@@ -148,6 +148,11 @@ impl Retry {
         usize::from(self.tries) >= DELAYS_MINUTES.len()
     }
 
+    /// Whether another timed try may still be armed.
+    pub(super) fn has_tries(&self, now: i64) -> bool {
+        self.open(now) && !self.spent()
+    }
+
     fn open(&self, now: i64) -> bool {
         !self.stopped && self.expires_ms.is_some_and(|expires| now < expires)
     }

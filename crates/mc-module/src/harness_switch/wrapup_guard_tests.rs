@@ -220,6 +220,7 @@ fn save_interrupted_wrapup(fixture: &Fixture, retry: Value) {
     saved.wrapup_target = Some(Target {
         until: 317,
         last_mid: "m316".into(),
+        switch: false,
     });
     saved.wrapup_retry = Some(serde_json::from_value(retry).unwrap());
     store.save(&source(), &saved).unwrap();

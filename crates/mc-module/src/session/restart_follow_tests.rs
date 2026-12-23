@@ -208,6 +208,7 @@ async fn a_wrapup_saved_before_a_restart_waits_for_the_followed_run() {
     let target = crate::session::wrapup::Target {
         until: last.ordinal + 1,
         last_mid: last.mid.clone(),
+        switch: false,
     };
     // Restored from the store at Setup, as a new process restores it.
     session.wrapup_target = Some(target.clone());
@@ -261,6 +262,7 @@ fn with_wrapup(session: &mut Session) {
     session.wrapup_target = Some(crate::session::wrapup::Target {
         until: last.ordinal + 1,
         last_mid: last.mid.clone(),
+        switch: false,
     });
     session.wrapup_retry = Some(crate::session::wrapup_retry::Retry::new(NOW));
     session.wrapup_timer_ready = true;

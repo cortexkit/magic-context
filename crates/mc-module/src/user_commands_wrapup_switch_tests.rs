@@ -278,3 +278,121 @@ async fn calls_during_an_adoption_backoff_read_nothing_and_keep_it() {
     );
     assert_eq!(session.adoption_retry, Some((due, 2)));
 }
+
+/// A person who asks for the switch's very target again leaves it the
+/// switch's; one who keeps messages replaces it, as any second command does.
+#[tokio::test]
+async fn a_persons_wrapup_to_the_switchs_target_keeps_the_switchs_mark() {
+    for (keep, switch) in [(0, true), (20, false)] {
+        let (mut session, client, settings) = ready();
+        session.switch_wrapup_start(&settings).unwrap();
+        schedule(&mut session, &client, &settings, keep).await;
+        assert_eq!(
+            session.wrapup_target.as_ref().unwrap().switch,
+            switch,
+            "keep {keep}"
+        );
+    }
+    let (mut session, client, settings) = ready();
+    schedule(&mut session, &client, &settings, 0).await;
+    let person = saved(&session)["wrapup_target"].clone();
+    assert_eq!(person, json!({"until": 25, "last_mid": "m24"}));
+}
+
+/// A wrap-up mark that can't be saved is not accepted: the answer says so,
+/// and the person's wrap-up stays a person's.
+#[tokio::test]
+async fn a_takeover_that_cannot_be_saved_is_refused() {
+    let (mut session, client, settings) = ready();
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(&dir.path().join("sessions.db")).unwrap();
+    store.set_save_fence(Box::new(|_| false));
+    schedule(&mut session, &client, &settings, 0).await;
+    session.set_store(Some(Arc::new(store)));
+    assert_eq!(
+        session.switch_wrapup_start(&settings),
+        Err(SwitchWrapupRefusal::SaveFailed)
+    );
+    assert!(!session.wrapup_target.as_ref().unwrap().switch);
+}
+
+/// The build that ran before this mark existed still reads the row, and what
+/// it writes back reads as a wrap-up without the mark.
+#[test]
+fn an_older_build_reads_the_switchs_target() {
+    use crate::store::live_reader;
+    let (mut session, _client, settings) = ready();
+    session.switch_wrapup_start(&settings).unwrap();
+    let row = serde_json::to_string(&session.durable()).unwrap();
+    assert!(row.contains(r#""switch":true"#), "{row}");
+    let old: live_reader::Durable = serde_json::from_str(&row).unwrap();
+    let target = old.wrapup_target.as_ref().unwrap();
+    assert_eq!((target.until, target.last_mid.as_str()), (25, "m24"));
+    let back: crate::store::Durable =
+        serde_json::from_str(&serde_json::to_string(&old).unwrap()).unwrap();
+    assert!(!back.wrapup_target.unwrap().switch);
+}
+
+/// On a model that signs its thinking against the messages before it, a
+/// rebuild has to drop the thinking it edits in front of. The switch's view
+/// is the very view a ride for a changed prefix builds, also while a turn's
+/// heavy thinking holds every ordinary rebuild back.
+#[tokio::test]
+async fn the_switchs_view_treats_bound_thinking_as_a_ride_for_a_changed_prefix_does() {
+    let (mut session, client, settings) = ready();
+    super::hold(&mut session);
+    // `hold` adds the thinking at ordinal 3; here it ends the transcript.
+    session.index = Default::default();
+    let (plain, _, _) = ready();
+    let mut entries = plain.index.entries().to_vec();
+    let mut last = entries.last().unwrap().clone();
+    last.ordinal = 25;
+    last.mid = "thinking".into();
+    last.parts.insert(
+        0,
+        serde_json::from_value(json!({
+            "id":"r", "kind":"reasoning", "signed":true, "text_bytes":20000, "digest":""
+        }))
+        .unwrap(),
+    );
+    last.reasoning_tokens = Some(cortexkit_role_compaction::tokens::ReasoningTokens::new(
+        5000, true,
+    ));
+    entries.push(last);
+    session.index.extend(entries.clone());
+    session.index_ready = true;
+    *client.entries.lock().unwrap() = entries;
+    assert!(session.signed_thinking_held(&session.pressure(), &settings));
+
+    session.switch_wrapup_start(&settings).unwrap();
+    publish(&mut session, &client, &settings, 1, 25).await;
+    // One message is still raw, so the target is not reached.
+    assert!(!session.switch_view_pending());
+    let mut summary = session.summaries.last().unwrap().clone();
+    summary.sequence += 1;
+    (summary.start_message, summary.end_message) = (25, 25);
+    summary.start_message_id = "thinking".into();
+    summary.end_message_id = "thinking".into();
+    session.summaries.extend(vec![summary]);
+    assert!(session.switch_view_pending());
+
+    let mut ridden = session.clone();
+    let ride = RideRequest::new(
+        vec![RideCause::ModelChange],
+        1_000,
+        session.conditions.clone(),
+    );
+    let expected = ridden.ride(&settings, &ride).unwrap();
+    session.hand_over_switch_view(&client, &settings).await;
+    let offered = client.offered.lock().unwrap().clone();
+    assert_eq!(offered.len(), 1);
+    assert_eq!(offered[0].edits, expected.edits);
+    assert!(
+        offered[0].edits.iter().any(|edit| matches!(
+            &edit.op,
+            EditOp::Drop { mid, part: Some(part) } if mid == "thinking" && part == "r"
+        )),
+        "{:?}",
+        offered[0].edits
+    );
+}

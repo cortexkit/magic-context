@@ -195,6 +195,7 @@ async fn wrapup_preview_stales_on_summary_running_wait_or_pending_target_changes
                 session.wrapup_target = Some(crate::session::wrapup::Target {
                     until: 23,
                     last_mid: "m22".into(),
+                    switch: false,
                 })
             }
             _ => session.summarizing = true,

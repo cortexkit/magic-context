@@ -4,6 +4,13 @@
 
 use super::*;
 
+/// The wrap-up target as that commit defines it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct WrapupTarget {
+    pub until: u64,
+    pub last_mid: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Durable {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -11,7 +18,7 @@ pub(crate) struct Durable {
     #[serde(default, skip_serializing_if = "no_command_answers")]
     pub command_answers: Arc<Vec<CommandAnswer>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub wrapup_target: Option<crate::session::wrapup::Target>,
+    pub wrapup_target: Option<WrapupTarget>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wrapup_retry: Option<crate::session::wrapup_retry::Retry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -275,7 +275,14 @@ impl Session {
         let mut preview = Preview::new(version, reason.is_none());
         preview.reason = reason.map(str::to_owned);
         if reason.is_none() {
-            preview.effect = Some("Lands queued drops and cleanup in one rebuild".into());
+            preview.effect = Some(
+                if self.flush_makes_first_baseline() {
+                    "Replaces the summarized messages with their summaries and lands queued drops and cleanup in one rebuild"
+                } else {
+                    "Lands queued drops and cleanup in one rebuild"
+                }
+                .into(),
+            );
             preview.facts = Some(vec![
                 number(
                     "Queued drops",

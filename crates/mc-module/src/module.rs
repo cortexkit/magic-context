@@ -56,6 +56,8 @@ mod stretch_worker;
 #[path = "summary/stretch/write/worker_tests.rs"]
 mod stretch_worker_tests;
 mod summary_route_retry;
+#[path = "module/switch_view.rs"]
+mod switch_view;
 #[path = "module/wrapup_timer.rs"]
 mod wrapup_timer;
 
@@ -3474,17 +3476,14 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                 session.switch_bring_up(inner.client.as_ref()).await;
                                 match session.switch_wrapup_start(settings) {
                                     Ok(done) => {
-                                        if matches!(done, SwitchWrapup::Scheduled { .. }) {
-                                            if let Some(request) =
-                                                session.pending_wrapup_summary(settings)
-                                            {
-                                                start_summary(
-                                                    &inner,
-                                                    own.clone(),
-                                                    request,
-                                                    &held_key,
-                                                );
-                                            }
+                                        if matches!(done, SwitchWrapup::NothingToDo { .. }) {
+                                            // The caller asks nothing more after this answer.
+                                            switch_view::hand_over(&inner, &own, session, settings)
+                                                .await;
+                                        } else if let Some(request) =
+                                            session.pending_wrapup_summary(settings)
+                                        {
+                                            start_summary(&inner, own.clone(), request, &held_key);
                                         }
                                         SwitchWrapupAnswer::Done(done)
                                     }
@@ -4032,6 +4031,9 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     stretches.ordinary_changed();
                 }
                 if let Some(session) = session.as_mut().filter(|_| publish_app) {
+                    if session.switch_view_pending() {
+                        switch_view::hand_over(&inner, &own, session, settings).await;
+                    }
                     session.settle_wrapup_status();
                     session.restore_wrapup_retry_schedule(crate::summary::account_wait::now_ms());
                     session.publish_app(&inner.app_read, app_checkpoint);

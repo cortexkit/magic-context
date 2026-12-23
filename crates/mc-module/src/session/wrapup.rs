@@ -16,6 +16,22 @@ pub(super) const EFFECT: &str = "Older messages become summaries over one or mor
 pub struct Target {
     pub until: u64,
     pub last_mid: String,
+    /// A harness switch asked for this wrap-up. The switch closes the chat as
+    /// soon as the wrap-up is finished, so no later request would bring the
+    /// summaries into the prompt: once they reach the target, the view that
+    /// shows them goes to the runner, and only then does the wrap-up end.
+    /// Saved with the target, so a restart in between doesn't lose it, and
+    /// left out while unset, so a person's target keeps its JSON. An older
+    /// build ignores the member and ends the wrap-up without a view.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub switch: bool,
+}
+
+impl Target {
+    /// Whether both end at the same message, whoever asked for them.
+    pub(super) fn same_end(&self, until: u64, last_mid: &str) -> bool {
+        self.until == until && self.last_mid == last_mid
+    }
 }
 
 impl Session {
@@ -186,7 +202,7 @@ impl Session {
             principal: cortexkit_role_user_commands::ADMITTED_CALLER.into(),
             caller: request.caller.clone(),
         };
-        self.accept_wrapup(settings, keep, Some(answer))?;
+        self.accept_wrapup(settings, keep, false, Some(answer))?;
         Ok(reply)
     }
 
@@ -195,11 +211,14 @@ impl Session {
     /// the target and its retry budget, the `summarizer` status, records
     /// `answer` with the person's command, and saves all of it before the
     /// worker can start a run. Answers how many messages the wrap-up covers
-    /// (`total_messages` of the status).
+    /// (`total_messages` of the status). `switch` marks the target as the
+    /// harness switch's; a target that ends where the switch's current one
+    /// does keeps the mark, whoever asks again.
     pub(super) fn accept_wrapup(
         &mut self,
         settings: &Settings,
         keep: u64,
+        switch: bool,
         answer: Option<crate::store::CommandAnswer>,
     ) -> Result<u64, ErrorBody> {
         let before = self.command_snapshot();
@@ -213,9 +232,15 @@ impl Session {
         else {
             return Err(outcome_unknown());
         };
+        let switch = switch
+            || self
+                .wrapup_target
+                .as_ref()
+                .is_some_and(|target| target.switch && target.same_end(until, &last.mid));
         self.wrapup_target = Some(Target {
             until,
             last_mid: last.mid.clone(),
+            switch,
         });
         let started_ms = crate::summary::account_wait::now_ms();
         self.wrapup_retry = Some(wrapup_retry::Retry::new(started_ms));
@@ -298,6 +323,9 @@ impl Session {
         if self.summarizing || self.has_pending_publication() || !self.features.summarizer {
             return None;
         }
+        if self.switch_view_pending() {
+            return None;
+        }
         let target = self.wrapup_target.as_ref()?;
         let from = self.summarized_through().map_or(1, |n| n + 1);
         if from >= target.until
@@ -368,7 +396,7 @@ impl Session {
         Some(request)
     }
 
-    fn end_wrapup(&mut self, ending: Ending, now: i64) {
+    pub(super) fn end_wrapup(&mut self, ending: Ending, now: i64) {
         self.wrapup_target = None;
         self.wrapup_retry = None;
         self.wrapup_attempt = false;
@@ -415,7 +443,9 @@ impl Session {
                 wrapup.runs_done = wrapup.runs_done.saturating_add(1);
             }
         }
-        if from >= target.until {
+        // A harness switch's wrap-up ends only once its view was handed over
+        // ([`Session::hand_over_switch_view`]).
+        if from >= target.until && !target.switch {
             let ending = Ending::Finished {
                 through_message_id: target.last_mid.clone(),
             };
@@ -462,6 +492,11 @@ impl Session {
             return;
         }
         self.advance_wrapup(false, now);
+        // Everything it was to summarize is summarized, so a cut past its
+        // last message is no change of history.
+        if self.switch_view_pending() {
+            return;
+        }
         if self.index_ready
             && self.wrapup_target.as_ref().is_some_and(|target| {
                 self.index

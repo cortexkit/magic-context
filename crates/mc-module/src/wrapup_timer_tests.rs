@@ -10,6 +10,10 @@ const MS_PER_MINUTE: i64 = 60_000;
 #[path = "wrapup_retire_tests.rs"]
 mod retire_tests;
 
+// The view a harness switch's wrap-up hands over, on this file's fixture.
+#[path = "wrapup_switch_view_tests.rs"]
+mod switch_view_tests;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
     Failed,
@@ -601,6 +605,7 @@ async fn summarizer_setup_recovers_a_legacy_target_from_remaining_work() {
         checkpoint.wrapup_target = Some(crate::session::wrapup::Target {
             until,
             last_mid: last_mid.into(),
+            switch: false,
         });
         f.store.save(f.key(), &checkpoint).unwrap();
 

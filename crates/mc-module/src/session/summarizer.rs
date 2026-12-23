@@ -1370,6 +1370,12 @@ impl Session {
         now_ms: i64,
     ) -> Option<run::Continuation> {
         let continuation = self.accept_publication(summarized, now_ms);
+        // The last summary of a harness switch's wrap-up: the worker hands
+        // over a fully rebuilt view right after this, and a view built here
+        // would only be replaced by it.
+        if self.switch_view_pending() {
+            return continuation;
+        }
         // The signed-thinking hold applies here as on a notice: the summary
         // lands on the next pass the hold lets through.
         let pressure = self.pressure();

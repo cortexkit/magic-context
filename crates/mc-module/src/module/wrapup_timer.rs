@@ -94,6 +94,7 @@ mod cold_stop_tests {
                     wrapup_target: Some(Target {
                         until: 26,
                         last_mid: "m25".into(),
+                        switch: false,
                     }),
                     summarizer_status: Some(saved.clone()),
                     // Only the replica knows about this wait, not the checkpoint.

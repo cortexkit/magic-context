@@ -394,9 +394,15 @@ impl Session {
         if !self.index_ready {
             return (None, 0);
         }
+        self.read_texts_for_build(client).await;
+        self.build(settings, None, false, None)
+    }
+
+    /// The reads of [`Session::build_now`], for a caller that builds with
+    /// other permissions.
+    pub(super) async fn read_texts_for_build<C: RunnerClient>(&mut self, client: &C) {
         let limited = lanes::media::has_limits(self.conditions.rules.media.as_ref());
         self.read_attachment_texts(client, limited).await;
-        self.build(settings, None, false, None)
     }
 
     /// `documents`: also the results that carry documents and those that
