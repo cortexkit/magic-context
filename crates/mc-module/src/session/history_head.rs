@@ -165,15 +165,23 @@ impl Session {
     /// view the runner took, or the chat has no view, or its view cuts
     /// earlier than the summaries allow. A cut can stop short of the newest
     /// summary (a tool call still running, the message the request ends on),
-    /// so it is compared with the cut the next view would have.
+    /// so it is compared with the cut the next view would have. The newest
+    /// view's own cut counts, not `self.cut`, which stays behind for a cut
+    /// that no summary ends on.
     pub(super) fn summaries_await_view(&self) -> bool {
+        let shown = self
+            .latest
+            .as_ref()
+            .and_then(move_floor::cut_of)
+            .and_then(|mid| self.index.cut_ordinal_of(mid))
+            .or(self.cut);
         !self.summaries.is_empty()
             && (self.summary_unshown
                 || self.latest.is_none()
                 || self
                     .summarized_cut_message()
                     .and_then(|through| self.cut_ending(through))
-                    .is_some_and(|(ordinal, _)| self.cut.is_none_or(|cut| cut < ordinal)))
+                    .is_some_and(|(ordinal, _)| shown.is_none_or(|cut| cut < ordinal)))
     }
 
     /// Whether a person's flush makes the chat's first baseline now.

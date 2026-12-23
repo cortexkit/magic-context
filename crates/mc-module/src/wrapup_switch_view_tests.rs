@@ -219,7 +219,8 @@ async fn switch_view_refused_ends_the_wrapup_and_leaves_the_summaries_waiting() 
     else {
         panic!("the ride brought no view");
     };
-    assert_eq!(cut(&view), Some("m23"));
+    // m25 came since, so the message the summary ends on can be cut now.
+    assert_eq!(cut(&view), Some("m24"));
 }
 
 #[tokio::test(start_paused = true)]
@@ -353,9 +354,13 @@ async fn switch_view_of_a_restored_chat_loads_its_memory_context_first() {
     let mut context = crate::memory_profile::visibility_tests::coding_context();
     context.workspace_id = Some("workspace-1".into());
     assert!(f.store.write_project_context(f.key(), &context));
-    rusqlite::Connection::open(&f.db).unwrap().execute(
-        "INSERT INTO memories(level, owner_id, category, origin_category, content, status, normalized_hash, first_seen_at, created_at, updated_at, last_seen_at) VALUES ('workspace', 'workspace-1', 'swe:architecture', 'ARCHITECTURE', 'The workspace deploys on Fridays.', 'active', 'hash1', 1, 1, 1, 1)", [],
-    ).unwrap();
+    ContextDb::open(&f.db)
+        .unwrap()
+        .with_connection(|conn| conn.execute(
+            "INSERT INTO memories(level, owner_id, category, origin_category, content, status, normalized_hash, first_seen_at, created_at, updated_at, last_seen_at) VALUES ('workspace', 'workspace-1', 'swe:architecture', 'ARCHITECTURE', 'The workspace deploys on Fridays.', 'active', 'hash1', 1, 1, 1, 1)",
+            [],
+        ))
+        .unwrap();
     let module = f.new_module();
     module.resume_saved_wrapups().await;
     f.idle(&module).await;

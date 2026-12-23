@@ -347,11 +347,11 @@ async fn the_switchs_view_treats_bound_thinking_as_a_ride_for_a_changed_prefix_d
     let mut entries = plain.index.entries().to_vec();
     let mut last = entries.last().unwrap().clone();
     last.ordinal = 25;
-    last.mid = "thinking".into();
+    last.mid = "m25".into();
     last.parts.insert(
         0,
         serde_json::from_value(json!({
-            "id":"r", "kind":"reasoning", "signed":true, "text_bytes":20000, "digest":""
+            "id":"r", "kind":"reasoning", "seal":"signed", "text_bytes":20000, "digest":""
         }))
         .unwrap(),
     );
@@ -365,15 +365,7 @@ async fn the_switchs_view_treats_bound_thinking_as_a_ride_for_a_changed_prefix_d
     assert!(session.signed_thinking_held(&session.pressure(), &settings));
 
     session.switch_wrapup_start(&settings).unwrap();
-    publish(&mut session, &client, &settings, 1, 25).await;
-    // One message is still raw, so the target is not reached.
-    assert!(!session.switch_view_pending());
-    let mut summary = session.summaries.last().unwrap().clone();
-    summary.sequence += 1;
-    (summary.start_message, summary.end_message) = (25, 25);
-    summary.start_message_id = "thinking".into();
-    summary.end_message_id = "thinking".into();
-    session.summaries.extend(vec![summary]);
+    publish(&mut session, &client, &settings, 1, 26).await;
     assert!(session.switch_view_pending());
 
     let mut ridden = session.clone();
@@ -390,9 +382,26 @@ async fn the_switchs_view_treats_bound_thinking_as_a_ride_for_a_changed_prefix_d
     assert!(
         offered[0].edits.iter().any(|edit| matches!(
             &edit.op,
-            EditOp::Drop { mid, part: Some(part) } if mid == "thinking" && part == "r"
+            EditOp::Drop { mid, part: Some(part) } if mid == "m25" && part == "r"
         )),
         "{:?}",
         offered[0].edits
     );
+}
+
+/// At the execute threshold a finished summary builds a view at once. The
+/// switch's last one leaves that to the full rebuild that follows it, so the
+/// runner gets one view, not two.
+#[tokio::test]
+async fn the_last_summary_at_the_threshold_waits_for_the_switchs_view() {
+    let (mut session, client, settings) = ready();
+    session.conditions.last_prompt_tokens = Some(70_000);
+    assert!(pass::at_execute(&session.pressure(), &settings));
+    session.switch_wrapup_start(&settings).unwrap();
+    publish(&mut session, &client, &settings, 1, 25).await;
+    assert!(session.switch_view_pending());
+    assert!(client.offered.lock().unwrap().is_empty());
+    session.hand_over_switch_view(&client, &settings).await;
+    assert!(!session.switch_view_pending());
+    assert_eq!(client.offered.lock().unwrap().len(), 1);
 }

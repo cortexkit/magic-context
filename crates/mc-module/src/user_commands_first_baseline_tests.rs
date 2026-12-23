@@ -13,6 +13,19 @@ fn fact(facts: &[wire::Fact], label: &str) -> f64 {
         .unwrap()
 }
 
+/// The 24-message chat, each part numbered as the runner numbers them, so a
+/// queued drop can land.
+fn ready() -> (Session, Client, Settings) {
+    let (mut session, client, settings) = wrapup::ready();
+    let mut entries = session.index.entries().to_vec();
+    for entry in &mut entries {
+        entry.parts[0].tag = Some(entry.ordinal);
+    }
+    session.index = Default::default();
+    session.index.extend(entries);
+    (session, client, settings)
+}
+
 async fn flush(
     session: &mut Session,
     client: &Client,
@@ -32,7 +45,7 @@ async fn flush(
 
 #[tokio::test]
 async fn flush_shows_the_summaries_of_a_chat_that_never_had_a_view() {
-    let (mut session, client, settings) = wrapup::ready();
+    let (mut session, client, settings) = ready();
     wrapup::schedule(&mut session, &client, &settings, 4).await;
     wrapup::publish(&mut session, &client, &settings, 1, 21).await;
     assert!(client.offered.lock().unwrap().is_empty());
@@ -86,7 +99,7 @@ async fn flush_shows_the_summaries_of_a_chat_that_never_had_a_view() {
 
 #[tokio::test]
 async fn flush_without_waiting_summaries_still_makes_no_baseline() {
-    let (mut session, client, settings) = wrapup::ready();
+    let (mut session, client, settings) = ready();
     let shown = preview(&mut session, &client, &settings, "flush").await;
     assert_eq!(shown.reason.as_deref(), Some("nothing_to_land"));
 
