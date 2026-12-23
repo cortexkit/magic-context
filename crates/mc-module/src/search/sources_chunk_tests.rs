@@ -423,7 +423,8 @@ fn bytes_read() -> Option<u64> {
 }
 
 /// A store with several projects, models, chats and harnesses, summaries
-/// that overlap, messages without a time, and summaries without messages:
+/// that overlap, messages without a time or with one that may belong to
+/// another message, and summaries without messages:
 /// every cutoff and date range gives the hits, order and scores that
 /// filtering after the read gave.
 #[test]
@@ -516,6 +517,16 @@ fn chunk_search_matches_the_reference_on_a_mixed_store() {
             }
         }
     }
+    // The first chat switched harness, and the index has not yet read its
+    // messages again from the 300th on, so their times count for nothing.
+    tx.execute_batch(
+        "INSERT INTO chat_storage_names (session_id, harness, storage_session_id, storage_harness)
+         VALUES ('one-now', 'mock', 'one', 'broca');
+         INSERT INTO message_history_index (session_id, last_indexed_ordinal, dirty_floor_ordinal,
+            updated_at, harness)
+         VALUES ('one-now', 600, 300, 1, 'mock');",
+    )
+    .unwrap();
     tx.commit().unwrap();
     let mut compared = 0;
     for (chat, _) in CHATS {
@@ -708,6 +719,12 @@ fn search_chunks_collecting_reference(
         )?;
         rows.collect()
     };
+    let through = session
+        .stored
+        .filter(|_| dates.is_some())
+        .map_or(i64::MAX, |stored| {
+            crate::storage_name::rows_through_id(conn, stored).unwrap()
+        });
     let mut best: BTreeMap<i64, ChunkHit> = BTreeMap::new();
     for (id, title, start, end, start_time, end_time, blob, window, snippet) in
         read().unwrap_or_default()
@@ -718,7 +735,7 @@ fn search_chunks_collecting_reference(
         if let Some(dates) = dates {
             match (start_time, end_time) {
                 (Some(start_time), Some(end_time))
-                    if start_time <= dates.to && end_time >= dates.from => {}
+                    if end <= through && start_time <= dates.to && end_time >= dates.from => {}
                 _ => continue,
             }
         }

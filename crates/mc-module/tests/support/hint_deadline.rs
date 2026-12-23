@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use rusqlite::params;
 
-use crate::search::held_rows::HeldRows;
+use crate::search::held_rows::{wait_for_readers, HeldRows};
 
 const PROMPT: &str = "Fix zebra parser crash on empty input";
 /// How many rows each lane has to read.
@@ -271,17 +271,9 @@ impl Fixture {
         (answer, read)
     }
 
-    /// Wait until the blocking task let go of the store, which it does after
-    /// its connection is back in the pool.
+    /// The fixture and its session hold the store too.
     fn reader_is_back(&self) {
-        let started = std::time::Instant::now();
-        while Arc::strong_count(&self.db) > 2 {
-            assert!(
-                started.elapsed() < Duration::from_secs(120),
-                "the reader did not end"
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        wait_for_readers(&self.db, 2);
     }
 }
 

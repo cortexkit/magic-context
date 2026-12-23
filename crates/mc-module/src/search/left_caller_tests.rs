@@ -3,7 +3,7 @@
 //! the session goes on exactly as after a hint that found nothing.
 
 use super::*;
-use crate::search::held_rows::HeldRows;
+use crate::search::held_rows::{wait_for_readers, HeldRows};
 
 const ROWS: u64 = 5_000;
 /// SQLite asks whether to stop after every 1,000 steps of its virtual
@@ -48,18 +48,6 @@ async fn fixture(hold: bool) -> (Fixture, Arc<HeldRows>) {
     (f, rows)
 }
 
-/// Wait until every blocking search let go of the store.
-fn readers_are_back(f: &Fixture, holders: usize) {
-    let started = std::time::Instant::now();
-    while Arc::strong_count(f.module.inner.db.as_ref().unwrap()) > holders {
-        assert!(
-            started.elapsed() < Duration::from_secs(120),
-            "the reader did not end"
-        );
-        std::thread::sleep(Duration::from_millis(1));
-    }
-}
-
 /// Ask for a hint and leave while its reader is held. The worker finishes
 /// the job without waiting for the reader; then the reader goes on.
 async fn leave_while_searching(f: &Fixture, rows: &HeldRows) {
@@ -77,7 +65,7 @@ async fn leave_while_searching(f: &Fixture, rows: &HeldRows) {
     f.module.idle_foreground(f.key()).await.unwrap();
     assert_eq!(rows.read(), 10, "the job waited for its reader");
     release.send(()).unwrap();
-    readers_are_back(f, holders);
+    wait_for_readers(f.module.inner.db.as_ref().unwrap(), holders);
     let read = rows.read();
     assert!(
         read < 10 + ROWS_AFTER_STOP,
@@ -131,9 +119,34 @@ async fn caller_that_leaves_a_freed_session_changes_nothing_it_carries() {
         f.wait_for_quiet().await;
         assert!(f.quiet(), "the session was not freed");
     }
+    // Checked at once: at any later wait the paused clock can jump past the
+    // quiet time and free the session again.
     leave_while_searching(&left, &left_rows).await;
+    assert_already_resumed(&left).await;
     find_nothing(&stayed, &stayed_rows).await;
+    assert_already_resumed(&stayed).await;
     assert_eq!(states(&left).await, states(&stayed).await);
+}
+
+/// The hook's job resumes a freed session after its answer, so the next
+/// call doesn't wait for it. A resume reads the summaries, so with those out
+/// of reach a call is only answered by a session that is resumed already.
+/// This one names no tag and changes nothing.
+async fn assert_already_resumed(f: &Fixture) {
+    let rename = |from: &str, to: &str| {
+        let db = f.module.inner.db.as_ref().unwrap();
+        db.with_connection(|conn| {
+            conn.execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
+        })
+        .unwrap();
+    };
+    rename("compartments", "compartments_hidden");
+    let answer = f
+        .module
+        .tool(&f.route, "ctx_reduce", json!({"drop": ""}))
+        .await;
+    rename("compartments_hidden", "compartments");
+    assert!(answer.is_ok(), "the job left the session freed: {answer:?}");
 }
 
 /// A job can still be queued when its caller leaves. Its search then does

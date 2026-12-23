@@ -86,3 +86,15 @@ impl HeldRows {
         .unwrap();
     }
 }
+
+/// Wait until at most `holders` references to the store are left. A search
+/// drops its own after its connection is back in the pool.
+pub(crate) fn wait_for_readers(db: &Arc<crate::context_db::ContextDb>, holders: usize) {
+    for _ in 0..120_000 {
+        if Arc::strong_count(db) <= holders {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    panic!("a search did not end");
+}

@@ -533,8 +533,9 @@ fn surface_hint_deadline_includes_waiting_for_the_database() {
         finish.send(()).unwrap();
     });
     handle.join().unwrap();
-    // The deadline ends the caller's wait, not the blocking SQLite read.
-    // Runtime shutdown joins that read before the scratch files are removed.
+    // The deadline ends the caller's wait at once. The reader stops by
+    // itself as soon as it runs again, and runtime shutdown joins it before
+    // the scratch files are removed.
     drop(runtime);
     drop(db);
     std::fs::remove_dir_all(dir).unwrap();
