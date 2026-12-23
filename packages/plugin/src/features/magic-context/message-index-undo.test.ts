@@ -669,8 +669,8 @@ describe("the order with other work", () => {
         const second = removeUndoneRows(other, SESSION, first.progress);
         expect(second.progress?.boundary).toBe(20);
         expect(found(other, "needle21")).toEqual([]);
-        // A later undo of messages that are already gone must not raise it again.
-        scheduleClearAndReindex(db, SESSION, host, "m-400");
+        // A late event for a message above the mark must not raise it again.
+        scheduleClearAndReindex(db, SESSION, host, "m-450");
         expect(getUndoneIndexBoundary(db, SESSION)).toBe(20);
         quiet.release();
         await settled();
@@ -744,11 +744,13 @@ describe("the order with other work", () => {
         removeUndoneRows(db, SESSION);
         forgetDeletedSessionIndex(SESSION);
         db.transaction(() => deleteSessionScopedRows(db, [SESSION])).immediate();
-        host.onRead = () => {
-            throw new Error("a deleted session must not be read");
-        };
+        const read = host.rowsRead;
         quiet.release();
+        // The queue is already empty, so let the released work start before looking.
+        for (let turn = 0; turn < 3; turn++)
+            await new Promise<void>((resolve) => setImmediate(resolve));
         await settled();
+        expect(host.rowsRead).toBe(read);
         for (const table of [
             "message_history_fts",
             "message_history_source",

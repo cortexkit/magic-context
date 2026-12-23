@@ -14,7 +14,7 @@ Paths are relative to `packages/plugin/`.
 - `src/tools/ctx-memory/`, `src/tools/ctx-search/`, `src/tools/ctx-note/`, `src/tools/ctx-expand/`: the agent tools.
 - `src/features/magic-context/memory/embedding*.ts`, `src/features/magic-context/project-embedding-registry.ts`, `compartment-chunk-embedding.ts`: embeddings.
 - `src/features/magic-context/search.ts`: unified search.
-- `src/features/magic-context/message-index.ts`, `message-fts-rowid-map.ts`, `message-time-backfill.ts`: the raw-message index.
+- `src/features/magic-context/message-index.ts`, `message-index-undo.ts`, `message-fts-rowid-map.ts`, `message-time-backfill.ts`: the raw-message index.
 - `src/features/magic-context/git-commits/`: the git-commit index.
 - `src/hooks/magic-context/auto-search-runner.ts`, `auto-search-hint.ts`: search hints on new user prompts.
 
@@ -65,6 +65,8 @@ Results the agent can already see are hidden: memories already rendered in `<ses
 ## The raw-message index
 
 `message-index.ts` keeps an FTS5 index of raw message text, maintained outside the search path: live `message.updated` events write incrementally, and an asynchronous reconciler fills gaps. A failed incremental write lowers a per-session dirty floor (`dirty_floor_ordinal`) so the reconciler rewinds and covers it. A session missing from the local OpenCode store is not evidence of deletion: other OpenCode instances can share the Magic Context store. Its data is retained unless explicitly deleted.
+
+An undo (an OpenCode revert or removed message, a tree change in Pi) keeps the rows of every message the host still has at the same position (`message-index-undo.ts`). The last kept ordinal is stored first, as a `message_index_undone:<session>` key in `schema_migrations_meta`. From that commit on, searches in every process skip rows above it, so the kept part stays searchable, and no process indexes anything for the session above it. The rows are then deleted in steps of at most 100 messages or 256 KB, in the index worker on OpenCode 2 and with an event-loop turn between steps elsewhere, and the last step drops the key. Any later reconciliation, in any process, continues an interrupted removal. The dirty floor cannot serve as this mark: failed edits set it too, and rows above it are still valid results. Once per process a reconciliation also compares the end of the index with the host, which finds an undo that no process recorded.
 
 ## The git-commit index
 

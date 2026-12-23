@@ -5,7 +5,6 @@ import { clearCompressionDepthRange } from "./compression-depth-storage";
 import { getMessageFtsRowidMapBackfillProgress } from "./message-fts-rowid-map";
 import {
     deleteIndexedOrdinalRange,
-    deleteMessageIndexSkips,
     getUndoneIndexBoundary,
     messageIndexSkipKeyRange,
     messageIndexUndoneKey,
@@ -126,8 +125,7 @@ export function markMessagesUndone(db: Database, sessionId: string, kept: number
 export function markMessageRemoved(db: Database, sessionId: string, messageId: string): boolean {
     const ordinal = indexedMessage(db, sessionId, messageId)?.ordinal;
     if (ordinal === undefined) return false;
-    const standing = getUndoneIndexBoundary(db, sessionId);
-    if (standing === null || standing >= ordinal) markMessagesUndone(db, sessionId, ordinal - 1);
+    markMessagesUndone(db, sessionId, ordinal - 1);
     return true;
 }
 
@@ -245,10 +243,10 @@ function removeMappedRows(
     }>;
     const sources = db
         .prepare(
-            `SELECT message_ordinal AS ordinal, message_id AS id FROM message_history_source
+            `SELECT message_ordinal AS ordinal FROM message_history_source
              WHERE session_id = ? AND message_ordinal > ? ORDER BY message_ordinal LIMIT ?`,
         )
-        .all(sessionId, progress.boundary, MAX_STEP_ROWS) as Array<{ ordinal: number; id: string }>;
+        .all(sessionId, progress.boundary, MAX_STEP_ROWS) as Array<{ ordinal: number }>;
     // A full page may continue at the next ordinal, so stop where the shorter one ends.
     let through = Number.MAX_SAFE_INTEGER;
     for (const page of [mapped, sources])
@@ -259,16 +257,15 @@ function removeMappedRows(
         bytes += ftsRowBytes(db, row.ftsRowid);
         if (bytes >= MAX_STEP_BYTES) through = row.ordinal;
     }
-    for (const source of sources) {
-        if (source.ordinal > through) break;
-        deleteMessageIndexSkips(db, sessionId, source.id);
-        progress.removed += 1;
-    }
+    progress.removed += sources.filter((source) => source.ordinal <= through).length;
     deleteIndexedOrdinalRange(db, sessionId, progress.boundary + 1, through);
     return through === Number.MAX_SAFE_INTEGER;
 }
 
-/** Skip keys whose message never got a source row: its indexing stopped half way. */
+/**
+ * A skip key names its ordinal itself. Its message may have no source row, when the
+ * indexing of a large message stopped half way.
+ */
 function removeSkipKeys(db: Database, sessionId: string, progress: UndoneRemovalProgress): boolean {
     const keys = db
         .prepare(
