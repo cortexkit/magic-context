@@ -151,6 +151,8 @@ const NAMES_THE_TABLES: &[(&str, &str)] = &[
     ("search/sources.rs", "summary times, by StorageId"),
     ("search/lab.rs", "the project-wide search, by StorageName"),
     ("search/lab/people.rs", "the person's messages, by StorageId"),
+    ("search/lab/direct_search.rs", "tests only: the search that the kept index is compared with, by StorageId"),
+    ("search/lab/generated_history.rs", "tests only: writes the generated store"),
     ("summary/dates.rs", "dates, by StorageName"),
     ("upkeep/chunks.rs", "vector upkeep, by StorageId"),
     ("upkeep/cjk_reindex.rs", "works by row number and keeps each row's name"),
