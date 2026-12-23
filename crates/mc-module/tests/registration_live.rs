@@ -522,11 +522,13 @@ impl Fixture {
             let operations = entry[field]["callosum"]["phone_operations"]
                 .as_array()
                 .unwrap();
+            let fit = operations
+                .iter()
+                .find(|operation| operation["name"] == "memories.fit")
+                .unwrap();
             assert_eq!(
-                operations
-                    .iter()
-                    .find(|operation| operation["name"] == "memories.fit"),
-                Some(&json!({"surface":"management","name":"memories.fit","audience":["app"]})),
+                fit["audience"],
+                json!(["app"]),
                 "the daemon catalogs the fit read for the desktop, not the phone"
             );
         }

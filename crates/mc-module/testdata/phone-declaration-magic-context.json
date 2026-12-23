@@ -12,28 +12,36 @@
      "audience": [
       "app",
       "phone"
-     ]
+     ],
+     "title": "See why a chat was read again in full",
+     "description": "Shows why Magic Context rebuilt the text that a model gets for a chat, which costs more than continuing."
     },
     {
      "surface": "management",
      "name": "context.compartment",
      "audience": [
       "app"
-     ]
+     ],
+     "title": "Read one summary of a chat",
+     "description": "Shows one summary of an earlier part of a chat, with its key points."
     },
     {
      "surface": "management",
      "name": "context.head",
      "audience": [
       "app"
-     ]
+     ],
+     "title": "See what every request of a chat begins with",
+     "description": "Lists the summaries, memories and documents that stand before the messages, with their sizes."
     },
     {
      "surface": "management",
      "name": "context.head_section",
      "audience": [
       "app"
-     ]
+     ],
+     "title": "Read what every request of a chat begins with",
+     "description": "Shows the text of one of those parts, such as the memories."
     },
     {
      "surface": "management",
@@ -41,7 +49,9 @@
      "audience": [
       "app",
       "phone"
-     ]
+     ],
+     "title": "Search the messages of a chat",
+     "description": "Finds messages of one chat by their words, also those that are already summarized."
     },
     {
      "surface": "management",
@@ -49,7 +59,9 @@
      "audience": [
       "app",
       "phone"
-     ]
+     ],
+     "title": "See what is still in a chat's context",
+     "description": "Shows for each message whether the model still gets it, or whether it was summarized or removed. No message text."
     },
     {
      "surface": "management",
@@ -57,91 +69,117 @@
      "audience": [
       "app",
       "phone"
-     ]
+     ],
+     "title": "Follow a chat's context",
+     "description": "Tells the app when something about a chat's context has changed, so that it can read it again."
     },
     {
      "surface": "management",
      "name": "dreamer.run",
      "audience": [
       "app"
-     ]
+     ],
+     "title": "Read one nightly run",
+     "description": "Shows what one nightly memory task did, and what it changed."
     },
     {
      "surface": "management",
      "name": "dreamer.runs",
      "audience": [
       "app"
-     ]
+     ],
+     "title": "List nightly runs",
+     "description": "Lists the nightly memory tasks that ran, with their results."
     },
     {
      "surface": "management",
      "name": "dreamer.status",
      "audience": [
       "app"
-     ]
+     ],
+     "title": "See the nightly tasks",
+     "description": "Shows which nightly memory tasks are on, when they run next, and what is running."
     },
     {
      "surface": "management",
      "name": "facts.page",
      "audience": [
       "app"
-     ]
+     ],
+     "title": "List facts from chats",
+     "description": "Lists the facts that summaries took from the chats of a project."
     },
     {
      "surface": "management",
      "name": "memories.fit",
      "audience": [
       "app"
-     ]
+     ],
+     "title": "Try another size for memories",
+     "description": "Shows which memories a chat would begin with if they had more or less room. It changes nothing."
     },
     {
      "surface": "management",
      "name": "memories.get",
      "audience": [
       "app"
-     ]
+     ],
+     "title": "Read one memory",
+     "description": "Shows one memory with its text, its history and where it came from."
     },
     {
      "surface": "management",
      "name": "memories.page",
      "audience": [
       "app"
-     ]
+     ],
+     "title": "List memories",
+     "description": "Lists the memories of a project, of a workspace or about the person."
     },
     {
      "surface": "management",
      "name": "memories.stats",
      "audience": [
       "app"
-     ]
+     ],
+     "title": "Count memories",
+     "description": "Counts memories by kind and state, and says whether they are shared with the other computers."
     },
     {
      "surface": "management",
      "name": "notes.page",
      "audience": [
       "app"
-     ]
+     ],
+     "title": "List notes",
+     "description": "Lists the notes that agents keep for later."
     },
     {
      "surface": "management",
      "name": "observations.page",
      "audience": [
       "app"
-     ]
+     ],
+     "title": "List observations about the person",
+     "description": "Lists what agents noticed about how the person works, before it becomes a memory."
     },
     {
      "surface": "management",
      "name": "project.removal_review",
      "audience": [
       "app"
-     ]
+     ],
+     "title": "See what removing a project deletes",
+     "description": "Counts the memories, notes and chats of a project before it is removed. It deletes nothing."
     },
     {
      "surface": "management",
      "name": "project.removal_status",
      "audience": [
       "app"
-     ]
+     ],
+     "title": "Follow the removal of a project",
+     "description": "Shows how far the deletion of a removed project's data has come."
     },
     {
      "surface": "management",
@@ -149,14 +187,18 @@
      "audience": [
       "app",
       "phone"
-     ]
+     ],
+     "title": "See a chat's context",
+     "description": "Shows a chat's summaries, notes and memories, and whether a summary is being written."
     },
     {
      "surface": "management",
      "name": "sessions.page",
      "audience": [
       "app"
-     ]
+     ],
+     "title": "List chats with stored context",
+     "description": "Lists the chats of a project that Magic Context keeps summaries for."
     }
    ]
   }
