@@ -15,8 +15,9 @@ function resolveHomeDir(): string {
 
 /**
  * OpenCode's GLOBAL config directory: `$XDG_CONFIG_HOME/opencode`, falling
- * back to `~/.config/opencode` (on every platform, Windows included — OpenCode
- * does not use %APPDATA%).
+ * back to `~/.config/opencode`. Both hold on every platform, Windows included:
+ * OpenCode takes the folder from the `xdg-basedir` package, which reads the
+ * variable everywhere and never uses %APPDATA%.
  *
  * This helper names the loader's XDG layer, not every OpenCode surface called
  * "config". In 1.18.30, `Global.Path.config` is the pure-XDG path
@@ -33,10 +34,6 @@ function resolveHomeDir(): string {
  * service's value even though the loader still merges the XDG layer.
  */
 export function getOpenCodeGlobalConfigDir(): string {
-    if (process.platform === "win32") {
-        return join(resolveHomeDir(), ".config", "opencode");
-    }
-
     return join(process.env.XDG_CONFIG_HOME || join(resolveHomeDir(), ".config"), "opencode");
 }
 

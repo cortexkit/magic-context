@@ -4,16 +4,8 @@
  * is a process of its own and waits the real five seconds, so they run together.
  */
 import { describe, expect, test } from "bun:test";
-import {
-    chmodSync,
-    existsSync,
-    lstatSync,
-    mkdirSync,
-    statSync,
-    symlinkSync,
-    writeFileSync,
-} from "node:fs";
-import { dirname, join } from "node:path";
+import { chmodSync, existsSync, lstatSync, statSync, symlinkSync } from "node:fs";
+import { join } from "node:path";
 import {
     createSandbox,
     type Env,
@@ -50,9 +42,7 @@ interface RunOptions {
 async function wholeRun(options: RunOptions, body: (run: Run) => Promise<void>): Promise<void> {
     const sandbox = createSandbox({ withOpenCode: options.withOpenCode });
     const registry = startRegistry({ latest: options.published ?? NEWER });
-    const temporary = join(dirname(sandbox.home), "tmp");
-    mkdirSync(temporary);
-    const logPath = join(temporary, "plugin.log");
+    const logPath = join(sandbox.env.TMPDIR!, "plugin.log");
     sandbox.settings(
         join(sandbox.home, ".config", "cortexkit", "magic-context.jsonc"),
         // The check runs although the plugin itself is off, and the start is quicker.
@@ -67,9 +57,6 @@ async function wholeRun(options: RunOptions, body: (run: Run) => Promise<void>):
                 ...sandbox.env,
                 ...options.env,
                 npm_config_registry: registry.url,
-                TMPDIR: temporary,
-                TEMP: temporary,
-                TMP: temporary,
                 MAGIC_CONTEXT_LOG_PATH: logPath,
                 MAGIC_CONTEXT_LOG_SYNC: "1",
             },
@@ -118,7 +105,7 @@ async function wholeRun(options: RunOptions, body: (run: Run) => Promise<void>):
 
 const startTitle = `Magic Context ${RUNNING}`;
 const successTitle = "Magic Context Update Ready";
-const errorTitle = `Magic Context ${NEWER}`;
+const failureTitle = `Magic Context ${NEWER}`;
 const plugins = (path: string) => JSON.parse(read(path)).plugin;
 
 const globalServer = (sandbox: Sandbox) => join(sandbox.globalDir, "opencode.json");
@@ -131,47 +118,36 @@ function bothGlobal(sandbox: Sandbox): void {
 // The stand-in for `opencode` is a shell script.
 describe.skipIf(process.platform === "win32")("a whole run of the plugin", () => {
     test.concurrent(
-        "both entries in the global folder: OpenCode's own command writes them",
+        "both entries in the global folder: installed by OpenCode's command, then written",
         () =>
             wholeRun({ prepare: bothGlobal }, async ({ sandbox, requests, titles, shows }) => {
                 await shows(successTitle);
-                expect(sandbox.commandRuns()).toEqual([
+                expect(sandbox.commandRuns().map(({ args }) => args)).toEqual([
                     ["plugin", `${NAME}@${NEWER}`, "--global", "--force"],
                 ]);
-                expect(plugins(globalServer(sandbox))).toEqual(["other", `${NAME}@${NEWER}`]);
+                expect(JSON.parse(read(globalServer(sandbox)))).toEqual({
+                    plugin: ["other", `${NAME}@${NEWER}`],
+                });
                 expect(plugins(globalTui(sandbox))).toEqual([[`${NAME}@${NEWER}`, { a: 1 }]]);
                 expect(titles).toEqual([startTitle, successTitle]);
                 expect(requests).toHaveLength(1);
                 const state = JSON.parse(read(join(sandbox.storageDir, "last-update-check.json")));
-                expect(state.updaterPinnedSpec).toBe(`${NAME}@${NEWER}`);
-                // OpenCode's package folders are none of the plugin's business.
-                expect(existsSync(join(sandbox.home, ".cache", "opencode"))).toBe(false);
+                expect(Object.values(state.settingsFiles)).toEqual([
+                    { written: `${NAME}@${NEWER}` },
+                    { written: `${NAME}@${NEWER}` },
+                ]);
+                expect(sandbox.temporaryFolders()).toEqual([]);
             }),
         TEST_LIMIT_MS,
     );
 
     test.concurrent(
-        "only a server entry: the TUI settings are not created",
-        () =>
-            wholeRun(
-                { prepare: (sandbox) => void sandbox.settings(globalServer(sandbox), [NAME]) },
-                async ({ sandbox, shows }) => {
-                    await shows(successTitle);
-                    expect(sandbox.commandRuns()).toEqual([]);
-                    expect(plugins(globalServer(sandbox))).toEqual([`${NAME}@${NEWER}`]);
-                    expect(existsSync(globalTui(sandbox))).toBe(false);
-                },
-            ),
-        TEST_LIMIT_MS,
-    );
-
-    test.concurrent(
-        "a project file that decides is changed, the weaker global one is not",
+        "a project file that decides is changed; the weaker one and missing ones stay",
         () =>
             wholeRun(
                 {
                     prepare(sandbox) {
-                        bothGlobal(sandbox);
+                        sandbox.settings(globalServer(sandbox), ["other", NAME]);
                         sandbox.settings(
                             join(sandbox.project, "opencode.jsonc"),
                             `{\r\n  // mine\r\n  "plugin": ["${NAME}",],\r\n}\r\n`,
@@ -180,57 +156,22 @@ describe.skipIf(process.platform === "win32")("a whole run of the plugin", () =>
                 },
                 async ({ sandbox, shows }) => {
                     await shows(successTitle);
-                    expect(sandbox.commandRuns()).toEqual([]);
+                    expect(sandbox.commandRuns()).toHaveLength(1);
                     expect(read(join(sandbox.project, "opencode.jsonc"))).toBe(
                         `{\r\n  // mine\r\n  "plugin": ["${NAME}@${NEWER}",],\r\n}\r\n`,
                     );
                     expect(plugins(globalServer(sandbox))).toEqual(["other", NAME]);
-                    expect(plugins(globalTui(sandbox))).toEqual([[`${NAME}@${NEWER}`, { a: 1 }]]);
+                    expect(existsSync(globalTui(sandbox))).toBe(false);
                 },
             ),
         TEST_LIMIT_MS,
     );
 
     test.concurrent(
-        "OpenCode's command fails: the settings stay, and the user is told",
-        () =>
-            wholeRun(
-                { env: { MC_STANDIN_MODE: "work-then-fail" }, prepare: bothGlobal },
-                async ({ sandbox, titles, shows }) => {
-                    await shows(errorTitle);
-                    expect(sandbox.commandRuns()).toHaveLength(1);
-                    expect(plugins(globalServer(sandbox))).toEqual(["other", NAME]);
-                    expect(plugins(globalTui(sandbox))).toEqual([[NAME, { a: 1 }]]);
-                    expect(titles).toEqual([startTitle, errorTitle]);
-                },
-            ),
-        TEST_LIMIT_MS,
-    );
-
-    test.concurrent(
-        "OpenCode's command hangs and the project is closed: the settings go back, silently",
-        () =>
-            wholeRun(
-                { env: { MC_STANDIN_MODE: "work-then-hang" }, prepare: bothGlobal },
-                async ({ sandbox, titles, shows, closeProject, log }) => {
-                    await waitFor(() => read(globalTui(sandbox)).includes(NEWER), STEP_LIMIT_MS);
-                    closeProject();
-                    await shows("disposed");
-                    await waitFor(() => log().includes("could not update"), STEP_LIMIT_MS);
-                    expect(plugins(globalServer(sandbox))).toEqual(["other", NAME]);
-                    expect(plugins(globalTui(sandbox))).toEqual([[NAME, { a: 1 }]]);
-                    expect(titles).toEqual([startTitle, "disposed"]);
-                },
-            ),
-        TEST_LIMIT_MS,
-    );
-
-    test.concurrent(
-        "OpenCode is not on the search path: links and permissions stay",
+        "links and permissions of the settings files stay",
         () =>
             wholeRun(
                 {
-                    withOpenCode: false,
                     prepare(sandbox) {
                         sandbox.settings(globalServer(sandbox), ["other", NAME]);
                         chmodSync(globalServer(sandbox), 0o600);
@@ -241,15 +182,13 @@ describe.skipIf(process.platform === "win32")("a whole run of the plugin", () =>
                         symlinkSync(real, globalTui(sandbox));
                     },
                 },
-                async ({ sandbox, shows, log }) => {
+                async ({ sandbox, shows }) => {
                     await shows(successTitle);
-                    expect(log()).toContain("opencode could not be started");
                     const link = globalTui(sandbox);
                     const real = join(sandbox.home, "dotfiles", "tui.json");
                     expect(lstatSync(link).isSymbolicLink()).toBe(true);
                     expect(plugins(real)).toEqual([`${NAME}@${NEWER}`]);
                     expect(statSync(real).mode & 0o777).toBe(0o640);
-                    expect(plugins(globalServer(sandbox))).toEqual(["other", `${NAME}@${NEWER}`]);
                     expect(statSync(globalServer(sandbox)).mode & 0o777).toBe(0o600);
                 },
             ),
@@ -257,23 +196,52 @@ describe.skipIf(process.platform === "win32")("a whole run of the plugin", () =>
     );
 
     test.concurrent(
-        "the user edits the settings while a failing command runs: the edit stays",
+        "the install fails: the settings stay, and the user is told",
         () =>
             wholeRun(
-                {
-                    // Relative to the project folder, in which the plugin runs.
-                    env: { MC_STANDIN_MODE: "work-then-fail", MC_STANDIN_WAIT: "release" },
-                    prepare: bothGlobal,
-                },
-                async ({ sandbox, shows }) => {
-                    await waitFor(() => sandbox.commandRuns().length === 1, STEP_LIMIT_MS);
-                    const edited = (own: string) =>
-                        `{\n  // new\n  "model": "a/b",\n  "plugin": ["${own}"]\n}\n`;
-                    writeFileSync(globalServer(sandbox), edited(NAME));
-                    writeFileSync(join(sandbox.project, "release"), "");
-                    await shows(errorTitle);
-                    expect(read(globalServer(sandbox))).toBe(edited(NAME));
+                { env: { MC_STANDIN_MODE: "half-then-fail" }, prepare: bothGlobal },
+                async ({ sandbox, titles, shows }) => {
+                    await shows(failureTitle);
+                    expect(plugins(globalServer(sandbox))).toEqual(["other", NAME]);
                     expect(plugins(globalTui(sandbox))).toEqual([[NAME, { a: 1 }]]);
+                    expect(existsSync(sandbox.packageFolder(NEWER))).toBe(false);
+                    expect(titles).toEqual([startTitle, failureTitle]);
+                },
+            ),
+        TEST_LIMIT_MS,
+    );
+
+    test.concurrent(
+        "without an opencode program nothing changes, and the user is told",
+        () =>
+            wholeRun(
+                { withOpenCode: false, prepare: bothGlobal },
+                async ({ sandbox, titles, shows }) => {
+                    await shows(failureTitle);
+                    expect(plugins(globalServer(sandbox))).toEqual(["other", NAME]);
+                    expect(titles).toEqual([startTitle, failureTitle]);
+                },
+            ),
+        TEST_LIMIT_MS,
+    );
+
+    test.concurrent(
+        "the project is closed during the install: OpenCode waits until all of it is gone",
+        () =>
+            wholeRun(
+                { env: { MC_STANDIN_MODE: "half-then-hang" }, prepare: bothGlobal },
+                async ({ sandbox, titles, shows, closeProject, log }) => {
+                    await waitFor(() => existsSync(sandbox.packageFolder(NEWER)), STEP_LIMIT_MS);
+                    closeProject();
+                    await shows("disposed");
+                    expect(existsSync(sandbox.packageFolder(NEWER))).toBe(false);
+                    expect(sandbox.temporaryFolders()).toEqual([]);
+                    expect(plugins(globalServer(sandbox))).toEqual(["other", NAME]);
+                    expect(plugins(globalTui(sandbox))).toEqual([[NAME, { a: 1 }]]);
+                    await shows("disposed event");
+                    expect(titles).toEqual([startTitle, "disposed", "disposed event"]);
+                    // The hook and the event lead to one clean-up.
+                    expect(log().split("instance disposed").length - 1).toBe(1);
                 },
             ),
         TEST_LIMIT_MS,

@@ -54,12 +54,14 @@ describe("the directory for OpenCode settings we write", () => {
         expect(getOpenCodeConfigDir()).toBe(join(homedir(), ".config", "opencode"));
     });
 
-    test("ignores XDG_CONFIG_HOME and APPDATA on Windows", () => {
+    test("uses XDG_CONFIG_HOME on Windows too, and never APPDATA", () => {
         setPlatform("win32");
         const appData = process.env.APPDATA;
         process.env.APPDATA = "/appdata";
         try {
             setEnv({ HOME: home, XDG_CONFIG_HOME: "/xdg" });
+            expect(getOpenCodeConfigDir()).toBe(join("/xdg", "opencode"));
+            setEnv({ HOME: home });
             expect(getOpenCodeConfigDir()).toBe(join(home, ".config", "opencode"));
         } finally {
             if (appData === undefined) delete process.env.APPDATA;

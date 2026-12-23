@@ -1,4 +1,11 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+    chmodSync,
+    existsSync,
+    mkdirSync,
+    readdirSync,
+    readFileSync,
+    writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import { writeTestExecutable } from "../../shared/test-fake-executable";
 import { createTestTempDir } from "../../shared/test-temp-dir";
@@ -22,11 +29,24 @@ const CLEARED = [
     "NPM_CONFIG_USERCONFIG",
     "npm_config_@cortexkit:registry",
     "NPM_CONFIG_@cortexkit:registry",
+    "OPENCODE_PURE",
     "MC_STANDIN_WAIT",
     "MC_STANDIN_MODE",
 ];
 
 export type Env = Record<string, string | undefined>;
+
+/** What one run of the `opencode` stand-in saw. */
+export interface CommandRun {
+    args: string[];
+    cwd: string;
+    /** `XDG_CONFIG_HOME`, its content and its permissions at the start. */
+    configHome: string;
+    configHomeEntries: string[];
+    configHomeMode: number;
+    /** The variables whose name starts with `OPENCODE`. */
+    variables: Env;
+}
 
 export interface Sandbox {
     home: string;
@@ -37,8 +57,13 @@ export interface Sandbox {
     env: Env;
     /** Write a file with a `plugin` list, or with the given text. Returns its path. */
     settings(path: string, content: unknown[] | string): string;
-    /** The arguments of each run of the `opencode` stand-in. */
-    commandRuns(): string[][];
+    commandRuns(): CommandRun[];
+    /** The folder in which OpenCode keeps this version of our package. */
+    packageFolder(version: string): string;
+    /** Make a package folder, by default a complete one. */
+    addPackage(version: string, state?: "complete" | "half"): void;
+    /** What the update check left in the system's temporary folder. */
+    temporaryFolders(): string[];
     cleanup(): void;
 }
 
@@ -50,7 +75,10 @@ export function createSandbox(options: { withOpenCode?: boolean } = {}): Sandbox
     const project = join(home, "work", "project");
     const storageDir = join(dir, "data", "cortexkit", "magic-context");
     const emptyBin = join(dir, "empty-bin");
-    for (const path of [globalDir, project, emptyBin]) mkdirSync(path, { recursive: true });
+    const cache = join(home, ".cache");
+    const temporary = join(dir, "tmp");
+    for (const path of [globalDir, project, emptyBin, temporary])
+        mkdirSync(path, { recursive: true });
     const record = join(dir, "opencode-runs");
     const standIn = writeTestExecutable(
         "opencode",
@@ -61,9 +89,15 @@ export function createSandbox(options: { withOpenCode?: boolean } = {}): Sandbox
         HOME: home,
         XDG_CONFIG_HOME: join(home, ".config"),
         XDG_DATA_HOME: join(dir, "data"),
+        XDG_CACHE_HOME: cache,
+        TMPDIR: temporary,
+        TEMP: temporary,
+        TMP: temporary,
         PATH: options.withOpenCode === false ? emptyBin : dirname(standIn),
         MC_STANDIN_RECORD: record,
     };
+    const packageFolder = (version: string) =>
+        join(cache, "opencode", "packages", `${NAME}@${version}`);
     return {
         home,
         globalDir,
@@ -85,6 +119,14 @@ export function createSandbox(options: { withOpenCode?: boolean } = {}): Sandbox
                 .split("\n")
                 .map((line) => JSON.parse(line));
         },
+        packageFolder,
+        addPackage(version, state = "complete") {
+            const modules = join(packageFolder(version), "node_modules");
+            mkdirSync(join(modules, NAME), { recursive: true });
+            if (state === "complete") writeFileSync(join(modules, ".package-lock.json"), "{}");
+        },
+        temporaryFolders: () =>
+            readdirSync(temporary).filter((name) => name.startsWith("mc-update-install-")),
         cleanup,
     };
 }

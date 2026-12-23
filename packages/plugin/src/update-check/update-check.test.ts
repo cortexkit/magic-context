@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import * as logger from "../shared/logger";
 import {
@@ -36,12 +36,21 @@ const successToast = {
     variant: "success",
     duration: 8000,
 };
-const errorToast = {
+const failureToast = (message: string) => ({
     title: `Magic Context ${NEWER}`,
-    message: `v${NEWER} available, but auto-update failed to update both plugin configs.`,
-    variant: "error",
+    message: `v${NEWER} is available, ${message}`,
+    variant: "warning",
     duration: 8000,
-};
+});
+const settingsToast = failureToast(
+    "but your OpenCode settings could not be changed. Magic Context tries again later.",
+);
+const installToast = failureToast(
+    "but it could not be installed. Magic Context tries again later.",
+);
+const noProgramToast = failureToast(
+    "but Magic Context found no opencode program to install it with. To update, write this version into your OpenCode settings.",
+);
 const warningToast = {
     title: "Magic Context update check failed",
     message:
@@ -58,12 +67,14 @@ let toasts: unknown[];
 let statePath: string;
 
 beforeEach(() => {
-    sandbox = createSandbox({ withOpenCode: false });
+    sandbox = createSandbox();
     restoreEnv = setEnv(sandbox.env);
     log = spyOn(logger, "log").mockImplementation(() => {});
     toasts = [];
     statePath = join(sandbox.storageDir, "last-update-check.json");
     useRegistry({ latest: NEWER });
+    // Most tests are about the settings. OpenCode has the new version already.
+    sandbox.addPackage(NEWER);
 });
 
 afterEach(() => {
@@ -102,6 +113,9 @@ function entries(server?: string, tui?: string): void {
 
 const entryIn = (name: string) => JSON.parse(read(join(sandbox.project, name))).plugin[0] as string;
 
+/** The name under which the state file remembers a file of the project. */
+const inProject = (name: string) => join(realpathSync(sandbox.project), name);
+
 function writeState(state: Record<string, unknown> | string): void {
     mkdirSync(dirname(statePath), { recursive: true });
     writeFileSync(statePath, typeof state === "string" ? state : JSON.stringify(state));
@@ -116,7 +130,7 @@ function expectUnchanged(server: string, tui?: string): void {
 }
 
 describe("an update", () => {
-    test("writes the new version on both sides, notes the pin and tells the user", async () => {
+    test("writes the new version on both sides, notes the entries and tells the user", async () => {
         entries(NAME, NAME);
         const before = Date.now();
         await check();
@@ -125,11 +139,12 @@ describe("an update", () => {
         const state = readState();
         expect(state).toEqual({
             lastCheckedMs: expect.any(Number),
-            updaterPinnedSpec: `${NAME}@${NEWER}`,
-            updaterPinnedAt: expect.any(Number),
+            settingsFiles: {
+                [inProject("opencode.json")]: { written: `${NAME}@${NEWER}` },
+                [inProject("tui.json")]: { written: `${NAME}@${NEWER}` },
+            },
         });
         expect(state.lastCheckedMs).toBeGreaterThanOrEqual(before);
-        expect(state.updaterPinnedAt).toBeGreaterThanOrEqual(before);
     });
 
     test("goes on from the entry that the updater wrote itself", async () => {
@@ -157,14 +172,15 @@ describe("an update", () => {
         expect(toasts).toEqual([startToast, successToast]);
     });
 
-    test("that fails tells the user, and does not note a pin", async () => {
+    test("that cannot change a file tells the user, installs nothing and notes no entry", async () => {
+        rmSync(sandbox.packageFolder(NEWER), { recursive: true });
         entries(NAME);
         const escaped = `{"plugin": ["${NAME.replace("@", "\\u0040")}"]}`;
         sandbox.settings(join(sandbox.project, "tui.json"), escaped);
         await check();
         expectUnchanged(NAME);
-        expect(toasts).toEqual([startToast, errorToast]);
-        expect(readState()).toEqual({ lastCheckedMs: expect.any(Number) });
+        expect(toasts).toEqual([startToast, settingsToast]);
+        expect(readState()).toEqual({ lastCheckedMs: expect.any(Number), reportedVersion: NEWER });
     });
 
     test("does not depend on a client that can show messages", async () => {
@@ -225,6 +241,7 @@ describe("the registry's version against the running one", () => {
 
     test("the channel comes from the pinned version", async () => {
         useRegistry({ latest: "98.0.0", beta: "99.0.0-beta.2" });
+        sandbox.addPackage("99.0.0-beta.2");
         entries(`${NAME}@99.0.0-beta.1`);
         writeState({ updaterPinnedSpec: `${NAME}@99.0.0-beta.1`, updaterPinnedAt: 1 });
         await check();
@@ -352,6 +369,270 @@ describe("entries that may not be changed", () => {
     });
 });
 
+describe("settings that must stay as they are", () => {
+    test.each([
+        [
+            "OPENCODE_CONFIG_CONTENT names us",
+            () => {
+                process.env.OPENCODE_CONFIG_CONTENT = JSON.stringify({ plugin: [NAME] });
+            },
+        ],
+        [
+            "a stronger server file cannot be understood",
+            () => sandbox.settings(join(sandbox.project, "opencode.jsonc"), "{"),
+        ],
+        [
+            "a stronger TUI file cannot be understood",
+            () => sandbox.settings(join(sandbox.project, "tui.jsonc"), "{"),
+        ],
+        [
+            "another file names us through npm:",
+            () => sandbox.settings(join(sandbox.globalDir, "opencode.json"), [`npm:${NAME}`]),
+        ],
+        [
+            "a file has two hard links",
+            () => linkSync(join(sandbox.project, "tui.json"), join(sandbox.home, "same")),
+        ],
+    ])("%s: no request, and one log line with the reason", async (_, prepare) => {
+        entries(NAME, NAME);
+        prepare();
+        await check();
+        expectUnchanged(NAME, NAME);
+        expect(registry.requests).toEqual([]);
+        expect(toasts).toEqual([startToast]);
+        expect(logLines().filter((line) => line.includes("leaving everything alone"))).toHaveLength(
+            1,
+        );
+    });
+});
+
+describe("whose entry it is", () => {
+    const old = `${NAME}@0.49.1`;
+    const note = (name: string, value: object) => ({ settingsFiles: { [inProject(name)]: value } });
+    const becomesNewer = async () => {
+        await check();
+        return entryIn("opencode.json") === `${NAME}@${NEWER}`;
+    };
+
+    test("an entry that was written into another file with another version stays ours", async () => {
+        entries(old);
+        const other = join(sandbox.home, "other.json");
+        writeFileSync(other, "{}");
+        writeState({
+            settingsFiles: {
+                [inProject("opencode.json")]: { written: old },
+                [realpathSync(other)]: { written: `${NAME}@0.49.2` },
+            },
+        });
+        expect(await becomesNewer()).toBe(true);
+        expect(readState().settingsFiles).toEqual({
+            [inProject("opencode.json")]: { written: `${NAME}@${NEWER}` },
+            [realpathSync(other)]: { written: `${NAME}@0.49.2` },
+        });
+    });
+
+    test("an older version that the person goes back to by hand is the person's", async () => {
+        entries(old);
+        // The updater wrote the old version once, then the new one. Another file still has the old one.
+        const other = join(sandbox.home, "other.json");
+        writeFileSync(other, "{}");
+        writeState({
+            settingsFiles: {
+                [inProject("opencode.json")]: { written: `${NAME}@${NEWER}` },
+                [realpathSync(other)]: { written: old },
+            },
+            updaterPinnedSpec: old,
+            updaterPinnedAt: 1,
+        });
+        expect(await becomesNewer()).toBe(false);
+        expect(toasts).toEqual([startToast, pinnedToast(NEWER)]);
+    });
+
+    test("after a stop between the note and the change, both entries are ours", async () => {
+        const former = "0.49.0";
+        for (const entry of [old, `${NAME}@${former}`]) {
+            entries(entry);
+            writeState(note("opencode.json", { written: old, former: `${NAME}@${former}` }));
+            expect(await becomesNewer()).toBe(true);
+        }
+    });
+
+    test("such a note keeps only the entry that the file has", async () => {
+        useRegistry({ latest: RUNNING });
+        const both = { written: old, former: `${NAME}@0.49.0` };
+        for (const [entry, given, settled] of [
+            [old, both, { written: old }],
+            [`${NAME}@0.49.0`, both, { written: `${NAME}@0.49.0` }],
+            [NAME, { written: old, former: NAME }, undefined],
+        ] as const) {
+            entries(entry);
+            writeState(note("opencode.json", given));
+            await check();
+            expect(readState().settingsFiles[inProject("opencode.json")]).toEqual(settled);
+        }
+    });
+
+    test("a note about a file that is gone is dropped", async () => {
+        entries(NAME);
+        writeState({ settingsFiles: { [inProject("gone.json")]: { written: old } } });
+        await check();
+        expect(Object.keys(readState().settingsFiles)).toEqual([inProject("opencode.json")]);
+    });
+
+    test("a damaged note does not count, and hides no other one", async () => {
+        entries(old);
+        writeState({
+            settingsFiles: {
+                a: 1,
+                b: { written: 2 },
+                [inProject("opencode.json")]: { written: old },
+            },
+        });
+        expect(await becomesNewer()).toBe(true);
+    });
+});
+
+// The stand-in for `opencode` is a shell script.
+describe.skipIf(process.platform === "win32")("installing before writing", () => {
+    beforeEach(() => {
+        rmSync(sandbox.packageFolder(NEWER), { recursive: true });
+        entries(NAME, NAME);
+    });
+
+    const again = async () => {
+        toasts = [];
+        writeState({ ...readState(), lastCheckedMs: 0 });
+        await check();
+    };
+
+    test("the command has finished before the settings change", async () => {
+        process.env.MC_STANDIN_WAIT = join(sandbox.home, "release");
+        const done = check();
+        await waitFor(() => sandbox.commandRuns().length === 1);
+        expect(readState().installing).toMatchObject({ version: NEWER });
+        expectUnchanged(NAME, NAME);
+        writeFileSync(process.env.MC_STANDIN_WAIT, "");
+        await done;
+        expectUnchanged(`${NAME}@${NEWER}`, `${NAME}@${NEWER}`);
+        expect(toasts).toEqual([startToast, successToast]);
+        expect(readState().installing).toBeUndefined();
+        expect(sandbox.temporaryFolders()).toEqual([]);
+    });
+
+    test("a version that OpenCode has already needs no command", async () => {
+        sandbox.addPackage(NEWER);
+        await check();
+        expect(sandbox.commandRuns()).toEqual([]);
+        expectUnchanged(`${NAME}@${NEWER}`, `${NAME}@${NEWER}`);
+    });
+
+    test.each([
+        "fail",
+        "half",
+        "half-then-fail",
+    ])("after the result %s the settings stay, and only the first failure is shown", async (mode) => {
+        process.env.MC_STANDIN_MODE = mode;
+        await check();
+        expectUnchanged(NAME, NAME);
+        expect(existsSync(sandbox.packageFolder(NEWER))).toBe(false);
+        expect(toasts).toEqual([startToast, installToast]);
+        log.mockClear();
+        await again();
+        expect(toasts).toEqual([startToast]);
+        expect(logLines()).toEqual([expect.stringContaining(`WARN: could not install ${NEWER}: `)]);
+        expect(sandbox.commandRuns()).toHaveLength(2);
+
+        // A later version is news again.
+        useRegistry({ latest: "99.2.0" });
+        await again();
+        expect(toasts).toHaveLength(2);
+
+        delete process.env.MC_STANDIN_MODE;
+        await again();
+        expectUnchanged(`${NAME}@99.2.0`, `${NAME}@99.2.0`);
+    });
+
+    test("without a program nothing changes, and the person is told once", async () => {
+        process.env.PATH = join(sandbox.home, "nothing");
+        await check();
+        expectUnchanged(NAME, NAME);
+        expect(toasts).toEqual([startToast, noProgramToast]);
+        await again();
+        expect(toasts).toEqual([startToast]);
+    });
+
+    test("settings edited by hand during the install are left alone", async () => {
+        process.env.MC_STANDIN_WAIT = join(sandbox.home, "release");
+        const done = check();
+        await waitFor(() => sandbox.commandRuns().length === 1);
+        entries(undefined, `${NAME}@0.49.1`);
+        writeFileSync(process.env.MC_STANDIN_WAIT, "");
+        await done;
+        expectUnchanged(NAME, `${NAME}@0.49.1`);
+        expect(toasts).toEqual([startToast]);
+    });
+
+    test("a cancel during the install changes and shows nothing, and leaves nothing behind", async () => {
+        process.env.MC_STANDIN_MODE = "half-then-hang";
+        const controller = new AbortController();
+        const done = check(controller.signal);
+        await waitFor(() => existsSync(sandbox.packageFolder(NEWER)));
+        controller.abort();
+        await done;
+        expectUnchanged(NAME, NAME);
+        expect(toasts).toEqual([startToast]);
+        expect(existsSync(sandbox.packageFolder(NEWER))).toBe(false);
+        expect(sandbox.temporaryFolders()).toEqual([]);
+        expect(readState()).toEqual({ lastCheckedMs: expect.any(Number) });
+    });
+});
+
+describe("an install that an earlier OpenCode did not finish", () => {
+    const MINUTE = 60_000;
+    let folder: string;
+
+    beforeEach(() => {
+        folder = join(sandbox.env.TMPDIR!, "mc-update-install-earlier");
+        mkdirSync(folder);
+        useRegistry({ latest: RUNNING });
+        entries(NAME);
+    });
+
+    const unfinished = (version: string, ageMs: number) =>
+        writeState({ installing: { version, folder, startedMs: Date.now() - ageMs } });
+
+    test("may still be running within ten minutes: everything waits for the next hour", async () => {
+        sandbox.addPackage("99.0.0", "half");
+        unfinished("99.0.0", 9 * MINUTE);
+        await check();
+        expect(existsSync(sandbox.packageFolder("99.0.0"))).toBe(true);
+        expect(existsSync(folder)).toBe(true);
+        expect(registry.requests).toEqual([]);
+        expect(toasts).toEqual([]);
+        expect(readState().installing.version).toBe("99.0.0");
+    });
+
+    test("later its half package folder and its temporary folder are removed", async () => {
+        sandbox.addPackage("99.0.0", "half");
+        sandbox.addPackage("98.0.0", "half");
+        unfinished("99.0.0", 11 * MINUTE);
+        await check();
+        expect(existsSync(sandbox.packageFolder("99.0.0"))).toBe(false);
+        expect(existsSync(sandbox.packageFolder("98.0.0"))).toBe(true);
+        expect(existsSync(folder)).toBe(false);
+        expect(readState().installing).toBeUndefined();
+        expect(registry.requests).toHaveLength(1);
+    });
+
+    test("that did finish by itself is used, without a second install", async () => {
+        useRegistry({ latest: NEWER });
+        unfinished(NEWER, 11 * MINUTE);
+        await check();
+        expect(sandbox.commandRuns()).toEqual([]);
+        expectUnchanged(`${NAME}@${NEWER}`);
+    });
+});
+
 describe("a source checkout", () => {
     let checkout: string;
 
@@ -426,13 +707,16 @@ describe("when a check runs", () => {
         expect(readState()).toEqual(during);
     });
 
-    test("a storage folder that cannot be written does not stop it", async () => {
+    test("not at all when the state file cannot be written, with one log line", async () => {
         entries(NAME);
-        mkdirSync(dirname(sandbox.storageDir), { recursive: true });
-        writeFileSync(sandbox.storageDir, "a file in place of the folder");
+        mkdirSync(statePath, { recursive: true });
         await check();
-        expectUnchanged(`${NAME}@${NEWER}`);
-        expect(toasts).toEqual([startToast, successToast]);
+        expectUnchanged(NAME);
+        expect(registry.requests).toEqual([]);
+        expect(toasts).toEqual([]);
+        expect(logLines()).toEqual([
+            "[auto-update-checker] WARN: no update check, the state file is not writable",
+        ]);
     });
 
     test("a cancel during the request changes nothing and gives no warning", async () => {
@@ -489,6 +773,16 @@ describe("starting the check", () => {
         } finally {
             timeouts.mockRestore();
         }
+    });
+
+    test("the promise ends after the check, and at once after a cancel while waiting", async () => {
+        entries(NAME);
+        await start(true, new AbortController().signal, 0);
+        expectUnchanged(`${NAME}@${NEWER}`);
+        const controller = new AbortController();
+        const ended = start(true, controller.signal, 2 ** 30);
+        controller.abort();
+        await ended;
     });
 
     test("a cancel while waiting removes the timer", () => {

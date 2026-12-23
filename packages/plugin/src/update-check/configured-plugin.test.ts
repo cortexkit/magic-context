@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { chmodSync, linkSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import * as logger from "../shared/logger";
@@ -96,7 +96,7 @@ describe("how a file is read", () => {
     test("a broken file is logged once and has no entry", () => {
         expect(entryFor(`{"plugin": ["${NAME}"`)).toBeUndefined();
         expect(log.mock.calls.map(([message]) => message)).toEqual([
-            `[auto-update-checker] WARN: ignoring broken config file ${join(sandbox.globalDir, "opencode.json")}`,
+            `[auto-update-checker] WARN: cannot understand config file ${join(sandbox.globalDir, "opencode.json")}`,
         ]);
     });
 
@@ -165,6 +165,98 @@ describe("which file decides", () => {
         log.mockClear();
         readSideSettings(project, "server", { quiet: true });
         expect(log).not.toHaveBeenCalled();
+    });
+});
+
+describe("a list inside a tui object", () => {
+    const inside = JSON.stringify({ tui: { plugin: [NAME] } });
+    const tuiEntry = (text: string) => {
+        sandbox.settings(join(sandbox.globalDir, "tui.json"), text);
+        return findConfiguredPlugin(sandbox.project, "tui")?.entry;
+    };
+
+    test("counts for the terminal interface only", () => {
+        expect(tuiEntry(inside)).toBe(NAME);
+        expect(entryFor(inside)).toBeUndefined();
+    });
+
+    test("does not count beside a plugin key, whatever that holds", () => {
+        const tui = { plugin: [`${NAME}@1.0.0`] };
+        expect(tuiEntry(JSON.stringify({ plugin: [NAME], tui }))).toBe(NAME);
+        expect(tuiEntry(JSON.stringify({ plugin: [], tui }))).toBeUndefined();
+        expect(tuiEntry(JSON.stringify({ tui: 1 }))).toBeUndefined();
+    });
+});
+
+describe("when nothing may be changed", () => {
+    const hold = (side: "server" | "tui" = "server") =>
+        readSideSettings(sandbox.project, side).hold;
+    const globalFile = () => join(sandbox.globalDir, "opencode.json");
+    const projectFile = () => join(sandbox.project, "opencode.json");
+
+    test("a plain entry is free", () => {
+        sandbox.settings(globalFile(), [NAME]);
+        expect(hold()).toBeNull();
+        expect(hold("tui")).toBeNull();
+    });
+
+    test.each([
+        ["broken text", "{"],
+        ["a variable without quotation marks", '{"plugin": {env:MY_PLUGINS}}'],
+    ])("a stronger file with %s holds, a weaker one does not", (_, broken) => {
+        sandbox.settings(globalFile(), [NAME]);
+        sandbox.settings(projectFile(), broken);
+        expect(hold()).toContain(projectFile());
+        sandbox.settings(globalFile(), broken);
+        sandbox.settings(projectFile(), [NAME]);
+        expect(hold()).toBeNull();
+    });
+
+    test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+        "a stronger file without read permission holds",
+        () => {
+            sandbox.settings(globalFile(), [NAME]);
+            chmodSync(sandbox.settings(projectFile(), []), 0o000);
+            expect(hold()).toContain(projectFile());
+        },
+    );
+
+    test("an empty stronger file does not hold", () => {
+        sandbox.settings(globalFile(), [NAME]);
+        sandbox.settings(projectFile(), "");
+        expect(hold()).toBeNull();
+    });
+
+    test.each([
+        [`npm:${NAME}`, true],
+        [`npm:${NAME}@1.0.0`, true],
+        [`magic@npm:${NAME}@1.0.0`, true],
+        [`npm:${NAME}-extra`, false],
+        ["npm:other", false],
+    ])("the alias %s holds: %p", (alias, holds) => {
+        sandbox.settings(globalFile(), [alias]);
+        sandbox.settings(projectFile(), [NAME]);
+        expect(hold() !== null).toBe(holds);
+    });
+
+    test.each([
+        [JSON.stringify({ plugin: [NAME] }), true],
+        [JSON.stringify({ plugin: [[`npm:${NAME}@1.0.0`, {}]] }), true],
+        ['{"plugin": {env:MY_PLUGINS}}', true],
+        [JSON.stringify({ plugin: ["other"], model: NAME }), false],
+        ["", false],
+    ])("OPENCODE_CONFIG_CONTENT %s holds: %p", (content, holds) => {
+        sandbox.settings(globalFile(), [NAME]);
+        extraEnv = setEnv({ OPENCODE_CONFIG_CONTENT: content });
+        expect(hold() !== null).toBe(holds);
+    });
+
+    test("a deciding file with a second hard link holds", () => {
+        const file = sandbox.settings(globalFile(), [NAME]);
+        linkSync(file, join(sandbox.home, "same-file.json"));
+        expect(hold()).toContain("hard link");
+        sandbox.settings(projectFile(), [NAME]);
+        expect(hold()).toBeNull();
     });
 });
 
