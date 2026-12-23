@@ -165,7 +165,7 @@ interface ToolBridge {
 /** True for an object structuredClone would flatten: anything other than a plain object or
  * array. OpenCode 2.0.15 puts an attachment's bytes in a `Media.Asset` class instance, and
  * the host's schema accepts only a real instance when it rebuilds the draft after the hook. */
-export function isHostInstance(value: unknown): value is object {
+function isHostInstance(value: unknown): value is object {
     if (!value || typeof value !== "object" || Array.isArray(value)) return false;
     const prototype = Object.getPrototypeOf(value);
     return prototype !== Object.prototype && prototype !== null;

@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { Message } from "@opencode/ai/schema/messages";
 import type { LkgSlot } from "../../hooks/magic-context/lkg-slot";
 import { V2LkgSystemReplay } from "./lkg-system";
 import type { V2Message } from "./types";
@@ -309,4 +310,108 @@ test("LKG system replay preserves host instances in the checkpoint head", () => 
     replay.capture("a", captured, { system, checkpoint: null }, system, head);
     const restored = replay.restore("a", captured, { system, checkpoint: null }, []);
     expect((restored?.head?.checkpoint.content as unknown[])[1]).toBe(asset);
+});
+
+test("LKG system replay accepts a checkpoint rebuilt by the host on every request", () => {
+    const replay = new V2LkgSystemReplay();
+    const captured = slot();
+    const system = [{ type: "text", text: "host" }];
+    const summary = "<summary>\ncompacted\n</summary>";
+    const hostCheckpoint = (text = summary) =>
+        Message.make({
+            id: "cut",
+            role: "user",
+            content: [{ type: "text", text }],
+        }) as unknown as V2Message;
+    const first = hostCheckpoint();
+    replay.capture("session", captured, { system, checkpoint: first }, system, {
+        checkpoint: first,
+        submitted: summary,
+    });
+    const target: typeof system = [];
+    const fresh = hostCheckpoint();
+    expect(fresh).not.toBe(first);
+    const restored = replay.restore("session", captured, { system, checkpoint: fresh }, target);
+    expect(restored).toBeDefined();
+    expect(target).toEqual(system);
+    expect(restored?.head?.submitted).toBe(summary);
+    expect(JSON.stringify(restored?.head?.checkpoint)).toBe(JSON.stringify(hostCheckpoint()));
+    const other = hostCheckpoint("other");
+    expect(
+        replay.restore("session", captured, { system, checkpoint: other }, target),
+    ).toBeUndefined();
+});
+
+test("LKG system replay keeps distinct unpaired surrogates apart in input and served text", () => {
+    const replay = new V2LkgSystemReplay();
+    const captured = slot();
+    const input = (text: string) => ({ system: [{ type: "text", text }], checkpoint: null });
+    const served = (text: string) => [{ type: "text", text: `served:${text}` }];
+    const a = "x\ud83d";
+    const b = "x\ud83c";
+    replay.capture("a", captured, input(a), served(a), null);
+    replay.capture("b", captured, input(b), served(b), null);
+    expect(replay.stats().servedEntries).toBe(2);
+    const target: Array<Record<string, unknown>> = [];
+    expect(replay.restore("a", captured, input(a), target)).toBeDefined();
+    expect(target).toEqual(served(a));
+    expect(replay.restore("b", captured, input(b), target)).toBeDefined();
+    expect(target).toEqual(served(b));
+    expect(replay.restore("a", captured, input(b), target)).toBeUndefined();
+    expect(target).toEqual(served(b));
+});
+
+test("LKG system replay defaults to a 32 MiB total cap", () => {
+    const captured = slot();
+    const system = [{ type: "text", text: "host" }];
+    const served = (length: number) => [{ type: "text", text: "A".repeat(length) }];
+    const probe = new V2LkgSystemReplay();
+    probe.capture("probe", captured, { system, checkpoint: null }, served(16), null);
+    // Derive the fixed entry/part allowance so the test pins the default cap
+    // rather than the estimator's constants.
+    const overhead = probe.stats().totalBytes - 2 * 16;
+    const cap = 32 * 1024 * 1024;
+    const maxText = (cap - overhead) / 2;
+    expect(Number.isInteger(maxText)).toBe(true);
+    const atCap = new V2LkgSystemReplay();
+    atCap.capture("a", captured, { system, checkpoint: null }, served(maxText), null);
+    expect(atCap.stats().entries).toBe(1);
+    expect(atCap.stats().totalBytes).toBe(cap);
+    const overCap = new V2LkgSystemReplay();
+    overCap.capture("a", captured, { system, checkpoint: null }, served(maxText + 1), null);
+    expect(overCap.stats().entries).toBe(0);
+    expect(overCap.restore("a", captured, { system, checkpoint: null }, [])).toBeUndefined();
+});
+
+test("LKG system replay refuses a single oversized served prompt without evicting other sessions", () => {
+    const captured = slot();
+    const system = [{ type: "text", text: "host" }];
+    const small = [{ type: "text", text: "small" }];
+    const huge = [{ type: "text", text: "x".repeat(1024) }];
+    const replay = new V2LkgSystemReplay({ maxEntries: 10, totalMaxBytes: 2048 });
+    replay.capture("keep", captured, { system, checkpoint: null }, small, null);
+    replay.capture("too-big", captured, { system, checkpoint: null }, huge, null);
+    expect(replay.stats().entries).toBe(1);
+    expect(replay.stats().sessions.map((entry) => entry.sessionId)).toEqual(["keep"]);
+    expect(replay.restore("keep", captured, { system, checkpoint: null }, [])).toBeDefined();
+    expect(replay.restore("too-big", captured, { system, checkpoint: null }, [])).toBeUndefined();
+});
+
+test("LKG system replay returns an isolated copy of the checkpoint head", () => {
+    const captured = slot();
+    const system = [{ type: "text", text: "host" }];
+    const head = { checkpoint: checkpoint("submitted"), submitted: "submitted" };
+    const replay = new V2LkgSystemReplay();
+    replay.capture("a", captured, { system, checkpoint: null }, system, head);
+    const first = replay.restore("a", captured, { system, checkpoint: null }, []);
+    expect(first?.head).toBeDefined();
+    const returned = first!.head!;
+    returned.submitted = "edited";
+    returned.checkpoint.id = "edited";
+    returned.checkpoint.content[0]!.text = "edited";
+    const second = replay.restore("a", captured, { system, checkpoint: null }, []);
+    expect(second?.head?.submitted).toBe("submitted");
+    expect(second?.head?.checkpoint).toEqual(checkpoint("submitted"));
+    expect(second?.head).not.toBe(returned);
+    expect(second?.head?.checkpoint).not.toBe(returned.checkpoint);
 });

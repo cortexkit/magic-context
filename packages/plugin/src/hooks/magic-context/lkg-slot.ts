@@ -812,7 +812,7 @@ export function forgetInMemorySlot(sessionId: string): void {
 type SlotDropListener = (sessionId: string, reason?: string) => void;
 const slotDropListeners = new Set<SlotDropListener>();
 
-/** Observe every in-memory slot drop, including those issued by shared transforms. */
+/** Observe explicit dropSlot calls, not memory-only eviction or budget pressure. */
 export function onSlotDrop(listener: SlotDropListener): () => void {
     slotDropListeners.add(listener);
     return () => {

@@ -4,7 +4,6 @@ import {
     clonePreservingInstances,
     clonePreservingInstancesMeasured,
     containsHostInstance,
-    isHostInstance,
 } from "./payload";
 import type { SessionContext, V2Message } from "./types";
 
@@ -22,77 +21,10 @@ export interface V2LkgSystemReplayLimits {
     totalMaxBytes: number;
 }
 
-const hostInstanceIds = new WeakMap<object, number>();
-let nextHostInstanceId = 1;
-
-function digestJson(value: unknown): string {
-    const hash = createHash("sha256");
-    const seen = new Map<object, number>();
-    let nextSeen = 1;
-    const visit = (current: unknown): void => {
-        if (current === null) {
-            hash.update("null");
-            return;
-        }
-        switch (typeof current) {
-            case "string":
-                hash.update(`s${current.length}:`);
-                hash.update(current);
-                return;
-            case "number":
-                hash.update(`n:${Object.is(current, -0) ? "-0" : String(current)}`);
-                return;
-            case "boolean":
-                hash.update(current ? "true" : "false");
-                return;
-            case "undefined":
-                hash.update("undefined");
-                return;
-            case "bigint":
-                hash.update(`bigint:${current.toString()}`);
-                return;
-            case "symbol":
-            case "function":
-                hash.update(`${typeof current}:${String(current)}`);
-                return;
-        }
-        const object = current as object;
-        if (isHostInstance(current)) {
-            let id = hostInstanceIds.get(object);
-            if (id === undefined) {
-                id = nextHostInstanceId++;
-                hostInstanceIds.set(object, id);
-            }
-            hash.update(`host:${id}`);
-            return;
-        }
-        const seenId = seen.get(object);
-        if (seenId !== undefined) {
-            hash.update(`ref:${seenId}`);
-            return;
-        }
-        seen.set(object, nextSeen++);
-        if (Array.isArray(object)) {
-            hash.update(`array:${object.length}[`);
-            for (const entry of object) {
-                visit(entry);
-                hash.update(",");
-            }
-            hash.update("]");
-            return;
-        }
-        hash.update("object{");
-        for (const [key, entry] of Object.entries(object)) {
-            hash.update(`k${key.length}:`);
-            hash.update(key);
-            hash.update(":");
-            visit(entry);
-            hash.update(",");
-        }
-        hash.update("}");
-    };
-    visit(value);
-    return hash.digest("hex");
+// Match the host's serialized request, not the identity of its freshly built
+// messages. JSON also escapes lone surrogates before conversion to UTF-8.
+function requestDigest(value: unknown): string {
+    return createHash("sha256").update(JSON.stringify(value)).digest("hex");
 }
 
 function identity(slot: LkgSlot): string {
@@ -192,7 +124,7 @@ export class V2LkgSystemReplay {
         const inputDigest = hostInputDigest(input);
         const servedDigest = containsHostInstance(served)
             ? `private:${this.nextPrivateServedKey++}`
-            : digestJson(served);
+            : requestDigest(served);
         const headClone = head ? clonePreservingInstancesMeasured(head) : undefined;
         const entryBytes = (headClone?.bytes ?? 0) + SESSION_ENTRY_BYTES;
         let shared = this.served.get(servedDigest);
@@ -261,7 +193,7 @@ export class V2LkgSystemReplay {
         this.removeSession(sessionId);
     }
 
-    /** Kept sessions and estimated bytes, for tests. Per-session bytes include
+    /** Kept sessions and estimated bytes for the debug memory report. Per-session bytes include
      * referenced shared systems, so they can sum above totalBytes. */
     stats(): {
         entries: number;
@@ -300,5 +232,5 @@ export class V2LkgSystemReplay {
 }
 
 function hostInputDigest(input: V2LkgHostInput): string {
-    return digestJson({ system: input.system, checkpoint: input.checkpoint });
+    return requestDigest({ system: input.system, checkpoint: input.checkpoint });
 }

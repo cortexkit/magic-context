@@ -562,6 +562,11 @@ export interface TransformDeps {
     hiddenCompletionExecutor?: import("./compartment-runner-types").HiddenCompletionExecutor;
     isHistorianInstanceDisposed?: () => boolean;
     trackLastGoodForDispose?: boolean;
+    /** A host deletion can arrive while an asynchronous phase is running. */
+    deletedSessions?: {
+        has(sessionId: string): boolean;
+        beginPass(sessionId: string): () => void;
+    };
     /** Host marker lifecycle; omission preserves OpenCode 1 marker writes and replay. */
     compactionMarkerStrategy?: CompactionMarkerStrategy & {
         setPending?: typeof import("../../features/magic-context/storage").setPendingCompactionMarkerState;
@@ -963,6 +968,7 @@ export function createTransform(deps: TransformDeps) {
     // Called when a session is deleted, on both hosts.
     const clearSessionLogState = (sessionId: string): void => {
         prefixHoldLogTurnIds.delete(sessionId);
+        compactionModeTransitionPending.delete(sessionId);
         clearDiagnosticLogState(sessionId);
         forgetHistoryBoundaryRecovery(sessionId);
     };
@@ -1051,6 +1057,7 @@ export function createTransform(deps: TransformDeps) {
         if (!sessionId) {
             return;
         }
+        if (deps.deletedSessions?.has(sessionId)) return;
         deps.onMessagesPassStarted?.(sessionId, messages);
         const dateRequest =
             systemDateRequestForOutput(deps.historyRefreshSessions, output) ??
@@ -1211,6 +1218,7 @@ export function createTransform(deps: TransformDeps) {
             }
         }
 
+        if (deps.deletedSessions?.has(sessionId)) return;
         if (deps.client !== undefined || deps.hostMessageReconciliationSource !== undefined) {
             withoutSqliteTransformPass(() =>
                 scheduleReconciliation(db, sessionId, host.hostMessageReconciliationSource),
@@ -1403,7 +1411,9 @@ export function createTransform(deps: TransformDeps) {
                     sessionMeta.isSubagent,
                 );
             }
+            if (deps.deletedSessions?.has(sessionId)) return;
             await rustModeTransform.run(sessionId, messages, output, sessionMeta);
+            if (deps.deletedSessions?.has(sessionId)) return;
             // Rust returns before the TypeScript post-pass hook below. Run the
             // host-owned embedding trigger after either implementation publishes.
             withoutSqliteTransformPass(() => deps.maybeAutoEmbedSession?.(sessionId));
@@ -1613,6 +1623,7 @@ export function createTransform(deps: TransformDeps) {
         if (fullFeatureMode && !compactionOff && historianRunnable) {
             const tOwners = performance.now();
             await waitForTagOwners(db, sessionId, passCalibration.proseRatio);
+            if (deps.deletedSessions?.has(sessionId)) return;
             sessionMeta = getOrCreateSessionMeta(db, sessionId);
             logTransformTiming(sessionId, "tagOwners.prepare", tOwners);
         }
@@ -3571,6 +3582,7 @@ export function createTransform(deps: TransformDeps) {
                 deps.onHistoryPublished?.(sid);
             },
         });
+        if (deps.deletedSessions?.has(sessionId)) return;
         pendingCompartmentInjection = compartmentPhase.pendingCompartmentInjection;
         const awaitedCompartmentRun = compartmentPhase.awaitedCompartmentRun;
         const compartmentInProgress = compartmentPhase.compartmentInProgress;
@@ -4222,6 +4234,7 @@ export function createTransform(deps: TransformDeps) {
                 hardSignals: m0HardSignals,
             },
         });
+        if (deps.deletedSessions?.has(sessionId)) return;
         // The pass recorded any strip the mode switch required; later passes
         // replay it from the persisted ledger.
         compactionModeTransitionPending.delete(sessionId);
@@ -5428,6 +5441,9 @@ export function createTransform(deps: TransformDeps) {
         },
         invalidateRustWireState(sessionId: string): void {
             rustModeTransform?.invalidateWireState(sessionId);
+        },
+        forgetLocalRustSession(sessionId: string): void {
+            rustModeTransform?.forgetLocalSession(sessionId);
         },
         async clearRustSession(sessionId: string): Promise<void> {
             clearSessionLogState(sessionId);
