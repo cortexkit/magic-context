@@ -116,6 +116,17 @@ function markCoveredInstructionRowOn<T extends { info: object }>(message: T): T 
     return message;
 }
 
+// The transform's callers hide what they need to know about a message in `info`,
+// such as which parts of a restored answer the host leaves out. A second try must
+// find all of it, including fields added after this copy was written.
+it("a retry copy keeps any hidden field", () => {
+    const message = { info: { id: "a1", role: "assistant" }, parts: [] };
+    Object.defineProperty(message.info, "someHiddenField", { value: [1, 2], enumerable: false });
+    const info = cloneWithHiddenInfo([message])[0]!.info;
+    expect((info as Record<string, unknown>).someHiddenField).toEqual([1, 2]);
+    expect(Object.keys(info)).toEqual(["id", "role"]);
+});
+
 // OpenCode 2 hides a message's creation time this way when time markers are off.
 it("a retry copy keeps a hidden creation time, hidden and as a value of its own", () => {
     const time = { created: 5 };
