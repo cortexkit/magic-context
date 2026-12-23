@@ -7,10 +7,7 @@ import { lstatSync, statSync } from "node:fs";
  *
  * `uid` is for tests; null means a system without user ids, such as Windows.
  */
-export function isOwnFile(
-    path: string,
-    uid: number | null = process.getuid?.() ?? null,
-): boolean {
+export function isOwnFile(path: string, uid: number | null = process.getuid?.() ?? null): boolean {
     try {
         return (uid === null || lstatSync(path).uid === uid) && statSync(path).isFile();
     } catch {
