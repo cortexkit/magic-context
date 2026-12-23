@@ -8,11 +8,11 @@ import {
 } from "../../shared/sqlite";
 import {
     getIndexableContent,
-    getLastIndexedOrdinal,
+    type IndexMark,
     indexSingleMessage,
     MESSAGE_INDEX_MAX_FTS_BYTES,
     type MessageIndexSource,
-    markMessageIndexDirty,
+    markMessageWrite,
     messageIndexSkipKey,
     normalizeSourceVersion,
 } from "./message-index";
@@ -80,15 +80,12 @@ export async function indexMessageInShortChunks(
         const hash = createHash("sha256");
         const oversized = measurements.sourceBytes > MESSAGE_INDEX_MAX_FTS_BYTES;
         measurements.skipped = oversized;
+        let mark: IndexMark | undefined;
         if (oversized) {
             // The durable floor protects a cancelled or interrupted digest job.
-            await transaction(() =>
-                markMessageIndexDirty(
-                    db,
-                    sessionId,
-                    Math.min(message.ordinal, getLastIndexedOrdinal(db, sessionId) + 1),
-                ),
-            );
+            await transaction(() => {
+                mark = markMessageWrite(db, sessionId, message.ordinal);
+            });
             const encoded = Buffer.from(content);
             const progress = db.prepare(
                 "INSERT INTO schema_migrations_meta(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -126,7 +123,7 @@ export async function indexMessageInShortChunks(
         };
         const inserted = await withIndexChunk(coordination, () =>
             withSqliteBackgroundWriter(() =>
-                indexSingleMessage(db, sessionId, message, isCurrent, source),
+                indexSingleMessage(db, sessionId, message, isCurrent, source, mark),
             ),
         );
         return { inserted, measurements };

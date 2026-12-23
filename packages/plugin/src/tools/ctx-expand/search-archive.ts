@@ -1,6 +1,10 @@
 import { withMessageFtsSessionFilter } from "../../features/magic-context/message-fts-session-filter";
 import { getUndoneIndexBoundary } from "../../features/magic-context/message-index";
 import {
+    getMessageIndexEpoch,
+    isMessageIndexSearchable,
+} from "../../features/magic-context/message-index-async";
+import {
     liveTailRangeTouchesUnresolvedCoverage,
     rangeHasHiddenMessages,
 } from "../../features/magic-context/message-visibility";
@@ -47,6 +51,23 @@ export function unresolvedLiveTailRefusal(
         : null;
 }
 
+/**
+ * Read with the archive closed while an undo waits to be recorded, like search: until
+ * then nothing in the store tells undone messages from kept ones. Only this process
+ * knows about the undo, so a worker has to be told. An undo that arrives during the
+ * read makes its result unusable, so it is read again.
+ */
+export async function readWithArchiveState<T>(
+    sessionId: string,
+    read: (closed: boolean) => Promise<T>,
+): Promise<T> {
+    const epoch = getMessageIndexEpoch(sessionId);
+    const result = await read(!isMessageIndexSearchable(sessionId));
+    return getMessageIndexEpoch(sessionId) === epoch
+        ? result
+        : read(!isMessageIndexSearchable(sessionId));
+}
+
 /** Recover indexed text when the host no longer holds the cited messages. */
 export function renderSearchArchive(
     db: ContextDatabase,
@@ -57,6 +78,7 @@ export function renderSearchArchive(
     archiveOnly = false,
     readRawIds = () => readRawSessionMessageIdOrdinalsForRange(sessionId, start, end),
     liveTailAfter?: number,
+    closed = !isMessageIndexSearchable(sessionId),
 ): string | null {
     archiveReadsOnThisThread += 1;
     let rawIds: Map<string, number> | undefined;
@@ -66,6 +88,7 @@ export function renderSearchArchive(
             return liveTailRefusal(start, end, liveTailAfter);
         }
     }
+    if (closed) return null;
     return withMessageFtsSessionFilter(db, sessionId, (sessionFirst) => {
         // Rows above this ordinal were undone and wait for their deletion.
         const through = Math.min(end, getUndoneIndexBoundary(db, sessionId) ?? end);
@@ -168,14 +191,17 @@ export async function renderSearchArchiveOffThread(
         );
     }
     if (!archiveOnly && source) {
-        return readV2ArchiveOffThread(path, source.path, sessionId, {
-            kind: "archive",
-            start,
-            end,
-            tokenBudget,
-            archiveOnly,
-            liveTailAfter,
-        });
+        return readWithArchiveState(sessionId, (closed) =>
+            readV2ArchiveOffThread(path, source.path, sessionId, {
+                kind: "archive",
+                start,
+                end,
+                tokenBudget,
+                archiveOnly,
+                liveTailAfter,
+                closed,
+            }),
+        );
     }
     if (!archiveOnly && provider && !rawIds) {
         throw new Error(
@@ -186,21 +212,24 @@ export async function renderSearchArchiveOffThread(
         !archiveOnly && !provider && openCodeDbExists()
             ? withReadOnlySessionDb(getSqliteDatabasePath)
             : null;
-    const result = await runSessionWarmupWorker(
-        {
-            path,
-            sessionId,
-            searchArchive: {
-                start,
-                end,
-                tokenBudget,
-                archiveOnly,
-                rawPath,
-                rawIds: rawIds ? [...rawIds] : undefined,
-                liveTailAfter,
+    const result = await readWithArchiveState(sessionId, (closed) =>
+        runSessionWarmupWorker(
+            {
+                path,
+                sessionId,
+                searchArchive: {
+                    start,
+                    end,
+                    tokenBudget,
+                    archiveOnly,
+                    rawPath,
+                    rawIds: rawIds ? [...rawIds] : undefined,
+                    liveTailAfter,
+                    closed,
+                },
             },
-        },
-        {},
+            {},
+        ),
     );
     if ("searchArchive" in result) return result.searchArchive;
     // Falling back to a synchronous scan on worker failure recreates the stall.

@@ -1,4 +1,4 @@
-import type { RawMessage } from "../../hooks/magic-context/read-session-raw";
+import type { RawMessageParts } from "../../hooks/magic-context/read-session-raw";
 import type { Database } from "../../shared/sqlite";
 import { logSlowWriteTransaction } from "../../shared/write-transaction-timing";
 import { clearCompressionDepthRange } from "./compression-depth-storage";
@@ -37,6 +37,17 @@ export function getHighestIndexedOrdinal(db: Database, sessionId: string): numbe
     return row.ordinal ?? 0;
 }
 
+/** The id of the indexed message at a position. */
+export function indexedIdAt(db: Database, sessionId: string, ordinal: number): string | undefined {
+    const row = db
+        .prepare(
+            `SELECT message_id AS id FROM message_history_source
+             WHERE session_id = ? AND message_ordinal = ? AND message_id != '' LIMIT 1`,
+        )
+        .get(sessionId, ordinal) as { id: string } | null | undefined;
+    return row?.id;
+}
+
 /** What the index stored about a message, or nothing when it was never indexed. */
 export function indexedMessage(db: Database, sessionId: string, messageId: string) {
     return db
@@ -48,41 +59,52 @@ export function indexedMessage(db: Database, sessionId: string, messageId: strin
 }
 
 /**
- * The last ordinal up to which the index and the host hold the same messages, or
- * 0 when no common message is found.
+ * The last indexed ordinal up to which the index and the host hold the same
+ * messages, or 0 when no common message is found.
  *
  * Host histories only ever grow at the end or lose messages, and a Pi branch is
  * a chain of parents. An equal id at one position therefore proves every
  * position before it, so the search asks for single positions: backwards from the
  * end in doubling steps, then by halving the last step.
+ *
+ * `isHostMessageAt` answers undefined for a position the host counts but can no
+ * longer read: a Pi branch loses its first messages that way. That is no difference.
+ * Such a position lies in front of everything the host still has, so its row stays,
+ * and the search goes on behind it. A position without an indexed message says
+ * nothing either; the nearest message before it answers for it.
  */
 export function findKeptOrdinal(
     db: Database,
     sessionId: string,
     hostCount: number,
-    isHostMessageAt: (messageId: string, ordinal: number) => boolean,
+    isHostMessageAt: (messageId: string, ordinal: number) => boolean | undefined,
 ): number {
-    const indexedId = db.prepare(
-        `SELECT message_id AS id FROM message_history_source
-         WHERE session_id = ? AND message_ordinal = ? LIMIT 1`,
+    const nearestIndexed = db.prepare(
+        `SELECT message_ordinal AS ordinal, message_id AS id FROM message_history_source
+         WHERE session_id = ? AND message_ordinal BETWEEN 1 AND ? AND message_id != ''
+         ORDER BY message_ordinal DESC LIMIT 1`,
     );
-    const matches = (ordinal: number) => {
-        const row = indexedId.get(sessionId, ordinal) as { id: string } | null | undefined;
-        // Pi fills positions its branch no longer reaches with an empty id.
-        return row?.id ? isHostMessageAt(row.id, ordinal) : false;
+    let kept = 0;
+    // No difference is known up to `low`; the message at `high` is different.
+    let low = 0;
+    let high = Math.min(hostCount, getHighestIndexedOrdinal(db, sessionId)) + 1;
+    const ask = (position: number) => {
+        const row = nearestIndexed.get(sessionId, position) as
+            | { ordinal: number; id: string }
+            | null
+            | undefined;
+        if (row && row.ordinal > low) {
+            if (isHostMessageAt(row.id, row.ordinal) === false) {
+                high = row.ordinal;
+                return;
+            }
+            kept = row.ordinal;
+        }
+        low = position;
     };
-    let candidate = Math.min(hostCount, getHighestIndexedOrdinal(db, sessionId));
-    let different = candidate + 1;
-    for (let step = 1; candidate > 0 && !matches(candidate); step *= 2) {
-        different = candidate;
-        candidate = Math.max(0, candidate - step);
-    }
-    while (different - candidate > 1) {
-        const middle = candidate + Math.floor((different - candidate) / 2);
-        if (matches(middle)) candidate = middle;
-        else different = middle;
-    }
-    return candidate;
+    for (let step = 1; low === 0 && high > 1; step *= 2) ask(Math.max(1, high - step));
+    while (high - low > 1) ask(low + Math.floor((high - low) / 2));
+    return kept;
 }
 
 /**
@@ -90,10 +112,14 @@ export function findKeptOrdinal(
  * message can lose a part of its text in an undo while it keeps its id: Pi folds
  * neighbouring tool results into one message, and a branch can start inside it.
  */
-export function isKeptTextCurrent(db: Database, sessionId: string, message: RawMessage): boolean {
+export function isKeptTextCurrent(
+    db: Database,
+    sessionId: string,
+    message: RawMessageParts,
+): boolean {
     return (
         indexedMessage(db, sessionId, message.id)?.contentHash ===
-        toMessageIndexSource(message).contentHash
+        toMessageIndexSource({ ...message, ordinal: 0 }).contentHash
     );
 }
 
@@ -113,7 +139,7 @@ export function markMessagesUndone(db: Database, sessionId: string, kept: number
              SET last_indexed_ordinal = MIN(last_indexed_ordinal, ?),
                  dirty_floor_ordinal = CASE WHEN dirty_floor_ordinal BETWEEN 1 AND ?
                      THEN dirty_floor_ordinal ELSE ? END,
-                 updated_at = ?
+                 updated_at = MAX(updated_at + 1, ?)
              WHERE session_id = ?`,
         ).run(boundary, boundary, boundary + 1, Date.now(), sessionId);
     }).immediate();
@@ -223,6 +249,12 @@ function removeUnmappedRows(
         if (row.sessionId !== sessionId || Number(row.ordinal) <= progress.boundary) continue;
         bytes += ftsRowBytes(db, row.ftsRowid);
         db.prepare("DELETE FROM message_history_fts WHERE rowid = ?").run(row.ftsRowid);
+        // Rows written since the map exists have an entry already. It must not outlive
+        // the row: SQLite gives the rowid to the next message, also of another chat.
+        db.prepare(
+            `DELETE FROM message_fts_rowid_map
+             WHERE session_id = ? AND message_ordinal = ? AND fts_rowid = ?`,
+        ).run(sessionId, Number(row.ordinal), row.ftsRowid);
         if (bytes >= MAX_STEP_BYTES) return false;
     }
     return rows.length < MAX_STEP_ROWS;

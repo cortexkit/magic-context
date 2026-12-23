@@ -69,6 +69,8 @@ export interface RawOrdinalWarmupInput {
         rawPath: string | null;
         rawIds?: Array<[string, number]>;
         liveTailAfter?: number;
+        /** The caller's index waits for the record of an undo, so no archived text may be shown. */
+        closed: boolean;
     };
 }
 

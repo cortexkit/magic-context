@@ -8,15 +8,16 @@ import {
 import { rawMessagePage } from "../../v2/hooks/store";
 import { V2StoreReader, V2StoreReaderPool } from "../../v2/store-reader";
 import {
-    getDirtyIndexFloor,
     getMessageIndexReconciliationStartOrdinal,
     getReplacedTextBytes,
     indexBoundedMessagePage,
     MESSAGE_INDEX_MAX_FTS_BYTES,
     MessageIndexPageTooLarge,
     type MessageIndexSource,
+    readIndexFloor,
     toMessageIndexSource,
 } from "./message-index";
+import { type SweepStep, sweepSearchTexts } from "./message-index-sweep";
 import { removeUndoneRows, type UndoneRemovalProgress } from "./message-index-undo";
 
 const MAX_RAW_BYTES = 8 * 1024 * 1024;
@@ -85,6 +86,45 @@ export function removeUndoneFtsRows(
     });
 }
 
+export interface SweepPageInput {
+    hostPath: string;
+    sessionId: string;
+    cancelled: SharedArrayBuffer;
+    indexCoordination: SharedArrayBuffer;
+    indexOwner: number;
+}
+
+export type SweepPageResult = ({ kind: "swept" } & SweepStep) | { kind: "cancelled" | "busy" };
+
+/** Compare one page of stored search texts; see `message-index-sweep.ts`. */
+export async function sweepFtsPage(
+    db: Database,
+    input: SweepPageInput,
+    readers?: V2StoreReaderPool,
+): Promise<SweepPageResult> {
+    const cancellation = new Int32Array(input.cancelled);
+    const host = new V2StoreReader(input.hostPath, readers);
+    try {
+        return await withIndexChunk(input, (): SweepPageResult => {
+            if (Atomics.load(cancellation, 0) !== 0) return { kind: "cancelled" };
+            try {
+                const step = withSqliteBackgroundWriter(() =>
+                    sweepSearchTexts(db, input.sessionId, (messageId) => {
+                        const row = host.messageById(input.sessionId, messageId);
+                        return row ? rawMessagePage([row], 0)[0] : null;
+                    }),
+                );
+                return { kind: "swept", ...step };
+            } catch (error) {
+                if (isTransientSqliteError(error)) return { kind: "busy" };
+                throw error;
+            }
+        });
+    } finally {
+        host.close();
+    }
+}
+
 export interface ReconcilePageObserver {
     projected?(current: () => boolean): Promise<void> | void;
     admitting?(): void;
@@ -103,8 +143,8 @@ export async function reconcileFtsPage(
     const host = new V2StoreReader(input.hostPath, readers);
     try {
         const sources: MessageIndexSource[] = [];
-        const dirtyFloor = getDirtyIndexFloor(db, input.sessionId);
-        const dirty = dirtyFloor !== null;
+        const floor = readIndexFloor(db, input.sessionId);
+        const dirty = floor.floor !== null;
         let bytes = 0;
         let rawRemaining = MAX_RAW_BYTES;
         let end = input.cursor;
@@ -176,7 +216,7 @@ export async function reconcileFtsPage(
                     indexBoundedMessagePage(db, input.sessionId, sources, pageEnd, {
                         current,
                         start: input.cursor,
-                        dirtyFloor,
+                        floor,
                         maxBytes: MAX_BATCH_BYTES,
                         onBytes: (size) => {
                             writtenBytes = size;

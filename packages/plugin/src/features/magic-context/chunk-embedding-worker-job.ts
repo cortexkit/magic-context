@@ -20,6 +20,7 @@ import {
 import type {
     ReconcilePageInput,
     ReconcilePageObserver,
+    SweepPageInput,
     UndoneRemovalInput,
 } from "./message-index-reconcile-worker";
 import { recordSessionProjectIdentity } from "./session-project-storage";
@@ -35,7 +36,8 @@ export interface WriterJob {
 type WriterRequest =
     | ChunkEmbeddingWorkerRequest
     | { kind: "reconcile"; input: ReconcilePageInput }
-    | { kind: "remove-undone"; input: UndoneRemovalInput };
+    | { kind: "remove-undone"; input: UndoneRemovalInput }
+    | { kind: "sweep"; input: SweepPageInput };
 
 export function runChunkEmbeddingWriter(
     workerData: WriterJob,
@@ -104,6 +106,15 @@ export function runChunkEmbeddingWriter(
                     value = await removeUndoneFtsRows(db, input.input);
                     break;
                 }
+                case "sweep": {
+                    activeReconcile = new Int32Array(input.input.cancelled);
+                    const { createReconciliationReaderPool, sweepFtsPage } = await import(
+                        "./message-index-reconcile-worker"
+                    );
+                    readers ??= createReconciliationReaderPool();
+                    value = await sweepFtsPage(db, input.input, readers);
+                    break;
+                }
                 case "replace":
                     replaceCompartmentChunkEmbeddings(db, input.rows, input.sourceKey);
                     break;
@@ -150,7 +161,11 @@ export function runChunkEmbeddingWriter(
         } catch (error) {
             port.postMessage({ error: error instanceof Error ? error.message : String(error) });
         } finally {
-            if (input.kind === "reconcile" || input.kind === "remove-undone") {
+            if (
+                input.kind === "reconcile" ||
+                input.kind === "remove-undone" ||
+                input.kind === "sweep"
+            ) {
                 activeReconcile = undefined;
                 if (closing) close();
             }

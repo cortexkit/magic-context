@@ -22,6 +22,7 @@ interface BackfillFtsRow {
     ftsRowid?: number;
     sessionId?: string;
     messageOrdinal?: number | string;
+    messageId?: string;
 }
 
 export interface MessageFtsRowidMapBackfillProgress {
@@ -93,6 +94,39 @@ export function recordMessageFtsRowid(
     getUpsertMapStatement(db).run(sessionId, messageOrdinal, numericRowid, normalizedTime);
 }
 
+/**
+ * Map one row that the backfill found. A message can have two rows: older versions
+ * added a second one when they wrote a message again that had no recorded source. Only
+ * one of them can be mapped, and nothing would ever delete the other, so it goes here.
+ * The row with the higher rowid was written later and has the newer text.
+ */
+function mapFoundRow(
+    db: Database,
+    sessionId: string,
+    ordinal: number,
+    messageId: string | undefined,
+    ftsRowid: number,
+): void {
+    const mapped = db
+        .prepare(
+            `SELECT fts.rowid AS ftsRowid FROM message_fts_rowid_map AS map
+             CROSS JOIN message_history_fts AS fts ON fts.rowid = map.fts_rowid
+             WHERE map.session_id = ? AND map.message_ordinal = ? AND fts.session_id = ?
+               AND fts.message_id = ?`,
+        )
+        .get(sessionId, ordinal, sessionId, messageId ?? null) as
+        | { ftsRowid: number }
+        | null
+        | undefined;
+    if (mapped && mapped.ftsRowid !== ftsRowid) {
+        db.prepare("DELETE FROM message_history_fts WHERE rowid = ?").run(
+            Math.min(mapped.ftsRowid, ftsRowid),
+        );
+        if (mapped.ftsRowid > ftsRowid) return;
+    }
+    recordMessageFtsRowid(db, sessionId, ordinal, ftsRowid);
+}
+
 /** Fill a missing indexed timestamp without changing the FTS row identity. */
 export function recordIndexedMessageTime(
     db: Database,
@@ -152,7 +186,8 @@ export function backfillMessageFtsRowidMapBatch(
         // could recycle a rowid between discovery and recording its owner.
         const rows = db
             .prepare(`SELECT rowid AS ftsRowid,
-            session_id AS sessionId, message_ordinal AS messageOrdinal
+            session_id AS sessionId, message_ordinal AS messageOrdinal,
+            message_id AS messageId
             FROM message_history_fts WHERE rowid > ? ORDER BY rowid ASC LIMIT ?`)
             .all(state.watermarkRowid, boundedBatchSize) as BackfillFtsRow[];
         let watermarkRowid = state.watermarkRowid;
@@ -169,7 +204,7 @@ export function backfillMessageFtsRowidMapBatch(
                 Number.isSafeInteger(ftsRowid) &&
                 ftsRowid > 0
             ) {
-                recordMessageFtsRowid(db, row.sessionId, messageOrdinal, ftsRowid);
+                mapFoundRow(db, row.sessionId, messageOrdinal, row.messageId, ftsRowid);
             }
         }
 

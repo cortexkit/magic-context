@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, expect, it, jest } from "bun:test";
+import { indexMessagesAfterOrdinal } from "@magic-context/core/features/magic-context/message-index";
 import {
 	__resetMessageIndexAsyncForTests,
 	isSessionReconciled,
+	scheduleReconciliation,
 } from "@magic-context/core/features/magic-context/message-index-async";
 import { searchMessageHistory } from "@magic-context/core/features/magic-context/search";
 import {
@@ -13,6 +15,8 @@ import {
 	registerPiContextHandler,
 } from "./context-handler";
 import { schedulePiAssistantIndexOnMessageEnd } from "./message-end-index-pi";
+import { createPiIndexSource } from "./message-index-source-pi";
+import { convertEntriesToRawMessages } from "./read-session-pi";
 import {
 	assistantMessage,
 	createFakePi,
@@ -78,6 +82,52 @@ it("keeps the last answer when the first index run comes after the turn", async 
 		await advance(BOOT_QUIET_MS);
 		expect(isSessionReconciled(sessionId)).toBe(true);
 		expect(found()).toEqual(["answer"]);
+	} finally {
+		db.close();
+	}
+});
+
+it("an older view of the branch removes nothing, and a later run compares again", async () => {
+	const db = createTestDb();
+	try {
+		const branch = [
+			userMessage("first question", 1),
+			assistantMessage("quartzanswer", 2),
+			userMessage("undone question", 3),
+		].map((message, index) => ({ type: "message", id: `e-${index}`, message }));
+		indexMessagesAfterOrdinal(
+			db,
+			sessionId,
+			convertEntriesToRawMessages(branch),
+			0,
+		);
+		const ids = () =>
+			(
+				db
+					.prepare(
+						"SELECT message_id AS id FROM message_history_fts WHERE session_id = ? ORDER BY rowid",
+					)
+					.all(sessionId) as Array<{ id: string }>
+			).map((row) => row.id);
+
+		// The user switched to another session, and only the first pass's view is left.
+		let present: unknown[] | undefined;
+		const schedule = () =>
+			scheduleReconciliation(
+				db,
+				sessionId,
+				createPiIndexSource(db, sessionId, () => present, branch.slice(0, 1)),
+			);
+		schedule();
+		await advance(0);
+		expect(ids()).toEqual(["e-0", "e-1", "e-2"]);
+
+		// Back in the session, whose last message is gone.
+		clearContextHandlerSession(sessionId);
+		present = branch.slice(0, 2);
+		schedule();
+		await advance(0);
+		expect(ids()).toEqual(["e-0", "e-1"]);
 	} finally {
 		db.close();
 	}

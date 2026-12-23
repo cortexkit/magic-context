@@ -11,6 +11,8 @@ import { isSynapseEmbeddingTruncated } from "./memory/embedding-synapse";
 import type {
     ReconcilePageInput,
     ReconcilePageResult,
+    SweepPageInput,
+    SweepPageResult,
     UndoneRemovalInput,
     UndoneRemovalResult,
 } from "./message-index-reconcile-worker";
@@ -111,7 +113,8 @@ export function createChunkEmbeddingWriter(
         message:
             | ChunkEmbeddingWorkerRequest
             | { kind: "reconcile"; input: ReconcilePageInput }
-            | { kind: "remove-undone"; input: UndoneRemovalInput },
+            | { kind: "remove-undone"; input: UndoneRemovalInput }
+            | { kind: "sweep"; input: SweepPageInput },
     ): Promise<T> => {
         const result = queue.then(() => {
             if (failure) throw failure;
@@ -144,6 +147,7 @@ export function createChunkEmbeddingWriter(
             request<ReconcilePageResult>({ kind: "reconcile", input }),
         removeUndone: (input: UndoneRemovalInput) =>
             request<UndoneRemovalResult>({ kind: "remove-undone", input }),
+        sweep: (input: SweepPageInput) => request<SweepPageResult>({ kind: "sweep", input }),
         async replace(
             rows: SaveCompartmentChunkEmbeddingInput[],
             sourceKey: string,

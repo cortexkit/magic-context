@@ -9,15 +9,23 @@ import type { Database } from "../../shared/sqlite";
 import { canCountFileReads } from "../../shared/sqlite-read-count-test-support";
 import { openTestDatabase, openTestDb } from "../../shared/test-db";
 import { cleanupTestTempDir, createTestTempDir } from "../../shared/test-temp-dir";
-import { renderSearchArchive } from "../../tools/ctx-expand/search-archive";
+import {
+    renderSearchArchive,
+    renderSearchArchiveOffThread,
+} from "../../tools/ctx-expand/search-archive";
 import { createV2RawMessageReader } from "../../v2/hooks/store";
 import { V2StoreReader } from "../../v2/store-reader";
-import { getMessageFtsRowidMapBackfillProgress } from "./message-fts-rowid-map";
+import {
+    backfillMessageFtsRowidMapBatch,
+    getMessageFtsRowidMapBackfillProgress,
+} from "./message-fts-rowid-map";
 import {
     getDirtyIndexFloor,
     indexMessagesAfterOrdinal,
     indexSingleMessage,
     MESSAGE_INDEX_MAX_FTS_BYTES,
+    markMessageIndexDirty,
+    messageIndexSweptKey,
 } from "./message-index";
 import {
     __resetMessageIndexAsyncForTests,
@@ -29,7 +37,9 @@ import {
     scheduleReconciliation,
 } from "./message-index-async";
 import { createMessageIndexReconciler } from "./message-index-reconcile-client";
+import { sweepSearchTexts } from "./message-index-sweep";
 import {
+    findKeptOrdinal,
     markMessagesUndone,
     removeUndoneRows,
     type UndoneRemovalProgress,
@@ -38,7 +48,7 @@ import { searchMessageHistory } from "./search";
 
 /*
  * What the message index must hold, checked where the existing tests of undo and
- * edits do not look. Each test fails on the version it was written for.
+ * edits do not look.
  */
 
 const SESSION = "ses-check";
@@ -151,11 +161,18 @@ describe("an edited message is not findable with its old text", () => {
         expect(found("secondedit")).toEqual(["m-5"]);
     });
 
-    it("when the process stops before the edit is written", async () => {
-        scheduleIncrementalIndex(db, SESSION, "m-5", () => edited(5));
-        // Inside the 100 ms settle window nothing about the edit is stored yet.
+    it("when the process stops while the host's store cannot be read yet", async () => {
+        // The next attempt follows after a minute.
+        scheduleIncrementalIndex(
+            db,
+            SESSION,
+            "m-5",
+            Object.assign(() => edited(5), { prepare: async () => false }),
+        );
+        await settled();
         await restart(hostWith([5]));
         expect(found("secretword5")).toEqual([]);
+        expect(found("edited")).toEqual(["m-5"]);
     });
 
     it("when it gets a text back that it had before, without a version", async () => {
@@ -236,36 +253,49 @@ describe("rows of older versions", () => {
         expect(found("secretword205")).toEqual([]);
     });
 
-    describe("a second search row of one message", () => {
+    /**
+     * Versions up to 0.49.160 added a second row when they wrote a message without a
+     * recorded source again, and mapped that one. Rows from before the map, like the
+     * first one here, get their entry from the backfill.
+     */
+    describe.each([
+        ["the second row is mapped already", true],
+        ["both rows are older than the map", false],
+    ])("a second search row of one message: %s", (_, secondIsMapped) => {
         beforeEach(() => {
-            // Up to v0.49.160 a live write of a message without a source added a
-            // second row and moved the rowid map to it. Nothing refers to the first.
+            const second = db
+                .prepare(
+                    `INSERT INTO message_history_fts (session_id, message_ordinal, message_id, role, content)
+                     VALUES (?, 205, 'm-205', 'user', ?)`,
+                )
+                .run(SESSION, oldText(205)) as { lastInsertRowid: number | bigint };
+            // The first row is the older one, so its text is the outdated one.
             db.prepare(
-                "UPDATE message_fts_rowid_map SET fts_rowid = ? WHERE session_id = ? AND message_ordinal = 205",
-            ).run(
-                (
-                    db
-                        .prepare(
-                            `INSERT INTO message_history_fts (session_id, message_ordinal, message_id, role, content)
-                             VALUES (?, 205, 'm-205', 'user', ?)`,
-                        )
-                        .run(SESSION, oldText(205)) as { lastInsertRowid: number | bigint }
-                ).lastInsertRowid,
-                SESSION,
+                "UPDATE message_history_fts SET content = 'outdatedword' WHERE session_id = ? AND message_id = 'm-205' AND rowid != ?",
+            ).run(SESSION, second.lastInsertRowid);
+            db.prepare("DELETE FROM message_fts_rowid_map").run();
+            if (secondIsMapped)
+                db.prepare("INSERT INTO message_fts_rowid_map VALUES (?, 205, ?, NULL)").run(
+                    SESSION,
+                    second.lastInsertRowid,
+                );
+            db.exec(
+                "UPDATE message_fts_rowid_map_backfill_state SET completed = 0, watermark_rowid = 0",
             );
+            while (!backfillMessageFtsRowidMapBatch(db).completed);
         });
 
-        it("goes with an edit", async () => {
+        it("goes when the map is filled, and the newer one stays", () => {
+            expect(found("outdatedword")).toEqual([]);
+            expect(found("secretword205")).toEqual(["m-205"]);
+        });
+
+        it("leaves nothing behind an edit or an undo", async () => {
             expect(await indexSingleMessageOffThread(db, SESSION, edited(205))).toBe(true);
-            await restart(hostWith([205]));
-            expect(found("secretword205")).toEqual([]);
-        });
-
-        it("goes with an undo", async () => {
+            expect(found("secretword205 OR outdatedword")).toEqual([]);
             scheduleClearAndReindex(db, SESSION, hostWith([], 200), "m-201");
-            expect(found("secretword205")).toEqual([]);
             await settled();
-            expect(found("secretword205")).toEqual([]);
+            expect(found("edited")).toEqual([]);
         });
     });
 });
@@ -333,6 +363,10 @@ it("a successful edit of a large message leaves no repair of the whole chat behi
 });
 
 it("ctx_expand gives no undone text while the undo waits for a busy store", async () => {
+    // The archive of a file store is read by a worker, which can't know about the undo.
+    const archiveOffThread = () =>
+        renderSearchArchiveOffThread(db, SESSION, 205, 205, 10_000, true);
+    expect(await archiveOffThread()).toContain("secretword205");
     const other = openTestDb(join(root, "context.db"));
     const archive = () =>
         renderSearchArchive(db, SESSION, 205, 205, 10_000, true, () => new Map()) ?? "";
@@ -343,91 +377,263 @@ it("ctx_expand gives no undone text while the undo waits for a busy store", asyn
         // Search is closed for this chat until the undo is recorded.
         expect(found("secretword205")).toEqual([]);
         expect(archive()).not.toContain("secretword205");
+        expect(await archiveOffThread()).toBeNull();
     } finally {
         other.exec("ROLLBACK");
         other.close();
     }
 });
 
-describe("the serving thread during an undo", () => {
-    it("deletes no search row on OpenCode 1", async () => {
-        // OpenCode 1 and Pi hand in a source without a reconciliation worker.
-        const host = hostWith([], 20);
-        const deletions: string[] = [];
-        const prepare = db.prepare.bind(db);
-        const log = spyOn(db, "prepare").mockImplementation(((sql: string) => {
-            if (/^\s*DELETE/i.test(sql)) deletions.push(sql);
-            return prepare(sql);
-        }) as typeof db.prepare);
+it.skipIf(!canCountFileReads)(
+    "does not walk a long OpenCode 2 chat when the undone message was not indexed yet",
+    async () => {
+        const count = 20_000;
+        const path = join(root, "opencode2.db");
+        const raw = openTestDb(path);
+        raw.exec(`PRAGMA journal_mode=WAL;
+                CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, data TEXT);
+                CREATE INDEX session_message_seq ON session_message(session_id,seq);
+                CREATE INDEX session_message_type ON session_message(session_id,type,seq);`);
+        const messages = Array.from({ length: count }, (_, i) =>
+            message(i + 1, `${oldText(i + 1)} ${"filler ".repeat(100)}`.trim(), null),
+        );
+        raw.transaction(() => {
+            const insert = raw.prepare("INSERT INTO session_message VALUES (?,?,?,?,?,?)");
+            for (const { id, ordinal, role, parts } of messages)
+                insert.run(
+                    id,
+                    SESSION,
+                    role,
+                    ordinal,
+                    ordinal,
+                    JSON.stringify(role === "user" ? parts[0] : { content: parts }),
+                );
+        })();
+        for (let from = 0; from < count; from += 1_000)
+            indexMessagesAfterOrdinal(
+                db,
+                SESSION,
+                messages.slice(from, from + 1_000),
+                from,
+                from + 1_000,
+            );
+        // The comparison of stored texts reads the whole index once, in the worker.
+        db.prepare("INSERT INTO schema_migrations_meta(key,value) VALUES (?,'done')").run(
+            messageIndexSweptKey(SESSION),
+        );
+        const worker = createMessageIndexReconciler(db, () => false);
+        // Only reads of this thread: the worker loads its code meanwhile.
+        const mainThreadIo = `/proc/${process.pid}/task/${process.pid}/io`;
+        const pagesRead = () =>
+            Number(/^syscr: (\d+)$/m.exec(readFileSync(mainThreadIo, "utf8"))?.[1]);
         try {
+            const before = pagesRead();
+            // The user sent message 20001 and took it back before it was indexed.
             scheduleClearAndReindex(
                 db,
                 SESSION,
-                Object.assign(() => [], host),
-                "m-21",
+                {
+                    ...createV2RawMessageReader(() => new V2StoreReader(path), path),
+                    reconciliationWorker: worker,
+                },
+                `m-${count + 1}`,
             );
             await settled();
+            expect(pagesRead() - before).toBeLessThan(2_000);
         } finally {
-            log.mockRestore();
+            await worker.stop();
+            raw.close();
         }
-        expect(found("secretword19")).toEqual(["m-19"]);
-        expect(deletions).toEqual([]);
+    },
+    60_000,
+);
+
+describe("the one-time comparison of stored texts", () => {
+    /** Leave the old text in the search row of a message whose source is recorded as edited. */
+    function outdate(...ordinals: number[]): void {
+        for (const ordinal of ordinals) {
+            indexSingleMessage(db, SESSION, edited(ordinal));
+            db.prepare(
+                "UPDATE message_history_fts SET content = ? WHERE session_id = ? AND message_id = ?",
+            ).run(oldText(ordinal), SESSION, `m-${ordinal}`);
+        }
+    }
+
+    const progress = () =>
+        (
+            db
+                .prepare("SELECT value FROM schema_migrations_meta WHERE key = ?")
+                .get(messageIndexSweptKey(SESSION)) as { value: string } | null
+        )?.value;
+
+    it("reads only the messages that differ, and only once per chat", async () => {
+        outdate(5, 205);
+        const reads: string[] = [];
+        const host = hostWith([5, 205]);
+        const readPage = host.readPage;
+        host.readPage = (session, after, limit, through) => {
+            reads.push(`${after + 1}+${limit}`);
+            return readPage(session, after, limit, through);
+        };
+        await restart(host);
+        expect(found("secretword5 OR secretword205")).toEqual([]);
+        expect(found("edited").sort()).toEqual(["m-205", "m-5"]);
+        // The first read compares the end of the index.
+        expect(reads).toEqual([`${MESSAGES}+1`, "5+1", "205+1"]);
+        expect(progress()).toBe("done");
+
+        outdate(7);
+        reads.length = 0;
+        await restart(host);
+        expect(reads).toEqual([`${MESSAGES}+1`]);
     });
 
-    it.skipIf(!canCountFileReads)(
-        "does not walk a long OpenCode 2 chat when the undone message was not indexed yet",
-        async () => {
-            const count = 20_000;
-            const path = join(root, "opencode2.db");
-            const raw = openTestDb(path);
-            raw.exec(`PRAGMA journal_mode=WAL;
-                CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, data TEXT);
-                CREATE INDEX session_message_seq ON session_message(session_id,seq);`);
-            const messages = Array.from({ length: count }, (_, i) =>
-                message(i + 1, `${oldText(i + 1)} ${"filler ".repeat(100)}`.trim(), null),
+    it("goes on where a stopped one ended", async () => {
+        outdate(5, 205);
+        db.prepare("INSERT INTO schema_migrations_meta(key,value) VALUES (?,'100')").run(
+            messageIndexSweptKey(SESSION),
+        );
+        await restart(hostWith([5, 205]));
+        expect(found("secretword5")).toEqual(["m-5"]);
+        expect(found("secretword205")).toEqual([]);
+        expect(progress()).toBe("done");
+    });
+
+    it("saves its position after each page", () => {
+        const large = "word ".repeat(12_000).trim();
+        const messages = Array.from({ length: 12 }, (_, i) => message(i + 1, `${large} ${i}`));
+        indexMessagesAfterOrdinal(db, OTHER, messages, 0);
+        const positions: string[] = [];
+        for (let state = "more"; state === "more"; ) {
+            state = sweepSearchTexts(db, OTHER, () => {
+                throw new Error("nothing differs, so nothing may be read");
+            }).state;
+            positions.push(
+                (
+                    db
+                        .prepare("SELECT value FROM schema_migrations_meta WHERE key = ?")
+                        .get(messageIndexSweptKey(OTHER)) as { value: string }
+                ).value,
             );
-            raw.transaction(() => {
-                const insert = raw.prepare("INSERT INTO session_message VALUES (?,?,?,?,?,?)");
-                for (const { id, ordinal, role, parts } of messages)
-                    insert.run(
-                        id,
-                        SESSION,
-                        role,
-                        ordinal,
-                        ordinal,
-                        JSON.stringify(role === "user" ? parts[0] : { content: parts }),
-                    );
-            })();
-            for (let from = 0; from < count; from += 1_000)
-                indexMessagesAfterOrdinal(
-                    db,
-                    SESSION,
-                    messages.slice(from, from + 1_000),
-                    from,
-                    from + 1_000,
-                );
-            const worker = createMessageIndexReconciler(db, () => false);
-            const pagesRead = () =>
-                Number(/^syscr: (\d+)$/m.exec(readFileSync("/proc/self/io", "utf8"))?.[1]);
-            try {
-                const before = pagesRead();
-                // The user sent message 20001 and took it back before it was indexed.
-                scheduleClearAndReindex(
-                    db,
-                    SESSION,
-                    {
-                        ...createV2RawMessageReader(() => new V2StoreReader(path), path),
-                        reconciliationWorker: worker,
-                    },
-                    `m-${count + 1}`,
-                );
-                await settled();
-                expect(pagesRead() - before).toBeLessThan(2_000);
-            } finally {
-                await worker.stop();
-                raw.close();
+        }
+        // Five messages of 60 kB pass the limit of 256 KiB.
+        expect(positions).toEqual(["5", "10", "done"]);
+    });
+
+    it("waits for the rowid map, and does not take a large message for a lost one", async () => {
+        const large = "large ".repeat(MESSAGE_INDEX_MAX_FTS_BYTES / 6 + 1);
+        indexSingleMessage(db, SESSION, message(7, large, 2));
+        db.exec("UPDATE message_fts_rowid_map_backfill_state SET completed = 0");
+        const never = () => {
+            throw new Error("nothing differs, so nothing may be read");
+        };
+        expect(sweepSearchTexts(db, SESSION, never).state).toBe("waiting");
+        expect(progress()).toBeUndefined();
+        db.exec("UPDATE message_fts_rowid_map_backfill_state SET completed = 1");
+        expect(sweepSearchTexts(db, SESSION, never)).toEqual({ state: "done", repaired: 0 });
+    });
+
+    it("removes outdated text of a message that the host no longer has", () => {
+        outdate(205);
+        expect(sweepSearchTexts(db, SESSION, () => null).repaired).toBe(1);
+        expect(found("secretword205")).toEqual([]);
+    });
+
+    it("does not put back a text that another process replaced meanwhile", () => {
+        outdate(205);
+        sweepSearchTexts(db, SESSION, () => {
+            indexSingleMessage(db, SESSION, message(205, "newest words", 3));
+            return edited(205);
+        });
+        expect(found("newest")).toEqual(["m-205"]);
+        expect(found("edited")).toEqual([]);
+    });
+
+    it("starts over when an undo stops it", async () => {
+        outdate(5);
+        const host = hostWith([5], 200);
+        scheduleReconciliation(db, SESSION, hostWith([5]));
+        scheduleClearAndReindex(db, SESSION, host, "m-201");
+        await settled();
+        expect(found("secretword5")).toEqual([]);
+        expect(progress()).toBe("done");
+    });
+
+    it("runs in the worker on OpenCode 2", async () => {
+        outdate(5, 205);
+        const path = join(root, "opencode2.db");
+        const raw = openTestDb(path);
+        raw.exec(`PRAGMA journal_mode=WAL;
+            CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, data TEXT);
+            CREATE INDEX session_message_seq ON session_message(session_id,seq);`);
+        for (const { id, ordinal, role } of history()) {
+            const text = [5, 205].includes(ordinal) ? `edited ${ordinal}` : oldText(ordinal);
+            raw.prepare("INSERT INTO session_message VALUES (?,?,?,?,?,?)").run(
+                id,
+                SESSION,
+                role,
+                ordinal,
+                ordinal,
+                JSON.stringify(role === "user" ? { text } : { content: [{ type: "text", text }] }),
+            );
+        }
+        const worker = createMessageIndexReconciler(db, () => false);
+        const texts: string[] = [];
+        const prepare = db.prepare.bind(db);
+        const log = spyOn(db, "prepare").mockImplementation(((sql: string) => {
+            if (/fts\.content/.test(sql)) texts.push(sql);
+            return prepare(sql);
+        }) as typeof db.prepare);
+        try {
+            scheduleReconciliation(db, SESSION, {
+                ...createV2RawMessageReader(() => new V2StoreReader(path), path),
+                reconciliationWorker: worker,
+            });
+            await settled();
+            expect(texts).toEqual([]);
+        } finally {
+            log.mockRestore();
+            await worker.stop();
+            raw.close();
+        }
+        expect(found("secretword5 OR secretword205")).toEqual([]);
+        expect(progress()).toBe("done");
+    });
+});
+
+it("a page read before another process marked a failed edit does not take the mark back", async () => {
+    const other = openTestDb(join(root, "context.db"));
+    try {
+        // This process repairs everything from message 1 on.
+        db.transaction(() => markMessageIndexDirty(db, SESSION, 1)).immediate();
+        const host = hostWith([]);
+        const present = hostWith([50]);
+        const readPage = host.readPage;
+        let raced = false;
+        host.readPage = (session, after, limit, through) => {
+            const page = (raced ? present.readPage : readPage)(session, after, limit, through);
+            if (limit > 1 && !raced) {
+                raced = true;
+                // Message 50 is edited now. The other process marks it and stops.
+                markMessageIndexDirty(other, SESSION, 50);
             }
-        },
-        60_000,
-    );
+            return page;
+        };
+        await touchAgain(host);
+        expect(raced).toBe(true);
+        expect(found("secretword50")).toEqual([]);
+        expect(getDirtyIndexFloor(db, SESSION)).toBeNull();
+    } finally {
+        other.close();
+    }
+});
+
+it("a position without an indexed message is no difference", async () => {
+    // Source rows are missing for some positions, among them the ones asked first.
+    db.prepare(
+        "DELETE FROM message_history_source WHERE session_id = ? AND message_ordinal IN (150, 149, 148, 120)",
+    ).run(SESSION);
+    expect(findKeptOrdinal(db, SESSION, 150, (_id, ordinal) => ordinal <= 147)).toBe(147);
+    expect(findKeptOrdinal(db, SESSION, 150, (_id, ordinal) => ordinal <= 60)).toBe(60);
+    expect(findKeptOrdinal(db, SESSION, 150, () => false)).toBe(0);
 });

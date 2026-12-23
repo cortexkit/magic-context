@@ -209,6 +209,17 @@ export function getSessionErrorInfo(properties: unknown): SessionErrorInfo | nul
     };
 }
 
+/** The message whose text a `message.part.*` event may have changed. */
+export function getChangedTextPartInfo(event: {
+    type: string;
+    properties?: unknown;
+}): MessageRemovedInfo | null {
+    if (event.type === "message.part.removed") return getMessageRemovedInfo(event.properties);
+    if (event.type !== "message.part.updated" || !isRecord(event.properties)) return null;
+    const part = event.properties.part;
+    return isRecord(part) && part.type === "text" ? getMessageRemovedInfo(part) : null;
+}
+
 export function getMessageRemovedInfo(properties: unknown): MessageRemovedInfo | null {
     if (!isRecord(properties)) {
         return null;

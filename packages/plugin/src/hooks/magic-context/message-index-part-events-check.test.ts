@@ -40,6 +40,25 @@ async function settled(): Promise<void> {
         await new Promise<void>((resolve) => setTimeout(resolve, 1));
 }
 
+const eventHook = (readIncrementalMessage?: () => RawMessage | null) =>
+    createEventHook({
+        eventHandler: async () => {},
+        contextUsageMap: new Map(),
+        db,
+        liveModelBySession: new Map(),
+        variantBySession: new Map(),
+        agentBySession: new Map(),
+        sessionDirectoryBySession: new Map(),
+        historyRefreshSessions: new Set(),
+        deferredHistoryRefreshSessions: new Set(),
+        systemPromptRefreshSessions: new Set(),
+        pendingMaterializationSessions: new Set(),
+        deferredMaterializationSessions: new Set(),
+        lastHeuristicsTurnId: new Map(),
+        client: undefined as never,
+        readIncrementalMessage,
+    });
+
 /*
  * OpenCode 1 changes the text of a finished message with
  * `PATCH` or `DELETE /session/:id/message/:messageID/part/:partID`, and an undo to a
@@ -82,22 +101,7 @@ it.each([
     };
     let current = first;
     const clearProvider = setRawMessageProvider(SESSION, { readMessages: () => [current] });
-    const hook = createEventHook({
-        eventHandler: async () => {},
-        contextUsageMap: new Map(),
-        db,
-        liveModelBySession: new Map(),
-        variantBySession: new Map(),
-        agentBySession: new Map(),
-        sessionDirectoryBySession: new Map(),
-        historyRefreshSessions: new Set(),
-        deferredHistoryRefreshSessions: new Set(),
-        systemPromptRefreshSessions: new Set(),
-        pendingMaterializationSessions: new Set(),
-        deferredMaterializationSessions: new Set(),
-        lastHeuristicsTurnId: new Map(),
-        client: undefined as never,
-    });
+    const hook = eventHook();
     const found = (query: string) =>
         searchMessageHistory(db, {
             sessionId: SESSION,
@@ -120,6 +124,54 @@ it.each([
         await settled();
         expect(found("kept")).toEqual(["m-1"]);
         expect(found("secretword")).toEqual([]);
+    } finally {
+        clearProvider();
+    }
+});
+
+it("a part event costs no read while the answer is being written", async () => {
+    let reads = 0;
+    const answer: RawMessage = {
+        id: "m-1",
+        ordinal: 1,
+        role: "assistant",
+        parts: [{ type: "text", text: "finished words" }],
+        version: 1,
+    };
+    const clearProvider = setRawMessageProvider(SESSION, { readMessages: () => [answer] });
+    const hook = eventHook(() => {
+        reads++;
+        return answer;
+    });
+    const updated = (info: object) =>
+        hook({
+            event: {
+                type: "message.updated",
+                properties: { info: { id: "m-1", sessionID: SESSION, role: "assistant", ...info } },
+            },
+        });
+    const part = (type = "text") =>
+        hook({
+            event: {
+                type: "message.part.updated",
+                properties: {
+                    part: { id: "p-1", sessionID: SESSION, messageID: "m-1", type, text: "w" },
+                },
+            },
+        });
+    try {
+        await updated({ time: { created: 1 } });
+        for (let i = 0; i < 50; i++) await part();
+        expect(getMessageIndexQueueHeapStats().incrementalTimers).toBe(0);
+        await updated({ time: { created: 1, completed: 2 }, finish: "stop" });
+        await settled();
+        expect(reads).toBe(1);
+        // A tool part has no text to find, and several changes become one write.
+        await part("tool");
+        expect(getMessageIndexQueueHeapStats().incrementalTimers).toBe(0);
+        for (let i = 0; i < 5; i++) await part();
+        await settled();
+        expect(reads).toBe(2);
     } finally {
         clearProvider();
     }

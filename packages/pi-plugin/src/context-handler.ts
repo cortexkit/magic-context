@@ -284,7 +284,6 @@ import {
 } from "@magic-context/core/hooks/magic-context/provider-refusal-count";
 import {
 	type RawMessageProvider,
-	readRawSessionMessages,
 	setRawMessageProvider,
 } from "@magic-context/core/hooks/magic-context/read-session-chunk";
 import {
@@ -453,6 +452,7 @@ import {
 	isPiAnthropicMessagesRoute,
 	keptCallsKeepMarkerFor,
 } from "./kept-call-route-pi";
+import { createPiIndexSource } from "./message-index-source-pi";
 import { findPiHostModel } from "./model-chain-health";
 import {
 	canClearNativeReasoning,
@@ -2209,6 +2209,24 @@ function resolveSessionId(ctx: ExtensionContext): string | undefined {
 		const id = getSessionId.call(sm);
 		if (typeof id !== "string" || id.length === 0) return undefined;
 		return id;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * The branch as it is now, for work that runs after the event it was scheduled by.
+ * Undefined when the context shows another session by then, or none: Pi refuses every
+ * access to a context whose session was replaced.
+ */
+function readCurrentBranch(
+	ctx: ExtensionContext,
+	sessionId: string,
+): readonly unknown[] | undefined {
+	try {
+		if (resolveSessionId(ctx) !== sessionId) return undefined;
+		const branch: unknown = ctx.sessionManager.getBranch();
+		return Array.isArray(branch) ? branch : undefined;
 	} catch {
 		return undefined;
 	}
@@ -4946,30 +4964,13 @@ export function registerPiContextHandler(
 		refusalCounts.forget(sessionId);
 		// Pi and Oh My Pi emit session_tree after committing the new leaf. Read
 		// that branch in the background instead of data captured by the previous turn.
-		let entries: readonly unknown[] = [];
-		let offset = 0;
-		scheduleClearAndReindex(baseOptions.db, sessionId, {
-			prepare: async () => {
-				if (resolveSessionId(ctx) !== sessionId) return false;
-				entries = ctx.sessionManager.getBranch();
-				const alignment = resolvePiOrdinalAlignment(
-					baseOptions.db,
-					sessionId,
-					entries,
-				);
-				offset = alignment.offset;
-				return !isPiOrdinalAlignmentUnanchored(alignment);
-			},
-			getCount: () => countPiRawMessages(entries, offset),
-			readPage: (_session, after, limit, watermark) =>
-				convertEntriesToRawMessagePage(
-					entries,
-					after,
-					limit,
-					watermark,
-					offset,
-				),
-		});
+		scheduleClearAndReindex(
+			baseOptions.db,
+			sessionId,
+			createPiIndexSource(baseOptions.db, sessionId, () =>
+				readCurrentBranch(ctx, sessionId),
+			),
+		);
 	});
 
 	pi.on("thinking_level_select", async (event, ctx) => {
@@ -5331,8 +5332,20 @@ export function registerPiContextHandler(
 			// numbers under them, so it waits.
 			const indexOrdinalsPlaceable = (): boolean =>
 				!isPiOrdinalAlignmentUnanchored(ordinalAlignment());
-			if (!clone && indexOrdinalsPlaceable())
-				scheduleReconciliation(options.db, sessionId, readRawSessionMessages);
+			const scheduleIndexing = () => {
+				if (!indexOrdinalsPlaceable()) return;
+				scheduleReconciliation(
+					options.db,
+					sessionId,
+					createPiIndexSource(
+						options.db,
+						sessionId,
+						() => readCurrentBranch(ctx, sessionId),
+						branchEntries ?? undefined,
+					),
+				);
+			};
+			if (!clone) scheduleIndexing();
 			const alignedEntryIds =
 				branchEntries === null
 					? null
@@ -5616,8 +5629,7 @@ export function registerPiContextHandler(
 				beginSystemPromptRequest();
 				if (!budget.sideTurn)
 					repairPiHistoryBoundary(options.db, sessionId, ctx, branchEntries);
-				if (indexOrdinalsPlaceable())
-					scheduleReconciliation(options.db, sessionId, readRawSessionMessages);
+				scheduleIndexing();
 			}
 			// A subagent has no history head: no m[0]/m[1], so no summaries, project
 			// docs, user profile or memories (ARCHITECTURE.md, Session modes). Time

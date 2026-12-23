@@ -142,6 +142,7 @@ serveWorkerJobs<RawOrdinalWarmupInput>(async (input, port) => {
                                 );
                             },
                             archive.liveTailAfter,
+                            archive.closed,
                         ),
                     };
                 } finally {

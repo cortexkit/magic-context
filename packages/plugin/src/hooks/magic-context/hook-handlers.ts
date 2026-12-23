@@ -43,6 +43,7 @@ import {
 } from "./ctx-reduce-nudge";
 import { annotateEmptyTaskOutput } from "./empty-task-output";
 import {
+    getChangedTextPartInfo,
     getMessageUpdatedAssistantInfo,
     getMessageUpdatedInfo,
     getSessionProperties,
@@ -340,9 +341,33 @@ export function createEventHook(args: {
     const latestAssistantMessageIdBySession =
         args.latestAssistantMessageIdBySession ?? new Map<string, string>();
 
+    /**
+     * Answers that are still being written, per session. OpenCode announces a message
+     * before its first part, so a message missing here is finished: also one from
+     * before this process started.
+     */
+    const unfinishedMessages = new Map<string, Set<string>>();
+    const scheduleMessageIndex = (sessionID: string, messageID: string) =>
+        scheduleIncrementalIndex(
+            args.db,
+            sessionID,
+            messageID,
+            args.readIncrementalMessage ?? readRawSessionMessageById,
+        );
+
     return async (input: { event: { type: string; properties?: unknown } }) => {
         observeIgnoredNotificationEvent(input.event);
         await args.eventHandler(input);
+
+        // An edited or deleted part, or an undo to a part inside a message, changes a
+        // finished message without a `message.updated`. While an answer is written these
+        // events come for every piece of text, so they must end at the lookup.
+        const changedPart = getChangedTextPartInfo(input.event);
+        if (
+            changedPart &&
+            !unfinishedMessages.get(changedPart.sessionID)?.has(changedPart.messageID)
+        )
+            scheduleMessageIndex(changedPart.sessionID, changedPart.messageID);
 
         if (input.event.type === "message.updated") {
             const messageInfo = getMessageUpdatedInfo(input.event.properties);
@@ -353,11 +378,13 @@ export function createEventHook(args: {
                     (typeof messageInfo.completedAt === "number" ||
                         typeof messageInfo.finish === "string");
                 if (isTerminalUser || isTerminalAssistant) {
-                    scheduleIncrementalIndex(
-                        args.db,
+                    unfinishedMessages.get(messageInfo.sessionID)?.delete(messageInfo.messageID);
+                    scheduleMessageIndex(messageInfo.sessionID, messageInfo.messageID);
+                } else {
+                    const messages = unfinishedMessages.get(messageInfo.sessionID) ?? new Set();
+                    unfinishedMessages.set(
                         messageInfo.sessionID,
-                        messageInfo.messageID,
-                        args.readIncrementalMessage ?? readRawSessionMessageById,
+                        messages.add(messageInfo.messageID),
                     );
                 }
             }
@@ -468,6 +495,7 @@ export function createEventHook(args: {
             resetNoteNudgeCooldownOnly(sessionId);
             clearAutoSearchForSession(sessionId);
             clearSidebarSnapshotCache(sessionId);
+            unfinishedMessages.delete(sessionId);
             forgetDeletedSessionIndex(sessionId);
         }
 

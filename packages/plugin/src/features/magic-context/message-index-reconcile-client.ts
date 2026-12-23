@@ -5,6 +5,8 @@ import { createChunkEmbeddingWriter, ReconciliationDeadlineError } from "./chunk
 import type {
     ReconcilePageInput,
     ReconcilePageResult,
+    SweepPageInput,
+    SweepPageResult,
     UndoneRemovalInput,
     UndoneRemovalResult,
 } from "./message-index-reconcile-worker";
@@ -136,6 +138,12 @@ export function createMessageIndexReconciler(
             if (flags.size === 0) active.delete(sessionId);
         }
     };
+    const retire = async () => {
+        activeRuns--;
+        if (disposed || isDisposed() || activeRuns > 0 || active.size > 0 || !writer) return;
+        closing = close();
+        await closing;
+    };
     return {
         get disposed() {
             return disposed || isDisposed();
@@ -153,6 +161,11 @@ export function createMessageIndexReconciler(
         stats: () => ({ ...stats }),
         begin() {
             activeRuns++;
+        },
+        /** Keep the worker for work beside the runs; the returned function lets it go. */
+        hold() {
+            activeRuns++;
+            return retire;
         },
         logFallback(sessionId: string, reason: string) {
             stats.fallbacks++;
@@ -187,12 +200,12 @@ export function createMessageIndexReconciler(
                 assigned.removeUndone({ ...input, ...shared }),
             );
         },
-        async retire() {
-            activeRuns--;
-            if (disposed || isDisposed() || activeRuns > 0 || active.size > 0 || !writer) return;
-            closing = close();
-            await closing;
+        sweep(input: WorkerInput<SweepPageInput>): Promise<SweepPageResult | WorkerUnavailable> {
+            return request<SweepPageResult>(input.sessionId, (assigned, shared) =>
+                assigned.sweep({ ...input, ...shared }),
+            );
         },
+        retire,
         async stop() {
             disposed = true;
             fallbackReasons.clear();

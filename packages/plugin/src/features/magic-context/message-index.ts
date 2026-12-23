@@ -21,6 +21,7 @@ import {
 interface MessageHistoryIndexRow {
     last_indexed_ordinal?: number;
     dirty_floor_ordinal?: number;
+    updated_at?: number;
 }
 
 interface MessageHistorySourceRow {
@@ -81,6 +82,8 @@ export function deleteMessageIndexSkips(db: Database, sessionId: string, message
 }
 
 export const messageIndexUndoneKey = (sessionId: string) => `message_index_undone:${sessionId}`;
+/** How far the one-time comparison of a chat's stored texts got; see `message-index-sweep.ts`. */
+export const messageIndexSweptKey = (sessionId: string) => `message_index_swept:${sessionId}`;
 
 /**
  * The last ordinal that survived an undo whose rows are still being deleted, or
@@ -107,7 +110,7 @@ function getLastIndexedStatement(db: Database): PreparedStatement {
     let stmt = lastIndexedStatements.get(db);
     if (!stmt) {
         stmt = db.prepare(
-            "SELECT last_indexed_ordinal, dirty_floor_ordinal FROM message_history_index WHERE session_id = ?",
+            "SELECT last_indexed_ordinal, dirty_floor_ordinal, updated_at FROM message_history_index WHERE session_id = ?",
         );
         lastIndexedStatements.set(db, stmt);
     }
@@ -129,7 +132,7 @@ function getUpsertProgressStatement(db: Database): PreparedStatement {
     let stmt = upsertProgressStatements.get(db);
     if (!stmt) {
         stmt = db.prepare(
-            "INSERT INTO message_history_index (session_id, last_indexed_ordinal, dirty_floor_ordinal, updated_at, harness) VALUES (?, ?, ?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET last_indexed_ordinal = excluded.last_indexed_ordinal, dirty_floor_ordinal = excluded.dirty_floor_ordinal, updated_at = excluded.updated_at",
+            "INSERT INTO message_history_index (session_id, last_indexed_ordinal, dirty_floor_ordinal, updated_at, harness) VALUES (?, ?, ?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET last_indexed_ordinal = excluded.last_indexed_ordinal, dirty_floor_ordinal = excluded.dirty_floor_ordinal, updated_at = MAX(message_history_index.updated_at + 1, excluded.updated_at)",
         );
         upsertProgressStatements.set(db, stmt);
     }
@@ -140,7 +143,7 @@ function getUpsertDirtyFloorStatement(db: Database): PreparedStatement {
     let stmt = upsertDirtyFloorStatements.get(db);
     if (!stmt) {
         stmt = db.prepare(
-            "INSERT INTO message_history_index (session_id, last_indexed_ordinal, dirty_floor_ordinal, updated_at, harness) VALUES (?, ?, ?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET last_indexed_ordinal = MAX(message_history_index.last_indexed_ordinal, excluded.last_indexed_ordinal), dirty_floor_ordinal = CASE WHEN message_history_index.dirty_floor_ordinal <= 0 THEN excluded.dirty_floor_ordinal WHEN excluded.dirty_floor_ordinal <= 0 THEN message_history_index.dirty_floor_ordinal ELSE MIN(message_history_index.dirty_floor_ordinal, excluded.dirty_floor_ordinal) END, updated_at = excluded.updated_at",
+            "INSERT INTO message_history_index (session_id, last_indexed_ordinal, dirty_floor_ordinal, updated_at, harness) VALUES (?, ?, ?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET last_indexed_ordinal = MAX(message_history_index.last_indexed_ordinal, excluded.last_indexed_ordinal), dirty_floor_ordinal = CASE WHEN message_history_index.dirty_floor_ordinal <= 0 THEN excluded.dirty_floor_ordinal WHEN excluded.dirty_floor_ordinal <= 0 THEN message_history_index.dirty_floor_ordinal ELSE MIN(message_history_index.dirty_floor_ordinal, excluded.dirty_floor_ordinal) END, updated_at = CASE WHEN message_history_index.updated_at = ? THEN excluded.updated_at ELSE MAX(message_history_index.updated_at, excluded.updated_at) + 1 END RETURNING updated_at AS changedAt",
         );
         upsertDirtyFloorStatements.set(db, stmt);
     }
@@ -494,26 +497,95 @@ export function getIndexedMessageCorpusSize(
 }
 
 export function getDirtyIndexFloor(db: Database, sessionId: string): number | null {
+    return readIndexFloor(db, sessionId).floor;
+}
+
+/**
+ * The dirty floor with the time of the last change to the session's progress row.
+ * Every change raises that time by at least one, also within one millisecond. The
+ * floor holds only the lowest failed position, so a second failure further up does
+ * not change it; the raised time is the only sign of it.
+ */
+export interface IndexFloor {
+    floor: number | null;
+    changedAt: number;
+}
+
+export function readIndexFloor(db: Database, sessionId: string): IndexFloor {
     const row = getLastIndexedStatement(db).get(sessionId) as MessageHistoryIndexRow | null;
-    return typeof row?.dirty_floor_ordinal === "number" && row.dirty_floor_ordinal > 0
-        ? row.dirty_floor_ordinal
-        : null;
+    const floor = row?.dirty_floor_ordinal;
+    return {
+        floor: typeof floor === "number" && floor > 0 ? floor : null,
+        changedAt: row?.updated_at ?? 0,
+    };
+}
+
+const isSameFloor = (left: IndexFloor, right: IndexFloor) =>
+    left.floor === right.floor && left.changedAt === right.changedAt;
+
+/** The floor that a write set before it began, and the one it found there. */
+export interface IndexMark extends IndexFloor {
+    position: number;
+    before: number | null;
 }
 
 /**
  * Persist the earliest ordinal that an incremental write could leave missing.
  * Callers set this before the FTS transaction so a crash or write failure leaves
  * a durable reconciliation floor instead of an uncovered watermark.
+ *
+ * This is one statement and no transaction, so it is stored even when the writer lock
+ * is taken again before the write. A change by another process between the read and the
+ * statement shows in the returned time, and the mark then matches no floor any more.
  */
-export function markMessageIndexDirty(db: Database, sessionId: string, floorOrdinal: number): void {
-    const dirtyFloor = Math.max(1, Math.floor(floorOrdinal));
-    getUpsertDirtyFloorStatement(db).run(
+export function markMessageIndexDirty(
+    db: Database,
+    sessionId: string,
+    floorOrdinal: number,
+): IndexMark {
+    const position = Math.max(1, Math.floor(floorOrdinal));
+    const { floor: before, changedAt } = readIndexFloor(db, sessionId);
+    const now = Math.max(changedAt + 1, Date.now());
+    const stored = getUpsertDirtyFloorStatement(db).get(
         sessionId,
         getLastIndexedOrdinal(db, sessionId),
-        dirtyFloor,
-        Date.now(),
+        position,
+        now,
         getHarness(),
+        changedAt,
+    ) as { changedAt: number };
+    return {
+        floor: Math.min(before ?? position, position),
+        changedAt: stored.changedAt === now ? now : Number.NaN,
+        position,
+        before,
+    };
+}
+
+/** Mark a message before it is written. */
+export function markMessageWrite(db: Database, sessionId: string, ordinal: number): IndexMark {
+    return markMessageIndexDirty(
+        db,
+        sessionId,
+        Math.min(ordinal, getLastIndexedOrdinal(db, sessionId) + 1),
     );
+}
+
+/**
+ * The floor after a successful write takes back its own mark. A floor that somebody
+ * changed after the mark stays, because it can stand for a write that failed.
+ */
+function floorAfterWrite(
+    db: Database,
+    sessionId: string,
+    mark: IndexMark,
+    behind: number | null,
+): number | null {
+    const now = readIndexFloor(db, sessionId);
+    if (!isSameFloor(now, mark)) return now.floor;
+    // An earlier attempt at this message failed. The floor keeps only the lowest
+    // failed position, so a later message may have failed as well: move it on.
+    return mark.before === mark.position ? behind : mark.before;
 }
 
 /**
@@ -560,7 +632,7 @@ export function getReplacedTextBytes(
  * only the lowest failed position is stored, so a row with a different text is
  * replaced here, or deleted when the message has no text to index any more.
  */
-function indexMessageAtPosition(
+export function indexMessageAtPosition(
     db: Database,
     sessionId: string,
     source: MessageIndexSource,
@@ -569,11 +641,8 @@ function indexMessageAtPosition(
     const content = writeMessageSource(db, sessionId, source, now);
     if (isUnreachableSlot(source) || holdsSourceText(db, sessionId, { ...source, content }))
         return false;
-    if (getStoredBytes(db, sessionId, source.ordinal, source.ordinal) > 0) {
-        // SQLite can give the rowid to the next message, so its map entry must go too.
-        getDeleteFtsRangeStatement(db).run(sessionId, source.ordinal, source.ordinal);
-        getDeleteFtsMapRangeStatement(db).run(sessionId, source.ordinal, source.ordinal);
-    }
+    if (getStoredBytes(db, sessionId, source.ordinal, source.ordinal) > 0)
+        deleteSearchRow(db, sessionId, source.ordinal);
     // Only user and assistant messages have content to index; see getIndexableContent.
     if (content.length === 0) return false;
     insertMessageFtsRow(
@@ -586,6 +655,12 @@ function indexMessageAtPosition(
         source.createdAt,
     );
     return true;
+}
+
+/** SQLite can give the rowid to the next message of any chat, so the map entry goes too. */
+export function deleteSearchRow(db: Database, sessionId: string, ordinal: number): void {
+    getDeleteFtsRangeStatement(db).run(sessionId, ordinal, ordinal);
+    getDeleteFtsMapRangeStatement(db).run(sessionId, ordinal, ordinal);
 }
 
 function setIndexProgress(
@@ -628,9 +703,8 @@ export function isMessageIndexReconciledThrough(
  */
 export function clearIndexedMessagesInTransaction(db: Database, sessionId: string): void {
     deleteMessageIndexSkips(db, sessionId);
-    skipStatement(db, "DELETE FROM schema_migrations_meta WHERE key=?").run(
-        messageIndexUndoneKey(sessionId),
-    );
+    for (const key of [messageIndexUndoneKey(sessionId), messageIndexSweptKey(sessionId)])
+        skipStatement(db, "DELETE FROM schema_migrations_meta WHERE key=?").run(key);
     getDeleteFtsStatement(db).run(sessionId);
     deleteUnmappedMessageFtsRows(db, [sessionId]);
     getDeleteFtsMapStatement(db).run(sessionId);
@@ -691,7 +765,7 @@ function indexSingleMessageInTransaction(
     sessionId: string,
     message: RawMessage,
     now: number,
-    dirtyFloorBeforeAttempt: number | null,
+    mark: IndexMark,
     source: MessageIndexSource,
 ): boolean {
     const undoneAfter = getUndoneIndexBoundary(db, sessionId);
@@ -717,15 +791,12 @@ function indexSingleMessageInTransaction(
         getDeleteMessageFtsStatement(db).run(sessionId, message.id);
         getDeleteMessageFtsMapStatement(db).run(sessionId, sessionId, message.id);
         indexMessageAtPosition(db, sessionId, source, now);
-        // A floor at this ordinal means an earlier attempt failed. The floor keeps only
-        // the lowest failed position, so a later message may have failed as well: move
-        // the floor on instead of clearing it, unless nothing indexed lies behind it.
-        const nextDirtyFloor = message.ordinal < currentWatermark ? message.ordinal + 1 : null;
+        const behind = message.ordinal < currentWatermark ? message.ordinal + 1 : null;
         setIndexProgress(
             db,
             sessionId,
             currentWatermark,
-            dirtyFloorBeforeAttempt === message.ordinal ? nextDirtyFloor : dirtyFloorBeforeAttempt,
+            floorAfterWrite(db, sessionId, mark, behind),
             now,
         );
         return true;
@@ -747,7 +818,7 @@ function indexSingleMessageInTransaction(
         db,
         sessionId,
         message.ordinal,
-        dirtyFloorBeforeAttempt === message.ordinal ? null : dirtyFloorBeforeAttempt,
+        floorAfterWrite(db, sessionId, mark, null),
         now,
     );
     return inserted;
@@ -759,6 +830,7 @@ export function indexSingleMessage(
     message: RawMessage,
     shouldCommit: () => boolean = () => true,
     preparedSource?: MessageIndexSource,
+    placedMark?: IndexMark,
 ): boolean {
     if (!shouldCommit()) return false;
     // Normalization and hashing never belong inside a SQLite write transaction.
@@ -768,12 +840,11 @@ export function indexSingleMessage(
         recordIndexedMessageTime(db, sessionId, message.ordinal, message.createdAt);
         return false;
     }
-    const dirtyFloorBeforeAttempt = getDirtyIndexFloor(db, sessionId);
 
     // Persist the reconciliation floor before the replacement transaction. If
     // DELETE/INSERT or COMMIT fails, the next reconciliation rebuilds this
     // ordinal from the authoritative source instead of trusting stale FTS bytes.
-    markMessageIndexDirty(db, sessionId, Math.min(message.ordinal, currentWatermark + 1));
+    const mark = placedMark ?? markMessageWrite(db, sessionId, message.ordinal);
 
     // BEGIN IMMEDIATE (not a deferred db.transaction): message_history_fts is a
     // plain FTS5 table with NO UNIQUE constraint, and the dedup is checked inside
@@ -788,7 +859,7 @@ export function indexSingleMessage(
             sessionId,
             message,
             Date.now(),
-            dirtyFloorBeforeAttempt,
+            mark,
             source,
         );
         if (!shouldCommit()) return false;
@@ -813,8 +884,17 @@ export function indexMessagesAfterOrdinal(
     messages: RawMessage[],
     _lastIndexedOrdinal: number,
     finalWatermark: number = messages.length,
+    floorBeforeRead?: IndexFloor,
 ): number {
-    return indexItemsAfterOrdinal(db, sessionId, messages, finalWatermark, toMessageIndexSource);
+    return indexItemsAfterOrdinal(
+        db,
+        sessionId,
+        messages,
+        finalWatermark,
+        toMessageIndexSource,
+        undefined,
+        floorBeforeRead,
+    );
 }
 
 /**
@@ -836,7 +916,8 @@ export function indexSourcesAfterOrdinal(
 export interface MessageIndexPageFence {
     current(): boolean;
     start: number;
-    dirtyFloor: number | null;
+    /** The floor as it was before the page was read from the host. */
+    floor: IndexFloor;
     maxBytes: number;
     onCommit?(holdMs: number): void;
     onBegin?(): void;
@@ -849,6 +930,9 @@ export class MessageIndexPageTooLarge extends Error {
     }
 }
 
+/** Another process changed the dirty floor after the page was read from the host. */
+export class MessageIndexPageOutdated extends Error {}
+
 export function indexBoundedMessagePage(
     db: Database,
     sessionId: string,
@@ -856,7 +940,15 @@ export function indexBoundedMessagePage(
     watermark: number,
     fence: MessageIndexPageFence,
 ): void {
-    indexItemsAfterOrdinal(db, sessionId, sources, watermark, (source) => source, fence);
+    indexItemsAfterOrdinal(
+        db,
+        sessionId,
+        sources,
+        watermark,
+        (source) => source,
+        fence,
+        fence.floor,
+    );
 }
 
 function indexItemsAfterOrdinal<T extends { ordinal: number }>(
@@ -866,6 +958,7 @@ function indexItemsAfterOrdinal<T extends { ordinal: number }>(
     finalWatermark: number,
     toSource: (item: T) => MessageIndexSource,
     fence?: MessageIndexPageFence,
+    floorBeforeRead?: IndexFloor,
 ): number {
     const now = Date.now();
     let inserted = 0;
@@ -882,13 +975,24 @@ function indexItemsAfterOrdinal<T extends { ordinal: number }>(
         if (getUndoneIndexBoundary(db, sessionId) !== null) return 0;
         fence?.onBegin?.();
         const currentWatermark = getLastIndexedOrdinal(db, sessionId);
-        const dirtyFloor = getDirtyIndexFloor(db, sessionId);
+        const currentFloor = readIndexFloor(db, sessionId);
+        const dirtyFloor = currentFloor.floor;
         const effectiveWatermark =
             dirtyFloor === null
                 ? currentWatermark
                 : Math.min(currentWatermark, Math.max(0, dirtyFloor - 1));
-        if (fence && (effectiveWatermark !== fence.start || dirtyFloor !== fence.dirtyFloor))
-            return 0;
+        if (fence && effectiveWatermark !== fence.start) return 0;
+        // This page would take back the floor. When another process has marked a failed
+        // write since the page was read, the page can hold the text from before it.
+        if (
+            floorBeforeRead &&
+            (dirtyFloor === null
+                ? floorBeforeRead.floor !== null
+                : !isSameFloor(currentFloor, floorBeforeRead))
+        ) {
+            if (fence) return 0;
+            throw new MessageIndexPageOutdated("the dirty floor changed");
+        }
 
         // A dirty rewind may delete only rowid-mapped documents. Deferring keeps the
         // existing prefix intact instead of duplicating legacy rows during startup.

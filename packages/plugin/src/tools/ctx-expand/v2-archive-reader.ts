@@ -13,9 +13,10 @@ type ArchiveRead =
           tokenBudget: number;
           archiveOnly: boolean;
           liveTailAfter?: number;
+          closed: boolean;
       }
     | { kind: "tag"; tag: number }
-    | { kind: "message"; message: number; tokenBudget: number }
+    | { kind: "message"; message: number; tokenBudget: number; closed: boolean }
     | {
           kind: "verbose";
           start: number;
@@ -23,6 +24,7 @@ type ArchiveRead =
           tokenBudget: number;
           expandTools?: ToolExpansionMap;
           liveTailAfter?: number;
+          closed: boolean;
       };
 
 interface Request {
@@ -244,6 +246,7 @@ export async function serveV2ArchiveReads(
                     read.kind === "archive" && read.archiveOnly,
                     () => reader.ordinalMapForRange(request.sessionId, start, end),
                     read.kind === "message" ? undefined : read.liveTailAfter,
+                    read.closed,
                 );
                 if (text === null && read.kind === "message") {
                     text = renderMessageByOrdinal(request.sessionId, read.message, attachments);

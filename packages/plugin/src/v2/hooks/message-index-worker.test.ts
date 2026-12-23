@@ -557,7 +557,7 @@ test("cancelling after index statements have run rolls back before commit", asyn
                 return false;
             },
             start: 0,
-            dirtyFloor: null,
+            floor: { floor: null, changedAt: 0 },
             maxBytes: 256 * 1024,
         });
         expect(visibleInside).toBe(true);

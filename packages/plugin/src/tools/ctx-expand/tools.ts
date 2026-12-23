@@ -17,7 +17,11 @@ import {
     renderMessageByOrdinal,
     renderVerboseRangeForTool,
 } from "./render";
-import { renderSearchArchiveOffThread, unresolvedLiveTailRefusal } from "./search-archive";
+import {
+    readWithArchiveState,
+    renderSearchArchiveOffThread,
+    unresolvedLiveTailRefusal,
+} from "./search-archive";
 import type { CtxExpandArgs } from "./types";
 import { readV2ArchiveOffThread } from "./v2-archive-reader";
 
@@ -132,11 +136,14 @@ function createCtxExpandTool(deps: CtxExpandToolDeps): ToolDefinition {
                         throw new Error(
                             "Search archive worker unavailable: private archive has no off-thread source",
                         );
-                    const text = await readV2ArchiveOffThread(path, source.path, sessionId, {
-                        kind: "message",
-                        message: mode.message,
-                        tokenBudget: CTX_EXPAND_TOKEN_BUDGET,
-                    });
+                    const text = await readWithArchiveState(sessionId, (closed) =>
+                        readV2ArchiveOffThread(path, source.path, sessionId, {
+                            kind: "message",
+                            message: mode.message,
+                            tokenBudget: CTX_EXPAND_TOKEN_BUDGET,
+                            closed,
+                        }),
+                    );
                     if (text === null)
                         throw new Error(
                             "Search archive worker unavailable: unexpected message reply",
@@ -178,14 +185,17 @@ function createCtxExpandTool(deps: CtxExpandToolDeps): ToolDefinition {
                     throw new Error(
                         "Search archive worker unavailable: private archive has no off-thread source",
                     );
-                const text = await readV2ArchiveOffThread(path, source.path, sessionId, {
-                    kind: "verbose",
-                    start,
-                    end: effectiveEnd,
-                    tokenBudget: CTX_EXPAND_TOKEN_BUDGET,
-                    expandTools: deps.expandTools,
-                    liveTailAfter,
-                });
+                const text = await readWithArchiveState(sessionId, (closed) =>
+                    readV2ArchiveOffThread(path, source.path, sessionId, {
+                        kind: "verbose",
+                        start,
+                        end: effectiveEnd,
+                        tokenBudget: CTX_EXPAND_TOKEN_BUDGET,
+                        expandTools: deps.expandTools,
+                        liveTailAfter,
+                        closed,
+                    }),
+                );
                 if (text === null)
                     throw new Error("Search archive worker unavailable: unexpected verbose reply");
                 return text;

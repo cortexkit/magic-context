@@ -3,7 +3,11 @@ import { getHarness } from "../../shared/harness";
 import { type Database, prepareCachedStatement, type Statement } from "../../shared/sqlite";
 import { deleteChunkEmbedBackoffForSession } from "./compartment-chunk-embedding";
 import { deleteUnmappedMessageFtsRows } from "./message-fts-rowid-map";
-import { messageIndexSkipKeyRange, messageIndexUndoneKey } from "./message-index";
+import {
+    messageIndexSkipKeyRange,
+    messageIndexSweptKey,
+    messageIndexUndoneKey,
+} from "./message-index";
 import { piIdentityFoldGuardKey } from "./pi-identity-fold-guards";
 import { deletePiRichTextRowsSettledAt } from "./pi-rich-text-settled-at";
 import { removePiServedArrayFiles } from "./pi-served-array-files";
@@ -218,11 +222,15 @@ export function deleteSessionScopedRows(
     for (const id of deletableSessionIds) deleteFoldGuards.run(piIdentityFoldGuardKey(id), id);
     // An undo whose rows were still being deleted: the rows are gone now, and a
     // session imported under the same id must not start with part of it hidden.
-    const deleteUndoneMark = cleanupStatement(
+    // The comparison of its stored texts starts over with new rows as well.
+    const deleteIndexState = cleanupStatement(
         db,
         "DELETE FROM schema_migrations_meta WHERE key = ?",
     );
-    for (const id of deletableSessionIds) deleteUndoneMark.run(messageIndexUndoneKey(id));
+    for (const id of deletableSessionIds) {
+        deleteIndexState.run(messageIndexUndoneKey(id));
+        deleteIndexState.run(messageIndexSweptKey(id));
+    }
     // Messages too large for the index have a key instead of a search row.
     const deleteIndexSkips = cleanupStatement(
         db,
