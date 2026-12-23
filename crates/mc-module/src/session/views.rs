@@ -387,13 +387,34 @@ impl Session {
         history: &[EditOp],
         queued_ops: &[EditOp],
     ) -> u64 {
+        self.emergency_removed_before(history, queued_ops, None)
+    }
+
+    /// [`Session::emergency_removed_tokens`], counting only messages before
+    /// the ordinal `newer_from`: a provider reading never held the later
+    /// ones, so removing them takes nothing off it.
+    pub(super) fn emergency_removed_before(
+        &self,
+        history: &[EditOp],
+        queued_ops: &[EditOp],
+        newer_from: Option<u64>,
+    ) -> u64 {
         let previous = || self.latest.iter().flat_map(|v| &v.edits).map(|e| &e.op);
         let Some((cut_moves, replay)) = self.emergency_replay(previous(), history, queued_ops)
         else {
             return 0;
         };
-        let (before, old_head) = self.served_costs(previous());
-        let (after, new_head) = self.served_costs(replay);
+        let (mut before, old_head) = self.served_costs(previous());
+        let (mut after, new_head) = self.served_costs(replay);
+        if let Some(from) = newer_from {
+            let measured = |key: &lanes::PartKey| {
+                self.index
+                    .ordinal_of(&key.0)
+                    .is_some_and(|ordinal| ordinal < from)
+            };
+            before.retain(|key, _| measured(key));
+            after.retain(|key, _| measured(key));
+        }
         if !cut_moves {
             return before
                 .iter()
@@ -735,13 +756,17 @@ impl Session {
                 Some(RefusalBasis::Total(tokens)) => (Some(tokens), None),
                 None => (None, None),
             };
+            let prompt_tokens = self.pressure().last_prompt_tokens.unwrap_or(0);
             let removed_tokens = if known_request.is_some() {
                 0
-            } else {
+            } else if over_limit.is_some() {
                 self.emergency_removed_tokens(history, &queued_ops)
+            } else {
+                let newer_from = lanes::first_after_reading(&self.index, prompt_tokens);
+                self.emergency_removed_before(history, &queued_ops, newer_from)
             };
             let emergency = lanes::Emergency {
-                prompt_tokens: self.pressure().last_prompt_tokens.unwrap_or(0),
+                prompt_tokens,
                 request_tokens,
                 notes: self.notes.clone(),
                 ceiling_tokens: (usable as f64 * settings.execute_threshold_percentage / 100.0)

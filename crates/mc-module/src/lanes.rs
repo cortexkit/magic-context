@@ -1613,8 +1613,8 @@ pub struct Emergency {
     /// Another lane already rewrites the prompt on this pass, so even a small
     /// reclaim is worth taking.
     pub priced: bool,
-    /// Content removed from the previous request by queued reductions and a
-    /// changed history cut, net of the replacement head's cost.
+    /// Content removed from the request the size above measured by queued
+    /// reductions and a changed history cut, net of the replacement head's cost.
     pub removed_tokens: u64,
 }
 
@@ -1629,8 +1629,9 @@ pub(crate) struct SizedRequest {
 /// tier 3 first, oldest first within a tier, until the prompt is down to the
 /// fixed part plus 30% of the room up to the ceiling. The fixed part is what
 /// the prompt holds besides the transcript (system prompt, tools), measured as
-/// the reported prompt minus the transcript's estimate, adjusted for pending
-/// note growth. A ride's next-request estimate already includes that growth.
+/// the reported prompt minus the estimate of the transcript that prompt held,
+/// adjusted for pending note growth. Transcript newer than the report only adds
+/// to the prompt. A ride's next-request estimate already includes that growth.
 pub fn emergency_drop(
     context: &Context,
     cutoff: Option<u64>,
@@ -1749,23 +1750,68 @@ pub(crate) fn emergency_drop_excluding(
     selected
 }
 
+/// The ordinal of the first entry newer than a provider reading of
+/// `prompt_tokens`; `None` when every held entry was in that request.
+///
+/// A runner reports a request's size once its reply exists, so the reading
+/// never holds the reply it produced, that reply's tool results, or anything
+/// after them (compaction contract W5.2 and W3.5). The reply normally carries
+/// the reading itself, as its reported usage: that names it even when a later
+/// step ended without a reading. Where no reply carries it, the newest one
+/// with content is taken, as in the plugin (`tagsSinceReading`).
+pub(crate) fn first_after_reading(index: &Index, prompt_tokens: u64) -> Option<u64> {
+    let replies = || {
+        index
+            .entries()
+            .iter()
+            .rev()
+            .filter(|entry| entry.role == Role::Assistant)
+    };
+    replies()
+        .find(|entry| {
+            entry
+                .usage
+                .as_ref()
+                .is_some_and(|usage| usage.prompt_tokens == Some(prompt_tokens))
+        })
+        .or_else(|| replies().find(|entry| crate::neutral::has_carried_parts(entry)))
+        .map(|entry| entry.ordinal)
+}
+
+/// The size of the request this pass serves, and its fixed part.
 fn emergency_reported_cost(context: &Context, emergency: &Emergency) -> (f64, f64) {
-    let transcript: u64 = context
-        .index
-        .entries()
-        .iter()
-        .flat_map(|entry| crate::neutral::carried_parts(entry).map(move |part| (entry, part)))
-        .filter(|(entry, part)| !context.edited.covers(&entry.mid, &part.id))
-        .map(|(_, part)| tokens::part(part))
-        .sum();
+    // A refused request held the whole index. A reading's request did not
+    // hold what came after it: that adds to what this pass serves, but taking
+    // it off the reading would hide a fixed part no drop can help with.
+    let newer_from = if emergency.over_limit {
+        None
+    } else {
+        first_after_reading(context.index, emergency.prompt_tokens)
+    };
+    let (mut measured, mut newer) = (0u64, 0u64);
+    for entry in context.index.entries() {
+        let tokens: u64 = crate::neutral::carried_parts(entry)
+            .filter(|part| !context.edited.covers(&entry.mid, &part.id))
+            .map(tokens::part)
+            .sum();
+        if newer_from.is_some_and(|from| entry.ordinal >= from) {
+            newer += tokens;
+        } else {
+            measured += tokens;
+        }
+    }
     let account = |reported: u64| {
         // A reading too small to contain both the remaining transcript and
         // the measured removals cannot justify crediting all those removals.
         let removed = emergency
             .removed_tokens
-            .min(reported.saturating_sub(transcript));
+            .min(reported.saturating_sub(measured));
         let served = reported.saturating_sub(removed);
-        (served as f64, served.saturating_sub(transcript) as f64)
+        let fixed = served.saturating_sub(measured);
+        // Nor does one too small for the transcript it measured describe
+        // this request: it stays the size to work from, with nothing added.
+        let newer = if reported >= measured { newer } else { 0 };
+        ((served + newer) as f64, fixed as f64)
     };
     let (served, measured_fixed) = account(emergency.prompt_tokens);
     let fixed = emergency.notes.fixed_part(measured_fixed);
