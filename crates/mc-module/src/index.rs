@@ -45,10 +45,21 @@ fn only_tool_results_changed(held: &Entry, new: &Entry) -> bool {
 /// changes the entry digest, yet it is the same stored message, never an
 /// edit or a revert.
 fn lost_its_numbers(held: &Entry, new: &Entry) -> bool {
-    new.numbers_unknown
-        && held.mid == new.mid
+    new.numbers_unknown && held.notice == new.notice && same_words(held, new)
+}
+
+/// Whether the runner only corrected who a message came from: a person's
+/// message it had marked as a module's notice, or the other way round. The
+/// mark is part of the digest, but it changes no word of the request.
+fn only_the_notice_mark_changed(held: &Entry, new: &Entry) -> bool {
+    held.notice != new.notice
+        && held.numbers_unknown == new.numbers_unknown
+        && same_words(held, new)
+}
+
+fn same_words(held: &Entry, new: &Entry) -> bool {
+    held.mid == new.mid
         && held.role == new.role
-        && held.notice == new.notice
         && held.parts.len() == new.parts.len()
         && held
             .parts
@@ -400,6 +411,17 @@ impl Index {
                 self.numbers_unknown_through =
                     self.numbers_unknown_through.max(Some(entry.ordinal));
             }
+            if held.digest != entry.digest && only_the_notice_mark_changed(held, &entry) {
+                held.digest = entry.digest.clone();
+                held.notice = entry.notice.clone();
+                // Whose words these are decides what a summary says and what
+                // the apps show.
+                self.summary_changed = Some(
+                    self.summary_changed
+                        .map_or(entry.ordinal, |old| old.min(entry.ordinal)),
+                );
+                self.app_changed.insert(entry.ordinal);
+            }
             if held.digest == entry.digest && held.mid == entry.mid {
                 // The host's finish stamp can arrive after the message was
                 // first read. It isn't part of the transcript, so it only
@@ -707,6 +729,39 @@ mod tests {
             PartBody::Text { text: text.into() },
         )];
         Entry::new(ordinal, mid, Role::User, 0, parts)
+    }
+
+    /// A runner had served a person's message as a notice of the app that sent
+    /// it, and later serves the same message without the mark.
+    #[test]
+    fn a_corrected_notice_mark_replaces_the_held_one_without_a_changed_transcript() {
+        use cortexkit_role_compaction::read::NoticeOrigin;
+        let words = entry(2, "m2", "please count the words");
+        let marked = words.clone().with_notice(NoticeOrigin::new("chat-app"));
+        assert_ne!(words.digest, marked.digest);
+        let (first, last) = (entry(1, "m1", "first"), entry(3, "m3", "last"));
+        for (held, served) in [(&marked, &words), (&words, &marked)] {
+            let mut index = Index::default();
+            index.extend([first.clone(), held.clone(), last.clone()]);
+            index.app_changes();
+            index.summary_changes();
+            assert_eq!(index.extend([served.clone()]), Extend::Continued);
+            assert_eq!(index.entries()[1], *served);
+            assert_eq!(index.entries()[2], last);
+            assert_eq!(index.app_changes().1, vec![2]);
+            assert_eq!(index.summary_changes().1, Some(2));
+            // Served again, nothing is left to do.
+            assert_eq!(index.extend([served.clone()]), Extend::Continued);
+            assert_eq!(index.summary_changes().1, None);
+        }
+        // Other words, another id or fewer parts are a changed transcript still.
+        let mut other_id = words.clone();
+        other_id.mid = "m9".into();
+        for changed in [entry(2, "m2", "other words"), other_id] {
+            let mut index = Index::default();
+            index.extend([first.clone(), marked.clone(), last.clone()]);
+            assert_eq!(index.extend([changed]), Extend::Diverged);
+        }
     }
 
     #[test]
