@@ -29,7 +29,6 @@ import {
     listShadowBackfillStalls,
 } from "@magic-context/core/features/magic-context/shadow-backfill-state";
 import type { ContextDatabase } from "@magic-context/core/features/magic-context/storage";
-import { isValidSemver } from "@magic-context/core/hooks/auto-update-checker/semver";
 import {
     getMagicContextStorageDir,
     getMagicContextStorageResolution,
@@ -47,6 +46,7 @@ import {
 } from "@magic-context/core/shared/model-resolution";
 import { piHarnessKindFromExecutable } from "@magic-context/core/shared/pi-executable";
 import { classifyProcessKind, readProcessCommand } from "@magic-context/core/shared/rpc-utils";
+import { isFullVersion } from "@magic-context/core/shared/semver";
 import { loadPiConfig } from "@magic-context/pi-core/config";
 import {
     findEmptyPiModelChains,
@@ -502,7 +502,7 @@ function expectedPiCacheVersion(
 ): string | null {
     if (!specifier) return null;
     const spec = specifier.replace(/^npm:/, "").slice(PACKAGE_NAME.length + 1);
-    if (isValidSemver(spec)) return spec;
+    if (isFullVersion(spec)) return spec;
     // A range or failed tag lookup supplies no single version to compare against.
     const version =
         !spec || spec === "latest"
@@ -510,7 +510,7 @@ function expectedPiCacheVersion(
             : isOpenCodePluginDistTag(spec)
               ? lookupTag(spec)
               : null;
-    return version && isValidSemver(version) ? version : null;
+    return version && isFullVersion(version) ? version : null;
 }
 
 interface PiCacheCandidate {

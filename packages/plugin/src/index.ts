@@ -39,10 +39,6 @@ import {
 import { recordToolDefinition } from "./features/magic-context/tool-definition-tokens";
 import { runDeferredV22Backfill } from "./features/magic-context/v22-deferred-backfill";
 import {
-    autoUpdateCheckerOptionsFromConfig,
-    createAutoUpdateCheckerHook,
-} from "./hooks/auto-update-checker";
-import {
     COMPARTMENT_AGENT_SYSTEM_PROMPT,
     COMPARTMENT_STRUCTURAL_SYSTEM_PROMPT,
     HISTORIAN_EDITOR_SYSTEM_PROMPT,
@@ -121,6 +117,7 @@ import { setStoragePrivatePermissionEnforcement } from "./shared/storage-permiss
 import { applyHiddenSubagentTemperature } from "./shared/subagent-temperature";
 import { registerStandalonePluginMarker } from "./standalone-plugin-marker";
 import { DREAMER_ONLY_MEMORY_TOOL_NAMES } from "./tools/ctx-memory/constants";
+import { startUpdateCheck } from "./update-check";
 import { setup } from "./v2/server";
 
 const BOOT_SERVER_DEADLINE_MS = 15_000;
@@ -881,6 +878,15 @@ const server: Plugin = async (ctx) => {
         }),
     );
 
+    startUpdateCheck(ctx, {
+        // auto_update: false skips the check entirely: no npm request.
+        enabled: pluginConfig.auto_update !== false,
+        signal: autoUpdateAbort.signal,
+        // Concurrent plugin instances coordinate through a time written to this
+        // folder, so that npm is asked at most once an hour on this machine.
+        storageDir,
+    });
+
     const refusalCounts = isCompactionEnabled(pluginConfig)
         ? new OpenCode1RefusalCounts()
         : undefined;
@@ -900,15 +906,6 @@ const server: Plugin = async (ctx) => {
                     await magicContextRuntime.magicContext?.event?.(input);
                 },
             },
-            autoUpdateChecker: createAutoUpdateCheckerHook(ctx, {
-                // auto_update: false skips the checker entirely: no npm request.
-                ...autoUpdateCheckerOptionsFromConfig(pluginConfig.auto_update),
-                signal: autoUpdateAbort.signal,
-                // Multi-project plugin reloads coordinate via this on-disk
-                // timestamp so npm gets hit at most once per check window
-                // across every concurrent plugin instance on the machine.
-                storageDir,
-            }),
             // Orderly cleanup of THIS instance's process-resident resources when
             // OpenCode disposes it (server.instance.disposed). Desktop runs many
             // instances in one process, each disposed independently, so we only

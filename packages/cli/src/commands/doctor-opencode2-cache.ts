@@ -33,8 +33,8 @@
  */
 import { spawnSync } from "node:child_process";
 import { existsSync, rmSync } from "node:fs";
-import { compareSemverCore } from "@magic-context/core/hooks/auto-update-checker/semver";
 import { inspectWindowsProcessesSync } from "@magic-context/core/shared/rpc-utils";
+import { compareReleaseNumbers } from "@magic-context/core/shared/semver";
 import { checkCacheClearPath, describeCacheClearRefusal } from "../lib/cache-clear-path";
 import {
     describeUnusedOpenCodePluginCache,
@@ -194,7 +194,7 @@ function prereleaseOf(version: string): string {
  * not a semver version.
  */
 export function compareSemverPrecedence(a: string, b: string): number | null {
-    const comparison = compareSemverCore(a, b);
+    const comparison = compareReleaseNumbers(a, b);
     if (comparison === null || comparison !== 0) return comparison;
     return comparePrerelease(prereleaseOf(a), prereleaseOf(b));
 }

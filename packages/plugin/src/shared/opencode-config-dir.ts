@@ -40,13 +40,14 @@ export function getOpenCodeGlobalConfigDir(): string {
     return join(process.env.XDG_CONFIG_HOME || join(resolveHomeDir(), ".config"), "opencode");
 }
 
-function getEnvConfigDir(): string | undefined {
+/** The folder in `OPENCODE_CONFIG_DIR`, or undefined when it is unset or blank. */
+export function getOpenCodeEnvConfigDir(): string | undefined {
     const envConfigDir = process.env.OPENCODE_CONFIG_DIR?.trim();
     return envConfigDir ? resolve(envConfigDir) : undefined;
 }
 
 function getCliConfigDir(): string {
-    return getEnvConfigDir() ?? getOpenCodeGlobalConfigDir();
+    return getOpenCodeEnvConfigDir() ?? getOpenCodeGlobalConfigDir();
 }
 
 /**
@@ -98,7 +99,7 @@ export function getOpenCodeConfigFiles(): { json: string; jsonc: string } {
  */
 export function getOpenCodeConfigDirs(): string[] {
     const dirs = [getOpenCodeGlobalConfigDir(), join(resolveHomeDir(), ".opencode")];
-    const envDir = getEnvConfigDir();
+    const envDir = getOpenCodeEnvConfigDir();
     if (envDir) dirs.push(envDir);
     return [...new Set(dirs)];
 }
