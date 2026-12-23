@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import {
-    cloneKeepingCoveredInstructionMarks,
+    cloneWithHiddenInfo,
     markCoveredInstructionRow,
     markHostInstructionRow,
     markRetiredInstructionRow,
@@ -36,7 +36,7 @@ test("LKG instruction rows: a recorded retirement captures only its native row's
     markHostInstructionRow(input[1]!.info, { id: "retired-native-row" });
     const projected = projectLkgEntry(input);
     const retired = () => {
-        const output = cloneKeepingCoveredInstructionMarks(input);
+        const output = cloneWithHiddenInfo(input);
         output[1]!.parts = [];
         markRetiredInstructionRow(output[1]!.info);
         return output;
@@ -88,7 +88,7 @@ test("LKG instruction rows: post-anchor retirements stay retired while the untou
         },
     ];
     markHostInstructionRow(input[1]!.info, { id: "retired-native-row" });
-    const output = cloneKeepingCoveredInstructionMarks(input);
+    const output = cloneWithHiddenInfo(input);
     output[1]!.parts = [];
     markRetiredInstructionRow(output[1]!.info);
     const built = buildLkgPrefix(input, output)!;
@@ -125,7 +125,7 @@ test("LKG instruction rows: post-anchor retirements stay retired while the untou
             markHostInstructionRow(messages[1]!.info, { id: "different-native-row" });
         },
     ]) {
-        const invalid = cloneKeepingCoveredInstructionMarks(output);
+        const invalid = cloneWithHiddenInfo(output);
         change(invalid);
         const fallback = buildLkgPrefix(input, invalid)!;
         expect(fallback.anchorIndex).toBe(0);

@@ -2,7 +2,7 @@
 
 import { describe, expect, it } from "bun:test";
 import {
-    cloneKeepingCoveredInstructionMarks,
+    cloneWithHiddenInfo,
     hostInstructionRow,
     isCoveredInstructionRow,
     isHostRenderedSystemMessage,
@@ -84,7 +84,7 @@ describe("host-served rows", () => {
         const row = { id: "native-row", seq: 9 };
         markHostInstructionRow(message.info, row);
         expect(JSON.stringify(message)).toBe(original);
-        const copy = cloneKeepingCoveredInstructionMarks([message]);
+        const copy = cloneWithHiddenInfo([message]);
         expect(hostInstructionRow(copy[0]!.info)).toEqual(row);
         expect(JSON.stringify(copy[0])).toBe(original);
     });
@@ -101,7 +101,7 @@ describe("covered instruction rows", () => {
         });
         const user = { info: { id: "u1", role: "user" }, parts: [{ type: "text", text: "hi" }] };
         const input = [covered, user];
-        const copy = cloneKeepingCoveredInstructionMarks(input);
+        const copy = cloneWithHiddenInfo(input);
         expect(JSON.stringify(copy)).toBe(JSON.stringify(input));
         expect(copy[0]).not.toBe(covered);
         expect(isCoveredInstructionRow(copy[0]?.info)).toBe(true);
@@ -115,3 +115,15 @@ function markCoveredInstructionRowOn<T extends { info: object }>(message: T): T 
     markCoveredInstructionRow(message.info);
     return message;
 }
+
+// OpenCode 2 hides a message's creation time this way when time markers are off.
+it("a retry copy keeps a hidden creation time, hidden and as a value of its own", () => {
+    const time = { created: 5 };
+    const message = { info: { id: "a1", role: "assistant" }, parts: [] };
+    Object.defineProperty(message.info, "time", { value: time, enumerable: false });
+    const copied = cloneWithHiddenInfo([message])[0]!;
+    const copiedTime = (copied.info as { time?: unknown }).time;
+    expect(copiedTime).toEqual(time);
+    expect(copiedTime).not.toBe(time);
+    expect(JSON.stringify(copied)).toBe(JSON.stringify(message));
+});

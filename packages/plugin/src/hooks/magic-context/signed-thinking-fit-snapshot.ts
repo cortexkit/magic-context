@@ -1,5 +1,5 @@
 import { sessionLog } from "../../shared/logger";
-import { cloneKeepingCoveredInstructionMarks } from "./host-served-rows";
+import { cloneWithHiddenInfo } from "./host-served-rows";
 
 /**
  * The input the signed-thinking fit retry restarts a pass from.
@@ -33,7 +33,7 @@ export function takeSignedThinkingFitSnapshot<T extends { info: object }>(args: 
     let snapshot: T[] | null = null;
     if (args.held && !args.compactionOff) {
         try {
-            snapshot = cloneKeepingCoveredInstructionMarks(args.entryOrder as T[]);
+            snapshot = cloneWithHiddenInfo(args.entryOrder as T[]);
         } catch (error) {
             // Without a copy the retry cannot run; an over-window held pass is
             // then refused instead (see the transform's final fit check).

@@ -157,10 +157,7 @@ import {
 import type { LiveModelBySession } from "./hook-handlers";
 import { forgetHostCheckpointPass, revertHostCheckpointPass } from "./host-checkpoint-ride";
 import type { HostRowReclaim } from "./host-served-rows";
-import {
-    cloneKeepingCoveredInstructionMarks,
-    takeCoveredInstructionRows,
-} from "./host-served-rows";
+import { cloneWithHiddenInfo, takeCoveredInstructionRows } from "./host-served-rows";
 import {
     capturePrefixTrimSourceOrder,
     findHostCompactionWindow,
@@ -2325,7 +2322,7 @@ export function createTransform(deps: TransformDeps) {
             contextUsageEarly.percentage >= BLOCK_UNTIL_DONE_PERCENTAGE
         ) {
             try {
-                joinRetryInput = cloneKeepingCoveredInstructionMarks(entryOrderForThinkingFit);
+                joinRetryInput = cloneWithHiddenInfo(entryOrderForThinkingFit);
             } catch (error) {
                 sessionLog(
                     sessionId,
@@ -4508,6 +4505,9 @@ export function createTransform(deps: TransformDeps) {
                         `transform: the emergency drop alone is not enough after the size refusal; waiting for the compartment agent (${measured})`,
                     );
                     messages.splice(0, messages.length, ...joinRetryInput);
+                    // This run's request is never sent, so the host checkpoint it
+                    // settled is pending again for the run that is.
+                    revertHostCheckpointPass(sessionId, deps.pendingMaterializationSessions);
                     // What the provider refused is no longer what this pass starts
                     // from: the drops above are saved. Without a complete count of
                     // the result, take them off the refused size.
@@ -4562,6 +4562,8 @@ export function createTransform(deps: TransformDeps) {
                         "fit_retry",
                     );
                     messages.splice(0, messages.length, ...originalForThinkingFit);
+                    // Not sent, as above: what this run settled is pending again.
+                    revertHostCheckpointPass(sessionId, deps.pendingMaterializationSessions);
                     try {
                         await transform({}, output);
                     } finally {

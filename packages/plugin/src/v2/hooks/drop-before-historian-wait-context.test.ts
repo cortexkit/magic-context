@@ -2,7 +2,13 @@ import { expect, spyOn, test } from "bun:test";
 import { addNote, getTagsBySession, updateSessionMeta } from "../../features/magic-context/storage";
 import { recordOverflowDetected } from "../../features/magic-context/storage-meta-persisted";
 import * as incremental from "../../hooks/magic-context/compartment-runner-incremental";
+import * as checkpointRide from "../../hooks/magic-context/host-checkpoint-ride";
+import { forgetInMemorySlot, getInMemorySlot } from "../../hooks/magic-context/lkg-slot";
 import { onNoteTrigger } from "../../hooks/magic-context/note-nudger";
+import {
+    hasPendingMaterializationOrigin,
+    requestPendingMaterialization,
+} from "../../hooks/magic-context/pending-materialization";
 import { oc2ContextFixture } from "./__tests__/oc2-context.fixture";
 
 const refusal = JSON.stringify({ error: { name: "ContextOverflowError", message: "refused" } });
@@ -116,80 +122,120 @@ test.each([
  * attempt added must be in the request once: the summarized history, the
  * instruction rows it covers, time markers, a note reminder and compressed text.
  * The next pass starts from the host's messages again and repeats these bytes.
+ * The second attempt must also find what the first one settled without being
+ * sent: a /compact that came with the refusal, and the hidden creation times
+ * without which no last good request is saved.
  */
-test("OpenCode 2: a pass that waits after the drop serves one preparation of the host's messages", async () => {
-    const f = await oc2ContextFixture(1206, {
-        area: "drop-before-historian-wait",
-        cacheTtl: "never",
-        historian: true,
-        limit: { context: 100_000, input: 90_000 },
-        configOverrides: { caveman_text_compression: { enabled: true, min_chars: 100 } },
-    });
-    let release: () => void = () => {};
-    const held = new Promise<void>((resolve) => {
-        release = resolve;
-    });
-    let summarized = 0;
-    const historian = spyOn(incremental, "runCompartmentAgent").mockImplementation(async (deps) => {
-        await held;
-        f.compartment(summarized);
-        updateSessionMeta(f.db, f.session, { compartmentInProgress: false });
-        deps.onCompartmentStatePublished?.(f.session);
-    });
-    try {
-        await f.pass();
-        // The first summary covers an instruction row.
-        f.compartment(f.rows.findIndex((row, index) => index > 8 && row.type === "assistant"));
-        // Only the next summary can take this prompt off the request.
-        f.user(`Inspect the reports.${" the".repeat(88_000)}`, 600_000);
-        summarized = f.rows.length;
-        for (let n = 0; n < 6; n++)
-            f.respondWithTool(
-                {
-                    name: "bash",
-                    input: { command: `step ${n}` },
-                    output: `output-${n} ${" the".repeat(15_000)}`,
-                },
-                100,
+test.each([
+    ["on", true, 1206],
+    ["off", false, 1207],
+] as const)(
+    "OpenCode 2: a pass that waits after the drop serves one preparation of the host's messages (time markers %s)",
+    async (_, temporal, seed) => {
+        const f = await oc2ContextFixture(seed, {
+            area: "drop-before-historian-wait",
+            temporal,
+            cacheTtl: "never",
+            historian: true,
+            limit: { context: 100_000, input: 90_000 },
+            configOverrides: { caveman_text_compression: { enabled: true, min_chars: 100 } },
+        });
+        let release: () => void = () => {};
+        const held = new Promise<void>((resolve) => {
+            release = resolve;
+        });
+        let summarized = 0;
+        const historian = spyOn(incremental, "runCompartmentAgent").mockImplementation(
+            async (deps) => {
+                await held;
+                f.compartment(summarized);
+                updateSessionMeta(f.db, f.session, { compartmentInProgress: false });
+                deps.onCompartmentStatePublished?.(f.session);
+            },
+        );
+        const begin = checkpointRide.beginHostCheckpointPass;
+        let pending: Set<string> | undefined;
+        /** Whether the /compact was still pending when each attempt's last phase began. */
+        const compactPending: boolean[] = [];
+        const attempts = spyOn(checkpointRide, "beginHostCheckpointPass").mockImplementation(
+            (session, sessions) => {
+                pending = sessions;
+                compactPending.push(
+                    hasPendingMaterializationOrigin(sessions, session, "host_compaction"),
+                );
+                begin(session, sessions);
+            },
+        );
+        try {
+            await f.pass();
+            // The first summary covers an instruction row.
+            f.compartment(f.rows.findIndex((row, index) => index > 8 && row.type === "assistant"));
+            // Only the next summary can take this prompt off the request.
+            f.user(`Inspect the reports.${" the".repeat(88_000)}`, 600_000);
+            summarized = f.rows.length;
+            for (let n = 0; n < 6; n++)
+                f.respondWithTool(
+                    {
+                        name: "bash",
+                        input: { command: `step ${n}` },
+                        output: `output-${n} ${" the".repeat(15_000)}`,
+                    },
+                    100,
+                );
+            f.user("Go on.", 600_000);
+            const before = await f.pass();
+            await f.httpReply(before.draft, 400, refusal);
+            const { providerID, id } = before.draft.model;
+            recordOverflowDetected(
+                f.db,
+                f.session,
+                undefined,
+                `${providerID}/${id}`,
+                "provider_overflow",
             );
-        f.user("Go on.", 600_000);
-        const before = await f.pass();
-        await f.httpReply(before.draft, 400, refusal);
-        const { providerID, id } = before.draft.model;
-        recordOverflowDetected(
-            f.db,
-            f.session,
-            undefined,
-            `${providerID}/${id}`,
-            "provider_overflow",
-        );
-        addNote(f.db, "session", { sessionId: f.session, content: "Check the cache report." });
-        onNoteTrigger(f.db, f.session, "commit_detected");
-        f.user("Continue.", 600_000);
-        const waited = f.attempt();
-        release();
-        const { draft, error, logs } = await waited;
-        expect(error).toBeUndefined();
-        expect(logs.join("\n")).toContain("the emergency drop alone is not enough");
-        // Two attempts edited these messages; each addition is here once.
-        const served = JSON.stringify(draft.messages);
-        const times = (text: string) => served.split(text).length - 1;
-        expect(times("<session-history>")).toBe(1);
-        expect(times("Review history 0")).toBe(1);
-        expect(times("Check the cache report.")).toBe(1);
-        expect(times("Today's date is now: day 2.")).toBe(1);
-        expect(times("<!-- +10m -->\\nContinue.")).toBe(1);
-        expect(getTagsBySession(f.db, f.session).some((tag) => (tag.cavemanDepth ?? 0) > 0)).toBe(
-            true,
-        );
-        f.respond(1, 20_000);
-        const next = await f.pass();
-        expect(JSON.stringify(next.draft.messages.slice(0, draft.messages.length))).toBe(
-            JSON.stringify(draft.messages),
-        );
-    } finally {
-        release();
-        historian.mockRestore();
-        await f.cleanup();
-    }
-}, 60_000);
+            addNote(f.db, "session", { sessionId: f.session, content: "Check the cache report." });
+            onNoteTrigger(f.db, f.session, "commit_detected");
+            f.user("Continue.", 600_000);
+            requestPendingMaterialization(pending!, f.session, "host_compaction");
+            checkpointRide.noteHostCheckpointCommit(f.session, {
+                changed: true,
+                previousCoverage: null,
+            });
+            compactPending.length = 0;
+            forgetInMemorySlot(f.session);
+            const waited = f.attempt();
+            release();
+            const { draft, error, logs } = await waited;
+            expect(error).toBeUndefined();
+            expect(logs.join("\n")).toContain("the emergency drop alone is not enough");
+            expect(compactPending).toEqual([true, true]);
+            // The attempt that was sent settled it.
+            expect(hasPendingMaterializationOrigin(pending!, f.session, "host_compaction")).toBe(
+                false,
+            );
+            expect(getInMemorySlot(f.session)).toBeDefined();
+            // Two attempts edited these messages; each addition is here once.
+            const served = JSON.stringify(draft.messages);
+            const times = (text: string) => served.split(text).length - 1;
+            expect(times("<session-history>")).toBe(1);
+            expect(times("Review history 0")).toBe(1);
+            expect(times("Check the cache report.")).toBe(1);
+            expect(times("Today's date is now: day 2.")).toBe(1);
+            expect(times("<!-- +10m -->\\nContinue.")).toBe(temporal ? 1 : 0);
+            expect(
+                getTagsBySession(f.db, f.session).some((tag) => (tag.cavemanDepth ?? 0) > 0),
+            ).toBe(true);
+            f.respond(1, 20_000);
+            const next = await f.pass();
+            expect(JSON.stringify(next.draft.messages.slice(0, draft.messages.length))).toBe(
+                JSON.stringify(draft.messages),
+            );
+        } finally {
+            release();
+            attempts.mockRestore();
+            historian.mockRestore();
+            await f.cleanup();
+        }
+    },
+    60_000,
+);
