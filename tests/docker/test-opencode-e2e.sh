@@ -317,12 +317,12 @@ for _ in $(seq 1 150); do
 done
 # Subscribe globally before /config bootstraps the instance. The project event
 # endpoint bootstraps before subscribing and can miss plugin load failures.
-# Retain the existing 20s config deadline. Keep reading until the server stops:
-# /config can return before asynchronous plugin initialization publishes errors.
+# Keep reading until the server stops: /config can return before asynchronous
+# plugin initialization publishes errors.
 node --input-type=module - "$PWD" "$LOG_DIR/dual-instance-a-config.json" > "$EVENTS_LOG" 2>&1 <<'JS' &
 import { writeFileSync } from "node:fs";
 const controller = new AbortController();
-const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(20000)]);
+const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(60000)]);
 let events;
 try {
     const response = await fetch("http://127.0.0.1:4098/global/event", { signal });
@@ -353,7 +353,9 @@ try {
 }
 JS
 EVENTS_PID=$!
-for _ in $(seq 1 150); do
+# How long this boot takes isn't under test. Allow as much time as the fetch
+# above, because a slow runner once needed more than 15 seconds here.
+for _ in $(seq 1 600); do
     [[ -s "$DUAL_A_MC" ]] && break
     kill -0 "$DUAL_A_PID" 2>/dev/null || break
     sleep 0.1
