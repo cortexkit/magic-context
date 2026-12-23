@@ -283,7 +283,7 @@ fn a_kept_copy_follows_every_change_of_the_store() {
         .unwrap();
         assert_eq!(conn.last_insert_rowid(), rowid);
     }
-    let changes: [Change; 14] = [
+    let changes: [Change; 16] = [
         ("a new message", |conn| {
             generated::message(conn, MAIN, 801, "user", "freshterm the kada");
         }),
@@ -305,6 +305,9 @@ fn a_kept_copy_follows_every_change_of_the_store() {
         }),
         ("the time itself", |conn| {
             run(conn, "UPDATE message_fts_rowid_map SET message_time_ms=1760000000000 WHERE message_ordinal=900");
+        }),
+        ("messages that are the agent's now", |conn| {
+            run(conn, "UPDATE message_history_fts SET role='assistant' WHERE session_id='main-chat' AND CAST(message_ordinal AS INTEGER) BETWEEN 802 AND 808");
         }),
         ("a new summary", |conn| {
             generated::summary(conn, MAIN, 71, (790, 800), &mut Words::new(5));
@@ -336,6 +339,12 @@ fn a_kept_copy_follows_every_change_of_the_store() {
         ("a chat that left the project", |conn| {
             run(conn, "UPDATE session_projects SET project_path='another project' WHERE session_id='small-003'");
         }),
+        ("a chat that left the project under one harness", |conn| {
+            run(
+                conn,
+                "DELETE FROM session_projects WHERE session_id='small-005' AND harness='pi'",
+            );
+        }),
         (
             "an erased chat, with what the store counted of it",
             |conn| {
@@ -355,6 +364,14 @@ fn a_kept_copy_follows_every_change_of_the_store() {
         &conn,
         "DELETE FROM compartment_history_versions WHERE session_id='small-004'",
     );
+    // This chat belongs to the project under two harnesses, and one of its
+    // summaries was written under the second.
+    run(
+        &conn,
+        "INSERT INTO session_projects(session_id,harness,project_path,updated_at)
+              SELECT session_id,'pi',project_path,1 FROM session_projects WHERE session_id='small-005';
+         UPDATE compartments SET harness='pi' WHERE session_id='small-005' AND sequence=2;",
+    );
     let own_words = |chat: &str| -> String {
         conn.query_row(
             "SELECT content FROM compartments WHERE session_id=?1 AND sequence=2",
@@ -372,7 +389,7 @@ fn a_kept_copy_follows_every_change_of_the_store() {
     ]
     .map(str::to_owned)
     .into_iter()
-    .chain(["small-002", "small-003", "small-004"].map(own_words))
+    .chain(["small-002", "small-003", "small-004", "small-005"].map(own_words))
     .map(|query| serde_json::json!({"query":query,"limit":3}))
     .collect();
     inputs.push(serde_json::json!({"query":"freshterm the","from":"2025-10-01","to":"2025-10-11"}));
@@ -380,19 +397,24 @@ fn a_kept_copy_follows_every_change_of_the_store() {
     let mut copy = HistoryCopy::default();
     let mut before: Vec<_> = inputs
         .iter()
+        .chain(&inputs)
         .map(|input| copied(&history, &conn, input, &mut copy))
         .collect();
     for (what, change) in changes {
         change(&conn);
-        let wanted: Vec<_> = inputs
-            .iter()
-            .map(|input| direct(&history, &conn, input))
-            .collect();
-        assert_ne!(wanted, before, "{what} should change an answer");
-        for (input, wanted) in inputs.iter().zip(&wanted) {
-            let found = copied(&history, &conn, input, &mut copy);
-            assert_eq!(&found, wanted, "{what}: {input}");
+        // A search may have read the project's chats before the change, or
+        // after it. A chat known under two harnesses is searched only once
+        // one of them is left.
+        let fresh = History::for_keeper(&conn, PROJECT).unwrap();
+        let mut wanted = Vec::new();
+        for history in [&history, &fresh] {
+            for input in &inputs {
+                let found = copied(history, &conn, input, &mut copy);
+                wanted.push(direct(history, &conn, input));
+                assert_eq!(Some(&found), wanted.last(), "{what}: {input}");
+            }
         }
+        assert_ne!(wanted, before, "{what} should change an answer");
         before = wanted;
     }
 }
@@ -450,6 +472,27 @@ fn a_copy_that_was_not_finished_in_time_is_finished_by_the_next_search() {
         copied(&history, &conn, &input, &mut copy),
         direct(&history, &conn, &input)
     );
+}
+
+#[test]
+fn a_search_that_panics_leaves_an_empty_copy() {
+    let conn = store();
+    let history = History::for_keeper(&conn, PROJECT).unwrap();
+    let shared = SharedCopy::new(HistoryCopy::default());
+    let level = |copy: &mut HistoryCopy| {
+        copy.sync(&conn, &history, stop())?;
+        Ok(copy.rows_read())
+    };
+    let read = shared.with(stop(), level).unwrap();
+    assert!(read.0 > 0 && read.1 > 0, "{read:?}");
+    // A search that ends as usual gives back what it read.
+    assert_eq!(shared.with(stop(), |copy| Ok(copy.rows_read())), Ok(read));
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        shared.with(stop(), |_| -> Result<(), String> { panic!("in a search") })
+    }));
+    assert!(panicked.is_err());
+    assert_eq!(shared.with(stop(), |copy| Ok(copy.rows_read())), Ok((0, 0)));
+    assert_eq!(shared.with(stop(), level), Ok(read));
 }
 
 #[test]
