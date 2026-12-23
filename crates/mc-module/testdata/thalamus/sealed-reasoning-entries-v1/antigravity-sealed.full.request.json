@@ -1,0 +1,11 @@
+{
+  "method": "session.entries",
+  "params": {
+    "detail": "full",
+    "select": {
+      "after_ordinal": 1,
+      "by": "after",
+      "limit": 1
+    }
+  }
+}

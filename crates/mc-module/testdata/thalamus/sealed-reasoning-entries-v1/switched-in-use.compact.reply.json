@@ -1,0 +1,71 @@
+{
+  "entries": [
+    {
+      "digest": "755eba0eb4daf872d3999af80461c5b9e2ec96a95e58953374a199066b89d221",
+      "mid": "msg_1e107506e7f322db351ec027e70700819ad5bb5eb114c22ef4b81c4ea5a282a0",
+      "ordinal": 6,
+      "parts": [
+        {
+          "digest": "420a4c20acd7597645a1482fbcd852943740b994b319adec69e316da0ee977dd",
+          "id": "0",
+          "kind": "text",
+          "tag": 6,
+          "text": "I'll look.",
+          "tokens": {
+            "count": 9
+          }
+        },
+        {
+          "call_id": "again",
+          "digest": "6669a3ebf204916862f2c3f7584de81863df4effc1ed1562f7c118cf4c015e48",
+          "id": "1",
+          "input": {
+            "path": "again"
+          },
+          "kind": "tool",
+          "name": "read",
+          "output_bytes": 16,
+          "status": "completed",
+          "tag": 7,
+          "tokens": {
+            "input": 9,
+            "output": 7
+          }
+        },
+        {
+          "call_id": "other",
+          "digest": "aefaec35592f829a1f1f428d7e115109385ef53e9848c7946c6a01d95c803892",
+          "id": "2",
+          "input": {
+            "path": "other"
+          },
+          "kind": "tool",
+          "name": "read",
+          "output_bytes": 16,
+          "status": "completed",
+          "tag": 8,
+          "tokens": {
+            "input": 9,
+            "output": 7
+          }
+        }
+      ],
+      "role": "assistant",
+      "written_at": 1005
+    }
+  ],
+  "head": {
+    "applied_view": {
+      "checksum": "5044edd48551c9a1531e26372c9fe36d13d391ffc668b813778c9883108b6f39",
+      "version": 1
+    },
+    "newest": {
+      "digest": "506bb9eb5faf790a57426c88848b22e36a5cb0240f4aa707e5a54187648fcfbc",
+      "mid": "msg_cea87706f11c69882e80219f96aad7cbf519951f014a21bedcc99317a88a3364",
+      "ordinal": 13
+    }
+  },
+  "next_after": 6,
+  "token_family": "claude-v5/1",
+  "token_family_exact": true
+}

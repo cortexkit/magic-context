@@ -148,7 +148,7 @@ In desktop Settings, Simple shows the basics, Advanced adds more controls, and E
 
 Settings apply as soon as they are saved; no restart is needed. Each setting below says who can set it: you alone, or also a workspace and a project. Your own settings are in `~/.config/cortexkit/magic-context.jsonc` (`%APPDATA%\cortexkit\magic-context.jsonc` on Windows); a project's are in `.cortexkit/magic-context.jsonc` in the project. The desktop app's Settings screen edits the same keys.
 
-A key that names models, such as the execute threshold, takes `default` for every model plus entries for a provider and model (`anthropic/claude-opus-5-5`) or a model alone.
+A key that names models, such as the execute threshold, takes `default` for every model plus entries for a provider and model (`anthropic/claude-opus-5-6`) or a model alone.
 
 Several settings mention the *history head*: the block at the very start of the conversation in which Magic Context places the summaries of older history, the project's memories and its architecture documents.
 

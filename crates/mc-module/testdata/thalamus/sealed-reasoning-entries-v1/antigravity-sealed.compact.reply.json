@@ -1,0 +1,43 @@
+{
+  "entries": [
+    {
+      "digest": "5db82d962df09dd203d9ca8760078728edda6553ca3ff16dc44e0b9e19963af9",
+      "mid": "step-1",
+      "ordinal": 2,
+      "parts": [
+        {
+          "digest": "1c22ad5ff8869478278341e82152d066f9551f6cfeeef378056c27c6f830ea05",
+          "id": "0",
+          "kind": "reasoning",
+          "text_bytes": 21
+        },
+        {
+          "digest": "9b53cbbaf392d096ec715c5e6d14bafc3f532d47f303286bfe5817d8111f3095",
+          "id": "1",
+          "kind": "text",
+          "tag": 2,
+          "text": "closed 1",
+          "tokens": {
+            "count": 8
+          }
+        }
+      ],
+      "role": "assistant",
+      "written_at": 1010
+    }
+  ],
+  "head": {
+    "applied_view": {
+      "checksum": "5044edd48551c9a1531e26372c9fe36d13d391ffc668b813778c9883108b6f39",
+      "version": 1
+    },
+    "newest": {
+      "digest": "506bb9eb5faf790a57426c88848b22e36a5cb0240f4aa707e5a54187648fcfbc",
+      "mid": "msg_cea87706f11c69882e80219f96aad7cbf519951f014a21bedcc99317a88a3364",
+      "ordinal": 13
+    }
+  },
+  "next_after": 2,
+  "token_family": "claude-v5/1",
+  "token_family_exact": true
+}

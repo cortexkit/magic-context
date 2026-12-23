@@ -6,6 +6,7 @@ use crate::index::{Extend, Index};
 use crate::search::messages::content_of;
 use crate::summary::chunk::{build_with, Lines};
 use crate::transport::decode_session_entries;
+use cortexkit_role_compaction::part::{Part, PartBody};
 use cortexkit_role_compaction::read::{entry_digest, Entry, ReadPage};
 
 const HARNESSES: [&str; 4] = ["opencode2", "pi", "claude-code", "antigravity"];
@@ -83,6 +84,81 @@ fn a_sealed_copy_reads_the_same_in_summaries_and_search() {
                 "{harness} {}",
                 held.ordinal
             );
+        }
+    }
+}
+
+/// Some harnesses keep a reply's thinking beside the reply. While the reply
+/// is in use its entry shows no trace of it; sealed, the thinking is a
+/// reasoning part of the entry, which moves the ids of the parts after it and
+/// changes the entry's digest. Nothing else may change, and the words of the
+/// thinking may not reach a summary or the search.
+#[test]
+fn thinking_that_joins_a_sealed_reply_changes_only_ids_and_the_entry_digest() {
+    let entry = |stem: &str, form: &str| -> Entry {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("testdata/thalamus/sealed-reasoning-entries-v1")
+            .join(format!("{stem}.{form}.reply.json"));
+        let body: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let page = serde_json::to_vec(&body["result"]).unwrap();
+        let mut page = decode_session_entries("sample", &page).unwrap();
+        assert_eq!(page.entries.len(), 1);
+        page.entries.remove(0)
+    };
+    let thinking = |entry: &Entry| -> Vec<Part> {
+        let reasoning = |part: &&Part| matches!(part.body, PartBody::Reasoning { .. });
+        entry.parts.iter().filter(reasoning).cloned().collect()
+    };
+    let counter = crate::count::Counter::for_model(None);
+    for stem in ["antigravity", "switched"] {
+        for form in ["full", "compact"] {
+            let mut held = entry(&format!("{stem}-in-use"), form);
+            let mut sealed = entry(&format!("{stem}-sealed"), form);
+            assert_ne!(held.digest, sealed.digest, "{stem} {form}");
+            assert_eq!(
+                sealed.digest,
+                entry_digest(sealed.role.clone(), sealed.notice.as_ref(), &sealed.parts)
+            );
+            let hidden = thinking(&sealed);
+            assert!(hidden.len() > thinking(&held).len());
+            assert!(hidden
+                .iter()
+                .all(|part| part.seal.is_none() && part.tag.is_none()));
+
+            // What this module names a part by, its number and digest, stays.
+            let numbered = |entry: &Entry| -> Vec<_> {
+                entry
+                    .parts
+                    .iter()
+                    .filter_map(|part| Some((part.tag?, part.digest.clone())))
+                    .collect()
+            };
+            assert_eq!(numbered(&held), numbered(&sealed), "{stem} {form}");
+
+            assert_eq!(content_of(&held), content_of(&sealed), "{stem} {form}");
+            for lines in [Lines::Merged, Lines::PerMessage] {
+                let text = |entry: &Entry| {
+                    build_with(std::slice::from_ref(entry), 100_000, lines, counter)
+                        .map(|chunk| chunk.input)
+                };
+                assert_eq!(text(&held), text(&sealed), "{stem} {form}");
+            }
+
+            // The runner says that the reply is sealed now, so the changed
+            // digest is no changed transcript.
+            (held.ordinal, sealed.ordinal) = (1, 1);
+            let mut newest = held.clone();
+            (newest.ordinal, newest.mid) = (2, "after-the-border".into());
+            let mut index = Index::default();
+            index.extend_counted([held, newest], None);
+            index.note_sealed_through(Some(1));
+            assert_eq!(
+                index.extend_counted([sealed.clone()], None),
+                Extend::Continued,
+                "{stem} {form}"
+            );
+            assert_eq!(index.entries()[0], sealed);
         }
     }
 }
