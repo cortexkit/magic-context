@@ -3,17 +3,21 @@ import { drainNotifications, registerNotificationSink } from "../../shared/rpc-n
 import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
 /// <reference types="bun-types" />
 
-import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resolveProjectIdentityForSession } from "../../features/magic-context/memory/project-identity";
 import { recordMessageFtsRowid } from "../../features/magic-context/message-fts-rowid-map";
+import { indexMessagesAfterOrdinal } from "../../features/magic-context/message-index";
 import {
     __resetMessageIndexAsyncForTests,
+    getMessageIndexQueueHeapStats,
+    isMessageIndexSearchable,
     isSessionReconciled,
 } from "../../features/magic-context/message-index-async";
 import { computeHardCacheExpired, createScheduler } from "../../features/magic-context/scheduler";
+import { searchMessageHistory } from "../../features/magic-context/search";
 import { recordSessionProjectIdentity } from "../../features/magic-context/session-project-storage";
 import {
     seedRetainedSession,
@@ -1856,14 +1860,68 @@ describe("createEventHandler", () => {
                 tokenCount: null,
             },
         ]);
-        // The removal path clears synchronously. Async reconciliation is scheduled
-        // separately, so searches during this tiny rebuild window see no message hits.
+        // These rows have no source identity, so the removed message has no known
+        // position. Search stays closed until the undo is recorded; the rows follow.
+        expect(isMessageIndexSearchable("ses-removed")).toBe(false);
+        expect(isSessionReconciled("ses-removed")).toBe(false);
+        while (getMessageIndexQueueHeapStats().queueLength > 0)
+            await new Promise<void>((resolve) => setImmediate(resolve));
         expect(countIndexedMessages("ses-removed", "msg-removed")).toBe(0);
         expect(countIndexedMessages("ses-removed", "msg-keep")).toBe(0);
         expect(countMessageIndexRows("ses-removed")).toBe(0);
-        expect(isSessionReconciled("ses-removed")).toBe(false);
         expect(deps.tagger.cleanup).toHaveBeenCalledWith("ses-removed");
         expect(onRustWireInvalidated).toHaveBeenCalledWith("ses-removed");
+    });
+
+    it("hides a removed message and later ones at once, even when the cleanup fails", async () => {
+        useTempDataHome("context-event-message-removed-hidden-");
+        const deps = createDeps(new Map());
+        const sessionId = "ses-hidden";
+        const texts = ["kept words", "removed words", "later words"];
+        indexMessagesAfterOrdinal(
+            deps.db,
+            sessionId,
+            texts.map((text, index) => ({
+                id: `msg-${index + 1}`,
+                ordinal: index + 1,
+                role: "user",
+                parts: [{ type: "text", text }],
+            })),
+            0,
+        );
+        const found = (query: string) =>
+            searchMessageHistory(deps.db, {
+                sessionId,
+                query,
+                probes: [],
+                limit: 5,
+                collectDiagnostics: false,
+                dateRange: null,
+            }).results.map((hit) => hit.messageId);
+        // The first transaction records the undo, the second cleans up the tags.
+        const transaction = deps.db.transaction.bind(deps.db);
+        let writes = 0;
+        const busy = spyOn(deps.db, "transaction").mockImplementation(((fn: () => unknown) => {
+            if (writes++ === 1) throw new Error("database is locked");
+            return transaction(fn);
+        }) as typeof deps.db.transaction);
+        try {
+            await createEventHandler(deps)({
+                event: {
+                    type: "message.removed",
+                    properties: { sessionID: sessionId, messageID: "msg-2" },
+                },
+            });
+        } finally {
+            busy.mockRestore();
+        }
+        expect(writes).toBe(2);
+        expect(deps.tagger.cleanup).not.toHaveBeenCalled();
+        expect(found("removed")).toEqual([]);
+        expect(found("later")).toEqual([]);
+        expect(found("kept")).toEqual(["msg-1"]);
+        while (getMessageIndexQueueHeapStats().queueLength > 0)
+            await new Promise<void>((resolve) => setImmediate(resolve));
     });
 
     it("resets the reasoning watermark when removed tags exceed the remaining max tag", async () => {

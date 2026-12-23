@@ -608,7 +608,8 @@ describe("message-index-async", () => {
         );
         scheduleReconciliation(db, "stalled", reader);
         await waitUntil(() => getLastIndexedOrdinal(db, "stalled") === 305);
-        expect(pages).toEqual([2, 102, 202, 302]);
+        // The first read is the single message that proves the index end is still current.
+        expect(pages).toEqual([1, 2, 102, 202, 302]);
         expect(searchMessageIds(db, "stalled", '"backfill 305"')).toEqual(["m-305"]);
     });
 
@@ -765,6 +766,8 @@ function heldRetireWorker() {
         },
         cancel() {},
         logFallback() {},
+        // No worker thread: the undo removal runs its steps on this thread instead.
+        removeUndone: async () => ({ kind: "unavailable" as const }),
         async retire() {
             if (++retires !== 1) return;
             enter();

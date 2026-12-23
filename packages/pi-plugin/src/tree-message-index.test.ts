@@ -126,6 +126,33 @@ it("tree branch change clears abandoned rows and rebuilds the active path", asyn
 	}
 });
 
+it("tree branch change to equal length writes only the new branch", async () => {
+	const { db, navigate, search } = fixture();
+	try {
+		// A rewritten row gets the current time, so this value survives only untouched.
+		db.prepare(
+			"UPDATE message_history_source SET updated_at = 7 WHERE session_id = ?",
+		).run(sessionId);
+		await navigate();
+		await dispatchIndexTimers(100);
+		expect(isSessionReconciled(sessionId)).toBe(true);
+		expect(
+			db
+				.prepare(
+					`SELECT message_id AS id, message_ordinal AS ordinal, updated_at = 7 AS untouched
+					 FROM message_history_source WHERE session_id = ? ORDER BY message_ordinal`,
+				)
+				.all(sessionId),
+		).toEqual([
+			{ id: "keep", ordinal: 1, untouched: 1 },
+			{ id: "replacement", ordinal: 2, untouched: 0 },
+		]);
+		expect(await search("abandonedzephyr")).toEqual([]);
+	} finally {
+		db.close();
+	}
+});
+
 it("message search hides abandoned rows while a tree rebuild waits for boot quiet", async () => {
 	const { db, navigate, search } = fixture();
 	try {

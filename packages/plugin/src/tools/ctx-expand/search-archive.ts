@@ -1,4 +1,5 @@
 import { withMessageFtsSessionFilter } from "../../features/magic-context/message-fts-session-filter";
+import { getUndoneIndexBoundary } from "../../features/magic-context/message-index";
 import {
     liveTailRangeTouchesUnresolvedCoverage,
     rangeHasHiddenMessages,
@@ -66,6 +67,8 @@ export function renderSearchArchive(
         }
     }
     return withMessageFtsSessionFilter(db, sessionId, (sessionFirst) => {
+        // Rows above this ordinal were undone and wait for their deletion.
+        const through = Math.min(end, getUndoneIndexBoundary(db, sessionId) ?? end);
         // The sidecar bounds modern stores to this session and ordinal range. A
         // legacy store can still have unmapped FTS rows, so retain a direct read.
         const rows = db.prepare(
@@ -86,8 +89,8 @@ export function renderSearchArchive(
         let lastOrdinal = start - 1;
         let truncated = false;
         const bindings = sessionFirst
-            ? [sessionId, start, end, sessionId, start, end]
-            : [sessionId, start, end];
+            ? [sessionId, start, through, sessionId, start, through]
+            : [sessionId, start, through];
         for (const row of rows.iterate(...bindings) as Iterable<ArchiveRow>) {
             if (!row.content) continue;
             if (!archiveOnly) {

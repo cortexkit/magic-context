@@ -17,7 +17,11 @@ import {
     releaseGitSweepLease,
     renewGitSweepLease,
 } from "./git-commits/sweep-coordinator";
-import type { ReconcilePageInput, ReconcilePageObserver } from "./message-index-reconcile-worker";
+import type {
+    ReconcilePageInput,
+    ReconcilePageObserver,
+    UndoneRemovalInput,
+} from "./message-index-reconcile-worker";
 import { recordSessionProjectIdentity } from "./session-project-storage";
 import { enforceSchemaFence, LATEST_SUPPORTED_VERSION } from "./storage-db";
 
@@ -28,7 +32,10 @@ export interface WriterJob {
     job?: string;
 }
 
-type WriterRequest = ChunkEmbeddingWorkerRequest | { kind: "reconcile"; input: ReconcilePageInput };
+type WriterRequest =
+    | ChunkEmbeddingWorkerRequest
+    | { kind: "reconcile"; input: ReconcilePageInput }
+    | { kind: "remove-undone"; input: UndoneRemovalInput };
 
 export function runChunkEmbeddingWriter(
     workerData: WriterJob,
@@ -89,6 +96,14 @@ export function runChunkEmbeddingWriter(
                     );
                     break;
                 }
+                case "remove-undone": {
+                    activeReconcile = new Int32Array(input.input.cancelled);
+                    const { removeUndoneFtsRows } = await import(
+                        "./message-index-reconcile-worker"
+                    );
+                    value = await removeUndoneFtsRows(db, input.input);
+                    break;
+                }
                 case "replace":
                     replaceCompartmentChunkEmbeddings(db, input.rows, input.sourceKey);
                     break;
@@ -135,7 +150,7 @@ export function runChunkEmbeddingWriter(
         } catch (error) {
             port.postMessage({ error: error instanceof Error ? error.message : String(error) });
         } finally {
-            if (input.kind === "reconcile") {
+            if (input.kind === "reconcile" || input.kind === "remove-undone") {
                 activeReconcile = undefined;
                 if (closing) close();
             }

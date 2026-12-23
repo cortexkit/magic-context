@@ -2,6 +2,7 @@ import { expect, jest, spyOn, test } from "bun:test";
 import * as chunkWriter from "../../features/magic-context/chunk-embedding-writer";
 import {
     getLastIndexedOrdinal,
+    getUndoneIndexBoundary,
     indexBoundedMessagePage,
     markMessageIndexDirty,
 } from "../../features/magic-context/message-index";
@@ -13,7 +14,10 @@ import {
     scheduleReconciliation,
 } from "../../features/magic-context/message-index-async";
 import { createMessageIndexReconciler } from "../../features/magic-context/message-index-reconcile-client";
-import { reconcileFtsPage } from "../../features/magic-context/message-index-reconcile-worker";
+import {
+    reconcileFtsPage,
+    removeUndoneFtsRows,
+} from "../../features/magic-context/message-index-reconcile-worker";
 import { LATEST_SUPPORTED_VERSION } from "../../features/magic-context/storage-db";
 import * as bootQuiet from "../../plugin/boot-quiet";
 import * as logger from "../../shared/logger";
@@ -94,7 +98,8 @@ test("busy reconciliation resumes a clear from the durable cursor without anothe
             await new Promise<void>((resolve) => setImmediate(resolve));
         expect(failures).toBeGreaterThanOrEqual(3);
         expect(getLastIndexedOrdinal(fixture.db, fixture.session)).toBe(0);
-        expect(isMessageIndexSearchable(fixture.session)).toBe(false);
+        // The undo itself is recorded, so search does not wait for the pages.
+        expect(isMessageIndexSearchable(fixture.session)).toBe(true);
         locker.release();
         expect(await locker.exited).toBe(0);
         await drainIndex();
@@ -431,6 +436,8 @@ test("three stale replies hand a reverted page to the serving path", async () =>
                             if (++stale === 11) reconciler.cancelAll();
                         },
                     }),
+                removeUndone: (input: Parameters<typeof removeUndoneFtsRows>[1]) =>
+                    removeUndoneFtsRows(fixture.db, input),
                 close: async () => {},
             }) as ReturnType<typeof chunkWriter.createChunkEmbeddingWriter>,
     );
@@ -444,7 +451,8 @@ test("three stale replies hand a reverted page to the serving path", async () =>
         await drainIndex();
         const expectedPages = Math.ceil(watermark / 100);
         expect(stale).toBe(3 * expectedPages);
-        expect(blocked).toEqual(Array(3 * expectedPages).fill(true));
+        // Pages of a rebuild are written after the undo is recorded, with search open.
+        expect(blocked).toEqual(Array(3 * expectedPages).fill(false));
         expect(getLastIndexedOrdinal(fixture.db, fixture.session)).toBe(watermark);
         expect(isMessageIndexSearchable(fixture.session)).toBe(true);
         expect(read).toHaveBeenCalledTimes(expectedPages);
@@ -695,7 +703,7 @@ test("a missing first anchor returns stale without committing from OFFSET", asyn
     }
 });
 
-test("a queued clear removes old rows after disposal before replacement catch-up", async () => {
+test("a queued undo hides old rows after disposal and replacement catch-up deletes them", async () => {
     __resetMessageIndexAsyncForTests();
     const fixture = await oc2ContextFixture(1104, { temporal: false, instructions: false });
     const path = getSqliteDatabasePath(fixture.raw)!;
@@ -724,15 +732,19 @@ test("a queued clear removes old rows after disposal before replacement catch-up
         });
         await old.stop();
         expect(isMessageIndexSearchable(fixture.session)).toBe(false);
+        const before = indexed();
         await drainIndex(queued);
-        expect(getLastIndexedOrdinal(fixture.db, fixture.session)).toBe(0);
-        expect(indexed()).toBe(0);
+        expect(getLastIndexedOrdinal(fixture.db, fixture.session)).toBe(3);
+        expect(getUndoneIndexBoundary(fixture.db, fixture.session)).toBe(3);
+        expect(indexed()).toBe(before);
         expect(isMessageIndexSearchable(fixture.session)).toBe(true);
         scheduleReconciliation(fixture.db, fixture.session, source);
         expect(queued).toHaveLength(1);
         await drainIndex(queued);
         expect(isMessageIndexSearchable(fixture.session)).toBe(true);
         expect(getLastIndexedOrdinal(fixture.db, fixture.session)).toBe(3);
+        expect(getUndoneIndexBoundary(fixture.db, fixture.session)).toBeNull();
+        expect(indexed()).toBeLessThan(before as number);
     } finally {
         schedule.mockRestore();
         await fixture.cleanup();

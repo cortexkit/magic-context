@@ -61,18 +61,41 @@ function skipStatement(db: Database, sql: string): PreparedStatement {
 }
 export const messageIndexSkipKey = (sessionId: string, messageId: string) =>
     `message_index_skip:${JSON.stringify([sessionId, messageId])}`;
+/** Bounds of every skip key of one session: the first is exclusive below, the second above. */
+export function messageIndexSkipKeyRange(sessionId: string): [string, string] {
+    const session = `message_index_skip:${JSON.stringify([sessionId]).slice(0, -1)}`;
+    // A comma separates the session from the message id, and "-" is the next character.
+    return [`${session},`, `${session}-`];
+}
 export function deleteMessageIndexSkips(db: Database, sessionId: string, messageId?: string): void {
     if (messageId !== undefined) {
         skipStatement(db, "DELETE FROM schema_migrations_meta WHERE key=?").run(
             messageIndexSkipKey(sessionId, messageId),
         );
     } else {
-        const prefix = `message_index_skip:${JSON.stringify([sessionId]).slice(0, -1)},`;
-        skipStatement(db, "DELETE FROM schema_migrations_meta WHERE substr(key,1,length(?))=?").run(
-            prefix,
-            prefix,
+        skipStatement(db, "DELETE FROM schema_migrations_meta WHERE key>? AND key<?").run(
+            ...messageIndexSkipKeyRange(sessionId),
         );
     }
+}
+
+export const messageIndexUndoneKey = (sessionId: string) => `message_index_undone:${sessionId}`;
+
+/**
+ * The last ordinal that survived an undo whose rows are still being deleted, or
+ * null when no such deletion is pending. Rows above it belong to messages the
+ * host no longer has: searches must not return them, and nothing may be indexed
+ * until they are gone, because a new message takes over the ordinal of an
+ * undone one. The mark is stored, so it holds in every process and after a crash.
+ *
+ * The dirty floor cannot say this. A failed edit sets it too, and rows above
+ * that floor are still valid search results.
+ */
+export function getUndoneIndexBoundary(db: Database, sessionId: string): number | null {
+    const row = skipStatement(db, "SELECT value FROM schema_migrations_meta WHERE key=?").get(
+        messageIndexUndoneKey(sessionId),
+    ) as { value: string } | null | undefined;
+    return row ? Number(row.value) : null;
 }
 
 function normalizeIndexText(text: string): string {
@@ -510,32 +533,36 @@ export function isMessageIndexReconciledThrough(
     return getLastIndexedOrdinal(db, sessionId) >= finalWatermark && dirtyFloor === null;
 }
 
-export function deleteIndexedMessage(db: Database, sessionId: string, messageId: string): number {
-    deleteMessageIndexSkips(db, sessionId, messageId);
-    const row = getCountIndexedMessageStatement(db).get(sessionId, messageId) as CountRow | null;
-    const count = typeof row?.count === "number" ? row.count : 0;
-
-    // Full reindex on next search: ordinals are positional (not stable IDs), so removing
-    // a message shifts all subsequent ordinals. Keeping a stale tracker would cause
-    // ensureMessagesIndexed() to skip newly added messages when the count matches.
-    // Clearing both FTS rows and the tracker forces a complete rebuild on next search.
-    clearIndexedMessages(db, sessionId);
-    return count;
-}
-
 /**
  * Drop every indexed document, its rowid mapping, the progress watermark and the
- * derived compression depth for one session. The caller must already hold a
+ * derived compression depth for one session. The work grows with the session, so
+ * a host thread that serves turns must not call it for an undo; see
+ * `message-index-undo.ts`. The caller must already hold a
  * transaction; use `clearIndexedMessages` when it does not.
  */
 export function clearIndexedMessagesInTransaction(db: Database, sessionId: string): void {
     deleteMessageIndexSkips(db, sessionId);
+    skipStatement(db, "DELETE FROM schema_migrations_meta WHERE key=?").run(
+        messageIndexUndoneKey(sessionId),
+    );
     getDeleteFtsStatement(db).run(sessionId);
     deleteUnmappedMessageFtsRows(db, [sessionId]);
     getDeleteFtsMapStatement(db).run(sessionId);
     getDeleteMessageSourceStatement(db).run(sessionId);
     getDeleteIndexStatement(db).run(sessionId);
     clearCompressionDepth(db, sessionId);
+}
+
+/** Delete the index rows of one ordinal range, both ends included, in the caller's transaction. */
+export function deleteIndexedOrdinalRange(
+    db: Database,
+    sessionId: string,
+    from: number,
+    through: number,
+): void {
+    getDeleteFtsRangeStatement(db).run(sessionId, from, through);
+    getDeleteFtsMapRangeStatement(db).run(sessionId, from, through);
+    getDeleteMessageSourceRangeStatement(db).run(sessionId, from, through);
 }
 
 export function clearIndexedMessages(db: Database, sessionId: string): void {
@@ -581,6 +608,8 @@ function indexSingleMessageInTransaction(
     dirtyFloorBeforeAttempt: number | null,
     source: MessageIndexSource,
 ): boolean {
+    const undoneAfter = getUndoneIndexBoundary(db, sessionId);
+    if (undoneAfter !== null && message.ordinal > undoneAfter) return false;
     const currentWatermark = getLastIndexedOrdinal(db, sessionId);
     const dirtyFloor = getDirtyIndexFloor(db, sessionId);
 
@@ -787,6 +816,7 @@ function indexItemsAfterOrdinal<T extends { ordinal: number }>(
     let committed = false;
     try {
         if (fence && !fence.current()) return 0;
+        if (getUndoneIndexBoundary(db, sessionId) !== null) return 0;
         fence?.onBegin?.();
         const currentWatermark = getLastIndexedOrdinal(db, sessionId);
         const dirtyFloor = getDirtyIndexFloor(db, sessionId);
@@ -832,9 +862,7 @@ function indexItemsAfterOrdinal<T extends { ordinal: number }>(
             }
             // Rebuild only the portion represented by this source snapshot. A
             // stale snapshot must never delete newer live rows beyond its end.
-            getDeleteFtsRangeStatement(db).run(sessionId, dirtyFloor, finalWatermark);
-            getDeleteFtsMapRangeStatement(db).run(sessionId, dirtyFloor, finalWatermark);
-            getDeleteMessageSourceRangeStatement(db).run(sessionId, dirtyFloor, finalWatermark);
+            deleteIndexedOrdinalRange(db, sessionId, dirtyFloor, finalWatermark);
         }
 
         const itemsByOrdinal = new Map<number, T>();

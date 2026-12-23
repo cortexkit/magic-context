@@ -249,6 +249,75 @@ test("OpenCode 2 revert clears the indexed suffix before indexing an appended me
     }
 });
 
+test("OpenCode 2 revert hides the undone suffix at once and keeps the earlier rows", async () => {
+    __resetMessageIndexAsyncForTests();
+    setBootQuietPeriodForTests(null);
+    const events = eventBus();
+    const fixture = await oc2ContextFixture(1124, {
+        temporal: false,
+        instructions: false,
+        eventStream: events.stream,
+    });
+    setBootQuietPeriodForTests(null);
+    const rows = () =>
+        fixture.db
+            .prepare(
+                `SELECT message_id AS id, message_ordinal AS ordinal, updated_at AS updatedAt
+                 FROM message_history_source WHERE session_id = ? ORDER BY message_ordinal`,
+            )
+            .all(fixture.session) as Array<{ id: string; ordinal: number }>;
+    const search = (query: string) =>
+        searchMessageHistory(fixture.db, {
+            sessionId: fixture.session,
+            query,
+            probes: [],
+            limit: 5,
+            collectDiagnostics: false,
+            dateRange: null,
+        }).results.map((hit) => hit.messageOrdinal);
+    try {
+        const target = fixture.rows[3]!;
+        fixture.edit(fixture.rows[0]!.id, "keptneedle1124 stays");
+        fixture.edit(target.id, "revertedneedle1124 disappears");
+        await fixture.pass();
+        await drained();
+        // A rewritten row gets the current time, so this value survives only untouched.
+        fixture.db
+            .prepare("UPDATE message_history_source SET updated_at = 7 WHERE session_id = ?")
+            .run(fixture.session);
+        const before = rows();
+        expect(search("revertedneedle1124")).toEqual([4]);
+
+        const queued: Array<() => void> = [];
+        const quiet = spyOn(bootQuiet, "scheduleAfterBootQuiet").mockImplementation((work) => {
+            queued.push(work);
+            return setTimeout(() => {}, 0);
+        });
+        try {
+            fixture.revertBefore(target.id);
+            await events.emit({
+                type: "session.revert.committed",
+                data: { sessionID: fixture.session, to: target.id },
+            });
+            // The rows are still stored; the event alone took them out of search.
+            expect(rows()).toEqual(before);
+            expect(search("revertedneedle1124")).toEqual([]);
+            expect(search("keptneedle1124")).toEqual([1]);
+        } finally {
+            quiet.mockRestore();
+        }
+        for (const work of queued) work();
+        await drained();
+        expect(rows()).toEqual(before.filter((row) => row.ordinal <= 3));
+        expect(getLastIndexedOrdinal(fixture.db, fixture.session)).toBe(3);
+    } finally {
+        await drained();
+        await fixture.cleanup();
+        __resetMessageIndexAsyncForTests();
+        setBootQuietPeriodForTests(null);
+    }
+});
+
 test("OpenCode 2 terminal step indexes text finalized after an earlier reconciliation", async () => {
     __resetMessageIndexAsyncForTests();
     setBootQuietPeriodForTests(null);

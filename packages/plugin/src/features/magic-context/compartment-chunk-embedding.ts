@@ -10,6 +10,7 @@ import type { Database, Statement as PreparedStatement } from "../../shared/sqli
 import { isKnownAutocommit } from "../../shared/sqlite-helpers";
 import { isSynapseEmbeddingTruncated } from "./memory/embedding-synapse";
 import { messageFtsOrdinalRangeIsMapped } from "./message-fts-rowid-map";
+import { getUndoneIndexBoundary } from "./message-index";
 import { recursiveCharacterSplit } from "./recursive-text-splitter";
 
 export const DEFAULT_COMPARTMENT_CHUNK_MAX_INPUT_TOKENS = 512;
@@ -938,6 +939,8 @@ export function buildCanonicalChunkTextFromFts(
 ): string | null {
     if (endOrdinal < startOrdinal) return "";
     if (!messageFtsOrdinalRangeIsMapped(db, sessionId, startOrdinal, endOrdinal)) return null;
+    // An undo is deleting rows above this ordinal, so the range has no settled text.
+    if (endOrdinal > (getUndoneIndexBoundary(db, sessionId) ?? endOrdinal)) return null;
     const rows = getLoadFtsRowsStatement(db)
         .all(sessionId, startOrdinal, endOrdinal)
         .map((row) => row as FtsChunkRow);

@@ -15,7 +15,6 @@ import {
     clearDetectedContextLimit,
     clearHistorianFailureState,
     clearPendingCompactionMarkerStateIf,
-    deleteIndexedMessage,
     deleteTagsByMessageId,
     getHistorianFailureState,
     getMaxTagNumberBySession,
@@ -294,12 +293,6 @@ function cleanupRemovedMessageState(
                     `event message.removed: reasoning watermark unchanged at ${currentWatermark} (max tag ${maxRemainingTag})`,
                 );
             }
-
-            const removedIndexedMessages = deleteIndexedMessage(deps.db, sessionId, messageId);
-            sessionLog(
-                sessionId,
-                `event message.removed: deleted ${removedIndexedMessages} indexed message row(s) for ${messageId}`,
-            );
 
             return {
                 clearedNoteNudge,
@@ -1238,8 +1231,14 @@ export function createEventHandler(deps: EventHandlerDeps) {
             );
 
             try {
+                // First, so that a failed cleanup below cannot leave the removed text searchable.
+                scheduleClearAndReindex(
+                    deps.db,
+                    info.sessionID,
+                    readRawSessionMessages,
+                    info.messageID,
+                );
                 cleanupRemovedMessageState(deps, info.sessionID, info.messageID);
-                scheduleClearAndReindex(deps.db, info.sessionID, readRawSessionMessages);
 
                 deps.tagger.cleanup(info.sessionID);
                 sessionLog(

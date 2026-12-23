@@ -15,10 +15,7 @@ export {
     incrementCompressionDepth,
 } from "./compression-depth-storage";
 export { ensureContextStoreUuid, getContextStoreUuid } from "./context-store-uuid";
-export {
-    clearIndexedMessages,
-    deleteIndexedMessage,
-} from "./message-index";
+export { clearIndexedMessages } from "./message-index";
 export { runMigrations } from "./migrations";
 export {
     computeProjectDocsHash,

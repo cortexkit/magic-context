@@ -8,7 +8,12 @@ import type {
 } from "./compartment-chunk-embedding";
 import type { acquireGitSweepLease } from "./git-commits/sweep-coordinator";
 import { isSynapseEmbeddingTruncated } from "./memory/embedding-synapse";
-import type { ReconcilePageInput, ReconcilePageResult } from "./message-index-reconcile-worker";
+import type {
+    ReconcilePageInput,
+    ReconcilePageResult,
+    UndoneRemovalInput,
+    UndoneRemovalResult,
+} from "./message-index-reconcile-worker";
 
 export interface ChunkEmbeddingWrite {
     kind: "replace";
@@ -103,7 +108,10 @@ export function createChunkEmbeddingWriter(
     // of moving SQLite lease updates back onto the host event loop.
     let queue: Promise<unknown> = Promise.resolve();
     const request = <T>(
-        message: ChunkEmbeddingWorkerRequest | { kind: "reconcile"; input: ReconcilePageInput },
+        message:
+            | ChunkEmbeddingWorkerRequest
+            | { kind: "reconcile"; input: ReconcilePageInput }
+            | { kind: "remove-undone"; input: UndoneRemovalInput },
     ): Promise<T> => {
         const result = queue.then(() => {
             if (failure) throw failure;
@@ -134,6 +142,8 @@ export function createChunkEmbeddingWriter(
         },
         reconcile: (input: ReconcilePageInput) =>
             request<ReconcilePageResult>({ kind: "reconcile", input }),
+        removeUndone: (input: UndoneRemovalInput) =>
+            request<UndoneRemovalResult>({ kind: "remove-undone", input }),
         async replace(
             rows: SaveCompartmentChunkEmbeddingInput[],
             sourceKey: string,

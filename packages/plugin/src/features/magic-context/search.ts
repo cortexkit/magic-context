@@ -35,7 +35,7 @@ import {
     MESSAGE_FTS_SESSION_FILTER_SQL,
     withMessageFtsSessionFilter,
 } from "./message-fts-session-filter";
-import { getIndexedMessageCorpusSize } from "./message-index";
+import { getIndexedMessageCorpusSize, getUndoneIndexBoundary } from "./message-index";
 import { getMessageIndexEpoch, isMessageIndexSearchable } from "./message-index-async";
 import { messageTextVisibleInRequestSql } from "./message-visibility";
 import { recordShadowMeasurement } from "./search-measurement";
@@ -611,6 +611,22 @@ function getMessageSearchStatementWithDateRange(
     return statement;
 }
 
+/**
+ * Excludes rows of undone messages that still wait for their deletion. The bound
+ * is an integer from our own store and part of the SQL text, so the statement is
+ * prepared again for each search during that short time instead of being cached.
+ */
+function notUndoneSql(undoneAfter: number | null): string {
+    return undoneAfter === null
+        ? ""
+        : ` AND CAST(message_history_fts.message_ordinal AS INTEGER) <= ${Math.floor(undoneAfter)}`;
+}
+
+/** The same exclusion for the statements that already take an upper ordinal. */
+function notUndoneCutoff(cutoff: number | null, undoneAfter: number | null): number | null {
+    return undoneAfter === null ? cutoff : Math.min(cutoff ?? undoneAfter, undoneAfter);
+}
+
 /** Explicit tool searches need both eligible rows and the exact number of
  * matching live-tail rows. Materializing the FTS match set once keeps that
  * diagnostic from issuing a second search query, while the ordinary hot path
@@ -618,11 +634,12 @@ function getMessageSearchStatementWithDateRange(
 function getMessageSearchDiagnosticStatement(
     db: Database,
     sessionFirst: boolean,
+    undoneAfter: number | null,
 ): PreparedStatement {
     const statements = sessionFirst
         ? sessionFirstMessageSearchDiagnosticStatements
         : messageSearchDiagnosticStatements;
-    let stmt = statements.get(db);
+    let stmt = undoneAfter === null ? statements.get(db) : undefined;
     if (!stmt) {
         stmt = db.prepare(`
             WITH matches AS MATERIALIZED (
@@ -634,7 +651,7 @@ function getMessageSearchDiagnosticStatement(
                     CAST(message_ordinal AS INTEGER) AS ordinalValue,
                     bm25(message_history_fts) AS ftsRank
                 FROM message_history_fts
-                WHERE ${sessionFirst ? MESSAGE_FTS_SESSION_FILTER_SQL : ""}session_id = ? AND message_history_fts MATCH ?
+                WHERE ${sessionFirst ? MESSAGE_FTS_SESSION_FILTER_SQL : ""}session_id = ? AND message_history_fts MATCH ?${notUndoneSql(undoneAfter)}
             ),
             eligible AS (
                 SELECT * FROM matches
@@ -662,13 +679,17 @@ function getMessageSearchDiagnosticStatement(
             WHERE NOT EXISTS (SELECT 1 FROM eligible)
             ORDER BY summaryOnly ASC, ftsRank ASC, messageOrdinal ASC
         `);
-        statements.set(db, stmt);
+        if (undoneAfter === null) statements.set(db, stmt);
     }
     return stmt;
 }
 
-function getMessageSearchDiagnosticStatementWithDateRange(db: Database): PreparedStatement {
-    let statement = messageSearchDiagnosticStatementsWithDateRange.get(db);
+function getMessageSearchDiagnosticStatementWithDateRange(
+    db: Database,
+    undoneAfter: number | null,
+): PreparedStatement {
+    let statement =
+        undoneAfter === null ? messageSearchDiagnosticStatementsWithDateRange.get(db) : undefined;
     if (!statement) {
         statement = db.prepare(`
             WITH matches AS MATERIALIZED (
@@ -685,7 +706,7 @@ function getMessageSearchDiagnosticStatementWithDateRange(db: Database): Prepare
                  AND map.fts_rowid = message_history_fts.rowid
                 WHERE ${MESSAGE_FTS_SESSION_FILTER_SQL}message_history_fts.session_id = ?
                    AND message_history_fts MATCH ?
-                   AND map.message_time_ms BETWEEN ? AND ?
+                   AND map.message_time_ms BETWEEN ? AND ?${notUndoneSql(undoneAfter)}
             ),
             eligible AS (
                 SELECT * FROM matches
@@ -713,7 +734,7 @@ function getMessageSearchDiagnosticStatementWithDateRange(db: Database): Prepare
             WHERE NOT EXISTS (SELECT 1 FROM eligible)
             ORDER BY summaryOnly ASC, ftsRank ASC, messageOrdinal ASC
         `);
-        messageSearchDiagnosticStatementsWithDateRange.set(db, statement);
+        if (undoneAfter === null) messageSearchDiagnosticStatementsWithDateRange.set(db, statement);
     }
     return statement;
 }
@@ -730,13 +751,14 @@ function getVisibilityFtsStatement(
     sessionFirst: boolean,
     dated: boolean,
     diagnostics: boolean,
+    undoneAfter: number | null,
 ): PreparedStatement {
     let statements = visibilityFtsStatements.get(db);
     if (!statements) {
         statements = new Map();
         visibilityFtsStatements.set(db, statements);
     }
-    const key = `${sessionFirst}:${dated}:${diagnostics}`;
+    const key = `${sessionFirst}:${dated}:${diagnostics}:${undoneAfter}`;
     let statement = statements.get(key);
     if (statement) return statement;
     const from = `FROM message_history_fts${
@@ -748,7 +770,7 @@ function getVisibilityFtsStatement(
             : ""
     }
         WHERE ${sessionFirst || dated ? MESSAGE_FTS_SESSION_FILTER_SQL : ""}message_history_fts.session_id = ?
-        AND message_history_fts MATCH ?${dated ? " AND map.message_time_ms BETWEEN ? AND ?" : ""}`;
+        AND message_history_fts MATCH ?${dated ? " AND map.message_time_ms BETWEEN ? AND ?" : ""}${notUndoneSql(undoneAfter)}`;
     const columns = `message_history_fts.message_ordinal AS messageOrdinal,
         message_history_fts.message_id AS messageId, message_history_fts.role AS role,
         message_history_fts.content AS content, bm25(message_history_fts) AS ftsRank`;
@@ -773,7 +795,7 @@ function getVisibilityFtsStatement(
             : `SELECT ${columns} ${from} AND NOT (${MESSAGE_FTS_VISIBLE})
         ORDER BY ftsRank, CAST(messageOrdinal AS INTEGER) LIMIT ?`,
     );
-    statements.set(key, statement);
+    if (undoneAfter === null) statements.set(key, statement);
     return statement;
 }
 
@@ -1335,12 +1357,20 @@ function runMessageFtsQuery(
     dateRange: InclusiveDateRange | null,
     sessionFirst: boolean,
     includeDroppedTailMessages: boolean,
+    undoneAfter: number | null,
 ): NormalizedMessageRow[] {
     if (ftsQuery.length === 0) return [];
     let rawRows: unknown[];
     const matchQuery = contentOnlyMessageQuery(ftsQuery);
+    const bound = notUndoneCutoff(cutoff, undoneAfter);
     if (cutoff !== null && includeDroppedTailMessages) {
-        rawRows = getVisibilityFtsStatement(db, sessionFirst, dateRange !== null, false).all(
+        rawRows = getVisibilityFtsStatement(
+            db,
+            sessionFirst,
+            dateRange !== null,
+            false,
+            undoneAfter,
+        ).all(
             ...(sessionFirst || dateRange !== null ? [sessionId, sessionId] : [sessionId]),
             matchQuery,
             ...(dateRange ? [dateRange.from, dateRange.to] : []),
@@ -1355,17 +1385,17 @@ function runMessageFtsQuery(
             dateRange.from,
             dateRange.to,
         ];
-        if (cutoff !== null) bindings.push(cutoff);
+        if (bound !== null) bindings.push(bound);
         bindings.push(fetchLimit);
-        rawRows = getMessageSearchStatementWithDateRange(db, cutoff !== null).all(...bindings);
+        rawRows = getMessageSearchStatementWithDateRange(db, bound !== null).all(...bindings);
     } else {
         const sessionBindings = sessionFirst ? [sessionId, sessionId] : [sessionId];
         rawRows =
-            cutoff !== null
+            bound !== null
                 ? getMessageSearchStatementWithCutoff(db, sessionFirst).all(
                       ...sessionBindings,
                       matchQuery,
-                      cutoff,
+                      bound,
                       fetchLimit,
                   )
                 : getMessageSearchStatement(db, sessionFirst).all(
@@ -1393,6 +1423,7 @@ function runMessageFtsQueryWithDiagnostics(args: {
     dateRange: InclusiveDateRange | null;
     sessionFirst: boolean;
     includeDroppedTailMessages: boolean;
+    undoneAfter: number | null;
 }): { rows: NormalizedMessageRow[]; suppressedCount: number } {
     if (args.ftsQuery.length === 0) return { rows: [], suppressedCount: 0 };
     const matchQuery = contentOnlyMessageQuery(args.ftsQuery);
@@ -1403,6 +1434,7 @@ function runMessageFtsQueryWithDiagnostics(args: {
                   args.sessionFirst,
                   args.dateRange !== null,
                   true,
+                  args.undoneAfter,
               ).all(
                   args.cutoff,
                   ...(args.sessionFirst || args.dateRange !== null
@@ -1413,14 +1445,18 @@ function runMessageFtsQueryWithDiagnostics(args: {
                   args.fetchLimit,
               )
             : args.dateRange === null
-              ? getMessageSearchDiagnosticStatement(args.db, args.sessionFirst).all(
+              ? getMessageSearchDiagnosticStatement(
+                    args.db,
+                    args.sessionFirst,
+                    args.undoneAfter,
+                ).all(
                     ...(args.sessionFirst ? [args.sessionId, args.sessionId] : [args.sessionId]),
                     matchQuery,
                     args.cutoff,
                     args.fetchLimit,
                     args.cutoff,
                 )
-              : getMessageSearchDiagnosticStatementWithDateRange(args.db).all(
+              : getMessageSearchDiagnosticStatementWithDateRange(args.db, args.undoneAfter).all(
                     args.sessionId,
                     args.sessionId,
                     matchQuery,
@@ -1452,13 +1488,14 @@ function getBatchedMessageSearchStatement(
     dateRange: InclusiveDateRange | null,
     sessionFirst: boolean,
     includeDroppedTailMessages: boolean,
+    undoneAfter: number | null,
 ): PreparedStatement {
     let statements = batchedMessageSearchStatements.get(db);
     if (!statements) {
         statements = new Map();
         batchedMessageSearchStatements.set(db, statements);
     }
-    const key = `${queryCount}:${cutoff === null ? "all" : "cutoff"}:${dateRange === null ? "all-dates" : "dated"}:${sessionFirst}:${includeDroppedTailMessages}`;
+    const key = `${queryCount}:${cutoff === null ? "all" : "cutoff"}:${dateRange === null ? "all-dates" : "dated"}:${sessionFirst}:${includeDroppedTailMessages}:${undoneAfter}`;
     let statement = statements.get(key);
     if (!statement) {
         const cutoffSql =
@@ -1485,7 +1522,7 @@ function getBatchedMessageSearchStatement(
                        bm25(message_history_fts) AS ftsRank
                   FROM message_history_fts${joinSql}
                  WHERE ${sessionFirst || dateRange !== null ? MESSAGE_FTS_SESSION_FILTER_SQL : ""}message_history_fts.session_id = ?
-                    AND message_history_fts MATCH ?${dateSql}${cutoffSql}
+                    AND message_history_fts MATCH ?${dateSql}${cutoffSql}${notUndoneSql(undoneAfter)}
                  ORDER BY ftsRank
                  LIMIT ?
             )`,
@@ -1493,7 +1530,7 @@ function getBatchedMessageSearchStatement(
         statement = db.prepare(
             `${branches.join("\nUNION ALL\n")}\nORDER BY queryIndex ASC, ftsRank ASC`,
         );
-        statements.set(key, statement);
+        if (undoneAfter === null) statements.set(key, statement);
     }
     return statement;
 }
@@ -1508,6 +1545,7 @@ function runMessageFtsQueriesBatch(
     dateRange: InclusiveDateRange | null,
     sessionFirst: boolean,
     includeDroppedTailMessages: boolean,
+    undoneAfter: number | null,
 ): NormalizedMessageRow[][] {
     if (ftsQueries.length === 0) return [];
     const bindings: unknown[] = [];
@@ -1525,6 +1563,7 @@ function runMessageFtsQueriesBatch(
         dateRange,
         sessionFirst,
         includeDroppedTailMessages,
+        undoneAfter,
     ).all(...bindings) as BatchedMessageSearchRow[];
     const result = Array.from({ length: ftsQueries.length }, () => [] as NormalizedMessageRow[]);
     for (const row of rows) {
@@ -1593,6 +1632,8 @@ function searchMessagesInSnapshot(
 ): MessageSearchResult[] {
     const cutoff = args.maxOrdinal != null && args.maxOrdinal >= 0 ? args.maxOrdinal : null;
     const includeDroppedTailMessages = args.includeDroppedTailMessages === true;
+    // Read in the same snapshot as the rows, so no other process can slip an undo between.
+    const undoneAfter = getUndoneIndexBoundary(args.db, args.sessionId);
     const baselineFetchLimit = cutoff !== null ? args.limit * 3 : args.limit;
     const captureFetchLimit = args.capture
         ? cutoff !== null
@@ -1618,6 +1659,7 @@ function searchMessagesInSnapshot(
                       dateRange: args.dateRange,
                       sessionFirst,
                       includeDroppedTailMessages,
+                      undoneAfter,
                   })
                 : {
                       rows: runMessageFtsQuery(
@@ -1629,6 +1671,7 @@ function searchMessagesInSnapshot(
                           args.dateRange,
                           sessionFirst,
                           includeDroppedTailMessages,
+                          undoneAfter,
                       ),
                       suppressedCount: 0,
                   };
@@ -1649,6 +1692,7 @@ function searchMessagesInSnapshot(
                       args.dateRange,
                       sessionFirst,
                       includeDroppedTailMessages,
+                      undoneAfter,
                   );
         const renderRows = (limit: number) => {
             const filtered = rows.slice(0, limit);
@@ -1682,7 +1726,7 @@ function searchMessagesInSnapshot(
         args.db,
         args.sessionId,
         sanitizedProbes.map((entry) => entry.query),
-        cutoff,
+        notUndoneCutoff(cutoff, undoneAfter),
         args.dateRange,
         sessionFirst,
     );
@@ -1698,6 +1742,7 @@ function searchMessagesInSnapshot(
                   dateRange: args.dateRange,
                   sessionFirst,
                   includeDroppedTailMessages,
+                  undoneAfter,
               })
             : null;
     if (args.diagnostics) {
@@ -1716,6 +1761,7 @@ function searchMessagesInSnapshot(
         args.dateRange,
         sessionFirst,
         includeDroppedTailMessages,
+        undoneAfter,
     );
 
     const queryLists: Array<{ rows: NormalizedMessageRow[]; weight: number }> = [];

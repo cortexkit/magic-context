@@ -16,6 +16,7 @@ import {
     type MessageIndexSource,
     toMessageIndexSource,
 } from "./message-index";
+import { removeUndoneRows, type UndoneRemovalProgress } from "./message-index-undo";
 
 const MAX_RAW_BYTES = 8 * 1024 * 1024;
 const MAX_BATCH_BYTES = 256 * 1024;
@@ -50,6 +51,38 @@ export type ReconcilePageResult =
           kind: "fallback";
           reason: "raw-row-limit" | "dirty-raw-page-limit" | "dirty-byte-limit" | "legacy-unmapped";
       };
+
+export interface UndoneRemovalInput {
+    sessionId: string;
+    progress?: UndoneRemovalProgress;
+    cancelled: SharedArrayBuffer;
+    indexCoordination: SharedArrayBuffer;
+    indexOwner: number;
+}
+
+export type UndoneRemovalResult =
+    | { kind: "removed"; done: boolean; progress?: UndoneRemovalProgress }
+    | { kind: "cancelled" | "busy" };
+
+/** One bounded step of deleting undone rows; see `message-index-undo.ts`. */
+export function removeUndoneFtsRows(
+    db: Database,
+    input: UndoneRemovalInput,
+): Promise<UndoneRemovalResult> {
+    const cancellation = new Int32Array(input.cancelled);
+    return withIndexChunk(input, () => {
+        if (Atomics.load(cancellation, 0) !== 0) return { kind: "cancelled" };
+        try {
+            const step = withSqliteBackgroundWriter(() =>
+                removeUndoneRows(db, input.sessionId, input.progress),
+            );
+            return { kind: "removed", ...step };
+        } catch (error) {
+            if (isTransientSqliteError(error)) return { kind: "busy" };
+            throw error;
+        }
+    });
+}
 
 export interface ReconcilePageObserver {
     projected?(current: () => boolean): Promise<void> | void;

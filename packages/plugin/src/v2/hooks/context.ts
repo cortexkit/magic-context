@@ -2833,11 +2833,16 @@ async function setupContext(
                         if (event.type === "session.revert.committed") {
                             dropServedRecord(sessionID, "host_edit");
                             if (db) {
-                                // Rebuild the search index after the host deletes stored rows;
-                                // its saved position for appending may now point past the end.
+                                // The host deleted `to` and every later row: take the same
+                                // messages out of the search index.
                                 const indexDb = db;
                                 withoutSqliteTransformPass(() => {
-                                    scheduleClearAndReindex(indexDb, sessionID, pagedRead);
+                                    scheduleClearAndReindex(
+                                        indexDb,
+                                        sessionID,
+                                        pagedRead,
+                                        event.data?.to,
+                                    );
                                     lowerRetiredInstructionsOnRevert(indexDb, sessionID, event);
                                     try {
                                         if (
