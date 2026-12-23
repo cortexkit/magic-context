@@ -316,7 +316,7 @@ const HISTORICAL_IMAGE = "(image omitted from history)";
 // (image-vision-fallback.ts formatImageBlock).
 const IMAGE_NOTE =
 	/\[\s*(?:\d+\s*)?images?\s*omitted\s*:[^\]]*\]|Image\s*reading\s*is\s*disabled\s*\./y;
-const IMAGE_NOTE_ANYWHERE =
+export const PI_OMP_IMAGE_NOTE =
 	/\[(?:\d+ )?images? omitted: |Image reading is disabled\.|<image path="/;
 // vision-guard.ts flattenFallbackMediaBlocks, used by the converter from 19.6.0
 // on. Before that it sends nothing for audio and video.
@@ -1019,7 +1019,7 @@ function compareKiroEntries(
 			missing < 0 ||
 			(missing > 0 &&
 				![entry.content, ...entry.results.map((result) => result.text)].some(
-					(text) => IMAGE_NOTE_ANYWHERE.test(text),
+					(text) => PI_OMP_IMAGE_NOTE.test(text),
 				))
 		)
 			return refuse(

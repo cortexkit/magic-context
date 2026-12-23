@@ -98,6 +98,8 @@ interface MessageStructure {
 	wireResult?: unknown;
 	/** The messages the host sends inside this prepared tool result. */
 	folded?: PiFoldedMessages;
+	/** Set when the request lacks some of this prepared row's images. */
+	imagesDropped?: true;
 	wireContent?: unknown;
 	wireRole?: unknown;
 	/** Physical row references, collected only by the foreign-row alignment reader. */
@@ -161,11 +163,12 @@ export interface PiPreparedStructure {
 	/** The running Oh My Pi's version, for the texts of folded messages. */
 	ompHostVersion?: string;
 	/**
-	 * The same history with each message in its own row. Set when messages were
-	 * folded into tool results although the model does not say whether the host
-	 * does so; the request may then have either form, but not a mixture.
+	 * The same history as the host's Chat Completions converter sends it with
+	 * messages folded into tool results. Set for an API name of an extension's
+	 * own, which may hand its request to that converter or encode it itself (see
+	 * piOmpFoldsUserMessages). The request may have either form, not a mixture.
 	 */
-	unfolded?: PiPreparedStructure;
+	delegated?: PiPreparedStructure;
 }
 
 /** The successful comparator alignment, never a second interpretation of its rules. */
@@ -937,9 +940,9 @@ export function preparePiDispatch<T>(
 	);
 	const reminders = structure && dateReminderPlans.get(structure);
 	if (reminders) reminders.cwd = cwd;
-	const unfolded =
-		structure?.unfolded && dateReminderPlans.get(structure.unfolded);
-	if (unfolded) unfolded.cwd = cwd;
+	const delegated =
+		structure?.delegated && dateReminderPlans.get(structure.delegated);
+	if (delegated) delegated.cwd = cwd;
 	// Read-only and independent of the turn structure, which may be unmodeled.
 	const nativeDrops = omp ? piNativeDropExpectations(output, model) : [];
 	return {
@@ -955,7 +958,6 @@ function buildPiPreparedStructure(
 	prepareUser?: (index: number, source: Record<string, unknown>) => void,
 	host: PiDispatchHost = "omp",
 	ompHostVersion?: string,
-	foldMessages = true,
 ): PiPreparedStructure | undefined {
 	if (!messages.length || messages.length > MAX_MESSAGES) return undefined;
 	for (let index = 0; index < messages.length; index++) {
@@ -976,27 +978,28 @@ function buildPiPreparedStructure(
 		host,
 	);
 	if (projectedMessages.length > MAX_MESSAGES) return undefined;
-	let unfolded: PiPreparedStructure | undefined;
 	const folds =
-		foldMessages && host === "omp"
-			? piOmpFoldsUserMessages(model, ompHostVersion)
-			: "never";
-	if (folds !== "never") {
-		// Everything below reads the folded messages, so each plan made from them
-		// has the rows the host sends.
-		const folded = piOmpFoldedHistory(projectedMessages, ompHostVersion);
-		if (folds === "possible" && folded.length < projectedMessages.length) {
-			unfolded = buildPiPreparedStructure(
-				messages,
-				model,
-				prepareUser,
-				host,
-				ompHostVersion,
-				false,
-			);
-		}
-		projectedMessages = folded;
-	}
+		host === "omp" ? piOmpFoldsUserMessages(model, ompHostVersion) : "never";
+	let delegated: PiPreparedStructure | undefined;
+	// Everything below reads the folded messages, so each plan made from them has
+	// the rows the host sends.
+	if (folds === "always")
+		projectedMessages = piOmpFoldedHistory(projectedMessages, ompHostVersion);
+	else if (folds === "possible")
+		delegated = buildPiPreparedStructure(
+			messages,
+			{
+				...model,
+				api: "openai-completions",
+				compat: {
+					...object(Reflect.get(model ?? {}, "compatConfig")),
+					foldUserAfterToolResult: true,
+				},
+			},
+			undefined,
+			host,
+			ompHostVersion,
+		);
 	const rows: MessageStructure[] = [];
 	const toolNames = new Map<string, string>();
 	const toolIds = new Map<string, string | undefined>();
@@ -1431,8 +1434,8 @@ function buildPiPreparedStructure(
 				}
 			: {}),
 		...(model?.api ? { api: model.api } : {}),
-		...(folds !== "never" && ompHostVersion ? { ompHostVersion } : {}),
-		...(unfolded ? { unfolded } : {}),
+		...(folds === "always" && ompHostVersion ? { ompHostVersion } : {}),
+		...(delegated ? { delegated } : {}),
 		...(modelsContinuePad ? { anthropicContinuePad: true as const } : {}),
 		...(leadingSessionRows ? { leadingSessionRows } : {}),
 		...(modelsContinuePad && baseRows.some((row) => row.optionalThinking)
@@ -2008,11 +2011,17 @@ function trimPreparedImageRows(
 	for (const row of rows) {
 		if (row.role !== "toolResult") flush();
 		const run = budget.rows.get(row);
-		if (!run || (piChatApi(budget.api) && row.role === "toolResult")) {
+		if (!run) {
 			projected.push(row);
 			continue;
 		}
 		const images = piRemainingImages(run, drops);
+		const dropped =
+			images.length < run.images.length ? { imagesDropped: true as const } : {};
+		if (piChatApi(budget.api) && row.role === "toolResult") {
+			projected.push({ ...row, ...dropped });
+			continue;
+		}
 		if (run.synthesized) {
 			if (images.length || row.exactContent)
 				projected.push({
@@ -2034,7 +2043,7 @@ function trimPreparedImageRows(
 		} else if (run.hoisted) {
 			projected.push(row);
 			hoisted.push(...images);
-		} else projected.push({ ...row, images });
+		} else projected.push({ ...row, ...dropped, images });
 	}
 	flush();
 	return projected;
@@ -2245,15 +2254,13 @@ export function piPreparedStructureMismatch(
 	onAlignment?: (rows: readonly PiDispatchAlignedRow[]) => void,
 	onComparedRows?: ComparedRows,
 ): string | undefined {
-	if (prepared?.unfolded) {
-		const { unfolded, ...folded } = prepared;
+	if (prepared?.delegated) {
+		const { delegated, ...own } = prepared;
 		const rest = [onImageTrim, onAlignment, onComparedRows] as const;
 		const sources = preparedSources.get(prepared);
-		if (sources) preparedSources.set(folded, sources);
-		const plan = dateReminderPlans.get(prepared);
-		if (plan) dateReminderPlans.set(folded, plan);
-		const mismatch = piPreparedStructureMismatch(payload, folded, ...rest);
-		return mismatch && piPreparedStructureMismatch(payload, unfolded, ...rest)
+		if (sources) preparedSources.set(own, sources);
+		const mismatch = piPreparedStructureMismatch(payload, own, ...rest);
+		return mismatch && piPreparedStructureMismatch(payload, delegated, ...rest)
 			? mismatch
 			: undefined;
 	}
@@ -2688,6 +2695,7 @@ function preparedStructureMismatch(
 					prepared?.ompHostVersion,
 					orphanNoteTexts,
 					secrets,
+					expected.imagesDropped === true,
 				)
 			)
 				return "content";
@@ -2825,7 +2833,7 @@ export function piPreparedDispatchRowLimit(
 ): number | undefined {
 	if (!prepared || prepared.structuralSkipReason) return undefined;
 	return Math.max(
-		prepared.unfolded?.messages.length ?? 0,
+		piPreparedDispatchRowLimit(prepared.delegated) ?? 0,
 		prepared.messages.length,
 		prepared.chatMessages?.length ?? 0,
 		prepared.responsesMessages?.length ?? 0,

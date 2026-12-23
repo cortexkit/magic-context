@@ -1,4 +1,5 @@
 import {
+	PI_OMP_IMAGE_NOTE,
 	PI_OMP_MEDIA_NOTE,
 	piOmpContentTokens,
 	piOmpUserTokens,
@@ -38,17 +39,25 @@ const MEDIA_SLOT: PiKiroToken = {
 		[],
 	],
 };
-// Written once behind all texts of a result: for a model without image input,
-// or for a result with images and no text (openai-completions.ts and
-// openai-shared.ts, joinTextWithImagePlaceholder and "(see attached image)").
+// Notes that stand behind a whole message or a whole result instead of at the
+// image: for images the host dropped to keep a provider's limit
+// (pi-coding-agent session/provider-image-budget.ts clampContent), for a model
+// without image input, and for a result with images and no text (pi-ai
+// openai-completions.ts and openai-shared.ts).
 const IMAGE_CLOSING: PiKiroToken = {
 	any: [
 		[],
-		[{ pattern: /\[\s*image\s*omitted\s*:[^\]]*\]/y }],
+		[{ pattern: /\[\s*(?:\d+\s*)?images?\s*omitted\s*:[^\]]*\]/y }],
 		[{ literal: "(see attached image)" }],
 	],
 };
 const HOST_ROWS: PiKiroToken = { hostRows: true };
+
+const hasMedia = (message: Record<string, unknown>): boolean =>
+	message.role === "fileMention" ||
+	!!message.images ||
+	(Array.isArray(message.content) &&
+		message.content.some((block) => object(block)?.type !== "text"));
 
 const withMedia = (tokens: readonly PiKiroToken[]): PiKiroToken[] =>
 	tokens.map((token) =>
@@ -87,7 +96,8 @@ function wireTexts(content: unknown): string[] {
  * True when `content`, the output of a tool result on the wire, does not hold
  * the folded messages. `noteTexts` gives the exact texts of a message that is
  * the host's note on a stale tool result. `secrets` is shared by all rows of a
- * request.
+ * request. `imagesDropped` says that the request lacks images of this result or
+ * of the folded messages; the host leaves a note for those it drops.
  */
 export function piFoldedTextDiffers(
 	content: unknown,
@@ -97,31 +107,40 @@ export function piFoldedTextDiffers(
 		message: Record<string, unknown>,
 	) => readonly string[] | undefined,
 	secrets: Map<string, string>,
+	imagesDropped: boolean,
 ): boolean {
-	const blocks = [result, ...messages].flatMap((message) =>
-		Array.isArray(message.content) ? message.content : [],
-	);
-	const folded: PiKiroToken[] = messages.flatMap((message) => {
+	const folded: PiKiroToken[] = [];
+	for (const message of messages) {
 		const notes = noteTexts(message);
-		return [
-			...(notes
-				? [{ any: notes.map((note) => [{ own: note }]) }]
-				: withMedia(piOmpUserTokens(message, false, ompHostVersion).tokens)),
-			HOST_ROWS,
-		];
-	});
-	if (blocks.some((block) => object(block)?.type !== "text"))
-		folded.push(IMAGE_CLOSING);
+		try {
+			folded.push(
+				...(notes
+					? [{ any: notes.map((note) => [{ own: note }]) }]
+					: withMedia(piOmpUserTokens(message, false, ompHostVersion).tokens)),
+				...(hasMedia(message) ? [IMAGE_CLOSING] : []),
+				HOST_ROWS,
+			);
+		} catch {
+			// A block kind newer than this plugin. As a row of its own the message
+			// would be accepted unread, so it is here too.
+			return false;
+		}
+	}
+	if ([result, ...messages].some(hasMedia)) folded.push(IMAGE_CLOSING);
 	const layoutFree = ompVersionBefore(ompHostVersion, [19, 4, 0]);
 	let own: PiKiroToken[] | undefined;
 	try {
-		own = withMedia(piOmpContentTokens(result.content, ompHostVersion).tokens);
+		own = [
+			...withMedia(piOmpContentTokens(result.content, ompHostVersion).tokens),
+			...(hasMedia(result) ? [IMAGE_CLOSING] : []),
+		];
 	} catch {
 		// A block of a kind that is not known here. Its text is left to the
 		// reading below, which starts at the first folded text.
 	}
 	const ownText = own?.[0] && "own" in own[0] ? own[0].own.trim() : undefined;
 	return !wireTexts(content).some((wire) => {
+		if (imagesDropped && !PI_OMP_IMAGE_NOTE.test(wire)) return false;
 		if (
 			own &&
 			!matchPiKiroText(wire, [...own, HOST_ROWS, ...folded], {

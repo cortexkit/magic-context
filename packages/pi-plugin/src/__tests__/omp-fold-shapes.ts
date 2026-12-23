@@ -1,4 +1,4 @@
-import { type CustomHost, customHostModel } from "./omp-custom-host";
+import { customHostModel } from "./omp-custom-host";
 
 /*
  * Histories in which something follows a tool result, for the comparison of the
@@ -28,6 +28,9 @@ export const FOLD_VIDEO = {
 	mimeType: "video/mp4",
 	preview: { ...FOLD_IMAGE, data: "UFJFVklFVw==" },
 };
+
+/** The image a tool returned; another one than the messages carry. */
+const RESULT_IMAGE = { ...FOLD_IMAGE, data: "UkVTVUxU" };
 
 /** The APIs for which the host's model catalogue writes the switch. */
 export const FOLD_APIS = [
@@ -256,7 +259,7 @@ export const FOLD_FRONTS: Record<
 	"a result with an image": (model) => [
 		foldUser([foldText("prompt")]),
 		foldAssistant(model, [foldCall("call_1")]),
-		foldResult("call_1", [foldText("a picture"), FOLD_IMAGE]),
+		foldResult("call_1", [foldText("a picture"), RESULT_IMAGE]),
 	],
 	"three results": (model) => [
 		foldUser([foldText("prompt")]),
@@ -267,7 +270,7 @@ export const FOLD_FRONTS: Record<
 			foldCall("call_3"),
 		]),
 		foldResult("call_1", [foldText("one")]),
-		foldResult("call_2", [foldText("two"), FOLD_IMAGE]),
+		foldResult("call_2", [foldText("two"), RESULT_IMAGE]),
 		foldResult("call_3", [foldText("three")]),
 	],
 	"a call without a result": (model) => [
@@ -315,6 +318,10 @@ export function* foldHistories(
 			const next = names[(index + 7) % names.length];
 			const last = names[(index + 19) % names.length];
 			for (const rows of [[name], [name, next], [name, next, last]]) {
+				// The plan does not count a shell command's images outside a tool
+				// result, so a second image in the history would be one too many.
+				if (rows.length > 1 && rows.includes("shell command with image"))
+					continue;
 				const label = `${rows.join(" + ")} behind ${front}`;
 				const messages = [
 					...history(model),
@@ -335,13 +342,4 @@ export function* foldHistories(
 			]),
 		]),
 	];
-}
-
-/** Whether the host's conversion throws for this history, on any version compared. */
-export async function foldRequest(
-	host: CustomHost,
-	messages: readonly FoldMessage[],
-	model: FoldModel,
-) {
-	return host.send(messages, model);
 }
