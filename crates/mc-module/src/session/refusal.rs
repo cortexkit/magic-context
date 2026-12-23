@@ -6,7 +6,8 @@
 //! else would start one: the runner ends the turn, and every later notice
 //! repeats the last reading, which is from before the refusal and can be far
 //! below every threshold. So such a refusal asks for a summary itself, at
-//! emergency usage ([`Session::refusal_summary`]).
+//! emergency usage ([`Session::refusal_summary`]), and the finished summary is
+//! shown at once ([`Session::refused_request_over`]).
 //!
 //! The refusal stays open until a new reading shows that a request went
 //! through, the transcript changes under it, the model or its token counts

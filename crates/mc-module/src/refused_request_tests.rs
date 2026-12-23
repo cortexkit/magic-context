@@ -124,6 +124,12 @@ async fn finish(
     offered.get(before).cloned()
 }
 
+fn cuts(view: &View) -> bool {
+    view.edits
+        .iter()
+        .any(|edit| matches!(edit.op, EditOp::Cut { .. }))
+}
+
 fn drops(view: Option<&View>) -> usize {
     view.into_iter()
         .flat_map(|view| &view.edits)
@@ -261,6 +267,29 @@ fn refused_request_on_a_late_ride_counts_only_under_the_newest_view() {
 }
 
 #[tokio::test]
+async fn refused_request_shows_the_finished_summary_below_the_threshold() {
+    let (mut session, client, settings) = chat("head", long_message());
+    let run = refuse(&mut session, &settings, Some(REFUSED)).1.unwrap();
+    let view = finish(&mut session, &client, &settings, &run)
+        .await
+        .expect("the summary's view is handed over at once");
+    assert!(cuts(&view));
+    assert!(!session.refused_request_over(), "the request fits now");
+}
+
+#[tokio::test]
+async fn refused_request_followed_by_a_reading_lets_the_summary_wait_as_usual() {
+    let (mut session, client, settings) = chat("head", long_message());
+    let run = refuse(&mut session, &settings, Some(REFUSED)).1.unwrap();
+    // A later request went through and was measured.
+    session.conditions.last_prompt_tokens = Some(41_000);
+    let view = finish(&mut session, &client, &settings, &run).await;
+    assert!(view.is_none(), "{view:?}");
+    assert!(session.open_refusal.is_none());
+    assert!(session.summary_unshown);
+}
+
+#[tokio::test]
 async fn refused_request_is_forgotten_on_a_revert_and_on_setup() {
     let (mut session, client, settings) = chat("head", long_message());
     refuse(&mut session, &settings, Some(REFUSED));
@@ -281,6 +310,17 @@ async fn refused_request_is_forgotten_on_a_revert_and_on_setup() {
         .setup(&client, &settings, &route, &setup, features)
         .await;
     assert!(session.open_refusal.is_none());
+}
+
+#[tokio::test]
+async fn refused_request_during_a_summary_shows_that_summary_when_it_ends() {
+    let (mut session, client, settings) = chat("head", long_message());
+    let running = session.begin_summary(&settings, 1, 7, false, false);
+    assert!(refuse(&mut session, &settings, Some(REFUSED)).1.is_none());
+    let view = finish(&mut session, &client, &settings, &running).await;
+    assert!(cuts(
+        &view.expect("the refused chat waits for this summary")
+    ));
 }
 
 /// A refusal that a drop answered is still open, but nothing waits for a

@@ -1375,7 +1375,10 @@ impl Session {
         let pressure = self.pressure();
         let execute = pass::at_execute(&pressure, settings)
             && !self.signed_thinking_held(&pressure, settings);
-        if execute {
+        // A request that did not fit waits for this summary, but the last
+        // reading is from before it. Nothing cached or signed is worth
+        // keeping for a request that can't be sent.
+        if execute || self.refused_request_over() {
             let (view, _) = self.build_now(client, settings).await;
             if let Some(view) = view {
                 self.publish(client, view).await;

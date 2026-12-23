@@ -167,3 +167,75 @@ fn module_count(entries: &[Entry], view: &View, rendered: &[RenderedMessage]) ->
     }
     total
 }
+
+/// About 40k tokens of conversation, then a message of about 90k: the runner
+/// asks for a view, dropping every tool result is not enough, and it ends the
+/// turn. The refusal starts a summary, whose view is handed over although no
+/// reading ever came near the threshold, and the person's next message goes
+/// through without another ride.
+#[tokio::test]
+async fn a_refused_chat_far_below_the_threshold_gets_a_summary_and_goes_on() {
+    let mut runner = start(config("head", Kind::OpenAi, free())).await;
+    let words = |tokens: usize| "word ".repeat(tokens * 4 / 5);
+    let mut steps = Vec::new();
+    for n in 0..4 {
+        steps.push(user(&format!("Question {n}. {}", words(3_000))));
+        steps.push(shell(7_000));
+        steps.push(answer());
+    }
+    runner.play(&steps).await;
+    assert_clean(&runner);
+    assert!(runner.host().child_runs().is_empty());
+    let sent = runner.report.requests.len();
+    let reading = runner.report.requests[sent - 1].usage.prompt_tokens;
+    assert!((35_000..45_000).contains(&reading.unwrap()), "{reading:?}");
+
+    let long = format!("Read this. {}", words(90_000));
+    // A stand-in summary ends at once; a real one takes far longer than the
+    // runner needs to take the ride's answer.
+    runner
+        .play(&[Step::HoldChildRuns, user(&long), answer()])
+        .await;
+    assert_eq!(runner.report.refusals, ["context_ceiling"]);
+    assert_eq!(runner.report.requests.len(), sent, "the request was sent");
+    assert_eq!(runner.report.rides.len(), 1);
+    assert!(runner.report.rides[0].got_view, "the drop is still tried");
+
+    let started = Step::Await {
+        condition: mc_mock_runner::script::AwaitCondition::ChildRuns { count: 1 },
+        timeout_ms: 20_000,
+    };
+    runner.play(&[started, Step::ReleaseChildRuns]).await;
+    // The ride's view is applied; the summary's view is the next one.
+    let ridden = runner.host().applied_version().unwrap();
+    let offered = runner.provider().client.offered.clone();
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while offered.lock().unwrap().last() <= Some(&ridden) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the finished summary is handed over");
+
+    runner
+        .play(&[
+            Step::Await {
+                condition: mc_mock_runner::script::AwaitCondition::NoticesProcessed,
+                timeout_ms: 20_000,
+            },
+            user("And now?"),
+            answer(),
+        ])
+        .await;
+    assert_eq!(runner.report.refusals, ["context_ceiling"]);
+    assert_eq!(runner.report.requests.len(), sent + 1);
+    assert_eq!(runner.report.rides.len(), 1, "no ride was needed");
+    assert!(runner
+        .host()
+        .applied_view()
+        .view
+        .unwrap()
+        .edits
+        .iter()
+        .any(|edit| matches!(edit.op, EditOp::Cut { .. })));
+}
