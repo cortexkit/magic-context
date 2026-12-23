@@ -9,6 +9,7 @@ import {
     getCompartments,
     newestCompartmentEnds,
 } from "../../features/magic-context/compartment-storage";
+import { insertMemory } from "../../features/magic-context/memory/storage-memory";
 import { runMigrations } from "../../features/magic-context/migrations";
 import { getOrCreateSessionMeta } from "../../features/magic-context/storage";
 import { initializeDatabase } from "../../features/magic-context/storage-db";
@@ -410,6 +411,44 @@ test("a session that loses its directory gets the history its cached entry stand
     const legacy = pass(false);
     expect(legacy).toMatchObject({ block: seen, rebuiltFromDb: false, compartmentCount: 2 });
     expect(pass(false)?.block).toBe(seen);
+});
+
+test("a text built later has the memories and dates of one built at once", () => {
+    const project = "git:legacy-text";
+    appendCompartments(db, SESSION, [compartment(1), compartment(2)]);
+    insertMemory(db, {
+        projectPath: project,
+        category: "CONSTRAINTS",
+        content: "The orchard gate stays shut",
+    });
+    const day = (id: string) => Date.UTC(2026, 0, Number(id.slice(1)) + 9, 12);
+    const times = spyOn(hostTimes, "getMessageTimesFromOpenCodeDb").mockImplementation(
+        (_session, ids) => new Map(ids.map((id) => [id, day(id)])),
+    );
+    const pass = (servesHistoryPair: boolean) =>
+        prepareCompartmentInjection(
+            db,
+            SESSION,
+            messages(1, 6),
+            false,
+            [],
+            project,
+            undefined,
+            true,
+            undefined,
+            undefined,
+            servesHistoryPair,
+        );
+    try {
+        const atOnce = pass(false)?.block;
+        expect(atOnce).toContain("The orchard gate stays shut");
+        expect(atOnce).toContain("2026-01-10");
+        clearInjectionCache(SESSION);
+        expect(pass(true)?.block).toBeNull();
+        expect(pass(false)?.block).toBe(atOnce as string);
+    } finally {
+        times.mockRestore();
+    }
 });
 
 test("rendering refuses a text that was left out instead of sending a request without history", () => {
