@@ -159,7 +159,7 @@ fn capability_guide_titles_and_summaries_are_exact() {
         Value::Object(guides),
         json!({
             "magic-context:context.reduce/v1": {
-                "title": "Drop context items",
+                "title": "Free up context",
                 "summary": "Marks earlier items the agent no longer needs, so they leave its context at the next rebuild.",
             },
             "magic-context:context.keep/v1": {
@@ -167,7 +167,7 @@ fn capability_guide_titles_and_summaries_are_exact() {
                 "summary": "Lets a chat that has run out of room name what it still needs, so the rest can leave.",
             },
             "magic-context:history.expand/v1": {
-                "title": "Recover history",
+                "title": "Read earlier parts of the chat",
                 "summary": "Reads back the full original of an earlier message or a dropped item.",
             },
             "magic-context:archive.search/v1": {

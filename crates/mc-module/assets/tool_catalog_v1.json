@@ -22,7 +22,7 @@
         "magic-context:context.reduce/v1"
       ],
       "capability_guide": {
-        "title": "Drop context items",
+        "title": "Free up context",
         "summary": "Marks earlier items the agent no longer needs, so they leave its context at the next rebuild."
       },
       "result_ops": [
@@ -50,7 +50,7 @@
         "magic-context:history.expand/v1"
       ],
       "capability_guide": {
-        "title": "Recover history",
+        "title": "Read earlier parts of the chat",
         "summary": "Reads back the full original of an earlier message or a dropped item."
       },
       "result_ops": [

@@ -1,10 +1,10 @@
 {
-  "generation": "07ebf8539d207e0d47d0e593de23e0d7076bc26f1431d1b02d492f7ee40eb5a8",
-  "catalog_digest": "07ebf8539d207e0d47d0e593de23e0d7076bc26f1431d1b02d492f7ee40eb5a8",
+  "generation": "0b1f1310361cbdc3ad4e2395066fea201900b9e744a756b7e3e52f638c51f499",
+  "catalog_digest": "0b1f1310361cbdc3ad4e2395066fea201900b9e744a756b7e3e52f638c51f499",
   "composition_digest": "909d968f1317d3a6118a44c85584f5615fd1cb03f35a71113dce65c8fdf08c4b",
   "capability_guides": {
     "magic-context:history.expand/v1": {
-      "title": "Recover history",
+      "title": "Read earlier parts of the chat",
       "summary": "Reads back the full original of an earlier message or a dropped item."
     },
     "magic-context:notes/v1": {

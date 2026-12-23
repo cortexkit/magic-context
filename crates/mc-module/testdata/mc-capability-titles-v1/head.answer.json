@@ -6,11 +6,11 @@
     },
     "magic-context:context.reduce/v1": {
       "summary": "Marks earlier items the agent no longer needs, so they leave its context at the next rebuild.",
-      "title": "Drop context items"
+      "title": "Free up context"
     },
     "magic-context:history.expand/v1": {
       "summary": "Reads back the full original of an earlier message or a dropped item.",
-      "title": "Recover history"
+      "title": "Read earlier parts of the chat"
     },
     "magic-context:memory.write/v1": {
       "summary": "Saves, updates and retires lasting facts about the project.",
@@ -21,9 +21,9 @@
       "title": "Session notes"
     }
   },
-  "catalog_digest": "b55bc43e53e365081d019c2b986d57ce54151e675eeff27811471f80cd3ab70f",
+  "catalog_digest": "f1b98995a7b8678e615a90cfd729028e3cf50ef0018dcc126de5aa823f307dab",
   "composition_digest": "c7dd640f65180d13af85feec11f66b90b7a184ef351485c4e68c7b974be5cb1c",
-  "generation": "b55bc43e53e365081d019c2b986d57ce54151e675eeff27811471f80cd3ab70f",
+  "generation": "f1b98995a7b8678e615a90cfd729028e3cf50ef0018dcc126de5aa823f307dab",
   "system_text": {
     "composition_digest": "c7dd640f65180d13af85feec11f66b90b7a184ef351485c4e68c7b974be5cb1c",
     "item_digest": "d8f6f5d3884833c00c2c9f219a3b9155884cbb7b174847402821c3022a123428",

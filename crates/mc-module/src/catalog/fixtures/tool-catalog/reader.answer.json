@@ -1,14 +1,14 @@
 {
-  "generation": "90005509b1795f557b53a1218f8dc45e65936ee3dfd919f06d4244dac311157a",
-  "catalog_digest": "90005509b1795f557b53a1218f8dc45e65936ee3dfd919f06d4244dac311157a",
+  "generation": "761aa04679ad2a463db644e4ebd869c256c5aff4d4f496b4b3bea4c0ebffb592",
+  "catalog_digest": "761aa04679ad2a463db644e4ebd869c256c5aff4d4f496b4b3bea4c0ebffb592",
   "composition_digest": "50cb8e9ddb0c594b308f0dfb68ef876588657336206e30746c5b3667b20e188f",
   "capability_guides": {
     "magic-context:context.reduce/v1": {
-      "title": "Drop context items",
+      "title": "Free up context",
       "summary": "Marks earlier items the agent no longer needs, so they leave its context at the next rebuild."
     },
     "magic-context:history.expand/v1": {
-      "title": "Recover history",
+      "title": "Read earlier parts of the chat",
       "summary": "Reads back the full original of an earlier message or a dropped item."
     },
     "magic-context:archive.search/v1": {
