@@ -1376,3 +1376,119 @@ mod review {
         assert_eq!(found(), [1, 2, 3, 4, 5, 6, 7, 8]);
     }
 }
+
+/// Lists that contradict what the module knows, one check at a time.
+mod guards {
+    use super::*;
+
+    /// The view names another cut than the one the module saw applied.
+    #[test]
+    fn a_view_with_another_cut_is_refused() {
+        let fixture = ClosedFixture::new(6, 2, 3, 2);
+        assert_refusal(&fixture, &list_json(6, 2, 3), "view_mismatch");
+    }
+
+    /// A closed message named again as a source, under a new destination id.
+    #[test]
+    fn a_closed_message_named_as_a_source_is_refused() {
+        let fixture = ClosedFixture::new(6, 2, 3, 2);
+        let mut value = list_json(6, 2, 2);
+        value["messages"][0]["entry"]["mid"] = json!("new");
+        value["messages"][0]["source"][0]["mid"] = json!("m1");
+        assert_refusal(&fixture, &value, "message_id_repeated");
+    }
+
+    /// Message 3 has no summary, the ones after it have: the cut stays before 3.
+    #[test]
+    fn the_cut_stops_at_a_message_between_summaries() {
+        let fixture = ClosedFixture::new(6, 2, 2, 2);
+        fixture.context().execute(
+            "INSERT INTO compartments(session_id,harness,sequence,start_message,end_message,start_message_id,end_message_id,title,content,p1,created_at)
+             VALUES(?1,?2,2,4,5,'m4','m5','Later','Later','Later',2)", params![SOURCE, FROM]).unwrap();
+        assert_eq!(
+            cut(&fixture
+                .run(&parse(&list_json(6, 2, 2)), RUNNER)
+                .unwrap()
+                .view),
+            "m2"
+        );
+    }
+
+    /// Each place that keeps the border's id is asked by itself.
+    #[test]
+    fn every_stored_id_at_the_border_is_compared() {
+        let key = SessionRef::new(RUNNER, FROM, SOURCE);
+        for place in [
+            "message_history_source",
+            "message_history_fts",
+            "app_read_message_index",
+            "witness cut",
+            "witness next",
+        ] {
+            let fixture = ClosedFixture::new(6, 2, 3, 2);
+            match place {
+                "app_read_message_index" => {
+                    let conn = Connection::open(fixture.dir.path().join("sessions.db")).unwrap();
+                    conn.execute("INSERT INTO app_read_message_index(runner,harness,session,ordinal,message_id,at_ms) VALUES(?1,?2,?3,2,'different',1)", params![RUNNER, FROM, SOURCE]).unwrap();
+                }
+                "witness cut" | "witness next" => {
+                    let mut state = fixture.store.load(&key).unwrap();
+                    let (cut_ordinal, next_ordinal) = if place == "witness cut" {
+                        (2, 3)
+                    } else {
+                        (1, 2)
+                    };
+                    state.summary_witness = serde_json::from_value(json!({"cut_ordinal":cut_ordinal,"cut_mid":"different","next_ordinal":next_ordinal,"next_mid":"different"})).unwrap();
+                    fixture.store.save(&key, &state).unwrap();
+                }
+                table => {
+                    fixture
+                        .context()
+                        .execute(
+                            &format!(
+                                "UPDATE {table} SET message_id='different' WHERE message_ordinal=2"
+                            ),
+                            [],
+                        )
+                        .unwrap();
+                }
+            }
+            assert_refusal(&fixture, &list_json(6, 2, 2), "border_mismatch");
+        }
+    }
+
+    /// A drop asked for on a call that still runs goes on waiting in the new chat.
+    #[test]
+    fn a_waiting_drop_that_cannot_land_waits_on() {
+        use cortexkit_role_compaction::part::{ToolPart, ToolStatus};
+        let fixture = ClosedFixture::new(6, 2, 2, 2);
+        let key = SessionRef::new(RUNNER, FROM, SOURCE);
+        let mut state = fixture.store.load(&key).unwrap();
+        state.queued.insert(("m4".into(), "p".into()));
+        fixture.store.save(&key, &state).unwrap();
+        let mut value = list_json(6, 2, 2);
+        let mut call = Part::new(
+            "p",
+            PartBody::Tool(ToolPart::new(
+                "call",
+                "read",
+                json!({}),
+                ToolStatus::Running,
+            )),
+        );
+        call.tag = Some(4);
+        value["messages"][1]["entry"] = json!(Entry::new(
+            4,
+            "m4",
+            Role::Assistant,
+            4000,
+            vec![call.compact()]
+        ));
+        let list = parse(&value);
+        fixture.run(&list, RUNNER).unwrap();
+        assert_eq!(
+            fixture.store.load(&list.session).unwrap().queued,
+            [("m4".to_owned(), "p".to_owned())].into()
+        );
+    }
+}
