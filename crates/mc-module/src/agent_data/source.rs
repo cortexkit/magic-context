@@ -329,21 +329,12 @@ async fn prepare_one<H: Host>(
         ))
     })?;
     crash::point("prepare snapshot written").await;
-    // 5. What earlier moves admitted must be in the cloud before this cut
-    // builds on it. The door's offsets answer at once; only when the cloud
-    // is behind does prepare wait, once, for the door to upload the rest.
+    // 5. The cut builds on what earlier moves admitted.
     let refused = |error| door_refusal(Op::Prepare, r, Step::None, error);
-    let mut position = door::offsets(host, &session_ref).await.map_err(refused)?;
-    if position.cloud_offset < position.durable_offset {
-        position = door::cover(host, &session_ref).await.map_err(refused)?;
-    }
-    if position.cloud_offset < position.durable_offset {
-        return Err(unavailable(format!(
-            "Engram's session door has copied session {session_ref}'s stream to byte {} of {}; prepare again once it has all of it",
-            position.cloud_offset, position.durable_offset
-        )));
-    }
-    let start = position.durable_offset;
+    let start = door::offsets(host, &session_ref)
+        .await
+        .map_err(refused)?
+        .durable_offset;
     let digest = door::digest(host, &session_ref, start, &encoded.bytes)
         .await
         .map_err(refused)?;

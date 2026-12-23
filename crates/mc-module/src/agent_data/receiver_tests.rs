@@ -216,7 +216,7 @@ impl RunnerClient for Mover {
         };
         match method {
             "session.offsets" => {
-                Ok(json!({"durableOffset": stream.len(), "cloudOffset": stream.len()}))
+                Ok(json!({"durableOffset": stream.len(), "cloudOffset": 0, "cloudBackup": false}))
             }
             "session.admit" => {
                 let from = params["fromOffset"].as_u64().unwrap() as usize;
@@ -229,7 +229,7 @@ impl RunnerClient for Mover {
                 let bytes = door::unhex(params["bytes"].as_str().unwrap()).unwrap();
                 let stream = door.streams.entry(session).or_default();
                 stream.extend(bytes);
-                Ok(json!({"durableOffset": stream.len(), "cloudOffset": stream.len()}))
+                Ok(json!({"durableOffset": stream.len(), "cloudOffset": 0, "cloudBackup": false}))
             }
             "session.digest" => {
                 let end = params["end"].as_u64().unwrap() as usize;

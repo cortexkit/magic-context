@@ -153,7 +153,6 @@ fn engram_manifest(module_id: &str) -> ModuleManifest {
             agent_facing: false,
             operations: [
                 "session.offsets",
-                "session.cover",
                 "session.admit",
                 "session.digest",
                 "session.read",
@@ -332,7 +331,7 @@ impl StandIn {
     }
 
     /// Engram's session door over files in the shared folder: one
-    /// append-only stream per session, always fully in the cloud with its
+    /// append-only stream per session, without cloud backup, with its
     /// floor at 0, and the cuts the test sealed.
     fn door(&self, method: &str, params: &Value) -> Result<Value, Refused> {
         let _one_at_a_time = self.door.lock().unwrap();
@@ -341,9 +340,10 @@ impl StandIn {
             .ok_or_else(|| refused("invalid_request", "no sessionRef", None))?;
         let path = stream_path(&self.shared, session);
         let stream = std::fs::read(&path).unwrap_or_default();
-        let offsets = |end: usize| json!({"durableOffset": end, "cloudOffset": end});
+        let offsets =
+            |end: usize| json!({"durableOffset": end, "cloudOffset": 0, "cloudBackup": false});
         match method {
-            "session.offsets" | "session.cover" => Ok(offsets(stream.len())),
+            "session.offsets" => Ok(offsets(stream.len())),
             "session.admit" => {
                 let from = params["fromOffset"].as_u64().unwrap() as usize;
                 if from != stream.len() {

@@ -1,6 +1,5 @@
 //! The calls to Engram's session door: on the source `session.offsets`,
-//! `session.cover`, `session.admit`, `session.digest` and `session.read`, and
-//! on the receiver `session.read` bound to a sealed cut ([`read_cut`]).
+//! `session.admit`, `session.digest` and `session.read`, and on the receiver `session.read` bound to a sealed cut ([`read_cut`]).
 //!
 //! The door keeps one append-only stream per caller and session. It names
 //! the stream after the route's attested caller (`reserved:<module id>`)
@@ -32,12 +31,8 @@ use crate::client::DoorRefusal;
 /// door refuses more with `record_too_large`.
 pub const PAGE: usize = 1024 * 1024;
 
-/// How long one door call may take, but `session.cover`.
+/// How long one door call may take.
 pub const DEADLINE: Duration = Duration::from_secs(30);
-
-/// How long `session.cover` may take: it uploads what the cloud lacks of
-/// the stream before it answers, which can take minutes.
-pub const COVER_DEADLINE: Duration = Duration::from_secs(10 * 60);
 
 /// How often reading the stream back starts again from a floor a trim
 /// moved meanwhile, before the digest gives up.
@@ -214,7 +209,7 @@ pub fn cut_answer(code: &str) -> CutAnswer {
 /// Per door code, what `prepare` and what `export` answer, after Engram's
 /// stream and retention refusal tables: their Retry rows are answered
 /// `unavailable` and their Stop rows stop the move. `prepare` calls
-/// `session.offsets`, `session.cover`, `session.digest` and `session.read`;
+/// `session.offsets`, `session.digest` and `session.read`;
 /// `export` calls `session.offsets` and `session.admit`.
 const ANSWERS: &[(&str, Answer, Answer)] = &[
     ("unavailable", Unavailable, Unavailable),
@@ -311,15 +306,15 @@ pub fn answer(op: Op, code: &str) -> Answer {
     )
 }
 
-/// How far the door holds a session's stream.
+/// How far the door holds a session's stream. The door also names how much of
+/// it has a cloud copy. A move never waits for that: the files reach the other
+/// computer through the hub after `cut.seal`, and without cloud backup there
+/// is never a copy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Position {
     /// The end of what the door has recorded durably on this machine.
     pub durable_offset: u64,
-    /// The end of what the door has copied to the cloud, where the
-    /// receiver reads from.
-    pub cloud_offset: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -342,9 +337,8 @@ struct StreamDigest {
     midstate: Midstate,
 }
 
-/// `session.offsets`: where the stream ends locally and in the cloud, from
-/// the door's local store only, so it answers at once even while an upload
-/// of the session runs.
+/// `session.offsets`: where the stream ends, from the door's local store
+/// only, so it answers at once even while an upload of the session runs.
 pub async fn offsets<H: Host>(host: &H, session_ref: &str) -> Result<Position, DoorError> {
     let answer = call(
         host,
@@ -354,20 +348,6 @@ pub async fn offsets<H: Host>(host: &H, session_ref: &str) -> Result<Position, D
     )
     .await?;
     decode("session.offsets", answer)
-}
-
-/// `session.cover`: upload what the cloud lacks of the stream, then report
-/// where it ends. Only for a caller that must wait for the cloud: it runs
-/// the door's uploader before it answers.
-pub async fn cover<H: Host>(host: &H, session_ref: &str) -> Result<Position, DoorError> {
-    let answer = call(
-        host,
-        "session.cover",
-        json!({"sessionRef": session_ref}),
-        COVER_DEADLINE,
-    )
-    .await?;
-    decode("session.cover", answer)
 }
 
 /// Admit `bytes` as the stream's bytes from `start` on, resuming from what

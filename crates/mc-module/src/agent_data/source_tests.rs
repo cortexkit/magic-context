@@ -40,18 +40,13 @@ const BOX: &str = "00112233445566778899aabbccddeeff";
 const OTHER_BOX: &str = "ffeeddccbbaa99887766554433221100";
 
 /// Engram's session door as the source sees it: one append-only stream per
-/// session, copied to the cloud as soon as it is written unless `lagging`.
+/// session. It answers as Engram does without cloud backup: nothing ever has
+/// a cloud copy.
 #[derive(Default)]
 struct Door {
     streams: HashMap<String, Vec<u8>>,
-    /// How far each stream is in the cloud.
-    cloud: HashMap<String, usize>,
     /// Each stream's trim floor.
     floors: HashMap<String, usize>,
-    /// Admitted bytes stay behind in the cloud until a `session.cover`.
-    lagging: bool,
-    /// A `session.cover` uploads nothing.
-    cover_stuck: bool,
     /// How many more `session.admit` calls succeed; `None` for all.
     admits_left: Option<usize>,
     /// Refusals for the next `session.admit` calls, in order, each with
@@ -163,7 +158,6 @@ impl RunnerClient for Mover {
         let session = params["sessionRef"].as_str().unwrap().to_owned();
         let stream = door.streams.get(&session).cloned().unwrap_or_default();
         let floor = door.floors.get(&session).copied().unwrap_or(0);
-        let cloud = door.cloud.get(&session).copied().unwrap_or(0);
         let refusal = |code: &str, detail: Option<Value>| DoorRefusal {
             code: code.into(),
             message: format!("the stand-in door refuses {code}"),
@@ -172,20 +166,7 @@ impl RunnerClient for Mover {
         match method {
             "session.offsets" => {
                 let durable = door.stale_offsets.take().unwrap_or(stream.len());
-                Ok(json!({"durableOffset": durable, "cloudOffset": cloud, "added": "ignored"}))
-            }
-            "session.cover" => {
-                assert!(
-                    cloud < stream.len(),
-                    "session.cover called where an offset read was meant: the cloud has the whole stream"
-                );
-                let covered = if door.cover_stuck {
-                    cloud
-                } else {
-                    stream.len()
-                };
-                door.cloud.insert(session, covered);
-                Ok(json!({"durableOffset": stream.len(), "cloudOffset": covered}))
+                Ok(json!({"durableOffset": durable, "cloudOffset": 0, "cloudBackup": false}))
             }
             "session.admit" => {
                 let from = params["fromOffset"].as_u64().unwrap();
@@ -205,21 +186,14 @@ impl RunnerClient for Mover {
                     (!door.admit_refusals.is_empty()).then(|| door.admit_refusals.remove(0));
                 if refused.is_none_or(|(_, lands)| lands) {
                     door.admitted.push((session.clone(), from, bytes.len()));
-                    let lagging = door.lagging;
                     let stream = door.streams.entry(session.clone()).or_default();
                     stream.extend(bytes);
-                    let end = stream.len();
-                    if !lagging {
-                        door.cloud.insert(session.clone(), end);
-                    }
                 }
                 if let Some((code, _)) = refused {
                     return Err(refusal(code, None));
                 }
                 let end = door.streams[&session].len();
-                Ok(
-                    json!({"durableOffset": end, "cloudOffset": door.cloud.get(&session).copied().unwrap_or(0)}),
-                )
+                Ok(json!({"durableOffset": end, "cloudOffset": 0, "cloudBackup": false}))
             }
             "session.digest" => {
                 let end = params["end"].as_u64().unwrap() as usize;
@@ -1544,8 +1518,7 @@ async fn a_prepare_cut_short_by_a_crash_is_finished_or_undone_by_its_repeat() {
     assert_eq!(facts(&conn, "pub-s1"), [reserved(0, CUT), applied(1)]);
 }
 
-/// `export` reads where the stream ends with `session.offsets`, never with
-/// `session.cover`. When an admission is refused `offset_mismatch`, it goes
+/// `export` reads where the stream ends with `session.offsets`. When an admission is refused `offset_mismatch`, it goes
 /// on from the `expectedOffset` the refusal names, and reads the offsets
 /// again only when the refusal names none.
 #[tokio::test]
@@ -1571,7 +1544,6 @@ async fn export_goes_on_from_the_offset_a_mismatch_names() {
     {
         let mut door = f.door();
         door.streams.insert(s1.clone(), snapshot1[..MIB].to_vec());
-        door.cloud.insert(s1.clone(), MIB);
         door.stale_offsets = Some(0);
     }
     f.export(CUT, &["s1"]).await.unwrap();
@@ -1590,14 +1562,12 @@ async fn export_goes_on_from_the_offset_a_mismatch_names() {
             3,
             "prepare's two, export's one"
         );
-        assert_eq!(door.count("session.cover"), 0);
     }
 
     // A refusal naming no offset: the export reads the offsets again.
     {
         let mut door = f.door();
         door.streams.insert(s2.clone(), snapshot2.clone());
-        door.cloud.insert(s2.clone(), snapshot2.len());
         door.stale_offsets = Some(0);
         door.omit_expected = true;
     }
@@ -1606,47 +1576,30 @@ async fn export_goes_on_from_the_offset_a_mismatch_names() {
     let door = f.door();
     assert_eq!(door.streams[&s2], snapshot2);
     assert_eq!(door.count("session.offsets") - before, 2);
-    assert_eq!(door.count("session.cover"), 0);
 }
 
-/// When the cloud lacks part of what earlier moves admitted, `prepare`
-/// asks the door to upload it once with `session.cover`, under its own
-/// ten-minute deadline, and checks again; every other door call keeps 30
-/// seconds. A cover that leaves the cloud behind refuses `unavailable` and
-/// leaves nothing frozen.
+/// A chat that moved before has a stream already. Without cloud backup none
+/// of it ever gets a cloud copy, and the next move goes on all the same.
 #[tokio::test]
-async fn prepare_waits_once_for_the_cloud_when_it_is_behind() {
+async fn a_later_move_waits_for_no_cloud_copy() {
     let f = Fixture::new();
     let conn = f.conn();
     seed(&conn, "s1", "content");
     f.bind("s1");
-    f.door().lagging = true;
     f.prepare(CUT, &["s1"]).await.unwrap();
     f.export(CUT, &["s1"]).await.unwrap();
     f.abort(CUT, &["s1"]).await.unwrap();
     let session_ref = source::session_ref(&key("s1"));
-    assert_eq!(f.door().cloud.get(&session_ref).copied().unwrap_or(0), 0);
-    assert_eq!(f.door().count("session.cover"), 0);
+    let first = f.door().streams[&session_ref].len();
+    assert!(first > 0);
 
-    f.door().cover_stuck = true;
-    let refused = f.prepare(OTHER_CUT, &["s1"]).await.unwrap_err();
-    assert_eq!(refused.code, RefusalCode::Unavailable);
-    assert_eq!(f.door().count("session.cover"), 1);
-    assert_eq!(f.moving("s1"), None);
-    assert_eq!(facts(&conn, "pub-s1"), [waiting(0), applied(1)]);
-
-    f.door().cover_stuck = false;
     f.prepare(OTHER_CUT, &["s1"]).await.unwrap();
+    f.export(OTHER_CUT, &["s1"]).await.unwrap();
     let door = f.door();
-    assert_eq!(door.count("session.cover"), 2);
-    for (method, deadline) in &door.calls {
-        let expected = if method == "session.cover" {
-            std::time::Duration::from_secs(600)
-        } else {
-            std::time::Duration::from_secs(30)
-        };
-        assert_eq!(*deadline, expected, "{method}");
-    }
+    assert!(door.streams[&session_ref].len() > first);
+    assert_eq!(door.count("session.cover"), 0);
+    let deadline = std::time::Duration::from_secs(30);
+    assert!(door.calls.iter().all(|(_, given)| *given == deadline));
 }
 
 /// The cut's digest resumes SHA-256 from the running state the door keeps
@@ -1670,7 +1623,6 @@ async fn the_cuts_digest_resumes_from_the_streams_floor() {
     {
         let mut door = f.door();
         door.streams.insert(session_ref.clone(), original.clone());
-        door.cloud.insert(session_ref.clone(), original.len());
         door.floors.insert(session_ref.clone(), floor);
         door.raise_floor_on_read = Some(raised_floor);
     }
