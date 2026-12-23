@@ -415,3 +415,31 @@ test("LKG system replay returns an isolated copy of the checkpoint head", () => 
     expect(second?.head).not.toBe(returned);
     expect(second?.head?.checkpoint).not.toBe(returned.checkpoint);
 });
+
+test("LKG system replay frees the entry when the message slot is gone", () => {
+    const captured = slot();
+    const input = { system: [{ type: "text", text: "host" }], checkpoint: null };
+    const replay = new V2LkgSystemReplay();
+    replay.capture("a", captured, input, [{ type: "text", text: "served" }], null);
+    expect(replay.restore("a", undefined, input, [])).toBeUndefined();
+    expect(replay.stats()).toEqual({
+        entries: 0,
+        servedEntries: 0,
+        totalBytes: 0,
+        sessions: [],
+    });
+});
+
+test("LKG system replay keeps 1,000 chats by default", () => {
+    const captured = slot();
+    const input = { system: [{ type: "text", text: "host" }], checkpoint: null };
+    const served = [{ type: "text", text: "served" }];
+    const replay = new V2LkgSystemReplay();
+    for (let index = 0; index < 1000; index++)
+        replay.capture(`s${index}`, captured, input, served, null);
+    expect(replay.stats().entries).toBe(1000);
+    replay.capture("one more", captured, input, served, null);
+    expect(replay.stats().entries).toBe(1000);
+    expect(replay.restore("s0", captured, input, [])).toBeUndefined();
+    expect(replay.restore("s1", captured, input, [])).toBeDefined();
+});
