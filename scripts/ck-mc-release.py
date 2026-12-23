@@ -25,7 +25,9 @@ NOTICES = "THIRD-PARTY-NOTICES.md"
 MANIFEST = "release-manifest.json"
 MODULE_PAGE = "module-magic-context.md"
 MODULE_PAGE_CHECKSUM = f"{MODULE_PAGE}.sha256"
-REQUIRES_CORE = "0.25.12"
+# The first core that gives a module the vault permissions of its manifest on a
+# new computer; search with a paid embedding key needs them.
+REQUIRES_CORE = "0.25.19"
 GLIBC_FLOOR = (2, 28)
 ROOT = Path(__file__).resolve().parents[1]
 
