@@ -1,8 +1,82 @@
 import { isRecord } from "./record-type-guard";
 
-// TO WRITE: part 4 of the description. The functions below need from it one
-// function that returns the newest assistant message of a list, as
-// `{ finish: string | null; parts: unknown }`, or null.
+export interface AssistantFailure {
+    /** The error exactly as the host stored it. */
+    error: unknown;
+    /** Why the answer ended, for example "stop" or "length". */
+    finish: string | null;
+}
+
+interface AssistantMessage extends AssistantFailure {
+    parts: unknown;
+}
+
+/** Hosts and their versions name this field in different ways. */
+const FINISH_FIELDS = ["finish", "finish_reason", "finishReason"] as const;
+
+/**
+ * The one rule for which message is the assistant's newest: the latest creation
+ * time wins, and of equal times the later entry in the list, because hosts list
+ * messages from old to new. A message without a usable time counts as oldest.
+ *
+ * Every question about a child session's answer must go through this rule. A
+ * child is used again for a second model or step, so an older message may answer
+ * a request that is no longer the current one.
+ */
+function newestAssistantMessage(messages: unknown): AssistantMessage | null {
+    if (!Array.isArray(messages)) return null;
+
+    let newest: { info: Record<string, unknown>; parts: unknown } | null = null;
+    let newestTime = Number.NEGATIVE_INFINITY;
+    for (const message of messages) {
+        if (!isRecord(message) || !isRecord(message.info)) continue;
+        if (message.info.role !== "assistant") continue;
+        const time = creationTime(message.info);
+        if (time < newestTime) continue;
+        newest = { info: message.info, parts: message.parts };
+        newestTime = time;
+    }
+    if (!newest) return null;
+
+    const { info, parts } = newest;
+    const finish = FINISH_FIELDS.map((key) => info[key]).find(
+        (reason) => typeof reason === "string",
+    );
+    return { error: info.error, finish: finish ?? null, parts };
+}
+
+function creationTime(info: Record<string, unknown>): number {
+    const created = isRecord(info.time) ? info.time.created : undefined;
+    return typeof created === "number" && Number.isFinite(created) ? created : 0;
+}
+
+/**
+ * The text of the newest assistant message, or null when that message has none.
+ * Text of an older message is never used in its place, and reasoning or tool
+ * data never counts as text.
+ */
+export function newestAssistantText(messages: unknown): string | null {
+    const parts = newestAssistantMessage(messages)?.parts;
+    if (!Array.isArray(parts)) return null;
+
+    const texts: string[] = [];
+    for (const part of parts) {
+        if (!isRecord(part) || part.type !== "text") continue;
+        if (typeof part.text === "string" && part.text !== "") texts.push(part.text);
+    }
+    return texts.length > 0 ? texts.join("\n") : null;
+}
+
+/**
+ * The error the host stored on the newest assistant message, or null when there
+ * is none. A message can hold both an error and some text; the caller decides
+ * which one counts.
+ */
+export function newestAssistantFailure(messages: unknown): AssistantFailure | null {
+    const newest = newestAssistantMessage(messages);
+    if (!newest || newest.error === undefined || newest.error === null) return null;
+    return { error: newest.error, finish: newest.finish };
+}
 
 export function hasLengthCappedOutput(value: unknown): boolean {
     if (Array.isArray(value)) return value.some((item) => hasLengthCappedOutput(item));

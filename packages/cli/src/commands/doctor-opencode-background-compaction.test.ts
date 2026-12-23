@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { readJsoncFile } from "@magic-context/core/shared/jsonc-parser";
+import { readJsoncOrNull } from "@magic-context/core/shared/jsonc-parser";
 import { createTestTempDirFromPath } from "../../../plugin/src/shared/test-temp-dir";
 import { checkOpenCodeBackgroundCompaction } from "./doctor-opencode-background-compaction";
 
@@ -78,7 +78,7 @@ test("reports background preparation with default host settings at 2.3.1 without
 
 test("doctor --fix adds only background: false in a fresh user file and needs no restart", () => {
     const result = check({ fix: true });
-    expect(readJsoncFile(user)).toEqual({ compaction: { background: false } });
+    expect(readJsoncOrNull(user)).toEqual({ compaction: { background: false } });
     expect(result.writes).toEqual([`Set compaction.background: false in ${user}`]);
     expect(result.info.join(" ")).toContain("No OpenCode restart is needed");
     expect(check({ fix: true })).toEqual({ warnings: [], writes: [], info: [] });
@@ -116,7 +116,7 @@ test("adds the setting to the existing global JSON target without replacing othe
     const json = user.slice(0, -1);
     put(json, '{ "model": "provider/model" }\n');
     const result = check({ fix: true });
-    expect(readJsoncFile(json)).toEqual({
+    expect(readJsoncOrNull(json)).toEqual({
         model: "provider/model",
         compaction: { background: false },
     });

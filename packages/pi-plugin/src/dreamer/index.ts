@@ -23,7 +23,7 @@ import {
 import { isUsableProjectIdentity } from "@magic-context/core/features/magic-context/memory/project-identity";
 import type { ContextDatabase } from "@magic-context/core/features/magic-context/storage";
 import { startDreamScheduleTimer as defaultStartDreamScheduleTimer } from "@magic-context/core/plugin/dream-timer";
-import { extractLatestAssistantText } from "@magic-context/core/shared/assistant-message-extractor";
+import { newestAssistantText } from "@magic-context/core/shared/assistant-message-extractor";
 import { log } from "@magic-context/core/shared/logger";
 import type { ModelHarness } from "@magic-context/core/shared/model-resolution";
 import {
@@ -755,7 +755,7 @@ function createPiDreamerClient(
 						result.ok &&
 						result.assistantText?.trim() &&
 						!dreamSession.messages.some((message) =>
-							extractLatestAssistantText([message])?.trim(),
+							newestAssistantText([message])?.trim(),
 						)
 					) {
 						dreamSession.messages.push(

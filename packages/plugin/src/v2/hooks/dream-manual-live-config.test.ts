@@ -10,7 +10,7 @@ import { closeDatabase, openDatabase } from "../../features/magic-context/storag
 import { resetCtxReduceRegisteredGloballyForTest } from "../../hooks/magic-context/ctx-reduce-availability";
 import { _resetDreamTimerForTests } from "../../plugin/dream-timer";
 import { _resetHarnessForTesting } from "../../shared/harness";
-import { detectConfigFile } from "../../shared/jsonc-parser";
+import { locateConfigFile } from "../../shared/jsonc-parser";
 import * as notifications from "../../shared/rpc-notifications";
 import { Database, type Statement } from "../../shared/sqlite";
 import { cleanupTestTempDir, createTestTempDir } from "../../shared/test-temp-dir";
@@ -145,7 +145,7 @@ async function bootThenReload(
     disposers.unshift(dispose);
 
     current = next;
-    const projectConfig = detectConfigFile(cortexKitProjectConfigBasePath(directory)).path;
+    const projectConfig = locateConfigFile(cortexKitProjectConfigBasePath(directory)).path;
     mkdirSync(dirname(projectConfig), { recursive: true });
     writeFileSync(projectConfig, "{}\n");
 

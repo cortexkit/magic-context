@@ -14,7 +14,7 @@ import { dirname, resolve } from "node:path";
 import Tokenizer from "ai-tokenizer";
 import * as claudeEncoding from "ai-tokenizer/encoding/claude";
 import { buildMagicContextSection } from "../src/agents/magic-context-prompt";
-import { normalizeToolArgSchemas } from "../src/plugin/normalize-tool-arg-schemas";
+import { attachArgumentJsonSchemas } from "../src/plugin/argument-json-schemas";
 import { createCtxExpandTools } from "../src/tools/ctx-expand/tools";
 import { createCtxMemoryTools } from "../src/tools/ctx-memory/tools";
 import { createCtxNoteTools } from "../src/tools/ctx-note/tools";
@@ -97,10 +97,10 @@ for (const [name, definition] of Object.entries(definitions)) {
                 : schema,
         ]),
     );
-    normalizeToolArgSchemas(definition);
+    attachArgumentJsonSchemas(definition);
     const params: Record<string, unknown> = {};
     for (const [param, schema] of Object.entries(definition.args)) {
-        // The override lives at schema._zod.toJSONSchema (see normalize-tool-arg-schemas.ts).
+        // The override lives at schema._zod.toJSONSchema (see argument-json-schemas.ts).
         const s = schema as { _zod?: { toJSONSchema?: () => unknown } };
         params[param] = s._zod?.toJSONSchema ? s._zod.toJSONSchema() : "<no toJSONSchema>";
     }

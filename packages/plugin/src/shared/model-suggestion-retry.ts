@@ -10,14 +10,15 @@ import { HiddenAgentStepLimit } from "../v2/hooks/hidden-child";
 import {
     describeAssistantError,
     describeAssistantSettlement,
-    extractLatestAssistantFailure,
-    extractLatestAssistantText,
+    newestAssistantFailure,
+    newestAssistantText,
 } from "./assistant-message-extractor";
 import { backgroundWorkForContext, noteFreeTierRefusal } from "./free-tier-notice";
 import { hiddenModelCooldowns, selectHiddenModelStart } from "./hidden-model-cooldown";
 import { hiddenTerminalFailure, hiddenTerminalFailureLogFields } from "./hidden-provider-failure";
 import { log } from "./logger";
 import type { ModelInput } from "./model-resolution";
+import { isRecord } from "./record-type-guard";
 import { sanitizeDiagnosticText } from "./redaction";
 import { modelBodyField, parseProviderModel, toModelEntry } from "./resolve-fallbacks";
 import { inRootAsyncContext } from "./sqlite";
@@ -258,8 +259,108 @@ export function getPromptFailureDetail(error: unknown): PromptFailureDetail | nu
         : null;
 }
 
-// TO WRITE: part 6 of the description: `ModelSuggestionInfo`, `parseModelSuggestion`
-// and the helper `errorText(error: unknown): string` that turns any error into a text.
+/** A model the host proposes in place of one it doesn't know. */
+export interface ModelSuggestion {
+    providerID: string;
+    /** The model the host refused. */
+    modelID: string;
+    suggestion: string;
+}
+
+const MODEL_NOT_FOUND_NAME = "ProviderModelNotFoundError";
+/** Hosts and SDK clients put the original error under one of these keys. */
+const WRAPPED_ERROR_KEYS = ["data", "error", "cause"] as const;
+
+/** Any error as one text, for messages, log lines and pattern checks. */
+function errorText(error: unknown): string {
+    if (typeof error === "string") return error;
+    if (error instanceof Error) return error.message;
+    if (isRecord(error) && typeof error.message === "string") return error.message;
+    try {
+        return JSON.stringify(error) ?? String(error);
+    } catch {
+        return String(error);
+    }
+}
+
+/**
+ * Look for a fact in an error and in the errors it wraps. An error's own fields
+ * come first, then what it wraps, then its text, because the text of a wrapper
+ * often repeats an inner error in a less exact form.
+ *
+ * `seen` ends the search at an object that was already looked at, since an error
+ * can contain itself.
+ */
+function searchError<T>(
+    error: unknown,
+    read: {
+        fields: (error: Record<string, unknown>) => T | null;
+        text: (text: string) => T | null;
+    },
+    seen = new Set<object>(),
+): T | null {
+    if (typeof error === "string") return read.text(error);
+    if (typeof error !== "object" || error === null || seen.has(error)) return null;
+    seen.add(error);
+
+    if (isRecord(error)) {
+        const fromFields = read.fields(error);
+        if (fromFields !== null) return fromFields;
+        for (const key of WRAPPED_ERROR_KEYS) {
+            const wrapped = error[key];
+            // A plain text here only explains the error's own message.
+            if (typeof wrapped !== "object") continue;
+            const fromWrapped = searchError(wrapped, read, seen);
+            if (fromWrapped !== null) return fromWrapped;
+        }
+    }
+
+    // OpenCode 2 failures carry the provider's own messages separately. The text of
+    // the error around them is ours, so it says nothing about the provider's answer.
+    for (const text of hiddenTerminalFailure(error)?.messages ?? [errorText(error)]) {
+        const fromText = read.text(text);
+        if (fromText !== null) return fromText;
+    }
+    return null;
+}
+
+/** The model the host suggests for one it could not find, or null if it suggests none. */
+export function findModelSuggestion(error: unknown): ModelSuggestion | null {
+    return searchError(error, { fields: suggestionFromFields, text: suggestionFromSentence });
+}
+
+function suggestionFromFields(error: Record<string, unknown>): ModelSuggestion | null {
+    const { name, data } = error;
+    if (name !== MODEL_NOT_FOUND_NAME || !isRecord(data)) return null;
+    const suggestion = Array.isArray(data.suggestions) ? data.suggestions[0] : undefined;
+    if (typeof suggestion !== "string" || suggestion.trim() === "") return null;
+    return {
+        providerID: String(data.providerID ?? ""),
+        modelID: String(data.modelID ?? ""),
+        suggestion,
+    };
+}
+
+/** Reads `Model not found: provider/model. Did you mean: first, second?` */
+function suggestionFromSentence(text: string): ModelSuggestion | null {
+    const refused = /model\s+not\s+found\s*:\s*([^\s/]+)\s*\/\s*([^\s,]+)/i.exec(text);
+    const suggestion = /did\s+you\s+mean\s*:([^,?]+)/i.exec(text)?.[1].trim();
+    if (!refused || !suggestion) return null;
+    return {
+        providerID: refused[1],
+        // The dot that ends the sentence is not part of the name, but dots inside it are.
+        modelID: refused[2].replace(/\.$/, ""),
+        suggestion,
+    };
+}
+
+function isModelNotFound(error: unknown): boolean {
+    const found = searchError(error, {
+        fields: ({ name }) => (name === MODEL_NOT_FOUND_NAME ? true : null),
+        text: (text) => (/model\s+not\s+found\s*:/i.test(text) ? true : null),
+    });
+    return found === true;
+}
 
 function externalAbortMessage(signal: AbortSignal): string {
     const reason = signal.reason;
@@ -521,8 +622,7 @@ function throwWithPromptFailure(
     timeoutMs: number,
     transport?: PromptTransport,
 ): never {
-    const error =
-        legacyError instanceof Error ? legacyError : new Error(errorText(legacyError));
+    const error = legacyError instanceof Error ? legacyError : new Error(errorText(legacyError));
     const last = failedAttempts.at(-1);
     const failureClass = last?.failureClass ?? "unknown";
     const providerError =
@@ -585,8 +685,34 @@ async function attemptOnce(
         }
         if (isNonRetryable(error, signal) || !allowModelSuggestions) throw error;
 
-        // TO WRITE: part 6 of the description, "The second try".
-        throw error;
+        const suggested = findModelSuggestion(error);
+        // A request without a model runs on the agent's own default, which a
+        // suggestion must not replace.
+        if (!suggested || !originalBody.model) throw error;
+
+        const { providerID, modelID, suggestion } = suggested;
+        log(
+            `[${callContext}] model ${providerID}/${modelID} not found; trying once with suggested ${providerID}/${suggestion}`,
+        );
+        const suggestedArgs = copyPromptArgs(args, {
+            ...originalBody,
+            model: { providerID, modelID: suggestion },
+        });
+        try {
+            await promptWithTimeout(
+                client,
+                suggestedArgs,
+                timeoutMs,
+                signal,
+                transport,
+                firstOutputTimeoutMs,
+            );
+        } catch (secondError) {
+            // For an unknown provider the host suggests provider names, which can't
+            // be told apart from model names. Asking for such a "model" fails the
+            // same way, and only the first error names what the user configured.
+            throw isModelNotFound(secondError) ? error : secondError;
+        }
     }
 }
 
@@ -825,13 +951,13 @@ async function attemptAndValidate<TOutput, TValidated>(
         const messages = Array.isArray(output)
             ? output
             : (output as { messages?: unknown } | null)?.messages;
-        const text = extractLatestAssistantText(messages);
+        const text = newestAssistantText(messages);
         if (text) {
             const failure = providerOutputFailureFromInvalidManifest(messages, text);
             if (failure && isAccountPoolQuotaNotice(text)) throw failure;
         }
-        if (!extractLatestAssistantText(output)) {
-            const assistantFailure = extractLatestAssistantFailure(output);
+        if (!newestAssistantText(output)) {
+            const assistantFailure = newestAssistantFailure(output);
             if (assistantFailure) {
                 const error = new Error(
                     `Host recorded assistant error: ${describeAssistantError(assistantFailure.error)}`,

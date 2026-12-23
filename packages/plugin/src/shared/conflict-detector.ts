@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { MAGIC_CONTEXT_DOCTOR_COMMAND } from "./doctor-command";
-import { parseJsonc, readJsoncFile } from "./jsonc-parser";
+import { parseJsonc, readJsoncOrNull } from "./jsonc-parser";
 import { log } from "./logger";
 import { getOpenCodeConfigDirs, getOpenCodeGlobalConfigDir } from "./opencode-config-dir";
 import type { OpenCodeHostGeneration } from "./opencode-db-path";
@@ -465,7 +465,7 @@ type CompactionBlock = NonNullable<OpenCodeConfig["compaction"]>;
 function readCompactionFromConfigFiles(
     directory: string,
     hostGeneration: OpenCodeHostGeneration,
-    readConfig = readJsoncFile<OpenCodeConfig>,
+    readConfig = readJsoncOrNull<OpenCodeConfig>,
 ): CompactionBlock {
     const merged: CompactionBlock = {};
     for (const filePath of openCodeConfigFileChain(directory, hostGeneration)) {
@@ -630,7 +630,7 @@ function collectPluginEntries(directory: string, hostGeneration: OpenCodeHostGen
     };
 
     const readEntries = (configPath: string) => {
-        const config = readJsoncFile<OpenCodeConfig>(configPath);
+        const config = readJsoncOrNull<OpenCodeConfig>(configPath);
         pushFrom(config?.plugin);
         // OpenCode 2 loads both keys, even when they are present in the same file.
         if (hostGeneration === "v2" && Array.isArray(config?.plugins)) {
@@ -731,7 +731,7 @@ function readOmoDisabledHooks(directory: string): Set<string> {
     try {
         for (const dir of getOpenCodeConfigDirs()) {
             for (const name of configNames) {
-                const config = readJsoncFile<OmoConfig>(join(dir, name));
+                const config = readJsoncOrNull<OmoConfig>(join(dir, name));
                 if (config?.disabled_hooks) {
                     for (const hook of config.disabled_hooks) {
                         disabled.add(hook);
@@ -745,7 +745,7 @@ function readOmoDisabledHooks(directory: string): Set<string> {
 
     // Also check project-level OMO configs (old format)
     for (const name of configNames) {
-        const config = readJsoncFile<OmoConfig>(join(directory, name));
+        const config = readJsoncOrNull<OmoConfig>(join(directory, name));
         if (config?.disabled_hooks) {
             for (const hook of config.disabled_hooks) {
                 disabled.add(hook);
@@ -758,7 +758,7 @@ function readOmoDisabledHooks(directory: string): Set<string> {
     const homeDir = process.env.HOME || homedir();
     const omoHomeDir = join(homeDir, ".omo");
     for (const name of ["omo.jsonc", "omo.json"]) {
-        const config = readJsoncFile<OmoV2Config>(join(omoHomeDir, name));
+        const config = readJsoncOrNull<OmoV2Config>(join(omoHomeDir, name));
         if (config?.["[opencode]"]?.disabled_hooks) {
             for (const hook of config["[opencode]"].disabled_hooks) {
                 disabled.add(hook);
@@ -768,7 +768,7 @@ function readOmoDisabledHooks(directory: string): Set<string> {
 
     // Project-level: .omo/omo.jsonc (fallback .omo/omo.json)
     for (const name of ["omo.jsonc", "omo.json"]) {
-        const config = readJsoncFile<OmoV2Config>(join(directory, ".omo", name));
+        const config = readJsoncOrNull<OmoV2Config>(join(directory, ".omo", name));
         if (config?.["[opencode]"]?.disabled_hooks) {
             for (const hook of config["[opencode]"].disabled_hooks) {
                 disabled.add(hook);

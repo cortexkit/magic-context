@@ -10,7 +10,7 @@ import {
     matchesPackageName,
 } from "./conflict-detector";
 import { appendJsoncArrayValues, removeJsoncArrayEntries, setJsoncValue } from "./jsonc-edit";
-import { getOpenCodeConfigPaths } from "./opencode-config-dir";
+import { getOpenCodeConfigDir, getOpenCodeConfigFiles } from "./opencode-config-dir";
 
 type JsonObject = Record<string, unknown>;
 
@@ -64,9 +64,8 @@ function writeConfig(filePath: string, text: string): void {
 }
 
 function resolveUserOpenCodeConfigPath(): string {
-    const paths = getOpenCodeConfigPaths({ binary: "opencode" });
-    if (existsSync(paths.configJsonc)) return paths.configJsonc;
-    return paths.configJson;
+    const files = getOpenCodeConfigFiles();
+    return existsSync(files.jsonc) ? files.jsonc : files.json;
 }
 
 export function projectOpenCodeConfigPaths(directory: string): string[] {
@@ -97,7 +96,7 @@ function collectOpenCodeConfigPaths(directory: string): string[] {
 
 function collectOmoConfigPaths(directory: string): string[] {
     const paths = new Set<string>();
-    const configDir = getOpenCodeConfigPaths({ binary: "opencode" }).configDir;
+    const configDir = getOpenCodeConfigDir();
 
     // Legacy OMO config names in the OpenCode config dir and project dir
     for (const fileName of OMO_CONFIG_NAMES) {

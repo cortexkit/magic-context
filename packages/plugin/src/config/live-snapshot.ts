@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 
-import { detectConfigFile, parseJsoncRecovering } from "../shared/jsonc-parser";
+import { locateConfigFile, parseJsoncRecovering } from "../shared/jsonc-parser";
 import {
     cortexKitProjectConfigBasePath,
     cortexKitUserConfigBasePath,
@@ -73,7 +73,7 @@ export class LiveConfigReader<T> {
         const paths = [
             cortexKitUserConfigBasePath(),
             cortexKitProjectConfigBasePath(this.directory),
-        ].map((base) => detectConfigFile(base).path);
+        ].map((base) => locateConfigFile(base).path);
         const next = new Map<string, FileState>();
         let changed = paths.some((path) => !this.files.has(path));
         for (const path of paths) {

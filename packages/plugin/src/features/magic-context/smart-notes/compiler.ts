@@ -8,7 +8,7 @@ import type {
 } from "../../../hooks/magic-context/compartment-runner-types";
 import type { PluginContext } from "../../../plugin/types";
 import * as shared from "../../../shared";
-import { extractLatestAssistantText } from "../../../shared/assistant-message-extractor";
+import { newestAssistantText } from "../../../shared/assistant-message-extractor";
 import { teardownChildSession } from "../../../shared/child-session-teardown";
 import { log } from "../../../shared/logger";
 import type { ModelInput } from "../../../shared/model-resolution";
@@ -179,13 +179,7 @@ Remember: output only the JSON object described by the system prompt.`;
                 title: `magic-context-smart-note-compile-${args.note.id}`,
                 directory: args.sessionDirectory ?? args.projectIdentity,
             });
-            const created = shared.normalizeSDKResponse(
-                createResponse,
-                null as { id?: string } | null,
-                {
-                    preferResponseOnMissingData: true,
-                },
-            );
+            const created = shared.unwrapSdkAnswer(createResponse, null as { id?: string } | null);
             childSessionId = typeof created?.id === "string" ? created.id : null;
             if (!childSessionId) throw new Error("Could not create smart-note compiler session");
 
@@ -217,12 +211,10 @@ Remember: output only the JSON object described by the system prompt.`;
                                 limit: 20,
                             },
                         });
-                        return shared.normalizeSDKResponse(messagesResponse, [] as unknown[], {
-                            preferResponseOnMissingData: true,
-                        });
+                        return shared.unwrapSdkAnswer(messagesResponse, [] as unknown[]);
                     },
                     validateOutput: (messages) =>
-                        parseCompilerOutput(extractLatestAssistantText(messages)),
+                        parseCompilerOutput(newestAssistantText(messages)),
                 },
             );
             promptSettled = true;

@@ -256,4 +256,39 @@ export function parseJsonc<T = unknown>(
     return sanitizeParsedJson(JSON.parse(normalized) as T, options);
 }
 
-// TO WRITE: part 5 of the description, `readJsoncFile` and `detectConfigFile`.
+/**
+ * Read another program's settings file. Every problem, from a missing file to a
+ * syntax error, means "nothing there": the callers try many paths that usually
+ * don't exist, and they run while the host starts, so this must not throw.
+ */
+export function readJsoncOrNull<T = unknown>(path: string): T | null {
+    try {
+        const content = readFileSync(path, "utf8");
+        // Some Windows editors begin the file with a byte order mark.
+        return parseJsonc<T>(content.startsWith("\uFEFF") ? content.slice(1) : content);
+    } catch {
+        return null;
+    }
+}
+
+export interface ConfigFileLocation {
+    path: string;
+    /** Whether anything has this name on disk. It may still be unreadable. */
+    exists: boolean;
+}
+
+/**
+ * Find Magic Context's own settings file for a path without an ending. `.jsonc`
+ * wins and a `.json` next to it is ignored, not merged. When neither exists, the
+ * `.jsonc` path is still returned so a caller can watch for the file to appear.
+ *
+ * The Rust module chooses its file by the same rule. Changing it here alone would
+ * make the two read different settings. Do not use it for OpenCode's own files:
+ * OpenCode reads and merges both endings.
+ */
+export function locateConfigFile(basePath: string): ConfigFileLocation {
+    const jsonc = `${basePath}.jsonc`;
+    if (existsSync(jsonc)) return { path: jsonc, exists: true };
+    const json = `${basePath}.json`;
+    return existsSync(json) ? { path: json, exists: true } : { path: jsonc, exists: false };
+}

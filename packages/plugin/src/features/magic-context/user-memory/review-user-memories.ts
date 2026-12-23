@@ -4,7 +4,7 @@ import { createChildSessionWithFence } from "../../../hooks/magic-context/child-
 import type { HiddenCompletionExecutor } from "../../../hooks/magic-context/compartment-runner-types";
 import type { PluginContext } from "../../../plugin/types";
 import * as shared from "../../../shared";
-import { extractLatestAssistantText } from "../../../shared/assistant-message-extractor";
+import { newestAssistantText } from "../../../shared/assistant-message-extractor";
 import { teardownChildSession } from "../../../shared/child-session-teardown";
 import { describeError } from "../../../shared/error-message";
 import { log } from "../../../shared/logger";
@@ -279,11 +279,7 @@ If no promotions are warranted, return empty arrays. Always consume reviewed can
             title: "magic-context-dream-user-memories",
             directory: args.sessionDirectory,
         });
-        const created = shared.normalizeSDKResponse(
-            createResponse,
-            null as { id?: string } | null,
-            { preferResponseOnMissingData: true },
-        );
+        const created = shared.unwrapSdkAnswer(createResponse, null as { id?: string } | null);
         agentSessionId = typeof created?.id === "string" ? created.id : null;
         if (!agentSessionId) {
             const error = new Error("Could not create user memory review session.");
@@ -327,12 +323,9 @@ If no promotions are warranted, return empty arrays. Always consume reviewed can
                         path: { id: childSessionId },
                         query: { directory: args.sessionDirectory, limit: 50 },
                     });
-                    return shared.normalizeSDKResponse(messagesResponse, [] as unknown[], {
-                        preferResponseOnMissingData: true,
-                    });
+                    return shared.unwrapSdkAnswer(messagesResponse, [] as unknown[]);
                 },
-                validateOutput: (messages) =>
-                    parseReviewVerdict(extractLatestAssistantText(messages)),
+                validateOutput: (messages) => parseReviewVerdict(newestAssistantText(messages)),
             },
         );
         promptSettled = true;

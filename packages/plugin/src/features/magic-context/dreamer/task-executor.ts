@@ -26,8 +26,8 @@ import {
 import type { PluginContext } from "../../../plugin/types";
 import * as shared from "../../../shared";
 import {
-    extractLatestAssistantText,
     isLatestAssistantLengthCapped,
+    newestAssistantText,
 } from "../../../shared/assistant-message-extractor";
 import { teardownChildSession } from "../../../shared/child-session-teardown";
 import { describeError } from "../../../shared/error-message";
@@ -590,7 +590,7 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
                         const listResponse = await requireDreamClient(deps.client).session.list({
                             query,
                         });
-                        const sessions = shared.normalizeSDKResponse(
+                        const sessions = shared.unwrapSdkAnswer(
                             listResponse,
                             null as { id?: string; title?: string; parentID?: string }[] | null,
                         );
@@ -1757,11 +1757,7 @@ async function runRetrospectiveTask(
                 title: "magic-context-dream-retrospective",
                 directory: deps.sessionDirectory,
             });
-            const created = shared.normalizeSDKResponse(
-                createResponse,
-                null as { id?: string } | null,
-                { preferResponseOnMissingData: true },
-            );
+            const created = shared.unwrapSdkAnswer(createResponse, null as { id?: string } | null);
             childSessionId = typeof created?.id === "string" ? created.id : null;
             if (!childSessionId)
                 throw new Error("Retrospective could not create its child session.");
@@ -1829,9 +1825,7 @@ async function runRetrospectiveTask(
                             path: { id: sessionId },
                             query: { directory: deps.sessionDirectory, limit: 50 },
                         });
-                        return shared.normalizeSDKResponse(messagesResponse, [] as unknown[], {
-                            preferResponseOnMissingData: true,
-                        });
+                        return shared.unwrapSdkAnswer(messagesResponse, [] as unknown[]);
                     },
                     validateOutput: (outputMessages) => {
                         const completion = hiddenHandle
@@ -1846,7 +1840,7 @@ async function runRetrospectiveTask(
                         }
                         const text = completion
                             ? completion.text
-                            : extractLatestAssistantText(outputMessages);
+                            : newestAssistantText(outputMessages);
                         if (!text) throw new Error("Retrospective child returned no output.");
                         return text;
                     },
@@ -2358,12 +2352,9 @@ async function runAgenticTask(
                     title: `magic-context-dream-${task}`,
                     directory: docsDir,
                 });
-                const created = shared.normalizeSDKResponse(
+                const created = shared.unwrapSdkAnswer(
                     createResponse,
                     null as { id?: string } | null,
-                    {
-                        preferResponseOnMissingData: true,
-                    },
                 );
                 childSessionId = typeof created?.id === "string" ? created.id : null;
                 if (!childSessionId) throw new Error("Dreamer could not create its child session.");
@@ -2414,12 +2405,10 @@ async function runAgenticTask(
                                     ...(task === "curate" ? {} : { limit: 50 }),
                                 },
                             });
-                            return shared.normalizeSDKResponse(messagesResponse, [] as unknown[], {
-                                preferResponseOnMissingData: true,
-                            });
+                            return shared.unwrapSdkAnswer(messagesResponse, [] as unknown[]);
                         },
                         validateOutput: (messages): string | CurateMemoryOperationSummary => {
-                            const text = extractLatestAssistantText(messages);
+                            const text = newestAssistantText(messages);
                             if (task !== "curate") {
                                 if (!text) throw new Error("Dreamer returned no assistant output.");
                                 if (task === "maintain-docs") parseDocsProposalOutput(text);

@@ -22,9 +22,9 @@ import {
 import type { PluginContext } from "../../plugin/types";
 import * as shared from "../../shared";
 import {
-    extractLatestAssistantFailure,
-    extractLatestAssistantText,
     hasLengthCappedOutput,
+    newestAssistantFailure,
+    newestAssistantText,
 } from "../../shared/assistant-message-extractor";
 import { teardownChildSession } from "../../shared/child-session-teardown";
 import { getMagicContextHistorianSessionDir } from "../../shared/data-path";
@@ -196,9 +196,7 @@ export function createV1HiddenCompletionExecutor(
                 title: run.title,
                 directory: run.directory,
             });
-            const created = shared.normalizeSDKResponse(response, null as { id?: string } | null, {
-                preferResponseOnMissingData: true,
-            });
+            const created = shared.unwrapSdkAnswer(response, null as { id?: string } | null);
             const id = typeof created?.id === "string" ? created.id : "";
             if (id) {
                 rememberV1HiddenRun(id, run);
@@ -277,10 +275,8 @@ export function createV1HiddenCompletionExecutor(
                 path: { id: handle.id },
                 query: { directory, limit },
             });
-            const messages = shared.normalizeSDKResponse(response, [] as unknown[], {
-                preferResponseOnMissingData: true,
-            });
-            const assistantFailure = extractLatestAssistantFailure(messages);
+            const messages = shared.unwrapSdkAnswer(response, [] as unknown[]);
+            const assistantFailure = newestAssistantFailure(messages);
             const hostError = assistantFailure?.error ?? hostErrors.get(handle.id);
             if (assistantFailure || hostError !== undefined) {
                 const finish = assistantFailure?.finish
@@ -297,7 +293,7 @@ export function createV1HiddenCompletionExecutor(
                 });
                 throw error;
             }
-            const text = extractLatestAssistantText(messages);
+            const text = newestAssistantText(messages);
             const latest = Array.isArray(messages)
                 ? messages
                       .filter(

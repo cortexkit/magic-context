@@ -77,12 +77,12 @@ function configHome(): string {
     return join(homeDir(), ".config");
 }
 
-/** `~/.config/cortexkit/magic-context` (no extension — for detectConfigFile). */
+/** `~/.config/cortexkit/magic-context` (no extension — for locateConfigFile). */
 export function cortexKitUserConfigBasePath(): string {
     return join(configHome(), "cortexkit", CONFIG_FILE_BASENAME);
 }
 
-/** `<root>/.cortexkit/magic-context` (no extension — for detectConfigFile). */
+/** `<root>/.cortexkit/magic-context` (no extension — for locateConfigFile). */
 export function cortexKitProjectConfigBasePath(directory: string): string {
     return join(directory, ".cortexkit", CONFIG_FILE_BASENAME);
 }

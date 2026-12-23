@@ -63,7 +63,17 @@ export function getOpenCodeConfigDir(): string {
     return getCliConfigDir();
 }
 
-// TO WRITE: part 3 of the description, the two paths in the folder above.
+/**
+ * OpenCode's two possible settings files in the directory we write to, whether
+ * or not they exist. The caller chooses between them.
+ */
+export function getOpenCodeConfigFiles(): { json: string; jsonc: string } {
+    const directory = getOpenCodeConfigDir();
+    return {
+        json: join(directory, "opencode.json"),
+        jsonc: join(directory, "opencode.jsonc"),
+    };
+}
 
 /**
  * Every user-tier directory OpenCode reads config from, ordered from LOWEST to

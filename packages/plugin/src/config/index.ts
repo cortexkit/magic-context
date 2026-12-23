@@ -7,8 +7,8 @@ import {
     type ConfigWarningDetail,
 } from "../shared/config-diagnostics";
 import {
-    detectConfigFile,
     isPrototypePollutionKey,
+    locateConfigFile,
     parseJsoncRecovering,
 } from "../shared/jsonc-parser";
 import { log } from "../shared/logger";
@@ -729,8 +729,8 @@ export function loadPluginConfigDetailed(
     directory: string,
     applyRuntimeGlobals = true,
 ): LoadResultDetailed {
-    const userDetected = detectConfigFile(getUserConfigBasePath());
-    const projectDetected = detectConfigFile(getProjectConfigBasePath(directory));
+    const userDetected = locateConfigFile(getUserConfigBasePath());
+    const projectDetected = locateConfigFile(getProjectConfigBasePath(directory));
     // Both-harness sources drive the GC-suppression signal; this-harness sources
     // (OpenCode) drive the non-destructive read fallback when the base is absent.
     const legacySources = resolveLegacyConfigSources(directory);
@@ -740,14 +740,12 @@ export function loadPluginConfigDetailed(
     // OpenCode/Pi pair, or hasn't run), read THIS harness's own legacy file
     // instead of falling to schema defaults that would silently re-enable
     // features the user disabled.
-    const userLegacyFallback =
-        userDetected.format === "none"
-            ? resolveLegacyReadFallback(harnessLegacy.user)
-            : { source: null };
-    const projectLegacyFallback =
-        projectDetected.format === "none"
-            ? resolveLegacyReadFallback(harnessLegacy.project)
-            : { source: null };
+    const userLegacyFallback = !userDetected.exists
+        ? resolveLegacyReadFallback(harnessLegacy.user)
+        : { source: null };
+    const projectLegacyFallback = !projectDetected.exists
+        ? resolveLegacyReadFallback(harnessLegacy.project)
+        : { source: null };
 
     // "Unmigrated" (→ untrusted, GC suppressed) ONLY when the base is absent,
     // some legacy config exists, AND we did NOT read this harness's own legacy.
@@ -755,26 +753,24 @@ export function loadPluginConfigDetailed(
     // harness's legacy exists we fell to defaults → keep GC suppressed so a
     // default-config start can't reap the other harness's embedding vectors.
     const legacyUserUnmigrated =
-        userDetected.format === "none" &&
+        !userDetected.exists &&
         !userLegacyFallback.source &&
         legacySources.user.some((source) => existsSync(source.path));
     const legacyProjectUnmigrated =
-        projectDetected.format === "none" &&
+        !projectDetected.exists &&
         !projectLegacyFallback.source &&
         legacySources.project.some((source) => existsSync(source.path));
 
-    const userLoaded =
-        userDetected.format !== "none"
-            ? loadConfigFileDetailed(userDetected.path, "user")
-            : userLegacyFallback.source
-              ? loadConfigFileDetailed(userLegacyFallback.source.path, "user")
-              : null;
-    const projectLoaded =
-        projectDetected.format !== "none"
-            ? loadConfigFileDetailed(projectDetected.path, "project")
-            : projectLegacyFallback.source
-              ? loadConfigFileDetailed(projectLegacyFallback.source.path, "project")
-              : null;
+    const userLoaded = userDetected.exists
+        ? loadConfigFileDetailed(userDetected.path, "user")
+        : userLegacyFallback.source
+          ? loadConfigFileDetailed(userLegacyFallback.source.path, "user")
+          : null;
+    const projectLoaded = projectDetected.exists
+        ? loadConfigFileDetailed(projectDetected.path, "project")
+        : projectLegacyFallback.source
+          ? loadConfigFileDetailed(projectLegacyFallback.source.path, "project")
+          : null;
 
     const allWarnings: string[] = [];
     const removedConfigWarnings: string[] = [];

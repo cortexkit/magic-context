@@ -1,0 +1,70 @@
+name: Bug report
+description: Something in Magic Context doesn't work the way you expect.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for telling us! One command collects most of what we need to find the cause:
+
+        ```sh
+        npx @cortexkit/magic-context@latest doctor --issue
+        ```
+
+        On Pi, add `--harness pi`. On Oh My Pi, add `--harness omp`.
+
+        It gathers your environment, your settings with secrets removed, recent historian failures and the last 400 log lines. You get a file to attach below. If you use GitHub's `gh` program, the command can also open the issue for you.
+
+        If the command doesn't run, write to us anyway. Only two questions here are required.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What went wrong?
+      description: Tell us what you did, what you expected, and what happened instead. If you know how to make it happen again, list the steps.
+      placeholder: |
+        I did …
+        I expected …
+        Instead, …
+    validations:
+      required: true
+  - type: dropdown
+    id: program
+    attributes:
+      label: Where did it happen?
+      options:
+        - OpenCode 1 in the terminal
+        - OpenCode 2 in the terminal
+        - OpenCode Desktop
+        - OpenCode Web
+        - Pi
+        - Oh My Pi (OMP)
+        - Magic Context dashboard
+        - I don't know
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics
+      description: Drag the file from `doctor --issue` into this field, or paste its contents. Please look through it before you send it, because this page is public.
+  - type: input
+    id: plugin-version
+    attributes:
+      label: Magic Context version
+      description: You can skip this and the next two questions if you attached the diagnostics.
+      placeholder: 0.49.0
+  - type: input
+    id: program-version
+    attributes:
+      label: Version of OpenCode, Pi or Oh My Pi
+  - type: input
+    id: system
+    attributes:
+      label: Operating system and processor
+      placeholder: macOS 15 on Apple silicon
+  - type: textarea
+    id: log
+    attributes:
+      label: Log lines
+      description: Only needed if something important is missing from the diagnostics. `doctor --issue` already includes the end of the log with private details removed, so please copy from its report and keep just the lines about this problem. Remove your user name and home folder if you still see them.
+      render: shell

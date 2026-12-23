@@ -10,7 +10,7 @@ import {
 import { hasCompletedToolCall } from "../../../hooks/magic-context/read-session-formatting";
 import type { PluginContext } from "../../../plugin/types";
 import * as shared from "../../../shared";
-import { extractLatestAssistantText } from "../../../shared/assistant-message-extractor";
+import { newestAssistantText } from "../../../shared/assistant-message-extractor";
 import { teardownChildSession } from "../../../shared/child-session-teardown";
 import { describeError } from "../../../shared/error-message";
 import { log } from "../../../shared/logger";
@@ -147,7 +147,7 @@ function hasInvestigationEvidence(messages: unknown[]): boolean {
 }
 
 function parseAnswer(messages: unknown[], fallback: string): string {
-    const text = extractLatestAssistantText(messages);
+    const text = newestAssistantText(messages);
     if (!text) throw new Error("refresh-primers returned no output");
     const jsonMatch = text.match(/```(?:json)?\s*([\s\S]*?)```/) ?? text.match(/(\{[\s\S]*\})/);
     if (!jsonMatch) throw new Error("refresh-primers returned no JSON");
@@ -279,13 +279,7 @@ async function refreshOnePrimer(
             title: "magic-context-dream-refresh-primers",
             directory: args.sessionDirectory,
         });
-        const created = shared.normalizeSDKResponse(
-            createResponse,
-            null as { id?: string } | null,
-            {
-                preferResponseOnMissingData: true,
-            },
-        );
+        const created = shared.unwrapSdkAnswer(createResponse, null as { id?: string } | null);
         agentSessionId = typeof created?.id === "string" ? created.id : null;
         if (!agentSessionId) throw new Error("Could not create primer refresh session.");
 
@@ -318,9 +312,7 @@ async function refreshOnePrimer(
                         path: { id: agentSessionId as string },
                         query: { directory: args.sessionDirectory, limit: 100 },
                     });
-                    return shared.normalizeSDKResponse(messagesResponse, [] as unknown[], {
-                        preferResponseOnMissingData: true,
-                    });
+                    return shared.unwrapSdkAnswer(messagesResponse, [] as unknown[]);
                 },
                 validateOutput: (messages) => parseAnswer(messages, primer.answer),
             },

@@ -29,7 +29,7 @@ import {
 } from "@magic-context/core/features/magic-context/storage";
 import { initializeDatabase } from "@magic-context/core/features/magic-context/storage-db";
 import { getSubagentInvocations } from "@magic-context/core/features/magic-context/storage-subagent-invocations";
-import { extractLatestAssistantText } from "@magic-context/core/shared/assistant-message-extractor";
+import { newestAssistantText } from "@magic-context/core/shared/assistant-message-extractor";
 import { teardownChildSession } from "@magic-context/core/shared/child-session-teardown";
 import * as logger from "@magic-context/core/shared/logger";
 import {
@@ -291,8 +291,7 @@ describe("Pi dreamer wiring", () => {
 										path: { id: child.id },
 									})) as { data: unknown[] }
 								).data,
-							validateOutput: (messages) =>
-								extractLatestAssistantText(messages),
+							validateOutput: (messages) => newestAssistantText(messages),
 						},
 					);
 					let finished = false;
@@ -3028,7 +3027,7 @@ test("Pi mapping keeps meaningful streamed text ahead of separate runner text", 
 		}
 	).data;
 	const text = messages
-		.map((message) => extractLatestAssistantText([message]) ?? "")
+		.map((message) => newestAssistantText([message]) ?? "")
 		.join("\n");
 	expect(messages).toHaveLength(8);
 	expect(text.trim()).toBe(streamedText);
