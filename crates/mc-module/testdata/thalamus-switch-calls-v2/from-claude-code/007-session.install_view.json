@@ -1,16 +1,16 @@
 {
   "answer": {
     "result": {
-      "checksum": "7a63cbf31da7f2ce1b635ea9d89d556192c84e9913bfee787ef1c5b1a761f401",
+      "checksum": "411a1e45d4cbc722979aa79f4fb12876d03cba8959b1cc064ef002addf6cb248",
       "version": 1
     }
   },
   "request": {
     "method": "session.install_view",
     "params": {
-      "tag_checkpoint": 31,
+      "tag_checkpoint": 18,
       "view": {
-        "checksum": "7a63cbf31da7f2ce1b635ea9d89d556192c84e9913bfee787ef1c5b1a761f401",
+        "checksum": "411a1e45d4cbc722979aa79f4fb12876d03cba8959b1cc064ef002addf6cb248",
         "edits": [
           {
             "at": "start",
@@ -27,7 +27,7 @@
           {
             "op": "cut",
             "since": 1,
-            "through": "135ab32e6c9c733b7badacaa930b5399cfef32c46a1d4ecde272bffdf1a1ad4f"
+            "through": "msg_0b0e860fc62f9f12f56ee4f297ea73484110f0dd5bf11d2d6bbf0cdf3d7a6574"
           }
         ],
         "version": 1
@@ -35,7 +35,7 @@
     }
   },
   "route": {
-    "harness": "claude-code",
-    "session": "switch-to-claude-code-chat"
+    "harness": "opencode2",
+    "session": "switch-to-opencode2-chat"
   }
 }

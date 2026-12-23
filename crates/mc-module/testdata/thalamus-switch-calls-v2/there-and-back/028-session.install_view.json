@@ -8,7 +8,7 @@
   "request": {
     "method": "session.install_view",
     "params": {
-      "tag_checkpoint": 39,
+      "tag_checkpoint": 48,
       "view": {
         "checksum": "a776746e70d8017f3ac6f2be7b9f8316cb114639add5fb088a567264ed69ca97",
         "edits": [

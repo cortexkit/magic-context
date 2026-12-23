@@ -1,0 +1,189 @@
+{
+  "answer": {
+    "result": {
+      "entries": [
+        {
+          "digest": "470cb5b0bd6831eea29f66c2093259864aa8e5d7a7942f6041bf14e848c24e5c",
+          "mid": "msg_0b0e860fc62f9f12f56ee4f297ea73484110f0dd5bf11d2d6bbf0cdf3d7a6574",
+          "ordinal": 13,
+          "parts": [
+            {
+              "digest": "936e10e7fb9697f7dc0c3e50f50e58ba01519b30081962c94ab41cd9700abb47",
+              "id": "0",
+              "kind": "text",
+              "tag": 12,
+              "text": "done: fails",
+              "tokens": {
+                "count": 6
+              }
+            }
+          ],
+          "role": "assistant",
+          "written_at": 1798038166895
+        },
+        {
+          "digest": "c5f584ec17b461b1ff1d672639677a2529c87548deb2ba8be21ceb298c9b0e36",
+          "mid": "msg_c8c33ab3de2ce6007966b9ca919be329c3de17352ae5b2e4216b1f0c5d46a895",
+          "ordinal": 14,
+          "parts": [
+            {
+              "digest": "6cb7fc187573acf937e046b25c08f9587ea9facad37acb8a78e4da36af45e2be",
+              "id": "text",
+              "kind": "text",
+              "tag": 13,
+              "text": "PLAIN-2",
+              "tokens": {
+                "count": 7
+              }
+            }
+          ],
+          "role": "user",
+          "written_at": 1798038167143
+        },
+        {
+          "digest": "3fc218946ae057f4afa7cc51138e517da96e873393053bfa5c06cf6efce72033",
+          "mid": "msg_0b0e860fc62f9f12f56ee4f297ea73484110f0dd5bf11d2d6bbf0cdf3d7a6574_1",
+          "ordinal": 15,
+          "parts": [
+            {
+              "digest": "936e10e7fb9697f7dc0c3e50f50e58ba01519b30081962c94ab41cd9700abb47",
+              "id": "0",
+              "kind": "text",
+              "tag": 14,
+              "text": "done: fails",
+              "tokens": {
+                "count": 6
+              }
+            }
+          ],
+          "role": "assistant",
+          "written_at": 1798038167173
+        },
+        {
+          "digest": "781ded460c9154e20b13d1a07363461f753f093e6bc9d4b053242976c7ba2a7d",
+          "mid": "msg_8f2036f0e97be7e1442fa5d2f85dec7281c9acba1cf313112d14b2de889510a6",
+          "ordinal": 16,
+          "parts": [
+            {
+              "digest": "d768cbd76d5d32e4d58a5de099d0744082c4af5c9b8bd6cdde9337d7904d127e",
+              "id": "text",
+              "kind": "text",
+              "tag": 15,
+              "text": "PLAIN-3",
+              "tokens": {
+                "count": 7
+              }
+            }
+          ],
+          "role": "user",
+          "written_at": 1798038167440
+        },
+        {
+          "digest": "56bab6982bff23da883f20768f263a69a873cba5fd77bea35f51643f397e8a58",
+          "mid": "msg_0b0e860fc62f9f12f56ee4f297ea73484110f0dd5bf11d2d6bbf0cdf3d7a6574_2",
+          "ordinal": 17,
+          "parts": [
+            {
+              "digest": "936e10e7fb9697f7dc0c3e50f50e58ba01519b30081962c94ab41cd9700abb47",
+              "id": "0",
+              "kind": "text",
+              "tag": 16,
+              "text": "done: fails",
+              "tokens": {
+                "count": 6
+              }
+            }
+          ],
+          "role": "assistant",
+          "written_at": 1798038167526
+        },
+        {
+          "digest": "fc6b974f827f079cfb42d44d874c9ce38aaf02a7f0a0ac5a5b7a1e1dc1423b5b",
+          "mid": "msg_7d0174a2e82832aa0f9945f957046c4dfcee9cabce2fccfd3f2e205c3b769f2b",
+          "ordinal": 18,
+          "parts": [
+            {
+              "digest": "95cb77a3a23a856449662884081f028b8cd432164dee3643ee08f537f69e216d",
+              "id": "text",
+              "kind": "text",
+              "tag": 17,
+              "text": "AFTER-THE-CUT",
+              "tokens": {
+                "count": 8
+              }
+            }
+          ],
+          "role": "user",
+          "written_at": 1798038167712
+        },
+        {
+          "digest": "cfb4ad729e020f0e50191cc9e9c46f2c685fd91d802eca82b7d32f9325c852f3",
+          "mid": "msg_9c34b2074f2bc1502bab19289aa999601c33a307f8388cf89af7f1a36c02a16c",
+          "ordinal": 19,
+          "parts": [
+            {
+              "digest": "af1b3c11a58742146921261edea7aeb6745071f0b3ae93f52575563f93c39e57",
+              "id": "0",
+              "kind": "text",
+              "tag": 18,
+              "text": "stand-in reply (no plan named)",
+              "tokens": {
+                "count": 11
+              }
+            }
+          ],
+          "role": "assistant",
+          "written_at": 1798038167734
+        },
+        {
+          "digest": "ed7e74d47cc709965282904bf1188fc827487a4cc3832bd803168c82e3a3650d",
+          "mid": "msg_2a36d2a83001Vex6V40xFxptiJ",
+          "ordinal": 20,
+          "parts": [
+            {
+              "digest": "aed04d44f0b5b108c5698d9b822fed9464f3cb67d471037cd7d98843822d2dd5",
+              "id": "text",
+              "kind": "text",
+              "tag": 19,
+              "text": "OPENCODE-TURN-1",
+              "tokens": {
+                "count": 10
+              }
+            }
+          ],
+          "role": "user",
+          "written_at": 1798038170262
+        }
+      ],
+      "head": {
+        "applied_view": {
+          "checksum": "d45f97824b96811c28f08108d3addea76cfb395c90f870fb95eb8d4594de17f1",
+          "version": 2
+        },
+        "newest": {
+          "digest": "032b8b14e35f67bf4e2d6b4b854e978fd5abd862754289eb69eed02e90009e9b",
+          "mid": "msg_2a36d2ce3001Q0UQCEHWml6WJQ",
+          "ordinal": 25
+        }
+      },
+      "next_after": 20,
+      "token_family": "o200k/1",
+      "token_family_exact": false
+    }
+  },
+  "request": {
+    "method": "session.entries",
+    "params": {
+      "detail": "full",
+      "select": {
+        "after_ordinal": 12,
+        "by": "after",
+        "limit": 8
+      }
+    }
+  },
+  "route": {
+    "harness": "opencode2",
+    "session": "switch-to-opencode2-chat"
+  }
+}

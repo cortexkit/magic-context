@@ -1,7 +1,7 @@
 {
   "answer": {
     "result": {
-      "checksum": "6f2593ea4fc4fc27856b4b25ab874b137e2798649a43c4ddfc7fe3333db67aa7",
+      "checksum": "498116ee3b76dbf4fad23255611eb13c5033e354f3f07d1a51f4e5e77d5d93c8",
       "version": 1
     }
   },
@@ -10,7 +10,7 @@
     "params": {
       "tag_checkpoint": 32,
       "view": {
-        "checksum": "6f2593ea4fc4fc27856b4b25ab874b137e2798649a43c4ddfc7fe3333db67aa7",
+        "checksum": "498116ee3b76dbf4fad23255611eb13c5033e354f3f07d1a51f4e5e77d5d93c8",
         "edits": [
           {
             "at": "start",
@@ -27,7 +27,7 @@
           {
             "op": "cut",
             "since": 1,
-            "through": "msg_19e70448822000rder0000000034"
+            "through": "step-0"
           }
         ],
         "version": 1
@@ -35,7 +35,7 @@
     }
   },
   "route": {
-    "harness": "claude-code",
-    "session": "switch-to-claude-code-chat"
+    "harness": "antigravity",
+    "session": "switch-to-antigravity-chat"
   }
 }

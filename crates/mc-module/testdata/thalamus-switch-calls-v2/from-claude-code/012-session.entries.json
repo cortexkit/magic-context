@@ -1,0 +1,87 @@
+{
+  "answer": {
+    "result": {
+      "entries": [
+        {
+          "digest": "4da7716e04117af964049e583e4fa86ae872c38bfb148feca1d39a2b5180a363",
+          "mid": "e843fc4c3d117a3ef093e2d2bf152d6510d4e5dab88729da9c7f3b4582a796c4",
+          "ordinal": 10,
+          "parts": [],
+          "role": "user",
+          "written_at": 1798038166483
+        },
+        {
+          "digest": "09d277e431c1f8bb058c2f990d77821d5e08cd9d8551be828d82a00c8158f702",
+          "mid": "msg_standin_0005",
+          "ordinal": 11,
+          "parts": [
+            {
+              "digest": "632a9944d7cbd5064887d0237534baa11a7f6d660eefbc0b8830bff5090c9d0a",
+              "id": "0",
+              "kind": "text",
+              "tag": 10,
+              "text": "It failed.",
+              "tokens": {
+                "count": 6
+              }
+            }
+          ],
+          "role": "assistant",
+          "usage": {
+            "output_tokens": 50,
+            "prompt_tokens": 1000
+          },
+          "written_at": 1798038166608
+        },
+        {
+          "digest": "4d9d4fb9f8cef91e921929d3451e1a96796bb3ef2944d56aa4909401fc98a4b3",
+          "mid": "0202d74f75ef345d78b3d66f528b6234f501b036972b3996962ccdf9d4de097b",
+          "ordinal": 12,
+          "parts": [
+            {
+              "digest": "f7ebb16c277f329892277b57bccd4405a16ce536f1296441ffa27433cad8fe3d",
+              "id": "0",
+              "kind": "text",
+              "tag": 11,
+              "text": "PLAIN-1",
+              "tokens": {
+                "count": 7
+              }
+            }
+          ],
+          "role": "user",
+          "written_at": 1798038166759
+        }
+      ],
+      "head": {
+        "applied_view": {
+          "checksum": "d45f97824b96811c28f08108d3addea76cfb395c90f870fb95eb8d4594de17f1",
+          "version": 2
+        },
+        "newest": {
+          "digest": "032b8b14e35f67bf4e2d6b4b854e978fd5abd862754289eb69eed02e90009e9b",
+          "mid": "msg_2a36d2ce3001Q0UQCEHWml6WJQ",
+          "ordinal": 25
+        }
+      },
+      "next_after": 12,
+      "token_family": "o200k/1",
+      "token_family_exact": false
+    }
+  },
+  "request": {
+    "method": "session.entries",
+    "params": {
+      "detail": "full",
+      "select": {
+        "after_ordinal": 9,
+        "by": "after",
+        "limit": 3
+      }
+    }
+  },
+  "route": {
+    "harness": "opencode2",
+    "session": "switch-to-opencode2-chat"
+  }
+}

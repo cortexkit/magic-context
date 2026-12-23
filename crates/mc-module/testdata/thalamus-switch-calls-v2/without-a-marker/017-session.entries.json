@@ -3,23 +3,32 @@
     "result": {
       "entries": [
         {
-          "digest": "12d14f8fff734d1986f9866c672fc65453ac7eeb5848146b569f7bd2fe996553",
-          "mid": "944c4b3c4f48edf91e991d7884e4f8b0a11c32e1bde56b980eb5d944eb1890e1",
+          "digest": "d0a165edf00b03c4c569f83fa8265d89975cae3dda34412d69a717192ba3ef0b",
+          "mid": "1773b8d40a8399f0886ec7ef0c332fa1283d4d0f5e64e65d86d3cb7f7f797a84",
           "ordinal": 26,
           "parts": [
             {
-              "digest": "4febec9b427c962369d616897d4e168f5fcc2a8ed84cb8c6f6f6f246b999daa6",
+              "digest": "4973ceb4f9ddb91654c6bf75c14102e6435755acc6ba68db61aa056500c798d5",
               "id": "0",
               "kind": "text",
               "tag": 26,
-              "text": "SOURCE-PROMPT-JOINED",
+              "text": "SOURCE-PROMPT-FIRST-OF-TWO",
               "tokens": {
-                "count": 20
+                "count": 27
               }
-            },
+            }
+          ],
+          "role": "user",
+          "written_at": 1780000000034
+        },
+        {
+          "digest": "a02ef41f53e1edd6eb9defa1c21e24bff2075a6484e1034028a11d3eed674997",
+          "mid": "c9cdb866579733f8437463aa42c2cd59690384b6841e7c4813925cc864d6d1bd",
+          "ordinal": 27,
+          "parts": [
             {
               "digest": "2053d5421c7f3f8a82ad3970df38089f9cae3027b06ff431e2100c734524f4b6",
-              "id": "1",
+              "id": "0",
               "kind": "text",
               "tag": 27,
               "text": "SOURCE-PROMPT-25",
@@ -29,12 +38,12 @@
             }
           ],
           "role": "user",
-          "written_at": 1798012309950
+          "written_at": 1780000000036
         },
         {
           "digest": "25719d6412c427d42bea6602da6be8c7f4c206152b604ab0e8c0f7f102b4eeda",
           "mid": "0d785421a21aa788435c81dad9f9d64ac6f15137bb260873243ad2a85356761a",
-          "ordinal": 27,
+          "ordinal": 28,
           "parts": [
             {
               "digest": "fe04742e5bc063edc51a7fb1a5c5896e39d3f9dce686d9ac5c21f71a77d186c9",
@@ -53,7 +62,7 @@
         {
           "digest": "9f0afcb744e73153150072c609078179fb012487372062d5bffdfb3d333db0f0",
           "mid": "984c5575b7781746e2c308edcd4a62790b4850f24ffe347e7ee886fcaf24c95d",
-          "ordinal": 28,
+          "ordinal": 29,
           "parts": [
             {
               "digest": "df2a172477bd5cbc0bd9d54ae4eeb5521124775850f4cd4ed556ad093c5f6c58",
@@ -67,12 +76,12 @@
             }
           ],
           "role": "user",
-          "written_at": 1798012309950
+          "written_at": 1798038156551
         },
         {
           "digest": "91be0f2f30b00b40a460e4bf4f79557d5e0ad9e831577e1b6f62e5fad859ab89",
           "mid": "135ab32e6c9c733b7badacaa930b5399cfef32c46a1d4ecde272bffdf1a1ad4f",
-          "ordinal": 29,
+          "ordinal": 30,
           "parts": [
             {
               "digest": "357b7874619cd3b6913d5effdbe1ad4d1100d02edd4844d33bc027a6c69f449b",
@@ -86,12 +95,12 @@
             }
           ],
           "role": "assistant",
-          "written_at": 1798012308852
+          "written_at": 1798038156607
         },
         {
           "digest": "2af70be697a0fcd6f8877d98a72ec121da38bb697c13eabfe209655d0fcb08ac",
           "mid": "3b0f490e48a2ba85783e762266f65efec6b38bcdad6e7df5c9f77b4389fe1a12",
-          "ordinal": 30,
+          "ordinal": 31,
           "parts": [
             {
               "digest": "27a19368041e0f2f8ff9dd3ac2a065da6ad374e3b61a087846ce8e820879f3ad",
@@ -105,12 +114,12 @@
             }
           ],
           "role": "user",
-          "written_at": 1798012309950
+          "written_at": 1798038156843
         },
         {
           "digest": "91b21cce92c86068e3c07f2476534b28d994bc8b61b11f168fd163e6df81bdb3",
           "mid": "135ab32e6c9c733b7badacaa930b5399cfef32c46a1d4ecde272bffdf1a1ad4f.1",
-          "ordinal": 31,
+          "ordinal": 32,
           "parts": [
             {
               "digest": "357b7874619cd3b6913d5effdbe1ad4d1100d02edd4844d33bc027a6c69f449b",
@@ -124,12 +133,12 @@
             }
           ],
           "role": "assistant",
-          "written_at": 1798012308852
+          "written_at": 1798038156865
         },
         {
           "digest": "50cf721b1ddc234206c79426059b88fbc5b5f0ce73079aeaef9db00cb69ad174",
           "mid": "02ea99b78b181ad77b8fd27756941a0365c7811863319bb3956f3778f621391f",
-          "ordinal": 32,
+          "ordinal": 33,
           "parts": [
             {
               "digest": "417033779782337bf24b32b6d456036abd3d0835e432de04b72ab9127b4c0de2",
@@ -143,34 +152,7 @@
             }
           ],
           "role": "user",
-          "written_at": 1798012320745
-        },
-        {
-          "digest": "89bf13316f866c1ffc2bb9176ff0e0b823ff91aa3cf85366d546922628cd9912",
-          "generated_under": {
-            "checksum": "6f2593ea4fc4fc27856b4b25ab874b137e2798649a43c4ddfc7fe3333db67aa7",
-            "version": 1
-          },
-          "mid": "msg_standin_0001",
-          "ordinal": 33,
-          "parts": [
-            {
-              "digest": "af1b3c11a58742146921261edea7aeb6745071f0b3ae93f52575563f93c39e57",
-              "id": "0",
-              "kind": "text",
-              "tag": 34,
-              "text": "stand-in reply (no plan named)",
-              "tokens": {
-                "count": 16
-              }
-            }
-          ],
-          "role": "assistant",
-          "usage": {
-            "output_tokens": 50,
-            "prompt_tokens": 1000
-          },
-          "written_at": 1798012321002
+          "written_at": 1798038158148
         }
       ],
       "head": {
@@ -181,7 +163,7 @@
         "newest": {
           "digest": "b8270bbea435ebb1c3fb6034dd5577421e11659582954b4533ff376c8b607446",
           "mid": "msg_standin_0003",
-          "ordinal": 37
+          "ordinal": 38
         }
       },
       "next_after": 33,

@@ -316,6 +316,13 @@ fn source_of_recorded_list(value: &mut Value) -> ClosedFixture {
             .unwrap();
         }
     }
+    // The fixture numbers every message, but a real chat has some without a
+    // number, so its highest number is below that of its newest message.
+    conn.execute(
+        "DELETE FROM tags WHERE tag_number > ?1",
+        [value["tag_floor"].as_i64().unwrap()],
+    )
+    .unwrap();
     drop(conn);
     let key = SessionRef::new(RUNNER, FROM, SOURCE);
     let mut state = fixture.store.load(&key).unwrap();

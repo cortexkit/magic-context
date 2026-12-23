@@ -137,7 +137,7 @@ fn cursor(entry: &Entry) -> Cursor {
 
 fn folder(name: &str) -> PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("testdata/thalamus-switch-calls-v1")
+        .join("testdata/thalamus-switch-calls-v2")
         .join(name)
 }
 
@@ -237,11 +237,13 @@ fn moved(name: &str, file: &str) -> (ClosedFixture, MoveList, Moved, Value) {
 #[test]
 fn a_recorded_switch_gets_the_view_and_the_numbers_its_runner_expects() {
     for (name, file, install) in [
-        ("there-and-back", "006", "007"),
-        ("there-and-back", "023", "024"),
-        ("without-a-marker", "005", "006"),
-        ("without-a-marker", "022", "023"),
+        ("there-and-back", "008", "009"),
+        ("there-and-back", "027", "028"),
+        ("without-a-marker", "008", "009"),
+        ("without-a-marker", "025", "026"),
         ("to-antigravity", "004", "005"),
+        ("from-claude-code", "006", "007"),
+        ("from-claude-code", "022", "023"),
     ] {
         let (_fixture, _list, moved, _) = moved(name, file);
         let installed =
@@ -269,30 +271,30 @@ async fn a_recorded_chat_goes_on_after_its_switch() {
     for (name, file, session, closed, said) in [
         (
             "there-and-back",
-            "006",
+            "008",
             "switch-to-claude-code-chat",
-            21,
-            "SOURCE-PROMPT-20",
+            24,
+            "SOURCE-PROMPT-23",
         ),
         (
             "there-and-back",
-            "023",
+            "027",
             "switch-to-opencode2-chat",
-            30,
+            31,
             "SOURCE-TURN-2",
         ),
         (
             "without-a-marker",
-            "005",
+            "008",
             "switch-to-claude-code-chat",
             24,
             "SOURCE-PROMPT-23",
         ),
         (
             "without-a-marker",
-            "022",
+            "025",
             "switch-to-opencode2-chat",
-            30,
+            31,
             "SOURCE-TURN-2",
         ),
     ] {
@@ -333,7 +335,14 @@ async fn a_recorded_chat_goes_on_after_its_switch() {
         module.setup(route.clone(), setup).unwrap();
         module.idle_foreground(&route.session).await.unwrap();
         let after_setup = runner.chat().reads.len();
-        let after_newest = runner.chat().newest;
+        // The answer the chat ends on can still get a reminder on its tool
+        // results, so a notice without messages has it read again.
+        let read_from = {
+            let chat = runner.chat();
+            let held = chat.entries.range(..=chat.newest);
+            let last_answer = held.rev().find(|(_, entry)| entry.role == Role::Assistant);
+            *last_answer.unwrap().0
+        };
 
         for call in calls {
             assert_eq!(call["method"], "compaction.notice");
@@ -349,13 +358,13 @@ async fn a_recorded_chat_goes_on_after_its_switch() {
             );
             module.idle_foreground(&route.session).await.unwrap();
         }
-        // The notices bring every new message. Where one says that the newest
-        // message is gone for the moment, only the end is asked for again.
+        // The notices bring every new message. Only the end is asked for again,
+        // also where one says that the newest message is gone for the moment.
         let reads = runner.chat().reads.split_off(after_setup);
         for read in &reads {
             let read: Value = serde_json::from_str(read).unwrap();
             assert!(
-                read["select"]["after_ordinal"].as_u64() >= Some(after_newest),
+                read["select"]["after_ordinal"].as_u64() >= Some(read_from - 1),
                 "{label}: {read}"
             );
         }

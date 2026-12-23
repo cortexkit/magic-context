@@ -21,11 +21,11 @@
         "provider": "probe"
       },
       "newest": {
-        "digest": "b287b80ec71ee6b52a07bff3e1b1781f9ab3d699265c6f20420c256b9d1758a0",
-        "mid": "msg_2a1e21c4e001tzClVsd53Vm3US",
-        "ordinal": 28
+        "digest": "f6bfc9e6ac253f58bbe01c5ef29e8116a5c583ec9c4120f62070bd6c42571be2",
+        "mid": "msg_2a36cc721001aMkNHwu2ycVghA",
+        "ordinal": 29
       },
-      "now": 1798012279959,
+      "now": 1798038144825,
       "output_reserve": 1024,
       "preset": "head",
       "rules": {
@@ -43,7 +43,6 @@
       "conditions": {
         "context_window": 32768,
         "last_prompt_tokens": 1,
-        "last_prompt_view": 0,
         "model": {
           "model": "probe",
           "provider": "probe"
@@ -58,38 +57,13 @@
           "exact": false
         },
         "tools_tokens": {
-          "count": 138,
+          "count": 207,
           "exact": false
         }
       },
-      "entries": [
-        {
-          "digest": "2317b6f69b405e55a81b642ac57f5a9c3fbebcbba2ebb3cc57e74a4462d812a3",
-          "mid": "msg_2a1e21c6d001KalaCg4fZejLzj",
-          "ordinal": 29,
-          "parts": [
-            {
-              "digest": "357b7874619cd3b6913d5effdbe1ad4d1100d02edd4844d33bc027a6c69f449b",
-              "id": "0",
-              "kind": "text",
-              "tag": 29,
-              "text": "PROBE_DONE",
-              "tokens": {
-                "count": 6
-              }
-            }
-          ],
-          "role": "assistant",
-          "usage": {
-            "output_tokens": 1,
-            "prompt_tokens": 1
-          },
-          "written_at": 1798012280063
-        }
-      ],
       "newest": {
-        "digest": "2317b6f69b405e55a81b642ac57f5a9c3fbebcbba2ebb3cc57e74a4462d812a3",
-        "mid": "msg_2a1e21c6d001KalaCg4fZejLzj",
+        "digest": "f6bfc9e6ac253f58bbe01c5ef29e8116a5c583ec9c4120f62070bd6c42571be2",
+        "mid": "msg_2a36cc721001aMkNHwu2ycVghA",
         "ordinal": 29
       },
       "seq": 1,
@@ -120,34 +94,38 @@
           "exact": false
         },
         "tools_tokens": {
-          "count": 138,
+          "count": 207,
           "exact": false
         }
       },
       "entries": [
         {
-          "digest": "5c19934180e73cdb8b5a24e937d7868c41a6190d3260ed8d3f87d95d4ba53081",
-          "mid": "msg_2a1e21e7e001wlGCUN87mnzXj3",
+          "digest": "91be0f2f30b00b40a460e4bf4f79557d5e0ad9e831577e1b6f62e5fad859ab89",
+          "mid": "msg_2a36cc734001ugKXlh98CMZMjg",
           "ordinal": 30,
           "parts": [
             {
-              "digest": "27a19368041e0f2f8ff9dd3ac2a065da6ad374e3b61a087846ce8e820879f3ad",
-              "id": "text",
+              "digest": "357b7874619cd3b6913d5effdbe1ad4d1100d02edd4844d33bc027a6c69f449b",
+              "id": "0",
               "kind": "text",
               "tag": 30,
-              "text": "SOURCE-TURN-2",
+              "text": "PROBE_DONE",
               "tokens": {
-                "count": 8
+                "count": 6
               }
             }
           ],
-          "role": "user",
-          "written_at": 1798012280459
+          "role": "assistant",
+          "usage": {
+            "output_tokens": 1,
+            "prompt_tokens": 1
+          },
+          "written_at": 1798038144868
         }
       ],
       "newest": {
-        "digest": "5c19934180e73cdb8b5a24e937d7868c41a6190d3260ed8d3f87d95d4ba53081",
-        "mid": "msg_2a1e21e7e001wlGCUN87mnzXj3",
+        "digest": "91be0f2f30b00b40a460e4bf4f79557d5e0ad9e831577e1b6f62e5fad859ab89",
+        "mid": "msg_2a36cc734001ugKXlh98CMZMjg",
         "ordinal": 30
       },
       "seq": 2,
@@ -160,8 +138,66 @@
     "harness": "opencode2",
     "method": "compaction.notice",
     "params": {
+      "conditions": {
+        "context_window": 32768,
+        "last_prompt_tokens": 1,
+        "last_prompt_view": 0,
+        "model": {
+          "model": "probe",
+          "provider": "probe"
+        },
+        "output_reserve": 1024,
+        "rules": {
+          "history_edit_cost": "suffix",
+          "signed_parts": "none"
+        },
+        "system_tokens": {
+          "count": 6,
+          "exact": false
+        },
+        "tools_tokens": {
+          "count": 207,
+          "exact": false
+        }
+      },
+      "entries": [
+        {
+          "digest": "c495ceca6a6d209ef6679f0798aad389f61016b80cf05feaa9b8910bb0fc55cb",
+          "mid": "msg_2a36cc94b00147RAs0N1xS5uaC",
+          "ordinal": 31,
+          "parts": [
+            {
+              "digest": "27a19368041e0f2f8ff9dd3ac2a065da6ad374e3b61a087846ce8e820879f3ad",
+              "id": "text",
+              "kind": "text",
+              "tag": 31,
+              "text": "SOURCE-TURN-2",
+              "tokens": {
+                "count": 8
+              }
+            }
+          ],
+          "role": "user",
+          "written_at": 1798038145366
+        }
+      ],
+      "newest": {
+        "digest": "c495ceca6a6d209ef6679f0798aad389f61016b80cf05feaa9b8910bb0fc55cb",
+        "mid": "msg_2a36cc94b00147RAs0N1xS5uaC",
+        "ordinal": 31
+      },
+      "seq": 3,
+      "token_family": "o200k/1",
+      "token_family_exact": false
+    },
+    "session": "ses_harness_move_border"
+  },
+  {
+    "harness": "opencode2",
+    "method": "compaction.notice",
+    "params": {
       "applied_view": {
-        "checksum": "79c73879d89c0fe2762e11913c9c7495d7f94c8775afac0afd6039061f86e96e",
+        "checksum": "6f2593ea4fc4fc27856b4b25ab874b137e2798649a43c4ddfc7fe3333db67aa7",
         "version": 1
       },
       "conditions": {
@@ -182,25 +218,25 @@
           "exact": false
         },
         "tools_tokens": {
-          "count": 138,
+          "count": 207,
           "exact": false
         }
       },
       "entries": [
         {
-          "digest": "26f164e623d90dd3c094be1980233e7fdea61bb63de14123abd0937a964f3633",
+          "digest": "91b21cce92c86068e3c07f2476534b28d994bc8b61b11f168fd163e6df81bdb3",
           "generated_under": {
-            "checksum": "79c73879d89c0fe2762e11913c9c7495d7f94c8775afac0afd6039061f86e96e",
+            "checksum": "6f2593ea4fc4fc27856b4b25ab874b137e2798649a43c4ddfc7fe3333db67aa7",
             "version": 1
           },
-          "mid": "msg_2a1e21e91001sFCuIlR13ONcQn",
-          "ordinal": 31,
+          "mid": "msg_2a36cc959001zbDjKwR0qBD3Rn",
+          "ordinal": 32,
           "parts": [
             {
               "digest": "357b7874619cd3b6913d5effdbe1ad4d1100d02edd4844d33bc027a6c69f449b",
               "id": "0",
               "kind": "text",
-              "tag": 31,
+              "tag": 32,
               "text": "PROBE_DONE",
               "tokens": {
                 "count": 6
@@ -212,15 +248,514 @@
             "output_tokens": 1,
             "prompt_tokens": 1
           },
-          "written_at": 1798012280501
+          "written_at": 1798038145396
         }
       ],
       "newest": {
-        "digest": "26f164e623d90dd3c094be1980233e7fdea61bb63de14123abd0937a964f3633",
-        "mid": "msg_2a1e21e91001sFCuIlR13ONcQn",
-        "ordinal": 31
+        "digest": "91b21cce92c86068e3c07f2476534b28d994bc8b61b11f168fd163e6df81bdb3",
+        "mid": "msg_2a36cc959001zbDjKwR0qBD3Rn",
+        "ordinal": 32
       },
-      "seq": 3,
+      "seq": 4,
+      "token_family": "o200k/1",
+      "token_family_exact": false
+    },
+    "session": "ses_harness_move_border"
+  },
+  {
+    "harness": "opencode2",
+    "method": "compaction.notice",
+    "params": {
+      "applied_view": {
+        "checksum": "6f2593ea4fc4fc27856b4b25ab874b137e2798649a43c4ddfc7fe3333db67aa7",
+        "version": 1
+      },
+      "conditions": {
+        "context_window": 32768,
+        "last_prompt_tokens": 1,
+        "last_prompt_view": 1,
+        "model": {
+          "model": "probe",
+          "provider": "probe"
+        },
+        "output_reserve": 1024,
+        "rules": {
+          "history_edit_cost": "suffix",
+          "signed_parts": "none"
+        },
+        "system_tokens": {
+          "count": 6,
+          "exact": false
+        },
+        "tools_tokens": {
+          "count": 207,
+          "exact": false
+        }
+      },
+      "entries": [
+        {
+          "digest": "10bab9c4cef3db539902596fc26b5c3a3734d9e926769f3f808051fb20701fdb",
+          "mid": "msg_2a36cca7f001V1mM57ou2sA66h",
+          "ordinal": 33,
+          "parts": [
+            {
+              "digest": "a65963e9dac845068e20440c9d520d8a921e985791b7bdce5060a5be048a6f90",
+              "id": "text",
+              "kind": "text",
+              "tag": 33,
+              "text": "SOURCE-RECORDED-1 EACH_TOOL",
+              "tokens": {
+                "count": 12
+              }
+            },
+            {
+              "digest": "f799cbb25b6b9c0bf92da1601961992054d42112ce6fdd5ef4d92840acbc054f",
+              "height": 1,
+              "id": "file:0",
+              "kind": "file",
+              "mime": "image/png",
+              "size": 70,
+              "transport": "inline",
+              "width": 1
+            }
+          ],
+          "role": "user",
+          "written_at": 1798038145675
+        }
+      ],
+      "events": [
+        {
+          "event": "marker_written",
+          "version": 1
+        }
+      ],
+      "newest": {
+        "digest": "10bab9c4cef3db539902596fc26b5c3a3734d9e926769f3f808051fb20701fdb",
+        "mid": "msg_2a36cca7f001V1mM57ou2sA66h",
+        "ordinal": 33
+      },
+      "seq": 5,
+      "token_family": "o200k/1",
+      "token_family_exact": false
+    },
+    "session": "ses_harness_move_border"
+  },
+  {
+    "harness": "opencode2",
+    "method": "compaction.notice",
+    "params": {
+      "applied_view": {
+        "checksum": "6f2593ea4fc4fc27856b4b25ab874b137e2798649a43c4ddfc7fe3333db67aa7",
+        "version": 1
+      },
+      "conditions": {
+        "context_window": 32768,
+        "last_prompt_tokens": 1,
+        "last_prompt_view": 1,
+        "model": {
+          "model": "probe",
+          "provider": "probe"
+        },
+        "output_reserve": 1024,
+        "rules": {
+          "history_edit_cost": "suffix",
+          "signed_parts": "none"
+        },
+        "system_tokens": {
+          "count": 6,
+          "exact": false
+        },
+        "tools_tokens": {
+          "count": 207,
+          "exact": false
+        }
+      },
+      "entries": [
+        {
+          "digest": "3f908c50b27bb6bff207a3c2bd647f9e8e55d5501393420f71b5b759caa8537d",
+          "generated_under": {
+            "checksum": "6f2593ea4fc4fc27856b4b25ab874b137e2798649a43c4ddfc7fe3333db67aa7",
+            "version": 1
+          },
+          "mid": "msg_2a36cca8e001127Mx7I3fnFaBJ",
+          "ordinal": 34,
+          "parts": [
+            {
+              "call_id": "call_each",
+              "delivered": [
+                {
+                  "forms": [
+                    "tool_result"
+                  ],
+                  "send_id": "[\"magic-context\",\"note-1\"]",
+                  "sender": "magic-context",
+                  "text_bytes": 11,
+                  "tokens": {
+                    "count": 3
+                  }
+                }
+              ],
+              "digest": "3690783c4d612e63ea0a78cc732b3195bd26effc015dd6a493a89e3f35234585",
+              "id": "0",
+              "input": {
+                "command": "printf EACH_TOOL",
+                "description": "Print a probe marker"
+              },
+              "kind": "tool",
+              "name": "bash",
+              "output_bytes": 13,
+              "status": "completed",
+              "tag": 34,
+              "tokens": {
+                "input": 15,
+                "output": 9
+              }
+            }
+          ],
+          "role": "assistant",
+          "usage": {
+            "output_tokens": 1,
+            "prompt_tokens": 1
+          },
+          "written_at": 1798038145703
+        }
+      ],
+      "newest": {
+        "digest": "3f908c50b27bb6bff207a3c2bd647f9e8e55d5501393420f71b5b759caa8537d",
+        "mid": "msg_2a36cca8e001127Mx7I3fnFaBJ",
+        "ordinal": 34
+      },
+      "seq": 6,
+      "token_family": "o200k/1",
+      "token_family_exact": false
+    },
+    "session": "ses_harness_move_border"
+  },
+  {
+    "harness": "opencode2",
+    "method": "compaction.notice",
+    "params": {
+      "applied_view": {
+        "checksum": "6f2593ea4fc4fc27856b4b25ab874b137e2798649a43c4ddfc7fe3333db67aa7",
+        "version": 1
+      },
+      "conditions": {
+        "context_window": 32768,
+        "last_prompt_tokens": 1,
+        "last_prompt_view": 1,
+        "model": {
+          "model": "probe",
+          "provider": "probe"
+        },
+        "output_reserve": 1024,
+        "rules": {
+          "history_edit_cost": "suffix",
+          "signed_parts": "none"
+        },
+        "system_tokens": {
+          "count": 6,
+          "exact": false
+        },
+        "tools_tokens": {
+          "count": 207,
+          "exact": false
+        }
+      },
+      "entries": [
+        {
+          "digest": "49771e93e88e638284acd499d529ca7864a7dd59e3acc39a56292c872cc12c64",
+          "generated_under": {
+            "checksum": "6f2593ea4fc4fc27856b4b25ab874b137e2798649a43c4ddfc7fe3333db67aa7",
+            "version": 1
+          },
+          "mid": "msg_2a36ccb03001IPpr8LIWaxPMS1",
+          "ordinal": 35,
+          "parts": [
+            {
+              "digest": "357b7874619cd3b6913d5effdbe1ad4d1100d02edd4844d33bc027a6c69f449b",
+              "id": "0",
+              "kind": "text",
+              "tag": 35,
+              "text": "PROBE_DONE",
+              "tokens": {
+                "count": 6
+              }
+            }
+          ],
+          "role": "assistant",
+          "usage": {
+            "output_tokens": 1,
+            "prompt_tokens": 1
+          },
+          "written_at": 1798038145796
+        }
+      ],
+      "newest": {
+        "digest": "49771e93e88e638284acd499d529ca7864a7dd59e3acc39a56292c872cc12c64",
+        "mid": "msg_2a36ccb03001IPpr8LIWaxPMS1",
+        "ordinal": 35
+      },
+      "seq": 7,
+      "token_family": "o200k/1",
+      "token_family_exact": false
+    },
+    "session": "ses_harness_move_border"
+  },
+  {
+    "harness": "opencode2",
+    "method": "compaction.notice",
+    "params": {
+      "applied_view": {
+        "checksum": "6f2593ea4fc4fc27856b4b25ab874b137e2798649a43c4ddfc7fe3333db67aa7",
+        "version": 1
+      },
+      "conditions": {
+        "context_window": 32768,
+        "last_prompt_tokens": 1,
+        "last_prompt_view": 1,
+        "model": {
+          "model": "probe",
+          "provider": "probe"
+        },
+        "output_reserve": 1024,
+        "rules": {
+          "history_edit_cost": "suffix",
+          "signed_parts": "none"
+        },
+        "system_tokens": {
+          "count": 6,
+          "exact": false
+        },
+        "tools_tokens": {
+          "count": 207,
+          "exact": false
+        }
+      },
+      "entries": [
+        {
+          "digest": "e5642a3b989849b790e8b72af84e64629a0755692e1aec2dc017db65bba3275f",
+          "mid": "msg_2a36ccc06001eAtMTH3zy1963R",
+          "ordinal": 36,
+          "parts": [
+            {
+              "digest": "98c930a6819d8cc57be4765d32de0b4064baf1c92ecf9784d8f1771d9bb9a668",
+              "id": "text",
+              "kind": "text",
+              "tag": 36,
+              "text": "SOURCE-RECORDED-2 EDIT_TURN",
+              "tokens": {
+                "count": 13
+              }
+            }
+          ],
+          "role": "user",
+          "written_at": 1798038146065
+        },
+        {
+          "digest": "c7ae0b5af87dbde233b196ad1f5ec11953fbcd616f996fa60a915bbb9e4c1a02",
+          "generated_under": {
+            "checksum": "6f2593ea4fc4fc27856b4b25ab874b137e2798649a43c4ddfc7fe3333db67aa7",
+            "version": 1
+          },
+          "mid": "msg_2a36ccc15001JSs37CBqAkysG1",
+          "ordinal": 37,
+          "parts": [
+            {
+              "call_id": "call_edit",
+              "digest": "169a5e9e75622b70b9929a6fd0e0eeb0c24fd40764b01d42c69ab6fb9a882617",
+              "id": "0",
+              "input": {
+                "filePath": "notes.txt",
+                "newString": "final",
+                "oldString": "draft"
+              },
+              "kind": "tool",
+              "name": "edit",
+              "output_bytes": 14,
+              "status": "error",
+              "tag": 37,
+              "tokens": {
+                "input": 18,
+                "output": 7
+              }
+            }
+          ],
+          "role": "assistant",
+          "usage": {
+            "output_tokens": 1,
+            "prompt_tokens": 1
+          },
+          "written_at": 1798038146070
+        }
+      ],
+      "newest": {
+        "digest": "c7ae0b5af87dbde233b196ad1f5ec11953fbcd616f996fa60a915bbb9e4c1a02",
+        "mid": "msg_2a36ccc15001JSs37CBqAkysG1",
+        "ordinal": 37
+      },
+      "seq": 8,
+      "token_family": "o200k/1",
+      "token_family_exact": false
+    },
+    "session": "ses_harness_move_border"
+  },
+  {
+    "harness": "opencode2",
+    "method": "compaction.notice",
+    "params": {
+      "applied_view": {
+        "checksum": "6f2593ea4fc4fc27856b4b25ab874b137e2798649a43c4ddfc7fe3333db67aa7",
+        "version": 1
+      },
+      "conditions": {
+        "context_window": 32768,
+        "last_prompt_tokens": 1,
+        "last_prompt_view": 1,
+        "model": {
+          "model": "probe",
+          "provider": "probe"
+        },
+        "output_reserve": 1024,
+        "rules": {
+          "history_edit_cost": "suffix",
+          "signed_parts": "none"
+        },
+        "system_tokens": {
+          "count": 6,
+          "exact": false
+        },
+        "tools_tokens": {
+          "count": 207,
+          "exact": false
+        }
+      },
+      "entries": [
+        {
+          "digest": "b63e0e3705ea0759bc47ebae82fa18f8a75a25d0ab1f8060b8b6d910c56cd6ef",
+          "generated_under": {
+            "checksum": "6f2593ea4fc4fc27856b4b25ab874b137e2798649a43c4ddfc7fe3333db67aa7",
+            "version": 1
+          },
+          "mid": "msg_2a36ccc3a001Zqwx5K6tvBK5Vc",
+          "ordinal": 38,
+          "parts": [
+            {
+              "digest": "357b7874619cd3b6913d5effdbe1ad4d1100d02edd4844d33bc027a6c69f449b",
+              "id": "0",
+              "kind": "text",
+              "tag": 38,
+              "text": "PROBE_DONE",
+              "tokens": {
+                "count": 6
+              }
+            }
+          ],
+          "role": "assistant",
+          "usage": {
+            "output_tokens": 1,
+            "prompt_tokens": 1
+          },
+          "written_at": 1798038146107
+        }
+      ],
+      "newest": {
+        "digest": "b63e0e3705ea0759bc47ebae82fa18f8a75a25d0ab1f8060b8b6d910c56cd6ef",
+        "mid": "msg_2a36ccc3a001Zqwx5K6tvBK5Vc",
+        "ordinal": 38
+      },
+      "seq": 9,
+      "token_family": "o200k/1",
+      "token_family_exact": false
+    },
+    "session": "ses_harness_move_border"
+  },
+  {
+    "harness": "opencode2",
+    "method": "compaction.notice",
+    "params": {
+      "applied_view": {
+        "checksum": "6f2593ea4fc4fc27856b4b25ab874b137e2798649a43c4ddfc7fe3333db67aa7",
+        "version": 1
+      },
+      "conditions": {
+        "context_window": 32768,
+        "last_prompt_tokens": 1,
+        "last_prompt_view": 1,
+        "model": {
+          "model": "probe",
+          "provider": "probe"
+        },
+        "output_reserve": 1024,
+        "rules": {
+          "history_edit_cost": "suffix",
+          "signed_parts": "none"
+        },
+        "system_tokens": {
+          "count": 6,
+          "exact": false
+        },
+        "tools_tokens": {
+          "count": 207,
+          "exact": false
+        }
+      },
+      "entries": [
+        {
+          "digest": "ae8893ab86a2d7fcd24f6fa4fa54b009b3b1da8041c90a9920b4c228b78482ad",
+          "mid": "msg_2a36ccd29001ih44I6YFlSPD94",
+          "notice": {
+            "sender": "report-module"
+          },
+          "ordinal": 39,
+          "parts": [
+            {
+              "digest": "22d0281767f06442840e43c4262c8d08031c35c8b7592bc4bb6eb825954e6020",
+              "id": "text",
+              "kind": "text",
+              "tag": 39,
+              "text": "SOURCE-RECORDED-3",
+              "tokens": {
+                "count": 10
+              }
+            }
+          ],
+          "role": "user",
+          "written_at": 1798038146375
+        },
+        {
+          "digest": "b2bb2bd4dd7ab6a8b95fcd6247195060108aa0912a260811a4d9137e184567ac",
+          "generated_under": {
+            "checksum": "6f2593ea4fc4fc27856b4b25ab874b137e2798649a43c4ddfc7fe3333db67aa7",
+            "version": 1
+          },
+          "mid": "msg_2a36ccd4a0018z9mJC3pRXHjtR",
+          "ordinal": 40,
+          "parts": [
+            {
+              "digest": "357b7874619cd3b6913d5effdbe1ad4d1100d02edd4844d33bc027a6c69f449b",
+              "id": "0",
+              "kind": "text",
+              "tag": 40,
+              "text": "PROBE_DONE",
+              "tokens": {
+                "count": 6
+              }
+            }
+          ],
+          "role": "assistant",
+          "usage": {
+            "output_tokens": 1,
+            "prompt_tokens": 1
+          },
+          "written_at": 1798038146379
+        }
+      ],
+      "newest": {
+        "digest": "b2bb2bd4dd7ab6a8b95fcd6247195060108aa0912a260811a4d9137e184567ac",
+        "mid": "msg_2a36ccd4a0018z9mJC3pRXHjtR",
+        "ordinal": 40
+      },
+      "seq": 10,
       "token_family": "o200k/1",
       "token_family_exact": false
     },
@@ -254,11 +789,11 @@
         "provider": "anthropic"
       },
       "newest": {
-        "digest": "f9d772a45b6a2da6b343d789b9e04c6f4be3bac8aedb529a11365b434421b695",
+        "digest": "b5cecd11d9a24bcead503f084bfd957bbf57826658e51ba06787da1f2761c2cc",
         "mid": "02ea99b78b181ad77b8fd27756941a0365c7811863319bb3956f3778f621391f",
-        "ordinal": 32
+        "ordinal": 43
       },
-      "now": 1798012282862,
+      "now": 1798038148290,
       "output_reserve": 128000,
       "preset": "head",
       "rules": {
@@ -266,9 +801,9 @@
         "signed_parts": "bound"
       },
       "sealed_through": {
-        "mid": "msg_19e7044881e000rder0000000030",
-        "ordinal": 22,
-        "tag_checkpoint": 22
+        "mid": "msg_19e70448821000rder0000000033",
+        "ordinal": 24,
+        "tag_checkpoint": 24
       },
       "view_anchor": true
     },
@@ -284,8 +819,6 @@
       },
       "conditions": {
         "context_window": 1000000,
-        "last_prompt_tokens": 1000,
-        "last_prompt_view": 1,
         "model": {
           "model": "claude-haiku-5-5",
           "provider": "anthropic"
@@ -300,48 +833,19 @@
           "exact": false
         },
         "tools_tokens": {
-          "count": 231,
+          "count": 343,
           "exact": false
         }
       },
-      "entries": [
-        {
-          "digest": "4ac3934653e9f4409c3d77fb9b719bf00d2518c5983767abfa7b516cfe9720e1",
-          "generated_under": {
-            "checksum": "7a63cbf31da7f2ce1b635ea9d89d556192c84e9913bfee787ef1c5b1a761f401",
-            "version": 1
-          },
-          "mid": "msg_standin_0001",
-          "ordinal": 33,
-          "parts": [
-            {
-              "digest": "af1b3c11a58742146921261edea7aeb6745071f0b3ae93f52575563f93c39e57",
-              "id": "0",
-              "kind": "text",
-              "tag": 33,
-              "text": "stand-in reply (no plan named)",
-              "tokens": {
-                "count": 16
-              }
-            }
-          ],
-          "role": "assistant",
-          "usage": {
-            "output_tokens": 50,
-            "prompt_tokens": 1000
-          },
-          "written_at": 1798012282886
-        }
-      ],
       "newest": {
-        "digest": "4ac3934653e9f4409c3d77fb9b719bf00d2518c5983767abfa7b516cfe9720e1",
-        "mid": "msg_standin_0001",
-        "ordinal": 33
+        "digest": "b5cecd11d9a24bcead503f084bfd957bbf57826658e51ba06787da1f2761c2cc",
+        "mid": "02ea99b78b181ad77b8fd27756941a0365c7811863319bb3956f3778f621391f",
+        "ordinal": 43
       },
       "sealed_through": {
-        "mid": "msg_19e7044881e000rder0000000030",
-        "ordinal": 22,
-        "tag_checkpoint": 22
+        "mid": "msg_19e70448821000rder0000000033",
+        "ordinal": 24,
+        "tag_checkpoint": 24
       },
       "seq": 1,
       "token_family": "claude-v5-sonnet/1",
@@ -359,6 +863,8 @@
       },
       "conditions": {
         "context_window": 1000000,
+        "last_prompt_tokens": 1000,
+        "last_prompt_view": 1,
         "model": {
           "model": "claude-haiku-5-5",
           "provider": "anthropic"
@@ -373,19 +879,48 @@
           "exact": false
         },
         "tools_tokens": {
-          "count": 231,
+          "count": 343,
           "exact": false
         }
       },
+      "entries": [
+        {
+          "digest": "604166c136833dbbaba6e8d2d64254bfbdf7bba3720c14693f11a6002b56b352",
+          "generated_under": {
+            "checksum": "7a63cbf31da7f2ce1b635ea9d89d556192c84e9913bfee787ef1c5b1a761f401",
+            "version": 1
+          },
+          "mid": "msg_standin_0001",
+          "ordinal": 44,
+          "parts": [
+            {
+              "digest": "af1b3c11a58742146921261edea7aeb6745071f0b3ae93f52575563f93c39e57",
+              "id": "0",
+              "kind": "text",
+              "tag": 42,
+              "text": "stand-in reply (no plan named)",
+              "tokens": {
+                "count": 16
+              }
+            }
+          ],
+          "role": "assistant",
+          "usage": {
+            "output_tokens": 50,
+            "prompt_tokens": 1000
+          },
+          "written_at": 1798038148310
+        }
+      ],
       "newest": {
-        "digest": "f9d772a45b6a2da6b343d789b9e04c6f4be3bac8aedb529a11365b434421b695",
-        "mid": "02ea99b78b181ad77b8fd27756941a0365c7811863319bb3956f3778f621391f",
-        "ordinal": 32
+        "digest": "604166c136833dbbaba6e8d2d64254bfbdf7bba3720c14693f11a6002b56b352",
+        "mid": "msg_standin_0001",
+        "ordinal": 44
       },
       "sealed_through": {
-        "mid": "msg_19e7044881e000rder0000000030",
-        "ordinal": 22,
-        "tag_checkpoint": 22
+        "mid": "msg_19e70448821000rder0000000033",
+        "ordinal": 24,
+        "tag_checkpoint": 24
       },
       "seq": 2,
       "token_family": "claude-v5-sonnet/1",
@@ -403,8 +938,6 @@
       },
       "conditions": {
         "context_window": 1000000,
-        "last_prompt_tokens": 1000,
-        "last_prompt_view": 1,
         "model": {
           "model": "claude-haiku-5-5",
           "provider": "anthropic"
@@ -419,67 +952,19 @@
           "exact": false
         },
         "tools_tokens": {
-          "count": 231,
+          "count": 343,
           "exact": false
         }
       },
-      "entries": [
-        {
-          "digest": "4ac3934653e9f4409c3d77fb9b719bf00d2518c5983767abfa7b516cfe9720e1",
-          "generated_under": {
-            "checksum": "7a63cbf31da7f2ce1b635ea9d89d556192c84e9913bfee787ef1c5b1a761f401",
-            "version": 1
-          },
-          "mid": "msg_standin_0001",
-          "ordinal": 33,
-          "parts": [
-            {
-              "digest": "af1b3c11a58742146921261edea7aeb6745071f0b3ae93f52575563f93c39e57",
-              "id": "0",
-              "kind": "text",
-              "tag": 33,
-              "text": "stand-in reply (no plan named)",
-              "tokens": {
-                "count": 16
-              }
-            }
-          ],
-          "role": "assistant",
-          "usage": {
-            "output_tokens": 50,
-            "prompt_tokens": 1000
-          },
-          "written_at": 1798012282886
-        },
-        {
-          "digest": "3be235d35d80e5d46ab6784f950ef7af5d5dd83e8d1680ed66b7850e309da2b6",
-          "mid": "39e8fe4af0563ca5b8dd5d2016b3907e1ec58c2737bc9e704afdbb46eac8a37e",
-          "ordinal": 34,
-          "parts": [
-            {
-              "digest": "63a4c149b2e91362024974f3461116ca7e2f91cadb87a3845e1ad1018755dfd4",
-              "id": "0",
-              "kind": "text",
-              "tag": 34,
-              "text": "CLAUDE-TURN-2",
-              "tokens": {
-                "count": 16
-              }
-            }
-          ],
-          "role": "user",
-          "written_at": 1798012283058
-        }
-      ],
       "newest": {
-        "digest": "3be235d35d80e5d46ab6784f950ef7af5d5dd83e8d1680ed66b7850e309da2b6",
-        "mid": "39e8fe4af0563ca5b8dd5d2016b3907e1ec58c2737bc9e704afdbb46eac8a37e",
-        "ordinal": 34
+        "digest": "b5cecd11d9a24bcead503f084bfd957bbf57826658e51ba06787da1f2761c2cc",
+        "mid": "02ea99b78b181ad77b8fd27756941a0365c7811863319bb3956f3778f621391f",
+        "ordinal": 43
       },
       "sealed_through": {
-        "mid": "msg_19e7044881e000rder0000000030",
-        "ordinal": 22,
-        "tag_checkpoint": 22
+        "mid": "msg_19e70448821000rder0000000033",
+        "ordinal": 24,
+        "tag_checkpoint": 24
       },
       "seq": 3,
       "token_family": "claude-v5-sonnet/1",
@@ -513,25 +998,25 @@
           "exact": false
         },
         "tools_tokens": {
-          "count": 231,
+          "count": 343,
           "exact": false
         }
       },
       "entries": [
         {
-          "digest": "60f562013baab6716698d4f72f0875483e294c843849ea149c459dd7c17993f8",
+          "digest": "604166c136833dbbaba6e8d2d64254bfbdf7bba3720c14693f11a6002b56b352",
           "generated_under": {
             "checksum": "7a63cbf31da7f2ce1b635ea9d89d556192c84e9913bfee787ef1c5b1a761f401",
             "version": 1
           },
-          "mid": "msg_standin_0002",
-          "ordinal": 35,
+          "mid": "msg_standin_0001",
+          "ordinal": 44,
           "parts": [
             {
               "digest": "af1b3c11a58742146921261edea7aeb6745071f0b3ae93f52575563f93c39e57",
               "id": "0",
               "kind": "text",
-              "tag": 35,
+              "tag": 42,
               "text": "stand-in reply (no plan named)",
               "tokens": {
                 "count": 16
@@ -543,18 +1028,37 @@
             "output_tokens": 50,
             "prompt_tokens": 1000
           },
-          "written_at": 1798012283287
+          "written_at": 1798038148310
+        },
+        {
+          "digest": "1a27e2e8bf991ecdd6cb397e9815340d15c08c19e9305bf20c0a2ebd0d141c61",
+          "mid": "39e8fe4af0563ca5b8dd5d2016b3907e1ec58c2737bc9e704afdbb46eac8a37e",
+          "ordinal": 45,
+          "parts": [
+            {
+              "digest": "63a4c149b2e91362024974f3461116ca7e2f91cadb87a3845e1ad1018755dfd4",
+              "id": "0",
+              "kind": "text",
+              "tag": 43,
+              "text": "CLAUDE-TURN-2",
+              "tokens": {
+                "count": 16
+              }
+            }
+          ],
+          "role": "user",
+          "written_at": 1798038148498
         }
       ],
       "newest": {
-        "digest": "60f562013baab6716698d4f72f0875483e294c843849ea149c459dd7c17993f8",
-        "mid": "msg_standin_0002",
-        "ordinal": 35
+        "digest": "1a27e2e8bf991ecdd6cb397e9815340d15c08c19e9305bf20c0a2ebd0d141c61",
+        "mid": "39e8fe4af0563ca5b8dd5d2016b3907e1ec58c2737bc9e704afdbb46eac8a37e",
+        "ordinal": 45
       },
       "sealed_through": {
-        "mid": "msg_19e7044881e000rder0000000030",
-        "ordinal": 22,
-        "tag_checkpoint": 22
+        "mid": "msg_19e70448821000rder0000000033",
+        "ordinal": 24,
+        "tag_checkpoint": 24
       },
       "seq": 4,
       "token_family": "claude-v5-sonnet/1",
@@ -588,19 +1092,48 @@
           "exact": false
         },
         "tools_tokens": {
-          "count": 231,
+          "count": 343,
           "exact": false
         }
       },
+      "entries": [
+        {
+          "digest": "61b417a78adfce7ee5549a2e19cca1a89e140ca62fd953a9dd11ad013ce40466",
+          "generated_under": {
+            "checksum": "7a63cbf31da7f2ce1b635ea9d89d556192c84e9913bfee787ef1c5b1a761f401",
+            "version": 1
+          },
+          "mid": "msg_standin_0002",
+          "ordinal": 46,
+          "parts": [
+            {
+              "digest": "af1b3c11a58742146921261edea7aeb6745071f0b3ae93f52575563f93c39e57",
+              "id": "0",
+              "kind": "text",
+              "tag": 44,
+              "text": "stand-in reply (no plan named)",
+              "tokens": {
+                "count": 16
+              }
+            }
+          ],
+          "role": "assistant",
+          "usage": {
+            "output_tokens": 50,
+            "prompt_tokens": 1000
+          },
+          "written_at": 1798038148630
+        }
+      ],
       "newest": {
-        "digest": "3be235d35d80e5d46ab6784f950ef7af5d5dd83e8d1680ed66b7850e309da2b6",
-        "mid": "39e8fe4af0563ca5b8dd5d2016b3907e1ec58c2737bc9e704afdbb46eac8a37e",
-        "ordinal": 34
+        "digest": "61b417a78adfce7ee5549a2e19cca1a89e140ca62fd953a9dd11ad013ce40466",
+        "mid": "msg_standin_0002",
+        "ordinal": 46
       },
       "sealed_through": {
-        "mid": "msg_19e7044881e000rder0000000030",
-        "ordinal": 22,
-        "tag_checkpoint": 22
+        "mid": "msg_19e70448821000rder0000000033",
+        "ordinal": 24,
+        "tag_checkpoint": 24
       },
       "seq": 5,
       "token_family": "claude-v5-sonnet/1",
@@ -634,67 +1167,19 @@
           "exact": false
         },
         "tools_tokens": {
-          "count": 231,
+          "count": 343,
           "exact": false
         }
       },
-      "entries": [
-        {
-          "digest": "60f562013baab6716698d4f72f0875483e294c843849ea149c459dd7c17993f8",
-          "generated_under": {
-            "checksum": "7a63cbf31da7f2ce1b635ea9d89d556192c84e9913bfee787ef1c5b1a761f401",
-            "version": 1
-          },
-          "mid": "msg_standin_0002",
-          "ordinal": 35,
-          "parts": [
-            {
-              "digest": "af1b3c11a58742146921261edea7aeb6745071f0b3ae93f52575563f93c39e57",
-              "id": "0",
-              "kind": "text",
-              "tag": 35,
-              "text": "stand-in reply (no plan named)",
-              "tokens": {
-                "count": 16
-              }
-            }
-          ],
-          "role": "assistant",
-          "usage": {
-            "output_tokens": 50,
-            "prompt_tokens": 1000
-          },
-          "written_at": 1798012283287
-        },
-        {
-          "digest": "54bc74a0d1a708b72cbab529461da90a78133703211007f778fbac92da45742e",
-          "mid": "a82bfedd50e3722be4eda68a3b5a4c93b3254c40b1e53dcc5a4815ccc401dcf7",
-          "ordinal": 36,
-          "parts": [
-            {
-              "digest": "b74db86f1044bda3601dbcd8c47d0959b28d0510a085dc06c380d015dbb3d5cf",
-              "id": "0",
-              "kind": "text",
-              "tag": 36,
-              "text": "CLAUDE-TURN-3",
-              "tokens": {
-                "count": 16
-              }
-            }
-          ],
-          "role": "user",
-          "written_at": 1798012283570
-        }
-      ],
       "newest": {
-        "digest": "54bc74a0d1a708b72cbab529461da90a78133703211007f778fbac92da45742e",
-        "mid": "a82bfedd50e3722be4eda68a3b5a4c93b3254c40b1e53dcc5a4815ccc401dcf7",
-        "ordinal": 36
+        "digest": "1a27e2e8bf991ecdd6cb397e9815340d15c08c19e9305bf20c0a2ebd0d141c61",
+        "mid": "39e8fe4af0563ca5b8dd5d2016b3907e1ec58c2737bc9e704afdbb46eac8a37e",
+        "ordinal": 45
       },
       "sealed_through": {
-        "mid": "msg_19e7044881e000rder0000000030",
-        "ordinal": 22,
-        "tag_checkpoint": 22
+        "mid": "msg_19e70448821000rder0000000033",
+        "ordinal": 24,
+        "tag_checkpoint": 24
       },
       "seq": 6,
       "token_family": "claude-v5-sonnet/1",
@@ -707,8 +1192,8 @@
     "method": "compaction.notice",
     "params": {
       "applied_view": {
-        "checksum": "bb484e857bea33b160f1eda32cf81906ae5693a67a199582bc339d66a4907d2e",
-        "version": 2
+        "checksum": "7a63cbf31da7f2ce1b635ea9d89d556192c84e9913bfee787ef1c5b1a761f401",
+        "version": 1
       },
       "conditions": {
         "context_window": 1000000,
@@ -728,19 +1213,67 @@
           "exact": false
         },
         "tools_tokens": {
-          "count": 231,
+          "count": 343,
           "exact": false
         }
       },
+      "entries": [
+        {
+          "digest": "61b417a78adfce7ee5549a2e19cca1a89e140ca62fd953a9dd11ad013ce40466",
+          "generated_under": {
+            "checksum": "7a63cbf31da7f2ce1b635ea9d89d556192c84e9913bfee787ef1c5b1a761f401",
+            "version": 1
+          },
+          "mid": "msg_standin_0002",
+          "ordinal": 46,
+          "parts": [
+            {
+              "digest": "af1b3c11a58742146921261edea7aeb6745071f0b3ae93f52575563f93c39e57",
+              "id": "0",
+              "kind": "text",
+              "tag": 44,
+              "text": "stand-in reply (no plan named)",
+              "tokens": {
+                "count": 16
+              }
+            }
+          ],
+          "role": "assistant",
+          "usage": {
+            "output_tokens": 50,
+            "prompt_tokens": 1000
+          },
+          "written_at": 1798038148630
+        },
+        {
+          "digest": "e98cf32604b6aa55d468de18f43020afe977d636a6cef6838eb9f3239dad2440",
+          "mid": "a82bfedd50e3722be4eda68a3b5a4c93b3254c40b1e53dcc5a4815ccc401dcf7",
+          "ordinal": 47,
+          "parts": [
+            {
+              "digest": "b74db86f1044bda3601dbcd8c47d0959b28d0510a085dc06c380d015dbb3d5cf",
+              "id": "0",
+              "kind": "text",
+              "tag": 45,
+              "text": "CLAUDE-TURN-3",
+              "tokens": {
+                "count": 16
+              }
+            }
+          ],
+          "role": "user",
+          "written_at": 1798038148773
+        }
+      ],
       "newest": {
-        "digest": "54bc74a0d1a708b72cbab529461da90a78133703211007f778fbac92da45742e",
+        "digest": "e98cf32604b6aa55d468de18f43020afe977d636a6cef6838eb9f3239dad2440",
         "mid": "a82bfedd50e3722be4eda68a3b5a4c93b3254c40b1e53dcc5a4815ccc401dcf7",
-        "ordinal": 36
+        "ordinal": 47
       },
       "sealed_through": {
-        "mid": "msg_19e7044881e000rder0000000030",
-        "ordinal": 22,
-        "tag_checkpoint": 22
+        "mid": "msg_19e70448821000rder0000000033",
+        "ordinal": 24,
+        "tag_checkpoint": 24
       },
       "seq": 7,
       "token_family": "claude-v5-sonnet/1",
@@ -753,7 +1286,7 @@
     "method": "compaction.notice",
     "params": {
       "applied_view": {
-        "checksum": "bb484e857bea33b160f1eda32cf81906ae5693a67a199582bc339d66a4907d2e",
+        "checksum": "89616569882ded450ee5e39afec186d433534f08c9d82151cec2e0cefc7802d8",
         "version": 2
       },
       "conditions": {
@@ -774,25 +1307,25 @@
           "exact": false
         },
         "tools_tokens": {
-          "count": 231,
+          "count": 343,
           "exact": false
         }
       },
       "entries": [
         {
-          "digest": "539fda6571e4c421dbebe13460a390ea9c4be3b479b8a3f6ac418dfc17b8e96c",
+          "digest": "ea985d0889bc1ea8797a0cb2a6f3da5ec718cd935266fac247cf05855953b117",
           "generated_under": {
-            "checksum": "bb484e857bea33b160f1eda32cf81906ae5693a67a199582bc339d66a4907d2e",
+            "checksum": "89616569882ded450ee5e39afec186d433534f08c9d82151cec2e0cefc7802d8",
             "version": 2
           },
           "mid": "msg_standin_0003",
-          "ordinal": 37,
+          "ordinal": 48,
           "parts": [
             {
               "digest": "af1b3c11a58742146921261edea7aeb6745071f0b3ae93f52575563f93c39e57",
               "id": "0",
               "kind": "text",
-              "tag": 37,
+              "tag": 46,
               "text": "stand-in reply (no plan named)",
               "tokens": {
                 "count": 16
@@ -804,18 +1337,18 @@
             "output_tokens": 50,
             "prompt_tokens": 1000
           },
-          "written_at": 1798012283832
+          "written_at": 1798038148905
         }
       ],
       "newest": {
-        "digest": "539fda6571e4c421dbebe13460a390ea9c4be3b479b8a3f6ac418dfc17b8e96c",
+        "digest": "ea985d0889bc1ea8797a0cb2a6f3da5ec718cd935266fac247cf05855953b117",
         "mid": "msg_standin_0003",
-        "ordinal": 37
+        "ordinal": 48
       },
       "sealed_through": {
-        "mid": "msg_19e7044881e000rder0000000030",
-        "ordinal": 22,
-        "tag_checkpoint": 22
+        "mid": "msg_19e70448821000rder0000000033",
+        "ordinal": 24,
+        "tag_checkpoint": 24
       },
       "seq": 8,
       "token_family": "claude-v5-sonnet/1",
@@ -828,7 +1361,7 @@
     "method": "compaction.notice",
     "params": {
       "applied_view": {
-        "checksum": "bb484e857bea33b160f1eda32cf81906ae5693a67a199582bc339d66a4907d2e",
+        "checksum": "89616569882ded450ee5e39afec186d433534f08c9d82151cec2e0cefc7802d8",
         "version": 2
       },
       "conditions": {
@@ -849,19 +1382,19 @@
           "exact": false
         },
         "tools_tokens": {
-          "count": 231,
+          "count": 343,
           "exact": false
         }
       },
       "newest": {
-        "digest": "54bc74a0d1a708b72cbab529461da90a78133703211007f778fbac92da45742e",
+        "digest": "e98cf32604b6aa55d468de18f43020afe977d636a6cef6838eb9f3239dad2440",
         "mid": "a82bfedd50e3722be4eda68a3b5a4c93b3254c40b1e53dcc5a4815ccc401dcf7",
-        "ordinal": 36
+        "ordinal": 47
       },
       "sealed_through": {
-        "mid": "msg_19e7044881e000rder0000000030",
-        "ordinal": 22,
-        "tag_checkpoint": 22
+        "mid": "msg_19e70448821000rder0000000033",
+        "ordinal": 24,
+        "tag_checkpoint": 24
       },
       "seq": 9,
       "token_family": "claude-v5-sonnet/1",
@@ -874,7 +1407,7 @@
     "method": "compaction.notice",
     "params": {
       "applied_view": {
-        "checksum": "bb484e857bea33b160f1eda32cf81906ae5693a67a199582bc339d66a4907d2e",
+        "checksum": "89616569882ded450ee5e39afec186d433534f08c9d82151cec2e0cefc7802d8",
         "version": 2
       },
       "conditions": {
@@ -895,25 +1428,25 @@
           "exact": false
         },
         "tools_tokens": {
-          "count": 231,
+          "count": 343,
           "exact": false
         }
       },
       "entries": [
         {
-          "digest": "539fda6571e4c421dbebe13460a390ea9c4be3b479b8a3f6ac418dfc17b8e96c",
+          "digest": "ea985d0889bc1ea8797a0cb2a6f3da5ec718cd935266fac247cf05855953b117",
           "generated_under": {
-            "checksum": "bb484e857bea33b160f1eda32cf81906ae5693a67a199582bc339d66a4907d2e",
+            "checksum": "89616569882ded450ee5e39afec186d433534f08c9d82151cec2e0cefc7802d8",
             "version": 2
           },
           "mid": "msg_standin_0003",
-          "ordinal": 37,
+          "ordinal": 48,
           "parts": [
             {
               "digest": "af1b3c11a58742146921261edea7aeb6745071f0b3ae93f52575563f93c39e57",
               "id": "0",
               "kind": "text",
-              "tag": 37,
+              "tag": 46,
               "text": "stand-in reply (no plan named)",
               "tokens": {
                 "count": 16
@@ -925,18 +1458,18 @@
             "output_tokens": 50,
             "prompt_tokens": 1000
           },
-          "written_at": 1798012283832
+          "written_at": 1798038148905
         },
         {
-          "digest": "d7d76017fa6f9b3b7d4dd673da64a8f99bf64e1a27dfcf9c7e22b72c16e0e0d3",
+          "digest": "1033b7d08bff01f06624306d4d2ec84757c8c55df1c8bbe6cb42c9d334cb3620",
           "mid": "9e56b29fec98172daa1dccc9fc4d8de1ae29f1a50b3baab5c57188c893a58f30",
-          "ordinal": 38,
+          "ordinal": 49,
           "parts": [
             {
               "digest": "c9eee2b50deaef4c6d3f3f86aa71b23f9bcbb5dd44332459eeae36fa37729370",
               "id": "0",
               "kind": "text",
-              "tag": 38,
+              "tag": 47,
               "text": "CLAUDE-TURN-4",
               "tokens": {
                 "count": 16
@@ -944,18 +1477,18 @@
             }
           ],
           "role": "user",
-          "written_at": 1798012284264
+          "written_at": 1798038149069
         }
       ],
       "newest": {
-        "digest": "d7d76017fa6f9b3b7d4dd673da64a8f99bf64e1a27dfcf9c7e22b72c16e0e0d3",
+        "digest": "1033b7d08bff01f06624306d4d2ec84757c8c55df1c8bbe6cb42c9d334cb3620",
         "mid": "9e56b29fec98172daa1dccc9fc4d8de1ae29f1a50b3baab5c57188c893a58f30",
-        "ordinal": 38
+        "ordinal": 49
       },
       "sealed_through": {
-        "mid": "msg_19e7044881e000rder0000000030",
-        "ordinal": 22,
-        "tag_checkpoint": 22
+        "mid": "msg_19e70448821000rder0000000033",
+        "ordinal": 24,
+        "tag_checkpoint": 24
       },
       "seq": 10,
       "token_family": "claude-v5-sonnet/1",
@@ -974,7 +1507,7 @@
       "conditions": {
         "context_window": 1000000,
         "last_prompt_tokens": 1000,
-        "last_prompt_view": 2,
+        "last_prompt_view": 3,
         "model": {
           "model": "claude-haiku-5-5",
           "provider": "anthropic"
@@ -989,19 +1522,48 @@
           "exact": false
         },
         "tools_tokens": {
-          "count": 231,
+          "count": 343,
           "exact": false
         }
       },
+      "entries": [
+        {
+          "digest": "fcaabbbd1e30d84d0bbc94ab960216110374e24dde53855369a78ef5d261a5ab",
+          "generated_under": {
+            "checksum": "11219bb11b27850542b08c2f93668941c1665f84f676535d1b51a8a6f0d1373e",
+            "version": 3
+          },
+          "mid": "msg_standin_0004",
+          "ordinal": 50,
+          "parts": [
+            {
+              "digest": "af1b3c11a58742146921261edea7aeb6745071f0b3ae93f52575563f93c39e57",
+              "id": "0",
+              "kind": "text",
+              "tag": 48,
+              "text": "stand-in reply (no plan named)",
+              "tokens": {
+                "count": 16
+              }
+            }
+          ],
+          "role": "assistant",
+          "usage": {
+            "output_tokens": 50,
+            "prompt_tokens": 1000
+          },
+          "written_at": 1798038149217
+        }
+      ],
       "newest": {
-        "digest": "d7d76017fa6f9b3b7d4dd673da64a8f99bf64e1a27dfcf9c7e22b72c16e0e0d3",
-        "mid": "9e56b29fec98172daa1dccc9fc4d8de1ae29f1a50b3baab5c57188c893a58f30",
-        "ordinal": 38
+        "digest": "fcaabbbd1e30d84d0bbc94ab960216110374e24dde53855369a78ef5d261a5ab",
+        "mid": "msg_standin_0004",
+        "ordinal": 50
       },
       "sealed_through": {
-        "mid": "msg_19e7044881e000rder0000000030",
-        "ordinal": 22,
-        "tag_checkpoint": 22
+        "mid": "msg_19e70448821000rder0000000033",
+        "ordinal": 24,
+        "tag_checkpoint": 24
       },
       "seq": 11,
       "token_family": "claude-v5-sonnet/1",
@@ -1035,82 +1597,7 @@
           "exact": false
         },
         "tools_tokens": {
-          "count": 231,
-          "exact": false
-        }
-      },
-      "entries": [
-        {
-          "digest": "5c9058548a9974069af911a254e4f9129f08974db646d6bc56e364dbf15d3fe1",
-          "generated_under": {
-            "checksum": "11219bb11b27850542b08c2f93668941c1665f84f676535d1b51a8a6f0d1373e",
-            "version": 3
-          },
-          "mid": "msg_standin_0004",
-          "ordinal": 39,
-          "parts": [
-            {
-              "digest": "af1b3c11a58742146921261edea7aeb6745071f0b3ae93f52575563f93c39e57",
-              "id": "0",
-              "kind": "text",
-              "tag": 39,
-              "text": "stand-in reply (no plan named)",
-              "tokens": {
-                "count": 16
-              }
-            }
-          ],
-          "role": "assistant",
-          "usage": {
-            "output_tokens": 50,
-            "prompt_tokens": 1000
-          },
-          "written_at": 1798012284440
-        }
-      ],
-      "newest": {
-        "digest": "5c9058548a9974069af911a254e4f9129f08974db646d6bc56e364dbf15d3fe1",
-        "mid": "msg_standin_0004",
-        "ordinal": 39
-      },
-      "sealed_through": {
-        "mid": "msg_19e7044881e000rder0000000030",
-        "ordinal": 22,
-        "tag_checkpoint": 22
-      },
-      "seq": 12,
-      "token_family": "claude-v5-sonnet/1",
-      "token_family_exact": false
-    },
-    "session": "switch-to-claude-code-chat"
-  },
-  {
-    "harness": "claude-code",
-    "method": "compaction.notice",
-    "params": {
-      "applied_view": {
-        "checksum": "11219bb11b27850542b08c2f93668941c1665f84f676535d1b51a8a6f0d1373e",
-        "version": 3
-      },
-      "conditions": {
-        "context_window": 1000000,
-        "last_prompt_tokens": 1000,
-        "last_prompt_view": 3,
-        "model": {
-          "model": "claude-haiku-5-5",
-          "provider": "anthropic"
-        },
-        "output_reserve": 128000,
-        "rules": {
-          "history_edit_cost": "suffix",
-          "signed_parts": "bound"
-        },
-        "system_tokens": {
-          "count": 13,
-          "exact": false
-        },
-        "tools_tokens": {
-          "count": 231,
+          "count": 343,
           "exact": false
         }
       },
@@ -1121,16 +1608,16 @@
         }
       ],
       "newest": {
-        "digest": "5c9058548a9974069af911a254e4f9129f08974db646d6bc56e364dbf15d3fe1",
+        "digest": "fcaabbbd1e30d84d0bbc94ab960216110374e24dde53855369a78ef5d261a5ab",
         "mid": "msg_standin_0004",
-        "ordinal": 39
+        "ordinal": 50
       },
       "sealed_through": {
-        "mid": "msg_19e7044881e000rder0000000030",
-        "ordinal": 22,
-        "tag_checkpoint": 22
+        "mid": "msg_19e70448821000rder0000000033",
+        "ordinal": 24,
+        "tag_checkpoint": 24
       },
-      "seq": 13,
+      "seq": 12,
       "token_family": "claude-v5-sonnet/1",
       "token_family_exact": false
     },
@@ -1162,11 +1649,11 @@
         "provider": "probe"
       },
       "newest": {
-        "digest": "2bebc4e54e866491940040e4d3cf403a88e6a2b1a733b384c0f9d222e64e03a9",
-        "mid": "msg_2a1e237f3001sFE79G834rWrSU",
-        "ordinal": 40
+        "digest": "552b464067617b6136878f0159a482b8b4109e5c8700499032e874f2eed577b4",
+        "mid": "msg_2a36ce229001u39mgByPsr5Kmr",
+        "ordinal": 51
       },
-      "now": 1798012287038,
+      "now": 1798038151771,
       "output_reserve": 1024,
       "preset": "head",
       "rules": {
@@ -1175,8 +1662,8 @@
       },
       "sealed_through": {
         "mid": "02ea99b78b181ad77b8fd27756941a0365c7811863319bb3956f3778f621391f",
-        "ordinal": 32,
-        "tag_checkpoint": 32
+        "ordinal": 43,
+        "tag_checkpoint": 41
       },
       "view_anchor": true
     },
@@ -1208,25 +1695,25 @@
           "exact": false
         },
         "tools_tokens": {
-          "count": 138,
+          "count": 207,
           "exact": false
         }
       },
       "entries": [
         {
-          "digest": "09ab87c59d91dd1e38e8336e4740456b9ea6b21419d1a714c6c7d3fb7c03b29a",
+          "digest": "16ebceba4878a7aa3f475ee7bfc699162a70c52e1a56ac1c2fe8a6a8b8ecc2d2",
           "generated_under": {
             "checksum": "a776746e70d8017f3ac6f2be7b9f8316cb114639add5fb088a567264ed69ca97",
             "version": 1
           },
-          "mid": "msg_2a1e23817001QAnxkilyyRN0EY",
-          "ordinal": 41,
+          "mid": "msg_2a36ce24c001TxBB8bjJc4BHpG",
+          "ordinal": 52,
           "parts": [
             {
               "digest": "357b7874619cd3b6913d5effdbe1ad4d1100d02edd4844d33bc027a6c69f449b",
               "id": "0",
               "kind": "text",
-              "tag": 41,
+              "tag": 50,
               "text": "PROBE_DONE",
               "tokens": {
                 "count": 6
@@ -1238,18 +1725,18 @@
             "output_tokens": 1,
             "prompt_tokens": 1
           },
-          "written_at": 1798012287122
+          "written_at": 1798038151790
         }
       ],
       "newest": {
-        "digest": "09ab87c59d91dd1e38e8336e4740456b9ea6b21419d1a714c6c7d3fb7c03b29a",
-        "mid": "msg_2a1e23817001QAnxkilyyRN0EY",
-        "ordinal": 41
+        "digest": "16ebceba4878a7aa3f475ee7bfc699162a70c52e1a56ac1c2fe8a6a8b8ecc2d2",
+        "mid": "msg_2a36ce24c001TxBB8bjJc4BHpG",
+        "ordinal": 52
       },
       "sealed_through": {
         "mid": "02ea99b78b181ad77b8fd27756941a0365c7811863319bb3956f3778f621391f",
-        "ordinal": 32,
-        "tag_checkpoint": 32
+        "ordinal": 43,
+        "tag_checkpoint": 41
       },
       "seq": 1,
       "token_family": "o200k/1",
@@ -1283,21 +1770,21 @@
           "exact": false
         },
         "tools_tokens": {
-          "count": 138,
+          "count": 207,
           "exact": false
         }
       },
       "entries": [
         {
-          "digest": "4391d3fa1439400e2ececa055a6da83524de0e42f970c15287eb1f2f73929a91",
-          "mid": "msg_2a1e2393c001s92LwfKKcmYq2R",
-          "ordinal": 42,
+          "digest": "7598031c43d75fb88b516e1282539ffd2cd586f0b7a30cfd1c80f5e60f5d4c9d",
+          "mid": "msg_2a36ce348001SJB9P41QzEE7VD",
+          "ordinal": 53,
           "parts": [
             {
               "digest": "9fdab0396ace7cdd9bfff442a06a69f3a2dec50e5ccad263145e78177cede95c",
               "id": "text",
               "kind": "text",
-              "tag": 42,
+              "tag": 51,
               "text": "OPENCODE-TURN-2",
               "tokens": {
                 "count": 10
@@ -1305,22 +1792,22 @@
             }
           ],
           "role": "user",
-          "written_at": 1798012287307
+          "written_at": 1798038152017
         },
         {
-          "digest": "0f120d9574a0443702e0fbcf3093c259667a0a6aa24b51ef6846050744eb1441",
+          "digest": "6ccf894011618cf4f86d4c57f3296ccf690d2bdbd70dd14f574471b99c50bda8",
           "generated_under": {
             "checksum": "a776746e70d8017f3ac6f2be7b9f8316cb114639add5fb088a567264ed69ca97",
             "version": 1
           },
-          "mid": "msg_2a1e2394f0010U8IDbaWEEDJkl",
-          "ordinal": 43,
+          "mid": "msg_2a36ce3540011xq7CEBD0syt2u",
+          "ordinal": 54,
           "parts": [
             {
               "digest": "357b7874619cd3b6913d5effdbe1ad4d1100d02edd4844d33bc027a6c69f449b",
               "id": "0",
               "kind": "text",
-              "tag": 43,
+              "tag": 52,
               "text": "PROBE_DONE",
               "tokens": {
                 "count": 6
@@ -1332,18 +1819,18 @@
             "output_tokens": 1,
             "prompt_tokens": 1
           },
-          "written_at": 1798012287312
+          "written_at": 1798038152021
         }
       ],
       "newest": {
-        "digest": "0f120d9574a0443702e0fbcf3093c259667a0a6aa24b51ef6846050744eb1441",
-        "mid": "msg_2a1e2394f0010U8IDbaWEEDJkl",
-        "ordinal": 43
+        "digest": "6ccf894011618cf4f86d4c57f3296ccf690d2bdbd70dd14f574471b99c50bda8",
+        "mid": "msg_2a36ce3540011xq7CEBD0syt2u",
+        "ordinal": 54
       },
       "sealed_through": {
         "mid": "02ea99b78b181ad77b8fd27756941a0365c7811863319bb3956f3778f621391f",
-        "ordinal": 32,
-        "tag_checkpoint": 32
+        "ordinal": 43,
+        "tag_checkpoint": 41
       },
       "seq": 2,
       "token_family": "o200k/1",
@@ -1377,21 +1864,21 @@
           "exact": false
         },
         "tools_tokens": {
-          "count": 138,
+          "count": 207,
           "exact": false
         }
       },
       "entries": [
         {
-          "digest": "446f06d905995a828a95213a55a1c464beffea2ba0386abf3ef7ce2b37d53a41",
-          "mid": "msg_2a1e23a8e001nCKgrk16h1kBr2",
-          "ordinal": 44,
+          "digest": "086ae5a448a45bdf7868332b627ad5332a571f74098b8d08bef0a9f8a0cd799e",
+          "mid": "msg_2a36ce48a001RyEsKvCaJcjt9o",
+          "ordinal": 55,
           "parts": [
             {
               "digest": "1c57f43346abc50e12775e68bd361f6dc5f0a95620e08a725a2f8c678c988494",
               "id": "text",
               "kind": "text",
-              "tag": 44,
+              "tag": 53,
               "text": "OPENCODE-TURN-3",
               "tokens": {
                 "count": 10
@@ -1399,18 +1886,18 @@
             }
           ],
           "role": "user",
-          "written_at": 1798012287646
+          "written_at": 1798038152345
         }
       ],
       "newest": {
-        "digest": "446f06d905995a828a95213a55a1c464beffea2ba0386abf3ef7ce2b37d53a41",
-        "mid": "msg_2a1e23a8e001nCKgrk16h1kBr2",
-        "ordinal": 44
+        "digest": "086ae5a448a45bdf7868332b627ad5332a571f74098b8d08bef0a9f8a0cd799e",
+        "mid": "msg_2a36ce48a001RyEsKvCaJcjt9o",
+        "ordinal": 55
       },
       "sealed_through": {
         "mid": "02ea99b78b181ad77b8fd27756941a0365c7811863319bb3956f3778f621391f",
-        "ordinal": 32,
-        "tag_checkpoint": 32
+        "ordinal": 43,
+        "tag_checkpoint": 41
       },
       "seq": 3,
       "token_family": "o200k/1",
@@ -1444,25 +1931,25 @@
           "exact": false
         },
         "tools_tokens": {
-          "count": 138,
+          "count": 207,
           "exact": false
         }
       },
       "entries": [
         {
-          "digest": "861384c21f1515fd36dc62c53d8f04301ba6edc826ab59a8066805be1eb529fd",
+          "digest": "38e30afa12e3b286bfc0de0124d066f1690a35cef6312f685ac6e67d74738067",
           "generated_under": {
             "checksum": "a0b482fc5ee65fbabf6226d2529c487cbe719ea01a0d25aaa26e39c613e767ae",
             "version": 2
           },
-          "mid": "msg_2a1e23aa2001ci0RAEVqczLLR7",
-          "ordinal": 45,
+          "mid": "msg_2a36ce49c0015VyUPCP1zHElEG",
+          "ordinal": 56,
           "parts": [
             {
               "digest": "357b7874619cd3b6913d5effdbe1ad4d1100d02edd4844d33bc027a6c69f449b",
               "id": "0",
               "kind": "text",
-              "tag": 45,
+              "tag": 54,
               "text": "PROBE_DONE",
               "tokens": {
                 "count": 6
@@ -1474,18 +1961,18 @@
             "output_tokens": 1,
             "prompt_tokens": 1
           },
-          "written_at": 1798012287736
+          "written_at": 1798038152381
         }
       ],
       "newest": {
-        "digest": "861384c21f1515fd36dc62c53d8f04301ba6edc826ab59a8066805be1eb529fd",
-        "mid": "msg_2a1e23aa2001ci0RAEVqczLLR7",
-        "ordinal": 45
+        "digest": "38e30afa12e3b286bfc0de0124d066f1690a35cef6312f685ac6e67d74738067",
+        "mid": "msg_2a36ce49c0015VyUPCP1zHElEG",
+        "ordinal": 56
       },
       "sealed_through": {
         "mid": "02ea99b78b181ad77b8fd27756941a0365c7811863319bb3956f3778f621391f",
-        "ordinal": 32,
-        "tag_checkpoint": 32
+        "ordinal": 43,
+        "tag_checkpoint": 41
       },
       "seq": 4,
       "token_family": "o200k/1",
