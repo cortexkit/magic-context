@@ -159,7 +159,7 @@ On OpenCode 2, Magic Context writes its log to a separate directory from OpenCod
 $TMPDIR/opencode2/magic-context/magic-context.log
 ```
 
-OpenCode 1 writes to `$TMPDIR/opencode/magic-context/magic-context.log`. On Linux, `$TMPDIR` is usually `/tmp`. Set `MAGIC_CONTEXT_LOG_PATH` to write the log somewhere else.
+OpenCode 1 writes to `$TMPDIR/opencode/magic-context/magic-context.log`. On Linux, `$TMPDIR` is usually `/tmp`. If another account on the same computer already owns that folder, your log is in `~/.local/share/cortexkit/magic-context/logs/opencode2/` instead, and `doctor` finds it there. Set `MAGIC_CONTEXT_LOG_PATH` to write the log somewhere else.
 
 When Magic Context refuses a turn before it reaches the provider, the reason and session are written to this log. Include the log when you [file a bug report](/help/troubleshooting/#filing-a-bug-report).
 

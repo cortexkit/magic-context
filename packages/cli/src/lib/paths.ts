@@ -1,10 +1,10 @@
 import { existsSync, lstatSync, readdirSync, statSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { resolveCortexKitUserConfigPath } from "@magic-context/core/config/migrate-config-location";
 import {
-    getMagicContextHistorianDir as getMagicContextHistorianDirCore,
     getMagicContextLogPath as getMagicContextLogPathCore,
+    getMagicContextStorageDir,
     getProjectMagicContextDir,
 } from "@magic-context/core/shared/data-path";
 import type { HarnessId } from "@magic-context/core/shared/harness";
@@ -297,12 +297,16 @@ export function getMagicContextLogPath(harness: HarnessId): string {
 }
 
 /**
- * Root of the historian dump dirs under the harness-scoped temp dir. Current
+ * The two places of a harness's historian dumps: next to its log in the temp
+ * dir, and in the data folder for accounts that cannot use the temp dir. Current
  * plugins write each session's dumps into its own subdirectory; plugins before
- * 0.18 wrote dumps directly into this directory.
+ * 0.18 wrote dumps directly into the one in the temp dir.
  */
-export function getMagicContextHistorianDir(harness: HarnessId): string {
-    return getMagicContextHistorianDirCore(harness);
+export function getMagicContextHistorianDirs(harness: HarnessId): string[] {
+    return [
+        join(tmpdir(), harness, "magic-context", "historian"),
+        join(getMagicContextStorageDir(), "logs", harness, "historian"),
+    ];
 }
 
 /**

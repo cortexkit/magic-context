@@ -1354,19 +1354,20 @@ function cleanupHistorianDump(sessionId: string, dumpPath?: string): void {
  * Save one historian response for debugging. The caller deletes the file again
  * when the response passes validation, so only failed passes leave a dump.
  *
- * Dumps go to the session's directory under the OS temp dir, next to the
- * plugin log, and never into the project: they belong to the session (which
- * can move between projects), and the model never reads them. A write failure
- * is logged and returns undefined; the historian pass carries on without a
- * dump.
+ * Dumps go to the session's directory next to the plugin log (in the per-account
+ * fallback when the temp folder is unusable) and never into the project: they
+ * belong to the session (which can move between projects), and the model never
+ * reads them. The directory is 0700 and dump files 0600 because dumps hold raw
+ * session text. A write failure is logged and returns undefined; the historian
+ * pass carries on without a dump.
  */
 function dumpHistorianResponse(sessionId: string, label: string, text: string): string | undefined {
     try {
         const dumpDir = getMagicContextHistorianSessionDir(sessionId);
-        mkdirSync(dumpDir, { recursive: true });
+        mkdirSync(dumpDir, { recursive: true, mode: 0o700 });
         const safeLabel = sanitizeDumpName(label);
         const dumpPath = join(dumpDir, `${safeLabel}-${Date.now()}.xml`);
-        writeFileSync(dumpPath, text, "utf8");
+        writeFileSync(dumpPath, text, { mode: 0o600 });
         shared.sessionLog(sessionId, "compartment agent: historian response dumped", {
             label,
             dumpPath,

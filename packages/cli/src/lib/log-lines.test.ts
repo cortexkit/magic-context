@@ -308,6 +308,7 @@ describe("log path discovery", () => {
         expect(getMagicContextLogPaths("omp")).toEqual([
             join(root, "override.log"),
             join(tmpdir(), "omp", "magic-context", "magic-context.log"),
+            join(root, "cortexkit", "magic-context", "logs", "omp", "magic-context.log"),
             join(root, "cortexkit", "magic-context", "logs", "magic-context.omp.log"),
             join(root, "cortexkit", "magic-context", "logs", "magic-context.log"),
         ]);
