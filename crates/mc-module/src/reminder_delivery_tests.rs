@@ -425,3 +425,68 @@ async fn detail_less_runner_messages_fall_back_only_on_invalid_params() {
         assert_eq!(session.nudges.ceiling_sent, fallback);
     }
 }
+
+/// What Thalamus recorded with the real Antigravity agent: a reminder rode a
+/// tool's result. The reminder is no word of the tool's, the receipt settles
+/// the send, and the page is one this module reads without a difference.
+#[tokio::test]
+async fn antigravitys_recorded_reminder_settles_and_leaves_the_tools_words_alone() {
+    let sample = |name: &str| -> Value {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("testdata/thalamus/antigravity-notices-v1")
+            .join(format!("{name}.reply.json"));
+        let mut body: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        body["result"].take()
+    };
+    for (name, settled) in [
+        ("session-send-note", false),
+        ("session-send-status-waiting", false),
+        ("session-send-status-delivered", true),
+    ] {
+        let reply: SendReply = serde_json::from_value(sample(name)).unwrap();
+        assert_eq!(
+            crate::session::reminders::settles_a_reminder(&reply),
+            settled,
+            "{name}"
+        );
+    }
+
+    let page = serde_json::to_vec(&sample("session-entries")).unwrap();
+    let page = crate::transport::decode_session_entries("sample", &page).unwrap();
+    let mut index = crate::index::Index::default();
+    assert_eq!(
+        index.extend_counted(page.entries.clone(), page.token_family.as_deref()),
+        crate::index::Extend::Continued
+    );
+    for entry in &page.entries {
+        let digest = cortexkit_role_compaction::read::entry_digest(
+            entry.role.clone(),
+            entry.notice.as_ref(),
+            &entry.parts,
+        );
+        assert_eq!(entry.digest, digest, "{}", entry.ordinal);
+    }
+    let PartBody::Tool(call) = &page.entries[1].parts[1].body else {
+        panic!("the reply's second part is its call");
+    };
+    assert_eq!(call.output.as_deref(), Some("ECHO_RECOVERED"));
+    assert_eq!(
+        crate::search::messages::content_of(&page.entries[1]),
+        "I will echo the sample text."
+    );
+
+    // This harness takes no system note, so a routine reminder waits for a
+    // tool's result, and the note of the time doesn't ask for one either.
+    let cache = RunnerCapabilities::default();
+    assert!(
+        !cache
+            .turn_system_cleared("runner/antigravity", 1, async {
+                Ok(sample("role-describe"))
+            })
+            .await
+    );
+    let clock = cache
+        .clock_note_delivery("runner/antigravity", 1, async { unreachable!("kept") })
+        .await;
+    assert_eq!(clock, Some(crate::clock_note::delivery(false)));
+}

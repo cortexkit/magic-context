@@ -140,6 +140,33 @@ async fn discovery_is_lenient_and_shared_per_runner_connection() {
     );
 }
 
+/// One runner hosts several harnesses that differ in how a reminder can
+/// reach them. Whichever chat asks first must not answer for the others.
+#[tokio::test]
+async fn each_harness_of_a_runner_declares_for_itself() {
+    let cache = RunnerCapabilities::default();
+    let chat = |runner: &str, harness: &str| declarer(&SessionRef::new(runner, harness, "chat"));
+    let ask = async |who: String, modes: Value| {
+        cache
+            .turn_system_cleared(&who, 1, async {
+                Ok(json!({"capabilities": ["delivery_order"], "delivery_order_modes": modes}))
+            })
+            .await
+    };
+    let (yes, no) = (json!(["turn_system_cleared"]), json!(["tool_result"]));
+    assert!(ask(chat("harnesses", "opencode2"), yes.clone()).await);
+    assert!(!ask(chat("harnesses", "antigravity"), no.clone()).await);
+    // Both answers are kept, so neither chat asks again.
+    assert!(ask(chat("harnesses", "opencode2"), no.clone()).await);
+    assert!(!ask(chat("harnesses", "antigravity"), yes.clone()).await);
+    assert!(ask(chat("harnesses-2", "opencode2"), yes.clone()).await);
+    // A Setup of any chat asks the runner anew, for all its harnesses.
+    cache.forget("harnesses");
+    assert!(!ask(chat("harnesses", "opencode2"), no.clone()).await);
+    assert!(ask(chat("harnesses", "antigravity"), yes.clone()).await);
+    assert!(ask(chat("harnesses-2", "opencode2"), no).await);
+}
+
 #[tokio::test]
 async fn reconnect_discards_the_cached_declaration() {
     let cache = RunnerCapabilities::default();

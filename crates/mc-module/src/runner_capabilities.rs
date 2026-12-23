@@ -10,6 +10,7 @@ use tokio::sync::OnceCell;
 use tokio::time::{Duration, Instant};
 
 use crate::client::ClientError;
+use cortexkit_role_compaction::read::SessionRef;
 use cortexkit_role_llm_runner::session_retention::{Keep, RetentionPolicy};
 
 /// A runner's discovered features, with the time of the failure when
@@ -64,8 +65,15 @@ impl SessionRetention {
     }
 }
 
-/// In-memory declarations, shared by summaries using the same runner and
-/// consumer connection. Negative answers are cached too, to avoid repeated
+/// Who a declaration speaks for: a runner can host several harnesses, and
+/// they differ in what they can do. OpenCode takes a system note that later
+/// requests drop again; Antigravity takes no system note at all.
+pub(crate) fn declarer(chat: &SessionRef) -> String {
+    format!("{}/{}", chat.runner, chat.harness)
+}
+
+/// In-memory declarations by [`declarer`], shared by the chats and summaries
+/// that use the same consumer connection. Negative answers are cached too, to avoid repeated
 /// discovery calls and warnings on older runners; a failed discovery is
 /// cached only for [`FAILED_DISCOVERY_RETRY`].
 #[derive(Default)]
@@ -75,12 +83,17 @@ pub struct RunnerCapabilities {
 
 impl RunnerCapabilities {
     /// A new Setup may follow a runner restart or upgrade even when the
-    /// consumer connection stayed open, so its previous declaration expires.
+    /// consumer connection stayed open, so its previous declarations expire,
+    /// those of all its harnesses.
     pub fn forget(&self, runner: &str) {
         self.runners
             .lock()
             .expect("runner capabilities")
-            .remove(runner);
+            .retain(|declarer, _| {
+                declarer
+                    .strip_prefix(runner)
+                    .is_none_or(|rest| !rest.is_empty() && !rest.starts_with('/'))
+            });
     }
 
     /// Read only the feature names ck-mc needs, without validating the entire

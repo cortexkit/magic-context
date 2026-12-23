@@ -1,0 +1,115 @@
+{
+  "result": {
+    "entries": [
+      {
+        "digest": "6c13f41f1b1c8988869fef77d129b019f33e9b9e34d581174c5a1b4a35d9dbb6",
+        "mid": "step-0",
+        "ordinal": 1,
+        "parts": [
+          {
+            "digest": "4b5745e7595b8df55868317faeafc6d5a115bab967231f28395c1f65e031662e",
+            "id": "0",
+            "kind": "text",
+            "tag": 1,
+            "text": "ANTIGRAVITY_READER_SAMPLE: Please echo the sample text.",
+            "tokens": {
+              "count": 18
+            }
+          }
+        ],
+        "role": "user",
+        "written_at": 1798050790715
+      },
+      {
+        "digest": "83ce5ea81e5d23bc7c275461fd9b93a265dbfa0de9efbcaa342c7cc74a213144",
+        "mid": "step-1",
+        "ordinal": 2,
+        "parts": [
+          {
+            "digest": "385cfa852b23f44220a6f9f63ad6de8bc25ef17dff8028f4d4b3b57a3c76f204",
+            "id": "0",
+            "kind": "text",
+            "tag": 2,
+            "text": "I will echo the sample text.",
+            "tokens": {
+              "count": 10
+            }
+          },
+          {
+            "call_id": "8c8b0423-15f6-40e2-9713-c9c4037e9827",
+            "delivered": [
+              {
+                "forms": [
+                  "tool_result"
+                ],
+                "send_id": "[\"magic-context\",\"reminder\"]",
+                "sender": "magic-context",
+                "template": "reminder",
+                "text": "Reminder 3: the list is still open.",
+                "text_bytes": 35,
+                "tokens": {
+                  "count": 10
+                }
+              }
+            ],
+            "digest": "ad3f5971088e788d43a00eac240dfb7c9d7af38378d9802cfb63d8f5189deaae",
+            "id": "8c8b0423-15f6-40e2-9713-c9c4037e9827",
+            "input": {
+              "text": "sample text",
+              "toolSummary": "Echo text"
+            },
+            "kind": "tool",
+            "name": "mcp_thalamus_echo",
+            "output": "ECHO_RECOVERED",
+            "output_bytes": 14,
+            "status": "completed",
+            "tag": 3,
+            "tokens": {
+              "input": 20,
+              "output": 18
+            }
+          }
+        ],
+        "role": "assistant",
+        "written_at": 1798050790772
+      },
+      {
+        "digest": "4da7716e04117af964049e583e4fa86ae872c38bfb148feca1d39a2b5180a363",
+        "mid": "step-2",
+        "ordinal": 3,
+        "parts": [],
+        "role": "user",
+        "written_at": 1798050791468
+      },
+      {
+        "digest": "7d5a0ad8d29a2997cc92338291e4f4a945ffddbeb54bce117779983874836211",
+        "mid": "step-3",
+        "ordinal": 4,
+        "parts": [
+          {
+            "digest": "6f0f2ba4e6e6245161ef9b68bac2b77845b57afedca61cfa7838f9e824514f6c",
+            "id": "0",
+            "kind": "text",
+            "seal": "signed",
+            "tag": 4,
+            "text": "The echo is complete.",
+            "tokens": {
+              "count": 8
+            }
+          }
+        ],
+        "role": "assistant",
+        "written_at": 1798050792333
+      }
+    ],
+    "head": {
+      "newest": {
+        "digest": "7d5a0ad8d29a2997cc92338291e4f4a945ffddbeb54bce117779983874836211",
+        "mid": "step-3",
+        "ordinal": 4
+      }
+    },
+    "token_family": "gemini/1",
+    "token_family_exact": true
+  }
+}

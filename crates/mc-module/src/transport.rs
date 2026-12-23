@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::runner_capabilities::declarer;
 use cortexkit_role_compaction::notice::NoticeRequest;
 use cortexkit_role_compaction::read::{Entry, ReadPage, ReadRequest, SessionRef};
 use cortexkit_role_compaction::view::{
@@ -1180,7 +1181,7 @@ impl RunnerClient for SubcRunnerClient {
         };
         self.runner_capabilities
             .notice_keep(
-                &session.runner,
+                &declarer(session),
                 epoch,
                 self.call(session, LLM_RUNNER_ROLE, "role.describe", &json!({})),
             )
@@ -1194,7 +1195,7 @@ impl RunnerClient for SubcRunnerClient {
         };
         self.runner_capabilities
             .turn_system_cleared(
-                &session.runner,
+                &declarer(session),
                 epoch,
                 self.call(session, LLM_RUNNER_ROLE, "role.describe", &json!({})),
             )
@@ -1205,7 +1206,7 @@ impl RunnerClient for SubcRunnerClient {
         let epoch = self.consumer().await.ok()?.current_epoch();
         self.runner_capabilities
             .send_status(
-                &session.runner,
+                &declarer(session),
                 epoch,
                 self.call(session, LLM_RUNNER_ROLE, "role.describe", &json!({})),
             )
@@ -1229,7 +1230,7 @@ impl RunnerClient for SubcRunnerClient {
         };
         self.runner_capabilities
             .clock_note_delivery(
-                &session.runner,
+                &declarer(session),
                 epoch,
                 self.call(session, LLM_RUNNER_ROLE, "role.describe", &json!({})),
             )
@@ -1243,7 +1244,7 @@ impl RunnerClient for SubcRunnerClient {
         };
         self.child_capabilities()
             .cache_policy(
-                &child.session.runner,
+                &declarer(&child.session),
                 epoch,
                 self.child_call(child, "role.describe", &json!({})),
             )
@@ -1257,7 +1258,7 @@ impl RunnerClient for SubcRunnerClient {
         };
         self.child_capabilities()
             .session_class(
-                &child.session.runner,
+                &declarer(&child.session),
                 epoch,
                 self.child_call(child, "role.describe", &json!({})),
             )
@@ -1271,7 +1272,7 @@ impl RunnerClient for SubcRunnerClient {
         };
         self.child_capabilities()
             .temperature(
-                &child.session.runner,
+                &declarer(&child.session),
                 epoch,
                 self.child_call(child, "role.describe", &json!({})),
             )
@@ -1285,7 +1286,7 @@ impl RunnerClient for SubcRunnerClient {
         };
         self.child_capabilities()
             .plans(
-                &child.session.runner,
+                &declarer(&child.session),
                 epoch,
                 self.child_call(child, "role.describe", &json!({})),
             )
@@ -1312,7 +1313,7 @@ impl RunnerClient for SubcRunnerClient {
         };
         self.child_capabilities()
             .session_retention(
-                &child.session.runner,
+                &declarer(&child.session),
                 epoch,
                 self.child_call(child, "role.describe", &json!({})),
             )
@@ -1554,7 +1555,7 @@ impl RunnerClient for SubcRunnerClient {
         let declared = self
             .child_capabilities()
             .send_status(
-                &child.session.runner,
+                &declarer(&child.session),
                 epoch,
                 self.child_call(child, "role.describe", &json!({})),
             )
@@ -1588,7 +1589,7 @@ impl RunnerClient for SubcRunnerClient {
         };
         self.child_capabilities()
             .run_tool_calls(
-                &child.session.runner,
+                &declarer(&child.session),
                 epoch,
                 self.child_call(child, "role.describe", &json!({})),
             )
@@ -1637,7 +1638,7 @@ impl RunnerClient for SubcRunnerClient {
         let declared = self
             .child_capabilities()
             .run_cancel(
-                &child.session.runner,
+                &declarer(&child.session),
                 epoch,
                 self.child_call(child, "role.describe", &json!({})),
             )
@@ -1670,7 +1671,7 @@ impl RunnerClient for SubcRunnerClient {
         if !self
             .child_capabilities()
             .retract(
-                &child.session.runner,
+                &declarer(&child.session),
                 epoch,
                 self.child_call(child, "role.describe", &json!({})),
             )

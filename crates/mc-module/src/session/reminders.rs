@@ -364,6 +364,12 @@ fn receipt_is_final(reply: &SendReply) -> bool {
     })
 }
 
+/// Whether this answer ends the wait for a reminder.
+#[cfg(test)]
+pub(crate) fn settles_a_reminder(reply: &SendReply) -> bool {
+    matches!(reply_resolution(reply), Resolution::Final)
+}
+
 enum Resolution {
     Final,
     Unread,
