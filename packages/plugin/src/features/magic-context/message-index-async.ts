@@ -543,7 +543,13 @@ async function reconcileSessionIndex(
                     if (worker) heapHolder.activeReconcilerBuffers.delete(sessionId);
                 }
                 const nextCursor = getMessageIndexReconciliationStartOrdinal(db, sessionId);
-                if (nextCursor <= cursor) break;
+                if (nextCursor <= cursor) {
+                    if (getUndoneIndexBoundary(db, sessionId) === null) break;
+                    // The page was refused because another process recorded an undo
+                    // while it was read. Remove those rows and go on behind them.
+                    await yieldToEventLoop();
+                    continue;
+                }
                 retryDelay = 25;
                 staleAttempts = 0;
                 cursor = nextCursor;
