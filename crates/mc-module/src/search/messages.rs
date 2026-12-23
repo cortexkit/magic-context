@@ -68,7 +68,7 @@ fn role_name(entry: &Entry) -> &str {
 }
 
 /// What `entry` adds to the index, or empty.
-fn content_of(entry: &Entry) -> String {
+pub(crate) fn content_of(entry: &Entry) -> String {
     let mut frames = crate::neutral::verified_host_frames(entry).peekable();
     if frames.peek().is_some() {
         let ordinary_user =

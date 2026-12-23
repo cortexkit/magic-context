@@ -1,0 +1,483 @@
+{
+  "entries": [
+    {
+      "digest": "31db7838d6056b76c9a0667bc4458c7d8b1e6d940af7b300b8797c782cfd7ffe",
+      "mid": "msg_00000000",
+      "ordinal": 1,
+      "parts": [
+        {
+          "digest": "d4b7de6b0b85ea8182739893f6ea78a8d2ecc2ea4047e1e7d760a90ece2e5a21",
+          "id": "0",
+          "kind": "text",
+          "tag": 1,
+          "text": "A fixture question",
+          "tokens": {
+            "count": 9
+          }
+        },
+        {
+          "digest": "62181f7d9ea5bbe8f42fc81dbb585204236e386883d6162a0583e657101f6f6f",
+          "height": 1,
+          "id": "1",
+          "kind": "file",
+          "mime": "image/png",
+          "name": "fixture.png",
+          "size": 69,
+          "transport": "reference",
+          "width": 1
+        }
+      ],
+      "role": "user",
+      "written_at": 1000
+    },
+    {
+      "digest": "dd7eba50dd4480a8a967bc52664b6d36862bf0cbe813d929a6b8e20dc683fe31",
+      "mid": "msg_00000001",
+      "ordinal": 2,
+      "parts": [
+        {
+          "digest": "c2cf06ed6363b4093f9423785151a0a34441232b29c666ae955a078e0abea2fb",
+          "id": "0",
+          "kind": "reasoning",
+          "text": "Checking",
+          "text_bytes": 8
+        },
+        {
+          "digest": "6a4b3b8097831a67342bec213d0366bacdb1f7e2c5372dba24692a7b7ddc2660",
+          "id": "1",
+          "kind": "text",
+          "tag": 2,
+          "text": "## Fixture reply\n\nThe sample **check** passed.",
+          "tokens": {
+            "count": 22
+          }
+        },
+        {
+          "call_id": "call_1",
+          "delivered": [
+            {
+              "sender": "fixture-module",
+              "text": "A riding notice",
+              "text_bytes": 15,
+              "tokens": {
+                "count": 5
+              }
+            }
+          ],
+          "digest": "c2cab9582e3fce9119f12206224092af77bf61cb1491dcbf9ac1be2c81b1db31",
+          "id": "2",
+          "input": {
+            "sample": true
+          },
+          "kind": "tool",
+          "name": "echo",
+          "output": "fixture output",
+          "output_bytes": 14,
+          "status": "completed",
+          "tag": 3,
+          "tokens": {
+            "input": 9,
+            "output": 13
+          }
+        }
+      ],
+      "reasoning_tokens": {
+        "count": 269,
+        "measured": false
+      },
+      "role": "assistant",
+      "usage": {
+        "cache_read_tokens": 120000,
+        "cache_write_tokens": 1000,
+        "output_tokens": 300,
+        "prompt_tokens": 123000
+      },
+      "written_at": 1001
+    },
+    {
+      "digest": "7959fc5688308acf6cb7889e99da2e7bd5c62c7e1625a626e30bb79a7491665a",
+      "mid": "msg_00000002",
+      "ordinal": 3,
+      "parts": [
+        {
+          "digest": "c2cf06ed6363b4093f9423785151a0a34441232b29c666ae955a078e0abea2fb",
+          "id": "0",
+          "kind": "reasoning",
+          "text": "Checking",
+          "text_bytes": 8
+        },
+        {
+          "digest": "6a4b3b8097831a67342bec213d0366bacdb1f7e2c5372dba24692a7b7ddc2660",
+          "id": "1",
+          "kind": "text",
+          "tag": 4,
+          "text": "## Fixture reply\n\nThe sample **check** passed.",
+          "tokens": {
+            "count": 22
+          }
+        },
+        {
+          "call_id": "call_2",
+          "digest": "26ddaba61ac301eaf73fec064156bba975a07152b79520ae646cbc09876042b8",
+          "id": "2",
+          "input": {
+            "sample": true
+          },
+          "kind": "tool",
+          "name": "structured",
+          "output": "{\"ok\":true}",
+          "output_bytes": 11,
+          "status": "completed",
+          "tag": 5,
+          "tokens": {
+            "input": 9,
+            "output": 11
+          }
+        }
+      ],
+      "reasoning_tokens": {
+        "count": 269,
+        "measured": false
+      },
+      "role": "assistant",
+      "usage": {
+        "cache_read_tokens": 120000,
+        "cache_write_tokens": 1000,
+        "output_tokens": 300,
+        "prompt_tokens": 123000
+      },
+      "written_at": 1002
+    },
+    {
+      "digest": "a04ee06cc3ac5e3cc14e17c786e5a9713f809f5962ea69b0326528ef377d0b30",
+      "mid": "msg_00000003",
+      "ordinal": 4,
+      "parts": [
+        {
+          "digest": "c2cf06ed6363b4093f9423785151a0a34441232b29c666ae955a078e0abea2fb",
+          "id": "0",
+          "kind": "reasoning",
+          "text": "Checking",
+          "text_bytes": 8
+        },
+        {
+          "digest": "6a4b3b8097831a67342bec213d0366bacdb1f7e2c5372dba24692a7b7ddc2660",
+          "id": "1",
+          "kind": "text",
+          "tag": 6,
+          "text": "## Fixture reply\n\nThe sample **check** passed.",
+          "tokens": {
+            "count": 22
+          }
+        },
+        {
+          "attachments": [
+            {
+              "height": 1,
+              "id": "1",
+              "kind": "file",
+              "mime": "image/png",
+              "size": 69,
+              "transport": "reference",
+              "width": 1
+            }
+          ],
+          "call_id": "call_3",
+          "digest": "8b0db67e2bf207c603740e804ababb3cf3100dd0b0987dd6008e01c98756f93e",
+          "id": "2",
+          "input": {
+            "sample": true
+          },
+          "kind": "tool",
+          "name": "photo",
+          "output": "fixture photo",
+          "output_bytes": 13,
+          "status": "completed",
+          "tag": 7
+        }
+      ],
+      "reasoning_tokens": {
+        "count": 269,
+        "measured": false
+      },
+      "role": "assistant",
+      "usage": {
+        "cache_read_tokens": 120000,
+        "cache_write_tokens": 1000,
+        "output_tokens": 300,
+        "prompt_tokens": 123000
+      },
+      "written_at": 1003
+    },
+    {
+      "digest": "70f767df26216e1909fc29c09aad7feeaa10bad1b16baa180d846e01de651c83",
+      "mid": "msg_00000005",
+      "ordinal": 5,
+      "parts": [
+        {
+          "digest": "c2cf06ed6363b4093f9423785151a0a34441232b29c666ae955a078e0abea2fb",
+          "id": "0",
+          "kind": "reasoning",
+          "text": "Checking",
+          "text_bytes": 8
+        },
+        {
+          "digest": "6a4b3b8097831a67342bec213d0366bacdb1f7e2c5372dba24692a7b7ddc2660",
+          "id": "1",
+          "kind": "text",
+          "tag": 8,
+          "text": "## Fixture reply\n\nThe sample **check** passed.",
+          "tokens": {
+            "count": 22
+          }
+        },
+        {
+          "call_id": "call_5",
+          "digest": "058fb4fa47afcec2d4e2ac80fc5f0d4b479ddfb38faac3092eb4853924a678e2",
+          "id": "2",
+          "input": {
+            "sample": true
+          },
+          "kind": "tool",
+          "name": "failed",
+          "output": "fixture failed",
+          "output_bytes": 14,
+          "status": "error",
+          "tag": 9,
+          "tokens": {
+            "input": 9,
+            "output": 9
+          }
+        }
+      ],
+      "reasoning_tokens": {
+        "count": 269,
+        "measured": false
+      },
+      "role": "assistant",
+      "usage": {
+        "cache_read_tokens": 120000,
+        "cache_write_tokens": 1000,
+        "output_tokens": 300,
+        "prompt_tokens": 123000
+      },
+      "written_at": 1005
+    },
+    {
+      "digest": "f4449b15dba6299472503f4ca41e179374d4977c512ce863c320cf5430c9354d",
+      "mid": "msg_00000006",
+      "ordinal": 6,
+      "parts": [
+        {
+          "digest": "c2cf06ed6363b4093f9423785151a0a34441232b29c666ae955a078e0abea2fb",
+          "id": "0",
+          "kind": "reasoning",
+          "text": "Checking",
+          "text_bytes": 8
+        },
+        {
+          "digest": "6a4b3b8097831a67342bec213d0366bacdb1f7e2c5372dba24692a7b7ddc2660",
+          "id": "1",
+          "kind": "text",
+          "tag": 10,
+          "text": "## Fixture reply\n\nThe sample **check** passed.",
+          "tokens": {
+            "count": 22
+          }
+        },
+        {
+          "call_id": "call_6",
+          "digest": "a783fadbe1496b8670d6d0be233245356b839f592b47c4cb0c586852b0dea0d7",
+          "id": "2",
+          "input": {
+            "sample": true
+          },
+          "kind": "tool",
+          "name": "denied",
+          "output": "fixture denied",
+          "output_bytes": 14,
+          "status": "error",
+          "tag": 11,
+          "tokens": {
+            "input": 9,
+            "output": 9
+          }
+        }
+      ],
+      "reasoning_tokens": {
+        "count": 269,
+        "measured": false
+      },
+      "role": "assistant",
+      "usage": {
+        "cache_read_tokens": 120000,
+        "cache_write_tokens": 1000,
+        "output_tokens": 300,
+        "prompt_tokens": 123000
+      },
+      "written_at": 1006
+    },
+    {
+      "digest": "f0ed4f4e7ab99ae13f9fd960ffbf853f7cf0e3179046b028c096b0166a165c43",
+      "mid": "msg_00000007",
+      "ordinal": 7,
+      "parts": [
+        {
+          "digest": "c2cf06ed6363b4093f9423785151a0a34441232b29c666ae955a078e0abea2fb",
+          "id": "0",
+          "kind": "reasoning",
+          "text": "Checking",
+          "text_bytes": 8
+        },
+        {
+          "digest": "6a4b3b8097831a67342bec213d0366bacdb1f7e2c5372dba24692a7b7ddc2660",
+          "id": "1",
+          "kind": "text",
+          "tag": 12,
+          "text": "## Fixture reply\n\nThe sample **check** passed.",
+          "tokens": {
+            "count": 22
+          }
+        },
+        {
+          "call_id": "call_7",
+          "digest": "b115a7e966ab2223fea461035dfda7a8f6221677353838139b5da20ef15378d9",
+          "id": "2",
+          "input": {
+            "sample": true
+          },
+          "kind": "tool",
+          "name": "say",
+          "output": "fixture reply shown",
+          "output_bytes": 19,
+          "status": "completed",
+          "tag": 13,
+          "tokens": {
+            "input": 8,
+            "output": 11
+          }
+        }
+      ],
+      "reasoning_tokens": {
+        "count": 270,
+        "measured": false
+      },
+      "role": "assistant",
+      "usage": {
+        "cache_read_tokens": 120000,
+        "cache_write_tokens": 1000,
+        "output_tokens": 300,
+        "prompt_tokens": 123000
+      },
+      "written_at": 1007
+    },
+    {
+      "digest": "7418638845b34eb86d921fa302ac3bda44a1d9e196eca3ea3a5f2c592cc4e11b",
+      "mid": "msg_00000008",
+      "ordinal": 8,
+      "parts": [
+        {
+          "digest": "c2cf06ed6363b4093f9423785151a0a34441232b29c666ae955a078e0abea2fb",
+          "id": "0",
+          "kind": "reasoning",
+          "text": "Checking",
+          "text_bytes": 8
+        },
+        {
+          "digest": "6a4b3b8097831a67342bec213d0366bacdb1f7e2c5372dba24692a7b7ddc2660",
+          "id": "1",
+          "kind": "text",
+          "tag": 14,
+          "text": "## Fixture reply\n\nThe sample **check** passed.",
+          "tokens": {
+            "count": 22
+          }
+        },
+        {
+          "call_id": "call_8",
+          "digest": "f487de50fe24d1d34b69aa678330973f3986d4ca9fc3990daadec90736688b18",
+          "id": "2",
+          "input": {
+            "sample": true
+          },
+          "kind": "tool",
+          "name": "unanswered",
+          "status": "error",
+          "tag": 15
+        }
+      ],
+      "reasoning_tokens": {
+        "count": 267,
+        "measured": false
+      },
+      "role": "assistant",
+      "usage": {
+        "cache_read_tokens": 120000,
+        "cache_write_tokens": 1000,
+        "output_tokens": 300,
+        "prompt_tokens": 123000
+      },
+      "written_at": 1008
+    },
+    {
+      "digest": "f89f10fdf441d192c73dc95ca419cc9c0c905d36204bf5968d33d2971dcea44f",
+      "mid": "msg_00000009",
+      "ordinal": 9,
+      "parts": [
+        {
+          "call_id": "fixture-search",
+          "digest": "568c1ec70477da3074633c374a95c5a1784ae2153f18df174c36cc9dfc578ac1",
+          "id": "0",
+          "input": {
+            "query": "fixture example"
+          },
+          "kind": "tool",
+          "name": "web_search",
+          "output": "fixture result",
+          "output_bytes": 14,
+          "provider_executed": true,
+          "status": "completed",
+          "tokens": {
+            "input": 14,
+            "output": 4
+          }
+        }
+      ],
+      "role": "assistant",
+      "written_at": 1200
+    },
+    {
+      "digest": "0f126983badf46deb98400efd5afde1ef6a2eaa42f2087a526610be331bda5c2",
+      "mid": "fixture-notice",
+      "notice": {
+        "keep": true,
+        "sender": "fixture-module"
+      },
+      "ordinal": 10,
+      "parts": [
+        {
+          "digest": "a578a461fb70ee753f5a5642165fd2e9e5500e9d843fb239cbea33f931cfadd5",
+          "id": "0",
+          "kind": "text",
+          "tag": 16,
+          "text": "A notice from another module",
+          "tokens": {
+            "count": 10
+          }
+        }
+      ],
+      "role": "user",
+      "written_at": 1202
+    }
+  ],
+  "head": {
+    "newest": {
+      "digest": "3e332e57b2b0e55287b7a0e59ab6e6846cba41649b039bbfe6dd532258a67c73",
+      "mid": "fixture-last",
+      "ordinal": 11
+    }
+  },
+  "next_after": 10,
+  "token_family": "claude-v5/1",
+  "token_family_exact": true
+}

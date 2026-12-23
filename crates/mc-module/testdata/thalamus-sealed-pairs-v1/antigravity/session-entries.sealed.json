@@ -1,0 +1,214 @@
+{
+  "entries": [
+    {
+      "digest": "ea2e882fa11ae3f82594f102312b655f688cd210ce4f8c066a02b2965a56f61d",
+      "mid": "step-0",
+      "ordinal": 1,
+      "parts": [
+        {
+          "digest": "d4b7de6b0b85ea8182739893f6ea78a8d2ecc2ea4047e1e7d760a90ece2e5a21",
+          "id": "0",
+          "kind": "text",
+          "tag": 1,
+          "text": "A fixture question",
+          "tokens": {
+            "count": 9
+          }
+        },
+        {
+          "digest": "bafca4f859549f291b0af93d76f2743f1629e5d225238f9f16e9129bcd230d62",
+          "height": 1,
+          "id": "1",
+          "kind": "file",
+          "mime": "image/png",
+          "size": 69,
+          "transport": "reference",
+          "width": 1
+        }
+      ],
+      "role": "user",
+      "written_at": 500
+    },
+    {
+      "digest": "a000e5725e9e527f43ac5ccc3ed53ea62269f4e7752bc88204f030121e687084",
+      "mid": "step-1",
+      "ordinal": 2,
+      "parts": [
+        {
+          "digest": "c2cf06ed6363b4093f9423785151a0a34441232b29c666ae955a078e0abea2fb",
+          "id": "0",
+          "kind": "reasoning",
+          "text": "Checking",
+          "text_bytes": 8
+        },
+        {
+          "call_id": "ok",
+          "digest": "4bae42fbe5c4e1e3d9a791316fb5d96e4945820a17ce08133d4f48719882673e",
+          "id": "1",
+          "input": {
+            "test": true
+          },
+          "kind": "tool",
+          "name": "mcp_thalamus_echo",
+          "output": "fixture output",
+          "output_bytes": 14,
+          "status": "completed",
+          "tag": 2,
+          "tokens": {
+            "input": 17,
+            "output": 8
+          }
+        },
+        {
+          "call_id": "json",
+          "digest": "51524e4edc08e3995b34304fa3d26c5ca2872586c9d3023b30b1b79d37f54ccf",
+          "id": "2",
+          "input": {
+            "test": true
+          },
+          "kind": "tool",
+          "name": "mcp_thalamus_echo",
+          "output": "{\"ok\":true}",
+          "output_bytes": 11,
+          "status": "completed",
+          "tag": 3,
+          "tokens": {
+            "input": 17,
+            "output": 11
+          }
+        },
+        {
+          "call_id": "denied",
+          "digest": "523d64701bdc6bd944878494c7f28d9331f2015e7eb0252a1d2307234266d6b8",
+          "id": "3",
+          "input": {
+            "test": true
+          },
+          "kind": "tool",
+          "name": "mcp_thalamus_echo",
+          "output": "fixture denied",
+          "output_bytes": 14,
+          "status": "error",
+          "tag": 4,
+          "tokens": {
+            "input": 17,
+            "output": 9
+          }
+        }
+      ],
+      "role": "assistant",
+      "written_at": 501
+    },
+    {
+      "digest": "4da7716e04117af964049e583e4fa86ae872c38bfb148feca1d39a2b5180a363",
+      "mid": "step-2",
+      "ordinal": 3,
+      "parts": [],
+      "role": "user",
+      "written_at": 502
+    },
+    {
+      "digest": "4da7716e04117af964049e583e4fa86ae872c38bfb148feca1d39a2b5180a363",
+      "mid": "step-3",
+      "ordinal": 4,
+      "parts": [],
+      "role": "user",
+      "written_at": 503
+    },
+    {
+      "digest": "4da7716e04117af964049e583e4fa86ae872c38bfb148feca1d39a2b5180a363",
+      "mid": "step-4",
+      "ordinal": 5,
+      "parts": [],
+      "role": "user",
+      "written_at": 504
+    },
+    {
+      "digest": "f1dde96229c50f76647c00ac5d4cc15eafec254ba5276aef0f2f49afec9079bc",
+      "mid": "step-5",
+      "ordinal": 6,
+      "parts": [
+        {
+          "digest": "b620b8b59dd0aafebe1a53d3564993556d0d7726895963f73326d6edbe6188c3",
+          "id": "0",
+          "kind": "text",
+          "text": "fixture summary",
+          "tokens": {
+            "count": 5
+          }
+        }
+      ],
+      "role": "system",
+      "written_at": 505
+    },
+    {
+      "digest": "0f67cb972c3ca262a449e96fe71d96f07a3a12db1a7c771054de9486e6dd8f84",
+      "mid": "step-6",
+      "ordinal": 7,
+      "parts": [
+        {
+          "digest": "002d21b9a181012078f8eed24400e8ee06a20de5d858022bad7e2f2d64546c44",
+          "id": "0",
+          "kind": "text",
+          "tag": 5,
+          "text": "fixture follow-up",
+          "tokens": {
+            "count": 11
+          }
+        }
+      ],
+      "role": "user",
+      "written_at": 506
+    },
+    {
+      "digest": "371ee5712d6059223ddf1d90952c0379fa68ea55d7562f8b53af3ef0be1d2f68",
+      "mid": "step-7",
+      "ordinal": 8,
+      "parts": [
+        {
+          "call_id": "unanswered",
+          "digest": "e2523f3db76ad3159982e3b6c3b60cdc04ed1ac1ebb49ebc2a7eedc51653a1f8",
+          "id": "0",
+          "input": {
+            "test": true
+          },
+          "kind": "tool",
+          "name": "mcp_thalamus_echo",
+          "status": "error",
+          "tag": 6
+        }
+      ],
+      "role": "assistant",
+      "written_at": 507
+    },
+    {
+      "digest": "bc27f230e3c952417d6dd7aa6369d2d43deaeeea33bf36bfb6f8f800f26a82c3",
+      "mid": "step-8",
+      "ordinal": 9,
+      "parts": [
+        {
+          "digest": "a578a461fb70ee753f5a5642165fd2e9e5500e9d843fb239cbea33f931cfadd5",
+          "id": "0",
+          "kind": "text",
+          "tag": 7,
+          "text": "A notice from another module",
+          "tokens": {
+            "count": 10
+          }
+        }
+      ],
+      "role": "user",
+      "written_at": 1202
+    }
+  ],
+  "head": {
+    "newest": {
+      "digest": "df410ec6fd81db46bf9054506256ccb43ca6d2d0150d377d272f12729b315b20",
+      "mid": "step-9",
+      "ordinal": 10
+    }
+  },
+  "next_after": 9,
+  "token_family": "claude-v5/1",
+  "token_family_exact": true
+}
