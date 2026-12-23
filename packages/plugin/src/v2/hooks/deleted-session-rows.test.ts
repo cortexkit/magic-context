@@ -128,6 +128,25 @@ test("a deleted chat that is created again is managed again and keeps its rows",
     }
 });
 
+test("a failed clean-up is not retried on a chat that came back", async () => {
+    const f = await chat(116406);
+    try {
+        await f.pass();
+        f.db.exec(
+            "CREATE TRIGGER keep_rows BEFORE DELETE ON session_meta BEGIN SELECT RAISE(ABORT, 'injected clean-up failure'); END",
+        );
+        await f.send("session.deleted");
+        expect(stored(f)).toMatchObject({ pending_session_cleanup: 1 });
+        f.db.exec("DROP TRIGGER keep_rows");
+        await f.send("session.created");
+        writeNote(f);
+        expect(retryPendingSessionCleanups(f.db)).toMatchObject({ attempted: 0 });
+        expect(stored(f)).toMatchObject({ notes: 1, session_meta: 1 });
+    } finally {
+        await f.cleanup();
+    }
+});
+
 test("a request from before the deletion keeps the rows of the chat that came back", async () => {
     const f = await chat(116404);
     try {

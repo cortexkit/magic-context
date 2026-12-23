@@ -326,6 +326,19 @@ export function markSessionCleanupPending(
     return row.harness.endsWith(":rust");
 }
 
+/**
+ * The host created this session again after deleting it. A clean-up that failed
+ * and still waits for its retry would delete the rows of a living chat.
+ */
+export function withdrawSessionCleanup(db: Database, sessionId: string): void {
+    // Most created sessions have no such row; looking first avoids the write lock.
+    const waiting = db
+        .prepare("SELECT 1 FROM pending_session_cleanup WHERE session_id = ?")
+        .get(sessionId);
+    if (waiting)
+        db.prepare("DELETE FROM pending_session_cleanup WHERE session_id = ?").run(sessionId);
+}
+
 export function retryPendingSessionCleanups(
     db: Database,
     limit = 200,

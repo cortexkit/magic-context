@@ -63,7 +63,11 @@ import {
     loadPersistedUsage,
     recordOverflowDetected,
 } from "../../features/magic-context/storage-meta-persisted";
-import { clearSession, readSessionMeta } from "../../features/magic-context/storage-meta-session";
+import {
+    clearSession,
+    readSessionMeta,
+    withdrawSessionCleanup,
+} from "../../features/magic-context/storage-meta-session";
 import { clearCachedM0 } from "../../features/magic-context/storage-meta-shared";
 import { rebaseSessionCoordinatesAsync } from "../../features/magic-context/store-generation-rebase";
 import { createTagger } from "../../features/magic-context/tagger";
@@ -2750,6 +2754,15 @@ async function setupContext(
                             // An import, or a create call with a known id, brings a
                             // deleted chat back. It is an ordinary chat again.
                             deletedSessions.delete(sessionID);
+                            try {
+                                if (db) withdrawSessionCleanup(db, sessionID);
+                            } catch (error) {
+                                sessionLog(
+                                    sessionID,
+                                    "v2 withdrawing the clean-up of a chat that came back failed:",
+                                    error,
+                                );
+                            }
                             continue;
                         }
                         observeSyntheticAdmissionEvent(context, event);
