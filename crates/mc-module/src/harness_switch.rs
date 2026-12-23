@@ -898,7 +898,22 @@ async fn read_list<C>(module: &Module<C>, params: &MoveParams) -> Result<MoveLis
 where
     C: RunnerClient + Router + Send + Sync + 'static,
 {
-    let bytes = list::read(module.runner_client(), &params.list_chat(), &params.list).await?;
+    let runner = module.runner_client();
+    let chat = params.list_chat();
+    let bytes = match list::read(runner, &chat, &params.list).await {
+        // A runner can refuse a chat that has not started yet, and at this
+        // point the new chat never has. When the same runner holds the old
+        // chat too, that chat's route serves the same list. The list's
+        // length and checksum are checked on either route.
+        Err(refusal)
+            if refusal.code == list::LIST_FORBIDDEN
+                && params.list.served_by == ServedBy::Destination
+                && params.source.runner == params.destination.runner =>
+        {
+            list::read(runner, &params.source.session_ref(), &params.list).await?
+        }
+        read => read?,
+    };
     list::parse(&bytes, &params.source, &params.destination)
 }
 
