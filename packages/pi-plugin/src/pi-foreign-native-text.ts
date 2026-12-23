@@ -1,10 +1,16 @@
 import { piOmpMentionedMedia } from "./pi-dispatch-agent-history";
 import {
+	PI_OMP_STEERING_TEMPLATE,
+	piOmpRenderNotice,
+	piOmpSkillRow,
+} from "./pi-dispatch-omp-user";
+import {
 	piForeignKnownContentKind,
 	piForeignServerToolBlock,
 	piForeignServerToolStrings,
 } from "./pi-foreign-omp-kinds";
 import { piOmpOutputNotice } from "./pi-foreign-output-notice";
+import { piPlainRichTextRendering } from "./rich-text-parts-pi";
 
 const record = (value: unknown): Record<string, unknown> | undefined =>
 	value && typeof value === "object" && !Array.isArray(value)
@@ -247,6 +253,31 @@ export function piOmpRenderedContent(value: unknown): unknown {
 					},
 					...content.filter((value) => record(value)?.type === "image"),
 				];
+			}
+			{
+				const skill = piOmpSkillRow(message);
+				// A list with an attachment has no exact text here; the request check
+				// reads such a row by the list's own strings instead.
+				const text = skill && piPlainRichTextRendering(skill.richText);
+				if (skill && text !== undefined)
+					return [
+						{
+							type: "text",
+							text:
+								skill.steering && text
+									? piOmpRenderNotice(
+											PI_OMP_STEERING_TEMPLATE,
+											"{{message}}",
+											text,
+										)
+									: text,
+						},
+						...(Array.isArray(message.content)
+							? message.content.filter(
+									(value) => record(value)?.type === "image",
+								)
+							: []),
+					];
 			}
 	}
 	return message.content;

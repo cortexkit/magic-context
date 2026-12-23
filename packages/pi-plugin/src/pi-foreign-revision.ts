@@ -80,6 +80,8 @@ function contentValues(content: unknown, out: unknown[]): void {
 				out.push(block.data);
 				break;
 			case "image":
+			case "audio":
+			case "video":
 				jsonValues(block, out);
 				break;
 			case "anthropicServerTool":

@@ -426,8 +426,10 @@ describe("an extension's own API on Gemini 4", () => {
 			messages,
 			foldModel("openai-completions", {}, { foldUserAfterToolResult: false }),
 		);
-		expect(rowsOf(folded)).toHaveLength(4);
-		expect(rowsOf(separate)).toHaveLength(6);
+		const roles = (body: Body) =>
+			rowsOf(body).flatMap(({ role }) => (role === "system" ? [] : [role]));
+		expect(roles(folded)).toEqual(["user", "assistant", "tool"]);
+		expect(roles(separate)).toEqual([...roles(folded), "user", "user"]);
 		expect(difference(folded, messages, model)).toBeUndefined();
 		expect(difference(separate, messages, model)).toBeUndefined();
 		const half = await host.send(

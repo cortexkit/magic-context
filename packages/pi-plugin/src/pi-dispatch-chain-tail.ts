@@ -300,7 +300,14 @@ export function piEncodeChainTail(
 						? piOmpUserCustomRow(message, ompHostVersion)
 						: undefined;
 				if (!row) return undefined;
-				message = row;
+				// The host sends a custom message's text as a block, blank or not.
+				message = {
+					...row,
+					content:
+						typeof row.content === "string"
+							? [{ type: "text", text: row.content }]
+							: row.content,
+				};
 			} else {
 				// Do not guess rows for image-bearing messages that expand to more
 				// than one provider item.
@@ -320,6 +327,10 @@ export function piEncodeChainTail(
 				};
 			}
 		}
+		// Any other message, such as a shell command, has a text only the host
+		// knows, so it may not reach the folding below either.
+		if (!["user", "developer", "toolResult"].includes(String(message.role)))
+			return undefined;
 		rows.push(message);
 	}
 	const items: unknown[] = [...replayed.items];
@@ -332,8 +343,7 @@ export function piEncodeChainTail(
 	for (const value of history) {
 		const message = object(value);
 		if (!message) return undefined;
-		const user = message.role === "user" || message.role === "developer";
-		if (!user && message.role !== "toolResult") return undefined;
+		const user = message.role !== "toolResult";
 		const content =
 			typeof message.content === "string" && user
 				? [{ type: "text", text: message.content }]

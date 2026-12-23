@@ -15,6 +15,10 @@ export const PI_FOREIGN_COMPAT_CONTENT_KINDS = [
 	"output_text",
 	"tool_use",
 	"tool_result",
+	// Oh My Pi 19.6.0 and later, in user messages, mentioned files and tool
+	// results. They hold no conversation text.
+	"audio",
+	"video",
 ] as const;
 export const PI_FOREIGN_SERVER_TOOL_KINDS = [
 	"server_tool_use",

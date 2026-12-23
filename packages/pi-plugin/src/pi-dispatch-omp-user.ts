@@ -216,6 +216,30 @@ export function piOmpSkillContent(
 }
 
 /**
+ * The text Oh My Pi gives the row of a user-invoked skill prompt that it wraps
+ * in the interjection notice or builds from rich text (from 19.4.2; see
+ * piOmpSkillContent), as a list with its steering flag. Undefined for a skill
+ * prompt that is sent as it is and for any other message.
+ */
+export function piOmpSkillRow(
+	message: Record<string, unknown>,
+	ompHostVersion?: string,
+): { richText: readonly unknown[]; steering: boolean } | undefined {
+	if (
+		message.role !== "custom" ||
+		message.customType !== "skill-prompt" ||
+		message.attribution !== "user" ||
+		ompVersionBefore(ompHostVersion, [19, 4, 2])
+	)
+		return undefined;
+	const steering = !!object(message.details)?.steering;
+	const rich = piOmpSkillRichText(message, ompHostVersion);
+	return rich || steering
+		? { richText: rich ?? [textOf(message.content)], steering }
+		: undefined;
+}
+
+/**
  * The user row Oh My Pi sends for a user-attributed custom message, for the
  * kinds whose exact bytes are modelled; undefined for any other kind or shape.
  * pi-coding-agent session/messages.ts, convertToLlm case "custom" (19.4.3
