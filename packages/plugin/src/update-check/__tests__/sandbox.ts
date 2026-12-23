@@ -126,6 +126,8 @@ export function startRegistry(answer: Record<string, unknown> | (() => Response)
     const server = Bun.serve({
         port: 0,
         hostname: "127.0.0.1",
+        // Never close a connection first: a test must see who ends an unfinished answer.
+        idleTimeout: 0,
         fetch(request) {
             requests.push({
                 path: new URL(request.url).pathname,
