@@ -1888,6 +1888,8 @@ mod samples_v16_tests;
 mod samples_v17_tests;
 #[cfg(test)]
 mod samples_v18_tests;
+#[cfg(test)]
+mod samples_v41_tests;
 
 #[cfg(test)]
 mod cache_why_tests;

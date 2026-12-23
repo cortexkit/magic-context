@@ -1,0 +1,61 @@
+{
+  "name": "facts-page-by-session",
+  "request": {
+    "method": "facts.page",
+    "params": {
+      "project": "pj-sample",
+      "session": {
+        "harness": "opencode2",
+        "runner": "thalamus-harness",
+        "session": "s"
+      }
+    }
+  },
+  "response": {
+    "result": {
+      "as_of_ms": 1700000000000,
+      "facts": [
+        {
+          "attempts": 1,
+          "category": "CONSTRAINTS",
+          "content": "The runner retries a refused view once.",
+          "id": 1,
+          "reason": "cas_loss",
+          "session": {
+            "harness": "opencode2",
+            "runner": "thalamus-harness",
+            "session": "s"
+          },
+          "state": "retryable"
+        },
+        {
+          "attempts": 0,
+          "category": "NAMING",
+          "content": "Views are numbered per session.",
+          "id": 2,
+          "session": {
+            "harness": "opencode2",
+            "runner": "thalamus-harness",
+            "session": "s"
+          },
+          "state": "in_flight"
+        },
+        {
+          "attempts": 2,
+          "category": "ARCHITECTURE",
+          "content": "Moves freeze the session first.",
+          "id": 3,
+          "reason": "needs_review",
+          "session": {
+            "harness": "opencode2",
+            "runner": "thalamus-harness",
+            "session": "s"
+          },
+          "state": "decided_pending"
+        }
+      ],
+      "op": "facts.page",
+      "schema": 1
+    }
+  }
+}

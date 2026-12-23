@@ -1,0 +1,22 @@
+{
+  "name": "memories-fit-stale-cursor",
+  "request": {
+    "method": "memories.fit",
+    "params": {
+      "cursor": "mcc1.WyJtZW1vcmllcy5maXQiLCI5MGNmZWRhY2EyMjIzNGYzIixbMywiYjBlZGUwMTZjZDAxMjJkYWVlZDdhNjVlOGY4YTYxNGEzZTk0OTFkZGVjM2E2MmQ2MGQyZmUxODI3NjYwMDkyMyJdXQ",
+      "limit": 3,
+      "project": "pj-sample",
+      "session": {
+        "harness": "opencode2",
+        "runner": "thalamus-harness",
+        "session": "s"
+      }
+    }
+  },
+  "response": {
+    "error": {
+      "code": "bad_cursor",
+      "message": "The cursor is not one this read made with these filters."
+    }
+  }
+}

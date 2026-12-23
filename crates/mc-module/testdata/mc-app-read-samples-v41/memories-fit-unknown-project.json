@@ -1,0 +1,15 @@
+{
+  "name": "memories-fit-unknown-project",
+  "request": {
+    "method": "memories.fit",
+    "params": {
+      "project": "absent"
+    }
+  },
+  "response": {
+    "error": {
+      "code": "project_unknown",
+      "message": "No session of this project has been set up with Magic Context."
+    }
+  }
+}

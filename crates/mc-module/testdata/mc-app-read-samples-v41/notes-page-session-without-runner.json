@@ -1,0 +1,24 @@
+{
+  "name": "notes-page-session-without-runner",
+  "request": {
+    "method": "notes.page",
+    "params": {
+      "project": "pj-sample",
+      "session": {
+        "harness": "opencode2",
+        "session": "s"
+      },
+      "status": "active",
+      "type": "session"
+    }
+  },
+  "response": {
+    "error": {
+      "code": "invalid_params",
+      "detail": {
+        "field": "runner"
+      },
+      "message": "Invalid runner."
+    }
+  }
+}
