@@ -513,7 +513,7 @@ pub fn private_storage_permissions_enabled() -> bool {
 }
 
 /// The user config file, chosen the way the host chooses it (`configHome()` and
-/// `detectConfigFile` in the plugin): `XDG_CONFIG_HOME` counts only when it is an absolute
+/// `locateConfigFile` in the plugin): `XDG_CONFIG_HOME` counts only when it is an absolute
 /// path, otherwise `<home>/.config`; in that directory `magic-context.jsonc` wins and
 /// `magic-context.json` is read when only it exists. A relative or empty `XDG_CONFIG_HOME`
 /// would otherwise resolve against whatever directory the module happened to start in,
@@ -530,7 +530,7 @@ fn user_config_path_from(
 }
 
 /// `magic-context.jsonc` in `directory`, or `magic-context.json` when only that exists,
-/// matching the host's `detectConfigFile`. When neither exists the `.jsonc` path is
+/// matching the host's `locateConfigFile`. When neither exists the `.jsonc` path is
 /// returned, which reads as "no file".
 fn detect_config_file(directory: &Path) -> PathBuf {
     let jsonc = directory.join("magic-context.jsonc");
