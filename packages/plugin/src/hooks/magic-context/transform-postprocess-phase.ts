@@ -2054,6 +2054,8 @@ export interface PostTransformPhaseResult {
     /** Estimated nonnegative tokens removed by tag reductions first applied this pass. */
     droppedTokens: number;
     emergencyReclaimedTokens: number;
+    /** The emergency drop took every tool output it may take. */
+    emergencyDroppedAllTools: boolean;
     droppedCount: number;
     emergency: boolean;
     /** Permission to rebuild the prefix, distinct from whether any bytes changed. */
@@ -3722,6 +3724,7 @@ export async function runPostTransformPhase(
     let droppedTokens = 0;
     const droppedTokenReductions: DroppedTokenReduction[] = [];
     let emergencyReclaimedTokens = 0;
+    let emergencyDroppedAllTools = false;
     let emergency = false;
     let m0M1InjectedThisPass = false;
     let deliveredPrefix: InjectM0M1Result | undefined;
@@ -3942,7 +3945,7 @@ export async function runPostTransformPhase(
                                       projectedWire &&
                                       args.emergencyWall &&
                                       args.refusedInputTokens !== undefined
-                                          ? { ...args.emergencyWall, proven: true }
+                                          ? { ...args.emergencyWall, provenBy: "refusal" }
                                           : args.emergencyWall,
                               }
                             : undefined,
@@ -3975,6 +3978,7 @@ export async function runPostTransformPhase(
                     droppedInjections: cleanup.droppedInjections + ridingCleanup.droppedInjections,
                     emergencyDroppedTools: cleanup.emergencyDroppedTools,
                     emergencyReclaimedTokens: cleanup.emergencyReclaimedTokens,
+                    emergencyDroppedAllTools: cleanup.emergencyDroppedAllTools,
                     compressedTextTags:
                         cleanup.compressedTextTags + ridingCleanup.compressedTextTags,
                     mutatedTextTags: cleanup.mutatedTextTags + ridingCleanup.mutatedTextTags,
@@ -4006,6 +4010,7 @@ export async function runPostTransformPhase(
                 cleanup.mutatedTextTags;
             emergency ||= cleanup.emergencyDroppedTools > 0;
             emergencyReclaimedTokens += cleanup.emergencyReclaimedTokens;
+            emergencyDroppedAllTools ||= cleanup.emergencyDroppedAllTools;
             droppedTokenReductions.push(...cleanup.droppedTokenReductions);
             const t7 = performance.now();
             // Typed reasoning clearing is canonical-Anthropic-only. clearOldReasoning
@@ -6140,6 +6145,7 @@ export async function runPostTransformPhase(
         m0ToolSetHashNew: m0ComparisonDecision?.m0ToolSetHashNew ?? null,
         droppedTokens,
         emergencyReclaimedTokens,
+        emergencyDroppedAllTools,
         droppedCount,
         emergency,
         prefixMutationPermitted: isCacheBustingPass,

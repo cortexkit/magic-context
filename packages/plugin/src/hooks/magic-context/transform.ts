@@ -4235,7 +4235,7 @@ export function createTransform(deps: TransformDeps) {
             ...(refusedInputTokens === undefined ? {} : { refusedInputTokens, newestRefusedTag }),
             emergencyWall: {
                 usableWindowTokens: emergencyCeilingLimit,
-                proven: providerReadingAtWindow,
+                provenBy: providerReadingAtWindow ? "reading" : null,
             },
             projectEmergencyWire: output.projectEmergencyWire
                 ? (canEditWholePrefix) =>
@@ -5484,13 +5484,18 @@ export function createTransform(deps: TransformDeps) {
         afterCapture(sessionId, "pass permission report", () =>
             deps.onPassPermission?.(sessionId, postTransformResult.prefixMutationPermitted),
         );
+        // If the provider refuses this request too, is there anything left that
+        // would make the next one smaller? Older history to summarize was looked
+        // for after this pass's own summaries, so a pass that just used up the
+        // last of it leaves none either. A drop that took only some of the tool
+        // output may take more next time.
         const exhaustedOnRecovery =
             drainBudgetUsagePercentage !== undefined &&
             (compartmentPhase.recoveryChainExhausted ||
                 (compartmentPhase.recoveryHistoryExhausted &&
-                    !compartmentPhase.awaitedCompartmentRun &&
                     !compartmentPhase.compartmentInProgress &&
-                    postTransformResult.emergencyReclaimedTokens <= 0));
+                    (postTransformResult.emergencyReclaimedTokens <= 0 ||
+                        postTransformResult.emergencyDroppedAllTools)));
         noteServedRecoveryForOverflowHint(
             sessionId,
             exhaustedOnRecovery ? "history-exhausted" : undefined,

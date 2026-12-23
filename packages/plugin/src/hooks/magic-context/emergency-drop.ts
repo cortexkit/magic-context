@@ -46,6 +46,13 @@ export const EMERGENCY_REARM_MIN_TOKENS = 2000;
  */
 export const EMERGENCY_MIN_ACHIEVABLE_RECLAIM_TOKENS = EMERGENCY_REARM_MIN_TOKENS;
 
+/**
+ * The share of the usable window that work must free to justify a rewrite of
+ * the cached prefix nobody asked for. Shared by the execute pass's own rebuild
+ * and the drop at the window after an accepted reading.
+ */
+export const UNREQUESTED_REBUILD_MIN_WINDOW_SHARE = 0.02;
+
 export type Tier = 1 | 2 | 3;
 
 // Tier keys are matched against the normalized (lowercased, `mcp_`-stripped)
@@ -208,13 +215,15 @@ export interface EmergencyWall {
     /** The model's window minus the room kept for its reply. */
     usableWindowTokens: number;
     /**
-     * The provider itself showed the request is at the window: its own last
-     * reading on this model is at 95% or more, or it refused the previous
-     * request for its size. A local count or a percentage raised by a recovery
-     * flag proves nothing: either can be wrong, and the results it would drop
-     * are gone from the request for good. `refusedInputTokens` proves it too.
+     * How the provider itself showed the request is at the window. `reading`:
+     * its own last reading on this model is at 95% or more, for a request it
+     * accepted. `refusal`: it refused the previous request for its size, which
+     * `refusedInputTokens` proves too. Null when it showed neither. A local
+     * count or a percentage raised by a recovery flag proves nothing: either
+     * can be wrong, and the results it would drop are gone from the request
+     * for good.
      */
-    proven: boolean;
+    provenBy: "reading" | "refusal" | null;
 }
 
 export function planEmergencyDrop(
@@ -239,7 +248,7 @@ export function planEmergencyDrop(
         floorTags: input.floorTags.map((tag) =>
             tag.sinceReading ? { ...tag, sinceReading: false } : tag,
         ),
-        ...(input.wall ? { wall: { ...input.wall, proven: true } } : {}),
+        ...(input.wall ? { wall: { ...input.wall, provenBy: "refusal" } } : {}),
     });
     const alreadySelected = new Set(usual.tagNumbers);
     const extra = recovery.tagNumbers.filter((tag) => !alreadySelected.has(tag));
@@ -392,9 +401,10 @@ function planFromReading(input: EmergencyDropInput): EmergencyDropPlan {
     // would make fit (planWallDrop).
     if (fixedFloor > ceilingTokens) {
         const outOfReach = `fixed floor ≈${Math.round(fixedFloor)} already exceeds ceiling ${Math.round(ceilingTokens)}: tool drops cannot reach the target${servedNote}`;
-        if (!input.wall?.proven || !absoluteEmergency) return noop(outOfReach);
+        if (!input.wall?.provenBy || !absoluteEmergency) return noop(outOfReach);
         return planWallDrop(input, {
             usableWindowTokens: input.wall.usableWindowTokens,
+            refused: input.wall.provenBy === "refusal",
             servedTokens: servedInputTokens,
             outOfReach,
         });
@@ -517,9 +527,15 @@ function planFromReading(input: EmergencyDropInput): EmergencyDropPlan {
  */
 function planWallDrop(
     input: EmergencyDropInput,
-    request: { usableWindowTokens: number; servedTokens: number; outOfReach: string },
+    request: {
+        usableWindowTokens: number;
+        /** The provider refused the previous request, not only read it at 95%. */
+        refused: boolean;
+        servedTokens: number;
+        outOfReach: string;
+    },
 ): EmergencyDropPlan {
-    const { usableWindowTokens, outOfReach } = request;
+    const { usableWindowTokens, refused, outOfReach } = request;
     const skip = (why: string): EmergencyDropPlan => ({
         shouldDrop: false,
         tagNumbers: [],
@@ -552,16 +568,22 @@ function planWallDrop(
     const numbers = `reclaim≈${Math.round(reclaimed)}, request≈${afterDrop} after the drop, usable window ${Math.round(usableWindowTokens)}`;
     if (!(afterDrop < usableWindowTokens))
         return skip(`dropping all ${candidates.length} tags would not make it fit (${numbers})`);
-    // A request that already fits is not worth a cache rewrite for a handful of
-    // tokens (see EMERGENCY_MIN_ACHIEVABLE_RECLAIM_TOKENS). One that does not
-    // fit needs the drop, however small.
-    if (
-        !input.passAlreadyPriced &&
-        servedTokens < usableWindowTokens &&
-        reclaimed < EMERGENCY_MIN_ACHIEVABLE_RECLAIM_TOKENS
-    )
+    // After a refusal, a request still over the window needs the drop, however
+    // small. After a reading, the provider has just accepted a request of this
+    // size, so a drop must free enough to matter, even on a pass that rewrites
+    // the prefix anyway: otherwise the session loses a tool result (an image,
+    // say) for a few tokens and is back at the window on its next step.
+    const minimum = refused
+        ? !input.passAlreadyPriced && servedTokens < usableWindowTokens
+            ? EMERGENCY_MIN_ACHIEVABLE_RECLAIM_TOKENS
+            : 0
+        : Math.max(
+              EMERGENCY_MIN_ACHIEVABLE_RECLAIM_TOKENS,
+              usableWindowTokens * UNREQUESTED_REBUILD_MIN_WINDOW_SHARE,
+          );
+    if (reclaimed < minimum)
         return skip(
-            `achievable reclaim below minimum (${candidates.length} tags, reclaim≈${Math.round(reclaimed)} < ${EMERGENCY_MIN_ACHIEVABLE_RECLAIM_TOKENS})`,
+            `achievable reclaim below minimum (${candidates.length} tags, reclaim≈${Math.round(reclaimed)} < ${Math.round(minimum)})`,
         );
     return {
         shouldDrop: true,
