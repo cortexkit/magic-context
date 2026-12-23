@@ -2245,14 +2245,14 @@
       "properties": {
         "enabled": {
           "default": true,
-          "description": "When false, NO injection happens for ANY agent — global escape hatch. (default: true)",
+          "description": "When false, Magic Context adds nothing to any agent's system prompt. It still manages the messages: tags, history blocks and reminders stay. (default: true)",
           "type": "boolean"
         },
         "skip_signatures": {
           "default": [
             "<!-- magic-context: skip -->"
           ],
-          "description": "Substring opt-out list. If the agent's system prompt contains any of these strings, skip ALL Magic Context injection for that call. Default \"<!-- magic-context: skip -->\" is meant to be added inside a user's custom agent prompt to opt that agent out.",
+          "description": "Substring opt-out list. If the agent's system prompt contains any of these strings, Magic Context adds nothing to the system prompt of that call. It still manages the messages: tags, history blocks and reminders stay. Default \"<!-- magic-context: skip -->\" is meant to be added inside a custom agent's own prompt.",
           "type": "array",
           "items": {
             "type": "string"

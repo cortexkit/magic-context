@@ -387,7 +387,7 @@ Set `enabled: false` to disable this trigger entirely and rely only on pressure-
 
 ### `system_prompt_injection`
 
-Controls whether and where Magic Context augments the system prompt (its guidance block plus the surrounding project-docs and user-profile blocks). OpenCode's internal hidden agents — `title`, `summary`, and `compaction` — are always skipped automatically; this section lets you opt out additional agents, or disable injection globally.
+Controls whether and where Magic Context augments the system prompt (its guidance block plus the surrounding project-docs and user-profile blocks). OpenCode's internal hidden agents — `title`, `summary`, and `compaction` — are always skipped automatically; this section lets you opt out additional agents, or all of them. It covers the system prompt only: Magic Context still manages the messages, so tags, history blocks and reminders stay.
 
 ```jsonc
 {
@@ -398,8 +398,8 @@ Controls whether and where Magic Context augments the system prompt (its guidanc
 }
 ```
 
-- **`enabled`** — when `false`, NO injection happens for ANY agent. Global escape hatch; Magic Context's transform and compaction still run, but nothing is added to the system prompt.
-- **`skip_signatures`** — substring opt-out list. If an agent's system prompt contains any of these strings, Magic Context skips ALL injection for that call. Use it to exempt a specific custom agent by putting the signature (e.g. the default `<!-- magic-context: skip -->`) in that agent's prompt.
+- **`enabled`** — when `false`, nothing is added to any agent's system prompt.
+- **`skip_signatures`** — substring opt-out list. If an agent's system prompt contains any of these strings, Magic Context adds nothing to the system prompt of that call. Use it to exempt a specific custom agent by putting the signature (e.g. the default `<!-- magic-context: skip -->`) in that agent's prompt.
 
 ### `todowrite` (Pi only)
 

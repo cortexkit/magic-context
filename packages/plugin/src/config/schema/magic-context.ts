@@ -1087,11 +1087,12 @@ export interface MagicContextConfig {
      * always skipped automatically — that's a separate code path.
      */
     system_prompt_injection: {
-        /** When false, NO injection happens for ANY agent — global escape hatch. */
+        /** When false, nothing is added to any agent's system prompt. */
         enabled: boolean;
         /**
          * If the agent's system prompt contains any of these substrings,
-         * skip ALL Magic Context injection for that call. Lets users opt
+         * add nothing to the system prompt of that call. The messages are
+         * still managed (tags, history blocks, reminders). Lets users opt
          * specific agents out (e.g. read-only QA agents that deny our
          * `ctx_*` tools and don't need the guidance). The default marker
          * `<!-- magic-context: skip -->` is meant to be added inside the
@@ -1423,13 +1424,13 @@ export const MagicContextConfigSchema = z
                     .boolean()
                     .default(true)
                     .describe(
-                        "When false, NO injection happens for ANY agent — global escape hatch. (default: true)",
+                        "When false, Magic Context adds nothing to any agent's system prompt. It still manages the messages: tags, history blocks and reminders stay. (default: true)",
                     ),
                 skip_signatures: z
                     .array(z.string())
                     .default(["<!-- magic-context: skip -->"])
                     .describe(
-                        "Substring opt-out list. If the agent's system prompt contains any of these strings, skip ALL Magic Context injection for that call. Default \"<!-- magic-context: skip -->\" is meant to be added inside a user's custom agent prompt to opt that agent out.",
+                        "Substring opt-out list. If the agent's system prompt contains any of these strings, Magic Context adds nothing to the system prompt of that call. It still manages the messages: tags, history blocks and reminders stay. Default \"<!-- magic-context: skip -->\" is meant to be added inside a custom agent's own prompt.",
                     ),
             })
             .default({
