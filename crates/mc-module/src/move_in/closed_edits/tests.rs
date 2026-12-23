@@ -440,6 +440,98 @@ fn a_hidden_part_that_ends_the_request_is_cleared_instead() {
     }
 }
 
+/// The same holds for the last message before one with the system's own words,
+/// because not every provider counts those as the end of a request.
+#[test]
+fn a_hidden_call_before_a_system_message_is_cleared_instead() {
+    let call = tool("call", "one", "hidden result").with_tag(7);
+    let chat = closed(
+        vec![
+            row(
+                2,
+                "joined",
+                Role::Assistant,
+                vec![
+                    call.clone(),
+                    text("hidden", "hidden words"),
+                    text("live", "visible words"),
+                ],
+                vec![
+                    source(2, "covered", &[("c", &["call"]), ("h", &["hidden"])]),
+                    source(3, "visible", &[("l", &["live"])]),
+                ],
+            ),
+            row(
+                3,
+                "date",
+                Role::System,
+                vec![text("d", "a new day")],
+                vec![source(4, "date", &[("d", &["d"])])],
+            ),
+        ],
+        vec![cut("covered")],
+    );
+    let carried = carry(&chat, 1, &QueuedDrops::new()).unwrap();
+    assert_eq!(
+        carried.ops,
+        [
+            replace("joined", &call, "attachments", json!([])),
+            replace("joined", &call, "output", json!("[dropped §7§]")),
+            drop("joined", Some("hidden")),
+        ]
+    );
+}
+
+/// The destination split one hidden part over two rows. Each row decides
+/// about its own piece only.
+#[test]
+fn a_hidden_part_split_over_two_rows_is_judged_in_each_row() {
+    let live = |mid: &str, id: &str| source(3, mid, &[("l", &[id])]);
+    let second = || {
+        row(
+            3,
+            "second",
+            Role::User,
+            vec![text("rest", "hidden rest"), text("live", "visible words")],
+            vec![
+                source(2, "covered", &[("a", &["rest"])]),
+                live("visible", "live"),
+            ],
+        )
+    };
+    let split = |first: MoveRow| closed(vec![first, second()], vec![cut("covered")]);
+
+    // The first piece is behind the new cut, where nothing may be edited.
+    let chat = split(row(
+        2,
+        "first",
+        Role::User,
+        vec![text("begin", "hidden begin")],
+        vec![source(2, "covered", &[("a", &["begin"])])],
+    ));
+    assert_eq!(
+        carry(&chat, 2, &QueuedDrops::new()).unwrap().ops,
+        [drop("second", Some("rest"))]
+    );
+
+    // Beside the first piece stands visible text whose place isn't named, so
+    // that piece stays. The second row names all of its visible text.
+    let chat = split(row(
+        2,
+        "first",
+        Role::User,
+        vec![text("begin", "hidden begin, visible words")],
+        vec![
+            source(2, "covered", &[("a", &["begin"])]),
+            source(3, "visible", &[("unnamed", &[])]),
+        ],
+    ));
+    assert_eq!(
+        carry(&chat, 1, &QueuedDrops::new()).unwrap().ops,
+        [drop("second", Some("rest"))]
+    );
+}
+
 /// A list can name one owner for a part. When the place of visible text is
 /// not named, it may be inside the hidden message's part, which then stays.
 #[test]
