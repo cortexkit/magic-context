@@ -433,3 +433,139 @@ fn daily_list_acknowledges_only_the_sent_bytes() {
     assert_eq!(published.publication_state, "published");
     assert_eq!((published.body, published.digest), (sent.body, sent.digest));
 }
+
+fn ids(part: &Value) -> Vec<i64> {
+    part.as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["id"].as_i64().unwrap())
+        .collect()
+}
+
+#[test]
+fn daily_list_puts_the_newest_review_first_and_repeats_last_without_moving_other_items() {
+    let (_dir, db) = store();
+    let retire = || json!({"verdict":"retire","reason":"no longer true"});
+    proposal(&db, 1, 50, retire());
+    proposal(&db, 1, 51, retire());
+    seal(&db, PROJECT, date(1), true).unwrap();
+    for day in [8, 9, 10] {
+        let id = i64::from(day) * 10;
+        proposal(&db, day, id, retire());
+        queue(&db, day, "change", json!({"id":id + 1,"reason":"a change"}));
+        proposal(&db, day, id + 2, retire());
+        queue(
+            &db,
+            day,
+            "undecided",
+            json!({"id":id + 3,"reason":"unsure"}),
+        );
+    }
+    seal(&db, PROJECT, date(10), true).unwrap();
+    let body = body(&db, 10);
+    assert_eq!(ids(&body["proposals"]), [100, 102, 90, 92, 80, 82, 50, 51]);
+    assert_eq!(ids(&body["changes"]), [81, 91, 101]);
+    assert_eq!(ids(&body["could_not_decide"]), [83, 93, 103]);
+}
+
+#[test]
+fn a_backlog_of_proposals_neither_hides_the_newest_nor_changes_the_room_for_changes() {
+    let (_dir, db) = store();
+    let filler = |size: usize| json!({"verdict":"retire","reason":"p".repeat(size)});
+    proposal(&db, 8, 1, filler(9_000));
+    queue(&db, 8, "change", json!({"id":2,"reason":"c".repeat(4_000)}));
+    proposal(&db, 9, 3, filler(9_000));
+    queue(&db, 9, "undecided", json!({"id":4,"reason":"too late"}));
+    proposal(&db, 10, 5, filler(9_000));
+    seal(&db, PROJECT, date(10), true).unwrap();
+    let body = body(&db, 10);
+    assert_eq!(ids(&body["proposals"]), [5, 3]);
+    assert_eq!(ids(&body["changes"]), [2]);
+    assert_eq!(ids(&body["could_not_decide"]), [4]);
+    assert_eq!(body["open"]["count"], 3);
+}
+
+#[test]
+fn daily_list_counts_all_open_proposals_and_prints_the_call_that_reads_them() {
+    let (_dir, db) = store();
+    for id in 1..=100 {
+        realistic_proposal(&db, id);
+    }
+    db.with_connection(|conn| {
+        conn.execute_batch(
+            "UPDATE keeper_proposals SET status='declined' WHERE proposal_id=100;
+             INSERT INTO keeper_proposals(project_id,memory_id,memory_revision,verdict_kind,payload_json,evidence_json)
+                VALUES ('another-project',900,1,'retire','{}','{}');",
+        )
+    })
+    .unwrap();
+    seal(&db, PROJECT, date(10), true).unwrap();
+    let body = body(&db, 10);
+    assert!(body["proposals"].as_array().unwrap().len() < 99);
+    let read = json!({"action":"list","category":"keeper-proposals","content":"","ids":[]});
+    assert_eq!(body["open"], json!({"count":99,"read":read}));
+    proposals::tests::validate_printed(&body["open"]["read"]);
+
+    // A project the keeper stopped running for still gets its changes, but
+    // nobody there can read or answer its proposals.
+    queue(&db, 11, "change", json!({"id":7,"reason":"late"}));
+    seal(&db, PROJECT, date(11), false).unwrap();
+    assert!(self::body(&db, 11).get("open").is_none());
+}
+
+/// The two sample bodies in `testdata/keeper/daily-list-open-v1`, made by the
+/// same code that seals a project's list. Set `MC_KEEPER_LIST_SAMPLES_OUT` to
+/// a folder to write them again.
+#[test]
+fn daily_list_open_samples_are_current() {
+    let (_dir, more) = store();
+    for id in 1..=100 {
+        realistic_proposal(&more, 1000 + id);
+    }
+    let (_dir, none) = store();
+    queue(
+        &none,
+        10,
+        "change",
+        json!({
+            "id":6,"verdict":"merge","confidence":97,"reason":"duplicate","into":19,"decision_key":"merges",
+            "old_text":"Surviving rule","new_text":null,"archived_revision":27,
+            "evidence":{"id":6,"note":"Both say the same.","local_date":"2026-12-10"},
+        }),
+    );
+    queue(
+        &none,
+        10,
+        "undecided",
+        json!({"id":9,"verdict":"unsure","confidence":65,"reason":"no reliable proof"}),
+    );
+    let out = std::env::var_os("MC_KEEPER_LIST_SAMPLES_OUT").map(std::path::PathBuf::from);
+    let folder = out.clone().unwrap_or_else(|| {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/keeper/daily-list-open-v1")
+    });
+    let mut sums = String::new();
+    let mut files = Vec::new();
+    for (name, db) in [
+        ("more-open-than-listed.json", more),
+        ("none-open.json", none),
+    ] {
+        seal(&db, PROJECT, date(10), true).unwrap();
+        let event = event_on(&db, 10).unwrap();
+        sums.push_str(&format!("{}  {name}\n", event.digest));
+        files.push((name, event.body));
+    }
+    let listed: Value = serde_json::from_str(&files[0].1).unwrap();
+    assert!(
+        listed["open"]["count"].as_u64().unwrap() as usize
+            > listed["proposals"].as_array().unwrap().len()
+    );
+    assert!(!files[1].1.contains("\"open\""));
+    files.push(("SHA256SUMS", sums));
+    for (name, text) in files {
+        let path = folder.join(name);
+        if out.is_some() {
+            std::fs::write(&path, &text).unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "{name}");
+    }
+}

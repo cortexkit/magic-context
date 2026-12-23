@@ -1,12 +1,13 @@
+use super::super::page;
 use super::*;
 use crate::catalog::{self, Surface};
 use crate::dreamer::git_path::canonicalize_for_git;
 use crate::memory_tool::{self, Reply};
 use crate::memory_writes::{get_memory, normalized_hash, person, MemoryRow, Writer};
 
-pub(super) const PROJECT: &str = "keeper-project";
+pub(crate) const PROJECT: &str = "keeper-project";
 const NOW: i64 = 1_796_889_600_000;
-const WRITER: Writer<'_> = Writer {
+pub(crate) const WRITER: Writer<'_> = Writer {
     harness: "opencode",
     session: "head",
     project: PROJECT,
@@ -26,13 +27,13 @@ fn policy() -> Policy<'static> {
     }
 }
 
-pub(super) struct Fixture {
+pub(crate) struct Fixture {
     _root: tempfile::TempDir,
-    pub(super) conn: Connection,
+    pub(crate) conn: Connection,
 }
 
 impl Fixture {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("context.db");
         drop(crate::context_db::ContextDb::create_for_tests(&path).unwrap());
@@ -42,7 +43,12 @@ impl Fixture {
         Self { _root: root, conn }
     }
 
-    pub(super) fn memory(&self, id: i64, category: &str, content: &str) {
+    /// A second connection to the store, as the module's own jobs have.
+    pub(crate) fn db(&self) -> crate::context_db::ContextDb {
+        crate::context_db::ContextDb::open(&self._root.path().join("context.db")).unwrap()
+    }
+
+    pub(crate) fn memory(&self, id: i64, category: &str, content: &str) {
         let tag = category
             .split_once(':')
             .unwrap()
@@ -57,7 +63,7 @@ impl Fixture {
         ).unwrap();
     }
 
-    pub(super) fn proposal(
+    pub(crate) fn proposal(
         &self,
         id: i64,
         kind: &str,
@@ -88,7 +94,7 @@ impl Fixture {
         )
     }
 
-    pub(super) fn scalar<T: rusqlite::types::FromSql>(
+    pub(crate) fn scalar<T: rusqlite::types::FromSql>(
         &self,
         sql: &str,
         params: impl rusqlite::Params,
@@ -96,18 +102,18 @@ impl Fixture {
         self.conn.query_row(sql, params, |r| r.get(0)).unwrap()
     }
 
-    pub(super) fn row(&self, id: i64) -> MemoryRow {
+    pub(crate) fn row(&self, id: i64) -> MemoryRow {
         get_memory(&self.conn, id).unwrap().unwrap()
     }
 
-    pub(super) fn status(&self, number: i64) -> String {
+    pub(crate) fn status(&self, number: i64) -> String {
         self.scalar(
             "SELECT status FROM keeper_proposals WHERE proposal_id=?1",
             [number],
         )
     }
 
-    pub(super) fn call(&mut self, input: Value) -> Result<Reply, String> {
+    pub(crate) fn call(&mut self, input: Value) -> Result<Reply, String> {
         memory_tool::call_with_keeper(
             &mut self.conn,
             &WRITER,
@@ -119,7 +125,7 @@ impl Fixture {
     }
 }
 
-fn reader() -> Reader {
+pub(crate) fn reader() -> Reader {
     Reader::for_profile(&crate::memory_profile::bundled_swe().unwrap())
 }
 
@@ -155,7 +161,7 @@ fn matches_schema(schema: &Value, value: &Value) -> bool {
     }
 }
 
-fn validate_printed(input: &Value) {
+pub(crate) fn validate_printed(input: &Value) {
     let tool = catalog::definition().tool("ctx_memory").unwrap();
     for surface in [Surface::Full, Surface::Light] {
         let schema = catalog::input_schema(tool, surface).unwrap();
@@ -806,6 +812,25 @@ async fn project_settings_admit_the_printed_call_from_the_head_or_another_sessio
             OTHER_COMPUTER
         );
         assert_eq!(f.status(number), "open");
+
+        let list = page::read_call();
+        validate_printed(&list);
+        for (dreamer, expected) in [
+            (&remote, Err(OTHER_COMPUTER.to_owned())),
+            (settings, Ok(format!("ids [{id}, {number}]: rewrite"))),
+        ] {
+            let options = ToolOptions {
+                fork: false,
+                dreamer: Some(dreamer),
+            };
+            let answer = session
+                .tool_timed(&client, &pass, "ctx_memory", &list, options, &mut timing)
+                .await;
+            match expected {
+                Ok(shown) => assert!(answer.unwrap().contains(&shown)),
+                refused => assert_eq!(answer, refused),
+            }
+        }
 
         let input = accept_call(id, number);
         let on = ToolOptions {

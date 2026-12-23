@@ -115,7 +115,7 @@ impl Session {
                 if project.is_none() && self.workspace_head().is_none() {
                     return Err("Error: Could not resolve project identity for memory action: the session has no project.".into());
                 }
-                let keeper_action = matches!(input["action"].as_str(), Some("accept" | "keep"));
+                let keeper_action = crate::memory_tool::uses_keeper(input);
                 let keeper = project.filter(|_| keeper_action).and_then(|project| {
                     options
                         .dreamer
@@ -136,7 +136,7 @@ impl Session {
                     }
                 }
                 let lines = if let Some((project, keeper)) =
-                    keeper.filter(|_| input["action"] == "accept")
+                    keeper.filter(|_| crate::memory_tool::checks_keeper_files(input))
                 {
                     let root = std::path::PathBuf::from(&project.root);
                     let branches = keeper

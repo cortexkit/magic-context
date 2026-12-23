@@ -12,13 +12,14 @@
 //! Update, archive, merge and get take ids of the project's memories and of
 //! the workspace's; any other memory is not the session's to read or change.
 //! Restore is only for the project's own archived memories. List pages
-//! through every live memory the session may see at one level.
+//! through every live memory the session may see at one level, or, given the
+//! category `keeper-proposals`, through the project's open keeper proposals.
 
 use rusqlite::Connection;
 use serde_json::Value;
 
 use crate::app_read::Change;
-use crate::dreamer::tasks::keeper::proposals;
+use crate::dreamer::tasks::keeper::{page, proposals};
 use crate::memory_categories::Categories;
 use crate::memory_dates;
 use crate::memory_writes::{self, MutationError, Operation, Refused, SaveLevel, Writer};
@@ -266,6 +267,43 @@ pub(crate) fn action(input: &Value) -> &str {
     input.get("action").and_then(Value::as_str).unwrap_or("")
 }
 
+/// Whether the call lists the project's open keeper proposals, not memories.
+fn lists_proposals(input: &Value) -> bool {
+    action(input) == "list"
+        && text(input, "category").is_some_and(|name| name.eq_ignore_ascii_case(page::CATEGORY))
+}
+
+/// Whether the call reads or answers keeper proposals, which only the
+/// computer that runs the project's keeper has.
+pub(crate) fn uses_keeper(input: &Value) -> bool {
+    matches!(action(input), "accept" | "keep") || lists_proposals(input)
+}
+
+/// Whether the call compares the files behind a proposal with the project's
+/// worktrees.
+pub(crate) fn checks_keeper_files(input: &Value) -> bool {
+    action(input) == "accept" || lists_proposals(input)
+}
+
+/// What every call on keeper proposals needs. `outcome` says what a refused
+/// call did not do.
+fn keeper_access<'a>(
+    who: &'a Writer,
+    reader: &'a crate::memory_profile::visibility::Reader,
+    keeper: Option<&'a proposals::Policy<'a>>,
+    outcome: &str,
+) -> Result<(&'a proposals::Policy<'a>, proposals::Access<'a>), String> {
+    if who.project.is_empty() || crate::memory_levels::is_agent_staging_key(who.project) {
+        return Err("Error: This session has no keeper project.".into());
+    }
+    let categories = who.categories();
+    if let Some(reason) = categories.refused() {
+        return Err(no_profile(reason, outcome));
+    }
+    let keeper = keeper.ok_or(proposals::OTHER_COMPUTER)?;
+    Ok((keeper, proposals::Access { reader, categories }))
+}
+
 pub(crate) fn call_with_keeper(
     conn: &mut Connection,
     who: &Writer,
@@ -384,6 +422,11 @@ pub(crate) fn call_with_keeper(
                 "",
             )))
         }
+        "list" if lists_proposals(input) => {
+            let (keeper, access) = keeper_access(who, reader, keeper, "no proposals were listed")?;
+            let offset = list::offset(input)?;
+            page::read(conn, who.project, offset, keeper, access).map(Reply::read)
+        }
         "list" => list::list(conn, who, input, reader).map(Reply::read),
         "update" | "archive" | "merge" => mutate(conn, who, action, input, reader),
         "restore" => {
@@ -400,15 +443,7 @@ pub(crate) fn call_with_keeper(
             })
         }
         "accept" | "keep" => {
-            if who.project.is_empty() || crate::memory_levels::is_agent_staging_key(who.project) {
-                return Err("Error: This session has no keeper project.".into());
-            }
-            let categories = who.categories();
-            if let Some(reason) = categories.refused() {
-                return Err(no_profile(reason, "nothing was changed"));
-            }
-            let keeper = keeper.ok_or(proposals::OTHER_COMPUTER)?;
-            let access = proposals::Access { reader, categories };
+            let (keeper, access) = keeper_access(who, reader, keeper, "nothing was changed")?;
             let requested = keeper_ids(input).unwrap_or_default();
             let reply = match (action, requested.as_slice()) {
                 ("accept", [memory, proposal]) => {

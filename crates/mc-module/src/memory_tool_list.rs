@@ -39,7 +39,7 @@ struct Row {
 }
 
 /// `offset` as a row number: absent means the first row.
-fn offset(input: &Value) -> Result<usize, String> {
+pub(super) fn offset(input: &Value) -> Result<usize, String> {
     let refused = || "Error: 'offset' must be a non-negative integer when action is 'list'.";
     match input.get("offset") {
         None | Some(Value::Null) => Ok(0),

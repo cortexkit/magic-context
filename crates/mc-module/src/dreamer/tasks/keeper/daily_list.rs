@@ -5,7 +5,7 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBe
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use super::{proposals, session::display};
+use super::{page, proposals, session::display};
 use crate::{context_db::ContextDb, docs_proposals};
 
 pub(crate) const EVENT_NAME: &str = "memory_keeper_list";
@@ -88,6 +88,11 @@ struct Body<'a> {
     proposals: Vec<Value>,
     changes: Vec<Value>,
     could_not_decide: Vec<Value>,
+    /// How many proposals of the project wait for an answer, and the call that
+    /// reads them all. The body holds only the first of them, and a notice
+    /// built from it fewer still.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    open: Option<Value>,
 }
 
 impl Body<'_> {
@@ -196,6 +201,39 @@ struct Included {
     reask: bool,
 }
 
+/// One item that may go into the body. `proposal` is its open proposal, and
+/// absent for a change or an undecided memory.
+struct Due {
+    item: i64,
+    proposal: Option<i64>,
+    reviewed: String,
+    reask: bool,
+}
+
+/// Put the newest review's proposals first and the ones asked before last, so
+/// a large backlog can't keep the latest proposals off the list. Changes and
+/// undecided memories stay exactly where they were: only the proposals trade
+/// places with each other.
+fn newest_proposals_first(due: &[Due]) -> impl Iterator<Item = &Due> {
+    let mut proposals: Vec<&Due> = due.iter().filter(|item| item.proposal.is_some()).collect();
+    // The sort is stable, so proposals of one date, and all re-asks, keep the
+    // order they came in.
+    proposals.sort_by(|a, b| {
+        a.reask.cmp(&b.reask).then_with(|| {
+            if a.reask {
+                std::cmp::Ordering::Equal
+            } else {
+                b.reviewed.cmp(&a.reviewed)
+            }
+        })
+    });
+    let mut proposals = proposals.into_iter();
+    due.iter().map(move |item| match item.proposal {
+        Some(_) => proposals.next().expect("one proposal per proposal place"),
+        None => item,
+    })
+}
+
 fn collect(
     tx: &Transaction<'_>,
     body: &mut Body<'_>,
@@ -206,7 +244,7 @@ fn collect(
     // The latest copy of a proposal supplies its next re-ask. Sort it by
     // when it first became due, even if an earlier body had no room for it.
     let mut stmt = tx.prepare_cached(
-        "SELECT i.item_id, i.kind, i.payload_json, p.proposal_id, i.list_date IS NOT NULL
+        "SELECT i.item_id, p.proposal_id, i.pass_date, i.list_date IS NOT NULL
            FROM keeper_list_items i
            LEFT JOIN keeper_proposals p ON i.kind='proposal'
              AND p.proposal_id=json_extract(i.payload_json,'$.proposal_id') AND p.project_id=i.project_id
@@ -217,13 +255,25 @@ fn collect(
                     (i.list_date=p.last_listed_date AND date(i.list_date,'+7 days')<=?2))))
           ORDER BY COALESCE(date(i.list_date,'+7 days'),i.pass_date), i.item_id",
     ).map_err(display)?;
-    let mut rows = stmt
-        .query(params![body.project_id, body.list_date, listed])
+    let due = stmt
+        .query_map(params![body.project_id, body.list_date, listed], |row| {
+            Ok(Due {
+                item: row.get(0)?,
+                proposal: row.get(1)?,
+                reviewed: row.get(2)?,
+                reask: row.get(3)?,
+            })
+        })
+        .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+        .map_err(display)?;
+    let mut stored = tx
+        .prepare_cached("SELECT kind, payload_json FROM keeper_list_items WHERE item_id=?1")
         .map_err(display)?;
     let mut included = Vec::new();
-    while let Some(row) = rows.next().map_err(display)? {
-        let kind: String = row.get(1).map_err(display)?;
-        let raw: String = row.get(2).map_err(display)?;
+    for next in newest_proposals_first(&due) {
+        let (kind, raw): (String, String) = stored
+            .query_row([next.item], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(display)?;
         let mut item = render(&kind, &raw)?;
         let mut size = item.to_string().len();
         if envelope.saturating_add(size) > MAX_BODY_BYTES {
@@ -242,12 +292,96 @@ fn collect(
         bytes += cost;
         part.push(item);
         included.push(Included {
-            item: row.get(0).map_err(display)?,
-            proposal: row.get(3).map_err(display)?,
-            reask: row.get(4).map_err(display)?,
+            item: next.item,
+            proposal: next.proposal,
+            reask: next.reask,
         });
     }
     Ok(included)
+}
+
+fn open_proposals(tx: &Transaction<'_>, project: &str) -> rusqlite::Result<Option<Value>> {
+    let count: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM keeper_proposals WHERE project_id=?1 AND status='open'",
+        [project],
+        |row| row.get(0),
+    )?;
+    Ok((count > 0).then(|| json!({"count": count, "read": page::read_call()})))
+}
+
+/// Record that an item was shown on `date`. A proposal shown before keeps its
+/// earlier item and gets a copy for the new date.
+fn put_on_list(
+    tx: &Transaction<'_>,
+    item: i64,
+    proposal: Option<i64>,
+    reask: bool,
+    date: &str,
+) -> rusqlite::Result<()> {
+    if reask {
+        tx.execute(
+            "INSERT INTO keeper_list_items(project_id,pass_date,list_date,kind,payload_json)
+             SELECT project_id,pass_date,?2,kind,payload_json FROM keeper_list_items WHERE item_id=?1",
+            params![item, date],
+        )?;
+        // Hard deletion uses the item links to retract every affected
+        // body, including a re-ask made from an earlier item.
+        tx.execute(
+            "INSERT INTO keeper_list_item_memories(item_id,memory_id)
+             SELECT ?2,memory_id FROM keeper_list_item_memories WHERE item_id=?1",
+            params![item, tx.last_insert_rowid()],
+        )?;
+    } else {
+        tx.execute(
+            "UPDATE keeper_list_items SET list_date=?2 WHERE item_id=?1",
+            params![item, date],
+        )?;
+    }
+    if let Some(proposal) = proposal {
+        tx.execute(
+            "UPDATE keeper_proposals SET last_listed_date=?2 WHERE proposal_id=?1",
+            params![proposal, date],
+        )?;
+    }
+    Ok(())
+}
+
+/// Count proposals an agent read outside the daily body as listed on `date`,
+/// so the next bodies don't bring them again before their seven days are over.
+pub(super) fn mark_read(
+    tx: &Transaction<'_>,
+    project: &str,
+    shown: &[i64],
+    date: NaiveDate,
+) -> rusqlite::Result<()> {
+    let date = date.to_string();
+    // An item's list date must name a row here. Leave the row unsealed, so the
+    // date can still get its body.
+    tx.execute(
+        "INSERT INTO keeper_daily_lists(project_id,list_date,sealed) VALUES (?1,?2,0)
+         ON CONFLICT(project_id,list_date) DO NOTHING",
+        params![project, date],
+    )?;
+    // Find the item through its memory: only that lookup has an index.
+    let mut latest = tx.prepare_cached(
+        "SELECT i.item_id, i.list_date IS NOT NULL
+           FROM keeper_proposals p
+           JOIN keeper_list_item_memories m ON m.memory_id=p.memory_id
+           JOIN keeper_list_items i ON i.item_id=m.item_id
+          WHERE p.proposal_id=?1 AND (p.last_listed_date IS NULL OR p.last_listed_date<?2)
+            AND i.project_id=p.project_id AND i.kind='proposal'
+            AND json_extract(i.payload_json,'$.proposal_id')=p.proposal_id
+          ORDER BY i.item_id DESC LIMIT 1",
+    )?;
+    for &number in shown {
+        let item = latest
+            .query_row(params![number, date], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?;
+        if let Some((item, reask)) = item {
+            put_on_list(tx, item, Some(number), reask, &date)?;
+        }
+    }
+    Ok(())
 }
 
 /// Seal even an empty pass date so late finalizations cannot reopen it. The
@@ -268,7 +402,9 @@ pub(crate) fn seal(
         if sealed {
             return Ok(());
         }
-        let mut body = Body { project_id: project, list_date: &date, ..Body::default() };
+        // A project the keeper no longer runs for can't read or answer them.
+        let open = if listed { open_proposals(&tx, project).map_err(display)? } else { None };
+        let mut body = Body { project_id: project, list_date: &date, open, ..Body::default() };
         let included = collect(&tx, &mut body, listed)?;
         if included.is_empty() && !listed {
             return Ok(());
@@ -284,25 +420,7 @@ pub(crate) fn seal(
             params![project,date,body,digest,state],
         ).map_err(display)?;
         for Included { item, proposal, reask } in included {
-            if reask {
-                tx.execute(
-                    "INSERT INTO keeper_list_items(project_id,pass_date,list_date,kind,payload_json)
-                     SELECT project_id,pass_date,?2,kind,payload_json FROM keeper_list_items WHERE item_id=?1",
-                    params![item,date],
-                ).map_err(display)?;
-                // Hard deletion uses the item links to retract every affected
-                // body, including a re-ask made from an earlier item.
-                tx.execute(
-                    "INSERT INTO keeper_list_item_memories(item_id,memory_id)
-                     SELECT ?2,memory_id FROM keeper_list_item_memories WHERE item_id=?1",
-                    params![item, tx.last_insert_rowid()],
-                ).map_err(display)?;
-            } else {
-                tx.execute("UPDATE keeper_list_items SET list_date=?2 WHERE item_id=?1", params![item,date]).map_err(display)?;
-            }
-            if let Some(proposal) = proposal {
-                tx.execute("UPDATE keeper_proposals SET last_listed_date=?2 WHERE proposal_id=?1", params![proposal,date]).map_err(display)?;
-            }
+            put_on_list(&tx, item, proposal, reask, &date).map_err(display)?;
         }
         tx.commit().map_err(display)
     })

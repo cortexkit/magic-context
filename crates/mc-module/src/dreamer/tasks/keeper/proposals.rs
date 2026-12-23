@@ -44,14 +44,48 @@ pub(crate) struct Access<'a> {
     pub(crate) categories: &'a Categories,
 }
 
-struct Proposal {
-    number: i64,
+pub(super) struct Proposal {
+    pub(super) number: i64,
+    pub(super) memory: i64,
     revision: i64,
     survivor: Option<(i64, i64)>,
     kind: String,
-    payload: String,
-    evidence: String,
+    pub(super) payload: String,
+    pub(super) evidence: String,
     watched: String,
+}
+
+/// The project's open proposals, without those that would merge into a memory
+/// the reader may not see. `?1` is the project and `?2` the reader.
+const OPEN: &str = "SELECT proposal_id,memory_id,memory_revision,survivor_id,survivor_revision,
+            verdict_kind,payload_json,evidence_json,watched_files_json
+       FROM keeper_proposals p WHERE project_id=?1 AND status='open'
+         AND (p.survivor_id IS NULL OR EXISTS (SELECT 1 FROM memories m WHERE m.id=p.survivor_id
+           AND m.level='project' AND m.owner_id=?1 AND mc_memory_visible(m.category,m.sensitive,?2)))";
+
+fn read_proposal(r: &rusqlite::Row<'_>) -> rusqlite::Result<Proposal> {
+    Ok(Proposal {
+        number: r.get(0)?,
+        memory: r.get(1)?,
+        revision: r.get(2)?,
+        survivor: r.get::<_, Option<i64>>(3)?.zip(r.get(4)?),
+        kind: r.get(5)?,
+        payload: r.get(6)?,
+        evidence: r.get(7)?,
+        watched: r.get(8)?,
+    })
+}
+
+/// The project's open proposals, without checking whether each can still be
+/// answered.
+pub(super) fn all_open(
+    conn: &Connection,
+    project: &str,
+    reader: &Reader,
+) -> rusqlite::Result<Vec<Proposal>> {
+    conn.prepare_cached(OPEN)?
+        .query_map(params![project, reader.sql_arg()], read_proposal)?
+        .collect()
 }
 
 fn open(
@@ -61,24 +95,9 @@ fn open(
     reader: &Reader,
 ) -> rusqlite::Result<Option<Proposal>> {
     conn.query_row(
-        "SELECT proposal_id,memory_revision,survivor_id,survivor_revision,verdict_kind,
-                payload_json,evidence_json,watched_files_json
-           FROM keeper_proposals p WHERE project_id=?1 AND memory_id=?2 AND status='open'
-             AND (p.survivor_id IS NULL OR EXISTS (SELECT 1 FROM memories m WHERE m.id=p.survivor_id
-               AND m.level='project' AND m.owner_id=?1 AND mc_memory_visible(m.category,m.sensitive,?3)))",
-        params![project, memory, reader.sql_arg()],
-        |r| {
-            let survivor = r.get::<_, Option<i64>>(2)?.zip(r.get(3)?);
-            Ok(Proposal {
-                number: r.get(0)?,
-                revision: r.get(1)?,
-                survivor,
-                kind: r.get(4)?,
-                payload: r.get(5)?,
-                evidence: r.get(6)?,
-                watched: r.get(7)?,
-            })
-        },
+        &format!("{OPEN} AND p.memory_id=?3"),
+        params![project, reader.sql_arg(), memory],
+        read_proposal,
     )
     .optional()
 }
@@ -200,6 +219,24 @@ fn table(headers: &[&str], rows: &[Vec<String>]) -> String {
     lines.join("\n")
 }
 
+fn eligible_row(
+    conn: &Connection,
+    project: &str,
+    memory: i64,
+    now: i64,
+    access: Access<'_>,
+) -> rusqlite::Result<Option<Row>> {
+    let row = gate::row(conn, project, memory, access.reader)?;
+    Ok(row
+        .filter(|row| row.active(project, now) && !row.protected && row.in_categories())
+        .filter(|row| {
+            access
+                .categories
+                .facts()
+                .any(|category| category.id == row.memory.category_id)
+        }))
+}
+
 fn eligible(
     conn: &Connection,
     project: &str,
@@ -207,11 +244,127 @@ fn eligible(
     now: i64,
     access: Access<'_>,
 ) -> Result<Row, String> {
-    gate::row(conn, project, memory, access.reader)
+    eligible_row(conn, project, memory, now, access)
         .map_err(display)?
-        .filter(|row| row.active(project, now) && !row.protected && row.in_categories())
-        .filter(|row| access.categories.facts().any(|category| category.id == row.memory.category_id))
-        .ok_or_else(|| format!("Error: Memory {memory} is not an active, unprotected keeper memory of this project."))
+        .ok_or_else(|| Blocked::Memory(memory).error())
+}
+
+/// A proposal whose stored rows all passed the checks an answer makes.
+pub(super) struct Answerable {
+    pub(super) source: Row,
+    pub(super) survivor: Option<Row>,
+    pub(super) verdict: Verdict,
+    watched: Vec<WatchedFile>,
+}
+
+/// Why a proposal can't be accepted although it is open.
+pub(super) enum Blocked {
+    /// One of its memories is not one the keeper may change for this session.
+    Memory(i64),
+    /// One of its memories changed since the keeper judged it.
+    Revision(i64),
+    Payload(i64),
+}
+
+impl Blocked {
+    fn error(&self) -> String {
+        match self {
+            Self::Memory(id) => format!(
+                "Error: Memory {id} is not an active, unprotected keeper memory of this project."
+            ),
+            Self::Revision(number) => {
+                format!("Error: Proposal {number} is no longer at the recorded revision.")
+            }
+            Self::Payload(number) => {
+                format!("Error: Proposal {number} has an inconsistent payload.")
+            }
+        }
+    }
+}
+
+/// Check a proposal's stored rows. `accept` and the proposal pages both ask
+/// this, so a page never shows a proposal that `accept` would refuse for them.
+pub(super) fn answerable(
+    conn: &Connection,
+    project: &str,
+    p: &Proposal,
+    now: i64,
+    access: Access<'_>,
+) -> rusqlite::Result<Result<Answerable, Blocked>> {
+    let Some(source) = eligible_row(conn, project, p.memory, now, access)? else {
+        return Ok(Err(Blocked::Memory(p.memory)));
+    };
+    let mut survivor = None;
+    if let Some((id, _)) = p.survivor {
+        survivor = eligible_row(conn, project, id, now, access)?;
+        if survivor.is_none() {
+            return Ok(Err(Blocked::Memory(id)));
+        }
+    }
+    if source.memory.revision != p.revision
+        || survivor.as_ref().map(|row| row.memory.revision)
+            != p.survivor.map(|(_, revision)| revision)
+    {
+        return Ok(Err(Blocked::Revision(p.number)));
+    }
+    let (Ok(verdict), Ok(watched)) = (
+        serde_json::from_str::<Verdict>(&p.payload),
+        serde_json::from_str::<Vec<WatchedFile>>(&p.watched),
+    ) else {
+        return Ok(Err(Blocked::Payload(p.number)));
+    };
+    if verdict.id != p.memory
+        || verdict.kind.name() != p.kind
+        || !verdict.kind.changes_row()
+        || verdict.into != p.survivor.map(|(id, _)| id)
+        || (verdict.kind == Kind::Merge) != verdict.into.is_some()
+        || verdict.into == Some(p.memory)
+    {
+        return Ok(Err(Blocked::Payload(p.number)));
+    }
+    Ok(Ok(Answerable {
+        source,
+        survivor,
+        verdict,
+        watched,
+    }))
+}
+
+/// What happened since the review that ends a proposal without an answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Outdated {
+    WatchedFile,
+    EndDate,
+}
+
+impl Answerable {
+    pub(super) fn outdated(&self, policy: &Policy<'_>) -> Option<Outdated> {
+        if !gate::watched_unchanged(&self.watched, policy.lines) {
+            return Some(Outdated::WatchedFile);
+        }
+        self.verdict
+            .until_date
+            .filter(|date| *date < policy.today)
+            .map(|_| Outdated::EndDate)
+    }
+}
+
+/// Close an outdated proposal. After a passed end date the memory itself is
+/// due for another look; after a file change its watches already make it due.
+pub(super) fn supersede(
+    tx: &Transaction<'_>,
+    p: &Proposal,
+    outdated: Outdated,
+) -> Result<(), String> {
+    close(tx, p.number, "superseded")?;
+    if outdated == Outdated::EndDate {
+        tx.execute(
+            "UPDATE keeper_memory_state SET last_revision=0 WHERE memory_id=?1",
+            [p.memory],
+        )
+        .map_err(display)?;
+    }
+    Ok(())
 }
 
 fn not_open(memory: i64, proposal: i64) -> String {
@@ -302,59 +455,34 @@ pub(crate) fn accept(
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(display)?;
-    let source = eligible(&tx, project, memory, policy.now, access)?;
+    // Ask for the memory first: a memory the keeper may not change is refused
+    // as such, whatever proposal number the call names.
+    eligible(&tx, project, memory, policy.now, access)?;
     let p = open(&tx, project, memory, access.reader)
         .map_err(display)?
         .filter(|p| p.number == number)
         .ok_or_else(|| not_open(memory, number))?;
-    let survivor = p
-        .survivor
-        .map(|(id, revision)| {
-            eligible(&tx, project, id, policy.now, access).map(|row| (row, revision))
-        })
-        .transpose()?;
-    if source.memory.revision != p.revision
-        || survivor
-            .as_ref()
-            .is_some_and(|(row, revision)| row.memory.revision != *revision)
-    {
-        return Err(format!(
-            "Error: Proposal {number} is no longer at the recorded revision."
-        ));
-    }
-    let mut verdict: Verdict = serde_json::from_str(&p.payload).map_err(display)?;
-    if verdict.id != memory
-        || verdict.kind.name() != p.kind
-        || !verdict.kind.changes_row()
-        || verdict.into != p.survivor.map(|(id, _)| id)
-        || (verdict.kind == Kind::Merge) != verdict.into.is_some()
-        || verdict.into == Some(memory)
-    {
-        return Err(format!(
-            "Error: Proposal {number} has an inconsistent payload."
-        ));
-    }
-    let watched: Vec<WatchedFile> = serde_json::from_str(&p.watched).map_err(display)?;
-    if !gate::watched_unchanged(&watched, policy.lines) {
-        close(&tx, number, "superseded")?;
+    let checked = answerable(&tx, project, &p, policy.now, access)
+        .map_err(display)?
+        .map_err(|blocked| blocked.error())?;
+    if let Some(outdated) = checked.outdated(policy) {
+        supersede(&tx, &p, outdated)?;
         tx.commit().map_err(display)?;
+        let reason = match outdated {
+            Outdated::WatchedFile => "a watched file changed or is missing",
+            Outdated::EndDate => "until_date has already passed",
+        };
         return Err(format!(
-            "Error: Proposal {number} was superseded: a watched file changed or is missing."
+            "Error: Proposal {number} was superseded: {reason}."
         ));
     }
+    let Answerable {
+        source,
+        survivor,
+        mut verdict,
+        ..
+    } = checked;
     if let Some(date) = verdict.until_date {
-        if date < policy.today {
-            close(&tx, number, "superseded")?;
-            tx.execute(
-                "UPDATE keeper_memory_state SET last_revision=0 WHERE memory_id=?1",
-                [memory],
-            )
-            .map_err(display)?;
-            tx.commit().map_err(display)?;
-            return Err(format!(
-                "Error: Proposal {number} was superseded: until_date has already passed."
-            ));
-        }
         if end_of_date_ms(&date.to_string()).is_none() {
             return Err(format!(
                 "Error: Proposal {number} has no local expiry for its until_date."
@@ -388,9 +516,7 @@ pub(crate) fn accept(
         ));
     }
     if let Some(text) = verdict.new_text.as_deref() {
-        let target = survivor
-            .as_ref()
-            .map_or(&source.memory, |(row, _)| &row.memory);
+        let target = survivor.as_ref().map_or(&source.memory, |row| &row.memory);
         match gate::text(&tx, target, text).map_err(display)? {
             Err(TextError::Length) => {
                 return Err("Error: Text must contain 1 to 20,000 characters.".into())
@@ -412,7 +538,7 @@ pub(crate) fn accept(
     evidence_fields.insert("accepted_with_edit".into(), json!(edited));
     let siblings = match verdict.kind {
         Kind::Rewrite | Kind::Shorten | Kind::End => Some(&source),
-        Kind::Merge => survivor.as_ref().map(|(row, _)| row),
+        Kind::Merge => survivor.as_ref(),
         _ => None,
     }
     .map(|row| Siblings::read(&tx, number, &row.memory))

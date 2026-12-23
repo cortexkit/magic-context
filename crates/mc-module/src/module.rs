@@ -3921,7 +3921,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                 timing.mark("memory_context");
                             }
                             let dreamer = (name == "ctx_memory"
-                                && matches!(input["action"].as_str(), Some("accept" | "keep")))
+                                && crate::memory_tool::uses_keeper(&input))
                             .then(|| inner.config.keeper_tool_settings());
                             session
                                 .tool_timed(
