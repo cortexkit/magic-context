@@ -264,12 +264,12 @@ fn a_moved_chats_first_view_shows_the_memories_its_old_chat_may_see() {
         (true, None),
     ] {
         let fixture = ClosedFixture::new(6, 2, if version_1 { 5 } else { 3 }, 2);
-        Connection::open(fixture.dir.path().join("context.db"))
-            .unwrap()
+        fixture
+            .context()
             .execute_batch(
                 "WITH m(id,level,owner,category,origin,content) AS (VALUES
-                    (1,'global','','base:preferences','PREFERENCES','Likes short answers.'),
-                    (2,'global','','swe:engineering-practice','ENGINEERING_PRACTICE','Wants evidence from the logs.'),
+                    (1,'global','self','base:preferences','PREFERENCES','Likes short answers.'),
+                    (2,'global','self','swe:engineering-practice','ENGINEERING_PRACTICE','Wants evidence from the logs.'),
                     (3,'workspace','ws-own','swe:project-rules','PROJECT_RULES','Every repository keeps a changelog.'),
                     (4,'workspace','ws-other','swe:project-rules','PROJECT_RULES','Not for this workspace.'))
                  INSERT INTO memories(id,level,owner_id,category,origin_category,content,normalized_hash,importance,
@@ -317,8 +317,8 @@ fn a_moved_chats_first_view_shows_the_memories_its_old_chat_may_see() {
 #[test]
 fn a_moved_workspace_heads_first_view_shows_its_own_and_its_workspaces_memories() {
     let fixture = ClosedFixture::new(6, 2, 3, 2);
-    Connection::open(fixture.dir.path().join("context.db"))
-        .unwrap()
+    fixture
+        .context()
         .execute_batch(
             "WITH m(id,level,owner,content) AS (VALUES
                 (1,'agent','agent_own','My own note.'),

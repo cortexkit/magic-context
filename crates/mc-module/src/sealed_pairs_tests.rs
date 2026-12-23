@@ -95,16 +95,13 @@ fn a_sealed_copy_reads_the_same_in_summaries_and_search() {
 /// thinking may not reach a summary or the search.
 #[test]
 fn thinking_that_joins_a_sealed_reply_changes_only_ids_and_the_entry_digest() {
-    let entry = |stem: &str, form: &str| -> Entry {
+    let entry = |stem: &str, form: &str| -> (Entry, Option<String>) {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("testdata/thalamus/sealed-reasoning-entries-v1")
             .join(format!("{stem}.{form}.reply.json"));
-        let body: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        let page = serde_json::to_vec(&body["result"]).unwrap();
-        let mut page = decode_session_entries("sample", &page).unwrap();
+        let mut page = decode_session_entries("sample", &std::fs::read(path).unwrap()).unwrap();
         assert_eq!(page.entries.len(), 1);
-        page.entries.remove(0)
+        (page.entries.remove(0), page.token_family)
     };
     let thinking = |entry: &Entry| -> Vec<Part> {
         let reasoning = |part: &&Part| matches!(part.body, PartBody::Reasoning { .. });
@@ -113,13 +110,16 @@ fn thinking_that_joins_a_sealed_reply_changes_only_ids_and_the_entry_digest() {
     let counter = crate::count::Counter::for_model(None);
     for stem in ["antigravity", "switched"] {
         for form in ["full", "compact"] {
-            let mut held = entry(&format!("{stem}-in-use"), form);
-            let mut sealed = entry(&format!("{stem}-sealed"), form);
+            let (mut held, _) = entry(&format!("{stem}-in-use"), form);
+            let (mut sealed, family) = entry(&format!("{stem}-sealed"), form);
             assert_ne!(held.digest, sealed.digest, "{stem} {form}");
-            assert_eq!(
-                sealed.digest,
-                entry_digest(sealed.role.clone(), sealed.notice.as_ref(), &sealed.parts)
-            );
+            // A compact page leaves the text out, and the digest covers it.
+            if form == "full" {
+                assert_eq!(
+                    sealed.digest,
+                    entry_digest(sealed.role.clone(), sealed.notice.as_ref(), &sealed.parts)
+                );
+            }
             let hidden = thinking(&sealed);
             assert!(hidden.len() > thinking(&held).len());
             assert!(hidden
@@ -151,10 +151,10 @@ fn thinking_that_joins_a_sealed_reply_changes_only_ids_and_the_entry_digest() {
             let mut newest = held.clone();
             (newest.ordinal, newest.mid) = (2, "after-the-border".into());
             let mut index = Index::default();
-            index.extend_counted([held, newest], None);
+            index.extend_counted([held, newest], family.as_deref());
             index.note_sealed_through(Some(1));
             assert_eq!(
-                index.extend_counted([sealed.clone()], None),
+                index.extend_counted([sealed.clone()], family.as_deref()),
                 Extend::Continued,
                 "{stem} {form}"
             );
