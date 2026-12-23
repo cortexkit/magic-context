@@ -1,11 +1,29 @@
-# Sealed pairs v1
-
-This copy of Thalamus's set holds the `session.entries` answers only. `SHA256SUMS` has their lines of
-the original list.
+# Sealed pairs v1.2
 
 One chat of each harness (OpenCode 2, Pi, Claude Code, Antigravity), read twice: from the harness's
 own store, and from a sealed file as after a move to another session. The chats are synthetic
 fixtures. They run through the real producers of the runner, not through a live harness.
+
+New since v1.1:
+
+- **A closed row names its parts as Model Runner's own rows do.** `session.read` and
+  `session.history` say `m7#0`: the message's number minus one, then the block's position. Every
+  member of a row that names a part by its id has that form: the display parts, `host_parts`,
+  `part_orders`, `part_digests` and media references; the edges of a host's frame are
+  `m7#0#host_frame:head` and `m7#0#host_frame:tail`. `session.entries`, which the compaction
+  provider reads, still says `0`. So does everything stored in the sealed files. A `part` that is
+  a number, in `file_names`, `host_frames`, `notices` and `reasoning_summaries`, is the block's
+  position and stays.
+- **Closed rows follow the media mode that the read asks for**, as Model Runner's own rows do.
+  Before, a picture was the stored block in every mode. `opencode2/session-read-media-modes.sealed.json`
+  has the same four messages in each mode.
+- **An Antigravity message that another module sent has its `notice` in `session.entries`**, as the
+  other harnesses' messages have. The first recording of v1.1 was made without it.
+
+The first call of each chat was dispatched: the runner recorded the module, the definition it ran
+under, its start and its end, as its tool lane does. Both sides show its `schema_pin`, `started_at`
+and `finished_at`, and the test requires that. `session.read` is asked for media references, so a
+picture can be compared by its `sha256`.
 
 Names such as `sealed_history.part_ids` are rules of the runner contract, in section 9.31 of
 `CONTRACT.md` of the crate `cortexkit-role-llm-runner`.
@@ -13,14 +31,20 @@ Names such as `sealed_history.part_ids` are rules of the runner contract, in sec
 Each harness folder has:
 
 - `session-read.*.json`: `session.read` with `include_display_facts`, `include_rich_ui` and, where
-  the harness has it, `include_reply_method`.
+  the harness has it, `include_reply_method`, and with `media: "media_refs"` and `tool_media: "refs"`.
+  Antigravity's runner doesn't declare those two and refuses them, for its closed rows too. Both its
+  sides are read inline: the harness's row has the bytes, the closed one a text in the picture's
+  place that names its type, its size and the start of its `sha256`.
 - `session-history-display.*.json`: `session.history` with `form: "display"`.
 - `session-entries.*.json`: `session.entries` with `detail: "full"`.
+- `session-read-media-modes.sealed.json`, only OpenCode 2: messages 1 to 4 once for each way to ask
+  for media, as `[{request, answer}]`. Message 1 shows a picture and message 4 a tool result with
+  one. The bytes of both come from `session.media_read` with the `sha256` of a reference.
 - `part.json`: the part's reference, the runner contract's `SealedPart` (`sealed_history.part`).
-- `thalamus-harness/closed-history/`: the sealed session folder. `thalamus-harness` stands for the
-  module's data folder. The folder of writer leases is left out: a reader takes no lease.
-  Model Runner's storage library wrote it at revision `a2eae3e24`, the first one with the final
-  stored form.
+- `sealed-files.json`: the sealed session folder, every file's path in the module's data folder with
+  its bytes in base64. (The paths are too long for some systems' checkouts, so they aren't files
+  here.) The folder of writer leases is left out: a reader takes no lease. Model Runner's storage
+  library wrote it at revision `a2eae3e24`, the first one with the final stored form.
 - `test-key.json`: the key that the folder is locked with. **It is a fixed test key, published on
   purpose. It protects nothing and must never be used for a real chat.**
 
@@ -37,7 +61,8 @@ records the set compares it, so nothing differs that isn't listed there.
 | Difference | Why |
 | --- | --- |
 | `row_shape`, `message`, `role` in `session.read`; `role` in the display row | Closed rows have Model Runner's message schema (`sealed_history.row_shape`). A message that only holds results has the role `tool` there. |
-| Part ids, `part` of a notice or a display part, and the digests over them | A sealed part's id is its block's position (`sealed_history.part_ids`). OpenCode 2 keeps a result inside its call, and sealed it is a block of its own, so the positions after it move. |
+| Part ids, `part` of a notice or a display part, and the digests over them | A closed row's part has Model Runner's name, `m7#0`, for apps and its block's position for the compaction provider (`sealed_history.part_ids`). OpenCode 2 keeps a result inside its call, and sealed it is a block of its own, so the positions after it move. |
+| `digest` and `part_digests` in `session.read`; `part` of a picture in its message | A closed row with a picture has these with `media_refs`, as Model Runner's own rows do. The harness's rows have the digests only with `blocks` and `descriptors`. |
 | `call_carrier` | Every call of a closed row names it (`sealed_history.call_carrier`). |
 | `file_names` | `sealed_history.file_names`. |
 | `provider_executed` in `tool_times` | `sealed_history.provider_executed`. |

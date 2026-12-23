@@ -1,0 +1,9 @@
+31f4358860da0c2e9f430a42717f107e56ed502093801f52a8f503b51d130932  ./README.md
+92c96116f13960fd59cb97ed3980e1d0fba60847e5af12cbace84acb6b3d88ea  ./antigravity/session-entries.harness.json
+456b98091c1bb3a409ad4e2088d2359ace44168283ecc996be267401a2299e3c  ./antigravity/session-entries.sealed.json
+4e2e87005b3cb229155d335c3cda3b69143c58cfa51ac4b2d478e56ba9991ddc  ./claude-code/session-entries.harness.json
+cc1199d13a65f4fabdc083dc44d67cd7c9a34ea0c8570ce43867d687efda4864  ./claude-code/session-entries.sealed.json
+9be8ea7c753ebd259ffa75db90d875a044908abb04386967499eaa1707696de7  ./opencode2/session-entries.harness.json
+714869050374e3d554d101038b15dc3bf88e194f0111d141a44602d483a909df  ./opencode2/session-entries.sealed.json
+10394b561be6b11b2a074f6396fdb0e3f9d761a755d9bdca577b6a9008d45bf5  ./pi/session-entries.harness.json
+4f9d2ce1024f9b682ea7b6056c9aa0c7b670d1276dc082156f9f1f110d8cb761  ./pi/session-entries.sealed.json
