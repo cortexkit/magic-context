@@ -424,7 +424,7 @@ describe("createEventHook incremental indexing", () => {
         }
     });
 
-    test("a deleted session forgets the live index writes that still waited", async () => {
+    test("a deleted session forgets the live index writes that failed", async () => {
         __resetMessageIndexAsyncForTests();
         const db = createTestDb();
         const sessionId = "ses-deleted-index";
@@ -452,7 +452,13 @@ describe("createEventHook incremental indexing", () => {
         });
         try {
             indexMessagesAfterOrdinal(db, sessionId, raw, 0);
-            scheduleIncrementalIndex(db, sessionId, "m-1", () => null);
+            let failed = false;
+            scheduleIncrementalIndex(db, sessionId, "m-1", () => {
+                failed = true;
+                throw new Error("the host store cannot be read");
+            });
+            while (!failed) await new Promise<void>((resolve) => setTimeout(resolve, 5));
+            await new Promise<void>((resolve) => setImmediate(resolve));
             await hook({
                 event: { type: "session.deleted", properties: { info: { id: sessionId } } },
             });
