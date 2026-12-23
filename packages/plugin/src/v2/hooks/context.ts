@@ -1410,6 +1410,7 @@ export async function registerContext(context: V2Context) {
 export const USAGE_EVENT_TYPES: readonly string[] = [
     "provider.updated",
     "model.updated",
+    "session.created",
     "session.execution.started",
     "session.execution.succeeded",
     "session.execution.failed",
@@ -2264,6 +2265,12 @@ async function setupContext(
     const tagger = createTagger();
     const deletedSessions = new DeletedSessionTombstones();
     cleanup.deletedSessions = () => deletedSessions.clear();
+    const clearDeletedRows = (sessionID: string) => {
+        if (!db) return;
+        // Recorded first: maintenance retries a clear that fails.
+        markSessionCleanupPending(db, sessionID);
+        clearSession(db, sessionID, false, true);
+    };
     // Sessions whose fork inheritance has been settled in this process (seeded,
     // declined, or not a fork), so the store is asked once per session.
     const forkSeedSettled = new Set<string>();
@@ -2739,6 +2746,12 @@ async function setupContext(
                         }
                         if (!event.data?.sessionID) continue;
                         const sessionID = event.data.sessionID;
+                        if (event.type === "session.created") {
+                            // An import, or a create call with a known id, brings a
+                            // deleted chat back. It is an ordinary chat again.
+                            deletedSessions.delete(sessionID);
+                            continue;
+                        }
                         observeSyntheticAdmissionEvent(context, event);
                         const reverted =
                             event.type === "session.revert.staged" ||
@@ -2901,10 +2914,7 @@ async function setupContext(
                             const failures: unknown[] = [];
                             try {
                                 transform?.clearSessionLogState(sessionID);
-                                if (db) {
-                                    markSessionCleanupPending(db, sessionID);
-                                    clearSession(db, sessionID, false, true);
-                                }
+                                clearDeletedRows(sessionID);
                             } catch (error) {
                                 failures.push(error);
                             }
@@ -5276,6 +5286,7 @@ async function setupContext(
                 compactionOff || hiddenChild ? undefined : generateReplayAnchor(draft.messages);
             beginServedRequest(draft.sessionID);
             const fitGenerationAtStart = fitCatalogGeneration;
+            const deletedAtStart = deletedSessions.has(draft.sessionID);
             let returned = false;
             let outcome: Awaited<ReturnType<typeof runManagedContext>>;
             try {
@@ -5371,8 +5382,23 @@ async function setupContext(
                 // A deletion that arrived while this request ran has already freed the
                 // saved messages and their system prompt. The transform may have saved
                 // them again since, and no later event frees them.
-                if (deletedSessions.has(draft.sessionID))
+                if (deletedSessions.has(draft.sessionID)) {
                     dropSlot(draft.sessionID, "session_deleted");
+                    // The rows this request wrote after the deletion would stay for
+                    // good. A chat already deleted when its request began has come
+                    // back, and the event that says so was missed: keep its rows.
+                    if (!deletedAtStart) {
+                        try {
+                            clearDeletedRows(draft.sessionID);
+                        } catch (error) {
+                            sessionLog(
+                                draft.sessionID,
+                                "v2 clean-up after a deletion during a request failed:",
+                                error,
+                            );
+                        }
+                    }
+                }
                 finishServedRequest(draft, returned);
                 finishTokenCountSidecar(
                     returned && !pass.refused && !deletedSessions.has(draft.sessionID),

@@ -23,3 +23,12 @@ test("refreshes a duplicate tombstone and clears on disposal", () => {
     tombstones.clear();
     expect(tombstones.size).toBe(0);
 });
+
+test("forgets a deletion when the session is created again", () => {
+    const tombstones = new DeletedSessionTombstones();
+    tombstones.add("back");
+    tombstones.add("gone");
+    tombstones.delete("back");
+    expect(tombstones.has("back")).toBe(false);
+    expect(tombstones.has("gone")).toBe(true);
+});
