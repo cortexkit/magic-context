@@ -446,9 +446,11 @@ fn ids(part: &Value) -> Vec<i64> {
 fn daily_list_puts_the_newest_review_first_and_repeats_last_without_moving_other_items() {
     let (_dir, db) = store();
     let retire = || json!({"verdict":"retire","reason":"no longer true"});
+    // Reviewed on two dates and first listed on one: asked again, they keep
+    // the order they were listed in, not the newest review's first.
     proposal(&db, 1, 50, retire());
-    proposal(&db, 1, 51, retire());
-    seal(&db, PROJECT, date(1), true).unwrap();
+    proposal(&db, 2, 51, retire());
+    seal(&db, PROJECT, date(2), true).unwrap();
     for day in [8, 9, 10] {
         let id = i64::from(day) * 10;
         proposal(&db, day, id, retire());

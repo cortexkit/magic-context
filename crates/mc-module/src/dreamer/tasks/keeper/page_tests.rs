@@ -582,6 +582,105 @@ fn a_busy_store_still_serves_the_page_and_records_nothing() {
     );
 }
 
+/// A page can end several proposals before the last one it looked at. An
+/// outdated proposal behind that end belongs to the next page.
+#[test]
+fn a_busy_page_that_ends_early_leaves_no_gap_behind_it() {
+    let mut f = Fixture::new();
+    let mut expected: Vec<(i64, i64)> = Vec::new();
+    for id in 1..=40 {
+        // JSON writes this character as six bytes, so an answer holds far
+        // fewer proposals than the page's own limit lets it collect.
+        let mut fields = json!({"until":"Later","note":"\u{1}".repeat(900)});
+        if id % 3 == 0 {
+            fields["until_date"] = json!("2026-12-10");
+        }
+        f.memory(
+            id,
+            "swe:architecture",
+            &format!("{id}{}", "\u{1}".repeat(900)),
+        );
+        let number = f.proposal(id, "end", fields, &[]);
+        item(&f, 10, id, number, "end");
+        if id % 3 != 0 {
+            expected.push((id, number));
+        }
+    }
+    let db = f.db();
+    f.conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+    db.with_connection(|conn| {
+        let writer = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        let mut met: Vec<(i64, i64)> = Vec::new();
+        let mut next = Some(read_call());
+        while let Some(call) = next {
+            let page = call_as(&mut f, &call, &reader(), Some(&policy(11))).unwrap();
+            let ids = shown(&page);
+            assert!(!ids.is_empty() && met.len() < expected.len(), "{page}");
+            met.extend(ids);
+            next = page
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("Next page, if you answered nothing since this one: ")
+                })
+                .map(|call| serde_json::from_str(call).unwrap());
+        }
+        assert_eq!(met, expected);
+        drop(writer);
+    });
+}
+
+/// The category is matched as every other category is, in any case, and the
+/// session then opens what a page needs: the keeper's data and the files
+/// behind the proposals. A plain list needs neither.
+#[test]
+fn a_page_is_asked_for_in_any_case_and_reads_the_files_behind_it() {
+    let mut f = Fixture::new();
+    let number = proposed(&f, 10, 1, "retire", 95, json!({}));
+    for name in ["keeper-proposals", "Keeper-Proposals", "KEEPER-PROPOSALS"] {
+        let mut input = read_call();
+        input["category"] = json!(name);
+        assert!(memory_tool::uses_keeper(&input), "{name}");
+        assert!(memory_tool::checks_keeper_files(&input), "{name}");
+        let page = call_as(&mut f, &input, &reader(), Some(&policy(11))).unwrap();
+        assert_eq!(shown(&page), [(1, number)], "{name}");
+    }
+    for input in [
+        json!({"action":"list","category":"","content":"","ids":[]}),
+        json!({"action":"get","category":"keeper-proposals","content":"","ids":[1]}),
+    ] {
+        assert!(!memory_tool::uses_keeper(&input), "{input}");
+        assert!(!memory_tool::checks_keeper_files(&input), "{input}");
+    }
+}
+
+#[test]
+fn a_session_whose_memory_pack_is_missing_reads_no_proposals() {
+    let mut f = Fixture::new();
+    proposed(&f, 10, 1, "retire", 95, json!({}));
+    for (shape, context) in crate::memory_profile::desk_tests::unwritable_contexts() {
+        let authority = crate::memory_levels::Authority::from_context(&context).unwrap();
+        let writer = crate::memory_writes::Writer {
+            authority: Some(&authority),
+            ..WRITER
+        };
+        let refused = memory_tool::call_with_keeper(
+            &mut f.conn,
+            &writer,
+            &read_call(),
+            None,
+            &reader(),
+            Some(&policy(11)),
+        );
+        assert_eq!(
+            refused.err().as_deref(),
+            Some("Error: This session's memory pack is not on this computer; no proposals were listed."),
+            "{shape}"
+        );
+    }
+}
+
 #[test]
 fn the_word_for_proposals_can_never_be_a_packs_category() {
     let is_tag = crate::memory_profile::is_category_tag;
