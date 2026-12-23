@@ -259,3 +259,25 @@ fn emergency_reading_a_queued_drop_newer_than_the_reading_takes_nothing_off_it()
         10_000
     );
 }
+
+#[test]
+fn emergency_reading_a_refused_request_held_its_newest_results_too() {
+    // 130k refused: 21k of tasks and small results, a 40k result the model
+    // asked to drop, and 69k fixed. The reading belongs to that result's own
+    // step, but the refused request held it.
+    let mut entries = vec![person(1, 6_000), step(2, 40_000, Some(60_000))];
+    entries.extend((3..=7).map(|ordinal| step(ordinal, 3_000, None)));
+    entries.push(person(8, 10));
+    let (mut session, _, settings) = loaded(&entries);
+    session.index = index_of(entries);
+    session.conditions.last_prompt_tokens = Some(60_000);
+    session.queued.insert(("step-2".into(), PARTS.into()));
+    let view = session
+        .build(&settings, Some(130_000), false, None)
+        .0
+        .expect("an over-limit pass lands the queued drop");
+    assert!(results_touched(Some(&view)).contains("step-2"));
+    // Taking nothing off for the queued drop would show 109k fixed, over the
+    // window, and the emergency lane would drop nothing.
+    assert!(session.next_latch, "the emergency lane dropped nothing");
+}
