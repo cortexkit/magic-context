@@ -4,17 +4,20 @@ import { Database } from "../../shared/sqlite";
 import {
     _getCompartmentChunkSearchCacheStatsForTests,
     _resetCompartmentChunkSearchCacheForTests,
+    _setDecodedSearchPoolMaxBytesForTests,
     loadCompartmentChunkEmbeddingsForSearch,
     peekCompartmentChunkSearchPool,
     type StoredCompartmentChunkEmbedding,
     warmCompartmentChunkSearchPool,
 } from "./compartment-chunk-embedding";
 import { cosineSimilarity } from "./memory/embedding";
+import { runMigrations } from "./migrations";
 import {
     baseSearchPool,
     measureSearchBlockWithClock,
     searchPoolFixture,
 } from "./search-pool-fixture";
+import { initializeDatabase } from "./storage-db";
 
 const load = (db: Database, date: { from: number; to: number } | null = null) =>
     loadCompartmentChunkEmbeddingsForSearch(db, "session", "/project", "model", date);
@@ -396,6 +399,324 @@ test("a background warm after an append probes and decodes only the new rows", a
         expect(warm?.[0].vector).toBe(first?.[0].vector);
     } finally {
         fixture.close();
+        _resetCompartmentChunkSearchCacheForTests();
+    }
+});
+
+const OVERSIZE_DIMS = 1024;
+const OVERSIZE_VECTOR_BYTES = OVERSIZE_DIMS * 4;
+
+/** Let `ms` pass on the clock that the pool upkeep reads. */
+function advanceClock(ms: number) {
+    const now = performance.now.bind(performance);
+    return spyOn(performance, "now").mockImplementation(() => now() + ms);
+}
+
+/** Warm a scope and report its outcome with the work it cost. */
+async function warmCost(db: Database, model = "model", session = "session") {
+    const before = _getCompartmentChunkSearchCacheStatsForTests();
+    const { outcome } = await warmCompartmentChunkSearchPool(db, session, "/project", model);
+    const after = _getCompartmentChunkSearchCacheStatsForTests();
+    return {
+        outcome,
+        decoded: after.rowsDecoded - before.rowsDecoded,
+        probes: after.probes + after.tailProbes - before.probes - before.tailProbes,
+    };
+}
+
+test("a scope whose vectors alone exceed the budget is refused without reading a row, also as it grows", async () => {
+    const fixture = searchPoolFixture(10, OVERSIZE_DIMS);
+    try {
+        _setDecodedSearchPoolMaxBytesForTests(10 * OVERSIZE_VECTOR_BYTES - 1);
+        const refused = { outcome: "too-large", decoded: 0, probes: 0 } as const;
+        expect(await warmCost(fixture.db)).toEqual(refused);
+        for (const id of [11, 12]) {
+            fixture.add(id);
+            expect(await warmCost(fixture.db)).toEqual(refused);
+        }
+        // Five rows and their metadata fit, so the pool is built again.
+        fixture.db.prepare("DELETE FROM compartment_chunk_embeddings WHERE id > 5").run();
+        expect(await warmCost(fixture.db)).toMatchObject({ outcome: "refreshed", decoded: 5 });
+        expect(peekCompartmentChunkSearchPool(fixture.db, "session", "/project", "model")).toEqual(
+            baseSearchPool(fixture.db),
+        );
+    } finally {
+        fixture.close();
+        _resetCompartmentChunkSearchCacheForTests();
+    }
+});
+
+test("a scope whose vectors exactly fill the budget is judged by its decoded size", async () => {
+    const fixture = searchPoolFixture(10, OVERSIZE_DIMS);
+    try {
+        _setDecodedSearchPoolMaxBytesForTests(10 * OVERSIZE_VECTOR_BYTES);
+        expect(await warmCost(fixture.db)).toMatchObject({ outcome: "too-large", decoded: 10 });
+    } finally {
+        fixture.close();
+        _resetCompartmentChunkSearchCacheForTests();
+    }
+});
+
+test("a pool of exactly the budget is kept; one byte more is decoded once and not again while it grows", async () => {
+    const fixture = searchPoolFixture(10, OVERSIZE_DIMS);
+    try {
+        await warmCost(fixture.db);
+        const size = _getCompartmentChunkSearchCacheStatsForTests().bytes;
+        _resetCompartmentChunkSearchCacheForTests();
+        _setDecodedSearchPoolMaxBytesForTests(size);
+        expect(await warmCost(fixture.db)).toMatchObject({ outcome: "refreshed", decoded: 10 });
+        expect(_getCompartmentChunkSearchCacheStatsForTests().bytes).toBe(size);
+
+        _resetCompartmentChunkSearchCacheForTests();
+        _setDecodedSearchPoolMaxBytesForTests(size - 1);
+        expect(await warmCost(fixture.db)).toMatchObject({ outcome: "too-large", decoded: 10 });
+        const refused = { outcome: "too-large", decoded: 0, probes: 0 } as const;
+        expect(await warmCost(fixture.db)).toEqual(refused);
+        fixture.add(11);
+        expect(await warmCost(fixture.db)).toEqual(refused);
+        // The rows that were too large are all still there without the new one.
+        fixture.db.prepare("DELETE FROM compartment_chunk_embeddings WHERE id = 11").run();
+        expect(await warmCost(fixture.db)).toEqual(refused);
+        fixture.db.prepare("DELETE FROM compartment_chunk_embeddings WHERE id = 4").run();
+        expect(await warmCost(fixture.db)).toMatchObject({ outcome: "refreshed", decoded: 9 });
+        expect(peekCompartmentChunkSearchPool(fixture.db, "session", "/project", "model")).toEqual(
+            baseSearchPool(fixture.db),
+        );
+    } finally {
+        fixture.close();
+        _resetCompartmentChunkSearchCacheForTests();
+    }
+});
+
+test("a scope is judged again within a minute of its rows moving to another project in place", async () => {
+    const small = new Float32Array(1).fill(0.5);
+    const move = (db: Database, id: number, project: string) =>
+        db
+            .prepare("UPDATE compartment_chunk_embeddings SET project_path = ? WHERE id = ?")
+            .run(project, id);
+    // Neither move inserts or deletes a row, so the session's signature stays.
+    const moves: [string, (db: Database) => void][] = [
+        // Same count, other id sum.
+        [
+            "one row replaced by another",
+            (db) => {
+                move(db, 5, "/other");
+                move(db, 6, "/project");
+            },
+        ],
+        // Same id sum (1 + 5 = 6), other count.
+        [
+            "two rows replaced by one",
+            (db) => {
+                move(db, 1, "/other");
+                move(db, 5, "/other");
+                move(db, 6, "/project");
+            },
+        ],
+    ];
+    for (const [label, apply] of moves) {
+        const fixture = searchPoolFixture(5, OVERSIZE_DIMS);
+        try {
+            fixture.add(6, "session", "/other", small);
+            fixture.add(7);
+            await warmCost(fixture.db);
+            const size = _getCompartmentChunkSearchCacheStatsForTests().bytes;
+            _resetCompartmentChunkSearchCacheForTests();
+            _setDecodedSearchPoolMaxBytesForTests(size - 1);
+            expect((await warmCost(fixture.db)).outcome, label).toBe("too-large");
+            apply(fixture.db);
+            const clock = advanceClock(60_000);
+            try {
+                expect((await warmCost(fixture.db)).outcome, label).toBe("refreshed");
+            } finally {
+                clock.mockRestore();
+            }
+        } finally {
+            fixture.close();
+            _resetCompartmentChunkSearchCacheForTests();
+        }
+    }
+});
+
+test("a refused scope compares its own rows only after a deletion in the session or a minute", async () => {
+    const fixture = searchPoolFixture(10, OVERSIZE_DIMS);
+    let scopeReads = 0;
+    const prepare = fixture.db.prepare.bind(fixture.db);
+    const observer = spyOn(fixture.db, "prepare").mockImplementation((sql: string) => {
+        const statement = prepare(sql);
+        if (sql.includes("INDEXED BY")) {
+            const get = statement.get.bind(statement);
+            statement.get = (...args: unknown[]) => {
+                scopeReads++;
+                return get(...(args as []));
+            };
+        }
+        return statement;
+    });
+    const readsOfNextWarm = async () => {
+        scopeReads = 0;
+        expect((await warmCost(fixture.db)).outcome).toBe("too-large");
+        return scopeReads;
+    };
+    try {
+        fixture.add(11, "session", "/other");
+        _setDecodedSearchPoolMaxBytesForTests(9 * OVERSIZE_VECTOR_BYTES);
+        expect(await readsOfNextWarm()).toBe(1);
+        expect(await readsOfNextWarm()).toBe(0);
+        fixture.add(12);
+        expect(await readsOfNextWarm()).toBe(0);
+        // Another scope's row: this scope is compared once and stays refused.
+        fixture.db.prepare("DELETE FROM compartment_chunk_embeddings WHERE id = 11").run();
+        expect(await readsOfNextWarm()).toBe(1);
+        expect(await readsOfNextWarm()).toBe(0);
+        const clock = advanceClock(60_000);
+        try {
+            expect(await readsOfNextWarm()).toBe(1);
+            expect(await readsOfNextWarm()).toBe(0);
+        } finally {
+            clock.mockRestore();
+        }
+    } finally {
+        observer.mockRestore();
+        fixture.close();
+        _resetCompartmentChunkSearchCacheForTests();
+    }
+});
+
+test("each scope of a session is judged by its own rows, not by those of other models and projects", async () => {
+    const fixture = searchPoolFixture(3, OVERSIZE_DIMS);
+    try {
+        for (let id = 4; id <= 13; id++) {
+            fixture.add(id, "session", "/project", undefined, "large-model");
+            fixture.add(id + 100, "session", "/other-project");
+            fixture.add(id + 200, "other-session", "/project");
+        }
+        _setDecodedSearchPoolMaxBytesForTests(8 * OVERSIZE_VECTOR_BYTES);
+        expect(await warmCost(fixture.db, "large-model")).toEqual({
+            outcome: "too-large",
+            decoded: 0,
+            probes: 0,
+        });
+        expect(await warmCost(fixture.db)).toMatchObject({ outcome: "refreshed", decoded: 3 });
+        expect(peekCompartmentChunkSearchPool(fixture.db, "session", "/project", "model")).toEqual(
+            baseSearchPool(fixture.db),
+        );
+    } finally {
+        fixture.close();
+        _resetCompartmentChunkSearchCacheForTests();
+    }
+});
+
+test("a scope that changed its vector size at either end is not refused by its larger rows", async () => {
+    const small = new Float32Array(8).fill(0.5);
+    for (const largeRow of [1, 6]) {
+        const fixture = searchPoolFixture(0, OVERSIZE_DIMS);
+        try {
+            for (let id = 1; id <= 6; id++)
+                fixture.add(id, "session", "/project", id === largeRow ? undefined : small);
+            _setDecodedSearchPoolMaxBytesForTests(5 * OVERSIZE_VECTOR_BYTES);
+            expect(await warmCost(fixture.db), `large row ${largeRow}`).toMatchObject({
+                outcome: "refreshed",
+                decoded: 6,
+            });
+        } finally {
+            fixture.close();
+            _resetCompartmentChunkSearchCacheForTests();
+        }
+    }
+});
+
+test("a scope is compared with the whole budget, and refusing one leaves other pools alone", async () => {
+    const fixture = searchPoolFixture(4, OVERSIZE_DIMS);
+    try {
+        for (let id = 11; id <= 14; id++) fixture.add(id, "second");
+        const budget = 7 * OVERSIZE_VECTOR_BYTES;
+        _setDecodedSearchPoolMaxBytesForTests(budget);
+        expect((await warmCost(fixture.db)).outcome).toBe("refreshed");
+        const first = _getCompartmentChunkSearchCacheStatsForTests().bytes;
+        // What the first pool leaves free cannot hold the second one's vectors.
+        expect(budget - first).toBeLessThan(4 * OVERSIZE_VECTOR_BYTES);
+        expect((await warmCost(fixture.db, "model", "second")).outcome).toBe("refreshed");
+        expect(
+            peekCompartmentChunkSearchPool(fixture.db, "session", "/project", "model"),
+        ).toBeNull();
+
+        for (let id = 5; id <= 8; id++) fixture.add(id);
+        const second = _getCompartmentChunkSearchCacheStatsForTests().bytes;
+        expect((await warmCost(fixture.db)).outcome).toBe("too-large");
+        expect(_getCompartmentChunkSearchCacheStatsForTests().bytes).toBe(second);
+        // A cached pool that outgrew the budget no longer takes up memory.
+        for (let id = 15; id <= 18; id++) fixture.add(id, "second");
+        expect(await warmCost(fixture.db, "model", "second")).toEqual({
+            outcome: "too-large",
+            decoded: 0,
+            probes: 0,
+        });
+        expect(_getCompartmentChunkSearchCacheStatsForTests().bytes).toBe(0);
+    } finally {
+        fixture.close();
+        _resetCompartmentChunkSearchCacheForTests();
+    }
+});
+
+test("a warm inside a transaction does not mark the scope as too large", async () => {
+    const fixture = searchPoolFixture(3);
+    try {
+        fixture.db.exec("BEGIN");
+        // The pool is not kept because the view is local to the transaction.
+        await warmCost(fixture.db);
+        fixture.db.exec("ROLLBACK");
+        expect((await warmCost(fixture.db)).outcome).toBe("refreshed");
+        expect(peekCompartmentChunkSearchPool(fixture.db, "session", "/project", "model")).toEqual(
+            baseSearchPool(fixture.db),
+        );
+    } finally {
+        fixture.close();
+        _resetCompartmentChunkSearchCacheForTests();
+    }
+});
+
+test("the metadata statements of a warm select no column stored after the vector and count from indexes", async () => {
+    const db = new Database(":memory:");
+    const statements: string[] = [];
+    try {
+        initializeDatabase(db);
+        runMigrations(db);
+        const prepare = db.prepare.bind(db);
+        const observer = spyOn(db, "prepare").mockImplementation((sql: string) => {
+            statements.push(sql);
+            return prepare(sql);
+        });
+        await warmCompartmentChunkSearchPool(db, "session", "/project", "model");
+        observer.mockRestore();
+        const columns = (
+            db.prepare("PRAGMA table_info(compartment_chunk_embeddings)").all() as {
+                name: string;
+            }[]
+        ).map((column) => column.name);
+        const stored = columns.slice(0, columns.indexOf("vector") + 1);
+        expect(columns.length).toBeGreaterThan(stored.length);
+
+        const probe = statements.find((sql) => sql.includes("length(e.vector)"));
+        if (!probe) throw new Error("The warm ran no metadata probe");
+        const probed = [...probe.matchAll(/\be\.(\w+)/g)].map((match) => match[1]);
+        expect(probed).toContain("vector");
+        expect(probed.filter((column) => !stored.includes(column))).toEqual([]);
+        // The vector itself is only measured, never read.
+        expect(probe.replaceAll("length(e.vector)", "")).not.toContain("e.vector");
+
+        const count = statements.find((sql) => sql.includes("INDEXED BY"));
+        if (!count) throw new Error("The warm did not count the scope's rows");
+        const plan = (
+            db.prepare(`EXPLAIN QUERY PLAN ${count}`).all("session", 1, "/project", "model") as {
+                detail: string;
+            }[]
+        ).map((step) => step.detail);
+        const reads = plan.filter((detail) => /^(SEARCH|SCAN)/.test(detail));
+        expect(reads).toHaveLength(2);
+        for (const read of reads) expect(read).toContain("USING COVERING INDEX");
+    } finally {
+        db.close();
         _resetCompartmentChunkSearchCacheForTests();
     }
 });
