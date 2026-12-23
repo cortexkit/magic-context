@@ -22,6 +22,7 @@ import {
     indexSingleMessage,
     isMessageIndexReconciledThrough,
     isMessageIndexSourceCurrent,
+    markMessageIndexDirty,
 } from "./message-index";
 import type { IndexWorkerMeasurements } from "./message-index-bounded";
 import type { createMessageIndexReconciler } from "./message-index-reconcile-client";
@@ -44,6 +45,11 @@ const sessionEpochs = new Map<string, number>();
  * session: until the record exists, nothing else tells undone rows from kept ones.
  */
 const unrecordedUndos = new Map<string, string | undefined>();
+/**
+ * The lowest ordinal per session whose live index write failed. The store gets this
+ * position before a row is written, but the same busy database can refuse that too.
+ */
+const failedPositions = new Map<string, number>();
 
 /** Changes whenever queued raw-message work belongs to an obsolete history. */
 export function getMessageIndexEpoch(sessionId: string): number {
@@ -335,6 +341,16 @@ function markUnannouncedUndo(
     heapHolder.endCheckedSessions.add(sessionId);
 }
 
+/** Make reconciliation start at the lowest failed position, also in a later process. */
+function storeFailedPosition(db: Database, sessionId: string): void {
+    const ordinal = failedPositions.get(sessionId);
+    if (ordinal === undefined) return;
+    // Reconciliation reads everything behind the watermark anyway.
+    if (ordinal <= getLastIndexedOrdinal(db, sessionId))
+        withSqliteBackgroundWriter(() => markMessageIndexDirty(db, sessionId, ordinal));
+    failedPositions.delete(sessionId);
+}
+
 /** Delete the rows an undo left behind, one bounded transaction at a time. */
 async function removeUndoneIndexRows(
     db: Database,
@@ -429,6 +445,7 @@ async function reconcileSessionIndex(
                         ? readMessages.getCount(sessionId)
                         : (fallbackSnapshot = fullReader?.(sessionId) ?? []).length;
             markUnannouncedUndo(db, sessionId, readMessages, highest, finalWatermark);
+            storeFailedPosition(db, sessionId);
             let cursor = getMessageIndexReconciliationStartOrdinal(db, sessionId);
             let after = cursor === previous?.count ? previous.after : undefined;
 
@@ -742,7 +759,14 @@ export function scheduleIncrementalIndex(
                 }
 
                 const wasReconciled = heapHolder.reconciledSessions.delete(sessionId);
-                await indexSingleMessageOffThread(db, sessionId, message);
+                try {
+                    storeFailedPosition(db, sessionId);
+                    await indexSingleMessageOffThread(db, sessionId, message);
+                } catch (error) {
+                    const lowest = failedPositions.get(sessionId) ?? message.ordinal;
+                    failedPositions.set(sessionId, Math.min(lowest, message.ordinal));
+                    throw error;
+                }
                 if (
                     (sessionEpochs.get(sessionId) ?? 0) !== epoch ||
                     !heapHolder.pendingIncrementalKeys.has(schedulingKey)
@@ -1010,6 +1034,7 @@ export function clearSessionTracking(sessionId: string): void {
 export function forgetDeletedSessionIndex(sessionId: string): void {
     clearSessionTracking(sessionId);
     unrecordedUndos.delete(sessionId);
+    failedPositions.delete(sessionId);
 }
 
 function invalidateIncrementalWork(sessionId: string): void {
@@ -1038,6 +1063,7 @@ function invalidateIncrementalWork(sessionId: string): void {
 export function __resetMessageIndexAsyncForTests(): void {
     for (const sessionId of indexCancellations.keys()) clearSessionTracking(sessionId);
     unrecordedUndos.clear();
+    failedPositions.clear();
     heapHolder.clearAndReindexScheduledSessions.clear();
     for (const timer of heapHolder.incrementalTimers.values()) {
         clearTimeout(timer);

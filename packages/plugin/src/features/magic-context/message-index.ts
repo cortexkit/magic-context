@@ -731,11 +731,15 @@ function indexSingleMessageInTransaction(
                 message.createdAt,
             );
         }
+        // A floor at this ordinal means an earlier attempt failed. The floor keeps only
+        // the lowest failed position, so a later message may have failed as well: move
+        // the floor on instead of clearing it, unless nothing indexed lies behind it.
+        const nextDirtyFloor = message.ordinal < currentWatermark ? message.ordinal + 1 : null;
         setIndexProgress(
             db,
             sessionId,
             currentWatermark,
-            dirtyFloorBeforeAttempt === message.ordinal ? null : dirtyFloorBeforeAttempt,
+            dirtyFloorBeforeAttempt === message.ordinal ? nextDirtyFloor : dirtyFloorBeforeAttempt,
             now,
         );
         return true;

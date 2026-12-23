@@ -119,11 +119,12 @@ async function settled(): Promise<void> {
 /**
  * Let every live index write fail as if another process held the writer. Only the
  * row writes fail: the repair position is stored in an earlier transaction, and a
- * trigger also reaches the connection that a worker thread opens for itself.
+ * trigger also reaches the connection that a worker thread opens for itself. With
+ * `message_history_index` the repair position cannot be stored either.
  */
-function failIndexWrites(): () => void {
+function failIndexWrites(table = "message_history_source"): () => void {
     for (const event of ["INSERT", "UPDATE"])
-        db.exec(`CREATE TRIGGER busy_${event} BEFORE ${event} ON message_history_source
+        db.exec(`CREATE TRIGGER busy_${event} BEFORE ${event} ON ${table}
             BEGIN SELECT RAISE(ABORT, 'database is locked'); END`);
     return () => db.exec("DROP TRIGGER busy_INSERT; DROP TRIGGER busy_UPDATE");
 }
@@ -415,6 +416,126 @@ describe("a reconciliation that passes messages it indexed before", () => {
         } finally {
             raw.close();
         }
+    });
+});
+
+describe("the position a repair starts from", () => {
+    const edited = (ordinal: number) => message(ordinal, `edited ${ordinal}`, 2);
+
+    /** A host with the given edits, counting the pages a reconciliation reads. */
+    function hostWith(edits: number[]) {
+        const messages = history().map((entry) =>
+            edits.includes(entry.ordinal) ? edited(entry.ordinal) : entry,
+        );
+        const host = {
+            pagesRead: 0,
+            getCount: () => messages.length,
+            readPage: (_session: string, after: number, limit: number, through: number) => {
+                // The check of the index end reads single messages.
+                if (limit > 1) host.pagesRead++;
+                return messages.slice(after, Math.min(after + limit, through));
+            },
+        };
+        return host;
+    }
+
+    function failEdit(ordinal: number): void {
+        const recover = failIndexWrites();
+        expect(() => indexSingleMessage(db, SESSION, edited(ordinal))).toThrow("locked");
+        recover();
+    }
+
+    /** Reconcile as a newly started process would, which knows only the store. */
+    async function restartAndReconcile(host: ReturnType<typeof hostWith>): Promise<void> {
+        __resetMessageIndexAsyncForTests();
+        scheduleReconciliation(db, SESSION, host);
+        await settled();
+    }
+
+    beforeEach(() => {
+        indexMessagesAfterOrdinal(db, SESSION, history(), 0);
+    });
+
+    it("moves on when a retry succeeds, because a later edit may have failed too", async () => {
+        failEdit(120);
+        failEdit(5);
+        expect(getDirtyIndexFloor(db, SESSION)).toBe(5);
+        expect(indexSingleMessage(db, SESSION, edited(5))).toBe(true);
+        expect(getDirtyIndexFloor(db, SESSION)).toBe(6);
+        await restartAndReconcile(hostWith([5, 120]));
+        expect(searchHits("secretword120")).toEqual([]);
+        expect(indexedTexts().get("m-120")).toBe("edited 120");
+        expect(getDirtyIndexFloor(db, SESSION)).toBeNull();
+    });
+
+    it("stays when a message above it succeeds", async () => {
+        failEdit(5);
+        failEdit(20);
+        expect(indexSingleMessage(db, SESSION, edited(20))).toBe(true);
+        expect(getDirtyIndexFloor(db, SESSION)).toBe(5);
+        await restartAndReconcile(hostWith([5, 20]));
+        expect(searchHits("secretword5")).toEqual([]);
+        expect(getDirtyIndexFloor(db, SESSION)).toBeNull();
+    });
+
+    it("goes away when the retried message is the last one", async () => {
+        failEdit(MESSAGES);
+        expect(getDirtyIndexFloor(db, SESSION)).toBe(MESSAGES);
+        expect(indexSingleMessage(db, SESSION, edited(MESSAGES))).toBe(true);
+        expect(getDirtyIndexFloor(db, SESSION)).toBeNull();
+        const host = hostWith([MESSAGES]);
+        await restartAndReconcile(host);
+        expect(host.pagesRead).toBe(0);
+    });
+
+    it("goes away with one reconciliation when nothing behind it differs", async () => {
+        failEdit(5);
+        indexSingleMessage(db, SESSION, edited(5));
+        expect(getDirtyIndexFloor(db, SESSION)).toBe(6);
+        const host = hostWith([5]);
+        await restartAndReconcile(host);
+        expect(getDirtyIndexFloor(db, SESSION)).toBeNull();
+        expect(getLastIndexedOrdinal(db, SESSION)).toBe(MESSAGES);
+        expect(host.pagesRead).toBe(3);
+        // The next start has nothing left to read.
+        await restartAndReconcile(host);
+        expect(host.pagesRead).toBe(3);
+    });
+
+    describe("when the store refuses the position as well", () => {
+        beforeEach(async () => {
+            const recover = failIndexWrites("message_history_index");
+            for (const ordinal of [120, 5])
+                scheduleIncrementalIndex(db, SESSION, `m-${ordinal}`, edited(ordinal));
+            await settled();
+            expect(getDirtyIndexFloor(db, SESSION)).toBeNull();
+            recover();
+            // Drops the scheduled retries; errors other than a busy database have none.
+            clearSessionTracking(SESSION);
+        });
+
+        it("is stored by the next live write of the session", async () => {
+            scheduleIncrementalIndex(db, SESSION, "m-50", edited(50));
+            await settled();
+            expect(getDirtyIndexFloor(db, SESSION)).toBe(5);
+            await restartAndReconcile(hostWith([5, 50, 120]));
+            expect(searchHits("secretword5 OR secretword50 OR secretword120")).toEqual([]);
+            expect(getDirtyIndexFloor(db, SESSION)).toBeNull();
+        });
+
+        it("is where the next reconciliation starts", async () => {
+            const host = hostWith([5, 120]);
+            scheduleReconciliation(db, SESSION, host);
+            await settled();
+            expect(searchHits("secretword5 OR secretword120")).toEqual([]);
+            expect(getDirtyIndexFloor(db, SESSION)).toBeNull();
+            // Once stored, the position is not applied a second time.
+            const read = host.pagesRead;
+            clearSessionTracking(SESSION);
+            scheduleReconciliation(db, SESSION, host);
+            await settled();
+            expect(host.pagesRead).toBe(read);
+        });
     });
 });
 
