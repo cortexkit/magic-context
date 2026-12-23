@@ -282,9 +282,14 @@ function logReconciliationStall(sessionId: string, reason: string): void {
 }
 
 /** The host's message count, its single messages, and what it still shares with the index. */
-function hostHistory(db: Database, sessionId: string, source: MessageReconciliationSource) {
+function hostHistory(
+    db: Database,
+    sessionId: string,
+    source: MessageReconciliationSource,
+    knownCount?: number,
+) {
     const all = source.readPage || typeof source !== "function" ? null : source(sessionId);
-    const count = all?.length ?? source.getCount?.(sessionId) ?? 0;
+    const count = knownCount ?? all?.length ?? source.getCount?.(sessionId) ?? 0;
     const messageAt = (ordinal: number): RawMessage | undefined =>
         all
             ? all.find((message) => message.ordinal === ordinal)
@@ -318,13 +323,12 @@ function markUnannouncedUndo(
     db: Database,
     sessionId: string,
     source: MessageReconciliationSource,
+    highest: number,
+    hostCount: number,
 ): void {
     if (!source.readPage || heapHolder.endCheckedSessions.has(sessionId)) return;
-    // Read before the host's count: every indexed message was in the host first, so
-    // a lower count can only mean that the host lost messages.
-    const highest = getHighestIndexedOrdinal(db, sessionId);
     if (highest > 0) {
-        const kept = hostHistory(db, sessionId, source).findKeptOrdinal();
+        const kept = hostHistory(db, sessionId, source, hostCount).findKeptOrdinal();
         if (kept > 0 && kept < highest)
             withSqliteBackgroundWriter(() => markMessagesUndone(db, sessionId, kept));
     }
@@ -404,7 +408,9 @@ async function reconcileSessionIndex(
         let fallbackSnapshot: RawMessage[] | null = null;
         try {
             const fullReader = typeof readMessages === "function" ? readMessages : null;
-            markUnannouncedUndo(db, sessionId, readMessages);
+            // Read before the host's count: every indexed message was in the host first,
+            // so a lower count can only mean that the host lost messages.
+            const highest = getHighestIndexedOrdinal(db, sessionId);
             const revision = readMessages.getRevision?.(sessionId);
             const previous = heapHolder.reconciledSnapshots.get(sessionId);
             const finalWatermark =
@@ -422,6 +428,7 @@ async function reconcileSessionIndex(
                       : readMessages.getCount
                         ? readMessages.getCount(sessionId)
                         : (fallbackSnapshot = fullReader?.(sessionId) ?? []).length;
+            markUnannouncedUndo(db, sessionId, readMessages, highest, finalWatermark);
             let cursor = getMessageIndexReconciliationStartOrdinal(db, sessionId);
             let after = cursor === previous?.count ? previous.after : undefined;
 

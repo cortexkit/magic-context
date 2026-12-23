@@ -1,14 +1,13 @@
 /// <reference types="bun-types" />
 
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { RawMessage } from "../../hooks/magic-context/read-session-raw";
 import * as bootQuiet from "../../plugin/boot-quiet";
 import type { Database } from "../../shared/sqlite";
 import { closeQuietly } from "../../shared/sqlite-helpers";
 import { openTestDb } from "../../shared/test-db";
+import { cleanupTestTempDir, createTestTempDir } from "../../shared/test-temp-dir";
 import { renderSearchArchive } from "../../tools/ctx-expand/search-archive";
 import { incrementCompressionDepth } from "./compression-depth-storage";
 import {
@@ -172,7 +171,7 @@ function expectIndexMatches(messages: RawMessage[]): void {
 beforeEach(() => {
     bootQuiet.setBootQuietPeriodForTests(null);
     __resetMessageIndexAsyncForTests();
-    root = mkdtempSync(join(tmpdir(), "mc-undo-index-"));
+    root = createTestTempDir("undo-index-").dir;
     db = openTestDb(join(root, "context.db"));
     db.exec("PRAGMA journal_mode=WAL");
     initializeDatabase(db);
@@ -185,7 +184,7 @@ afterEach(async () => {
     closeQuietly(other);
     closeQuietly(db);
     __resetMessageIndexAsyncForTests();
-    rmSync(root, { recursive: true, force: true });
+    cleanupTestTempDir(root);
 });
 
 describe("the kept part of an undo", () => {
