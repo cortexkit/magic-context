@@ -458,7 +458,7 @@ impl<'a> RunnerMove<'a> {
         if old_progress.is_none() {
             self.check_shared_search_key(conn)?;
         }
-        let numbering = match sealed {
+        let mut numbering = match sealed {
             Some(sealed) => Numbering::runner_closed(
                 messages,
                 &request.newest,
@@ -467,6 +467,13 @@ impl<'a> RunnerMove<'a> {
             )?,
             None => Numbering::runner_for_move(messages, &request.newest, request.changes_name())?,
         };
+        if let Some(sealed) = sealed {
+            if let Some(entry) =
+                closed_plan::summary_limit(conn, (source, session_id), &sealed.closed)?
+            {
+                numbering.limit_summaries(entry);
+            }
+        }
         if numbering.translates_ids() && !request.changes_name() {
             return Err("translated_move_requires_new_session: source and destination harness/session keys must differ".into());
         }

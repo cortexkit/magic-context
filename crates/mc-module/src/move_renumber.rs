@@ -428,6 +428,8 @@ pub struct Numbering {
     changes_ids: bool,
     /// An implicit identity range, not a row per already closed message.
     closed_through: i64,
+    /// The last entry a summary may claim ([`Numbering::summary_range`]).
+    summary_limit: Option<i64>,
 }
 
 pub(crate) type PiSummaryRange = (i64, i64, i64, String, String);
@@ -611,6 +613,7 @@ impl Numbering {
             merged,
             changes_ids: translates_ids,
             closed_through: closed_through as i64,
+            summary_limit: None,
         })
     }
 
@@ -687,6 +690,7 @@ impl Numbering {
             merged: HashMap::new(),
             changes_ids: false,
             closed_through: 0,
+            summary_limit: None,
         })
     }
 
@@ -796,6 +800,7 @@ impl Numbering {
             merged: HashMap::new(),
             changes_ids: false,
             closed_through: 0,
+            summary_limit: None,
         })
     }
 
@@ -1063,7 +1068,7 @@ impl Numbering {
             return Ok(());
         }
         let (first, last) = self
-            .range(summary.start_message, summary.end_message)
+            .summary_range(summary.start_message, summary.end_message)
             .ok_or("history_head_unavailable: summary has no mapped range")?;
         summary.start_message_id = self
             .endpoint(summary.start_message, first, &summary.start_message_id)
@@ -1087,7 +1092,7 @@ impl Numbering {
             return Ok(());
         }
         let range = self
-            .range(stretch.first_message, stretch.last_message)
+            .summary_range(stretch.first_message, stretch.last_message)
             .ok_or("history_head_unavailable: a valid stretch has no mapped range")?;
         let start = before.partition_point(|summary| summary.sequence < stretch.first_sequence);
         let end = before.partition_point(|summary| summary.sequence <= stretch.last_sequence);
@@ -1287,6 +1292,26 @@ impl Numbering {
             .filter_map(|numbered| numbered.through)
             .max()?;
         Some((first as i64, last as i64))
+    }
+
+    /// Let no summary claim an entry after `entry`, the last one that holds
+    /// only summarized messages.
+    pub(crate) fn limit_summaries(&mut self, entry: u64) {
+        self.summary_limit = Some(entry as i64);
+    }
+
+    /// The entries that a summary of `start..=end` may claim. The destination
+    /// can join the last summarized message with the first one that has no
+    /// summary. A summary that claimed the joined entry would take both out of
+    /// the next request, and the summarizer would start after it, so nobody
+    /// would ever have read the second one. The summary ends before that entry
+    /// instead, and the first message is summarized a second time. A summary
+    /// of nothing but joined messages keeps its text and shares the entry
+    /// before with the summary that ends there.
+    pub(crate) fn summary_range(&self, start: i64, end: i64) -> Option<(i64, i64)> {
+        let (first, last) = self.range(start, end)?;
+        let last = self.summary_limit.map_or(last, |limit| last.min(limit));
+        Some((first.min(last), last))
     }
 
     /// The last entry at or before the plugin's position `ordinal`; 0 before
@@ -1999,7 +2024,7 @@ impl Rewrite<'_> {
         rows.retain(|row| !is_detached(row));
         let ranges: Vec<_> = rows
             .iter()
-            .map(|&(_, _, start, end, _, _)| self.numbering.range(start, end))
+            .map(|&(_, _, start, end, _, _)| self.numbering.summary_range(start, end))
             .collect();
         let gaps = self
             .numbering
@@ -2209,7 +2234,7 @@ impl Rewrite<'_> {
                 stretch.first_message,
                 stretch.last_message,
             );
-            let Some((first, last)) = self.numbering.range(old_first, old_last) else {
+            let Some((first, last)) = self.numbering.summary_range(old_first, old_last) else {
                 self.obstacle(
                     "history_stretch_unmapped",
                     1,
@@ -2227,7 +2252,7 @@ impl Rewrite<'_> {
             // the transcript's message ids.
             for member in &mut mapped_members {
                 let old = (member.start_message, member.end_message);
-                let Some(mapped) = self.numbering.range(old.0, old.1) else {
+                let Some(mapped) = self.numbering.summary_range(old.0, old.1) else {
                     self.obstacle(
                         "history_stretch_unmapped",
                         1,
@@ -2289,7 +2314,14 @@ impl Rewrite<'_> {
                     table,
                     "memory_observations" | "compartment_chunk_embeddings"
                 ) {
-                self.evidence_range(from, to).0
+                let (first, last) = self.evidence_range(from, to).0;
+                match self.numbering.summary_limit {
+                    // A vector describes a part of its summary's range.
+                    Some(limit) if table == "compartment_chunk_embeddings" => {
+                        (first.min(limit), last.min(limit))
+                    }
+                    _ => (first, last),
+                }
             } else if let Some(range) = self.numbering.range(from, to) {
                 range
             } else {

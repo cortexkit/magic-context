@@ -147,6 +147,44 @@ impl RunnerMove<'_> {
     }
 }
 
+/// The last destination entry that holds only messages through `through`, and
+/// that a cut may end on.
+fn last_whole_entry(closed: &Closed, through: u64, rows: usize) -> (u64, &str) {
+    let covered = closed
+        .kept
+        .iter()
+        .take(rows)
+        .take_while(|row| !sources(row).iter().any(|message| message.ordinal > through))
+        .count();
+    avoid_split_tool(closed, covered).checked_sub(1).map_or(
+        (closed.border.ordinal, closed.border.mid.as_str()),
+        |index| {
+            let entry = &closed.kept[index].entry;
+            (entry.ordinal, entry.mid.as_str())
+        },
+    )
+}
+
+/// The last entry that the chat's summaries may claim, or none when it has no
+/// summary after the border.
+pub(super) fn summary_limit(
+    conn: &Connection,
+    (harness, session): (&str, &str),
+    closed: &Closed,
+) -> Result<Option<u64>, String> {
+    let through: Option<i64> = conn
+        .query_row(
+            "SELECT MAX(end_message) FROM compartments WHERE session_id=?1 AND harness=?2",
+            params![session, harness],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(through
+        .and_then(|through| u64::try_from(through).ok())
+        .filter(|through| *through > closed.border.ordinal)
+        .map(|through| last_whole_entry(closed, through, closed.kept.len()).0))
+}
+
 /// Extend coverage only through consecutive written summaries. A merged
 /// entry is safe to cut only if all of its source messages are covered.
 pub(super) fn first_cut<'a>(
@@ -184,19 +222,11 @@ pub(super) fn first_cut<'a>(
         }
         covered = covered.max(end);
     }
-    let covered_rows = closed
-        .kept
-        .iter()
-        .take(closed.kept.len().saturating_sub(1))
-        .take_while(|row| !sources(row).iter().any(|message| message.ordinal > covered))
-        .count();
-    let cut = avoid_split_tool(closed, covered_rows);
-    Ok(cut.checked_sub(1).map_or(
-        (closed.border.ordinal, closed.border.mid.as_str()),
-        |index| {
-            let entry = &closed.kept[index].entry;
-            (entry.ordinal, entry.mid.as_str())
-        },
+    // The newest message stays visible even when a summary covers it.
+    Ok(last_whole_entry(
+        closed,
+        covered,
+        closed.kept.len().saturating_sub(1),
     ))
 }
 

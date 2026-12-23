@@ -738,7 +738,9 @@ fn closed_move_cuts_between_split_pieces_without_a_tool_result() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(end, 4, "the summary covers the whole split message");
+    // The rest of the split message shares its entry with a message that has
+    // no summary yet, so the summary may not claim that entry.
+    assert_eq!(end, 3);
 }
 
 #[test]
@@ -764,6 +766,209 @@ fn closed_move_cut_leaves_a_mixed_middle_row_visible() {
         cut(&fixture.run(&parse(&value), RUNNER).unwrap().view),
         "m2"
     );
+}
+
+type Range = (i64, i64, String, String);
+
+fn summaries(conn: &Connection, session: &str) -> Vec<Range> {
+    conn.prepare(
+        "SELECT start_message,end_message,start_message_id,end_message_id FROM compartments
+         WHERE session_id=?1 ORDER BY sequence",
+    )
+    .unwrap()
+    .query_map([session], |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+    })
+    .unwrap()
+    .collect::<Result<_, _>>()
+    .unwrap()
+}
+
+/// A chat of ten messages, closed through 2, with a summary of 1-2 and one of
+/// each range in `later`. The destination writes `joined` as one message.
+fn joined_chat(
+    later: &[(u64, u64)],
+    joined: std::ops::RangeInclusive<u64>,
+) -> (ClosedFixture, Value) {
+    let fixture = ClosedFixture::new(10, 2, 2, 2);
+    let conn = fixture.context();
+    for (i, (first, last)) in later.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO compartments(session_id,harness,sequence,start_message,end_message,start_message_id,end_message_id,title,content,p1,created_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,'Later summary','Later work','Later work',2)",
+            params![SOURCE, FROM, i as i64 + 2, *first as i64, *last as i64, format!("m{first}"), format!("m{last}")],
+        )
+        .unwrap();
+    }
+    conn.execute(
+        "INSERT INTO compartment_chunk_embeddings(compartment_id,session_id,harness,project_path,start_ordinal,end_ordinal,chunk_hash,model_id,dims,vector,created_at)
+         SELECT id,session_id,harness,'project',start_message,end_message,'hash','model',1,zeroblob(4),1 FROM compartments",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE notes SET anchor_ordinal=?1 WHERE content='tail note'",
+        [*joined.end() as i64],
+    )
+    .unwrap();
+    {
+        use crate::summary::stretch::{fingerprint, summaries, writer_input};
+        let last = later.len() as i64 + 1;
+        let members = summaries(&conn, FROM, SOURCE, 1, last).unwrap();
+        conn.execute(
+            "INSERT INTO history_stretches(session_id,harness,stretch_index,first_sequence,last_sequence,first_message,last_message,members,input_tokens,input_fingerprint,created_at,p1,p4,written_at)
+             VALUES(?1,?2,0,1,?3,1,?4,?3,100,?5,1,'Paid full stretch','Paid short stretch',1)",
+            params![SOURCE, FROM, last, later.last().map_or(2, |range| range.1) as i64, fingerprint(&writer_input(&members))],
+        )
+        .unwrap();
+    }
+    let mut value = list_json(10, 2, 2);
+    let mut rows = Vec::new();
+    let mut from = Vec::new();
+    for n in 3..=10 {
+        from.push(source(n));
+        if joined.contains(&n) && n != *joined.end() {
+            continue;
+        }
+        let ordinal = rows.len() as u64 + 3;
+        let mid = if from.len() > 1 {
+            "joined".into()
+        } else {
+            format!("m{n}")
+        };
+        rows.push(row(ordinal, &mid, std::mem::take(&mut from)));
+    }
+    value["newest"] = json!(Cursor::new(rows.len() as u64 + 2, "m10", "digest"));
+    value["messages"] = json!(rows);
+    (fixture, value)
+}
+
+/// A summary that claimed the joined message would hide its second half at
+/// the next rebuild, and the summarizer would start after it.
+#[test]
+fn closed_move_summaries_end_before_a_message_joined_with_an_unsummarized_one() {
+    let range = |first: i64, last: i64| (first, last, format!("m{first}"), format!("m{last}"));
+    for (later, joined, expected) in [
+        // It ends in the joined message.
+        (vec![(3, 5)], 5..=6, vec![range(3, 4)]),
+        // It covers nothing else.
+        (vec![(3, 4), (5, 5)], 5..=6, vec![range(3, 4), range(4, 4)]),
+        // Several do.
+        (
+            vec![(3, 3), (4, 5), (6, 6), (7, 7)],
+            5..=8,
+            vec![range(3, 3), range(4, 4), range(4, 4), range(4, 4)],
+        ),
+        // The message before is the border.
+        (vec![(3, 3), (4, 4)], 3..=5, vec![range(2, 2), range(2, 2)]),
+        // Every joined message has a summary: nothing would be lost.
+        (
+            vec![(3, 5), (6, 7)],
+            5..=6,
+            vec![
+                (3, 5, "m3".into(), "joined".into()),
+                (5, 6, "joined".into(), "m7".into()),
+            ],
+        ),
+    ] {
+        let what = format!("{later:?} joined {joined:?}");
+        let (fixture, value) = joined_chat(&later, joined.clone());
+        let whole = later.last().unwrap().1 >= *joined.end();
+        let list = parse(&value);
+        let checked = fixture.check(&list, RUNNER);
+        assert!(checked.details.is_empty(), "{what}: {:?}", checked.details);
+        let moved = fixture.run(&list, RUNNER).unwrap();
+        assert_eq!(moved.closed, checked.closed, "{what}");
+        let conn = fixture.context();
+        let mut expected = expected;
+        expected.insert(0, range(1, 2));
+        let stored = summaries(&conn, TARGET);
+        assert_eq!(stored, expected, "{what}");
+        let last = stored.last().unwrap();
+        // The first view cuts where the last summary ends, so a rebuild with
+        // the same summaries hides nothing more.
+        assert_eq!(cut(&moved.view), last.3, "{what}");
+        let ranges: Vec<_> = stored
+            .iter()
+            .map(|range| crate::summary::validate::StoredCompartmentRange {
+                start_message: range.0 as u64,
+                end_message: range.1 as u64,
+            })
+            .collect();
+        assert_eq!(
+            crate::summary::validate::validate_stored_compartments(&ranges),
+            None,
+            "{what}"
+        );
+        let head = serde_json::to_string(&moved.view).unwrap();
+        assert_eq!(
+            head.matches("Later work").count(),
+            later.len(),
+            "{what}: {head}"
+        );
+        // The stretch over these summaries still belongs to them.
+        let (first, end, print): (i64, i64, String) = conn
+            .query_row(
+                "SELECT first_message,last_message,input_fingerprint FROM history_stretches WHERE session_id=?1",
+                [TARGET],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        let members =
+            crate::summary::stretch::summaries(&conn, TO, TARGET, 1, stored.len() as i64).unwrap();
+        assert_eq!((first, end), (1, last.1), "{what}");
+        assert_eq!(
+            print,
+            crate::summary::stretch::fingerprint(&crate::summary::stretch::writer_input(&members)),
+            "{what}"
+        );
+        let apart: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM compartment_chunk_embeddings e JOIN compartments c ON c.id=e.compartment_id
+                 WHERE e.start_ordinal<>c.start_message OR e.end_ordinal<>c.end_message",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(apart, 0, "{what}");
+        let anchor: i64 = conn
+            .query_row(
+                "SELECT anchor_ordinal FROM notes WHERE content='tail note' AND session_id=?1",
+                [TARGET],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(anchor, *joined.start() as i64, "{what}: the note");
+
+        // Straight back: the next list has the joined message as its own.
+        let mut state = fixture.store.load(&list.session).unwrap();
+        state.newest_applied = moved.view.version;
+        fixture.store.save(&list.session, &state).unwrap();
+        let mut back = value.clone();
+        back["view"] = json!(moved.view);
+        back["source_harness"] = json!(TO);
+        back["source_session"] = json!(TARGET);
+        back["session"] = json!({"runner":RUNNER,"harness":FROM,"session":"back"});
+        back["source_newest"] = json!({"ordinal":value["newest"]["ordinal"],"mid":"m10"});
+        for row in back["messages"].as_array_mut().unwrap() {
+            let (ordinal, mid) = (row["entry"]["ordinal"].clone(), row["entry"]["mid"].clone());
+            let parts: Vec<_> = row["entry"]["parts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|part| json!({"id":part["id"],"to":[part["id"]]}))
+                .collect();
+            row["source"] = json!([{"ordinal":ordinal,"mid":mid,"parts":parts}]);
+        }
+        let again = fixture.run(&parse(&back), &list.session.runner).unwrap();
+        assert_eq!(summaries(&conn, "back"), stored, "{what}: moved back");
+        assert_eq!(cut(&again.view), last.3, "{what}: moved back");
+        assert_eq!(
+            whole,
+            stored.iter().any(|range| range.3 == "joined"),
+            "{what}"
+        );
+    }
 }
 
 #[test]

@@ -181,3 +181,25 @@ fn write(old: &[Entry], plans: &[Plan], border: u64, harness: &str) -> Translate
     }
     Translated { entries, rows }
 }
+
+/// The words of the message that [`join_marked`] joins with the next one.
+pub const JOINED: &str = "JOIN-A";
+
+/// Every message on its own, except the one that holds [`JOINED`]: the new
+/// harness writes it and the next one as one message.
+pub fn join_marked(old: &[Entry], border: u64) -> Translated {
+    let mut plans: Vec<Plan> = Vec::new();
+    let mut joins = false;
+    for (at, entry) in old.iter().enumerate() {
+        let one = (at, positions(entry, |_| true));
+        if joins {
+            plans.last_mut().unwrap().push(one);
+        } else {
+            plans.push(vec![one]);
+        }
+        joins = serde_json::to_string(&entry.parts)
+            .unwrap()
+            .contains(JOINED);
+    }
+    write(old, &plans, border, "j")
+}

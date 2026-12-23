@@ -1655,6 +1655,88 @@ async fn closed_switch_right_after_an_undo_leaves_out_the_edits_of_undone_messag
     assert_clean(&target);
 }
 
+/// The new harness joins the last message with a summary and the first one
+/// without. The model keeps seeing the second one until a summarizer has read
+/// it, through every rebuild in between, and never sees the first one again.
+#[tokio::test]
+async fn closed_switch_a_message_joined_across_the_last_summary_waits_for_the_next_one() {
+    const WITH: &str = translate::JOINED;
+    const WITHOUT: &str = "JOIN-B";
+    let dir = scratch_for("joined");
+    let mut source = source_chat(&dir).await;
+    source
+        .play(&[
+            user("Three answers, please."),
+            say(&format!("{WITH} has a summary."), vec![]),
+            say(&format!("{WITHOUT} has none."), vec![]),
+            say("The third answer.", vec![]),
+        ])
+        .await;
+    let place = |host: &Host, words: &str| {
+        host.entries()
+            .iter()
+            .find(|entry| json!(entry.parts).to_string().contains(words))
+            .unwrap()
+            .ordinal
+    };
+    let last = place(source.host(), WITH);
+    source
+        .host()
+        .set_responder(summarizer(Arc::new(AtomicU64::new(last))));
+    for prompt in ["More files.", "Even more files.", "The last files."] {
+        source.play(&turn(prompt)).await;
+    }
+    source.play(&[answer(), answer()]).await;
+    assert_clean(&source);
+    assert_eq!(summarized(&dir, &source.host().session()), last);
+    assert_eq!(cut(source.host()), last);
+
+    let switch = Switch::new(
+        "out",
+        &source,
+        chat(SECOND, "chat-moved"),
+        BORDER,
+        translate::join_marked,
+    );
+    let moved = switch.run(&source.provider().module()).await;
+    let mut target = switch.start(&source, &moved).await;
+    let joined = place(target.host(), WITH);
+    assert_eq!(joined, place(target.host(), WITHOUT));
+    let assert_waits = |target: &Runner<InProcess>, when: &str| {
+        assert_eq!(cut(target.host()), joined - 1, "{when}");
+        assert_eq!(
+            summarized(&dir, &target.host().session()),
+            joined - 1,
+            "{when}"
+        );
+        let shown = as_json(&target.host().rendered());
+        assert!(shown.contains(WITHOUT), "{when}: {WITHOUT} is gone");
+        assert!(!shown.contains(WITH), "{when}: {WITH} came back");
+    };
+    assert_waits(&target, "first request");
+
+    let read = Arc::new(Mutex::new(false));
+    let seen = Arc::clone(&read);
+    let write = summarizer(Arc::new(AtomicU64::new(joined + 1)));
+    target
+        .host()
+        .set_responder(Arc::new(move |request, prompt: &str| {
+            *seen.lock().unwrap() |= prompt.contains(WITHOUT);
+            write(request, prompt)
+        }));
+    target.play(&[other_model("fourth-model"), answer()]).await;
+    assert!(!*read.lock().unwrap());
+    assert_waits(&target, "after a rebuild");
+
+    for prompt in ["More files.", "Even more files.", "The last files."] {
+        target.play(&turn(prompt)).await;
+    }
+    target.play(&[answer(), answer()]).await;
+    assert_clean(&target);
+    assert!(cut(target.host()) > joined);
+    assert!(*read.lock().unwrap(), "no summarizer read {WITHOUT}");
+}
+
 /// The model asks to drop a call that is still running when the chat
 /// switches. The drop waits in the new chat until the call has ended.
 #[tokio::test]
