@@ -642,6 +642,52 @@ fn closed_move_uses_the_applied_cut_and_restores_drops_from_a_pending_view() {
     assert_eq!(cut(&fixture.run(&list, RUNNER).unwrap().view), "m4");
 }
 
+/// The view a harness switch hands over is applied by the freeze itself, and
+/// no notice reports that. A list that states this view is taken, and the
+/// destination's first view is the one it would be had a notice reported it.
+#[test]
+fn closed_move_takes_a_handed_over_view_the_freeze_applied() {
+    let key = SessionRef::new(RUNNER, FROM, SOURCE);
+    let offer = |cut: u64| {
+        json!({
+            "view":source_view(cut, 8), "covered":[["m5", "p"]],
+            "before":{"latest":source_view(2, 7),"queued":[["m5", "p"]],"refused_once":[],"emergency_latched":false,
+              "baseline":null,"fold_due":false,"caveman":crate::lanes::CavemanState::default(),"cut":2,"pruned_turns":0}
+        })
+    };
+    let mut value = list_json(6, 4, 4);
+    value["view"] = json!(source_view(4, 8));
+    let list = parse(&value);
+    let views: Vec<_> = [true, false]
+        .map(|reported| {
+            let fixture = ClosedFixture::new(6, 2, 4, 4);
+            let mut state = fixture.store.load(&key).unwrap();
+            if reported {
+                state.newest_applied = 8;
+            } else {
+                state
+                    .unconfirmed
+                    .push(serde_json::from_value(offer(4)).unwrap());
+            }
+            fixture.store.save(&key, &state).unwrap();
+            let checked = fixture.check(&list, RUNNER);
+            assert!(checked.details.is_empty(), "{:?}", checked.details);
+            fixture.run(&list, RUNNER).unwrap().view
+        })
+        .into();
+    assert_eq!(cut(&views[0]), "m4");
+    assert_eq!(views[0].edits, views[1].edits);
+
+    // Another view under the same version is not the one handed over.
+    let fixture = ClosedFixture::new(6, 2, 4, 4);
+    let mut state = fixture.store.load(&key).unwrap();
+    state
+        .unconfirmed
+        .push(serde_json::from_value(offer(3)).unwrap());
+    fixture.store.save(&key, &state).unwrap();
+    assert_refusal(&fixture, &value, "view_mismatch");
+}
+
 #[test]
 fn closed_move_refuses_border_past_applied_cut() {
     let fixture = ClosedFixture::new(6, 3, 3, 2);

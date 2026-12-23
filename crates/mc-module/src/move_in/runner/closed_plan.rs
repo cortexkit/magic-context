@@ -24,10 +24,19 @@ impl RunnerMove<'_> {
             return Err(mismatch());
         }
         let key = self.source_state(store)?.ok_or_else(mismatch)?;
-        let state = store
-            .load(&key)
-            .filter(|state| state.newest_applied == closed.view.version)
-            .ok_or_else(mismatch)?;
+        let mut state = store.load(&key).ok_or_else(mismatch)?;
+        // A freeze applies the newest view the runner accepted, and an idle
+        // chat sends no notice that would report it. The list is then the
+        // first word that the runner applies a view this module handed over;
+        // the cut and the queued drops are those that view left.
+        if state.unconfirmed.iter().any(|offer| {
+            offer.view.version == closed.view.version && offer.view.checksum == closed.view.checksum
+        }) {
+            state.newest_applied = closed.view.version;
+        }
+        if state.newest_applied != closed.view.version {
+            return Err(mismatch());
+        }
         let (cut, queued) = state.move_frozen_state();
         let cut = if sealed.has_view { cut.unwrap_or(0) } else { 0 };
         let through = closed.through();
