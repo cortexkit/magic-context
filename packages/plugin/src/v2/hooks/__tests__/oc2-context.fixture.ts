@@ -17,8 +17,8 @@ import { resetOpenCodeDbPathStateForTesting } from "../../../shared/opencode-db-
 import * as sqlite from "../../../shared/sqlite";
 import { openTestDatabase, openTestDb } from "../../../shared/test-db";
 import { cleanupTestTempDir, createTestTempDirFromPath } from "../../../shared/test-temp-dir";
-import { resetHostMediaForTests } from "../../fold/host-media";
 import { hostLeavesOutCutOffParts } from "../../fold/cut-off-rows";
+import { resetHostMediaForTests } from "../../fold/host-media";
 import { nativeFoldCache } from "../../fold/memory-cache";
 import { NativeFoldReplay } from "../../fold/native-replay";
 import { foldDigest } from "../../fold/owner";

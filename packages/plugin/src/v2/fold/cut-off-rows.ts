@@ -86,6 +86,17 @@ function normalize(spans: readonly CutOffSpan[]): CutOffSpan[] {
     return joined;
 }
 
+/** Turn every `whole` stretch up to `seq` into a `trimmed` one. */
+function trimThrough(spans: readonly CutOffSpan[], seq: number): CutOffSpan[] {
+    const all = [...spans];
+    if (seq > (all.at(-1)?.through ?? -1)) all.push({ through: seq, rendering: "whole" });
+    return all.flatMap((span, index): CutOffSpan[] => {
+        if (span.rendering !== "whole" || (all[index - 1]?.through ?? -1) >= seq) return [span];
+        if (span.through <= seq) return [{ ...span, rendering: "trimmed" }];
+        return [{ through: seq, rendering: "trimmed" }, span];
+    });
+}
+
 /** Limit the record to rows through `seq`, whatever it said about later ones. */
 function clamp(spans: readonly CutOffSpan[], seq: number): CutOffSpan[] {
     const kept: CutOffSpan[] = [];
@@ -271,7 +282,6 @@ export function reclaimCutOffRows(
     messages: MessageLike[],
     permitted: boolean,
     hostLeavesOut: boolean,
-    checkpointSequence = -1,
 ): HostRowReclaim | undefined {
     const rows = messages.flatMap((message) => {
         const cut = cutOffParts(message.info);
@@ -282,7 +292,9 @@ export function reclaimCutOffRows(
     if (rows.length === 0) return undefined;
     const spans = cutOffSpans(db, sessionID);
     const starts =
-        permitted && hostLeavesOut && rows.some(({ cut }) => renderingAt(spans, cut.seq) === "whole");
+        permitted &&
+        hostLeavesOut &&
+        rows.some(({ cut }) => renderingAt(spans, cut.seq) === "whole");
     const edits: MessageLike[] = [];
     const removed: typeof rows = [];
     for (const row of rows) {
@@ -302,14 +314,7 @@ export function reclaimCutOffRows(
         record(doc) {
             if (!starts) return false;
             const current = decode(doc[namespace]);
-            const next = current.map(
-                (span): CutOffSpan =>
-                    span.rendering === "whole" ? { ...span, rendering: "trimmed" } : span,
-            );
-            const last = Math.max(checkpointSequence, ...rows.map(({ cut }) => cut.seq));
-            if (last > (next.at(-1)?.through ?? -1))
-                next.push({ through: last, rendering: "trimmed" });
-            const joined = normalize(next);
+            const joined = normalize(trimThrough(current, Math.max(...rows.map((r) => r.cut.seq))));
             if (JSON.stringify(joined) === JSON.stringify(current)) return false;
             doc.version = 2;
             doc[namespace] = joined;

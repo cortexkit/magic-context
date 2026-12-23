@@ -347,6 +347,14 @@
             "hosts": ["opencode2"]
         },
         {
+            "path": "tests/opencode2/cut-off-answer-compaction.test.ts",
+            "tier": "ts-only",
+            "invocation": { "ts": true, "rust": false },
+            "rationale": "Real OpenCode 2 whose provider closes the stream in the middle of a tool call, twice, and is asked again by the host: the conversation in the request after /compact, and after a host restart, equals the one before it (issue 1175). Host PID lsof proves throwaway-store containment.",
+            "contract_refs": ["OC2-S1"],
+            "hosts": ["opencode2"]
+        },
+        {
             "path": "tests/rust-tool-attachments.test.ts",
             "tier": "rust-only",
             "invocation": { "ts": false, "rust": true },

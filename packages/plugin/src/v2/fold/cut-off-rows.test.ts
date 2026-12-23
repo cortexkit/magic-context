@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { readReplayEnvelope } from "../../features/magic-context/storage-replay-document";
 import { closeDatabase } from "../../features/magic-context/storage";
+import { readReplayEnvelope } from "../../features/magic-context/storage-replay-document";
+import type { MessageLike } from "../../hooks/magic-context/tag-messages";
 import { openTestDatabase } from "../../shared/test-db";
-import { hostServesRowById } from "../hooks/store";
+import { hostServesRowById, servedBoundaryRow } from "../hooks/store";
 import type { V2Message } from "../hooks/types";
 import type { StoreRow } from "../store-reader";
 import {
@@ -10,6 +11,8 @@ import {
     cutOffSpans,
     forgetCoveredCutOffRows,
     hostLeavesOutCutOffParts,
+    markCutOffParts,
+    reclaimCutOffRows,
     recordCutOffCheckpoint,
 } from "./cut-off-rows";
 import { restoreRow } from "./restore";
@@ -90,10 +93,7 @@ describe("an answer the provider cut off is restored as the host sends it", () =
         const failed = ran("a", {
             state: { status: "error", input: {}, error: { type: "tool.failed", message: "no" } },
         });
-        expect(seen(host(row([failed, text("after")])))).toEqual([
-            "tool-call:a",
-            "tool-result:a",
-        ]);
+        expect(seen(host(row([failed, text("after")])))).toEqual(["tool-call:a", "tool-result:a"]);
     });
 
     test("a hosted call that ran does not keep what stands before the cut", () => {
@@ -134,7 +134,10 @@ describe("an answer the provider cut off is restored as the host sends it", () =
 
     test("an aborted answer keeps its text, but no call that never ran and no open reasoning", () => {
         const aborted = { error: { type: "aborted", message: "Step interrupted" } };
-        const source = row([text("so far"), neverRan("cut", "aborted"), reasoning("next")], aborted);
+        const source = row(
+            [text("so far"), neverRan("cut", "aborted"), reasoning("next")],
+            aborted,
+        );
         expect(seen(host(source))).toEqual(["text:so far"]);
         expect(host(row([reasoning("only thought")], aborted))).toEqual([]);
         expect(host(row([reasoning("thought"), text(" \n")], aborted))).toEqual([]);
@@ -142,6 +145,13 @@ describe("an answer the provider cut off is restored as the host sends it", () =
             "reasoning:thought",
             "text:said",
         ]);
+    });
+
+    test("reasoning the provider never closed stays reasoning once output follows it", () => {
+        const open = { ...reasoning("thought", { signature: "sig" }), time: { created: 1 } };
+        const restored = host(row([open, text("said")], {}));
+        expect(seen(restored)).toEqual(["reasoning:thought", "text:said"]);
+        expect(metadata(restored)[0]).toEqual({ p: { signature: "sig" } });
     });
 
     test("an answer without a finish, as a crash leaves it, follows the aborted rule", () => {
@@ -200,6 +210,17 @@ describe("an answer the provider cut off is restored as the host sends it", () =
         expect(hostServesRowById(row([text("half")]))).toBe(false);
         expect(hostServesRowById(row([text("half")]), "whole")).toBe(true);
         expect(hostServesRowById(row([ran("a"), text("half")]))).toBe(true);
+    });
+
+    test("a boundary already stored on such an answer stays where it is", () => {
+        const boundary = row([text("half")]);
+        const reader = {
+            messageById: (_session: string, id: string) => (id === "a" ? boundary : undefined),
+            rawRowsThrough: () => {
+                throw new Error("looked for an earlier row");
+            },
+        };
+        expect(servedBoundaryRow(reader, "s", "a")).toBe(boundary);
     });
 });
 
@@ -281,11 +302,33 @@ describe("the record of which rows get which rendering", () => {
                 { through: 4, rendering: "whole" },
             ],
         ]) {
-            db.prepare(
-                "UPDATE session_meta SET trailing_blank_decisions=? WHERE session_id=?",
-            ).run(JSON.stringify({ version: 2, trailingBlank: {}, cutOffRows: value }), session);
+            db.prepare("UPDATE session_meta SET trailing_blank_decisions=? WHERE session_id=?").run(
+                JSON.stringify({ version: 2, trailingBlank: {}, cutOffRows: value }),
+                session,
+            );
             expect(cutOffSpans(db, session)).toEqual([]);
         }
+    });
+
+    test("a message with nothing left leaves the array, so no placeholder takes its place", async () => {
+        const db = await open();
+        const message = (id: string, others: number[]): MessageLike => {
+            const info = { id, role: "assistant", sessionID: session };
+            markCutOffParts(info, { seq: 7, calls: ["cut"], others, texts: others });
+            return {
+                info,
+                parts: [
+                    { type: "text", text: "half" },
+                    { type: "tool", callID: "cut" },
+                ],
+            };
+        };
+        const partly = message("partly", []);
+        const messages = [partly, message("wholly", [0])];
+        const reclaim = reclaimCutOffRows(db, session, messages, true, true);
+        expect(messages).toEqual([partly]);
+        expect(partly.parts).toEqual([{ type: "text", text: "half" }]);
+        expect(reclaim?.edits.map((edit) => edit.info.id)).toEqual(["partly", "wholly"]);
     });
 
     test("a covered removal is forgotten, an uncovered one is not", async () => {

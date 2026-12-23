@@ -297,8 +297,7 @@ const ranTool = (item: Part) =>
  */
 export function isCutOffAnswer(row: Pick<StoreRow, "type" | "data">): boolean {
     return (
-        row.type === "assistant" &&
-        (row.data.error !== undefined || row.data.finish === undefined)
+        row.type === "assistant" && (row.data.error !== undefined || row.data.finish === undefined)
     );
 }
 
@@ -314,7 +313,9 @@ function cutOffItems(data: StoreRow<"assistant">["data"]): Set<Part> {
             : message.slice(
                   0,
                   message
-                      .map((item) => item.type === "tool" && item.executed !== true && ranTool(item))
+                      .map(
+                          (item) => item.type === "tool" && item.executed !== true && ranTool(item),
+                      )
                       .lastIndexOf(true) + 1,
               );
     // Calls cut off before they ran are left out; input errors stay so the model can
@@ -523,9 +524,7 @@ export function restoreRow(
     const message = make("assistant", content);
     if (sent && !cut) {
         const parts = spans.flatMap(({ part, start }, index) =>
-            sent.has(part)
-                ? []
-                : content.map((_, at) => at).slice(start, spans[index + 1]?.start),
+            sent.has(part) ? [] : content.map((_, at) => at).slice(start, spans[index + 1]?.start),
         );
         if (parts.length > 0) message.cutOff = { seq: row.seq, parts };
     }

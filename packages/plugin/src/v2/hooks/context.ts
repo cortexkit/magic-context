@@ -3123,11 +3123,7 @@ async function setupContext(
      * back by an earlier release and stay whole until the next prefix rebuild,
      * so a failed write costs no cached prefix and never stops the checkpoint.
      */
-    const recordCheckpointStart = (
-        sessionID: string,
-        reader: V2StoreReader,
-        running: number,
-    ) => {
+    const recordCheckpointStart = (sessionID: string, reader: V2StoreReader, running: number) => {
         try {
             const saved = recordCutOffCheckpoint(storage.require(), sessionID, {
                 previous: reader.latestCompaction(sessionID)?.seq,
@@ -3753,14 +3749,7 @@ async function setupContext(
                         pass?.checkpointCoveredThrough,
                         pass?.localCheckpointSequence,
                     ),
-                    reclaimCutOffRows(
-                        database,
-                        sessionID,
-                        messages,
-                        permitted,
-                        hostLeavesOut,
-                        pass?.localCheckpointSequence,
-                    ),
+                    reclaimCutOffRows(database, sessionID, messages, permitted, hostLeavesOut),
                 );
             },
             compactionOff,
