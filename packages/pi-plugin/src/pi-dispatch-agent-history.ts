@@ -53,12 +53,13 @@ interface ThinkingReader {
  * Whether Oh My Pi leaves out its quote of interrupted thinking. From 19.2.0 a
  * model that refuses reasoning quoted back to it gets no row for the
  * "interrupted-thinking" message an earlier model's turn left in the session
- * (pi-coding-agent session/messages.ts, convertMessageAt: 19.2.0 :1218,
+ * (pi-coding-agent session/messages.ts, convertMessageAt: 19.2.0 :1289,
  * 19.8.10 :1552). The host asks its model catalogue (snapcompact.ts
  * readerIncludesThinking), whose rule is the same from 19.2.0 to 19.8.10: every
  * model of class "anthropic", and GitLab Duo's Claude models. The host stores
  * the class on the model it hands to extensions; without it the row is
- * expected, as on an older host. Kiro has its own plan for this row.
+ * expected, as on an older host. The rule is not applied on Kiro, whose
+ * request check (piKiroPlan) needs the quote to accept either choice.
  */
 function ompDropsThinkingQuote(
 	message: Record<string, unknown>,
