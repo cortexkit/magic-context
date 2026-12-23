@@ -21,13 +21,11 @@ When matching parts of words, the filter treats dotted and dotless `i` as the sa
 
 **It searches everything.** One search covers memories, the full history of every session of the project, notes, stored answers to recurring questions, and, when switched on, the project's git commits. Search works by words and, with an embedding model, by meaning.
 
-**It maintains itself.** A set of scheduled background tasks, called the dreamer, keeps the memory true: it checks memories against the code, merges duplicates, retires what a newer memory replaced, learns from moments where you corrected an agent, and proposes updates to the project's architecture documents.
+**It maintains itself.** A set of scheduled background tasks, called the dreamer, keeps the memory true: it checks memories against the code, merges duplicates, retires what is no longer true, learns from moments where you corrected an agent, and proposes updates to the project's architecture documents.
 
 | Task | Runs by default | What it does |
 | --- | --- | --- |
-| Map memories to files | daily, 02:00 | Finds the files each memory is about, so a later check knows what to read. |
-| Check recent memories | daily, 03:00 | Reads the code behind memories that are new or whose files changed, and corrects or retires the ones that are no longer true. |
-| Check all memories | Sundays, 04:00 | The weekly full check: every memory is read against the code, not only the recent ones. |
+| Review memories | daily, 02:00 | The memory keeper reads memories against the code, the git history and each other. It corrects, merges or retires what is no longer true: by itself when it is very sure, otherwise as a proposal. |
 | Tidy memories | Sundays, 04:00 | Merges memories that say the same thing and retires those a newer memory replaced. |
 | Tidy workspace memories | Sundays, 04:00 | The same tidy-up for the memories shared by every project of the workspace. |
 | Shorten memory cues | daily, 04:00 | Writes the short cue of each memory that the memory mural shows. |
@@ -38,7 +36,7 @@ When matching parts of words, the filter treats dotted and dotless `i` as the sa
 | Refresh primers | daily, 03:00 | Checks stored answers against the project and rewrites the ones that are out of date. |
 | Maintain project documents | daily, 05:30 | Proposes updates to the project's architecture and structure documents when the code has moved on. |
 
-Times are in the computer's time zone. Every schedule except "Write primers" is a setting; an empty schedule switches a task off.
+Times are in the computer's time zone. These are the tasks of a software project; the project's memory pack decides which ones it has. Every schedule except "Write primers" is a setting; an empty schedule switches a task off.
 
 **It shares memory between your computers.** When your computers are joined in one fleet, memories written on one appear on the others. Records travel sealed with the fleet's keys.
 
@@ -76,23 +74,15 @@ You can tell an agent to "remember that" or "take a note"; it uses the same tool
 - Notes, which you can edit, dismiss or delete.
 - The dreamer: each task's schedule, its last runs and what each run did to each memory. You can run a task now, undo everything one run changed, and set a proposed document update aside.
 
-Apps read one chat's status with `session_data.read`, section `summarizer`, and can reread it when `context.watch` names the chat. The status is `idle`, `running`, `waiting`, or `paused`. When waiting, `on: "account"` means a model account hit its limit, `on: "person"` means a person must sign in, and `on: "capacity"` means no model can take the run right now and no one needs to act. Account and capacity waits show `until_ms` when known. A person wait has no end time: it stays until the person signs in, also after the time of the next scheduled retry has passed. When paused, `until_ms` is the next scheduled wrap-up retry. A pause without `until_ms` goes on with the chat's next message. Raw message and token counts are absent when a live chat's transcript index is not ready; a chat that is not live may show the counts the module saved when it last counted them. The read also shows the progress of “Summarize history” and keeps its result until both the next user turn and ten minutes after it ended. The progress shows `stopped` if the history the run was to summarize changes or the chat loses its summarizer. After a module restart, Setup reconciles committed summaries with the saved progress; the run that committed last before the restart may be missing from the recorded run count.
-
-On a quiet chat, “Summarize history” can retry a failed or empty run, or retry storing a held result without another model run. The timer can start at most six paid runs between publications. Any publication resets that count. Runs refused before a model is called back off too, and all timer retries stop 24 hours after the module accepted the command or after the latest publication, whichever is later. Apps do not receive past retry times; a retry may fire late after a computer sleep. If you stop “Summarize history” while the chat is being moved (to another computer or another harness), the stop is kept in memory and applied if the move is called off and the chat stays where it was, but a module restart before the move ends loses that stop along with the other jobs held for the chat.
-
-A summary run in flight when the module restarts is not wasted when its answer arrives. When the chat is set up again, the module reads that run's answer instead of asking again. It publishes the answer as usual if the run finished with a complete, valid answer to the question the module would ask now. While it reads the answer, the chat's status shows `running`; before the chat's Setup, a read shows no run. Any other run is dropped, and the chat's next summary pass sends that part of the history again: a run that failed, met an account limit or another wait, was cut off, gave an invalid answer, or can no longer be read, and a retry after a failed first attempt. The dropped run costs one more model run, its usage is not reported to the model router, and its share of the summary budget stays spent. When the dropped run was one that “Summarize history” started from its own retry timer, it counts toward that command's retries.
-
-When routing ends a run in a wait and no model really failed (an account limit, a needed sign-in, or no capacity), and the run reported token counts, the summarizer keeps that wait and charges the attempt. It keeps its reservation spent and starts the short failure hold, even for an ordinary summary started by chat activity. While the chat's context is not yet near full, the spent reservation can keep its next ordinary summary from starting until the 10-minute budget window ends. Other routing results are not affected by this rule; unreported steps alone do not count as usage. When routing returns a real failure instead of a fallback's wait, the app shows the failure, not that the fallback needs sign-in or an account. The first model can then try again after the short failure pause. Free retries are spaced out and the timer still gives up 24 hours after acceptance or the latest publication. Stopping a wrap-up disables its retries without hiding a wait the summarizer has reported.
-
 **Common tasks.**
 
 - *Stop a memory from being used:* archive it in the apps, or tell the agent it is wrong and it will correct or retire it.
 - *Undo a night's maintenance:* open the dreamer's runs for the project and undo the run. A memory that was changed again since the run is left as it is.
 - *Choose which projects are maintained:* switch [`/dreamer/project_settings/maintenance`](#/dreamer/project_settings/maintenance) on or off on the project's page, or set [`/dreamer/maintenance_default`](#/dreamer/maintenance_default) for the projects that follow it. A project maintenance doesn't run for shows no dreamer tasks.
-- *Search by meaning:* by default this uses the Local AI Engine's marked embedding lane when one is available. If that lane or its fingerprint changes, Magic Context keeps the old vectors but searches only the current lane's vectors as background upkeep fills them in. To use a hosted embedding service instead, set [`/embedding/provider`](#/embedding/provider), the endpoint and a Credential Vault entry for its key.
+- *Search by meaning:* by default this uses the Local AI Engine when it is available. After the engine changes its search model, older text is prepared again in the background, and search by meaning finds it again as that goes on. To use a hosted embedding service instead, set [`/embedding/provider`](#/embedding/provider), the endpoint and a Credential Vault entry for its key.
 - *Summaries in your language:* set [`/language`](#/language).
 
-**Coming from the Magic Context plugin (0.49).** The module uses the same store and upgrades it in place the first time it starts. After that upgrade the 0.49 plugin can no longer open the store; it says so on every turn instead of running without context management.
+**Coming from the Magic Context plugin (0.49).** The module keeps a store of its own and never changes the plugin's. While you set up CortexKit, it can import your chats, summaries, notes and memories from the plugin; the originals stay where they are, and the plugin goes on working with them.
 
 ## Features
 
@@ -132,39 +122,18 @@ Some features depend on the session, not the platform:
 
 The stores are ordinary files, not encrypted on disk. The search index contains the text of your chats. On macOS and Linux, `ck doctor` reports files that others can read, and `ck doctor --fix` tightens them after asking.
 
-Magic Context creates `mc.db` at startup if needed. If only `context.db` exists, it checks that file's schema read-only. Schema 106 or later identifies an earlier module store: Magic Context checkpoints its write-ahead log, closes it, and renames the main file to `mc.db`. It removes the empty SQLite companions. Schema 105 or earlier identifies a standalone plugin store, which the module leaves in place and never migrates. When `mc.db` already exists, the module does not open `context.db`.
-
-On macOS, Magic Context asks the drive to flush its cache when it checkpoints the write-ahead logs for `mc.db` and `sessions.db` and when SQLite writes a new log header after a restart. This protects checkpoints and log restarts against power loss when the flush reaches the disk, but recent writes can still be lost: `mc.db` normally does not sync every commit, and `sessions.db` syncs each commit without asking the drive to flush its cache.
+A newer version upgrades the stores when it starts. An older one refuses a store that a newer one has upgraded, so nothing is lost by a mix-up; see "Going back to an older build" below.
 
 **Secrets.** An API key is not a setting. The setting names a credential in the Credential Vault, and Magic Context asks the vault for the key when it needs it.
 
 **What needs your approval.**
 
-A move of a chat already on a runner must change the harness or the session
-name. To change only the runner, use `ck-mc rekey-runner`. The app's move
-service and `ck-mc move-in` both refuse a runner-only move without changing
-either store.
+- *Settings.* Settings saved for Magic Context are used only once approved. Until then it runs on defaults and says so in its health.
+- *Memory packs.* A project's memory pack decides its memory categories and which maintenance tasks it can have. It is used only when it is trusted. `ck doctor` reports a refused pack; until it is trusted or replaced, no memories are saved for that project and no nightly tasks run. Two packs come with Magic Context: one for software projects and one for everything else.
+- *Local apps.* A local app can read from Magic Context only when the CortexKit service confirms that it is the CortexKit desktop app. Today that is possible only on macOS, where a development build must first be trusted with `ck app trust`. Other callers are refused. The phone reads through its paired relay.
+- *Deleting for good.* Before memories or notes are deleted for good, CortexKit asks you to confirm.
 
-If an install from another computer or an archive restore holds either chat
-name, the local move answers `chat_held`. Nothing of the chat was changed;
-repeat the same move after the install ends. An install that replaces the
-destination of a completed move also clears its saved reply. Repeating the
-old move then answers `session_already_moved` instead of returning a stale view.
-
-| Operator's standalone host import (`ck-mc move-in`) | What to do |
-| --- | --- |
-| Refused because the module is serving | Stop the module first, then send the same request. The command has not read or changed either store. |
-| The module is stopped and the request runs | Leave the module stopped until the command exits. A module that starts during the import cannot take the serving lock until the import ends. |
-
-- Settings saved for Magic Context are used only once approved. Until then it runs on defaults and says so in its health.
-- A project's memory pack, which decides the memory categories and maintenance tasks for the project, is used only when it is trusted. A refused pack is reported by `ck doctor`; for that project memories are not saved and nightly tasks do not run.
-  Magic Context carries two memory packs of its own, compiled into the module and also published in the CortexKit package catalog. A project of the software kind uses the built-in software pack; the pack a project is given in the catalog is not applied to its chats yet. A chat whose agent is pinned to a pack this computer cannot use saves no memories until that computer can use it, and picks up the pack at its next start. When Entorhinal installs a memory pack from the catalog, Magic Context first reads and checks every file of it on this computer, and refuses a pack it could not use before anything is pinned to it.
-  Run `ck-mc packs list` (or `ck-mc packs list --json`) to see the compiled packs without connecting to the daemon or opening a store, for example to compare them with what `ck packages preview-release` shows before a publish. Each entry gives the name, version, role, SHA-256 of `ck.json`, file count and total uncompressed bytes, including `ck.json` in both counts.
-- A local app can read from Magic Context only when the daemon confirms it is the CortexKit desktop app. Today that is possible only on macOS, where a development build must first be trusted with `ck app trust`. Other callers are refused. The phone reads through its paired relay.
-- Moving an agent to another harness on the same computer is started in the app and run by Agent Coordination (the prefrontal module). Only Agent Coordination can ask Magic Context to check whether a chat's memory can move and to move it (the `mc-harness-switch/v1` service); any other caller is refused when it connects. While Magic Context checks or moves a chat, a move of the same chat to another computer waits. While it moves one, neither the old nor the new chat is served until the move is recorded. If the store is locked before the move writes anything, the move answers `move_failed` and nothing is written; Agent Coordination then stops and asks a person to look. A summary run of the old chat that is in flight when a move starts loses its work: the new chat summarizes that range again, and no summary is lost or put in the wrong place. Magic Context keeps a passed check for at most ten minutes, and only among the eight newest finished answers of these operations; once the check is no longer kept, the move answers `not_checked` and Agent Coordination checks again. Asking for a finished move again after the new chat has started answers `session_already_moved` with `moved_to`, the chat the old one moved to, because the move's saved answer, which tells the new chat what its first request contains, is out of date by then. Asking for it again before that answers the move's saved answer, read from the store: the same in the running Magic Context and after a restart, without reading the list again and without touching either chat. Every request, repeated or not, first gets what a first request would get now: a retired chat, a chat another operation holds, a chat that was moved to another computer or archived (`session_moved`, the answer every runner gets for it), or an old chat that already moved and whose new chat has started (`session_already_moved`, for `move.check` too, before the list is read). So an answer Magic Context remembers is never given for a chat that has changed in one of those ways since. Only a check that passed is remembered, and a repeat of it replays the pass; `move.run` asks everything again itself. A check that found obstacles is made again when it is repeated, so a repeat sees an obstacle that has gone since. A chat that was itself moved into can be moved on, for example back to the harness it came from. One limit: if Magic Context stops just before a move's first write, and the same chats are then moved by hand with `ck-mc move-in` and any list with the same messages, a repeated request answers that move as done, with the hand move's own saved answer (including its tag floor, the highest tag number the old chat had used), even when the hand move's list differed from the request's in another field. If the move did not start but Magic Context could not take back the note it writes in its store before a move starts (naming the two chats and the list), both chats stay closed and the move answers `chat_held` with `cleanup_failed`; repeating the request removes the note and frees them. A chat whose agent was retired is never moved: once Magic Context is deleting the chat's data, has deleted it, or set its delete aside, `move.check`, `move.run` and `wrapup.start` answer `session_retired` (the answer `ck-mc move-in` gives) before they hold or write anything; while a retire is still deciding about the chat they answer `chat_held` with `cause: retire_deciding`, which ends within a minute or so. A retire leaves alone a chat that a check or move holds, and considers it again on a later pass over the retired agents' chats. When a retired chat had been moved by this service, its note goes with the move's own records. One limit: if Magic Context stopped between writing that note and the move's first write, and the chat is then retired, the note stays behind. It holds the two chat names, the runner and harness names and a checksum of the list, no message text, and `ck doctor` counts it among move records that name no owner.
-- Before the move, Agent Coordination asks Magic Context to summarize the chat's whole history (`wrapup.start`), the same as a person's "Summarize history" that keeps no message, and follows the summarizer's progress with `summarizer.read` and `summarizer.watch` (one hint for each change of the chat's summarizer status, or of whether the chat is held). An idle chat is brought up to date first by reading the runner's transcript and the view the runner applies (the edits Magic Context last asked it to make to the history); nothing is sent to the runner for that. The answer `chat_held` means another operation of Magic Context holds the chat (a check or move of another harness switch, or a move to another computer); ask again later. `wrapup.start` does not try to clear a hold left by a move whose records could not be read; only the move operations do that. `summarizer_off` means the chat has no summarizer: it never had one, its preset has none, or (with `cause: runner_refused` and the runner's `reason`) the runner refused Magic Context as its summarizer. `not_ready` with `retry: true` means the chat is still being brought up to date or a read failed; with `retry: false` (`cause: transcript_behind`) the chat has to run once first. If Magic Context cannot save the wrap-up's target (how far the summary must reach), it answers `not_ready` with `retry: true` and writes an error line to the module log. `summarizer.watch` also hints when a move or a retire starts or stops holding the chat. An app watching a chat does not get a notice at the moment a move hold is taken or released; it sees the refusal at its next read or at the next change of the chat's rows.
-- "Summarize history" also works for an idle chat that is not in memory, such as a quiet chat of a Fonso, your long-lived AI partner. Its preview of a chat that is not in memory answers from the chat's saved state alone, without reading the runner: it offers Run, but cannot show how many messages are still unsummarized. The run then reads the chat's transcript from the runner before it starts, so its answer takes as long as that read. If the read does not succeed, the run answers `not_ready` (nothing started; try again); a chat in memory whose transcript is not read yet answers the same. `not_managed` means Magic Context does not summarize the chat.
-- Settings in a project or workspace cover only part of the keys, and cannot widen what Magic Context may do. Either can switch search reranking off for its projects, for example, but neither can change where search text is sent.
+A project's or a workspace's settings cover only part of the keys, and cannot widen what Magic Context may do. Either can switch search reranking off for its projects, for example, but neither can change where search text is sent.
 
 **Known limits.**
 
@@ -172,71 +141,6 @@ old move then answers `session_already_moved` instead of returning a stale view.
 - With memory sharing on, every memory is shared with your other computers, including one marked sensitive.
 - Deleting a memory in the apps is permanent: its history, embeddings and search entries go with it.
 - A hosted embedding or reranking service you configure receives the text it is asked to embed or rank.
-- If a local move overlapped an install on an older build, recovering that install can still remove the moved rows or the saved move reply.
-
-## App reads
-
-The desktop app calls `memories.fit` to see which memories a new history
-head would show at a token limit. The read does not change the limit or the
-session. Use `context.head` to see what the session shows now.
-The module also serves this read to a desktop app on a paired device through
-the relay.
-
-Send a known `project`. You can also send a `session` that has a history head
-and belongs to the project. Its model sets the tokenizer. Without a session,
-the read estimates tokens and uses the project's newest saved memory context.
-Send an integer `budget_tokens` of at least 500 to try another limit. The preview uses the number as given; a session still limits memories to its history budget's share of the window.
-Otherwise the read uses the current project setting.
-
-- `project` and `session` identify the scope. `session` is null when you omit it.
-- `memory` is `on` or `off`. With memory off, the candidate list is empty.
-- `limit` gives the tokens and their source: `override` for a caller-supplied
-  budget, `setting` when the module consulted the project's settings, or
-  `setting_without_project_folder` when it could not. Managed settings are
-  looked up by project ID; with local files, the module needs the project's
-  folder. A project tier can count as consulted even if it sets no limit.
-  If the daemon cannot supply a project view, the fit uses the user settings.
-- `tokenizer` gives `kind` (`exact` or `estimate`) and `model` (or null).
-- `pool` gives the shared total, the fixed user-profile share, each level's
-  minimum, and the allowance for new and changed memories. `used_tokens`
-  gives the tokens selected at each level and in total.
-- `counts` gives the number shown as text, left out, on the mural, and hidden.
-  The hidden count includes expired, replaced, archived, and merged memories.
-  Hidden memories have no candidate row.
-- `mural` reports `off`, `drawn`, `model_without_images`, or `model_unknown`.
-  With no session, `on_mural` means that the mural would show the row on a
-  model that accepts images.
-- `current.chosen_at_ms` gives the time the session's current head was built.
-  A head built by an older build of the module, or built when the chat was
-  moved to another harness, has a null time until the session rebuilds it. Without a session, `current` is null. `as_of_ms`
-  gives the time the read ranked the memories.
-- `candidates` lists rows in rank order across the global, workspace and
-  project levels. Each row gives `id`, `level`, `category`, `importance`,
-  `text`, `tokens`, and `state`. The `text` is the same memory content as in
-  `memories.page`. The state is `shown`, `left_out`, or `on_mural`.
-  `tokens` counts only the memory's own line. `used_tokens` also counts
-  each category heading and block wrapper once.
-
-Each page repeats the header and returns `next`, or null on the last page.
-Send `next` as `cursor` to continue. You can set `limit` to 1 through 200
-rows per page. Large rows can take more space, so a page can stop sooner.
-A page keeps the ranking for another minute, up to 10 minutes after the
-count. A memory change drops the saved ranking. After a recount, a cursor
-still works if the ranked rows and their states are the same. A cursor never
-starts a count: when the saved ranking has expired, the cursor gets
-`bad_cursor`. After a recount the header can differ from the header of an
-earlier page (`as_of_ms` always; `mural` or `tokenizer.model` when a setting
-changed without changing a row), so show the newest page's header.
-If the read refuses a stale cursor with `bad_cursor`, start
-again without it. An unknown project gives `project_unknown`. A bad budget
-or a session of another project or without a history head gives
-`invalid_params`. A missing session, or a session that a move to another harness or computer
-holds at that moment, gives the
-same refusal as other session reads.
-
-While the fit needs a managed settings view that has not arrived, it answers
-not ready at once and the app asks again. The refusal is `transient` with
-`retry_after_ms` in its detail, as when a selection outlasts the read deadline.
 
 ## Settings
 
@@ -844,11 +748,7 @@ Magic Context adds no `ck` commands of its own. Its commands are run in a chat o
 | Dismiss notes | Dismisses the project's notes, so agents stop seeing them. |
 | Delete notes | Deletes the project's notes for good. |
 
-After a permanent delete is cancelled or refused as busy, trying again starts a new run with a new request ID.
-
 **Going back to an older build.** When a new build upgrades the memory store, it ships a command that takes the store back one version, for the case that you must return to the build before it: `ck-mc rollback-context-<version> --db PATH [--check]`. `--check` verifies that the rollback is possible without changing the store's content. Stop every program that uses the store before you run it.
-
-An older build still enforces the move journal but ignores the newer outgoing chat hold records; if it ends a hold without removing its record, the next start of a build that recognizes the record repairs it.
 
 ## Troubleshooting
 
@@ -869,7 +769,7 @@ An older build still enforces the move journal but ignores the newer outgoing ch
 | The last hub check found no hub on this computer. | Memory sharing is on, but this computer has no hub. | Run `ck hub status`. If it shows no hub, run `ck upgrade` to set one up. |
 | Shared records skipped here because this computer's keys could not open them. | Another computer wrote records with keys this one does not have. | Nothing is lost: the records stay on the hub. |
 | Memory sharing has been held for more than an hour because a key is missing. | This computer is waiting for the fleet's current key. | Check that the other computers are reachable and the join has finished. |
-| Fleet join sequence … Entorhinal's store was probably restored to an earlier point. | This computer's record of fleet joins disagrees with the registry that Agents and Projects keeps (the message names that module's program, Entorhinal). Memory sharing is paused. | Do not delete anything. The registry's state has to be repaired first. |
+| Fleet join sequence … Entorhinal's store was probably restored to an earlier point. | This computer's record of fleet joins disagrees with the registry of your agents and projects. Entorhinal is the program that keeps that registry. Memory sharing is paused. | Do not delete anything. The registry's state has to be repaired first. |
 | Magic Context has changes queued for the other computers. | Changes wait to be sent. | Nothing, unless it stays for hours while the other computers are online. |
 
 **When Magic Context is unhealthy,** `ck` and the apps show one sentence:
@@ -880,7 +780,7 @@ An older build still enforces the move journal but ignores the newer outgoing ch
 | The session store could not be opened, so chats are not kept inside their context window. | Run `ck doctor`. |
 | Memory sharing is paused: this computer's record of fleet joins disagrees with the registry. | Run `ck doctor`. |
 | The memory-sharing state could not be read from the memory store. | Run `ck doctor`. |
-| The message bus has been unreachable for over a minute, so memory sharing and background work wait. | Check that CortexKit's daemon is running. Work resumes by itself when the bus is back. |
+| The message bus has been unreachable for over a minute, so memory sharing and background work wait. | Check that the CortexKit service is running. Work resumes by itself when the bus is back. |
 | Memory sharing has waited over an hour for this computer to catch up with the fleet's keys. | Check that your other computers are online. |
 | Memory sharing has waited over an hour for a hub move or fleet join to finish. | Finish or cancel the join. |
 | Running with default settings until the saved settings are approved. | Approve the saved settings. |
@@ -895,6 +795,5 @@ An older build still enforces the move journal but ignores the newer outgoing ch
 - *The session was compacted and the agent lost a detail.* Ask the agent to look it up: it can search the history and expand the original messages.
 - *A request was refused as too large.* Magic Context refuses a request that is proven not to fit instead of sending it. Run `/ctx-flush`, or `/ctx-wrapup` to summarize older history, and send the message again.
 - *The cost of a session jumped once.* A rebuild rewrote the cached prompt. The session's context view in the apps says when and why.
-- *The 0.49 plugin says the store is too new.* The module upgraded the store, and the plugin cannot open it any more. Use the module.
 
 **The log** is in the data folder under `logs/`, one file per day. Include the lines around the time of the problem when you report it.
