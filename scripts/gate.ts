@@ -25,6 +25,7 @@ const root = resolve(import.meta.dir, "..");
 export const githubOnly = new Set([
     "Package same-commit dists",
     "Download lib archive (retry transient failures and verify digest)",
+    "Add swap space for the build",
 ]);
 const aggregates = new Set(["check-plugin", "check-pi-plugin", "rust-crates", "ci-summary"]);
 const restoreDists = "./.github/actions/restore-ci-dists";

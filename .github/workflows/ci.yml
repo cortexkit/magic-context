@@ -696,6 +696,17 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Install pinned nats-server
         run: bash scripts/ci/install-nats-server.sh
+      # The library and its tests are one crate, and compiling it needs more
+      # than the 16 GB this machine has. Without swap the system stops the
+      # whole job in the middle of the build, with no message but exit code 143.
+      - name: Add swap space for the build
+        run: |
+          sudo fallocate -l 8G /swap-build
+          sudo chmod 600 /swap-build
+          sudo mkswap /swap-build
+          sudo swapon /swap-build
+          free -h
+          df -h /
       - name: Test release features natively
         env:
           MC_REQUIRE_NATS_SERVER: "1"
