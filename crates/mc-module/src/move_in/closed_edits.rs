@@ -109,6 +109,137 @@ fn drop_part(entry: &Entry, part: &Part) -> EditOp {
     }
 }
 
+/// What keeps the source's hidden history hidden where the destination joined
+/// it with messages that are still visible.
+#[derive(Default)]
+struct Hidden<'a> {
+    drops: BTreeMap<(u64, &'a str), EditOp>,
+    /// Parts the request ends on. They must stay, so they only lose their
+    /// content.
+    cleared: BTreeMap<(u64, &'a str), Vec<EditOp>>,
+}
+
+/// The last source message that the applied view hides.
+fn applied_cut(closed: &Closed) -> Result<u64, String> {
+    let mid = view_cut(&closed.view)?;
+    Ok(mid
+        .and_then(|mid| {
+            closed
+                .kept
+                .iter()
+                .flat_map(sources)
+                .find(|source| source.mid == mid)
+        })
+        .map_or(closed.border.ordinal, |source| source.ordinal))
+}
+
+/// Find the parts after the new cut that come from messages the source's view
+/// had cut away. The new cut stops before a message that also holds visible
+/// history, and the cut messages have no edits of their own left in the view:
+/// shown again, they would come back with everything that was ever dropped
+/// from them. A summary covers them, so they go whole and leave no
+/// placeholder.
+fn hidden_parts<'a>(
+    closed: &'a Closed,
+    map: &SourceMap<'a>,
+    cut: u64,
+) -> Result<Hidden<'a>, String> {
+    let applied = applied_cut(closed)?;
+    let mut hidden = Hidden::default();
+    for row in closed.kept.iter().filter(|row| row.entry.ordinal > cut) {
+        // A source part without a counterpart can be text that the
+        // destination joined with its neighbour's, because a list can name
+        // only one owner of a part. Text beside visible history whose own
+        // place is not named stays, or that history could be lost with it.
+        let unnamed = sources(row).iter().any(|source| {
+            source.ordinal > applied && source.parts.iter().any(|part| part.to.is_empty())
+        });
+        for source in sources(row).iter().filter(|s| s.ordinal <= applied) {
+            for part in &source.parts {
+                for target in map[source.mid.as_str()][part.id.as_str()]
+                    .targets
+                    .iter()
+                    .filter(|target| target.entry.ordinal == row.entry.ordinal)
+                {
+                    if unnamed && matches!(target.part.body, PartBody::Text { .. }) {
+                        continue;
+                    }
+                    hidden
+                        .drops
+                        .insert(target.key(), drop_part(target.entry, target.part));
+                }
+            }
+        }
+    }
+    keep_final_turn(closed, &mut hidden);
+    Ok(hidden)
+}
+
+/// The message a request ends on keeps its last call, and without a call at
+/// least one part (compaction contract PR6).
+fn keep_final_turn<'a>(closed: &'a Closed, hidden: &mut Hidden<'a>) {
+    let ends = |system: bool| {
+        closed
+            .kept
+            .iter()
+            .map(|row| &row.entry)
+            .rev()
+            .find(move |entry| {
+                (system || entry.role != Role::System) && neutral::has_carried_parts(entry)
+            })
+    };
+    for entry in [ends(true), ends(false)].into_iter().flatten() {
+        let call = neutral::carried_parts(entry)
+            .rev()
+            .find(|part| matches!(part.body, PartBody::Tool(_)));
+        let part = match call {
+            Some(call) => call,
+            None => {
+                let gone = |part: &Part| {
+                    hidden
+                        .drops
+                        .contains_key(&(entry.ordinal, part.id.as_str()))
+                };
+                if !neutral::carried_parts(entry).all(gone) {
+                    continue;
+                }
+                let Some(last) = neutral::carried_parts(entry).next_back() else {
+                    continue;
+                };
+                last
+            }
+        };
+        let key = (entry.ordinal, part.id.as_str());
+        let Some((key, _)) = hidden.drops.remove_entry(&key) else {
+            continue;
+        };
+        // A sealed or unnumbered part can't be replaced: it stays as it is.
+        let Some(tag) = part.tag.filter(|_| part.seal.is_none()) else {
+            continue;
+        };
+        let replace = |field: &str, value: Value| EditOp::Replace {
+            mid: entry.mid.clone(),
+            part: part.id.clone(),
+            field: field.into(),
+            value,
+            expect: part.digest.clone(),
+        };
+        let placeholder = Value::String(lanes::placeholder(tag));
+        let edits = match &part.body {
+            PartBody::Tool(tool) if neutral::is_finished(&tool.status) => {
+                let mut edits = vec![replace("output", placeholder)];
+                if !tool.attachments().is_empty() {
+                    edits.push(replace("attachments", Value::Array(Vec::new())));
+                }
+                edits
+            }
+            PartBody::Text { .. } | PartBody::File(_) => vec![replace("text", placeholder)],
+            _ => continue,
+        };
+        hidden.cleared.insert(key, edits);
+    }
+}
+
 /// Resolve drops first, so a dropped part never receives a replacement, even
 /// when the destination cannot replay its seal. The drops the model asked
 /// for come last, on top of the view's edits, as a rebuild lands them.
@@ -118,8 +249,8 @@ pub(crate) fn carry(
     queued: &QueuedDrops,
 ) -> Result<CarriedEdits, String> {
     let map = source_map(&closed.kept)?;
+    let Hidden { mut drops, cleared } = hidden_parts(closed, &map, cut)?;
     let mut whole = BTreeSet::new();
-    let mut drops = BTreeMap::new();
     let mut replacements = Vec::new();
     let mut carried = CarriedEdits::default();
 
@@ -179,6 +310,11 @@ pub(crate) fn carry(
         }
     }
 
+    // A part the source had dropped goes with that drop, not with a placeholder.
+    let cleared: BTreeMap<_, _> = cleared
+        .into_iter()
+        .filter(|(key, _)| !drops.contains_key(key))
+        .collect();
     let whole_dest: BTreeMap<_, _> = closed
         .kept
         .iter()
@@ -203,7 +339,9 @@ pub(crate) fn carry(
     let mut restored = BTreeSet::new();
     for (mid, part, mapped, field, value) in replacements {
         let dropped = |t: &Target<'_>| {
-            whole_dest.contains_key(&t.entry.ordinal) || drops.contains_key(&t.key())
+            whole_dest.contains_key(&t.entry.ordinal)
+                || drops.contains_key(&t.key())
+                || cleared.contains_key(&t.key())
         };
         if !mapped
             .targets
@@ -230,6 +368,17 @@ pub(crate) fn carry(
         };
         if ops.insert(key, op.clone()).is_some_and(|prior| prior != op) {
             return Err(format!("conflict: incompatible source replacements of {field:?} on message {:?}, part {:?}", target.entry.mid, target.part.id));
+        }
+    }
+    for ((ordinal, part), edits) in &cleared {
+        if whole_dest.contains_key(ordinal) {
+            continue;
+        }
+        for edit in edits {
+            let EditOp::Replace { field, .. } = edit else {
+                continue;
+            };
+            ops.insert((*ordinal, Some(*part), field.as_str()), edit.clone());
         }
     }
     ops.extend(

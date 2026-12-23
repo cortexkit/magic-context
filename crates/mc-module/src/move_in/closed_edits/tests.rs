@@ -254,6 +254,227 @@ fn one_source_message_can_drop_replace_and_keep_parts_across_rows() {
     );
 }
 
+/// The destination joined messages from both sides of the applied cut. What
+/// the source's view hid stays hidden, whatever kind of part it is, and none
+/// of it counts as an original that came back.
+#[test]
+fn a_joined_row_hides_what_the_applied_cut_hid() {
+    let words = text("words", "hidden words").with_tag(1);
+    let picture = Part::new(
+        "picture",
+        PartBody::File(FileMedia::inline("image/png", Some(10))),
+    )
+    .with_tag(2);
+    let call = tool("call", "one", "hidden result").with_tag(3);
+    let live = text("live", "visible words").with_tag(4);
+    let chat = closed(
+        vec![
+            row(
+                2,
+                "joined",
+                Role::Assistant,
+                vec![
+                    words.clone(),
+                    thought("signed", true),
+                    thought("plain", false),
+                    picture,
+                    call.clone(),
+                    live.clone(),
+                ],
+                vec![
+                    source(
+                        2,
+                        "covered",
+                        &[
+                            ("w", &["words"]),
+                            ("s", &["signed"]),
+                            ("t", &["plain"]),
+                            ("f", &["picture"]),
+                        ],
+                    ),
+                    source(3, "covered-call", &[("c", &["call"])]),
+                    source(4, "visible", &[("l", &["live"])]),
+                ],
+            ),
+            row(
+                3,
+                "newest",
+                Role::User,
+                vec![text("u", "question")],
+                vec![source(5, "question", &[("u", &["u"])])],
+            ),
+        ],
+        vec![
+            cut("covered-call"),
+            // Neither can be told from a restored original by its count.
+            replace("covered", &text("w", "hidden words"), "text", json!("cut")),
+            replace(
+                "covered-call",
+                &tool("c", "one", "hidden result"),
+                "attachments",
+                json!(["gone"]),
+            ),
+            replace(
+                "visible",
+                &text("l", "visible words"),
+                "text",
+                json!("trimmed"),
+            ),
+        ],
+    );
+    // One was asked for before a summary took its message.
+    let queued = [("covered".to_owned(), "w".to_owned())].into();
+    let carried = carry(&chat, 1, &queued).unwrap();
+    assert_eq!(
+        carried.ops,
+        [
+            drop("joined", Some("call")),
+            replace("joined", &live, "text", json!("trimmed")),
+            drop("joined", Some("picture")),
+            drop("joined", Some("plain")),
+            drop("joined", Some("signed")),
+            drop("joined", Some("words")),
+        ]
+    );
+    assert_eq!(carried.restored, 0);
+    assert!(carried.waiting.is_empty());
+    let first = view([vec![head("h", "history"), cut("border")], carried.ops].concat());
+    for signed in [SignedParts::None, SignedParts::Bound] {
+        check_view(&first, &chat.kept, Some((1, "border")), &rules(signed)).unwrap();
+    }
+}
+
+/// The results of a hidden call are in a message of their own, next to
+/// visible words, and one hidden message was split over both rows.
+#[test]
+fn a_hidden_call_goes_with_the_result_in_a_later_row() {
+    let chat = closed(
+        vec![
+            row(
+                2,
+                "call",
+                Role::Assistant,
+                vec![tool("call", "one", "hidden result").with_tag(1)],
+                vec![source(2, "covered", &[("c", &["call"])])],
+            ),
+            row(
+                3,
+                "results",
+                Role::User,
+                vec![text("rest", "hidden rest"), text("live", "visible words")],
+                vec![
+                    source(2, "covered", &[("r", &["rest"])]),
+                    source(3, "visible", &[("l", &["live"])]),
+                ],
+            ),
+        ],
+        vec![cut("covered")],
+    );
+    assert_eq!(
+        carry(&chat, 1, &QueuedDrops::new()).unwrap().ops,
+        [drop("call", Some("call")), drop("results", Some("rest"))]
+    );
+    // Behind the new cut there is nothing left to hide.
+    assert_eq!(
+        carry(&chat, 2, &QueuedDrops::new()).unwrap().ops,
+        [drop("results", Some("rest"))]
+    );
+}
+
+/// A request may not end without the call or the message it ends on.
+#[test]
+fn a_hidden_part_that_ends_the_request_is_cleared_instead() {
+    let call = tool("call", "one", "hidden result");
+    let words = text("words", "hidden words");
+    let placeholder = json!("[dropped §7§]");
+    for (part, tag, expected) in [
+        (
+            call.clone(),
+            Some(7),
+            vec![
+                replace("joined", &call, "attachments", json!([])),
+                replace("joined", &call, "output", placeholder.clone()),
+            ],
+        ),
+        (
+            words.clone(),
+            Some(7),
+            vec![replace("joined", &words, "text", placeholder)],
+        ),
+        // Without a number nothing says what stood there: the part stays.
+        (call, None, vec![]),
+        (words, None, vec![]),
+    ] {
+        let mut part = part;
+        part.tag = tag;
+        let id = part.id.clone();
+        let chat = closed(
+            vec![row(
+                2,
+                "joined",
+                Role::Assistant,
+                vec![text("first", "more hidden words"), part],
+                vec![
+                    source(2, "covered", &[("a", &["first"]), ("b", &[&id])]),
+                    source(3, "visible", &[]),
+                ],
+            )],
+            vec![cut("covered")],
+        );
+        let carried = carry(&chat, 1, &QueuedDrops::new()).unwrap();
+        let mut all = expected;
+        all.insert(
+            usize::from(id == "call") * all.len(),
+            drop("joined", Some("first")),
+        );
+        assert_eq!(carried.ops, all, "{id} {tag:?}");
+        assert_eq!(carried.restored, 0);
+        let first = view([vec![cut("border")], carried.ops].concat());
+        check_view(
+            &first,
+            &chat.kept,
+            Some((1, "border")),
+            &rules(SignedParts::None),
+        )
+        .unwrap();
+    }
+}
+
+/// A list can name one owner for a part. When the place of visible text is
+/// not named, it may be inside the hidden message's part, which then stays.
+#[test]
+fn hidden_text_stays_when_visible_text_has_no_place_of_its_own() {
+    let chat = closed(
+        vec![
+            row(
+                2,
+                "joined",
+                Role::User,
+                vec![
+                    text("both", "hidden words, visible words"),
+                    tool("call", "one", "x"),
+                ],
+                vec![
+                    source(2, "covered", &[("a", &["both"]), ("c", &["call"])]),
+                    source(3, "visible", &[("b", &[])]),
+                ],
+            ),
+            row(
+                3,
+                "newest",
+                Role::User,
+                vec![text("u", "question")],
+                vec![source(4, "question", &[("u", &["u"])])],
+            ),
+        ],
+        vec![cut("covered")],
+    );
+    assert_eq!(
+        carry(&chat, 1, &QueuedDrops::new()).unwrap().ops,
+        [drop("joined", Some("call"))]
+    );
+}
+
 #[test]
 fn an_edit_of_a_message_that_is_gone_is_left_out() {
     let chat = closed(
@@ -849,7 +1070,7 @@ fn generated_splits_and_merges_keep_the_source_rendered_parts() {
 
     // Generate legal source requests, not raw ops in isolation. Destination
     // row boundaries are drawn independently inside runs of the same role.
-    for seed in 0..192 {
+    for seed in 0..576 {
         let mut rng = Rng(seed);
         let mut old = vec![Entry::new(1, "border", Role::User, 0, vec![])];
         let mut kept = Vec::new();
@@ -990,6 +1211,21 @@ fn generated_splits_and_merges_keep_the_source_rendered_parts() {
                 &[("final", &["final"])],
             )],
         ));
+        // In two of three chats the applied view cuts later than the new one,
+        // as when the destination joined messages from both sides of its cut.
+        if seed % 3 != 0 {
+            let applied = 2 + rng.below(old.len() as u64 - 2);
+            let hidden = |mid: &str| {
+                old.iter()
+                    .any(|entry| entry.mid == mid && entry.ordinal <= applied)
+            };
+            old_ops.retain(|op| match op {
+                EditOp::Drop { mid, .. } | EditOp::Replace { mid, .. } => !hidden(mid),
+                _ => true,
+            });
+            old_ops[1] = cut(&format!("source-{applied}"));
+            restored.retain(|(mid, _)| !hidden(mid));
+        }
         let chat = closed(kept, old_ops);
         let reduced = carry(&chat, 1, &QueuedDrops::new()).unwrap();
         assert_eq!(reduced.restored, restored.len() as u64, "seed {seed}");
