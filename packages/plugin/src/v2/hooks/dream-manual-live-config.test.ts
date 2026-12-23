@@ -14,7 +14,7 @@ import { locateConfigFile } from "../../shared/jsonc-parser";
 import * as notifications from "../../shared/rpc-notifications";
 import { Database, type Statement } from "../../shared/sqlite";
 import { cleanupTestTempDir, createTestTempDir } from "../../shared/test-temp-dir";
-import { V2StoreReader } from "../store-reader";
+import { USER_ACTIVITY_TIME_SQL, V2StoreReader } from "../store-reader";
 import { registerContext } from "./context";
 import * as dreamManual from "./dream-manual";
 import * as storageGate from "./storage-gate";
@@ -195,7 +195,7 @@ async function shutdownAfterPage(boundary: "root" | "oldest-message" | "message"
     const queuedShutdown = Promise.withResolvers<void>();
     let shutdown: Promise<void> | undefined;
     const query = {
-        root: "SELECT MAX(time_created) FROM session_message",
+        root: USER_ACTIVITY_TIME_SQL,
         "oldest-message": "MIN(time_created) AS time FROM session_message",
         message: "WITH users AS (",
     }[boundary];

@@ -28,7 +28,7 @@ import { isolatedTestGitEnv } from "../../shared/test-git-env";
 import { cleanupTestTempDir, createTestTempDir } from "../../shared/test-temp-dir";
 import * as hiddenCompletion from "../hidden-completion";
 import { setup } from "../server";
-import { V2StoreReader, V2StoreReaderPool } from "../store-reader";
+import { USER_ACTIVITY_TIME_SQL, V2StoreReader, V2StoreReaderPool } from "../store-reader";
 import * as commands from "./commands";
 import { registerContext } from "./context";
 import { findV2DreamParentSession } from "./dream-timer";
@@ -117,12 +117,12 @@ describe("OpenCode 2 dream schedule timer registration", () => {
             const native = new Database(path);
             try {
                 native.exec(`CREATE TABLE session_v2(id TEXT PRIMARY KEY, parent_id TEXT, metadata TEXT, directory TEXT);
-                    CREATE TABLE session_message(session_id TEXT, type TEXT, time_created INTEGER);
+                    CREATE TABLE session_message(session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER);
                     WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<501)
                     INSERT INTO session_v2 SELECT printf('root-%03d', i), NULL, '{}', '' FROM ids`);
                 native.prepare("UPDATE session_v2 SET directory = ?").run(directory);
                 native
-                    .prepare("INSERT INTO session_message SELECT id, 'user', ? FROM session_v2")
+                    .prepare("INSERT INTO session_message SELECT id, 'user', 1, ? FROM session_v2")
                     .run(Date.now());
             } finally {
                 native.close();
@@ -162,8 +162,7 @@ describe("OpenCode 2 dream schedule timer registration", () => {
             disposers.unshift(async () => statements.mockRestore());
             statements.mockImplementation(function (this: V2StoreReader, sql) {
                 const statement = prepare.call(this, sql);
-                if (!sql.includes("SELECT MAX(time_created) FROM session_message"))
-                    return statement;
+                if (!sql.includes(USER_ACTIVITY_TIME_SQL)) return statement;
                 return {
                     ...statement,
                     all(...ids: unknown[]) {
