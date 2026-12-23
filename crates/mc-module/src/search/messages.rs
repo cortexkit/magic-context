@@ -9,6 +9,7 @@
 //! output, reasoning, notices and agent relays are not.
 
 use std::borrow::Cow;
+use std::cell::{Ref, RefCell};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -1519,11 +1520,15 @@ impl LabRole {
 }
 
 impl Within<'_> {
-    /// Whether a row a read returned may be shown: its number parsed and is
-    /// not past the cutoff.
     fn admits(&self, row: &Row) -> bool {
-        row.number >= 0 && row.number <= self.cutoff
+        admits(row, self.cutoff)
     }
+}
+
+/// Whether a row a read returned may be shown: its number parsed and is not
+/// past the cutoff.
+fn admits(row: &Row, cutoff: i64) -> bool {
+    row.number >= 0 && row.number <= cutoff
 }
 
 /// The cutoff that leaves out the rows the indexer has marked out of date
@@ -1677,10 +1682,10 @@ fn matches_without_hint(
 
 /// The rows a read of at most `fetch` rows keeps, taken from the start of a
 /// longer read of the same query.
-fn window(raw: &[Row], fetch: usize, within: Within) -> Vec<Row> {
+fn window(raw: &[Row], fetch: usize, cutoff: i64) -> Vec<Row> {
     raw.iter()
         .take(fetch)
-        .filter(|row| within.admits(row))
+        .filter(|row| admits(row, cutoff))
         .cloned()
         .collect()
 }
@@ -1897,17 +1902,21 @@ fn hit(row: &Row, query: &str, score: f64) -> MessageHit {
         number: row.number,
         message_id: row.message_id.clone(),
         role: row.role.clone(),
-        content: excerpt::labeled_excerpt(&row.content, query).unwrap_or_else(|| {
-            let content = &row.content;
-            let snippet = matched_snippet(content, query, super::text::PREVIEW_LIMIT);
-            if snippet.is_empty() {
-                preview(content)
-            } else {
-                snippet
-            }
-        }),
+        content: excerpt_of(&row.content, query),
         score,
     }
+}
+
+/// The part of a message a hit shows.
+pub(super) fn excerpt_of(content: &str, query: &str) -> String {
+    excerpt::labeled_excerpt(content, query).unwrap_or_else(|| {
+        let snippet = matched_snippet(content, query, super::text::PREVIEW_LIMIT);
+        if snippet.is_empty() {
+            preview(content)
+        } else {
+            snippet
+        }
+    })
 }
 
 /// Search the messages of the chat stored under `name`, up to message
@@ -1955,29 +1964,122 @@ pub(super) fn search_at_with_role(
     reach: &Reach,
     lab_role: Option<LabRole>,
 ) -> Vec<Vec<MessageHit>> {
-    let Query {
-        text: query,
-        probes,
-        dates,
-        visible,
-        ..
-    } = *wanted;
+    search_ranked(conn, name, wanted, limits, cutoff, relaxed, reach, lab_role)
+        .into_iter()
+        .map(|ranked| {
+            ranked
+                .into_iter()
+                .map(|row| row.into_hit(wanted.text))
+                .collect()
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_ranked(
+    conn: &Connection,
+    name: &StorageName,
+    wanted: &Query,
+    limits: &[usize],
+    cutoff: i64,
+    relaxed: bool,
+    reach: &Reach,
+    lab_role: Option<LabRole>,
+) -> Vec<Vec<RankedMessage>> {
     if *reach == Reach::Nothing {
         return limits.iter().map(|_| Vec::new()).collect();
     }
-    let cutoff = cutoff.min(current_rows(rows_through(conn, name)));
     let within = Within {
         id: name.id(),
-        cutoff,
-        dates,
-        visible,
+        cutoff: cutoff.min(current_rows(rows_through(conn, name))),
+        dates: wanted.dates,
+        visible: wanted.visible,
         reach,
         lab_role,
     };
-    // A search at `limit` reads up to three times that many rows per query.
-    let fetch = |limit: usize| limit * 3;
-    let deepest = limits.iter().copied().map(fetch).max().unwrap_or(0);
-    let read = |fts: &str| query_raw(conn, within, fts, (deepest, 0));
+    let deepest = limits.iter().copied().map(rows_read).max().unwrap_or(0);
+    rank_at(
+        wanted,
+        limits,
+        within.cutoff,
+        relaxed,
+        || watermark(conn, name.chat()).unwrap_or(0),
+        |fts| query_raw(conn, within, fts, (deepest, 0)),
+        |fts| count_matches(conn, within, fts, false),
+    )
+}
+
+/// What a history search ranks of one chat whose rows `reach` says how to
+/// find.
+pub(super) fn rank_chat(
+    conn: &Connection,
+    name: &StorageName,
+    wanted: &Query,
+    reach: &Reach,
+    role: LabRole,
+) -> Vec<RankedMessage> {
+    search_ranked(
+        conn,
+        name,
+        wanted,
+        &[wanted.limit],
+        i64::MAX,
+        true,
+        reach,
+        Some(role),
+    )
+    .pop()
+    .unwrap_or_default()
+}
+
+/// A search at `limit` reads up to three times that many rows per query.
+fn rows_read(limit: usize) -> usize {
+    limit * 3
+}
+
+/// A ranked message whose excerpt has not been cut yet. Cutting one costs
+/// more than ranking it, so a search over many chats does it only for the
+/// messages it keeps of all of them.
+pub(super) struct RankedMessage {
+    row: Row,
+    score: f64,
+}
+
+impl RankedMessage {
+    /// The hit with the message's whole text, for [`excerpt_of`] to cut.
+    pub(super) fn into_uncut_hit(self) -> MessageHit {
+        MessageHit {
+            number: self.row.number,
+            message_id: self.row.message_id,
+            role: self.row.role,
+            content: self.row.content,
+            score: self.score,
+        }
+    }
+
+    fn into_hit(self, query: &str) -> MessageHit {
+        let mut hit = self.into_uncut_hit();
+        hit.content = excerpt_of(&hit.content, query);
+        hit
+    }
+}
+
+/// The ranking of [`search_at`], over the rows `read` returns for a full-text
+/// query, best first, and how many messages `count` says match a probe.
+fn rank_at(
+    wanted: &Query,
+    limits: &[usize],
+    cutoff: i64,
+    relaxed: bool,
+    indexed: impl FnOnce() -> i64,
+    mut read: impl FnMut(&str) -> Vec<Row>,
+    mut count: impl FnMut(&str) -> u64,
+) -> Vec<Vec<RankedMessage>> {
+    let Query {
+        text: query,
+        probes,
+        ..
+    } = *wanted;
     let base = sanitize_fts_query(query.trim());
     if probes.is_empty() {
         let strict = read(&base);
@@ -1985,21 +2087,24 @@ pub(super) fn search_at_with_role(
         return limits
             .iter()
             .map(|&limit| {
-                let mut rows = window(&strict, fetch(limit), within);
+                let mut rows = window(&strict, rows_read(limit), cutoff);
                 if rows.is_empty() && relaxed {
                     let loose = loose.get_or_insert_with(|| read(&relaxed_fts_query(query)));
-                    rows = window(loose, fetch(limit), within);
+                    rows = window(loose, rows_read(limit), cutoff);
                 }
                 rows.truncate(limit);
                 let total = rows.len();
-                rows.iter()
+                rows.into_iter()
                     .enumerate()
-                    .map(|(rank, row)| hit(row, query, linear_decay(rank, total)))
+                    .map(|(rank, row)| RankedMessage {
+                        row,
+                        score: linear_decay(rank, total),
+                    })
                     .collect()
             })
             .collect();
     }
-    let corpus = watermark(conn, name.chat()).unwrap_or(0).min(cutoff.max(0)) as f64;
+    let corpus = indexed().min(cutoff.max(0)) as f64;
     let mut lists: Vec<(Vec<Row>, f64)> = Vec::new();
     if !base.is_empty() {
         lists.push((read(&base), 1.0));
@@ -2010,7 +2115,7 @@ pub(super) fn search_at_with_role(
         if fts.is_empty() {
             continue;
         }
-        let df = count_matches(conn, within, &fts, false) as f64;
+        let df = count(&fts) as f64;
         let weight = if corpus <= 0.0 || df <= 0.0 {
             1.0
         } else {
@@ -2024,7 +2129,7 @@ pub(super) fn search_at_with_role(
         .map(|&limit| {
             let mut fused: Vec<(Row, f64)> = Vec::new();
             for (raw, weight) in &lists {
-                for (rank, row) in window(raw, fetch(limit), within).iter().enumerate() {
+                for (rank, row) in window(raw, rows_read(limit), cutoff).iter().enumerate() {
                     let contribution = weight / (RRF_K + rank as f64);
                     match fused
                         .iter_mut()
@@ -2056,10 +2161,163 @@ pub(super) fn search_at_with_role(
             fused.truncate(limit);
             let total = fused.len();
             fused
-                .iter()
+                .into_iter()
                 .enumerate()
-                .map(|(rank, (row, _))| hit(row, query, linear_decay(rank, total)))
+                .map(|(rank, (row, _))| RankedMessage {
+                    row,
+                    score: linear_decay(rank, total),
+                })
                 .collect()
         })
         .collect()
+}
+
+/// For each chat of `names`, what [`rank_chat`] ranks with [`Reach::Mapped`]. Each full-text query runs
+/// once over all the chats and its rows are dealt out to them. A query per
+/// chat walks every match of the store again for every chat, which with a few
+/// hundred chats is most of a search's time.
+pub(super) fn rank_each_chat(
+    conn: &Connection,
+    names: &[&StorageName],
+    wanted: &Query,
+    role: LabRole,
+) -> Vec<Vec<RankedMessage>> {
+    let cutoffs: Vec<_> = names
+        .iter()
+        .map(|name| current_rows(rows_through(conn, name)))
+        .collect();
+    let chats: HashMap<&str, usize> = names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| (name.session(), index))
+        .collect();
+    // Every chat asks for the same few full-text queries: the search text and
+    // each literal in it, such as a file name, that is also searched alone.
+    let dealt = RefCell::new(HashMap::<String, Vec<ChatMatches>>::new());
+    let of = |fts: &str, index: usize| {
+        Ref::map(
+            {
+                if !dealt.borrow().contains_key(fts) {
+                    let matches = deal_matches(conn, &chats, &cutoffs, wanted, role, fts)
+                        // Malformed FTS syntax that survived quoting finds nothing.
+                        .unwrap_or_else(|_| names.iter().map(|_| Default::default()).collect());
+                    dealt.borrow_mut().insert(fts.to_owned(), matches);
+                }
+                dealt.borrow()
+            },
+            |dealt| &dealt[fts][index],
+        )
+    };
+    names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            rank_at(
+                wanted,
+                &[wanted.limit],
+                cutoffs[index],
+                true,
+                || watermark(conn, name.chat()).unwrap_or(0),
+                |fts| of(fts, index).rows.clone(),
+                |fts| of(fts, index).count,
+            )
+            .pop()
+            .unwrap_or_default()
+        })
+        .collect()
+}
+
+/// One chat's share of a full-text query: how many of its messages match, and
+/// the best of them.
+#[derive(Default)]
+struct ChatMatches {
+    count: u64,
+    rows: Vec<Row>,
+}
+
+/// Run one full-text query over all of `chats`, with the conditions and the
+/// order of [`query_raw`] and the count of [`count_matches`].
+fn deal_matches(
+    conn: &Connection,
+    chats: &HashMap<&str, usize>,
+    cutoffs: &[i64],
+    wanted: &Query,
+    role: LabRole,
+    fts: &str,
+) -> rusqlite::Result<Vec<ChatMatches>> {
+    let mut dealt: Vec<ChatMatches> = cutoffs.iter().map(|_| ChatMatches::default()).collect();
+    if fts.is_empty() {
+        return Ok(dealt);
+    }
+    // The dates narrow the list of rows a match must be in. Joining the matches
+    // to the rowid map instead would look up every one of them there, which
+    // takes seconds for a common word.
+    let dates = match wanted.dates {
+        Some(_) => "AND message_time_ms BETWEEN ?3 AND ?4",
+        None => "AND ?3 IS NULL AND ?4 IS NULL",
+    };
+    let role_filter = LabRole::filter(Some(role));
+    // A common word matches much of the store, so the sort carries no text.
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT message_history_fts.session_id, CAST(message_history_fts.message_ordinal AS INTEGER),
+                message_history_fts.message_id, message_history_fts.role,
+                bm25(message_history_fts), message_history_fts.rowid
+           FROM message_history_fts
+          WHERE +message_history_fts.rowid IN (SELECT fts_rowid FROM message_fts_rowid_map
+                   WHERE session_id IN (SELECT value FROM json_each(?1)) {dates})
+            AND message_history_fts MATCH ?2 {role_filter}
+          ORDER BY bm25(message_history_fts), CAST(message_history_fts.message_ordinal AS INTEGER) ASC,
+                   message_history_fts.rowid ASC"
+    ))?;
+    let mut content =
+        conn.prepare_cached("SELECT content FROM message_history_fts WHERE rowid = ?1")?;
+    let sessions =
+        serde_json::to_string(&chats.keys().collect::<Vec<_>>()).expect("session ids serialize");
+    // The table also indexes `role`, so restrict matching to the content.
+    let mut found = statement.query(params![
+        sessions,
+        format!("content : ({fts})"),
+        wanted.dates.map(|dates| dates.from),
+        wanted.dates.map(|dates| dates.to),
+    ])?;
+    let deepest = rows_read(wanted.limit);
+    let mut recheck = None;
+    while let Some(found) = found.next()? {
+        let number: i64 = found.get(1)?;
+        let Some(&chat) = found
+            .get_ref(0)?
+            .as_str()
+            .ok()
+            .and_then(|session| chats.get(session))
+            .filter(|&&chat| number <= cutoffs[chat])
+        else {
+            continue;
+        };
+        let matches = &mut dealt[chat];
+        matches.count += 1;
+        if matches.rows.len() == deepest {
+            continue;
+        }
+        let rowid: i64 = found.get(5)?;
+        let text: String = content.query_row([rowid], |row| row.get(0))?;
+        let role: String = found.get(3)?;
+        let mut text = crate::cjk::restore(text);
+        if role == "user" {
+            if let Cow::Owned(cleaned) = crate::pre_user::without_normalized_hint(&text) {
+                if !matches_without_hint(&mut recheck, &cleaned, fts)? {
+                    continue;
+                }
+                text = cleaned;
+            }
+        }
+        matches.rows.push(Row {
+            bm25: found.get(4)?,
+            rowid,
+            number,
+            message_id: found.get(2)?,
+            role,
+            content: text,
+        });
+    }
+    Ok(dealt)
 }

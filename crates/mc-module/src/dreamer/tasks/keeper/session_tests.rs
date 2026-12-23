@@ -1413,7 +1413,7 @@ async fn keeper_history_search_interrupts_sql_and_returns_its_reader() {
     let scratch = tempfile::tempdir().unwrap();
     let (db, attempt, child) = history_attempt(scratch.path()).await;
     let _active = attempt.register(&child).unwrap();
-    // The person snapshot queries this watermark. The view spends its time in
+    // The history copy reads this watermark. The view spends its time in
     // one SQLite statement, so checks between rows cannot stop it.
     db.with_connection(|conn| {
         conn.execute_batch(
@@ -1451,6 +1451,80 @@ async fn keeper_history_search_interrupts_sql_and_returns_its_reader() {
             conn.pragma_query_one::<i64>(None, "cache_size")
         });
     assert_eq!(read.expect("reader was not returned").unwrap(), -1234);
+}
+
+fn history_rows(db: &ContextDb, numbers: std::ops::RangeInclusive<i64>) {
+    db.with_connection(|conn| {
+        for n in numbers {
+            conn.execute(
+                "INSERT INTO compartments(session_id,harness,sequence,start_message,end_message,title,content,created_at)
+                 VALUES ('history','mock',?1,?1,?1,'Ruling '||?1,'The ruling was number '||?1,1)",
+                [n],
+            )?;
+            conn.execute(
+                "INSERT INTO message_history_fts(session_id,message_ordinal,message_id,role,content)
+                 VALUES ('history',?1,'m'||?1,'user','My ruling '||?1)",
+                [n],
+            )?;
+            conn.execute(
+                "INSERT INTO message_fts_rowid_map VALUES ('history',?1,last_insert_rowid(),1000)",
+                [n],
+            )?;
+        }
+        Ok::<_, rusqlite::Error>(())
+    })
+    .unwrap();
+}
+
+#[tokio::test]
+async fn keeper_history_searches_of_a_session_share_one_copy_that_ends_with_it() {
+    let scratch = tempfile::tempdir().unwrap();
+    let (db, attempt, child) = history_attempt(scratch.path()).await;
+    history_rows(&db, 1..=9);
+    let active = attempt.register(&child).unwrap();
+    let search = |query: &str| {
+        attempt.clone().tool(
+            &child.session,
+            "history_search",
+            json!({ "query": query }),
+            None,
+        )
+    };
+    let read = || {
+        let stop = crate::search::lab::Stop {
+            deadline: std::time::Instant::now() + Duration::from_secs(5),
+            message: "the copy was not given back",
+        };
+        attempt
+            .history_copy()
+            .with(stop, |copy| Ok(copy.rows_read()))
+            .unwrap()
+    };
+    let first = search("ruling").await.unwrap();
+    assert!(
+        first.contains("My ruling 1") && first.contains("Ruling 1"),
+        "{first}"
+    );
+    assert_eq!(read(), (9, 9));
+    let (one, two) = tokio::join!(search("ruling 7"), search("number 3"));
+    assert!(one.unwrap().contains("My ruling 7"));
+    assert!(two.unwrap().contains("number 3"));
+    assert_eq!(read(), (9, 9));
+
+    // The chat is erased while the session runs.
+    db.with_connection(|conn| {
+        conn.execute_batch(
+            "DELETE FROM message_history_fts; DELETE FROM message_fts_rowid_map;
+             DELETE FROM compartments; DELETE FROM compartment_history_versions;",
+        )
+    })
+    .unwrap();
+    let erased = search("ruling").await.unwrap();
+    assert!(!erased.contains("uling "), "{erased}");
+
+    assert!(!attempt.history_copy().is_closed());
+    drop(active);
+    assert!(attempt.history_copy().is_closed());
 }
 
 #[cfg(unix)]

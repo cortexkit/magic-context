@@ -22,7 +22,9 @@ use crate::dreamer::plan::{self, ReaderTool};
 use crate::dreamer::ChildRouteMiss;
 use crate::embedding::Provider;
 use crate::route::Route;
-use crate::search::lab::{self as search, History, HistorySearchTiming, PersonSnapshot};
+use crate::search::lab::{
+    self as search, History, HistoryCopy, HistorySearchTiming, SharedCopy, Stop,
+};
 use crate::search::messages::Coverage;
 use crate::summary::run::PlanRun;
 
@@ -128,6 +130,7 @@ pub(crate) struct Registered(Arc<Attempt>);
 impl Drop for Registered {
     fn drop(&mut self) {
         *self.0.active.lock().expect("keeper attempt") = false;
+        self.0.history_copy.close();
         CHILDREN
             .lock()
             .expect("keeper child registry")
@@ -144,6 +147,7 @@ pub(crate) struct Attempt {
     route: Value,
     definitions: Vec<Value>,
     history: History,
+    history_copy: SharedCopy,
     memories: frozen::Memories,
     embedding: Option<Provider>,
     memory_reader: crate::memory_profile::visibility::Reader,
@@ -184,8 +188,12 @@ impl ReadTiming {
 struct HistorySteps {
     started: Instant,
     embed: Duration,
+    copy_wait: Duration,
     reader_wait: Duration,
-    person_snapshot: Duration,
+    /// Bringing the review's copy of the history level with the store.
+    prepare: Duration,
+    /// The copy's size: the person's messages and the summaries' words.
+    copy_bytes: (usize, usize),
     lanes: HistorySearchTiming,
     render: Duration,
 }
@@ -195,8 +203,10 @@ impl HistorySteps {
         Self {
             started,
             embed: Duration::ZERO,
+            copy_wait: Duration::ZERO,
             reader_wait: Duration::ZERO,
-            person_snapshot: Duration::ZERO,
+            prepare: Duration::ZERO,
+            copy_bytes: (0, 0),
             lanes: HistorySearchTiming::new(deadline.into_std()),
             render: Duration::ZERO,
         }
@@ -211,8 +221,11 @@ impl HistorySteps {
                 caller = session.runner.as_str(),
                 elapsed_ms = elapsed.as_millis(),
                 embed_ms = self.embed.as_millis(),
+                copy_wait_ms = self.copy_wait.as_millis(),
                 reader_wait_ms = self.reader_wait.as_millis(),
-                person_snapshot_ms = self.person_snapshot.as_millis(),
+                prepare_ms = self.prepare.as_millis(),
+                people_bytes = self.copy_bytes.0,
+                word_bytes = self.copy_bytes.1,
                 fts_ms = self.lanes.fts.as_millis(),
                 vector_ms = self.lanes.vector.as_millis(),
                 render_ms = self.render.as_millis(),
@@ -240,6 +253,7 @@ impl Attempt {
             route,
             definitions,
             history,
+            history_copy: SharedCopy::new(HistoryCopy::default()),
             memories,
             embedding: session.embedding(),
             memory_reader: session.memory_reader(),
@@ -506,37 +520,47 @@ impl Attempt {
             })
             .transpose()?
             .filter(|created| *created != 0);
+        let stop = Stop {
+            deadline: deadline.into_std(),
+            message: HISTORY_SEARCH_TIMEOUT,
+        };
         let waiting = Instant::now();
-        let prepared = self.read_until(
-            deadline,
-            HISTORY_SEARCH_TIMEOUT,
-            timing,
-            |conn, coverage| {
-                steps.reader_wait = waiting.elapsed();
-                let started = Instant::now();
-                let people =
-                    PersonSnapshot::build(conn, &self.history, || Instant::now() >= deadline);
-                steps.person_snapshot = started.elapsed();
-                let mut people = people?;
-                frozen::search_until(
-                    &mut people.index,
-                    deadline.into_std(),
-                    HISTORY_SEARCH_TIMEOUT,
-                    |index| {
+        // Wait for the copy before taking a reader: a search that waits for
+        // another one needs none, and the copy is never level with a snapshot
+        // older than the one it was used with last.
+        let prepared = self.history_copy.with(stop, |copy| {
+            steps.copy_wait = waiting.elapsed();
+            let waiting = Instant::now();
+            let prepared = self.read_until(
+                deadline,
+                HISTORY_SEARCH_TIMEOUT,
+                timing,
+                |conn, coverage| {
+                    steps.reader_wait = waiting.elapsed();
+                    let started = Instant::now();
+                    let level = copy.sync(conn, &self.history, stop);
+                    steps.prepare = started.elapsed();
+                    steps.copy_bytes = copy.bytes();
+                    level?;
+                    copy.search(stop, |copy| {
                         self.history.prepare_for_keeper(
                             conn,
                             args,
                             semantic,
-                            index,
+                            copy,
                             coverage,
                             &mut steps.lanes,
                         )
-                    },
-                )
-            },
-        );
-        if steps.reader_wait.is_zero() {
-            steps.reader_wait = waiting.elapsed();
+                    })
+                },
+            );
+            if steps.reader_wait.is_zero() {
+                steps.reader_wait = waiting.elapsed();
+            }
+            prepared
+        });
+        if steps.copy_wait.is_zero() {
+            steps.copy_wait = waiting.elapsed();
         }
         let prepared = prepared?;
         drop(self.admit()?);
@@ -554,6 +578,11 @@ impl Attempt {
             return Err(HISTORY_SEARCH_TIMEOUT.into());
         }
         Ok(result.text)
+    }
+
+    #[cfg(test)]
+    pub(super) fn history_copy(&self) -> &SharedCopy {
+        &self.history_copy
     }
 
     #[cfg(test)]

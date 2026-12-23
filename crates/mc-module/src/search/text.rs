@@ -289,14 +289,33 @@ fn terms(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// The words of `query` that [`keyword_relevance`] looks for.
+pub(crate) fn query_terms(query: &str) -> Vec<String> {
+    terms(query)
+}
+
+/// The words of `content` that [`keyword_relevance`] looks among.
+pub(crate) fn content_terms(content: &str) -> Vec<String> {
+    terms(&clean_search_text(content))
+}
+
 /// The share of distinct query terms present in `content`, times 0.8.
 pub fn keyword_relevance(query: &str, content: &str) -> f64 {
-    let needles = terms(query);
+    let needles = query_terms(query);
     if needles.is_empty() {
         return 0.0;
     }
-    let words: HashSet<String> = terms(&clean_search_text(content)).into_iter().collect();
-    0.8 * needles.iter().filter(|term| words.contains(*term)).count() as f64 / needles.len() as f64
+    let words: HashSet<String> = content_terms(content).into_iter().collect();
+    let matched = needles.iter().filter(|term| words.contains(*term)).count();
+    keyword_share(matched, needles.len())
+}
+
+/// The score of a text that has `matched` of the query's `wanted` words.
+pub(crate) fn keyword_share(matched: usize, wanted: usize) -> f64 {
+    if wanted == 0 {
+        return 0.0;
+    }
+    0.8 * matched as f64 / wanted as f64
 }
 
 fn cjk_run() -> &'static Regex {

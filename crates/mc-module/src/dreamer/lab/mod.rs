@@ -43,7 +43,7 @@ use crate::child_scopes::{WorkerScope, WorkerScopeGuard, LAB_WORKER_SCOPE};
 use crate::client::{Child, RunnerClient};
 use crate::context_db::ContextDb;
 use crate::routing::{self, Router};
-use crate::search::lab::{History, HistoryScope, PersonSnapshot, ORDER_REMOVED};
+use crate::search::lab::{History, HistoryCopy, HistoryScope, SharedCopy, Stop, ORDER_REMOVED};
 use crate::summary::fit::Window;
 use crate::summary::run::{ObservedSend, PlanRun};
 
@@ -65,8 +65,6 @@ impl<'a> FrozenMemoryRead<'a> {
 static RUNS: AtomicU64 = AtomicU64::new(0);
 pub(crate) const AFT_PROVIDER: &str = "aft";
 const HISTORY_SEARCH_TIMEOUT: &str = "history_search timed out; narrow the query";
-type Snapshot = Arc<Mutex<PersonSnapshot>>;
-type SnapshotReady = tokio::sync::watch::Receiver<Option<Result<Snapshot, String>>>;
 const OWN_NAMES: [&str; 5] = [
     "git_read",
     "memory_search",
@@ -164,7 +162,10 @@ pub(crate) struct Lab {
     store: Mutex<rusqlite::Connection>,
     history: History,
     history_record: Mutex<history_record::Record>,
-    person_snapshot: tokio::sync::OnceCell<SnapshotReady>,
+    history_copy: SharedCopy,
+    /// History searches read on a connection of their own, so that making the
+    /// copy doesn't hold up the other tools.
+    history_store: Mutex<rusqlite::Connection>,
     embedding: Option<crate::embedding::Provider>,
     ranking: ranking::Runtime,
     tools: Vec<Value>,
@@ -396,6 +397,7 @@ impl Start {
         .await;
         if let Some(lab) = &loaded {
             lab.stopped.store(true, Ordering::Release);
+            lab.history_copy.close();
         }
         let worker_guard = observed.worker_scope.take();
         let worker_scope = worker_guard.as_ref().map(|guard| &guard.0);
@@ -522,6 +524,7 @@ impl Lab {
         }
         spec::reject_live(&spec.store, &live)?;
         let store = frozen::open(&spec.store)?;
+        let history_store = frozen::open(&spec.store)?;
         let history = History::for_lab(
             &store,
             &spec.project,
@@ -562,7 +565,8 @@ impl Lab {
                 opened: history_shown,
                 ..history_record::Record::default()
             }),
-            person_snapshot: tokio::sync::OnceCell::new(),
+            history_copy: SharedCopy::new(HistoryCopy::of_frozen_store()),
+            history_store: Mutex::new(history_store),
             embedding,
             ranking: ranking::Runtime::default(),
             tools,
@@ -964,9 +968,8 @@ impl Lab {
             })
             .transpose()?
             .filter(|created| *created != 0);
-        const TIMEOUT: &str = HISTORY_SEARCH_TIMEOUT;
         let query = query_text(&input).to_owned();
-        let (embedded, scorer, people) = tokio::join!(
+        let (embedded, scorer) = tokio::join!(
             tokio::time::timeout_at(deadline, embed(self.embedding.as_ref(), &query)),
             async {
                 if self.spec.rerank {
@@ -975,34 +978,27 @@ impl Lab {
                     Err(crate::search::rerank::Skipped("disabled".into()))
                 }
             },
-            self.person_snapshot(deadline.into_std()),
         );
-        let embedded = embedded.map_err(|_| TIMEOUT.to_owned())?;
+        let embedded = embedded.map_err(|_| HISTORY_SEARCH_TIMEOUT.to_owned())?;
         let mut budget_blocked = embedded.budget_blocked;
-        let people = people?;
         let input = Arc::new(input);
         let prepare = |embedded, pool| {
-            let (people, input) = (people.clone(), input.clone());
+            let input = input.clone();
             self.clone()
-                .read_frozen(deadline.into_std(), TIMEOUT, move |lab, conn| {
-                    let mut people = people.lock().expect("lab person snapshot");
-                    frozen::search_with_limit(
-                        &mut people.index,
-                        deadline
-                            .into_std()
-                            .saturating_duration_since(Instant::now()),
-                        TIMEOUT,
-                        |people| {
-                            lab.history.prepare(
-                                conn,
-                                &input,
-                                semantic(&embedded),
-                                pool,
-                                summaries_only,
-                                people,
-                            )
-                        },
-                    )
+                .read_history(deadline, move |lab, conn, copy, stop| {
+                    if let Some(stats) = copy.sync(conn, &lab.history, stop)? {
+                        history_record::log(&lab.spec.out_dir, &json!({"person_snapshot":stats}))?;
+                    }
+                    copy.search(stop, |copy| {
+                        lab.history.prepare(
+                            conn,
+                            &input,
+                            semantic(&embedded),
+                            pool,
+                            summaries_only,
+                            copy,
+                        )
+                    })
                 })
         };
         let pool = (!budget_blocked)
@@ -1051,37 +1047,29 @@ impl Lab {
         Ok(crate::spend::with_notice(result.text, budget_blocked))
     }
 
-    async fn person_snapshot(self: &Arc<Self>, deadline: Instant) -> Result<Snapshot, String> {
-        let mut ready = self
-            .person_snapshot
-            .get_or_init(|| async {
-                let (send, receive) = tokio::sync::watch::channel(None);
-                let lab = self.clone();
-                // The build uses its own connection. A tool timeout leaves it in
-                // flight for the next search without blocking reads of the store.
-                tokio::task::spawn_blocking(move || {
-                    let snapshot = frozen::open(&lab.spec.store).and_then(|conn| {
-                        let snapshot = PersonSnapshot::build(&conn, &lab.history, || {
-                            lab.stopped.load(Ordering::Acquire)
-                        })?;
-                        history_record::log(
-                            &lab.spec.out_dir,
-                            &json!({"person_snapshot":snapshot.stats}),
-                        )?;
-                        Ok(Arc::new(Mutex::new(snapshot)))
-                    });
-                    drop(lab);
-                    let _ = send.send(Some(snapshot));
-                });
-                receive
+    async fn read_history<T: Send + 'static>(
+        self: Arc<Self>,
+        deadline: tokio::time::Instant,
+        work: impl FnOnce(&Self, &rusqlite::Connection, &mut HistoryCopy, Stop<'_>) -> Result<T, String>
+            + Send
+            + 'static,
+    ) -> Result<T, String> {
+        let task = tokio::task::spawn_blocking(move || {
+            let stop = Stop {
+                deadline: deadline.into_std(),
+                message: HISTORY_SEARCH_TIMEOUT,
+            };
+            self.history_copy.with(stop, |copy| {
+                let mut conn = self.history_store.lock().expect("frozen history store");
+                frozen::search_until(&mut conn, stop.deadline, stop.message, |conn| {
+                    work(&self, conn, copy, stop)
+                })
             })
-            .await
-            .clone();
-        let snapshot = tokio::time::timeout_at(deadline.into(), ready.wait_for(Option::is_some))
+        });
+        tokio::time::timeout_at(deadline, task)
             .await
             .map_err(|_| HISTORY_SEARCH_TIMEOUT.to_owned())?
-            .map_err(|_| HISTORY_SEARCH_TIMEOUT.to_owned())?;
-        snapshot.as_ref().expect("snapshot build finished").clone()
+            .map_err(|e| e.to_string())?
     }
 
     async fn history_read(self: Arc<Self>, input: Value) -> Result<String, String> {

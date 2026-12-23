@@ -1286,6 +1286,9 @@ fn search_chunks_scoped(
         Option<String>,
     );
     let read = || -> rusqlite::Result<BTreeMap<i64, ChunkHit>> {
+        // The unary `+` keeps SQLite on the index by session. Without it, it
+        // takes the one by project and model and walks the vectors of every
+        // chat of the project, once for each chat a project-wide search reads.
         let mut statement = conn.prepare_cached(
             "SELECT e.compartment_id, c.title, c.start_message, c.end_message,
                     start_map.message_time_ms, end_map.message_time_ms, e.vector, e.start_ordinal, e.end_ordinal,
@@ -1298,7 +1301,7 @@ fn search_chunks_scoped(
                  ON start_map.session_id = ?5 AND start_map.message_ordinal = c.start_message
                LEFT JOIN message_fts_rowid_map end_map
                  ON end_map.session_id = ?5 AND end_map.message_ordinal = c.end_message
-               WHERE e.session_id = ?1 AND e.project_path = ?2 AND e.model_id = ?3
+               WHERE e.session_id = ?1 AND +e.project_path = ?2 AND e.model_id = ?3
                  AND (?4 = 0 OR (e.session_id = c.session_id AND e.harness = c.harness AND EXISTS (
                        SELECT 1 FROM session_projects p WHERE p.session_id = c.session_id
                          AND p.harness = c.harness AND p.project_path = ?2)))

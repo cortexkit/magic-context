@@ -12,11 +12,23 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use serde_json::Value;
 
+use super::messages::LabRole;
 use super::{messages, rerank, sources, text, Hit};
 use crate::storage_name::{storage_of, StorageId, StorageName};
 
+#[cfg(test)]
+mod direct_search;
+#[cfg(test)]
+mod generated_history;
+#[path = "lab/copy.rs"]
+mod history_copy;
+#[cfg(test)]
+mod history_copy_tests;
+#[cfg(test)]
+mod history_cost_tests;
 mod people;
-pub(crate) use people::PersonSnapshot;
+mod words;
+pub(crate) use history_copy::{HistoryCopy, Prepared, SharedCopy, Stop};
 
 // Bound the relevance ranking before sorting by date so newest stays about the subject.
 const NEWEST_RANK_LIMIT: usize = 30;
@@ -627,13 +639,20 @@ impl History {
         input: &Value,
         semantic: Option<sources::Semantic<'_>>,
     ) -> Result<String, String> {
-        let people = PersonSnapshot::build(conn, self, || false)?;
-        self.prepare(conn, input, semantic, None, false, &people.index)
-            .map(|prepared| {
-                prepared
-                    .render(&self.scope, None, false, None, |_| "", "unavailable")
-                    .text
-            })
+        let stop = Stop {
+            deadline: Instant::now() + Duration::from_secs(600),
+            message: "history_search timed out",
+        };
+        let mut copy = HistoryCopy::default();
+        copy.sync(conn, self, stop)?;
+        copy.search(stop, |copy| {
+            self.prepare(conn, input, semantic, None, false, copy)
+        })
+        .map(|prepared| {
+            prepared
+                .render(&self.scope, None, false, None, |_| "", "unavailable")
+                .text
+        })
     }
 
     pub(crate) fn prepare(
@@ -643,7 +662,7 @@ impl History {
         semantic: Option<sources::Semantic<'_>>,
         rerank_pool: Option<usize>,
         summaries_only: bool,
-        person_index: &Connection,
+        copy: Prepared<'_>,
     ) -> Result<PreparedHistory, String> {
         self.prepare_inner(
             conn,
@@ -651,7 +670,7 @@ impl History {
             semantic,
             rerank_pool,
             summaries_only,
-            person_index,
+            copy,
             None,
             None,
         )
@@ -662,7 +681,7 @@ impl History {
         conn: &Connection,
         input: &Value,
         semantic: Option<sources::Semantic<'_>>,
-        person_index: &Connection,
+        copy: Prepared<'_>,
         coverage: &mut messages::Coverage,
         timing: &mut HistorySearchTiming,
     ) -> Result<PreparedHistory, String> {
@@ -672,7 +691,7 @@ impl History {
             semantic,
             None,
             false,
-            person_index,
+            copy,
             Some(coverage),
             Some(timing),
         )
@@ -686,7 +705,7 @@ impl History {
         semantic: Option<sources::Semantic<'_>>,
         rerank_pool: Option<usize>,
         summaries_only: bool,
-        person_index: &Connection,
+        copy: Prepared<'_>,
         coverage: Option<&mut messages::Coverage>,
         mut timing: Option<&mut HistorySearchTiming>,
     ) -> Result<PreparedHistory, String> {
@@ -703,79 +722,36 @@ impl History {
         let limit = 4 * multiplier;
         let depth = (limit * 3).max(super::DEFAULT_LIMIT).max(NEWEST_RANK_LIMIT);
         let depth = depth.max(rerank_pool.map_or(0, |pool| pool.max(rerank::LANE_LIMIT)));
-        let summary_query = SummaryQuery {
-            query,
-            limit: depth,
-            dates,
-            semantic,
-            excerpt_chars: self.excerpt_chars,
-        };
         let include_agent = input["include_agent"].as_bool().unwrap_or(false);
         let project = &self.project;
-        let mut people = Vec::new();
-        let mut agents = Vec::new();
-        let mut summaries = Vec::new();
-        let mut skipped = self.scope.skipped;
         let mut lab_coverage = coverage
             .is_none()
             .then(|| self.coverage.lock().expect("lab history coverage"));
         let coverage =
             coverage.unwrap_or_else(|| lab_coverage.as_deref_mut().expect("lab coverage"));
         let probes = text::literal_probes(query);
-        for session in &self.sessions {
-            if let Some(timing) = timing.as_ref() {
-                timing.check()?;
-            }
-            if session.ambiguous {
-                skipped += 1;
-            } else if !summaries_only {
-                let raw = messages::Query {
+        let mut found = self.find(
+            conn,
+            copy,
+            &Search {
+                messages: messages::Query {
                     text: query,
                     limit: depth,
                     probes: &probes,
                     dates,
                     visible: None,
-                };
-                HistorySearchTiming::measure(
-                    timing.as_deref_mut(),
-                    |t| &mut t.fts,
-                    || {
-                        people.extend(raw_hits(
-                            person_index,
-                            session,
-                            &raw,
-                            &messages::Reach::Mapped,
-                            messages::LabRole::Person,
-                        )?);
-                        if let Some(name) = session.stored.as_ref().filter(|_| include_agent) {
-                            let reach = messages::reach(conn, coverage, name, dates);
-                            agents.extend(raw_hits(
-                                conn,
-                                session,
-                                &raw,
-                                &reach,
-                                messages::LabRole::Agent,
-                            )?);
-                        }
-                        Ok::<_, String>(())
-                    },
-                )?;
-            }
-            summaries.extend(summary_hits(
-                conn,
-                project,
-                session,
-                &summary_query,
-                timing.as_deref_mut(),
-            )?);
-        }
+                },
+                semantic,
+                summaries_only,
+                include_agent,
+            },
+            coverage,
+            timing.as_deref_mut(),
+        )?;
         drop(lab_coverage);
         if let Some(timing) = timing.as_ref() {
             timing.check()?;
         }
-        rank_across_sessions(&mut summaries);
-        rank_across_sessions(&mut people);
-        rank_across_sessions(&mut agents);
         let commit_limit = 3 * multiplier;
         let mut halves = rerank_pool.is_some().then(sources::Halves::default);
         let mut commits = if summaries_only {
@@ -793,23 +769,24 @@ impl History {
             )
         };
         let keep = NEWEST_RANK_LIMIT.max(rerank_pool.unwrap_or(0));
-        summaries.truncate(keep);
-        people.truncate(keep);
-        agents.truncate(keep);
         commits.truncate(keep);
-        for hit in &mut summaries {
-            if let Hit::Chunk(chunk) = &mut hit.hit {
-                if chunk.snippet.is_none() {
-                    let body = summary_body(conn, chunk.compartment_id)?;
-                    let snippet = text::matched_snippet(&body, query, self.excerpt_chars);
-                    chunk.snippet = Some(if snippet.is_empty() {
-                        char_prefix(&body, self.excerpt_chars).0.to_owned()
-                    } else {
-                        snippet
-                    });
-                }
+        for (group, source) in [
+            (&mut found.summaries, conn),
+            (&mut found.people, copy.people),
+            (&mut found.agents, conn),
+        ] {
+            rank_across_sessions(group);
+            group.truncate(keep);
+            for hit in group {
+                hit.complete(source, query, self.excerpt_chars)?;
             }
         }
+        let Found {
+            summaries,
+            people,
+            agents,
+            skipped,
+        } = found;
         let mut groups = vec![Group::new("summaries", "Summaries", limit, summaries)];
         if !summaries_only {
             groups.push(Group::new("people", "The person's messages", limit, people));
@@ -839,7 +816,7 @@ impl History {
         if let Some(pool) = rerank_pool {
             for group in &mut groups {
                 let source = if group.key == "people" {
-                    person_index
+                    copy.people
                 } else {
                     conn
                 };
@@ -861,6 +838,100 @@ impl History {
             excerpt_chars: self.excerpt_chars,
         })
     }
+
+    /// The ranked hits of each kind, best of each chat, not yet completed.
+    fn find(
+        &self,
+        conn: &Connection,
+        copy: Prepared<'_>,
+        wanted: &Search<'_>,
+        coverage: &mut messages::Coverage,
+        mut timing: Option<&mut HistorySearchTiming>,
+    ) -> Result<Found, String> {
+        #[cfg(test)]
+        if copy.direct {
+            return direct_search::find(self, conn, copy.people, wanted, coverage);
+        }
+        let mut found = Found {
+            skipped: self.scope.skipped,
+            ..Found::default()
+        };
+        let query = &wanted.messages;
+        if !wanted.summaries_only {
+            let chats: Vec<_> = self
+                .sessions
+                .iter()
+                .filter(|session| !session.ambiguous)
+                .filter_map(|session| Some((session, session.stored.as_ref()?)))
+                .collect();
+            HistorySearchTiming::measure(
+                timing.as_deref_mut(),
+                |t| &mut t.fts,
+                || {
+                    found.people = chat_messages(copy.people, &chats, query, LabRole::Person);
+                    if !wanted.include_agent {
+                        return;
+                    }
+                    // A chat whose rows the map lacks is read on its own.
+                    let (mapped, others): (Vec<_>, Vec<_>) = chats
+                        .iter()
+                        .map(|&(session, name)| {
+                            let reach = messages::reach(conn, coverage, name, query.dates);
+                            (session, name, reach)
+                        })
+                        .partition(|(_, _, reach)| *reach == messages::Reach::Mapped);
+                    let mapped: Vec<_> = mapped
+                        .into_iter()
+                        .map(|(session, name, _)| (session, name))
+                        .collect();
+                    found.agents = chat_messages(conn, &mapped, query, LabRole::Agent);
+                    for (session, name, reach) in &others {
+                        found.agents.extend(messages_found(
+                            session,
+                            name,
+                            messages::rank_chat(conn, name, query, reach, LabRole::Agent),
+                        ));
+                    }
+                },
+            );
+        }
+        let words = copy.words.wanted(query.text);
+        for session in &self.sessions {
+            if let Some(timing) = timing.as_ref() {
+                timing.check()?;
+            }
+            if session.ambiguous {
+                found.skipped += 1;
+            }
+            found.summaries.extend(summary_hits(
+                conn,
+                &self.project,
+                session,
+                (copy.words.of(&session.id), &words),
+                wanted,
+                timing.as_deref_mut(),
+            ));
+        }
+        Ok(found)
+    }
+}
+
+/// What a history search looks for.
+struct Search<'a> {
+    /// The query, how many hits of each kind to take from a chat, and the
+    /// dates.
+    messages: messages::Query<'a>,
+    semantic: Option<sources::Semantic<'a>>,
+    summaries_only: bool,
+    include_agent: bool,
+}
+
+#[derive(Default)]
+struct Found {
+    summaries: Vec<Evidence>,
+    people: Vec<Evidence>,
+    agents: Vec<Evidence>,
+    skipped: usize,
 }
 
 pub(crate) struct PreparedHistory {
@@ -1194,55 +1265,45 @@ impl RawChat {
     }
 }
 
-fn raw_hits(
+fn chat_messages(
     conn: &Connection,
-    session: &HistorySession,
+    chats: &[(&HistorySession, &StorageName)],
     query: &messages::Query<'_>,
-    reach: &messages::Reach,
-    role: messages::LabRole,
-) -> Result<Vec<Evidence>, String> {
-    let Some(name) = &session.stored else {
-        return Ok(Vec::new());
-    };
-    let list = messages::search_at_with_role(
-        conn,
-        name,
-        query,
-        &[query.limit],
-        i64::MAX,
-        true,
-        reach,
-        Some(role),
-    )
-    .pop()
-    .unwrap_or_default();
-    let mut details = conn.prepare_cached("SELECT m.message_time_ms, f.content FROM message_fts_rowid_map m
-        JOIN message_history_fts f ON f.rowid = m.fts_rowid
-        WHERE m.session_id = ?1 AND m.message_ordinal = ?2 AND f.session_id = ?1 AND f.message_id = ?3").map_err(show)?;
-    list.into_iter()
+    role: LabRole,
+) -> Vec<Evidence> {
+    let names: Vec<_> = chats.iter().map(|(_, name)| *name).collect();
+    messages::rank_each_chat(conn, &names, query, role)
+        .into_iter()
+        .zip(chats)
+        .flat_map(|(ranked, (session, name))| messages_found(session, name, ranked))
+        .collect()
+}
+
+fn messages_found(
+    session: &HistorySession,
+    name: &StorageName,
+    ranked: Vec<messages::RankedMessage>,
+) -> Vec<Evidence> {
+    ranked
+        .into_iter()
         .enumerate()
-        .map(|(rank, hit)| {
-            let (time, content): (Option<i64>, String) = details
-                .query_row(params![name.id(), hit.number, hit.message_id], |row| {
-                    Ok((row.get(0)?, row.get(1)?))
-                })
-                .optional()
-                .map_err(show)?
-                .unwrap_or_else(|| (None, hit.content.clone()));
-            let content = crate::cjk::original(&content);
-            Ok(Evidence {
-                date: EvidenceDate::Instant(time),
-                headline: Some(text::preview(content.lines().next().unwrap_or(""))),
+        .map(|(rank, message)| {
+            let hit = message.into_uncut_hit();
+            Evidence {
+                date: EvidenceDate::Instant(None),
+                headline: None,
                 order: hit.number,
                 rank: contribution(rank),
                 rerank_score: None,
                 session: Some(session.id.clone()),
                 stored: Some(name.id().clone()),
                 hit: Hit::Message(hit),
-            })
+                missing: Some(Missing::Excerpt),
+            }
         })
         .collect()
 }
+
 #[derive(Clone, Copy)]
 struct SummaryRange {
     start: DateTime<Utc>,
@@ -2151,39 +2212,24 @@ fn render_read(
     })
 }
 
-struct SummaryQuery<'a> {
-    query: &'a str,
-    limit: usize,
-    dates: Option<messages::DateRange>,
-    semantic: Option<sources::Semantic<'a>>,
-    excerpt_chars: usize,
-}
-
 fn summary_hits(
     conn: &Connection,
     project: &str,
     session: &HistorySession,
-    query: &SummaryQuery<'_>,
+    (summaries, words): (&[words::Summary], &[Option<u32>]),
+    wanted: &Search<'_>,
     mut timing: Option<&mut HistorySearchTiming>,
-) -> Result<Vec<Evidence>, String> {
-    let SummaryQuery {
-        limit,
-        dates,
-        semantic,
-        ..
-    } = *query;
+) -> Vec<Evidence> {
+    let messages::Query { limit, dates, .. } = wanted.messages;
     if dates.is_some() && session.times.0.is_empty() {
-        return Ok(Vec::new());
+        return Vec::new();
     }
     let (words, excluded) = HistorySearchTiming::measure(
         timing.as_deref_mut(),
         |t| &mut t.fts,
-        || lexical_summaries(conn, project, session, query),
-    )?;
-    if let Some(timing) = timing.as_ref() {
-        timing.check()?;
-    }
-    let meaning = semantic.map_or_else(Vec::new, |semantic| {
+        || lexical_summaries(session, summaries, words, limit, dates),
+    );
+    let meaning = wanted.semantic.map_or_else(Vec::new, |semantic| {
         HistorySearchTiming::measure(
             timing,
             |t| &mut t.vector,
@@ -2207,108 +2253,99 @@ fn summary_hits(
             },
         )
     });
-    let mut fused = BTreeMap::<_, (sources::ChunkHit, f64)>::new();
-    for lane in [meaning, words] {
-        for (rank, hit) in lane.into_iter().enumerate() {
+    let meaning = meaning.into_iter().map(|hit| (hit, None));
+    let words = words.into_iter().map(|(hit, field)| (hit, Some(field)));
+    let mut fused = BTreeMap::<_, (sources::ChunkHit, Option<words::Field>, f64)>::new();
+    for lane in [meaning.collect::<Vec<_>>(), words.collect()] {
+        for (rank, (hit, field)) in lane.into_iter().enumerate() {
             let weight = contribution(rank);
             let slot = fused.entry(hit.compartment_id);
             match slot {
                 std::collections::btree_map::Entry::Occupied(mut slot) => {
-                    let (prior, score) = slot.get_mut();
+                    let (prior, matched, score) = slot.get_mut();
                     *score += weight;
-                    prior.snippet = hit.snippet;
+                    *matched = field;
                     prior.match_type = "lexical+semantic";
                 }
                 std::collections::btree_map::Entry::Vacant(slot) => {
-                    slot.insert((hit, weight));
+                    slot.insert((hit, field, weight));
                 }
             }
         }
     }
-    Ok(fused
+    fused
         .into_values()
-        .map(|(hit, rank)| Evidence {
+        .map(|(hit, field, rank)| Evidence {
             date: EvidenceDate::Range(session.times.range(hit.start, hit.end)),
             headline: None,
             order: hit.start,
             rank,
             rerank_score: None,
+            missing: field
+                .map(Missing::Snippet)
+                .or_else(|| hit.snippet.is_none().then_some(Missing::Opening)),
             hit: Hit::Chunk(hit),
             session: Some(session.id.clone()),
             stored: None,
         })
-        .collect())
+        .collect()
 }
 
+/// The chat's best summaries by words, with the text that matched, and how
+/// many the dates leave out. Their titles and snippets are read later, for
+/// those the search keeps.
 fn lexical_summaries(
-    conn: &Connection,
-    project: &str,
     session: &HistorySession,
-    wanted: &SummaryQuery<'_>,
-) -> Result<(Vec<sources::ChunkHit>, usize), String> {
-    let SummaryQuery {
-        query,
-        limit,
-        dates,
-        excerpt_chars,
-        ..
-    } = *wanted;
-    // Compartments have an index by session and are much fewer than raw
-    // messages. Stream only the selected session's summaries, keeping top hits.
-    let mut statement = conn
-        .prepare_cached(
-            "SELECT c.id, c.title, c.start_message, c.end_message, c.content, c.p1
-               FROM compartments c
-               JOIN session_projects p ON p.session_id = c.session_id AND p.harness = c.harness
-              WHERE c.session_id = ?1 AND p.project_path = ?2",
-        )
-        .map_err(show)?;
-    let mut rows = statement
-        .query(params![session.id, project])
-        .map_err(show)?;
-    let mut hits: Vec<sources::ChunkHit> = Vec::new();
+    summaries: &[words::Summary],
+    words: &[Option<u32>],
+    limit: usize,
+    dates: Option<messages::DateRange>,
+) -> (Vec<(sources::ChunkHit, words::Field)>, usize) {
+    let mut hits = Vec::new();
     let mut excluded = 0;
-    while let Some(row) = rows.next().map_err(show)? {
-        let (start, end) = (row.get(2).map_err(show)?, row.get(3).map_err(show)?);
-        if !session.times.matches(start, end, dates) {
+    for summary in summaries {
+        if !session.times.matches(summary.start, summary.end, dates) {
             excluded += 1;
-            continue;
+        } else if let Some((score, field)) = summary.best(words) {
+            hits.push((summary, score, field));
         }
-        let title: String = row.get(1).map_err(show)?;
-        let content: String = row.get(4).map_err(show)?;
-        let detail: Option<String> = row.get(5).map_err(show)?;
-        let (score, matched) = [
-            title.as_str(),
-            content.as_str(),
-            detail.as_deref().unwrap_or(""),
-        ]
-        .into_iter()
-        .map(|candidate| (text::keyword_relevance(query, candidate), candidate))
-        .max_by(|a, b| a.0.total_cmp(&b.0))
-        .expect("summary text");
-        if score <= 0.0 {
-            continue;
-        }
-        let snippet = Some(text::matched_snippet(matched, query, excerpt_chars));
-        hits.push(sources::ChunkHit {
-            compartment_id: row.get(0).map_err(show)?,
-            title,
-            start,
-            end,
-            window: (start, end),
-            score,
-            match_type: "lexical",
-            snippet,
-        });
-        hits.sort_by(|a, b| {
-            b.score
-                .total_cmp(&a.score)
-                .then(a.start.cmp(&b.start))
-                .then(a.compartment_id.cmp(&b.compartment_id))
-        });
-        hits.truncate(limit);
     }
-    Ok((hits, excluded))
+    hits.sort_unstable_by(|(a, a_score, _), (b, b_score, _)| {
+        b_score
+            .total_cmp(a_score)
+            .then(a.start.cmp(&b.start))
+            .then(a.id.cmp(&b.id))
+    });
+    hits.truncate(limit);
+    let hits = hits
+        .into_iter()
+        .map(|(summary, score, field)| {
+            let hit = sources::ChunkHit {
+                compartment_id: summary.id,
+                title: String::new(),
+                start: summary.start,
+                end: summary.end,
+                window: (summary.start, summary.end),
+                score,
+                match_type: "lexical",
+                snippet: None,
+            };
+            (hit, field)
+        })
+        .collect();
+    (hits, excluded)
+}
+
+/// What a hit still lacks when it is ranked. A search ranks thousands of
+/// them and shows thirty, and cutting a passage out of a text is slow.
+#[derive(Clone, Copy)]
+enum Missing {
+    /// A message's excerpt, first line and time. The hit has its whole text.
+    Excerpt,
+    /// A summary's title and the passage of this text that matched.
+    Snippet(words::Field),
+    /// The passage of a summary found by meaning, or its first lines.
+    Opening,
 }
 
 #[derive(Clone)]
@@ -2323,6 +2360,7 @@ struct Evidence {
     order: i64,
     rank: f64,
     rerank_score: Option<f64>,
+    missing: Option<Missing>,
 }
 
 #[derive(Clone, Copy)]
@@ -2367,7 +2405,66 @@ impl Evidence {
             order: 0,
             rank: 0.0,
             rerank_score: None,
+            missing: None,
         }
+    }
+
+    /// Read what the hit still lacks. `conn` is where its text is.
+    fn complete(
+        &mut self,
+        conn: &Connection,
+        query: &str,
+        excerpt_chars: usize,
+    ) -> Result<(), String> {
+        match (self.missing.take(), &mut self.hit) {
+            (Some(Missing::Excerpt), Hit::Message(hit)) => {
+                let text = std::mem::take(&mut hit.content);
+                hit.content = messages::excerpt_of(&text, query);
+                let stored: Option<(Option<i64>, String)> = conn
+                    .prepare_cached(
+                        "SELECT m.message_time_ms, f.content FROM message_fts_rowid_map m
+                           JOIN message_history_fts f ON f.rowid = m.fts_rowid
+                          WHERE m.session_id = ?1 AND m.message_ordinal = ?2 AND f.session_id = ?1 AND f.message_id = ?3",
+                    )
+                    .map_err(show)?
+                    .query_row(params![self.stored, hit.number, hit.message_id], |row| {
+                        Ok((row.get(0)?, row.get(1)?))
+                    })
+                    .optional()
+                    .map_err(show)?;
+                let (time, text) = stored.unwrap_or_else(|| (None, hit.content.clone()));
+                let text = crate::cjk::original(&text);
+                self.date = EvidenceDate::Instant(time);
+                self.headline = Some(text::preview(text.lines().next().unwrap_or("")));
+            }
+            (Some(Missing::Snippet(field)), Hit::Chunk(hit)) => {
+                let (title, text): (String, Option<String>) = conn
+                    .prepare_cached(&format!(
+                        "SELECT title, {} FROM compartments WHERE id = ?1",
+                        field.column()
+                    ))
+                    .map_err(show)?
+                    .query_row([hit.compartment_id], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .map_err(show)?;
+                hit.title = title;
+                hit.snippet = Some(text::matched_snippet(
+                    text.as_deref().unwrap_or(""),
+                    query,
+                    excerpt_chars,
+                ));
+            }
+            (Some(Missing::Opening), Hit::Chunk(hit)) => {
+                let body = summary_body(conn, hit.compartment_id)?;
+                let snippet = text::matched_snippet(&body, query, excerpt_chars);
+                hit.snippet = Some(if snippet.is_empty() {
+                    char_prefix(&body, excerpt_chars).0.to_owned()
+                } else {
+                    snippet
+                });
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     fn identity(&self) -> (Option<String>, String) {
@@ -2592,7 +2689,7 @@ mod tests {
     }
 
     #[test]
-    fn person_snapshot_preserves_shared_fts_order_on_clean_text() {
+    fn person_copy_preserves_shared_fts_order_on_clean_text() {
         let conn = crate::context_db::ContextDb::fresh_in_memory();
         conn.execute("INSERT INTO session_projects (session_id,harness,project_path,updated_at) VALUES ('lab','mock','p',1)", []).unwrap();
         for (ordinal, body) in [
@@ -2604,7 +2701,12 @@ mod tests {
             conn.execute("INSERT INTO message_history_fts (session_id,message_ordinal,message_id,role,content) VALUES ('lab',?1,?2,'user',?3)", params![ordinal, ordinal.to_string(), body]).unwrap();
         }
         let history = History::load(&conn, "p", Some(&["lab".into()])).unwrap();
-        let index = PersonSnapshot::build(&conn, &history, || false).unwrap();
+        let stop = Stop {
+            deadline: Instant::now() + Duration::from_secs(60),
+            message: "timed out",
+        };
+        let mut people = people::PersonCopy::new().unwrap();
+        people.sync(&conn, &history, stop).unwrap();
         let query = "why does the parser retry a read?";
         let wanted = messages::Query {
             text: query,
@@ -2622,7 +2724,7 @@ mod tests {
                 i64::MAX,
                 true,
                 reach,
-                Some(messages::LabRole::Person),
+                Some(LabRole::Person),
             )
             .pop()
             .unwrap()
@@ -2632,7 +2734,7 @@ mod tests {
         };
         let original = search(&conn, &messages::Reach::Unmapped);
         assert!(original.len() > 1);
-        assert_eq!(search(&index.index, &messages::Reach::Mapped), original);
+        assert_eq!(search(&people.index, &messages::Reach::Mapped), original);
     }
 
     #[test]
@@ -2692,6 +2794,7 @@ mod tests {
                             order: ordinal,
                             rank: 0.0,
                             rerank_score: None,
+                            missing: None,
                         }
                     })
                     .collect(),
