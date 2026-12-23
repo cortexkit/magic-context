@@ -12,7 +12,7 @@ const HARNESSES: [&str; 4] = ["opencode2", "pi", "claude-code", "antigravity"];
 
 fn page(harness: &str, form: &str) -> ReadPage {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("testdata/thalamus-sealed-pairs-v1")
+        .join("testdata/thalamus-sealed-pairs-v1.2")
         .join(harness)
         .join(format!("session-entries.{form}.json"));
     decode_session_entries("sample", &std::fs::read(path).unwrap())
