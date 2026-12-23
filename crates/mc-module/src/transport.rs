@@ -2606,7 +2606,11 @@ fn provider_declarations() -> ProviderDeclarations {
             } else {
                 &["app"]
             };
-            json!({"surface": "management", "name": name, "audience": audience})
+            let (title, description) = crate::app_read::operation_copy::of(name);
+            json!({
+                "surface": "management", "name": name, "audience": audience,
+                "title": title, "description": description,
+            })
         })
         .collect();
     ProviderDeclarations::from([

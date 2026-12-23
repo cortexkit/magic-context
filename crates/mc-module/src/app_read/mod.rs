@@ -25,6 +25,7 @@ mod fit;
 pub(crate) mod head;
 pub(crate) mod idle;
 mod memories;
+pub(crate) mod operation_copy;
 mod pages;
 pub(crate) mod persistence;
 pub(crate) mod project_removal;
