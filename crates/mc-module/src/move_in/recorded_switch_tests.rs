@@ -82,7 +82,7 @@ impl RunnerClient for Recorded {
             );
         }
         let mut head = Head::new();
-        head.newest = chat.entries.values().filter(there).next_back().map(cursor);
+        head.newest = chat.entries.values().rfind(there).map(cursor);
         head.applied_view = chat.applied.as_ref().map(View::applied);
         Ok(ReadPage::new(selected, head))
     }

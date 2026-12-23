@@ -12,9 +12,9 @@ The lists a switch between harnesses writes when the chat's closed messages stay
 Every chat has two closed turns, then the same turn in the form its harness stores, then one more turn after the applied view's cut. The turn between shows:
 
 - **Two texts in one message** (Claude Code stores them as one message, OpenCode 2 as two). At OpenCode 2 and Antigravity each text is a row of its own; the first one has the picture. Each row names its source entry and only its own part.
-- **Two prompts that become one message** at Claude Code, with a part for each.
+- **Two prompts in a row.** They stay two rows at every destination. Claude Code itself sends user messages in a row as one message, but the harness module tells them apart again, so nothing here depends on that.
 - **A tool result with two pictures.** OpenCode 2 and Claude Code keep them. Antigravity stores results as text, so there each picture has an empty `to`.
-- **Results in a row of their own**: a row without parts that lists the entry the results came from with empty `parts`. OpenCode 2 stores results with their calls, so there the call's row lists both source entries.
+- **Results in a row of their own**: a row without parts that lists the entry the results came from with empty `parts`, also when a prompt follows right after them. OpenCode 2 stores results with their calls, so there the call's row lists both source entries.
 - **A part without a counterpart**: signed reasoning on the way to Antigravity, and a system note that only OpenCode 2 has. The note's entry stands in the row before it.
 - **A reply with two texts** at Antigravity: one text part, and both source texts have an empty `to`. Antigravity can't send two replies in a row, and an edit of one text must not change the other.
 
@@ -33,4 +33,4 @@ At Claude Code and OpenCode 2 the harness's own compaction marker stands after t
 
 The model and its limits are the test's, the same in all four files. At Claude Code a message that isn't a reply has the time of the last message on its side of the marker, because the session file dates such messages by the request that first carried them.
 
-`harness_move_lists_match_the_published_samples` checks the files. `SHA256SUMS` pins them. A change of the format gets a new folder.
+`harness_move_lists_match_the_published_samples` checks the files. `SHA256SUMS` pins them. A change of the format or of a file gets a new folder. Against v2 only `opencode2-to-claude-code.json` changed: there the two prompts, and the results and the prompt after them, shared a row.
