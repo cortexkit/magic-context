@@ -477,6 +477,13 @@ test("a pool of exactly the budget is kept; one byte more is decoded once and no
         // The rows that were too large are all still there without the new one.
         fixture.db.prepare("DELETE FROM compartment_chunk_embeddings WHERE id = 11").run();
         expect(await warmCost(fixture.db)).toEqual(refused);
+        // A minute later its rows are compared, and they are still the same.
+        const clock = advanceClock(60_000);
+        try {
+            expect(await warmCost(fixture.db)).toEqual(refused);
+        } finally {
+            clock.mockRestore();
+        }
         fixture.db.prepare("DELETE FROM compartment_chunk_embeddings WHERE id = 4").run();
         expect(await warmCost(fixture.db)).toMatchObject({ outcome: "refreshed", decoded: 9 });
         expect(peekCompartmentChunkSearchPool(fixture.db, "session", "/project", "model")).toEqual(
