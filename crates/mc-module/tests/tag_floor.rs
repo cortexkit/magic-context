@@ -314,6 +314,9 @@ fn tag_floor_follows_a_chat_through_its_harness_switch() {
     let root = tempfile::tempdir().unwrap();
     let path = fixture(root.path());
     let conn = open_connection(&path, Default::default()).unwrap();
+    // A chat can't keep a name that a chat of another harness uses, too.
+    conn.execute("DELETE FROM tags WHERE harness = 'pi'", [])
+        .unwrap();
     mc_module::storage_name::set(
         &conn,
         ("broca", "now"),
