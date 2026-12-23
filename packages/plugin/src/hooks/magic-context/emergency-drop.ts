@@ -565,7 +565,7 @@ function dropEverything(input: EmergencyDropInput, servedTokens: number) {
     const afterDrop = Math.round(servedTokens - reclaimed);
     const numbers = `reclaim≈${Math.round(reclaimed)}, request≈${afterDrop} after the drop, usable window ${Math.round(usableWindowTokens)}`;
     return {
-        /** In the order they are dropped. */
+        /** In the planner's usual order. All of them go, so nothing depends on it. */
         tags,
         reclaimed,
         fits: afterDrop < usableWindowTokens,
