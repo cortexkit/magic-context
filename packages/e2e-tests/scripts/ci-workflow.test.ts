@@ -360,23 +360,18 @@ test("Windows uses an independent archive per native target and feature set", as
         .toBe("${{ toJSON(needs.rust-windows-lib-archive.outputs) }}");
 });
 
-test("Windows library hang guards leave 1.6x the observed partition runtime", () => {
+test("every Windows library part has the same hang guard, inside its job's limit", () => {
     const windows = allWorkflowDocuments.find(({ file }) => file === "ci-rust-windows.yml")!.workflow as typeof workflow & { env: Record<string, string> };
     const stepCaps = JSON.parse(windows.env.MC_WINDOWS_LIB_STEP_CAPS!) as number[];
-    // Per-part maximum lib-run seconds from eight December 7, 2026 runs across
-    // both targets and features. Part 6 records the cutoff, not a completion.
-    const maxObservedSeconds = [702, 1137, 663, 679, 631, 1021, 696, 688, 1017, 1001];
-    expect(stepCaps).toHaveLength(maxObservedSeconds.length + 1);
+    expect(stepCaps).toHaveLength(Number(windows.env.MC_WINDOWS_LIB_PARTS) + 1);
     expect(stepCaps[0]).toBe(0);
-    const belowMargin = maxObservedSeconds.flatMap((observed, index) => {
-        const part = index + 1;
-        const stepMinutes = stepCaps[part]!;
-        // The script's inner guard expires one minute before the Actions step.
-        return Number.isInteger(stepMinutes) && (stepMinutes - 1) * 60 >= 1.6 * observed
-            ? []
-            : [{ part, stepMinutes, observedSeconds: observed }];
-    });
-    expect(belowMargin).toEqual([]);
+    // Which part is the longest changes with every new test, because tests are
+    // divided by a hash. The longest part seen took 31 minutes on a slow runner.
+    const [cap, ...others] = stepCaps.slice(1);
+    expect(others.every((other) => other === cap)).toBe(true);
+    expect(cap!).toBeGreaterThanOrEqual(40);
+    // Setup, the download and the report need their time beside the tests.
+    expect(windows.jobs["rust-windows-lib"]!["timeout-minutes"]).toBeGreaterThanOrEqual(cap! + 15);
 });
 
 test("Windows archive-only consumers have no network tool install steps", () => {

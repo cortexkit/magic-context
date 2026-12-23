@@ -28,11 +28,11 @@ env:
   PYTHONUTF8: "1"
   MC_WINDOWS_LIB_PARTS: "10"
   # Indexed by part, with zero unused. These are hang guards, not runtime targets.
-  # After reserving one minute for reporting and cleanup, allow at least 1.6x
-  # the longest lib-run observed across both targets and feature sets in eight
-  # December 7, 2026 runs (including part 6's x64 live cutoff at 1021 seconds).
-  # Keep the existing allowance for the longest individual test in each part.
-  MC_WINDOWS_LIB_STEP_CAPS: '[0, 33, 34, 19, 20, 21, 29, 20, 20, 32, 33]'
+  # The parts take 11 to 26 minutes, up to 31 on a slow runner. Which part is
+  # the longest changes with every new test, because tests are divided by a
+  # hash, so all parts get the same limit. A test that hangs is stopped much
+  # earlier by its own limit in the Nextest profile.
+  MC_WINDOWS_LIB_STEP_CAPS: '[0, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40]'
 
 jobs:
   rust-windows:
@@ -163,7 +163,7 @@ jobs:
     # another target or feature set. The artifact lookup checks each producer.
     if: ${{ !cancelled() }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 48
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
