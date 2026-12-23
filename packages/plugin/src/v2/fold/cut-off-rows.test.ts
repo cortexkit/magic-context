@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { closeDatabase } from "../../features/magic-context/storage";
 import { readReplayEnvelope } from "../../features/magic-context/storage-replay-document";
+import { getTagById, insertTag, updateTagStatus } from "../../features/magic-context/storage-tags";
+import type { HostRowReclaim } from "../../hooks/magic-context/host-served-rows";
 import type { MessageLike } from "../../hooks/magic-context/tag-messages";
 import { openTestDatabase } from "../../shared/test-db";
 import { hostServesRowById, servedBoundaryRow } from "../hooks/store";
@@ -11,6 +13,7 @@ import {
     cutOffSpans,
     forgetCoveredCutOffRows,
     hostLeavesOutCutOffParts,
+    joinReclaims,
     markCutOffParts,
     reclaimCutOffRows,
     recordCutOffCheckpoint,
@@ -329,6 +332,49 @@ describe("the record of which rows get which rendering", () => {
         expect(messages).toEqual([partly]);
         expect(partly.parts).toEqual([{ type: "text", text: "half" }]);
         expect(reclaim?.edits.map((edit) => edit.info.id)).toEqual(["partly", "wholly"]);
+    });
+
+    test("tags of removed parts are retired, but one already dropped keeps its status", async () => {
+        const db = await open();
+        insertTag(db, session, "a:p0", "message", 10, 1);
+        insertTag(db, session, "cut", "tool", 10, 2, 0, "read", 0, "a");
+        insertTag(db, session, "dropped", "tool", 10, 3, 0, "read", 0, "a");
+        updateTagStatus(db, session, 3, "dropped");
+        const info = { id: "a", role: "assistant", sessionID: session };
+        markCutOffParts(info, { seq: 7, calls: ["cut", "dropped"], others: [0], texts: [0] });
+        const messages: MessageLike[] = [{ info, parts: [{ type: "text", text: "half" }] }];
+        reclaimCutOffRows(db, session, messages, true, true)?.settle?.();
+        expect([1, 2, 3].map((number) => getTagById(db, session, number)?.status)).toEqual([
+            "compacted",
+            "compacted",
+            "dropped",
+        ]);
+    });
+
+    test("a pass that starts two removals saves, marks and settles both", () => {
+        const calls: string[] = [];
+        const reclaim = (name: string): HostRowReclaim => ({
+            edits: [],
+            hasDecisions: true,
+            record: (doc) => {
+                doc[name] = true;
+                return true;
+            },
+            markRetired: () => calls.push(`${name} marked`),
+            settle: () => calls.push(`${name} settled`),
+        });
+        const doc: Record<string, unknown> = {};
+        const both = joinReclaims(reclaim("instructions"), reclaim("answers"));
+        expect(both.record(doc as never)).toBe(true);
+        expect(doc).toEqual({ instructions: true, answers: true });
+        both.markRetired();
+        both.settle?.();
+        expect(calls).toEqual([
+            "instructions marked",
+            "answers marked",
+            "instructions settled",
+            "answers settled",
+        ]);
     });
 
     test("a covered removal is forgotten, an uncovered one is not", async () => {
