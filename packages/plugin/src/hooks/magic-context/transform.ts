@@ -4236,6 +4236,7 @@ export function createTransform(deps: TransformDeps) {
             emergencyWall: {
                 usableWindowTokens: emergencyCeilingLimit,
                 provenBy: providerReadingAtWindow ? "reading" : null,
+                primary: fullFeatureMode,
             },
             projectEmergencyWire: output.projectEmergencyWire
                 ? (canEditWholePrefix) =>

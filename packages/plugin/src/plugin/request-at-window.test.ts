@@ -273,6 +273,39 @@ describe("OpenCode 1: a request at the window whose fixed part is above the ceil
         expect(s.dropped()).toBe(0);
     });
 
+    test("a long message after a refusal does not hide a fixed part that is too large", async () => {
+        // The message is larger than what the fixed part exceeds the ceiling by, so
+        // taking it off the refused size, which never held it, would look repairable.
+        const s = await openSession();
+        s.reading(12_000);
+        s.refuse();
+        s.say(" the".repeat(13_000));
+        const { planner, refused } = await s.pass();
+        expect(planner.join("\n")).toContain("would not make it fit");
+        expect(refused).toBe(true);
+        expect(s.dropped()).toBe(0);
+    });
+
+    test("a subagent still tries the drop when only its own count says it can't fit", async () => {
+        // Nothing makes room after a subagent's pass, and the refused size is a
+        // local count, so it must not stop a drop that may let the agent go on.
+        for (const [system, reading, next] of [
+            // The fixed part leaves room, but the message fills the window alone.
+            [" the".repeat(2_000), 12_000, 60_000],
+            // The fixed part is above the ceiling, and the reading holds less of it.
+            [LARGE_SYSTEM, 57_200, 13_000],
+        ] as const) {
+            const s = await openSession({ system });
+            s.reading(reading);
+            s.refuse();
+            s.say(" the".repeat(next));
+            const { planner } = await s.pass();
+            expect(planner.join("\n")).toContain("emergency tiered drop: ");
+            expect(s.dropped()).toBe(2);
+            closeOpen?.();
+        }
+    });
+
     test("another model's reading at 95% proves nothing about this model", async () => {
         const s = await openSession();
         await s.pass();

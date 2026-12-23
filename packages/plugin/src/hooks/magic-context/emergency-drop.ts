@@ -129,6 +129,8 @@ export interface EmergencyDropPlan {
     reclaimTokens: number;
     /** Human-readable reason (no-op explanation or drop summary), for logs. */
     reason: string;
+    /** Nothing is selected because dropping everything would still not make the request fit. */
+    cannotFit?: true;
 }
 
 export function estimateEmergencyDropReclaimTokens(tag: EmergencyDropTag): number {
@@ -224,32 +226,54 @@ export interface EmergencyWall {
      * for good.
      */
     provenBy: "reading" | "refusal" | null;
+    /**
+     * A person's own chat, not a subagent. There a summary can still make room
+     * when a drop can't (see the refusal rule in `planEmergencyDrop`).
+     */
+    primary?: boolean;
 }
 
 export function planEmergencyDrop(
     input: EmergencyDropInput & { refusedInputTokens?: number },
 ): EmergencyDropPlan {
-    const usual = planFromReading(input);
     const { refusedInputTokens } = input;
     if (
         refusedInputTokens === undefined ||
         !Number.isFinite(refusedInputTokens) ||
         refusedInputTokens <= 0
     )
-        return usual;
+        return planFromReading(input);
 
     // The failed request includes the newer results that the usage sample may
     // never have measured. A refusal also proves the recent-results protection
     // must yield; a previous drop in this episode must not block recovery.
-    const recovery = planFromReading({
-        ...input,
-        currentTotalInputTokens: refusedInputTokens,
-        usagePercentage: Math.max(95, input.usagePercentage ?? 0),
-        floorTags: input.floorTags.map((tag) =>
-            tag.sinceReading ? { ...tag, sinceReading: false } : tag,
-        ),
-        ...(input.wall ? { wall: { ...input.wall, provenBy: "refusal" } } : {}),
-    });
+    // Only what was added after the failed request (the next message) is newer
+    // than its size: that content adds to the request this pass serves and must
+    // not be taken off the fixed part.
+    const recovery = planFromReading(
+        {
+            ...input,
+            currentTotalInputTokens: refusedInputTokens,
+            usagePercentage: Math.max(95, input.usagePercentage ?? 0),
+            floorTags: input.floorTags.map((tag) => ({
+                ...tag,
+                sinceReading: tag.sinceRefusal === true,
+            })),
+            ...(input.wall ? { wall: { ...input.wall, provenBy: "refusal" } } : {}),
+        },
+        true,
+    );
+    // The refused size is our own count, so it can be wrong, and the two
+    // mistakes don't cost the same. In a person's chat a summary can still make
+    // room: keeping the results only makes the chat wait for it, while a drop
+    // that doesn't make the request fit loses them for nothing. There, when even
+    // dropping everything would not fit, nothing is dropped, whatever the older
+    // reading says. After a subagent's pass nothing else makes room, and a wrong
+    // "doesn't fit" would end an agent that could go on, so there the count only
+    // ever adds drops to those the reading already justifies.
+    if (recovery.cannotFit && input.wall?.primary)
+        return { ...recovery, reason: `provider size refusal: ${recovery.reason}` };
+    const usual = planFromReading(input);
     const alreadySelected = new Set(usual.tagNumbers);
     const extra = recovery.tagNumbers.filter((tag) => !alreadySelected.has(tag));
     if (extra.length === 0)
@@ -257,8 +281,6 @@ export function planEmergencyDrop(
             ? usual
             : { ...usual, reason: `provider size refusal: ${recovery.reason}` };
 
-    // A guessed count may justify dropping more after rejection, never replacing
-    // a drop the provider reading already justified.
     return {
         shouldDrop: true,
         tagNumbers: [...usual.tagNumbers, ...extra],
@@ -285,7 +307,8 @@ export function* tagsInEmergencyDropOrder<T extends { tagNumber: number }>(
     }
 }
 
-function planFromReading(input: EmergencyDropInput): EmergencyDropPlan {
+/** `refused`: `currentTotalInputTokens` is the size of a request the provider refused, not a reading. */
+function planFromReading(input: EmergencyDropInput, refused = false): EmergencyDropPlan {
     const {
         tags,
         floorTags,
@@ -380,8 +403,10 @@ function planFromReading(input: EmergencyDropInput): EmergencyDropPlan {
     // path waits if they stay. There a floor that exceeds the ceiling only
     // because the newer tags are left out of it falls back to the older
     // accounting, which treats them as part of the reading, so a request
-    // those drops would make fit is never refused for keeping them.
-    if (accounting.floor > ceilingTokens && absoluteEmergency && newerTailTokens > 0) {
+    // those drops would make fit is never refused for keeping them. After a
+    // refusal the newer tags are the next message, which no drop removes and
+    // which the refused size certainly didn't hold.
+    if (!refused && accounting.floor > ceilingTokens && absoluteEmergency && newerTailTokens > 0) {
         const older = account(true);
         if (older.floor <= ceilingTokens) {
             accounting = older;
@@ -408,6 +433,13 @@ function planFromReading(input: EmergencyDropInput): EmergencyDropPlan {
             servedTokens: servedInputTokens,
             outOfReach,
         });
+    }
+
+    // The fixed part leaves room, but the message sent after a refusal can be
+    // too long for any drop to make the request fit.
+    if (refused && input.wall?.primary && input.wall.usableWindowTokens > 0) {
+        const everything = dropEverything(input, servedInputTokens);
+        if (!everything.fits) return { ...noop(everything.wouldNotFit), cannotFit: true };
     }
 
     // Already at/under target, or reclaim too small to justify a cache bust.
@@ -513,6 +545,35 @@ function planFromReading(input: EmergencyDropInput): EmergencyDropPlan {
     };
 }
 
+/** What is left of the request this pass serves once every candidate is dropped. */
+function dropEverything(input: EmergencyDropInput, servedTokens: number) {
+    const usableWindowTokens = input.wall?.usableWindowTokens ?? 0;
+    const protectedTags =
+        input.protectedToolTags ?? protectedToolTagNumbers(input.floorTags, input.protectedTools);
+    const tags = input.tags
+        .filter(
+            (tag) =>
+                tag.status === "active" && tag.type === "tool" && !protectedTags.has(tag.tagNumber),
+        )
+        .sort(
+            (a, b) =>
+                resolveToolTier(b.toolName) - resolveToolTier(a.toolName) ||
+                a.tagNumber - b.tagNumber,
+        );
+    let reclaimed = 0;
+    for (const tag of tags) reclaimed += estimateEmergencyDropReclaimTokens(tag);
+    const afterDrop = Math.round(servedTokens - reclaimed);
+    const numbers = `reclaim≈${Math.round(reclaimed)}, request≈${afterDrop} after the drop, usable window ${Math.round(usableWindowTokens)}`;
+    return {
+        /** In the order they are dropped. */
+        tags,
+        reclaimed,
+        fits: afterDrop < usableWindowTokens,
+        numbers,
+        wouldNotFit: `dropping all ${tags.length} tags would not make it fit (${numbers})`,
+    };
+}
+
 /**
  * The plan for a request at the window whose fixed part is above the ceiling.
  * The usual target is out of reach, but between the ceiling and the window
@@ -535,7 +596,7 @@ function planWallDrop(
         outOfReach: string;
     },
 ): EmergencyDropPlan {
-    const { usableWindowTokens, refused, outOfReach } = request;
+    const { usableWindowTokens, refused, servedTokens, outOfReach } = request;
     const skip = (why: string): EmergencyDropPlan => ({
         shouldDrop: false,
         tagNumbers: [],
@@ -544,30 +605,15 @@ function planWallDrop(
     });
     if (!Number.isFinite(usableWindowTokens) || usableWindowTokens <= 0)
         return skip("usable window unknown");
-    const protectedTags =
-        input.protectedToolTags ?? protectedToolTagNumbers(input.floorTags, input.protectedTools);
-    const candidates = input.tags
-        .filter(
-            (tag) =>
-                tag.status === "active" && tag.type === "tool" && !protectedTags.has(tag.tagNumber),
-        )
-        .sort(
-            (a, b) =>
-                resolveToolTier(b.toolName) - resolveToolTier(a.toolName) ||
-                a.tagNumber - b.tagNumber,
-        );
+    const {
+        tags: candidates,
+        reclaimed,
+        fits,
+        numbers,
+        wouldNotFit,
+    } = dropEverything(input, servedTokens);
     if (candidates.length === 0) return skip("no-candidates");
-    let reclaimed = 0;
-    for (const tag of candidates) reclaimed += estimateEmergencyDropReclaimTokens(tag);
-    let servedTokens = request.servedTokens;
-    for (const tag of input.floorTags) {
-        if (tag.sinceRefusal)
-            servedTokens += tag.servedTokens ?? estimateEmergencyDropReclaimTokens(tag);
-    }
-    const afterDrop = Math.round(servedTokens - reclaimed);
-    const numbers = `reclaim≈${Math.round(reclaimed)}, request≈${afterDrop} after the drop, usable window ${Math.round(usableWindowTokens)}`;
-    if (!(afterDrop < usableWindowTokens))
-        return skip(`dropping all ${candidates.length} tags would not make it fit (${numbers})`);
+    if (!fits) return { ...skip(wouldNotFit), cannotFit: true };
     // After a refusal, a request still over the window needs the drop, however
     // small. After a reading, the provider has just accepted a request of this
     // size, so a drop must free enough to matter, even on a pass that rewrites

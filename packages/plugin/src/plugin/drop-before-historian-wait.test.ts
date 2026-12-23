@@ -708,6 +708,55 @@ describe("OpenCode 1: the first message after a provider size refusal", () => {
         }
     });
 
+    test("drops nothing when the newest step and a long next message hide a fixed part that is too large", async () => {
+        // The last reading held the 45,000 fixed tokens and the first output. The
+        // second output pushed the request over; the next message fills the rest.
+        const s = await openSession({ systemTokens: 30_000, outputs: 2, publishing: 0 });
+        try {
+            s.reading(53_500);
+            s.refuse(words(11_000));
+            const pass = await s.start();
+            expect(pass.first).toBe("waiting");
+            expect(pass.log()).toContain("dropping all 2 tags would not make it fit");
+            await pass.finish();
+            expect(s.dropped()).toBe(0);
+        } finally {
+            s.historian.mockRestore();
+        }
+    });
+
+    test("drops nothing when the fixed part leaves room but the next message fills the window", async () => {
+        const s = await openSession({ outputs: 5, publishing: 0 });
+        try {
+            s.refuse(words(40_000));
+            const pass = await s.start();
+            expect(pass.first).toBe("waiting");
+            expect(pass.log()).toContain("dropping all 5 tags would not make it fit");
+            await pass.finish();
+            expect(s.dropped()).toBe(0);
+        } finally {
+            s.historian.mockRestore();
+        }
+    });
+
+    test("drops after the wait when the summary makes room for a long next message", async () => {
+        // A 30,000-token prompt and a 30,000-token message leave no room for any
+        // drop to help, until the summary has replaced the prompt.
+        const s = await openSession({ outputs: 3, promptTokens: 20_000, publishing: 1 });
+        try {
+            s.refuse(words(20_000));
+            const pass = await s.start();
+            expect(pass.first).toBe("waiting");
+            expect(pass.log()).toContain("dropping all 3 tags would not make it fit");
+            expect(s.dropped()).toBe(0);
+            expect(await pass.finish()).toBe("sent");
+            expect(pass.served()).toContain("## 1-4 · Early steps");
+            expect(s.dropped()).toBe(3);
+        } finally {
+            s.historian.mockRestore();
+        }
+    });
+
     // What the person is told if the provider refuses this request too: to send
     // again only while a further request can still get smaller.
     test("allows the resend hint while a summary is still being written", async () => {

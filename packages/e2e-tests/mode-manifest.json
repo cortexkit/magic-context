@@ -1445,6 +1445,21 @@
             ]
         },
         {
+            "path": "tests/opencode2/image-budget-subagent-refusal.test.ts",
+            "tier": "ts-only",
+            "invocation": {
+                "ts": true,
+                "rust": false
+            },
+            "rationale": "On OpenCode 2.4.6+ the host replaces old images in a request that holds too many bytes of them, and Magic Context then counts the request itself. A subagent has no recovery step that raises its usage reading, so after the provider refused a request for its size, its next request must still be planned as over the limit and lose its old tool output. A real subagent on the real host, three reads with a large image each, a low usage reading and one provider refusal. PID lsof verifies private stores.",
+            "contract_refs": [
+                "OC2-S1"
+            ],
+            "hosts": [
+                "opencode2"
+            ]
+        },
+        {
             "path": "tests/opencode2/restored-image-system-first-draft.test.ts",
             "tier": "ts-only",
             "invocation": {

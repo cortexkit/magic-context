@@ -56,6 +56,7 @@ async function openSession(
 	harness: "pi" | "omp",
 	options: {
 		reading?: number;
+		/** The host's own usage figure, read on every pass. */
 		live?: number;
 		subagent?: boolean;
 		systemWords?: number;
@@ -325,6 +326,46 @@ describe.each([
 			expect(s.dropped()).toBe(0);
 			cleanup?.();
 		}
+	});
+
+	test("a long message after a refusal does not hide a fixed part that is too large", async () => {
+		// The message is larger than what the fixed part exceeds the ceiling by, so
+		// taking it off the refused size, which never held it, would look repairable.
+		const s = await openSession(harness, { subagent: true });
+		await s.pass();
+		s.refuse(USABLE + 200);
+		s.say(" the".repeat(13_000));
+		const { planner } = await s.pass();
+		expect(planner).toContain("dropping all 2 tags would not make it fit");
+		expect(s.dropped()).toBe(0);
+	});
+
+	test("when no drop can make it fit after a refusal, only a subagent tries one", async () => {
+		// In a chat a summary can still make room. After a subagent's pass nothing
+		// does, and the refused size is a local count that may be wrong.
+		for (const [systemWords, refusedTokens, live, next] of [
+			// The fixed part leaves room, but the message fills the window alone.
+			[2_000, 35_000, 40_000, 45_000],
+			// The fixed part is above the ceiling, but the host's figure holds less of it.
+			[28_000, USABLE + 200, 56_000, 13_000],
+		] as const)
+			for (const subagent of [false, true]) {
+				const options = { subagent, systemWords, reading: live, live };
+				const s = await openSession(harness, options);
+				await s.pass();
+				s.refuse(refusedTokens);
+				s.refuseUnmeasured();
+				s.say(" the".repeat(next));
+				// Both hosts add their estimate of the newest messages to the reading.
+				options.live = live + next;
+				const { planner } = await s.pass();
+				expect(s.dropped()).toBe(subagent ? 2 : 0);
+				if (!subagent)
+					expect(planner).toContain(
+						"dropping all 2 tags would not make it fit",
+					);
+				cleanup?.();
+			}
 	});
 
 	test("a reading from before another model's reply proves nothing", async () => {

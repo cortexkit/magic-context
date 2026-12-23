@@ -932,6 +932,108 @@ describe("planEmergencyDrop — a request at the window whose fixed part is abov
         expect(plan(7_000).shouldDrop).toBe(false);
     });
 
+    it("does not take a message sent after the refusal off the fixed part", () => {
+        // The message is larger than what the fixed part exceeds the ceiling by.
+        const message = {
+            ...tag(4, null, 1, { servedTokens: 8_650, reclaimableTokens: 0 }),
+            type: "message" as const,
+            sinceReading: true,
+            sinceRefusal: true,
+        };
+        const plan = planEmergencyDrop({
+            ...base,
+            currentTotalInputTokens: 0,
+            usagePercentage: 60,
+            wall: { usableWindowTokens: USABLE, provenBy: null },
+            floorTags: [...tools, message],
+            refusedInputTokens: served,
+        });
+        expect(plan).toMatchObject({ shouldDrop: false, tagNumbers: [] });
+        expect(plan.reason).toContain("fixed floor ≈33038 already exceeds ceiling 25875");
+        expect(plan.reason).toContain("request≈41728 after the drop");
+    });
+
+    it("a message newer than an accepted reading is counted once", () => {
+        const message = {
+            ...tag(4, null, 1, { servedTokens: 6_000, reclaimableTokens: 0 }),
+            type: "message" as const,
+            sinceReading: true,
+            sinceRefusal: true,
+        };
+        const plan = planEmergencyDrop({ ...base, floorTags: [...tools, message] });
+        expect(plan.reason).toContain("request≈39078 after the drop");
+        expect(plan.shouldDrop).toBe(true);
+    });
+
+    describe("when the refused size says that dropping everything would not fit", () => {
+        const message = (tokens: number) => ({
+            ...tag(4, null, 1, { servedTokens: tokens, reclaimableTokens: 0 }),
+            type: "message" as const,
+            sinceReading: true,
+            sinceRefusal: true,
+        });
+        // The reading held the fixed part and the first output only.
+        const readingBehind = {
+            ...base,
+            currentTotalInputTokens: FIXED + 8_078 + 40,
+            usagePercentage: 95,
+            tags: tools.map((t) => ({ ...t, sinceReading: t.tagNumber === 2 })),
+            refusedInputTokens: served,
+        };
+        const plan = (primary: boolean, floorTags: EmergencyDropTag[]) =>
+            planEmergencyDrop({
+                ...readingBehind,
+                floorTags,
+                wall: { usableWindowTokens: USABLE, provenBy: null, primary },
+            });
+
+        it("a chat keeps everything, although the reading's plan would drop", () => {
+            const floorTags = [...readingBehind.tags, message(8_650)];
+            expect(plan(true, floorTags)).toMatchObject({ shouldDrop: false, tagNumbers: [] });
+            expect(plan(true, floorTags).reason).toContain("would not make it fit");
+            expect(plan(false, floorTags).tagNumbers).toEqual([2, 1]);
+            // With a message that leaves room, both drop.
+            for (const primary of [true, false])
+                expect(plan(primary, [...readingBehind.tags, message(6_000)]).tagNumbers).toEqual([
+                    2, 1,
+                ]);
+        });
+
+        it("without a refusal, a chat still drops below the ceiling although it can't fit", () => {
+            const input = {
+                ...base,
+                currentTotalInputTokens: 5_000 + 8_078 * 2 + 40,
+                usagePercentage: 95,
+                floorTags: [...tools, message(34_768)],
+            };
+            const plan = planEmergencyDrop({
+                ...input,
+                wall: { usableWindowTokens: USABLE, provenBy: "reading", primary: true },
+            });
+            expect(plan.tagNumbers).toEqual([2, 1]);
+            expect(plan).toEqual(planEmergencyDrop({ ...input, wall: undefined }));
+        });
+
+        it("a chat keeps everything when only the message is too long", () => {
+            const small = (primary: boolean, tokens: number, usableWindowTokens = USABLE) =>
+                planEmergencyDrop({
+                    ...base,
+                    currentTotalInputTokens: 0,
+                    usagePercentage: 60,
+                    refusedInputTokens: 5_000 + 8_078 * 2 + 40,
+                    floorTags: [...tools, message(tokens)],
+                    wall: { usableWindowTokens, provenBy: null, primary },
+                });
+            // 5,040 tokens stay after the drop, so 34,768 are left for the message.
+            expect(small(true, 34_768)).toMatchObject({ shouldDrop: false, tagNumbers: [] });
+            expect(small(true, 34_768).reason).toContain("would not make it fit");
+            expect(small(true, 34_767).tagNumbers).toEqual([2, 1]);
+            expect(small(false, 34_768).tagNumbers).toEqual([2, 1]);
+            // Without a known window nothing can be called too large.
+            expect(small(true, 34_768, 0).tagNumbers).toEqual([2, 1]);
+        });
+    });
+
     const only = (tokens: number, input: Parameters<typeof planEmergencyDrop>[0]) => {
         const tags = [output(1, "read", tokens)];
         return planEmergencyDrop({ ...input, tags, floorTags: tags });

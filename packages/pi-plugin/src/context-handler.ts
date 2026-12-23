@@ -6713,6 +6713,7 @@ export function registerPiContextHandler(
 				emergencyWall: {
 					usableWindowTokens: usageContextLimit ?? 0,
 					provenBy: providerReadingAtWindow ? "reading" : null,
+					primary: !sessionMeta.isSubagent,
 				},
 				providerOverflowRecovery:
 					emergencyRecoveryArmed &&

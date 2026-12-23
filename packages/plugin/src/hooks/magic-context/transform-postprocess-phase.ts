@@ -3933,20 +3933,20 @@ export async function runPostTransformPhase(
                                   servedBeforePass: servedBeforeRemovals,
                                   sinceReading: tagsNewerThanReading,
                                   toolTokenDeltas: projectedWire?.toolTokenDeltas,
-                                  ...(projectedWire || args.refusedInputTokens === undefined
+                                  // A refusal proves the request is too large whether or not
+                                  // the host has replaced images since. When it has, the
+                                  // refused size may still hold them, so the projection of
+                                  // this request stands in for it: that one holds the
+                                  // replacement notices instead, and the newest message too.
+                                  ...(args.refusedInputTokens === undefined
                                       ? {}
-                                      : {
-                                            refusedInputTokens: args.refusedInputTokens,
-                                            newestRefusedTag: args.newestRefusedTag,
-                                        }),
-                                  // A projection replaces the refused count, so the
-                                  // planner no longer sees that a refusal came before.
-                                  wall:
-                                      projectedWire &&
-                                      args.emergencyWall &&
-                                      args.refusedInputTokens !== undefined
-                                          ? { ...args.emergencyWall, provenBy: "refusal" }
-                                          : args.emergencyWall,
+                                      : projectedWire
+                                        ? { refusedInputTokens: projectedWire.inputTokens }
+                                        : {
+                                              refusedInputTokens: args.refusedInputTokens,
+                                              newestRefusedTag: args.newestRefusedTag,
+                                          }),
+                                  wall: args.emergencyWall,
                               }
                             : undefined,
                     routine: routineCleanupApplied,

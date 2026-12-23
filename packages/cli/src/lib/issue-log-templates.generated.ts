@@ -495,7 +495,6 @@ const TEMPLATE_DATA = [
 "[magic-context] [ERROR] compaction-marker: candidate worker unavailable \x01: \x01; marker unchanged, advancement deferred",
 "historian discard-last: dropped provisional compartment \x01-\x01 (lookaheadMargin=\x01 <= \x01); will re-derive from raw next run",
 "transform: recovery request still about \x01 tokens, over the 95% line \x01; blocking for historian run \x01 on the next chunk",
-"[dreamer] \x01: skipped (dropping all \x01 tags would not make it fit (reclaim≈\x01, request≈\x01 after the drop, usable window \x01))",
 "system prompt hash changed: \x01 → \x01 (len=\x01), triggering flush (idle-expired request); presetChanged=unknown elements=[\x01]",
 "[magic-context] host stall profiler: part \x01 of \x01 (an atom's element) does not open at offset \x01 of a text of length \x01: \x01",
 "historian publish stage: stage=parse status=completed elapsed=\x01ms compartments=\x01 dropped_fact_blocks=\x01 dropped_facts=\x01",
