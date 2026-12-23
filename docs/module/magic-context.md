@@ -12,7 +12,7 @@ The Context and Memory Manager, Magic Context, keeps a long-running agent sessio
 
 Nothing is lost by any of this. The original text of a dropped or summarized message can be brought back by the agent at any time.
 
-**It protects the prompt cache.** Providers bill a cached prompt at a fraction of the price, but only while its beginning stays byte for byte the same. Magic Context therefore changes the prompt rarely and in batches: reductions wait for a rebuild that happens for another reason, and several changes land in one rebuild instead of several.
+**It protects the prompt cache.** The prompt is everything the model reads for one answer. Providers keep the prompt of the last request and charge only a fraction of the price for the part that is still byte for byte the same from the beginning. When something near the beginning changes, everything after it is charged in full again; this page calls that a rebuild. Magic Context therefore changes the prompt rarely and in batches: what can go waits for a rebuild that happens for another reason, and several changes share one.
 
 **It remembers.** Agents save durable facts about a project (rules, architecture, constraints, configuration values, naming) as memories. Memories exist at four levels: for you on every project, for a workspace, for one project, and for one agent. They are shown to agents at the start of every session, and the ones that do not fit are searchable. Agents also keep notes: work they intend to return to, including notes that wait for a condition, such as a pull request being merged.
 
@@ -28,7 +28,7 @@ When matching parts of words, the filter treats dotted and dotless `i` as the sa
 | Review memories | daily, 02:00 | The memory keeper reads memories against the code, the git history and each other. It corrects, merges or retires what is no longer true: by itself when it is very sure, otherwise as a proposal. |
 | Tidy memories | Sundays, 04:00 | Merges memories that say the same thing and retires those a newer memory replaced. |
 | Tidy workspace memories | Sundays, 04:00 | The same tidy-up for the memories shared by every project of the workspace. |
-| Shorten memory cues | daily, 04:00 | Writes the short cue of each memory that the memory mural shows. |
+| Shorten memory cues | daily, 04:00 | Writes a few words for each memory, for the memory mural: one image that shows the memories there was no room for as text. |
 | Classify memories | daily, 06:00 | Sets each new memory's kind and importance, which decide where it appears in the prompt. |
 | Learn from corrections | daily, 05:00 | Reads the day's work for moments where the person corrected the agent, and proposes memories from them. |
 | Review notes about the person | daily, 03:00 | Checks what was noted about how the person works and keeps what recurs. |
@@ -36,9 +36,9 @@ When matching parts of words, the filter treats dotted and dotless `i` as the sa
 | Refresh primers | daily, 03:00 | Checks stored answers against the project and rewrites the ones that are out of date. |
 | Maintain project documents | daily, 05:30 | Proposes updates to the project's architecture and structure documents when the code has moved on. |
 
-Times are in the computer's time zone. These are the tasks of a software project; the project's memory pack decides which ones it has. Every schedule except "Write primers" is a setting; an empty schedule switches a task off.
+Times are in the computer's time zone. These are the tasks of a software project; the project's memory pack, a small package that says what is worth remembering and which tasks run, decides which ones it has. Every schedule except "Write primers" is a setting; an empty schedule switches a task off.
 
-**It shares memory between your computers.** When your computers are joined in one fleet, memories written on one appear on the others. Records travel sealed with the fleet's keys.
+**It shares memory between your computers.** When you have joined your computers into one group (your fleet), memories written on one appear on the others. They travel encrypted, and only your own computers hold the keys.
 
 **Who uses it.** The modules that run agent sessions ask Magic Context what each request should contain: the Model Runner for CortexKit's own agents, and the Third-Party Harnesses module for sessions in OpenCode, Pi and Claude Code. The desktop and phone apps read from it to show a session's context, your memories, notes and the dreamer's work, and send it your commands. Magic Context in turn uses the Local AI Engine for search by meaning, the Credential Vault for API keys, and the runners for its own model calls (summaries and background tasks), with the model chosen by AI Model Routing.
 
@@ -78,7 +78,7 @@ You can tell an agent to "remember that" or "take a note"; it uses the same tool
 
 - *Stop a memory from being used:* archive it in the apps, or tell the agent it is wrong and it will correct or retire it.
 - *Undo a night's maintenance:* open the dreamer's runs for the project and undo the run. A memory that was changed again since the run is left as it is.
-- *Choose which projects are maintained:* switch [`/dreamer/project_settings/maintenance`](#/dreamer/project_settings/maintenance) on or off on the project's page, or set [`/dreamer/maintenance_default`](#/dreamer/maintenance_default) for the projects that follow it. A project maintenance doesn't run for shows no dreamer tasks.
+- *Choose which projects are maintained:* switch [`/dreamer/project_settings/maintenance`](#/dreamer/project_settings/maintenance) on or off on the project's page, or set [`/dreamer/maintenance_default`](#/dreamer/maintenance_default) for the projects that follow it. While maintenance is off for a project, its page shows no dreamer tasks.
 - *Search by meaning:* by default this uses the Local AI Engine when it is available. After the engine changes its search model, older text is prepared again in the background, and search by meaning finds it again as that goes on. To use a hosted embedding service instead, set [`/embedding/provider`](#/embedding/provider), the endpoint and a Credential Vault entry for its key.
 - *Summaries in your language:* set [`/language`](#/language).
 
@@ -98,7 +98,7 @@ You can tell an agent to "remember that" or "take a note"; it uses the same tool
 Some features depend on the session, not the platform:
 
 - **Kind of session.** A main agent gets everything above. A worker or reader that another agent started gets context management and search, but cannot write memories or notes.
-- **Model.** The memory mural, an image of the memories that did not fit as text, is sent only to models that read images. On models that sign their reasoning, Magic Context holds a change that would invalidate recent reasoning until it is safe.
+- **Model.** The memory mural is sent only to models that read images. Some models refuse their own recent reasoning when anything before it has changed; there, Magic Context holds such a change back for a while, so that the reasoning stays usable, but never so long that the chat runs out of room.
 - **Provider limits on attachments.** When a provider states a limit on the number or size of images and documents in one request, Magic Context removes the oldest answered ones in one planned step before the limit is reached.
 
 ## Security
@@ -789,7 +789,7 @@ Magic Context adds no `ck` commands of its own. Its commands are run in a chat o
 **Common problems.**
 
 - *An agent does not seem to know something it was told.* Search for it in the apps' memory list. If it is archived, restore it. If it was never saved, tell the agent to remember it. If no memory is saved for the project at all, run `ck doctor`: a refused memory pack stops saving.
-- *No dreamer tasks run for a project.* Background maintenance runs only for the projects [`/dreamer/maintenance_default`](#/dreamer/maintenance_default) and the project's own [`/dreamer/project_settings/maintenance`](#/dreamer/project_settings/maintenance) switch on, and only while [`/dreamer/enabled`](#/dreamer/enabled) is on.
+- *No dreamer tasks run for a project.* Check that [`/dreamer/enabled`](#/dreamer/enabled) is on, and that maintenance is on for the project: its own setting is [`/dreamer/project_settings/maintenance`](#/dreamer/project_settings/maintenance), and a project without one follows [`/dreamer/maintenance_default`](#/dreamer/maintenance_default).
 - *A dreamer task changed a memory wrongly.* Undo the run, or undo the one change in the memory's history.
 - *Search finds exact words but not related ones.* Search by meaning needs an embedding model: the Local AI Engine, or a hosted endpoint in [`/embedding/provider`](#/embedding/provider). With `off`, search is by words only.
 - *The session was compacted and the agent lost a detail.* Ask the agent to look it up: it can search the history and expand the original messages.
