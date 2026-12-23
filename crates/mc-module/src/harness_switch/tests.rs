@@ -152,7 +152,7 @@ impl RunnerClient for Runner {
 
     async fn harness_move_list_page(
         &self,
-        _: &SessionRef,
+        chat: &SessionRef,
         request: Value,
     ) -> Result<Vec<u8>, ClientError> {
         let mut open = self.0.open.subscribe();
@@ -168,6 +168,10 @@ impl RunnerClient for Runner {
             "list-caller-forbidden" => return refused("caller_forbidden"),
             "list-served-by-destination" => return refused("harness_move_served_by_destination"),
             "list-unknown-method" => return refused("unknown_method"),
+            // As a runner answers for a new chat that has not started.
+            "list-on-the-old-chat" if *chat == destination() => {
+                return refused("compaction_not_permitted")
+            }
             _ => {}
         }
         let Some(list) = self.0.lists.lock().unwrap().get(id).cloned() else {

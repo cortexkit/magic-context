@@ -216,6 +216,61 @@ async fn final_f6_caller_forbidden_is_list_forbidden() {
     }
 }
 
+/// A runner that serves both chats can refuse the list for the new chat,
+/// which has not started: the old chat's route serves the same list. With
+/// two runners, or when the request already names the old chat, the refusal
+/// stands and no other chat is asked.
+#[tokio::test]
+async fn a_list_the_new_chat_is_refused_comes_from_the_old_chat_of_the_same_runner() {
+    let _serial = SERIAL.lock().await;
+    let fixture = Fixture::new();
+    let id = "list-on-the-old-chat";
+    fixture
+        .lists
+        .lists
+        .lock()
+        .unwrap()
+        .insert(id.into(), FORWARD.as_bytes().to_vec());
+    let request = |id: &str, source_runner: &str, served_by: &str, bytes: &[u8]| -> MoveParams {
+        let mut call = params("one-runner", id, bytes);
+        call["source"]["runner"] = source_runner.into();
+        call["list"]["served_by"] = served_by.into();
+        serde_json::from_value(call).unwrap()
+    };
+    let pages = || fixture.lists.pages.swap(0, Ordering::SeqCst);
+    let list = FORWARD.as_bytes();
+    let same = destination().runner.clone();
+
+    let read = read_list(&fixture.module, &request(id, &same, "destination", list)).await;
+    assert_eq!(read.unwrap().session, destination());
+    assert_eq!(pages(), 2);
+
+    // Another list than the request names is refused on that route, too.
+    let longer = [list, b" "].concat();
+    let read = read_list(&fixture.module, &request(id, &same, "destination", &longer)).await;
+    assert_eq!(read.unwrap_err().code, list::LIST_MISMATCH);
+    assert_eq!(pages(), 2);
+
+    let read = read_list(
+        &fixture.module,
+        &request(id, "thalamus", "destination", list),
+    )
+    .await;
+    assert_eq!(read.unwrap_err().code, list::LIST_FORBIDDEN);
+    assert_eq!(pages(), 1);
+
+    let forbidden = request("list-forbidden", &same, "source", list);
+    let refusal = read_list(&fixture.module, &forbidden).await.unwrap_err();
+    assert_eq!(refusal.code, list::LIST_FORBIDDEN);
+    assert_eq!(pages(), 1);
+
+    // A list the runner no longer has is gone on every route.
+    let gone = request("no-such-list", &same, "destination", list);
+    let refusal = read_list(&fixture.module, &gone).await.unwrap_err();
+    assert_eq!(refusal.code, list::LIST_GONE);
+    assert_eq!(pages(), 1);
+}
+
 /// Write the service record with `version` naming this request's new chat
 /// and `list_sha256`.
 fn write_record_version(fixture: &Fixture, version: u64, list_sha256: &str) {
