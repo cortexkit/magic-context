@@ -123,6 +123,7 @@ impl Fixture {
             source_runner_entries: false,
             tag_floor: None,
             before_newest: None,
+            source_memories: None,
         };
         Self { dir, conn, request }
     }

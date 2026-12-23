@@ -315,6 +315,7 @@ async fn measure_werni_sized_writes(dir: std::path::PathBuf, exits: AppReaderExi
             source_runner_entries: false,
             tag_floor: None,
             before_newest: Some(format!("msg{:05}", MESSAGES - 1)),
+            source_memories: None,
         },
     )
     .unwrap();

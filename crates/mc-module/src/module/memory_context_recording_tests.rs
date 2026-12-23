@@ -31,6 +31,30 @@ fn fleet(role: &str, project: Option<&str>) -> Value {
     json!({"result": {"unchanged":false, "agents":[entry]}})
 }
 
+/// The first view a harness switch makes needs the workspace that only a
+/// Setup reads from the fleet: the stored context doesn't hold it.
+#[tokio::test]
+async fn a_workspace_heads_stored_memories_come_with_its_workspace() {
+    let mut fixture = Fixture::new(Reply::NoPin);
+    fixture.route.project = None;
+    fixture.client.0.lock().unwrap().fleet = Some(fleet("workspace_head", None));
+    let module = fixture.start();
+    fixture.setup(&module).await;
+    let chat = &fixture.route.session;
+    let store = module.inner.store.as_ref().unwrap();
+    assert!(store.memory_context(chat).unwrap().workspace_head.is_none());
+    let head = module.memories_of(chat).await.unwrap().workspace_head;
+    let head = head.expect("the fleet says where it belongs");
+    assert_eq!(
+        (head.agent.as_str(), head.workspace.as_str()),
+        (AGENT, TEAM)
+    );
+    // The agent became a project's meanwhile: it is no workspace head.
+    fixture.client.0.lock().unwrap().fleet = Some(fleet("head", Some(PROJECT)));
+    let head = module.memories_of(chat).await.unwrap().workspace_head;
+    assert!(head.is_none());
+}
+
 #[tokio::test]
 async fn workspace_head_placement_is_not_inferred_from_its_folder() {
     let mut fixture = Fixture::new(Reply::NoPin);
@@ -690,6 +714,10 @@ impl Fixture {
 
     pub(super) fn serve(&self, built: Built) {
         self.client.0.lock().unwrap().archives.push(built);
+    }
+
+    pub(super) fn stop_serving(&self) {
+        self.client.0.lock().unwrap().archives.clear();
     }
 
     pub(super) fn hold_catalog(&self) -> Arc<tokio::sync::Semaphore> {

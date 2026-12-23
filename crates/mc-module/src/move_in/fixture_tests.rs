@@ -161,5 +161,6 @@ pub(super) fn request(n: usize) -> MoveRequest {
         source_session: None,
         source_runner_entries: false,
         tag_floor: None,
+        source_memories: None,
     }
 }

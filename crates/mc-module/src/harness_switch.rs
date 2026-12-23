@@ -914,7 +914,9 @@ where
         }
         read => read?,
     };
-    list::parse(&bytes, &params.source, &params.destination)
+    let list = list::parse(&bytes, &params.source, &params.destination)?;
+    let memories = module.memories_of(&params.source.session_ref()).await;
+    Ok(list.with_source_memories(memories))
 }
 
 /// Hold both chat names for this operation, or refuse `chat_held`. A

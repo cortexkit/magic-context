@@ -821,6 +821,7 @@ fn review5_defect_6_concurrent_runner_move_in_changing_session_id_takes_back_con
         source_runner_entries: true,
         tag_floor: None,
         before_newest: None,
+        source_memories: None,
     };
 
     let result = crate::move_in::move_in(

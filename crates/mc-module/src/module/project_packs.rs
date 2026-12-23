@@ -10,7 +10,7 @@ use tokio::time::Instant;
 
 use crate::memory_context::{self, ContextAnswer, ProjectContext};
 use crate::memory_profile::project::{self, CatalogRequest};
-use crate::memory_profile::{EntorhinalPacks, MemoryContext};
+use crate::memory_profile::{visibility, EntorhinalPacks, MemoryContext};
 
 use super::{Inner, Job, Module, Route, Router, RunnerClient, Session, SessionRef};
 
@@ -549,6 +549,60 @@ pub(super) async fn ensure<C: RunnerClient + Send + Sync + 'static>(
         }
     }
     apply(session, context);
+}
+
+/// A chat's memory context as its own Setup would have it, for the first
+/// view of the chat that a harness switch makes out of it. The stored one
+/// lacks two things: the pack's checked contents, and the workspace a
+/// workspace-level agent belongs to. `None` when the chat has none stored.
+pub(super) async fn of_stored_chat<C: RunnerClient + Send + Sync + 'static>(
+    inner: &Inner<C>,
+    chat: &SessionRef,
+) -> Option<MemoryContext> {
+    let store = inner.store.as_ref()?;
+    let scope = store.load(chat)?.setup_scope?;
+    let mut context = store.memory_context(chat)?;
+    let Some(own) = scope.project else {
+        if let Some(agent) = scope.agent_id.filter(|_| !context.agent_gone) {
+            let head = memory_context::FleetPlacement::default()
+                .at_setup(inner.client.as_ref(), chat, &agent)
+                .await;
+            if let Some(head) = head {
+                context.profile.state = "resolved".into();
+                context.workspace_head = Some(head);
+            }
+        }
+        return Some(context);
+    };
+    project::attach_loaded(&mut context, &inner.packs);
+    let usable =
+        |context: &MemoryContext| visibility::Reader::checked_for_session(Some(context)).is_some();
+    if context.profile.state != "resolved" || usable(&context) {
+        return Some(context);
+    }
+    // No chat has used this pack since the module started: load it now.
+    let answer = memory_context::read_project(inner.client.as_ref(), chat, &own.root).await;
+    let (fresh, load) = project::prepare(answer, Some(&own.id));
+    let loaded = match load {
+        Some(load) => match start_load(inner, load, &fresh).await {
+            Ok(loaded) => Some(loaded),
+            Err(loading) => tokio::time::timeout(SETUP_WAIT, loading)
+                .await
+                .ok()
+                .and_then(Result::ok),
+        },
+        None => Some(fresh),
+    };
+    match loaded.filter(usable) {
+        Some(loaded) => Some(loaded),
+        None => {
+            tracing::warn!(
+                session = %chat.session,
+                "ck-mc: harness switch: the chat's memory pack could not be loaded; the new chat starts without the memories of the pack's own categories"
+            );
+            Some(context)
+        }
+    }
 }
 
 /// Nightly maintenance reads under the module's own identity, without

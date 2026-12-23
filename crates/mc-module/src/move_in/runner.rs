@@ -107,17 +107,35 @@ impl<'a> RunnerMove<'a> {
         Ok(Some(SessionRef::new(runner, self.source, self.session_id)))
     }
 
-    /// The project the first view renders its memories and docs for. A move
-    /// doesn't change it, so a list that names none means the source chat's.
-    fn project(&self, store: &Store) -> Result<Option<Project>, String> {
-        if self.request.project.is_some() {
-            return Ok(self.request.project.clone());
-        }
-        Ok(self
-            .source_state(store)?
-            .and_then(|key| store.load(&key))
-            .and_then(|state| state.setup_scope)
-            .and_then(|scope| scope.project))
+    /// Whose docs and memories the first view shows. A move changes neither
+    /// the project nor the agent, so a list that names no project means the
+    /// source chat's, and the view shows what the source chat may see: its
+    /// workspace's memories, and those of the memory pack chosen for it. The
+    /// new chat learns its own memory context only when it starts, and by
+    /// then its first view is already in use.
+    fn head_owner(&self, store: &Store) -> Result<snapshot::HeadOwner, String> {
+        let source = self.source_state(store)?;
+        let scope = source
+            .as_ref()
+            .and_then(|key| store.load(key))
+            .and_then(|state| state.setup_scope);
+        let (own, agent_id) = scope.map_or((None, None), |scope| (scope.project, scope.agent_id));
+        let project = self.request.project.clone().or(own);
+        // A list can name another project than the source chat's. What was
+        // chosen for the source's project then says nothing about it.
+        let memory_context = self
+            .request
+            .source_memories
+            .clone()
+            .or_else(|| source.and_then(|key| store.memory_context(&key)))
+            .filter(|context| {
+                context.project_id.as_deref() == project.as_ref().map(|project| project.id.as_str())
+            });
+        Ok(snapshot::HeadOwner {
+            project,
+            agent_id,
+            memory_context,
+        })
     }
 
     /// The last closed message of a list with closed history, 0 when nothing
@@ -568,7 +586,7 @@ impl<'a> RunnerMove<'a> {
                 &record,
                 (&plan.moved_times(), self.border()),
                 closed_source.map(|source| source.queued),
-                self.project(store)?,
+                self.head_owner(store)?,
             )
         })
         .transpose()?
@@ -879,7 +897,7 @@ fn run(
                 config,
                 request,
                 &progress,
-                movement.project(store)?,
+                movement.head_owner(store)?,
             )?;
             session.load_summaries();
             let view = session.first_view_after_move(
@@ -1902,7 +1920,11 @@ pub(super) fn render_rekeyed_for_test(
         &crate::pass::Settings::default().into(),
         request,
         progress,
-        request.project.clone(),
+        snapshot::HeadOwner {
+            project: request.project.clone(),
+            agent_id: None,
+            memory_context: None,
+        },
     )?;
     session.load_summaries();
     let view = session

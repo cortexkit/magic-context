@@ -236,6 +236,129 @@ fn a_move_whose_list_names_no_project_renders_the_source_chats_docs() {
     }
 }
 
+/// The first view of a moved chat shows the memories the old chat saw: the
+/// person's in the categories of the old chat's memory pack, and its
+/// workspace's. A list that names another project gets neither from here.
+#[test]
+fn a_moved_chats_first_view_shows_the_memories_its_old_chat_may_see() {
+    use crate::memory_context::ContextAnswer;
+    let project = |id: &str| crate::route::Project {
+        id: id.into(),
+        root: format!("/synthetic/{id}"),
+    };
+    let (own, other) = (
+        project("pj-0000000000000001"),
+        project("pj-0000000000000002"),
+    );
+    let mut context = crate::memory_profile::resolve(
+        &ContextAnswer::NotAnswering,
+        &ContextAnswer::NotAnswering,
+        &[],
+    );
+    context.project_id = Some(own.id.clone());
+    context.workspace_id = Some("ws-own".into());
+    for (version_1, named) in [
+        (false, None),
+        (false, Some(&own)),
+        (false, Some(&other)),
+        (true, None),
+    ] {
+        let fixture = ClosedFixture::new(6, 2, if version_1 { 5 } else { 3 }, 2);
+        Connection::open(fixture.dir.path().join("context.db"))
+            .unwrap()
+            .execute_batch(
+                "WITH m(id,level,owner,category,origin,content) AS (VALUES
+                    (1,'global','','base:preferences','PREFERENCES','Likes short answers.'),
+                    (2,'global','','swe:engineering-practice','ENGINEERING_PRACTICE','Wants evidence from the logs.'),
+                    (3,'workspace','ws-own','swe:project-rules','PROJECT_RULES','Every repository keeps a changelog.'),
+                    (4,'workspace','ws-other','swe:project-rules','PROJECT_RULES','Not for this workspace.'))
+                 INSERT INTO memories(id,level,owner_id,category,origin_category,content,normalized_hash,importance,
+                     source_type,seen_count,retrieval_count,first_seen_at,created_at,updated_at,last_seen_at,status,verification_status)
+                 SELECT id,level,owner,category,origin,content,'h'||id,50,'historian',1,0,1,1,1,1,'active','unverified' FROM m;",
+            )
+            .unwrap();
+        let key = SessionRef::new(RUNNER, FROM, SOURCE);
+        let mut state = fixture.store.load(&key).unwrap();
+        state.setup_scope = Some(crate::store::SetupScope {
+            workdir: Some(own.root.clone()),
+            project: Some(own.clone()),
+            agent_id: None,
+        });
+        fixture.store.save(&key, &state).unwrap();
+        fixture.store.keep_memory_context(&key, context.clone());
+        let mut value = list_json(6, 2, 2);
+        if let Some(project) = named {
+            value["project"] = json!(project);
+        }
+        if version_1 {
+            for name in ["list_version", "sealed_through", "source_newest", "view"] {
+                value.as_object_mut().unwrap().remove(name);
+            }
+            value["messages"] = (1..=6)
+                .map(|n| json!({"mid": format!("m{n}"), "entry": n, "source_entry": n}))
+                .collect();
+        }
+        let moved = fixture.run(&parse(&value), RUNNER).unwrap();
+        let view = serde_json::to_string(&moved.view).unwrap();
+        let same_project = named != Some(&other);
+        for (text, shown) in [
+            ("Likes short answers.", true),
+            ("Wants evidence from the logs.", same_project),
+            ("Every repository keeps a changelog.", same_project),
+            ("Not for this workspace.", false),
+        ] {
+            assert_eq!(view.contains(text), shown, "{text}: {view}");
+        }
+    }
+}
+
+/// A workspace-level agent has no project. Its first view shows its own
+/// memories and its workspace's, which only the running module can say.
+#[test]
+fn a_moved_workspace_heads_first_view_shows_its_own_and_its_workspaces_memories() {
+    let fixture = ClosedFixture::new(6, 2, 3, 2);
+    Connection::open(fixture.dir.path().join("context.db"))
+        .unwrap()
+        .execute_batch(
+            "WITH m(id,level,owner,content) AS (VALUES
+                (1,'agent','agent_own','My own note.'),
+                (2,'agent','agent_other','A note of someone else.'),
+                (3,'workspace','ws-own','Every repository keeps a changelog.'))
+             INSERT INTO memories(id,level,owner_id,category,origin_category,content,normalized_hash,importance,
+                 source_type,seen_count,retrieval_count,first_seen_at,created_at,updated_at,last_seen_at,status,verification_status)
+             SELECT id,level,owner,'swe:project-rules','PROJECT_RULES',content,'h'||id,50,'agent',1,0,1,1,1,1,'active','unverified' FROM m;",
+        )
+        .unwrap();
+    let key = SessionRef::new(RUNNER, FROM, SOURCE);
+    let mut state = fixture.store.load(&key).unwrap();
+    state.setup_scope = Some(crate::store::SetupScope {
+        workdir: Some("/synthetic/home".into()),
+        project: None,
+        agent_id: Some("agent_own".into()),
+    });
+    fixture.store.save(&key, &state).unwrap();
+    let mut context = crate::memory_profile::resolve(
+        &crate::memory_context::ContextAnswer::NotAnswering,
+        &crate::memory_context::ContextAnswer::NotAnswering,
+        &[],
+    );
+    context.profile.state = "resolved".into();
+    context.project_id = None;
+    context.workspace_head = Some(crate::memory_context::WorkspaceHead {
+        agent: "agent_own".into(),
+        workspace: "ws-own".into(),
+    });
+    let list = parse(&list_json(6, 2, 2)).with_source_memories(Some(context));
+    let view = serde_json::to_string(&fixture.run(&list, RUNNER).unwrap().view).unwrap();
+    for (text, shown) in [
+        ("My own note.", true),
+        ("Every repository keeps a changelog.", true),
+        ("A note of someone else.", false),
+    ] {
+        assert_eq!(view.contains(text), shown, "{text}: {view}");
+    }
+}
+
 /// The library's own samples, through this module's reader: each good list is
 /// read, each broken one is refused with the code its README names.
 #[test]

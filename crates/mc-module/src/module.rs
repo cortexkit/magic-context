@@ -836,6 +836,14 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         &self.inner.client
     }
 
+    /// A chat's memory context, ready to render a first view from.
+    pub(crate) async fn memories_of(
+        &self,
+        chat: &SessionRef,
+    ) -> Option<crate::memory_profile::MemoryContext> {
+        project_packs::of_stored_chat(&self.inner, chat).await
+    }
+
     /// A switch may find a chat that was idle before this process saw a run end.
     /// Serialize its cleanup with the worker's sends and cadence updates.
     pub(crate) async fn retract_idle_sends(&self, key: &SessionRef) {

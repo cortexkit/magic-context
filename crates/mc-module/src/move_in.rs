@@ -109,6 +109,12 @@ pub struct MoveRequest {
     /// view's cut goes through. Needed only without `messages`, which name it.
     #[serde(default)]
     pub before_newest: Option<String>,
+    /// The source chat's memory context with its memory pack loaded, which
+    /// only the running module has. It is no part of a request: the switch
+    /// service adds it. Without it the first view is rendered from the
+    /// stored context, which can name a pack but not supply it.
+    #[serde(skip)]
+    pub source_memories: Option<crate::memory_profile::MemoryContext>,
 }
 
 impl MoveRequest {

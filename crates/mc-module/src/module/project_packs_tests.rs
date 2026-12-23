@@ -1192,6 +1192,45 @@ async fn resolved_catalog_rows_keep_only_the_decision_needed_by_a_rollback_reade
     }
 }
 
+/// The first view a harness switch makes is rendered from the old chat's
+/// stored memory context, which names a catalog pack but doesn't hold it. A
+/// pack that a chat already uses is taken from memory; after a restart it is
+/// loaded again. When that fails, the stored context is all there is.
+#[tokio::test(start_paused = true)]
+async fn a_stored_chats_memories_come_with_the_pack_that_shows_them() {
+    use crate::memory_profile::visibility::Reader;
+    let fixture = Fixture::new(Reply::NoPin);
+    let pack = legal_project(|_| {});
+    fixture.record(record(&pack.pack, true));
+    fixture.serve(pack);
+    let module = fixture.start();
+    fixture.setup(&module).await;
+    let chat = &fixture.route.session;
+    let stored = saved(&module, chat);
+    assert!(Reader::checked_for_session(Some(&stored)).is_none());
+
+    let reads = fixture.catalog_reads();
+    let warm = module.memories_of(chat).await.unwrap();
+    assert!(Reader::checked_for_session(Some(&warm)).is_some());
+    assert!(warm.same_outcome(&stored));
+    assert_eq!(fixture.catalog_reads(), reads);
+
+    let restarted = fixture.start();
+    let cold = restarted.memories_of(chat).await.unwrap();
+    assert!(Reader::checked_for_session(Some(&cold)).is_some());
+    assert!(cold.same_outcome(&stored));
+    assert!(fixture.catalog_reads() > reads);
+
+    fixture.stop_serving();
+    let restarted = fixture.start();
+    let without = restarted.memories_of(chat).await.unwrap();
+    assert!(Reader::checked_for_session(Some(&without)).is_none());
+    assert!(without.same_outcome(&stored));
+
+    let unknown = SessionRef::new("runner", "mock", "never-set-up");
+    assert!(module.memories_of(&unknown).await.is_none());
+}
+
 /// A chat whose route names no project still reads the project's folder.
 /// It gets the folder's project ID but not the project's pack record, so its
 /// outcome does not describe the pack the project's stamped chats use. Its

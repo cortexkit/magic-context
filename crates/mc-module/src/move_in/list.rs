@@ -41,6 +41,16 @@ impl From<MoveRequest> for MoveList {
 }
 
 impl MoveList {
+    /// Say what the source chat may see (see
+    /// [`MoveRequest::source_memories`]).
+    pub(crate) fn with_source_memories(
+        mut self,
+        memories: Option<crate::memory_profile::MemoryContext>,
+    ) -> Self {
+        self.request.source_memories = memories;
+        self
+    }
+
     pub fn from_slice(bytes: &[u8]) -> Result<Self, String> {
         // Inspect the version before decoding messages: their shape differs
         // between versions. Then decode the common fields with the same rules.
@@ -96,6 +106,7 @@ impl MoveList {
             source_runner_entries: true,
             tag_floor: list.tag_floor,
             before_newest: None,
+            source_memories: None,
         };
         if !request.changes_name() {
             return Err(

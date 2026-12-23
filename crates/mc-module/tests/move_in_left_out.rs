@@ -86,6 +86,7 @@ impl Fixture {
             source_runner_entries: false,
             tag_floor: None,
             before_newest: None,
+            source_memories: None,
         };
         let store = Store::open(&dir.path().join("sessions.db")).unwrap();
         Self {

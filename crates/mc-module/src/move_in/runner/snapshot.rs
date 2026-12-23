@@ -11,7 +11,15 @@ pub(super) struct Preview {
     stretches: Vec<HistoryStretch>,
     tag_checkpoint: u64,
     queued: Option<closed::QueuedDrops>,
-    project: Option<Project>,
+    owner: HeadOwner,
+}
+
+/// Whose first view a moved chat's is, and what says which memories it may
+/// show.
+pub(super) struct HeadOwner {
+    pub project: Option<Project>,
+    pub agent_id: Option<String>,
+    pub memory_context: Option<crate::memory_profile::MemoryContext>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -273,7 +281,7 @@ impl Preview {
         progress: &Value,
         (timed, border): (&BTreeMap<i64, u64>, Option<i64>),
         queued: Option<closed::QueuedDrops>,
-        project: Option<Project>,
+        owner: HeadOwner,
     ) -> Result<Self, String> {
         let before = ContextDb::read_compartments(conn, harness, session).map_err(head_error)?;
         let mut summaries = before.clone();
@@ -354,7 +362,7 @@ impl Preview {
                 None => tag_floor(conn, harness, session)?.0,
             },
             queued,
-            project,
+            owner,
         })
     }
 
@@ -370,7 +378,7 @@ impl Preview {
             mut session,
             settings,
             cut,
-        } = SessionInputs::new(db, config, request, progress, self.project)?;
+        } = SessionInputs::new(db, config, request, progress, self.owner)?;
         let cut = cut.as_ref().map(|(n, mid)| (*n, mid.as_str()));
         let mut waiting = closed::QueuedDrops::new();
         let (view, closed) = if let Some(sealed) = sealed {
@@ -468,7 +476,11 @@ impl SessionInputs {
         config: &Config,
         request: &MoveRequest,
         progress: &Value,
-        project: Option<Project>,
+        HeadOwner {
+            project,
+            agent_id,
+            memory_context,
+        }: HeadOwner,
     ) -> Result<Self, String> {
         let features = preset::features(&request.preset)
             .ok_or_else(|| format!("unknown preset `{}`", request.preset))?;
@@ -487,9 +499,12 @@ impl SessionInputs {
             session: request.session.clone(),
             project,
             workdir: root.clone(),
-            agent_id: None,
+            agent_id,
         };
-        let session = Session::new(&route, &setup, features, Some(db));
+        let mut session = Session::new(&route, &setup, features, Some(db));
+        if let Some(context) = memory_context {
+            session.set_memory_context(context);
+        }
         let settings = config.resolve(
             root.as_deref(),
             &format!("{}/{}", request.model.provider, request.model.model),
