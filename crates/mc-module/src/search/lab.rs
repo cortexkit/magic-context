@@ -26,6 +26,8 @@ mod history_copy;
 mod history_copy_tests;
 #[cfg(test)]
 mod history_cost_tests;
+#[cfg(test)]
+mod history_read_tests;
 mod people;
 mod words;
 pub(crate) use history_copy::{HistoryCopy, Prepared, SharedCopy, Stop};
@@ -1801,21 +1803,15 @@ impl HistoryScope {
             }
         };
         if let Some(session) = named {
-            let count: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM compartments c
+            let stored: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM compartments c
                  JOIN session_projects p ON p.session_id=c.session_id AND p.harness=c.harness
-                 WHERE c.session_id=?1 AND p.project_path=?2 AND c.start_message=?3 AND c.end_message=?4",
+                 WHERE c.session_id=?1 AND p.project_path=?2 AND c.start_message=?3 AND c.end_message=?4)",
                 params![session, project, start, end],
                 |row| row.get(0),
             ).map_err(show)?;
-            match count {
-                0 => {}
-                1 => return Ok((session, position)),
-                _ => {
-                    return Err(format!(
-                        "{what} {reference:?} matches multiple stored summaries"
-                    ))
-                }
+            if stored {
+                return Ok((session, position));
             }
         }
         let overlapping = self.overlapping(conn, project, named, (start, end))?;
@@ -1824,7 +1820,11 @@ impl HistoryScope {
             .filter(|summary| (summary.start, summary.end) == (start, end))
             .collect();
         match exact[..] {
-            [only] => Ok((only.session, position)),
+            [first, ref others @ ..]
+                if others.iter().all(|other| other.session == first.session) =>
+            {
+                Ok((first.session, position))
+            }
             [] => Err(self.not_stored(conn, project, asked, &overlapping)?),
             _ => Err(format!(
                 "{what} {reference:?} matches a stored summary in several chats; use one of these refs: {}",
@@ -2035,7 +2035,7 @@ pub(crate) fn history_read(
                     summary.start,
                 )
             });
-            return render_read(conn, scope, &matches, 0, String::new());
+            return render_read(conn, scope, &matches, None, String::new());
         }
         let session = scope
             .lookup(input["session"].as_str())
@@ -2090,55 +2090,117 @@ pub(crate) fn history_read(
                 });
             }
             0 => return Err(ref_error()),
-            1 => {}
-            _ => return Err("history_read ref matches multiple stored summaries".into()),
+            _ => {}
         }
     }
     if !prefix.is_empty() {
-        prefix.push_str("The summary of the work it belongs to follows.\n");
+        prefix.push_str(if matches.len() == 1 {
+            "The summary of the work it belongs to follows.\n"
+        } else {
+            "The summaries of the work it belongs to follow.\n"
+        });
     }
-    let mut result = render_read(conn, scope, &matches, offset, prefix)?;
+    let place = exact.map(|_| offset);
+    let mut result = render_read(conn, scope, &matches, place, prefix)?;
     result.opened_person = opened_person;
     Ok(result)
 }
 
+/// Print the summaries in `matches`. `place` is set when they are those that
+/// cover one place, and is the character to start at; several can, because
+/// neighbours share a message and a switched chat can have more than one
+/// ending at the same message. A place gets all of them, as far as the answer
+/// has room. A range of dates gets the first three, and names the next one.
 fn render_read(
     conn: &Connection,
     scope: &HistoryScope,
     matches: &[(&str, &Summary)],
-    offset: usize,
+    place: Option<usize>,
     mut answer: String,
 ) -> Result<ReadHistory, String> {
     const CAP: usize = 16_000;
-    let more = |shown: usize| {
-        matches
-            .get(shown)
-            .map_or_else(String::new, |(session, next)| {
-                format!(
-                    "\n\n{} more summaries match. Next: history_read {}",
-                    matches.len() - shown,
-                    serde_json::json!({"ref":next.reference(scope, session)})
-                )
-            })
+    let refer = |index: usize| {
+        let (session, summary) = matches[index];
+        summary.reference(scope, session)
     };
+    let mut lengths = Vec::new();
+    // Summaries with the same range have the same reference, which reads them
+    // one after the other as one text. This is where a summary starts in it.
+    let starts_at = |index: usize, lengths: &[usize]| -> usize {
+        lengths
+            .iter()
+            .enumerate()
+            .filter(|&(earlier, _)| earlier < index && refer(earlier) == refer(index))
+            .map(|(_, length)| length)
+            .sum()
+    };
+    let call = |reference: &str, offset: usize| {
+        if offset == 0 {
+            serde_json::json!({ "ref": reference })
+        } else {
+            serde_json::json!({ "ref": reference, "offset": offset })
+        }
+    };
+    let more = |shown: usize, lengths: &[usize]| {
+        let left = matches.len() - shown;
+        if left == 0 {
+            return String::new();
+        }
+        if place.is_none() {
+            return format!(
+                "\n\n{left} more summaries match. Next: history_read {}",
+                call(&refer(shown), 0)
+            );
+        }
+        const NAMED: usize = 8;
+        let mut named = Vec::new();
+        for index in shown..matches.len() {
+            let reference = refer(index);
+            if (shown..index).all(|earlier| refer(earlier) != reference) {
+                named.push(call(&reference, starts_at(index, lengths)).to_string());
+            }
+        }
+        let rest = named.len().saturating_sub(NAMED);
+        named.truncate(NAMED);
+        format!(
+            "\n\n{left} more of these summaries: history_read {}{}",
+            named.join(", "),
+            if rest == 0 {
+                String::new()
+            } else {
+                format!(" and {rest} more refs")
+            }
+        )
+    };
+    let limit = place.map_or(3, |_| matches.len());
+    let mut skip = place.unwrap_or(0);
     let mut opened = Vec::new();
-    for (index, &(session, summary)) in matches.iter().take(3).enumerate() {
+    let mut shown = 0;
+    for (index, &(session, summary)) in matches.iter().take(limit).enumerate() {
+        let whole = summary_body(conn, summary.id)?;
+        let from = starts_at(index, &lengths);
+        lengths.push(whole.chars().count());
+        if skip >= lengths[index] && index + 1 < matches.len() && skip > 0 {
+            skip -= lengths[index];
+            continue;
+        }
+        let offset = std::mem::take(&mut skip);
         let header = format!(
             "{}{}\n",
-            if index == 0 { "" } else { "\n\n" },
+            if shown == 0 { "" } else { "\n\n" },
             summary.label(scope, session)
         );
-        let body = summary_body(conn, summary.id)?;
         let start = if offset == 0 {
             0
         } else {
-            body.char_indices()
+            whole
+                .char_indices()
                 .nth(offset)
                 .ok_or("history_read offset is past the end of the summary")?
                 .0
         };
-        let body = &body[start..];
-        let tail = more(index + 1);
+        let body = &whole[start..];
+        let tail = more(index + 1, &lengths);
         let room = CAP
             .saturating_sub(answer.chars().count() + header.chars().count() + tail.chars().count());
         let (_, too_long) = char_prefix(body, room);
@@ -2148,11 +2210,12 @@ fn render_read(
         {
             answer.push_str(&header);
             answer.push_str(body);
+            shown += 1;
             if offset == 0 {
                 opened.push(summary.reference(scope, session));
             }
-        } else if index != 0 {
-            answer.push_str(&more(index));
+        } else if shown != 0 {
+            answer.push_str(&more(index, &lengths));
             return Ok(ReadHistory {
                 text: answer,
                 opened,
@@ -2188,7 +2251,7 @@ fn render_read(
             let prefix = &prefix[..cut];
             answer.push_str(&format!(
                 "{header}{prefix}{}{tail}",
-                next(offset + prefix.chars().count())
+                next(from + offset + prefix.chars().count())
             ));
             if offset == 0 {
                 opened.push(summary.reference(scope, session));
@@ -2203,7 +2266,7 @@ fn render_read(
     if answer.is_empty() {
         answer.push_str("No summaries match.");
     } else {
-        answer.push_str(&more(matches.len().min(3)));
+        answer.push_str(&more(matches.len().min(limit), &lengths));
     }
     Ok(ReadHistory {
         text: answer,
