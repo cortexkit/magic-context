@@ -15,7 +15,7 @@
 //! border only, or single rows by their key.
 
 use super::*;
-use crate::storage_name::{self, rows_through, store_has_names};
+use crate::storage_name::{self, clean_through, store_has_names};
 use rusqlite::types::ToSql;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -117,9 +117,9 @@ pub(super) fn check_destination(
     }
     if target.1 != stored.session() {
         for table in storage_name::TABLES {
-            // The full-text index can't be asked by session id. Every row in
-            // it has an entry in the rowid map, except while an unfinished
-            // move or import is writing rows for the chat.
+            // The full-text index can't be asked by session id. Each of its
+            // rows also has one in `message_fts_rowid_map`, except while an
+            // unfinished move or import is writing rows for the chat.
             let taken = if table == "message_history_fts" {
                 crate::import::search_import_claims_destination(conn, target.0, target.1)
                     .map_err(text)?
@@ -174,7 +174,7 @@ pub(super) fn check_tag_floor(
 ///
 /// The session's own index knows the messages best; for a number it doesn't
 /// have, the message index does, as far as its rows are the chat's messages
-/// ([`rows_through`]). `edited` are the
+/// ([`clean_through`]). `edited` are the
 /// messages the applied view or a waiting drop edits. One of them that lies
 /// after the source's cut must be listed. A message neither index has, yet or
 /// any more, is no error.
@@ -186,7 +186,7 @@ pub(super) fn check_source_ids<'a>(
     listed: impl Iterator<Item = (u64, &'a str)>,
     edited: impl Iterator<Item = &'a str>,
 ) -> Result<(), String> {
-    let through = rows_through(conn, stored).map_err(text)?;
+    let through = clean_through(conn, stored).map_err(text)?;
     let mut rows = conn
         .prepare(
             "SELECT message_ordinal,message_id FROM message_history_source
@@ -242,7 +242,7 @@ pub(super) fn advanced(
     ordinals: &HashSet<i64>,
 ) -> Result<bool, String> {
     let stored = source_name(conn, source, true)?;
-    let through = rows_through(conn, &stored).map_err(text)?;
+    let through = clean_through(conn, &stored).map_err(text)?;
     let indexed: Option<i64> = conn
         .query_row(
             "SELECT last_indexed_ordinal FROM message_history_index WHERE session_id=?1 AND harness=?2",

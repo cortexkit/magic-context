@@ -805,3 +805,38 @@ pub(crate) fn without_clock(mut reply: Value) -> Value {
     reply["as_of_ms"] = Value::Null;
     reply
 }
+
+/// Two harnesses have a chat under one session id. A switch of the one can't
+/// take the other's rows along, and erasing the switched name leaves them.
+#[test]
+fn a_switch_does_not_take_a_namesakes_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("a.db")).unwrap();
+    db.with_connection(|conn| {
+        let (ours, namesake) = (("pi", "x"), ("opencode", "x"));
+        let first = entry(1, "marmalade of the namesake");
+        messages::index(conn, namesake.0, namesake.1, std::slice::from_ref(&first)).unwrap();
+        let finds = |conn: &mut Connection, words: &str| {
+            let seen = BTreeMap::new();
+            let input = json!({"query": "marmalade", "sources": ["message"]});
+            search::run(conn, &scope(namesake, &seen, i64::MAX), &input)
+                .unwrap()
+                .contains(words)
+        };
+        assert!(finds(conn, "namesake"));
+        // What a switch of the other chat would write.
+        let storage = storage_of(conn, ours.0, ours.1).unwrap().unwrap();
+        assert!(set(conn, ("broca", "y"), &storage).is_err());
+        messages::index(
+            conn,
+            namesake.0,
+            namesake.1,
+            &[first, entry(2, "second marmalade")],
+        )
+        .unwrap();
+        let rows = rows_of(conn, namesake.1);
+        crate::retire::delete::erase_chat(conn, "y", "broca".into(), None).unwrap();
+        assert_eq!(rows_of(conn, namesake.1), rows);
+        assert!(finds(conn, "namesake") && finds(conn, "second"));
+    });
+}

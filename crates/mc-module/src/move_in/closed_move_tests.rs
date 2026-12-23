@@ -1057,3 +1057,117 @@ fn cut(view: &View) -> &str {
         })
         .unwrap()
 }
+
+/// A list whose source ids disagree with the messages Magic Context knows,
+/// and session ids that two chats use.
+mod review {
+    use super::*;
+    use cortexkit_role_compaction::view::EditOp;
+
+    /// A view that cuts at the border and drops the part of message 4.
+    fn view_dropping_4() -> Value {
+        let cut = source_view(2, 7).edits[0].clone();
+        let drop = EditOp::Drop {
+            mid: "m4".into(),
+            part: Some("p".into()),
+        };
+        json!(View::seal(7, vec![cut, Edit::new(7, drop)]))
+    }
+
+    fn drops(view: &View) -> Vec<&str> {
+        view.edits
+            .iter()
+            .filter_map(|edit| match &edit.op {
+                EditOp::Drop { mid, .. } => Some(mid.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn progress(fixture: &ClosedFixture) {
+        fixture
+            .context()
+            .execute(
+                "INSERT INTO message_history_index(session_id,harness,last_indexed_ordinal,dirty_floor_ordinal,updated_at) VALUES(?1,?2,8,0,1)",
+                params![SOURCE, FROM],
+            )
+            .unwrap();
+    }
+
+    /// Exchanged ids would send the drop of message 4 to message 5. With the
+    /// right ids it follows its message.
+    #[test]
+    fn exchanged_source_ids_are_refused() {
+        let mut value = list_json(6, 2, 2);
+        value["view"] = view_dropping_4();
+        let fixture = ClosedFixture::new(6, 2, 2, 2);
+        let moved = fixture.run(&parse(&value), RUNNER).unwrap();
+        assert_eq!(drops(&moved.view), ["m4"]);
+
+        value["messages"][1]["source"][0]["mid"] = json!("m5");
+        value["messages"][2]["source"][0]["mid"] = json!("m4");
+        let fixture = ClosedFixture::new(6, 2, 2, 2);
+        assert_refusal(&fixture, &value, "list_unreadable");
+    }
+
+    /// With an unknown id the drop of message 4 would have nothing to land on.
+    #[test]
+    fn an_unknown_source_id_is_refused() {
+        let fixture = ClosedFixture::new(6, 2, 2, 2);
+        let mut value = list_json(6, 2, 2);
+        value["view"] = view_dropping_4();
+        value["messages"][1]["source"][0]["mid"] = json!("not-m4");
+        assert_refusal(&fixture, &value, "list_unreadable");
+    }
+
+    /// The same for a drop the model asked for and that still waits.
+    #[test]
+    fn a_waiting_drop_of_an_unlisted_message_is_refused() {
+        let fixture = ClosedFixture::new(6, 2, 2, 2);
+        let key = SessionRef::new(RUNNER, FROM, SOURCE);
+        let mut state = fixture.store.load(&key).unwrap();
+        state.queued.insert(("m4".into(), "p".into()));
+        fixture.store.save(&key, &state).unwrap();
+        let mut value = list_json(6, 2, 2);
+        value["messages"][1]["source"][0]["mid"] = json!("not-m4");
+        assert_refusal(&fixture, &value, "list_unreadable");
+    }
+
+    /// The source's session id also holds another harness's message, at the
+    /// same number as one of its own.
+    #[test]
+    fn a_namesake_of_the_source_refuses_the_switch() {
+        let fixture = ClosedFixture::new(8, 2, 3, 2);
+        progress(&fixture);
+        fixture
+            .context()
+            .execute(
+                "INSERT INTO message_history_source(session_id,harness,message_id,message_ordinal,source_version,normalized_content_hash,role,updated_at)
+                 VALUES(?1,'broca','other-1',1,'d','h','user',1)",
+                [SOURCE],
+            )
+            .unwrap();
+        assert_refusal(&fixture, &list_json(8, 2, 2), "target_exists");
+    }
+
+    /// A chat that never switched, whose dirty mark was never cleared.
+    #[test]
+    fn a_standing_mark_in_a_chat_that_never_switched_hides_nothing() {
+        let fixture = ClosedFixture::new(8, 2, 3, 2);
+        progress(&fixture);
+        let conn = fixture.context();
+        let found = || {
+            let id = crate::storage_name::StorageId::own(SOURCE);
+            let mut hits: Vec<i64> = crate::search::messages::app_page(&conn, &id, "lookup", 0, 50)
+                .iter()
+                .map(|hit| hit.number)
+                .collect();
+            hits.sort_unstable();
+            hits
+        };
+        assert_eq!(found(), [1, 2, 3, 4, 5, 6, 7, 8]);
+        conn.execute("UPDATE message_history_index SET dirty_floor_ordinal=4", [])
+            .unwrap();
+        assert_eq!(found(), [1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+}

@@ -108,7 +108,8 @@ impl Chat {
     }
 
     fn conn(&self) -> Connection {
-        self.fixture.context()
+        crate::retire::metadata::test_guard::open(self.fixture.dir.path().join("context.db"))
+            .unwrap()
     }
 
     fn index(&self) {
@@ -1068,8 +1069,7 @@ fn no_closed_row_is_read_by_a_check_or_a_move() {
                 let whole_check = sql.contains(
                     "OR EXISTS(SELECT 1 FROM tags WHERE session_id = ?1 AND harness <> ?2)",
                 );
-                let first_or_last =
-                    sql.contains("SC LIMIT 1") && sql.contains("SELECT harness FROM");
+                let first_or_last = sql.contains("SC LIMIT 1") && sql.contains("harness <> ?2");
                 let one_row = whole_check
                     || first_or_last
                     || sql.contains("ORDER BY tag_number DESC LIMIT 1")
@@ -1304,6 +1304,17 @@ fn a_chat_whose_id_another_harness_uses_is_not_switched() {
             .unwrap();
         refused(&mut chat, &list, "target_exists");
     }
+    // The other chat counts its messages from one too.
+    let mut chat = Chat::new();
+    let (list, _) = chat.list(SECOND, LAST_CLOSED, "b", None);
+    chat.conn()
+        .execute(
+            "INSERT INTO message_history_source(session_id,harness,message_id,message_ordinal,source_version,normalized_content_hash,role,updated_at)
+             VALUES (?1,'codex','other-1',1,'d','h','user',1)",
+            [FIRST.1],
+        )
+        .unwrap();
+    refused(&mut chat, &list, "target_exists");
     // A row in the middle of the closed history is seen by the check only.
     for change in [
         "UPDATE message_history_source SET harness='codex' WHERE session_id<>'other' AND message_ordinal=3",
@@ -1320,4 +1331,62 @@ fn a_chat_whose_id_another_harness_uses_is_not_switched() {
             checked.details
         );
     }
+}
+
+/// The old plugin marks a chat before a write, and nothing clears the mark
+/// until the chat is opened again. A chat that never switched is searched and
+/// dated in full all the same.
+#[tokio::test]
+async fn a_mark_that_stands_in_a_chat_that_never_switched_hides_nothing() {
+    let mut chat = Chat::new();
+    chat.name = NOW;
+    let conn = chat.conn();
+    for table in TABLES
+        .iter()
+        .chain(&["message_history_index", "compartments", "session_projects"])
+    {
+        conn.execute(
+            &format!("UPDATE {table} SET session_id=?1 WHERE session_id=?2"),
+            [NOW.1, FIRST.1],
+        )
+        .unwrap();
+    }
+    let db = chat.fixture.db();
+    let read = || {
+        let mids: Vec<String> = chat.entries.iter().map(|entry| entry.mid.clone()).collect();
+        (
+            db.with_connection(twins::answers),
+            crate::app_read::storage_name_tests::app_answers(&db, &mids),
+        )
+    };
+    let before = read();
+    conn.execute(
+        "UPDATE message_history_index SET dirty_floor_ordinal=4 WHERE session_id=?1",
+        [NOW.1],
+    )
+    .unwrap();
+    assert_eq!(read(), before);
+    chat.finds_all("with a standing mark");
+    let (count, texts, _) = crate::upkeep::chunks::tests::embedded(&db, NOW, 3).await;
+    assert_eq!(count, 3, "{texts:?}");
+}
+
+/// An undo right before the switch: the indexer has set the mark and not yet
+/// removed the undone messages. Their numbers and ids are no fault of the
+/// list, and nothing is dated by them.
+#[test]
+fn a_switch_before_the_clean_up_of_an_undo_is_accepted() {
+    let mut chat = Chat::new();
+    chat.entries.truncate(10);
+    chat.entries[9] = page(10, "said-again", 10);
+    chat.conn()
+        .execute(
+            "UPDATE message_history_index SET dirty_floor_ordinal=10,last_indexed_ordinal=9 WHERE session_id=?1",
+            [FIRST.1],
+        )
+        .unwrap();
+    chat.switch(SECOND, LAST_CLOSED, "b", None);
+    assert_eq!(chat.found(), [1, 2, 3, 4, 5, 6]);
+    chat.index();
+    chat.finds_all("after an undo");
 }

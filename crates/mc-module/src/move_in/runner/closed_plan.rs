@@ -43,7 +43,7 @@ impl RunnerMove<'_> {
         // border's number.
         let stored = source_name(conn, (self.source, self.session_id), true)?;
         let through =
-            crate::storage_name::rows_through(conn, &stored).map_err(|error| error.to_string())?;
+            crate::storage_name::clean_through(conn, &stored).map_err(|error| error.to_string())?;
         let stored_mismatch: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM compartments WHERE session_id=?1 AND harness=?2 AND
                         ((start_message=?3 AND start_message_id IS NOT ?4) OR

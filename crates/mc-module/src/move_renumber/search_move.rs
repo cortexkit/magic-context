@@ -179,6 +179,9 @@ impl Rewrite<'_> {
         let stored = crate::move_in::source_name(self.conn, (self.harness, self.session), true)
             .map_err(Failure)?;
         let through = crate::storage_name::rows_through(self.conn, &stored)?;
+        // Rows an undo left above the dirty mark can have numbers the list
+        // doesn't have. That is no fault of the list.
+        let clean = crate::storage_name::clean_through(self.conn, &stored)?;
         let tail = params![stored.id(), stored.harness(), border, through];
         let mut messages = BTreeMap::<i64, Option<i64>>::new();
         let mut maps = self.conn.prepare(
@@ -188,7 +191,9 @@ impl Rewrite<'_> {
         let mut maps = maps.query(tail)?;
         while let Some(row) = maps.next()? {
             let ordinal = row.get(0)?;
-            self.check_position("message_fts_rowid_map", ordinal)?;
+            if ordinal <= clean {
+                self.check_position("message_fts_rowid_map", ordinal)?;
+            }
             messages.insert(ordinal, row.get(1)?);
         }
         let mut sources = self.conn.prepare(
@@ -199,7 +204,9 @@ impl Rewrite<'_> {
         let no_text = crate::search::messages::content_hash("");
         while let Some(row) = sources.next()? {
             let ordinal = row.get(0)?;
-            self.check_position("message_history_source", ordinal)?;
+            if ordinal <= clean {
+                self.check_position("message_history_source", ordinal)?;
+            }
             if self.numbering.mid(ordinal) != Some(row.get::<_, String>(1)?.as_str()) {
                 messages.remove(&ordinal);
             } else if row.get::<_, String>(2)? != no_text {

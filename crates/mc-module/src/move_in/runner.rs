@@ -376,7 +376,7 @@ impl<'a> RunnerMove<'a> {
         // list claims to preserve, and let the ordinal checks handle extras.
         let stored = source_name(conn, (self.source, self.session_id), self.sealed.is_some())?;
         let through = if self.sealed.is_some() {
-            crate::storage_name::rows_through(conn, &stored).map_err(|error| error.to_string())?
+            crate::storage_name::clean_through(conn, &stored).map_err(|error| error.to_string())?
         } else {
             i64::MAX
         };

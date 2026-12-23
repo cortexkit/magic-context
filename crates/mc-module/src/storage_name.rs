@@ -69,6 +69,10 @@ pub struct StorageName {
     id: StorageId,
     harness: String,
     chat: String,
+    /// Whether a mapping gave the name. Only a harness switch writes one, and
+    /// a chat can't switch back to a name it left, so every chat that
+    /// switched and kept its rows has one.
+    switched: bool,
 }
 
 impl StorageName {
@@ -79,6 +83,7 @@ impl StorageName {
             id: StorageId::own(session),
             harness: harness.to_owned(),
             chat: session.to_owned(),
+            switched: false,
         }
     }
 
@@ -123,6 +128,7 @@ pub fn storage_of(
                 id: StorageId(row.get(0)?),
                 harness: row.get(1)?,
                 chat: session.to_owned(),
+                switched: true,
             })
         })
         .optional()?;
@@ -193,16 +199,16 @@ pub(crate) fn ids_of_chat(conn: &Connection, session: &str) -> rusqlite::Result<
     Ok(ids)
 }
 
-/// The highest number at which a stored row is one of the chat's messages.
+/// The highest number below the chat's dirty mark, or the highest there is
+/// when it has none.
 ///
 /// The indexer marks the number from which a chat's rows are out of date
 /// (`message_history_index.dirty_floor_ordinal`, 0 for none), then deletes
-/// the rows from there and reads the messages again. A harness switch sets
-/// the mark for the messages it wrote into the new harness, and until the
-/// indexer has removed the old rows their numbers and ids can belong to other
-/// messages. So whoever shows or dates messages by these rows takes none
-/// above this number.
-pub(crate) fn rows_through(conn: &Connection, name: &StorageName) -> rusqlite::Result<i64> {
+/// the rows from there and reads the messages again. Until then the rows
+/// above can name messages the chat no longer has. A harness switch, which
+/// compares a chat with its rows, asks this for every chat; a search or a
+/// date asks [`rows_through`].
+pub(crate) fn clean_through(conn: &Connection, name: &StorageName) -> rusqlite::Result<i64> {
     let dirty: Option<i64> = conn
         .prepare_cached(
             "SELECT dirty_floor_ordinal FROM message_history_index WHERE session_id = ?1",
@@ -214,21 +220,39 @@ pub(crate) fn rows_through(conn: &Connection, name: &StorageName) -> rusqlite::R
         .map_or(i64::MAX, |dirty| dirty - 1))
 }
 
+/// The highest number at which a search or a date may take a stored row for
+/// one of the chat's messages.
+///
+/// A harness switch sets the dirty mark for the messages it wrote into the
+/// new harness, and until the indexer has removed the old rows their numbers
+/// and ids can belong to other messages. So nothing above the mark is taken.
+/// A chat that never switched has no limit: a mark can stand there for good,
+/// because the old plugin sets it before a write and only opening the chat
+/// again clears it, and its rows are its own messages all the same.
+pub(crate) fn rows_through(conn: &Connection, name: &StorageName) -> rusqlite::Result<i64> {
+    if name.switched {
+        clean_through(conn, name)
+    } else {
+        Ok(i64::MAX)
+    }
+}
+
 /// [`rows_through`] for a reader that knows only the stored id. Some of them
 /// also read stores that were never upgraded.
 pub(crate) fn rows_through_id(conn: &Connection, id: &StorageId) -> rusqlite::Result<i64> {
-    let current = if store_has_names(conn)? {
-        chat_stored_at(conn, id)?
-    } else {
-        None
+    if !store_has_names(conn)? {
+        return Ok(i64::MAX);
+    }
+    let Some((harness, chat)) = chat_stored_at(conn, id)? else {
+        return Ok(i64::MAX);
     };
-    let (harness, chat) = current.unwrap_or_else(|| (String::new(), id.0.clone()));
-    rows_through(
+    clean_through(
         conn,
         &StorageName {
             id: id.clone(),
             harness,
             chat,
+            switched: true,
         },
     )
 }
@@ -315,11 +339,12 @@ pub fn set(tx: &Connection, current: (&str, &str), storage: &StorageName) -> rus
 /// hide that chat's messages and delete them with this one's.
 ///
 /// No index leads from a harness to its rows, and this is asked under the
-/// write lock, so it looks at single rows: the indexing progress, one per id,
-/// and the first and last message and tag. Two chats that use one id share
-/// the progress and continue each other's numbers, so the second one has the
-/// first or the last message or tag. Rows of another harness that lie only in the middle are not seen
-/// here. A harness switch has looked at every row before, in its check
+/// write lock, so it looks at few rows: the indexing progress, one per id,
+/// and every message and tag at the first and at the last number. Two chats
+/// that use one id share the progress, and each either counts its messages
+/// from one or goes on after the other's, so one of these places shows both.
+/// Rows of another harness that lie only in the middle are not seen here. A
+/// harness switch has looked at every row before, in its check
 /// ([`rows_of_another_harness`]). `session_meta` is no evidence: the plugin
 /// can create a chat's row there without saying its harness.
 pub(crate) fn other_harness_at(
@@ -342,13 +367,15 @@ pub(crate) fn other_harness_at(
         ("tags", "tag_number"),
     ] {
         for order in ["ASC", "DESC"] {
-            let owner: Option<String> = conn
+            let other: bool = conn
                 .prepare_cached(&format!(
-                    "SELECT harness FROM {table} WHERE session_id = ?1 ORDER BY {number} {order} LIMIT 1"
+                    "SELECT EXISTS(SELECT 1 FROM {table} WHERE session_id = ?1 AND harness <> ?2
+                        AND {number} = (SELECT {number} FROM {table}
+                             WHERE session_id = ?1 AND {number} IS NOT NULL
+                             ORDER BY {number} {order} LIMIT 1))"
                 ))?
-                .query_row([storage.id()], |row| row.get(0))
-                .optional()?;
-            if owner.is_some_and(|owner| owner != storage.harness()) {
+                .query_row(params![storage.id(), storage.harness()], |row| row.get(0))?;
+            if other {
                 return Ok(true);
             }
         }

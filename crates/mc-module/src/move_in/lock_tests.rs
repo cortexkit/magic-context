@@ -488,9 +488,6 @@ fn fts_metadata_fast_path_and_public_fallback_preserve_search_and_integrity() {
             let other_before = crate::search::messages::app_page(conn,&crate::storage_name::StorageId::own("other-1"),"parser",0,500);
             renumber(conn,"opencode","moving",&numbering).unwrap();
             conn.execute("INSERT INTO message_history_fts(message_history_fts) VALUES('integrity-check')",[]).unwrap();
-            // The fixture's index is marked out of date from its first
-            // message on, which hides every row from a search.
-            conn.execute("UPDATE message_history_index SET dirty_floor_ordinal=0",[]).unwrap();
             let hits = crate::search::messages::app_page(conn,&crate::storage_name::StorageId::own("moving"),"parser",0,100);
             assert_eq!(hits.len(),65);
             for hit in hits {

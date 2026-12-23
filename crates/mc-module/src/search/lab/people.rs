@@ -65,8 +65,8 @@ impl PersonSnapshot {
                 )
                 .optional()
                 .map_err(show)?;
-            // The search over this projection leaves out the rows from the
-            // dirty mark on, as it does in the store.
+            // The search over this projection leaves out the rows of a
+            // switched chat from the dirty mark on, as it does in the store.
             let (watermark, dirty) = progress.unwrap_or_default();
             tx.execute(
                 "INSERT INTO message_history_index VALUES (?1, ?2, ?3)",
