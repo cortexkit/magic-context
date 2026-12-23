@@ -815,6 +815,7 @@ const TEMPLATE_DATA = [
 "v2 refusal: interrupting the turn before the provider request arm=image-budget-fit-estimate cause=\x01",
 "ck-mc: agent-data operation returned a refusal the contract does not allow; answering unavailable",
 "ck-mc: dreamer.tasks.keeper.projects is not a list of project ids; the keeper runs for no project",
+"ck-mc: harness switch: no view shows the wrap-up's summaries; the switch goes on with the old cut",
 "ck-mc: retire: reading the store failed before a decision; the chats are decided at a later check",
 "ck-mc: session: context.head view has an unrecognized section; serving its remaining text unsplit",
 "historian deferred: exact ordinals not ready (bounded read refused); a later pass starts it again",
