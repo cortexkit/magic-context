@@ -87,10 +87,20 @@ switch (mode) {
         patchBoth();
         hang();
         break;
+    case "write-after-term":
+        process.on("SIGTERM", async () => {
+            await sleep(300);
+            patchBoth();
+            process.exit(0);
+        });
+        appendFileSync(process.env.MC_STANDIN_RECORD!, '["ready"]\n');
+        hang();
+        break;
     case "late-grandchild":
         // The npm package starts the real program as a child of a small script.
         spawn(process.execPath, [import.meta.path, ...args], {
             stdio: "ignore",
+            windowsHide: true,
             env: { ...process.env, MC_STANDIN_MODE: "work-late" },
         });
         hang();

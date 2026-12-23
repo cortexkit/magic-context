@@ -77,9 +77,8 @@ function showToast(client: unknown, toast: Toast): void {
             tui?: { showToast?: (input: { body: Toast }) => unknown };
         } | null
     )?.tui;
-    if (typeof tui?.showToast !== "function") return;
     try {
-        Promise.resolve(tui.showToast({ body: toast })).catch(() => {});
+        Promise.resolve(tui?.showToast?.({ body: toast })).catch(() => {});
     } catch {
         // A toast is a courtesy; the check goes on without it.
     }

@@ -258,10 +258,16 @@ describe("entries that may not be changed", () => {
     });
 
     test("a person's exact version gets no message without a newer one", async () => {
-        useRegistry({ latest: "0.49.0" });
-        entries(`${NAME}@0.49.1`);
-        await check();
-        expect(toasts).toEqual([startToast]);
+        // Older than the pin, and newer than the pin but older than the running version.
+        for (const latest of ["0.0.1", "0.0.3"]) {
+            useRegistry({ latest });
+            entries(`${NAME}@0.0.2`);
+            writeState({});
+            toasts = [];
+            await check();
+            expect(registry.requests).toHaveLength(1);
+            expect(toasts).toEqual([startToast]);
+        }
     });
 
     test.each([
@@ -435,8 +441,10 @@ describe("when a check runs", () => {
         useRegistry(() => new Promise<Response>(() => {}) as unknown as Response);
         const done = check(controller.signal);
         await waitFor(() => registry.requests.length === 1);
+        const start = Date.now();
         controller.abort();
         await done;
+        expect(Date.now() - start).toBeLessThan(3000);
         expectUnchanged(NAME, NAME);
         expect(toasts).toEqual([startToast]);
     });

@@ -232,19 +232,20 @@ describe.skipIf(process.platform === "win32")("a whole run of the plugin", () =>
                 {
                     withOpenCode: false,
                     prepare(sandbox) {
-                        bothGlobal(sandbox);
+                        sandbox.settings(globalServer(sandbox), ["other", NAME]);
                         chmodSync(globalServer(sandbox), 0o600);
-                        const real = sandbox.settings(join(sandbox.home, "dotfiles", "tui.jsonc"), [
+                        const real = sandbox.settings(join(sandbox.home, "dotfiles", "tui.json"), [
                             NAME,
                         ]);
                         chmodSync(real, 0o640);
-                        symlinkSync(real, join(sandbox.globalDir, "tui.jsonc"));
+                        symlinkSync(real, globalTui(sandbox));
                     },
                 },
-                async ({ sandbox, shows }) => {
+                async ({ sandbox, shows, log }) => {
                     await shows(successTitle);
-                    const link = join(sandbox.globalDir, "tui.jsonc");
-                    const real = join(sandbox.home, "dotfiles", "tui.jsonc");
+                    expect(log()).toContain("opencode could not be started");
+                    const link = globalTui(sandbox);
+                    const real = join(sandbox.home, "dotfiles", "tui.json");
                     expect(lstatSync(link).isSymbolicLink()).toBe(true);
                     expect(plugins(real)).toEqual([`${NAME}@${NEWER}`]);
                     expect(statSync(real).mode & 0o777).toBe(0o640);

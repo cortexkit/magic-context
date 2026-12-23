@@ -245,8 +245,11 @@ describe.skipIf(!posix)("the host's own command", () => {
         expect(readdirSync(sandbox.globalDir).sort()).toEqual(["opencode.jsonc", "tui.jsonc"]);
     });
 
-    test("is not used when a .json file lies beside a deciding .jsonc file", async () => {
-        const [weakServer, tui] = globalFiles(["other"]);
+    test.each([
+        ["other"],
+        [`${NAME}@0.1.0`],
+    ])("is not used when a .json file with %s lies beside a deciding .jsonc file", async (weakEntry) => {
+        const [weakServer, tui] = globalFiles([weakEntry]);
         const server = sandbox.settings(join(sandbox.globalDir, "opencode.jsonc"), [NAME]);
         const before = read(weakServer);
         expect(await update()).toEqual({ ok: true });
@@ -324,6 +327,24 @@ describe.skipIf(!posix)("the host's own command", () => {
         expect((await result).ok).toBe(false);
         expect(read(server) + read(tui)).not.toContain(NEWER);
     }, 20_000);
+
+    test("what the command still writes while it ends is taken back too", async () => {
+        process.env.MC_STANDIN_MODE = "write-after-term";
+        const [server, tui] = globalFiles();
+        const controller = new AbortController();
+        const result = update({ signal: controller.signal });
+        await waitFor(() => sandbox.commandRuns().length === 2);
+        controller.abort();
+        expect((await result).ok).toBe(false);
+        await Bun.sleep(700);
+        expect(read(server) + read(tui)).not.toContain(NEWER);
+    }, 20_000);
+
+    test("is not started when one file cannot be changed safely", async () => {
+        globalFiles([NAME], `{"plugin": ["${NAME.replace("@", "\\u0040")}"]}`);
+        expect((await update()).ok).toBe(false);
+        expect(sandbox.commandRuns()).toEqual([]);
+    });
 
     test("a user's edits during a failing command stay", async () => {
         process.env.MC_STANDIN_MODE = "work-then-fail";

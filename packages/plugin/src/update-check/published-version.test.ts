@@ -139,8 +139,10 @@ describe("asking the registry", () => {
         const controller = new AbortController();
         const answer = fetchPublishedVersion("latest", { signal: controller.signal });
         await waitFor(() => requests.length === 1);
+        const start = Date.now();
         controller.abort();
         expect(await answer).toBeNull();
+        expect(Date.now() - start).toBeLessThan(3000);
     });
 
     test("nothing is asked after a cancel", async () => {
