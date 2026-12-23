@@ -16,12 +16,17 @@ pub(crate) mod lab;
 pub mod messages;
 pub mod rerank;
 pub mod sources;
+pub(crate) mod stop;
 pub mod text;
 
+#[cfg(test)]
+pub(crate) mod held_rows;
 #[cfg(test)]
 mod hint_tests;
 #[cfg(test)]
 mod memory_level_tests;
+#[cfg(test)]
+mod stop_tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -883,7 +888,9 @@ fn probes_detail(count: usize) -> &'static str {
 /// Every lane the request asks for, scored, ranked and cut to the request's
 /// limit. An explicit search also uses literal probes and a relaxed query
 /// for messages, and counts live matches for the reply; an automatic one
-/// does neither. Each lane that runs stamps its end in `stamps`.
+/// does neither. Each lane that runs stamps its end in `stamps`. Once `cut`
+/// says that the search was cut short, no further lane starts and the lanes
+/// read so far are dropped with an error.
 #[allow(clippy::too_many_arguments)]
 fn collect(
     conn: &Connection,
@@ -894,7 +901,17 @@ fn collect(
     diagnostics: &mut Diagnostics,
     mut lanes: Option<&mut rerank::Lanes>,
     stamps: &mut crate::tool_timing::Stamps,
+    cut: &dyn Fn() -> bool,
 ) -> Result<Vec<Hit>, String> {
+    // A lane skips a read that fails, an interrupted one too, so the end of
+    // a lane doesn't tell whether it is complete.
+    let go_on = || {
+        if cut() {
+            Err("Error: the search was cut short.".to_owned())
+        } else {
+            Ok(())
+        }
+    };
     let (query, dates) = (request.query, request.dates);
     let active = |source: &str| request.active(source);
     let project = scope.project;
@@ -906,6 +923,7 @@ fn collect(
     } else {
         BTreeSet::new()
     };
+    go_on()?;
     let limit = request.tool_limit.clamp(1, MAX_LIMIT);
     let tier = (limit * 3).max(DEFAULT_LIMIT);
     let probes = if explicit {
@@ -950,6 +968,7 @@ fn collect(
             lanes.memory_vector = halves.meaning.into_iter().map(Hit::Memory).collect();
         }
         stamps.mark("memory");
+        go_on()?;
     }
     if let Some(project) = project.filter(|_| active("primer") && scope.memory_enabled) {
         let mut halves = lanes.is_some().then(sources::Halves::default);
@@ -985,6 +1004,7 @@ fn collect(
             "message_reach",
             reach_detail(&reach, coverage.scans() > scans),
         );
+        go_on()?;
         if explicit {
             diagnostics.live_message_matches = name.as_ref().map_or(0, |name| {
                 messages::count_live_matches(
@@ -1016,6 +1036,7 @@ fn collect(
             .unwrap_or_default()
             .into_iter();
         stamps.mark_detail("message_fts", probes_detail(probes.len()));
+        go_on()?;
         let found = depths.next().unwrap_or_default();
         let deeper = depths.next().unwrap_or_default();
         let chunks = match (scope.semantic, project) {
@@ -1048,6 +1069,7 @@ fn collect(
                 .map(Hit::Chunk)
                 .collect();
         }
+        go_on()?;
         hits.extend(fuse_history(found, chunks, tier));
     }
     if let Some(project) = project.filter(|_| active("git_commit") && scope.git_commits_enabled) {
@@ -1174,6 +1196,7 @@ pub fn prepare_stamped(
         &mut diagnostics,
         lanes.as_mut(),
         stamps,
+        &|| false,
     )?;
     let mut candidates: Vec<Hit> = match (&lanes, pool) {
         (Some(lanes), Some(size)) => rerank::fuse(lanes).into_iter().take(size).collect(),
@@ -1278,6 +1301,20 @@ pub fn auto_hits(
     scope: &Scope,
     prompt: &str,
 ) -> Vec<(Hit, f64)> {
+    auto_hits_until(conn, coverage, scope, prompt, &|| false).unwrap_or_default()
+}
+
+/// [`auto_hits`] for a hint whose search can be cut short: once `cut` says
+/// so, no further lane starts and the answer is an error. `cut` can also
+/// become true in the last lane; the caller then has to drop the answer, as
+/// [`crate::context_db::ContextDb::with_search_reader_until`] does.
+pub(crate) fn auto_hits_until(
+    conn: &Connection,
+    coverage: &mut messages::Coverage,
+    scope: &Scope,
+    prompt: &str,
+    cut: &dyn Fn() -> bool,
+) -> Result<Vec<(Hit, f64)>, String> {
     let request = Request {
         query: prompt,
         dates: None,
@@ -1290,7 +1327,7 @@ pub fn auto_hits(
         ),
     };
     let mut diagnostics = Diagnostics::default();
-    collect(
+    let hits = collect(
         conn,
         coverage,
         scope,
@@ -1299,14 +1336,15 @@ pub fn auto_hits(
         &mut diagnostics,
         None,
         &mut crate::tool_timing::Stamps::default(),
-    )
-    .unwrap_or_default()
-    .into_iter()
-    .map(|hit| {
-        let relevance = hint_relevance(&hit, prompt);
-        (hit, relevance)
-    })
-    .collect()
+        cut,
+    )?;
+    Ok(hits
+        .into_iter()
+        .map(|hit| {
+            let relevance = hint_relevance(&hit, prompt);
+            (hit, relevance)
+        })
+        .collect())
 }
 
 fn hint_relevance(hit: &Hit, prompt: &str) -> f64 {

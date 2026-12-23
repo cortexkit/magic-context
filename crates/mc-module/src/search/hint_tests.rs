@@ -220,3 +220,153 @@ fn memory_hint_scores_use_full_text_but_search_output_keeps_the_preview() {
         );
     }
 }
+
+mod cut_short {
+    //! A search that is cut short starts no further lane.
+
+    use std::cell::{Cell, RefCell};
+
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use rusqlite::{params, Connection};
+
+    use super::super::*;
+
+    const QUERY: &str = "historian cache wiring";
+
+    thread_local! {
+        static STATEMENTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        /// The search is cut short by the first statement holding this text.
+        static CUT_BY: Cell<Option<&'static str>> = const { Cell::new(None) };
+    }
+
+    fn record(event: TraceEvent<'_>) {
+        if let TraceEvent::Stmt(_, sql) = event {
+            STATEMENTS.with_borrow_mut(|statements| statements.push(sql.to_owned()));
+        }
+    }
+
+    fn ran(text: &str) -> usize {
+        STATEMENTS.with_borrow(|statements| {
+            statements
+                .iter()
+                .filter(|statement| statement.contains(text))
+                .count()
+        })
+    }
+
+    /// One matching row for each lane a hint reads.
+    fn store() -> Connection {
+        let mut conn = crate::context_db::ContextDb::fresh_in_memory();
+        let vector = crate::embedding::encode(&[1.0, 0.0]);
+        let entry = cortexkit_role_compaction::read::Entry::new(
+            1,
+            "m1",
+            cortexkit_role_compaction::read::Role::User,
+            0,
+            vec![cortexkit_role_compaction::part::Part::new(
+                "p1",
+                cortexkit_role_compaction::part::PartBody::Text { text: QUERY.into() },
+            )],
+        );
+        messages::index(&mut conn, "mock", "s", &[entry]).unwrap();
+        for (sql, values) in [
+            (
+                "INSERT INTO memories (id, level, owner_id, category, origin_category, content,
+                    normalized_hash, first_seen_at, created_at, updated_at, last_seen_at)
+                 VALUES (1, 'project', 'p', 'swe:project-rules', 'WORKFLOW_RULES', ?1, 'h', 0, 0, 0, 0)",
+                params![QUERY],
+            ),
+            ("INSERT INTO memory_embeddings VALUES (1, ?1, 'test')", params![vector]),
+            (
+                "INSERT INTO compartments (id, session_id, harness, sequence, start_message,
+                    end_message, title, content, created_at)
+                 VALUES (1, 's', 'mock', 1, 1, 2, ?1, 'text', 1)",
+                params![QUERY],
+            ),
+            (
+                "INSERT INTO compartment_chunk_embeddings (compartment_id, session_id, project_path,
+                    harness, start_ordinal, end_ordinal, chunk_hash, model_id, dims, vector, created_at)
+                 VALUES (1, 's', 'p', 'mock', 1, 2, 'hash', 'test', 2, ?1, 1)",
+                params![vector],
+            ),
+            (
+                "INSERT INTO git_commits (sha, project_path, short_sha, message, author,
+                    committed_at, indexed_at)
+                 VALUES ('abc', 'p', 'abc', ?1, 'a', 1, 1)",
+                params![QUERY],
+            ),
+        ] {
+            conn.execute(sql, values).unwrap();
+        }
+        conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(record))
+            .unwrap();
+        conn
+    }
+
+    fn search(conn: &Connection, cut_by: Option<&'static str>) -> Result<usize, String> {
+        STATEMENTS.with_borrow_mut(Vec::clear);
+        CUT_BY.set(cut_by);
+        let scope = Scope {
+            harness: "mock",
+            session: "s",
+            project: Some("p"),
+            workspace: None,
+            agent: None,
+            memory_reader: Default::default(),
+            cutoff: i64::MAX,
+            visible_messages: None,
+            seen: &BTreeMap::new(),
+            memory_enabled: true,
+            git_commits_enabled: true,
+            git_repository: Some(true),
+            semantic: Some(sources::Semantic {
+                vector: &[1.0, 0.0],
+                model_id: "test",
+                chunk_model_id: "test",
+            }),
+        };
+        auto_hits_until(
+            conn,
+            &mut messages::Coverage::default(),
+            &scope,
+            QUERY,
+            &|| CUT_BY.get().is_some_and(|text| ran(text) > 0),
+        )
+        .map(|hits| hits.len())
+    }
+
+    #[test]
+    fn a_hint_starts_no_lane_after_it_is_cut_short() {
+        const MEMORIES: &str = "m.origin_category, m.content";
+        const MEMORY_VECTORS: &str = "FROM memory_embeddings";
+        const MESSAGE_REACH: &str = "EXISTS(SELECT 1 FROM message_fts_rowid_map WHERE session_id";
+        const MESSAGE_WORDS: &str = "ORDER BY bm25(message_history_fts)";
+        const CHUNKS: &str = "FROM compartment_chunk_embeddings";
+        const COMMITS: &str = "ORDER BY bm25(git_commits_fts)";
+        let conn = store();
+        assert_eq!(search(&conn, None), Ok(3), "a memory, a summary, a commit");
+        // The visible memories are listed first, then the memory lane lists
+        // all of them again.
+        assert_eq!(ran(MEMORIES), 2);
+        for text in [
+            MEMORY_VECTORS,
+            MESSAGE_REACH,
+            MESSAGE_WORDS,
+            CHUNKS,
+            COMMITS,
+        ] {
+            assert_eq!(ran(text), 1, "{text}");
+        }
+        search(&conn, Some(MEMORIES)).unwrap_err();
+        assert_eq!(ran(MEMORIES), 1, "the memory lane started");
+        for (cut_by, next) in [
+            (MEMORY_VECTORS, MESSAGE_REACH),
+            (MESSAGE_REACH, MESSAGE_WORDS),
+            (MESSAGE_WORDS, CHUNKS),
+            (CHUNKS, COMMITS),
+        ] {
+            search(&conn, Some(cut_by)).unwrap_err();
+            assert_eq!((ran(cut_by), ran(next)), (1, 0), "cut by {cut_by}");
+        }
+    }
+}

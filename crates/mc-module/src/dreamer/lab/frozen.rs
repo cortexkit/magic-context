@@ -614,21 +614,11 @@ pub(crate) fn search_until<T>(
     timed_out: &str,
     work: impl FnOnce(&Connection) -> Result<T, String>,
 ) -> Result<T, String> {
-    if Instant::now() >= deadline {
-        return Err(timed_out.into());
-    }
-    conn.progress_handler(1000, Some(move || Instant::now() >= deadline))
-        .map_err(|error| error.to_string())?;
-    let answer = work(conn);
-    conn.progress_handler(0, None::<fn() -> bool>)
-        .map_err(|error| error.to_string())?;
     // Some of the memory and history searches skip a failing database read.
     // A deadline is a tool error even if the interrupted search returned no hits.
-    if Instant::now() >= deadline {
-        Err(timed_out.into())
-    } else {
-        answer
-    }
+    crate::context_db::interrupt_when(conn, move || Instant::now() >= deadline, work)
+        .map_err(|error| error.to_string())?
+        .unwrap_or_else(|| Err(timed_out.into()))
 }
 
 #[cfg(test)]

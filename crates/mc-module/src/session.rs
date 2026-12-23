@@ -966,18 +966,19 @@ impl QuietCarry {
         self.0.config_project_id()
     }
 
-    /// [`Session::pre_user`] on the freed session, which answers it as the
+    /// [`Session::pre_user_unless`] on the freed session, which answers it as the
     /// resumed one would, so a person's message need not wait for a resume.
     /// Its memory search stops at the newest summary or, before the first,
     /// hides what the transcript and the view show
     /// ([`Session::search_scope`]): all kept.
-    pub(crate) async fn pre_user(
+    pub(crate) async fn pre_user_unless(
         &self,
         settings: &Settings,
         text: &str,
         now_ms: u64,
+        gone: impl std::future::Future<Output = ()>,
     ) -> crate::pre_user::Addition {
-        self.0.pre_user(settings, text, now_ms).await
+        self.0.pre_user_unless(settings, text, now_ms, gone).await
     }
 
     /// [`Session::follow_workspace`] on the freed session, which keeps its

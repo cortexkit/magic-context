@@ -1274,24 +1274,25 @@ fn search_chunks_scoped(
     if limit == 0 {
         return Vec::new();
     }
-    type Row = (
-        i64,
-        String,
-        i64,
-        i64,
-        Option<i64>,
-        Option<i64>,
-        ChunkBlob,
-        (i64, i64),
-        Option<String>,
-    );
+    type Row = (i64, String, i64, i64, ChunkBlob, (i64, i64), Option<String>);
     let read = || -> rusqlite::Result<BTreeMap<i64, ChunkHit>> {
+        // A time from a row the indexer has marked out of date can belong to
+        // another message, so a dated search ends before the first such row.
+        let through = match session.stored.filter(|_| dates.is_some()) {
+            Some(stored) => crate::storage_name::rows_through_id(conn, stored)?,
+            None => i64::MAX,
+        };
         // The unary `+` keeps SQLite on the index by session. Without it, it
         // takes the one by project and model and walks the vectors of every
         // chat of the project, once for each chat a project-wide search reads.
+        //
+        // SQLite reads a row's vector when it returns the row, so the cutoff
+        // and the dates are conditions of the query: a chunk they leave out
+        // costs no vector. Nothing stored after `vector` is selected, since
+        // SQLite would walk all of the vector's pages to reach it.
         let mut statement = conn.prepare_cached(
             "SELECT e.compartment_id, c.title, c.start_message, c.end_message,
-                    start_map.message_time_ms, end_map.message_time_ms, e.vector, e.start_ordinal, e.end_ordinal,
+                    e.vector, e.start_ordinal, e.end_ordinal,
                     CASE WHEN c.start_message=0 AND c.end_message=0
                                AND COALESCE(c.start_message_id,'')='' AND COALESCE(c.end_message_id,'')=''
                          THEN COALESCE(NULLIF(trim(c.p1),''),c.content) END
@@ -1305,6 +1306,8 @@ fn search_chunks_scoped(
                  AND (?4 = 0 OR (e.session_id = c.session_id AND e.harness = c.harness AND EXISTS (
                        SELECT 1 FROM session_projects p WHERE p.session_id = c.session_id
                          AND p.harness = c.harness AND p.project_path = ?2)))
+                 AND c.end_message <= ?6
+                 AND (?7 IS NULL OR (start_map.message_time_ms <= ?8 AND end_map.message_time_ms >= ?7))
               ORDER BY e.id ASC",
         )?;
         let rows = statement.query_map(
@@ -1313,7 +1316,10 @@ fn search_chunks_scoped(
                 project,
                 semantic.chunk_model_id,
                 session.check_harness,
-                session.stored
+                session.stored,
+                cutoff.min(through),
+                dates.map(|dates| dates.from),
+                dates.map(|dates| dates.to)
             ],
             |row| -> rusqlite::Result<Row> {
                 Ok((
@@ -1322,34 +1328,16 @@ fn search_chunks_scoped(
                     row.get(2)?,
                     row.get(3)?,
                     row.get(4)?,
-                    row.get(5)?,
-                    row.get(6)?,
-                    (row.get(7)?, row.get(8)?),
-                    row.get(9)?,
+                    (row.get(5)?, row.get(6)?),
+                    row.get(7)?,
                 ))
             },
         )?;
-        // A time from a row the indexer has marked out of date can belong to
-        // another message.
-        let through = match session.stored.filter(|_| dates.is_some()) {
-            Some(stored) => crate::storage_name::rows_through_id(conn, stored)?,
-            None => i64::MAX,
-        };
         // A session's vector blobs can total hundreds of megabytes. Score each
         // row as SQLite reads it and keep only the best hit for each summary.
         let mut best: BTreeMap<i64, ChunkHit> = BTreeMap::new();
         for row in rows {
-            let (id, title, start, end, start_time, end_time, blob, window, snippet) = row?;
-            if end > cutoff {
-                continue;
-            }
-            if let Some(dates) = dates {
-                match (start_time, end_time) {
-                    (Some(start_time), Some(end_time))
-                        if end <= through && start_time <= dates.to && end_time >= dates.from => {}
-                    _ => continue,
-                }
-            }
+            let (id, title, start, end, blob, window, snippet) = row?;
             let Some(vector) = embedding::decode(blob.as_ref()) else {
                 continue;
             };

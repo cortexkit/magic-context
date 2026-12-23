@@ -335,8 +335,262 @@ fn chunk_search_discards_hits_when_a_later_row_cannot_be_read() {
         [],
     )
     .unwrap();
-    // The bad column type is a read error, even on a row beyond the cutoff.
+    // The last summary is past the cutoff, so its bad vector is not read.
+    assert_eq!(search()[0].compartment_id, 1);
+    // A bad vector up to the cutoff is a read error.
+    conn.execute(
+        "UPDATE compartment_chunk_embeddings SET vector = 'not a blob'
+          WHERE id = (SELECT max(id) FROM compartment_chunk_embeddings WHERE compartment_id = 1)",
+        [],
+    )
+    .unwrap();
     assert!(search().is_empty());
+}
+
+/// The chunks a cutoff or a date range leaves out cost no vector: none is
+/// copied out of SQLite, and SQLite reads none from the file.
+#[test]
+fn chunk_search_reads_only_the_vectors_it_scores() {
+    const SUMMARIES: i64 = 100;
+    // A vector fills four pages of its own, so the pages read show whether
+    // SQLite loaded it.
+    let query = vec![1.0; 4_096];
+    let vector_bytes = 4 * query.len() as u64;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("context.db");
+    seed_chunks(
+        &mut Connection::open(&path).unwrap(),
+        SUMMARIES,
+        CHUNKS,
+        &query,
+        false,
+    );
+    let stride = CHUNKS + 1;
+    let search = |cutoff: i64, dates: Option<DateRange>| {
+        // A new connection has no page in its cache.
+        let conn =
+            Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        COUNTS.set(Some(BlobCounts::default()));
+        let before = bytes_read();
+        search_chunks(
+            &conn,
+            SESSION,
+            Some(&StorageId::own(SESSION)),
+            PROJECT,
+            10,
+            cutoff,
+            dates,
+            semantic(&query),
+        );
+        let read = before.zip(bytes_read()).map(|(before, now)| now - before);
+        (COUNTS.take().unwrap().read, read)
+    };
+    let through = |summaries: i64| summaries * stride + CHUNKS;
+    let days = |first: i64, last: i64| {
+        Some(DateRange {
+            from: through(first) * 1_000,
+            to: last * stride * 1_000,
+        })
+    };
+    for (cutoff, dates, summaries) in [
+        (i64::MAX, None, SUMMARIES),
+        (through(10), None, 10),
+        (through(SUMMARIES), days(41, 50), 10),
+        (through(45), days(41, 50), 5),
+        (0, None, 0),
+    ] {
+        let (vectors, read) = search(cutoff, dates);
+        assert_eq!(vectors, summaries * CHUNKS, "{cutoff} {dates:?}");
+        let Some(read) = read else { continue };
+        let scored = vectors as u64 * vector_bytes;
+        // The rest are the index and the rows without their vectors. All
+        // vectors together are 11 MB.
+        assert!(
+            (scored..scored + 1_500_000).contains(&read),
+            "{cutoff} {dates:?}: read {read} bytes for {scored} bytes of scored vectors"
+        );
+    }
+}
+
+/// The bytes this thread has read, on Linux; no other system counts them.
+fn bytes_read() -> Option<u64> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let io = std::fs::read_to_string("/proc/thread-self/io").unwrap();
+    let read = io.lines().find_map(|line| line.strip_prefix("rchar: "));
+    Some(read.expect("rchar").trim().parse().unwrap())
+}
+
+/// A store with several projects, models, chats and harnesses, summaries
+/// that overlap, messages without a time, and summaries without messages:
+/// every cutoff and date range gives the hits, order and scores that
+/// filtering after the read gave.
+#[test]
+fn chunk_search_matches_the_reference_on_a_mixed_store() {
+    const PROJECTS: [&str; 3] = ["mixed-a", "mixed-b", "mixed-c"];
+    const MODELS: [&str; 2] = [MODEL, "other-model"];
+    const CHATS: [(&str, &str); 3] = [("one", "broca"), ("two", "broca"), ("three", "mock")];
+    const DAY: i64 = 86_400_000;
+    const START: i64 = 1_790_812_800_000;
+    let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+    let mut below = |limit: i64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % limit as u64) as i64
+    };
+    let mut conn = crate::context_db::ContextDb::fresh_in_memory();
+    let tx = conn.transaction().unwrap();
+    for (chat, harness) in CHATS {
+        for project in &PROJECTS[..2] {
+            tx.execute(
+                "INSERT OR IGNORE INTO session_projects (session_id, harness, project_path, updated_at)
+                 VALUES (?1, ?2, ?3, 1)",
+                params![chat, harness, project],
+            )
+            .unwrap();
+        }
+        for ordinal in 1..=600 {
+            if below(10) > 0 {
+                tx.execute(
+                    "INSERT INTO message_fts_rowid_map (session_id, message_ordinal, fts_rowid, message_time_ms)
+                     VALUES (?1, ?2, (SELECT 1 + count(*) FROM message_fts_rowid_map), ?3)",
+                    params![chat, ordinal, START + ordinal * DAY / 20 + below(DAY)],
+                )
+                .unwrap();
+            }
+        }
+        for sequence in 0..150 {
+            let (start, end) = if below(20) == 0 {
+                (0, 0)
+            } else {
+                let start = 1 + below(590);
+                (start, start + below(10))
+            };
+            tx.execute(
+                "INSERT INTO compartments (session_id, harness, sequence, start_message, end_message,
+                    title, content, p1, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'the summary', nullif(?7, ''), ?8)",
+                params![
+                    chat,
+                    harness,
+                    sequence,
+                    start,
+                    end,
+                    format!("{chat} {sequence}"),
+                    if sequence % 2 == 0 { "its first tier" } else { "" },
+                    START + sequence
+                ],
+            )
+            .unwrap();
+            let summary = tx.last_insert_rowid();
+            for model in MODELS {
+                let project = PROJECTS[below(3) as usize];
+                let harness = if below(10) == 0 { "elsewhere" } else { harness };
+                for window in 0..1 + below(5) {
+                    // Few distinct values, so that scores tie.
+                    let vector: Vec<f32> =
+                        (0..QUERY.len()).map(|_| below(3) as f32 - 0.5).collect();
+                    tx.execute(
+                        "INSERT INTO compartment_chunk_embeddings (compartment_id, session_id,
+                            project_path, harness, window_index, start_ordinal, end_ordinal,
+                            chunk_hash, model_id, dims, vector, created_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'hash', ?8, ?9, ?10, ?11)",
+                        params![
+                            summary,
+                            chat,
+                            project,
+                            harness,
+                            window,
+                            start + window,
+                            end + window,
+                            model,
+                            QUERY.len() as i64,
+                            embedding::encode(&vector),
+                            START + window
+                        ],
+                    )
+                    .unwrap();
+                }
+            }
+        }
+    }
+    tx.commit().unwrap();
+    let mut compared = 0;
+    for (chat, _) in CHATS {
+        let stored = StorageId::own(chat);
+        for project in PROJECTS {
+            for model in MODELS {
+                let semantic = Semantic {
+                    chunk_model_id: model,
+                    ..semantic(&QUERY)
+                };
+                for round in 0..40 {
+                    let cutoff = [i64::MAX, 0, 1 + below(600)][(round % 3) as usize];
+                    let limit = [1, 10, 1_000][(round / 3 % 3) as usize];
+                    let dates = (round % 2 == 0).then(|| {
+                        let from = START + below(30) * DAY;
+                        DateRange {
+                            from,
+                            to: from + below(10) * DAY,
+                        }
+                    });
+                    let scope = |check_harness| ChunkSession {
+                        id: chat,
+                        stored: Some(&stored),
+                        check_harness,
+                        tie: None,
+                    };
+                    let expected = search_chunks_collecting_reference(
+                        &conn,
+                        scope(false),
+                        project,
+                        limit,
+                        cutoff,
+                        dates,
+                        semantic,
+                    );
+                    compared += expected.len();
+                    compare_hits(
+                        search_chunks(
+                            &conn,
+                            chat,
+                            Some(&stored),
+                            project,
+                            limit,
+                            cutoff,
+                            dates,
+                            semantic,
+                        ),
+                        expected,
+                    );
+                    compare_hits(
+                        search_chunks_in_project(
+                            &conn,
+                            chat,
+                            Some(&stored),
+                            project,
+                            limit,
+                            dates,
+                            semantic,
+                            None,
+                        ),
+                        search_chunks_collecting_reference(
+                            &conn,
+                            scope(true),
+                            project,
+                            limit,
+                            i64::MAX,
+                            dates,
+                            semantic,
+                        ),
+                    );
+                }
+            }
+        }
+    }
+    assert!(compared > 2_000, "only {compared} hits compared");
 }
 
 #[test]
@@ -411,11 +665,14 @@ fn search_chunks_collecting_reference(
         Option<i64>,
         Vec<u8>,
         (i64, i64),
+        Option<String>,
     );
     let read = || -> rusqlite::Result<Vec<Row>> {
         let mut statement = conn.prepare_cached(
             "SELECT e.compartment_id, c.title, c.start_message, c.end_message,
-                    start_map.message_time_ms, end_map.message_time_ms, e.vector, e.start_ordinal, e.end_ordinal
+                    start_map.message_time_ms, end_map.message_time_ms, e.vector, e.start_ordinal, e.end_ordinal,
+                    CASE WHEN c.start_message=0 AND c.end_message=0
+                         THEN COALESCE(NULLIF(trim(c.p1),''),c.content) END
                FROM compartment_chunk_embeddings e
                JOIN compartments c ON c.id = e.compartment_id
                LEFT JOIN message_fts_rowid_map start_map
@@ -445,13 +702,16 @@ fn search_chunks_collecting_reference(
                     row.get(5)?,
                     row.get(6)?,
                     (row.get(7)?, row.get(8)?),
+                    row.get(9)?,
                 ))
             },
         )?;
         rows.collect()
     };
     let mut best: BTreeMap<i64, ChunkHit> = BTreeMap::new();
-    for (id, title, start, end, start_time, end_time, blob, window) in read().unwrap_or_default() {
+    for (id, title, start, end, start_time, end_time, blob, window, snippet) in
+        read().unwrap_or_default()
+    {
         if end > cutoff {
             continue;
         }
@@ -480,7 +740,7 @@ fn search_chunks_collecting_reference(
                     window,
                     score,
                     match_type: "semantic",
-                    snippet: None,
+                    snippet,
                 },
             );
         }

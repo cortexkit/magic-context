@@ -3,6 +3,7 @@
 use super::*;
 use crate::config::ToolOptions;
 use crate::dreamer::tasks::keeper::{gate, lines::Lines, proposals};
+use crate::search::stop::Stop;
 
 impl Session {
     /// A `ctx_*` tool call.
@@ -579,6 +580,19 @@ impl Session {
         text: &str,
         now_ms: u64,
     ) -> crate::pre_user::Addition {
+        self.pre_user_unless(settings, text, now_ms, std::future::pending())
+            .await
+    }
+
+    /// [`Self::pre_user`] for a caller that can leave: when `gone` completes,
+    /// the search stops and the answer adds nothing.
+    pub(crate) async fn pre_user_unless(
+        &self,
+        settings: &Settings,
+        text: &str,
+        now_ms: u64,
+        gone: impl std::future::Future<Output = ()>,
+    ) -> crate::pre_user::Addition {
         let mut answer = crate::pre_user::Addition::default();
         if !crate::search::text::is_meaningful_user_text(text) {
             return answer;
@@ -595,13 +609,12 @@ impl Session {
         let Some(db) = &self.db else {
             return answer;
         };
-        // The separate SQLite reader is real in tests, but both deadline
-        // checks need to follow the fixture clock rather than its scheduling.
-        #[cfg(test)]
-        let started = tokio::time::Instant::now();
-        #[cfg(not(test))]
-        let started = std::time::Instant::now();
-        let deadline = std::time::Duration::from_millis(crate::pre_user::AUTO_SEARCH_TIMEOUT_MS);
+        let deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_millis(crate::pre_user::AUTO_SEARCH_TIMEOUT_MS);
+        // The reader runs on a thread of its own and outlives this future.
+        // However this call ends, dropping `_waiting` stops it.
+        let stop = Stop::at(deadline);
+        let _waiting = stop.waiting();
         let embed_budget = std::time::Duration::from_millis(200);
         let search = async {
             let embedded = match &settings.embedding {
@@ -617,28 +630,36 @@ impl Session {
             };
             let empty = std::collections::BTreeMap::new();
             let scope = crate::search::OwnedScope::of(&self.search_scope(settings, &empty));
-            let (db, prompt) = (db.clone(), prompt.clone());
+            let (db, prompt, stop) = (db.clone(), prompt.clone(), stop.clone());
             // SQLite and its connections are synchronous. Keep both off
             // the session worker so the deadline can expire during the read.
             tokio::task::spawn_blocking(move || {
-                db.with_search_reader(|conn, coverage| {
+                let due = move || stop.is_due();
+                db.with_search_reader_until(due.clone(), |conn, coverage| {
                     let scope = scope.scope(embedded.as_ref().map(semantic));
-                    crate::search::auto_hits(conn, coverage, &scope, &prompt)
+                    // An empty answer after an error is dropped if the
+                    // search was cut short.
+                    crate::search::auto_hits_until(conn, coverage, &scope, &prompt, &due)
+                        .unwrap_or_default()
                 })
             })
             .await
-            .unwrap_or_default()
+            .unwrap_or_else(|_| Some(Vec::new()))
         };
-        let Ok(hits) = tokio::time::timeout(deadline, search).await else {
+        let found = tokio::select! {
+            biased;
+            () = gone => return answer,
+            found = tokio::time::timeout_at(deadline, search) => found.ok().flatten(),
+        };
+        // The reader can notice the deadline before this side does, and a
+        // search can also end just after it. Both are too late, not empty.
+        let Some(hits) = found.filter(|_| !stop.is_due()) else {
             tracing::info!(
                 session = %self.key.session,
                 "ck-mc: session: memory search took too long; the message has no hint"
             );
             return answer;
         };
-        if started.elapsed() >= deadline {
-            return answer;
-        }
         answer.append =
             crate::search::build_hint(hits, auto.score_threshold, &prompt, now_ms as i64)
                 .map(|hint| format!("\n\n{hint}"));

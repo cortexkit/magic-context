@@ -3945,10 +3945,25 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             timing.log(&name, &held_key, &input, &jobs_run);
                         }
                     }
-                    Job::PreUser { text, now, reply } => {
+                    Job::PreUser {
+                        text,
+                        now,
+                        mut reply,
+                    } => {
+                        // Whoever asked may leave while the job is queued or
+                        // while it searches. Only the search ends then; the
+                        // rest of the job is done as for any other message.
                         let answer = match (&session, &carry) {
-                            (Some(session), _) => session.pre_user(settings, &text, now).await,
-                            (None, Some(carry)) => carry.pre_user(settings, &text, now).await,
+                            (Some(session), _) => {
+                                session
+                                    .pre_user_unless(settings, &text, now, reply.closed())
+                                    .await
+                            }
+                            (None, Some(carry)) => {
+                                carry
+                                    .pre_user_unless(settings, &text, now, reply.closed())
+                                    .await
+                            }
                             (None, None) => Addition::default(),
                         };
                         let _ = reply.send(answer);

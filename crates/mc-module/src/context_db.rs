@@ -368,6 +368,38 @@ fn begin_read(conn: &Connection) -> bool {
     current
 }
 
+/// How many steps of SQLite's virtual machine run between two looks at
+/// whether a read has to stop. Reading one row takes several.
+const STEPS_BETWEEN_STOP_CHECKS: std::ffi::c_int = 1_000;
+
+/// Run `work` on `conn` and interrupt its SQL as soon as `stop` says so.
+/// `stop` must stay true once it is true. `None` when it is true by the time
+/// `work` ends: `work` may have skipped a read that was interrupted, so what
+/// it returned can be incomplete, and a search cut short must not pass for
+/// one that found nothing. The connection has no handler left afterwards,
+/// not even when `work` panics, and serves its next user normally.
+pub(crate) fn interrupt_when<T>(
+    conn: &mut Connection,
+    stop: impl Fn() -> bool + Clone + Send + 'static,
+    work: impl FnOnce(&Connection) -> T,
+) -> rusqlite::Result<Option<T>> {
+    struct Interruptible<'a>(&'a mut Connection);
+    impl Drop for Interruptible<'_> {
+        fn drop(&mut self) {
+            let _ = self.0.progress_handler(0, None::<fn() -> bool>);
+        }
+    }
+
+    if stop() {
+        return Ok(None);
+    }
+    conn.progress_handler(STEPS_BETWEEN_STOP_CHECKS, Some(stop.clone()))?;
+    let conn = Interruptible(conn);
+    let answer = work(conn.0);
+    drop(conn);
+    Ok((!stop()).then_some(answer))
+}
+
 /// End a read transaction; `false` when one is still open.
 fn end_read(conn: &Connection) -> bool {
     if conn.execute_batch("COMMIT").is_err() {
@@ -953,8 +985,33 @@ impl ContextDb {
         &self,
         read: impl FnOnce(&Connection, &mut crate::search::messages::Coverage) -> T,
     ) -> T {
+        self.with_live_search_reader(|conn, coverage| read(conn, coverage))
+    }
+
+    /// [`Self::with_search_reader`] for a search that `stop` can end. Its SQL
+    /// is interrupted as soon as `stop` says so, and the connection is free
+    /// again. `None` when the search was cut short: that is not an empty
+    /// result.
+    pub(crate) fn with_search_reader_until<T>(
+        &self,
+        stop: impl Fn() -> bool + Clone + Send + 'static,
+        read: impl FnOnce(&Connection, &mut crate::search::messages::Coverage) -> T,
+    ) -> Option<T> {
+        self.with_live_search_reader(|conn, coverage| {
+            // Setting the handler fails only on a connection this process
+            // does not own, which the store never uses.
+            interrupt_when(conn, stop, |conn| read(conn, coverage))
+                .ok()
+                .flatten()
+        })
+    }
+
+    fn with_live_search_reader<T>(
+        &self,
+        read: impl FnOnce(&mut Connection, &mut crate::search::messages::Coverage) -> T,
+    ) -> T {
         if let Some(lease) = self.search_snapshot(None) {
-            return self.read_snapshot(lease, |conn, coverage| read(conn, coverage));
+            return self.read_snapshot(lease, read);
         }
         self.with_connection(|conn| {
             let began = conn.is_autocommit() && conn.execute_batch("BEGIN DEFERRED").is_ok();

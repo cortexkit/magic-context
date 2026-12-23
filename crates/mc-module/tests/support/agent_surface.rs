@@ -760,3 +760,6 @@ fn surface_memory_refuses_a_category_name_the_profile_no_longer_has() {
     drop(db);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[path = "hint_deadline.rs"]
+mod hint_deadline;
