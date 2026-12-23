@@ -289,6 +289,42 @@ async fn refused_request_followed_by_a_reading_lets_the_summary_wait_as_usual() 
     assert!(session.summary_unshown);
 }
 
+/// A notice without a reading, as after a request whose size the provider
+/// did not report, says nothing about whether a request went through.
+#[tokio::test]
+async fn refused_request_stays_open_on_a_notice_without_a_reading() {
+    let (mut session, client, settings) = chat("head", long_message());
+    let run = refuse(&mut session, &settings, Some(REFUSED)).1.unwrap();
+    let newest = client.entries.lock().unwrap().last().map(cursor);
+    let mut request = notice(&session, 1, newest);
+    request.conditions.last_prompt_tokens = None;
+    session.notice(&client, &settings, request).await;
+    assert_eq!(session.pressure().last_prompt_tokens, None);
+    let view = finish(&mut session, &client, &settings, &run).await;
+    assert!(cuts(
+        &view.expect("the refused chat still waits for its summary")
+    ));
+}
+
+/// The worker asks after every ride it takes from its queue, also after one
+/// whose deadline passed while it waited there, which is never judged. By
+/// then the refusal's summary can have ended.
+#[tokio::test]
+async fn refused_request_asks_for_one_summary_per_ride() {
+    let (mut session, client, settings) = chat("head", long_message());
+    let run = refuse(&mut session, &settings, Some(REFUSED)).1.unwrap();
+    finish(&mut session, &client, &settings, &run)
+        .await
+        .unwrap();
+    assert!(
+        session.refusal_summary(&settings).is_none(),
+        "a second summary started without a new ride"
+    );
+    // A new refusal could start one, so nothing else held it back.
+    let (_, run) = refuse(&mut session, &settings, Some(REFUSED + 1));
+    assert!(run.is_some());
+}
+
 #[tokio::test]
 async fn refused_request_is_forgotten_on_a_revert_and_on_setup() {
     let (mut session, client, settings) = chat("head", long_message());

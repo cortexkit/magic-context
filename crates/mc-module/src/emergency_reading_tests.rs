@@ -230,6 +230,19 @@ async fn emergency_reading_a_notice_keeps_results_when_the_fixed_part_is_over_th
     assert!(results_touched(dropped.as_ref()).contains("step-2"));
 }
 
+/// A view can bring a later request back to the size of an earlier one, so
+/// two replies carry the same number. The reading is the newer one's.
+#[tokio::test]
+async fn emergency_reading_belongs_to_the_newer_of_two_replies_of_one_size() {
+    let mut entries = vec![person(1, 2_000), step(2, 10_000, Some(90_000))];
+    entries.extend((3..=8).map(|ordinal| step(ordinal, 10_000, None)));
+    entries.push(step(9, 25_000, Some(90_000)));
+    // 72k stand before step 9, so 18k is fixed and the lane drops. Before
+    // step 2 stand only 2k: 88k would look fixed, and nothing would go.
+    let dropped = force_band_notice(entries).await;
+    assert!(results_touched(dropped.as_ref()).contains("step-2"));
+}
+
 #[test]
 fn emergency_reading_a_queued_drop_newer_than_the_reading_takes_nothing_off_it() {
     // Step 3 ended without a reading, so step 2's reading holds neither.
