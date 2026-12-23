@@ -18,6 +18,7 @@ import * as sqlite from "../../../shared/sqlite";
 import { openTestDatabase, openTestDb } from "../../../shared/test-db";
 import { cleanupTestTempDir, createTestTempDirFromPath } from "../../../shared/test-temp-dir";
 import { resetHostMediaForTests } from "../../fold/host-media";
+import { hostLeavesOutCutOffParts } from "../../fold/cut-off-rows";
 import { nativeFoldCache } from "../../fold/memory-cache";
 import { NativeFoldReplay } from "../../fold/native-replay";
 import { foldDigest } from "../../fold/owner";
@@ -30,6 +31,10 @@ import type { SessionContext, V2Context, V2Message } from "../types";
 
 export const prose =
     "Please review the implementation and verify the results carefully before we continue with the next deployment cache invalidation step. ";
+
+// Bound here so that a test replacing the function for the plugin does not also
+// change what the fixture's host sends.
+const hostLeavesOut = hostLeavesOutCutOffParts;
 
 type Row = {
     id: string;
@@ -50,6 +55,8 @@ type Row = {
     tool?: { name: string; input: Record<string, unknown>; output: string };
     /** The model's reasoning for this assistant row, stored before its text. */
     reasoning?: string;
+    /** Further fields of an assistant row's stored data (`content`, `error`, `finish`). */
+    stored?: Record<string, unknown>;
 };
 
 /**
@@ -358,6 +365,7 @@ async function createOc2ContextFixture(
                       reasoning: 0,
                       cache: { read: 0, write: 0 },
                   },
+                  ...row.stored,
               }
             : {
                   text: row.text,
@@ -385,7 +393,7 @@ async function createOc2ContextFixture(
         }
     };
     const render = (row: Row): V2Message[] =>
-        row.tool
+        row.tool || row.stored
             ? restoreRow(
                   {
                       id: row.id,
@@ -394,8 +402,10 @@ async function createOc2ContextFixture(
                       seq: row.seq,
                       data: storeData(row),
                   } as unknown as StoreRow,
-                  { providerID: provider, id: row.model ?? model },
-              )
+                  { providerID: provider, id: row.stored ? modelId : (row.model ?? model) },
+                  undefined,
+                  hostLeavesOut(hostContext.app?.version) ? "host" : "whole",
+              ).map(({ cutOff: _note, ...message }) => message as V2Message)
             : [
                   row.type === "system"
                       ? { role: "system", content: [{ type: "text", text: row.text }] }
@@ -535,6 +545,10 @@ async function createOc2ContextFixture(
         /** The host's own system prompt for later requests. */
         setSystem(text: string) {
             systemText = text;
+        },
+        /** The OpenCode version the next `restart` runs under. */
+        setAppVersion(version: string | undefined) {
+            hostContext.app = { version };
         },
         /** The model later requests are sent to. */
         setModel(id: string) {
@@ -844,6 +858,14 @@ async function createOc2ContextFixture(
             if (inputTokens !== undefined) rows[rows.length - 1]!.inputTokens = inputTokens;
             if (reasoning !== undefined) rows[rows.length - 1]!.reasoning = reasoning;
             persist();
+        },
+        /** An assistant row stored exactly as given; the host renders it by its own rules. */
+        respondStored(stored: Record<string, unknown>) {
+            addRow("assistant", `${seed}/stored ${rows.length}`, 5000);
+            if (modelId !== model) rows[rows.length - 1]!.model = modelId;
+            rows[rows.length - 1]!.stored = stored;
+            persist();
+            return rows[rows.length - 1]!.id;
         },
         /** A tool step: an assistant row with a short note and one completed tool call. */
         respondWithTool(

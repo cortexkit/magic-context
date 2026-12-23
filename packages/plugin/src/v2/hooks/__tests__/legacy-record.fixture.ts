@@ -96,7 +96,7 @@ async function oldReleaseHook(f: Fixture): Promise<Register> {
 }
 
 /** Later restarts run the old release (`old`) or this one. */
-async function selectRelease(f: Fixture, old: boolean) {
+export async function selectRelease(f: Fixture, old: boolean) {
     f.useRelease(old ? ((await oldReleaseHook(f)) as never) : undefined);
 }
 

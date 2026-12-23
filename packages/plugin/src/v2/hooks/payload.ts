@@ -10,6 +10,7 @@ import { getEmptyImageParts } from "../../hooks/magic-context/strip-content";
 import type { MessageLike } from "../../hooks/magic-context/tag-messages";
 import { log, sessionLog } from "../../shared/logger";
 import { isRecord } from "../../shared/record-type-guard";
+import { type CutOffParts, markCutOffParts } from "../fold/cut-off-rows";
 import { hostMediaAsset, hostMediaFromEncoded } from "../fold/host-media";
 import type { SupersessionRow } from "../fold/instruction-supersession";
 import { nativeRowID } from "../fold/native-replay";
@@ -370,6 +371,8 @@ export function adaptPayload(
      */
     hiddenTimes = false,
     instructionRows: ReadonlyMap<string, SupersessionRow> = new Map(),
+    /** What `takeCutOffNotes` took off the restored messages, by message id. */
+    cutOffNotes: ReadonlyMap<string, NonNullable<V2Message["cutOff"]>> = new Map(),
 ) {
     const existingHeads = new Map(
         draft.messages.filter((m) => HEAD_IDS.some((id) => m.id === id)).map((m) => [m.id, m]),
@@ -490,7 +493,15 @@ export function adaptPayload(
     for (const message of source) {
         const parts: Part[] = [];
         const copiedTagOnly: Array<{ index: number; text: string }> = [];
-        for (const content of message.content) {
+        const cutOff = message.id ? cutOffNotes.get(message.id) : undefined;
+        const cutOffParts: CutOffParts = {
+            seq: cutOff?.seq ?? -1,
+            calls: [],
+            others: [],
+            texts: [],
+        };
+        let otherParts = 0;
+        for (const [contentIndex, content] of message.content.entries()) {
             if (paired.has(content)) continue;
             const part =
                 callParts.get(content) ??
@@ -516,6 +527,12 @@ export function adaptPayload(
                 );
             }
             if (message.id && syntheticIDs.has(message.id)) part.synthetic = true;
+            if (cutOff?.parts.includes(contentIndex)) {
+                if (part.type === "tool") cutOffParts.calls.push(String(part.callID));
+                else cutOffParts.others.push(otherParts);
+                if (part.type === "text") cutOffParts.texts.push(parts.length);
+            }
+            if (part.type !== "tool") otherParts += 1;
             parts.push(part);
         }
         if (!parts.length && message.content.length) continue;
@@ -559,6 +576,7 @@ export function adaptPayload(
                 writable: true,
             });
         }
+        if (cutOff) markCutOffParts(mapped.info, cutOffParts);
         originals.set(mapped, message);
         const instruction = instructionRows.get(nativeRowID(message) ?? "");
         if (message.role === "system" && instruction)

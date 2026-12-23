@@ -12,6 +12,7 @@ import {
     type V2StoreReader,
 } from "../store-reader";
 import { supersededInstructionIDs } from "./code-mode-catalog";
+import { cutOffRenderer } from "./cut-off-rows";
 import { rememberHostMedia } from "./host-media";
 import {
     type InstructionsLeftOut,
@@ -1113,11 +1114,12 @@ export class NativeFoldReplay {
             mediaBlob: (hash: string, sessionID: string) =>
                 (reader ??= open()).mediaBlob(hash, sessionID),
         };
+        const cutOff = this.cutOff(sessionID);
         try {
             return pending.rows
                 .filter((row) => row.seq > pending.value.replay.floor.after)
                 .flatMap((row) => {
-                    const messages = this.rendered(structuredClone(row), model, blobs);
+                    const messages = this.rendered(structuredClone(row), model, blobs, cutOff);
                     for (const message of messages) bindNativeRowID(message, row.id, row.seq);
                     return messages;
                 });
@@ -1557,10 +1559,11 @@ export class NativeFoldReplay {
         ) {
             records = this.storage.rows(sessionID, after, through);
         } else {
+            const cutOff = this.cutOff(sessionID);
             records = reader
                 .range(sessionID, after, through)
                 .filter(conversational)
-                .map((row) => this.record(row, this.rendered(row, model, reader)));
+                .map((row) => this.record(row, this.rendered(row, model, reader, cutOff)));
             const restored = new Set(records.map((row) => row.id));
             if (required.some((row) => !restored.has(row.id))) return undefined;
         }
@@ -1593,13 +1596,18 @@ export class NativeFoldReplay {
                 : undefined;
         return this.replayInput(args, replay);
     }
+    /** Which rendering an answer the provider cut off gets (see cut-off-rows.ts). */
+    private cutOff(sessionID: string): ReturnType<typeof cutOffRenderer> {
+        return cutOffRenderer(() => this.storage.db, sessionID);
+    }
     /** `blobs` supplies the payloads of blob-backed attachments from the host's store. */
     private rendered(
         row: StoreRow,
         model: SessionContext["model"],
         blobs: Pick<V2StoreReader, "mediaBlob">,
+        cutOff: ReturnType<typeof cutOffRenderer>,
     ): V2Message[] {
-        return restoreRow(row, model, readerRestoreMedia(blobs));
+        return restoreRow(row, model, readerRestoreMedia(blobs), cutOff(row));
     }
     private record(
         row: Pick<StoreRow, "id" | "seq" | "type">,
@@ -2203,8 +2211,9 @@ export class NativeFoldReplay {
         const fresh = tail
             ? reader.range(draft.sessionID, after, through).filter(conversational)
             : [];
+        const cutOff = this.cutOff(draft.sessionID);
         const records = fresh.map((row) =>
-            this.record(row, this.rendered(row, draft.model, reader)),
+            this.record(row, this.rendered(row, draft.model, reader, cutOff)),
         );
         if (this.dirty.has(draft.sessionID))
             this.storage.replaceRows(draft.sessionID, through, records);
@@ -2415,8 +2424,9 @@ export class NativeFoldReplay {
             ) {
                 const source = (reader ??= open());
                 const fresh = source.range(sessionID, after, through).filter(conversational);
+                const cutOff = this.cutOff(sessionID);
                 const records = fresh.map((row) =>
-                    this.record(row, this.rendered(row, resolvedModel, source)),
+                    this.record(row, this.rendered(row, resolvedModel, source, cutOff)),
                 );
                 const restored = new Set(records.map((row) => row.id));
                 if (required.some((row) => !restored.has(row.id)))
@@ -2482,12 +2492,13 @@ export class NativeFoldReplay {
             const after = replay
                 ? restoreAfter(this.storage.db, reader, sessionID, replay.floor)
                 : -1;
+            const cutOff = this.cutOff(sessionID);
             const messages = reader
                 .range(sessionID, after, cut.seq - 1)
                 .filter(conversational)
                 .filter((row) => !retired(row))
                 .flatMap((row) => {
-                    const messages = this.rendered(row, model, reader);
+                    const messages = this.rendered(row, model, reader, cutOff);
                     for (const message of messages) bindNativeRowID(message, row.id, row.seq);
                     return messages;
                 });

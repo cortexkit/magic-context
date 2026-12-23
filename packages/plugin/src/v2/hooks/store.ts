@@ -34,13 +34,18 @@ const NO_MEDIA: RestoreMedia = {
  * Whether the host puts this row into the request draft under its own id. The
  * decision reuses restoreRow, the local mirror of the host's row-to-message
  * rendering, so the two cannot drift: an instruction-update `system` row, a
- * background shell row or an empty user turn renders without the row id (or not
- * at all) and can never be found again by a boundary lookup.
+ * background shell row, an empty user turn or an answer the provider cut off
+ * before anything ran renders without the row id (or not at all) and can never
+ * be found again by a boundary lookup. Hosts before 2.3.0 do send such an
+ * answer; a new boundary then lands one row earlier than it had to.
+ *
+ * `cutOff: "whole"` counts such an answer as served, for boundaries already
+ * stored on one: moving those would restore rows a summary has replaced.
  */
-export function hostServesRowById(row: StoreRow): boolean {
+export function hostServesRowById(row: StoreRow, cutOff: "host" | "whole" = "host"): boolean {
     return (
         isRawRow(row) &&
-        restoreRow(row, NO_MODEL, NO_MEDIA).some((message) => message.id === row.id)
+        restoreRow(row, NO_MODEL, NO_MEDIA, cutOff).some((message) => message.id === row.id)
     );
 }
 
@@ -188,11 +193,11 @@ export function servedBoundaryRow(
 ): StoreRow | null {
     const boundary = reader.messageById(sessionID, messageID);
     if (!boundary) return null;
-    if (hostServesRowById(boundary)) return boundary;
+    if (hostServesRowById(boundary, "whole")) return boundary;
     let through = boundary.seq - 1;
     for (;;) {
         const rows = reader.rawRowsThrough(sessionID, through, SERVED_BOUNDARY_PAGE);
-        const served = rows.find(hostServesRowById);
+        const served = rows.find((row) => hostServesRowById(row, "whole"));
         if (served) return served;
         const oldest = rows.at(-1);
         if (rows.length < SERVED_BOUNDARY_PAGE || !oldest) return null;

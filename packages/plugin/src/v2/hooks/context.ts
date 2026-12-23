@@ -229,6 +229,16 @@ import { CTX_NOTE_DESCRIPTION, withoutSmartNoteText } from "../../tools/ctx-note
 import { CTX_NOTE_LIGHT_DESCRIPTION } from "../../tools/light-descriptions";
 import { applyJsonSchemaParameterDescriptions } from "../../tools/parameter-descriptions";
 import { createV2RustCompactionMarkerStrategy, trimToRecordedBoundary } from "../fold/boundary";
+import {
+    cutOffRenderer,
+    cutOffSpans,
+    forgetCoveredCutOffRows,
+    hostLeavesOutCutOffParts,
+    joinReclaims,
+    reclaimCutOffRows,
+    recordCutOffCheckpoint,
+    takeCutOffNotes,
+} from "../fold/cut-off-rows";
 import { rememberHostMedia } from "../fold/host-media";
 import { HostFoldIdle, publishedHistoryCanRide } from "../fold/idle";
 import {
@@ -1440,6 +1450,7 @@ async function setupContext(
 ) {
     const directory = context.location.directory;
     const applyImageBudget = hasPostHookImageBudget(context.app?.version);
+    const hostLeavesOut = hostLeavesOutCutOffParts(context.app?.version);
     const imageBudgetModels = new Map<string, ImageBudgetCatalogRow>();
     const checkedFitModels = new BoundedSessionMap<true>(1000);
     const loggedUnknownImageCapabilities = new BoundedSessionMap<true>(1000);
@@ -3106,6 +3117,60 @@ async function setupContext(
         const state = readSessionMeta(store, draft.sessionID);
         return materializeM0(m0RenderOptions(draft, store, state), { persist: false }).m0Text;
     };
+    /**
+     * Note, before the host's checkpoint hides them, how the host has rendered
+     * answers the provider cut off. Without the note those rows count as put
+     * back by an earlier release and stay whole until the next prefix rebuild,
+     * so a failed write costs no cached prefix and never stops the checkpoint.
+     */
+    const recordCheckpointStart = (
+        sessionID: string,
+        reader: V2StoreReader,
+        running: number,
+    ) => {
+        try {
+            const saved = recordCutOffCheckpoint(storage.require(), sessionID, {
+                previous: reader.latestCompaction(sessionID)?.seq,
+                running,
+                hostLeavesOut,
+            });
+            if (saved) return;
+            sessionLog(sessionID, "v2 cut-off answers: checkpoint note not saved");
+        } catch (error) {
+            sessionLog(sessionID, "v2 cut-off answers: checkpoint note not saved:", error);
+        }
+    };
+    /**
+     * After a sent request: forget the recorded removal for rows the history
+     * summary now stands for, as far as the summary covers them whole.
+     */
+    const forgetCoveredCutOffs = (sessionID: string) => {
+        if (!db || rustModeModuleClient) return;
+        try {
+            if (!cutOffSpans(db, sessionID).some((span) => span.rendering === "trimmed")) return;
+            const end = db
+                .prepare(
+                    "SELECT cached_m0_last_baseline_end_message_id AS id FROM session_meta WHERE session_id=? AND cached_m0_bytes IS NOT NULL",
+                )
+                .get(sessionID) as { id: string | null } | null | undefined;
+            if (!end?.id) return;
+            const reader = openStoreReader();
+            try {
+                const seq = reader.sequenceForId(sessionID, end.id);
+                if (seq === undefined) return;
+                forgetCoveredCutOffRows(
+                    db,
+                    sessionID,
+                    hasUnsummarizedBlocks(db, reader, sessionID, end.id) ? seq - 1 : seq,
+                );
+            } finally {
+                reader.close();
+            }
+        } catch (error) {
+            // Nothing depends on it; the next pass tries again.
+            sessionLog(sessionID, "v2 cut-off answers: covered rows not forgotten:", error);
+        }
+    };
     const runCompaction = async (draft: SessionContext, recovery?: RunningLegacyRecovery) => {
         if (nativeFoldReplay) rememberHostMedia(draft.messages);
         let openedReader: V2StoreReader | undefined;
@@ -3118,6 +3183,8 @@ async function setupContext(
             // The row may become visible while the storage probe yields.
             recovery ??= hostFolds?.runningRecovery(draft.sessionID, () => running?.id);
             checkPoolDrain();
+            // A request with no running row stores nothing.
+            if (running) recordCheckpointStart(draft.sessionID, reader, running.seq);
             const watermark = reader.latestSequenceForIds(
                 draft.sessionID,
                 draft.messages.flatMap((message) => (message.id ? [message.id] : [])),
@@ -3555,6 +3622,7 @@ async function setupContext(
                 `v2 restore: from the module boundary ${moduleBoundaryID} to the host checkpoint`,
             );
         const present = new Set(args.messages.map((message) => message.id));
+        const cutOff = cutOffRenderer(() => db, draft.sessionID);
         const restored = restoredRows
             .rows(reader, draft.sessionID, boundary, cut.seq)
             .filter((row) => !retiredInstructions(row))
@@ -3569,6 +3637,7 @@ async function setupContext(
                             `v2 restore: attachment replaced by a note row=${detail.rowID} name=${JSON.stringify(detail.name ?? null)} mediaType=${detail.mediaType} reason=${JSON.stringify(detail.reason)}`,
                         ),
                     ),
+                    cutOff(row),
                 ),
             );
         // The cutoff must be the actual covered store row, not a fallback or a
@@ -3672,16 +3741,26 @@ async function setupContext(
             reclaimHostRows: (sessionID, messages, permitted, covered) => {
                 const pass = contextPass.getStore();
                 if (pass) pass.legacyCoveredReclaimPermitted = permitted;
-                return reclaimInstructionRows(
-                    database,
-                    sessionID,
-                    messages,
-                    permitted,
-                    foldedInstructionIDs.get(sessionID),
-                    covered,
-                    pass?.checkpointSequence,
-                    pass?.checkpointCoveredThrough,
-                    pass?.localCheckpointSequence,
+                return joinReclaims(
+                    reclaimInstructionRows(
+                        database,
+                        sessionID,
+                        messages,
+                        permitted,
+                        foldedInstructionIDs.get(sessionID),
+                        covered,
+                        pass?.checkpointSequence,
+                        pass?.checkpointCoveredThrough,
+                        pass?.localCheckpointSequence,
+                    ),
+                    reclaimCutOffRows(
+                        database,
+                        sessionID,
+                        messages,
+                        permitted,
+                        hostLeavesOut,
+                        pass?.localCheckpointSequence,
+                    ),
                 );
             },
             compactionOff,
@@ -4121,9 +4200,17 @@ async function setupContext(
                 return undefined;
             }
             const replayDraft = { ...draft, messages };
+            const cutOffNotes = takeCutOffNotes(messages);
             return {
                 draft: replayDraft,
-                mapped: adaptPayload(replayDraft, syntheticIDs, times, anchorTimesOnly),
+                mapped: adaptPayload(
+                    replayDraft,
+                    syntheticIDs,
+                    times,
+                    anchorTimesOnly,
+                    undefined,
+                    cutOffNotes,
+                ),
             };
         };
         /** Serve a replay committed to a draft copy, with its saved checkpoint head. */
@@ -4652,12 +4739,14 @@ async function setupContext(
                 refusalPass.observeHistory(
                     snapshotRefusalHistory(draft.messages, readOpenCode2RefusalMessage),
                 );
+            const cutOffNotes = takeCutOffNotes(draft.messages);
             const mapped = adaptPayload(
                 draft,
                 syntheticIDs,
                 messageTimes,
                 anchorTimesOnly,
                 instructionRows,
+                cutOffNotes,
             );
             const checkpointCovered = () => {
                 if (upgradeCheckpointSequence === undefined) return true;
@@ -5379,6 +5468,7 @@ async function setupContext(
                             "v2 host fold: instruction rows an older checkpoint record left out were not recorded; the next pass leaves them out again",
                         );
                 }
+                if (!deletedSessions.has(draft.sessionID)) forgetCoveredCutOffs(draft.sessionID);
                 // Set last: the admission commits above can still throw, and a
                 // throw here refuses the turn, so no request reaches the provider.
                 if (pass.legacyCarrier && !deletedSessions.has(draft.sessionID))

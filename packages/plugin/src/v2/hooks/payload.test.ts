@@ -233,6 +233,7 @@ describe("adaptPayload", () => {
                         state: { status: "error", input: { path: "missing" }, ...failure },
                     },
                 ],
+                finish: "tool-calls",
             },
         };
         expect(rawMessages([row])[0].parts[0]).toMatchObject({
