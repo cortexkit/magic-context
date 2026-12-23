@@ -366,6 +366,51 @@ describe("what the host may change in a folded message", () => {
 		}
 	});
 
+	test("the body of a stale result whose turn ended in a provider error", async () => {
+		// From 19.0.1 the host replaces that body, which the plan cannot see.
+		const stale = foldResult("call_gone", [foldText("nobody asked")], {
+			details: { __synthetic: true, source: "assistant_stop_error" },
+		});
+		const messages = behindResult(model, stale);
+		const body = await host.send(messages, model);
+		expect(rowsOf(body)).toHaveLength(4);
+		expect(outputOf(rowsOf(body).at(-1))).toContain("nobody asked");
+		for (const [text, accepted] of [
+			["nobody asked", true],
+			[
+				"Tool call was not executed because the provider stream ended with an error before the tool could run.",
+				true,
+			],
+			["somebody asked", false],
+		] as const)
+			expect(
+				difference(
+					withOutput(body, (output) => output.replace("nobody asked", text)),
+					messages,
+					model,
+				) === undefined,
+			).toBe(accepted);
+	});
+
+	test("the layout of a guest's prompt, which hosts up to 19.3.0 rewrite", async () => {
+		const messages = behindResult(
+			model,
+			foldCustom("collab-prompt", "first  \n\n\nsecond", {
+				attribution: "user",
+			}),
+		);
+		const body = await host.send(messages, model);
+		const formatted = withOutput(body, (output) =>
+			output.replace("first  \n\n\nsecond", "first\n\nsecond"),
+		);
+		expect(difference(formatted, messages, model, "19.3.0")).toBeUndefined();
+		expect(difference(body, messages, model, "19.4.0")).toBeUndefined();
+		const lost = withOutput(body, (output) => output.replace("second", ""));
+		expect(difference(lost, messages, model, "19.3.0")).toContain(
+			"comparison=content",
+		);
+	});
+
 	test("a developer message that announces tools keeps its row from 19.7.0", async () => {
 		const announced = {
 			role: "developer",
@@ -579,4 +624,20 @@ test("audio a tool returned is expected in a row of its own, folded or not", asy
 				),
 			).toContain("comparison=content");
 		}
+});
+
+test("audio in a tool result has a row from 19.8.0 on Chat and 19.6.0 on Responses", () => {
+	for (const [api, since, before] of [
+		["openai-completions", "19.8.0", "19.7.1"],
+		["openai-responses", "19.6.0", "19.5.1"],
+	] as const) {
+		const model = foldModel(api, { input: ["text", "image", "audio"] });
+		const messages = behindResult(model, foldUser([FOLD_AUDIO]));
+		const rows = (version: string) => {
+			const prepared = plan(messages, model, version);
+			return (prepared?.chatMessages ?? prepared?.responsesMessages)?.length;
+		};
+		expect(rows(since)).toBe(4);
+		expect(rows(before)).toBe(3);
+	}
 });

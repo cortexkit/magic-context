@@ -40,14 +40,15 @@ function object(value: unknown): Record<string, unknown> | undefined {
 		: undefined;
 }
 
-// Providers for which the host's model catalogue never writes a `compat`
-// record. Their converters read the switch from the model itself, so without
+// Providers for which the host's model catalogue writes no `compat` record, or
+// did not in 19.1.0 (google-interactions has one since 19.7.0). Their converters read the switch from the model itself, so without
 // the record nothing is folded.
 const APIS_WITHOUT_COMPAT = new Set([
 	"kiro-api",
 	"cursor-agent",
 	"gitlab-duo-agent",
 	"google-gemini-cli",
+	"google-interactions",
 	"factory-droid-agent",
 	"apple-foundation-models",
 	"antigravity-acp",

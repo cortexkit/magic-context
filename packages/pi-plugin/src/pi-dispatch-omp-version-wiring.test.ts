@@ -287,6 +287,101 @@ test("the host version decides the role of an incoming agent message on Anthropi
 	}
 });
 
+test("the host version and the model's switch decide whether a steered message is sent inside the tool result", async () => {
+	const call = {
+		role: "assistant",
+		api: "openai-completions",
+		provider: model.provider,
+		model: model.id,
+		stopReason: "toolUse",
+		content: [{ type: "toolCall", id: "call_1", name: "read", arguments: {} }],
+		timestamp: 3,
+	};
+	const steered = { ...userMessage("stop", 5), steering: true };
+	const history = [
+		head,
+		u1,
+		call,
+		{ ...result, toolCallId: "call_1" },
+		steered,
+	];
+	const rows = (output: string) => [
+		{ role: "user", content: HEAD },
+		{ role: "user", content: "§1§ read the file" },
+		{
+			role: "assistant",
+			content: "",
+			tool_calls: [
+				{
+					id: "call_1",
+					type: "function",
+					function: { name: "read", arguments: "{}" },
+				},
+			],
+		},
+		{ role: "tool", tool_call_id: "call_1", content: output },
+	];
+	const separate = {
+		messages: [
+			...rows("§3§ file body"),
+			{ role: "user", content: `${NOTICE}stop` },
+		],
+	};
+	const folded = { messages: rows(`§3§ file body\n${NOTICE}stop`) };
+	const lost = { messages: rows("§3§ file body") };
+	for (const [version, compat, accepted, refused] of [
+		["19.0.1", { foldUserAfterToolResult: true }, [separate], [folded, lost]],
+		["19.1.0", { foldUserAfterToolResult: true }, [folded], [separate, lost]],
+		["19.8.10", { foldUserAfterToolResult: true }, [folded], [separate, lost]],
+		["19.8.10", {}, [separate], [folded, lost]],
+	] as const) {
+		const h = onHost(version, () =>
+			harness(
+				"openai-completions",
+				undefined,
+				registerPiGuardedContext,
+				compat,
+			),
+		);
+		for (const [bodies, stops] of [
+			[accepted, 0],
+			[refused, 1],
+		] as const)
+			for (const body of bodies) {
+				const before = h.stops;
+				await h.pass(history);
+				h.send(body);
+				expect(h.stops - before).toBe(stops);
+			}
+		clearPiContextReceipt(session);
+	}
+});
+
+test("a continued request carries a steered message inside the tool output for a folding model", async () => {
+	const h = onHost("19.8.10", () =>
+		harness(undefined, undefined, registerPiGuardedContext, {
+			foldUserAfterToolResult: true,
+		}),
+	);
+	await h.pass([head, u1]);
+	h.send(request([userItem(HEAD), userItem("§1§ read the file")]));
+	expect(h.stops).toBe(0);
+	h.respond(assistant("checking"));
+	const steered = { ...userMessage("stop", 5), steering: true };
+	const output = (text: string) => ({
+		type: "function_call_output",
+		call_id: "call_1",
+		output: text,
+	});
+	const history = [head, u1, assistant("§2§ checking"), result, steered];
+	await h.pass(history);
+	h.send(request([output(`§3§ file body\n${NOTICE}stop`)], "resp_1"));
+	expect(h.stops).toBe(0);
+	await h.pass(history);
+	h.send(request([output("§3§ file body")], "resp_1"));
+	expect(h.stops).toBe(1);
+});
+
 test("the host version reaches the chain tail: an 18.x host formats a steered message's text", async () => {
 	const h = onHost("18.18.8", () => harness());
 	await h.pass([head, u1]);
