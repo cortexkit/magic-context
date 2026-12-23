@@ -309,6 +309,71 @@ export function getCompartments(db: Database, sessionId: string): Compartment[] 
     return rows.map(toCompartment);
 }
 
+/** The columns of a compartment that decide where the raw history is cut. */
+export type CompartmentEnd = Pick<
+    Compartment,
+    "sequence" | "endMessage" | "endMessageId" | "endBlockIndex"
+>;
+
+/**
+ * `isCompartmentRow` in SQL. SQLite answers `typeof` from the record header, so
+ * a row is judged without loading its text.
+ */
+const READABLE_COMPARTMENT_SQL = [
+    ...["id", "sequence", "start_message", "end_message", "created_at"].map(
+        (column) => `typeof(${column}) IN ('integer', 'real')`,
+    ),
+    ...["session_id", "start_message_id", "end_message_id", "title", "content"].map(
+        (column) => `typeof(${column}) = 'text'`,
+    ),
+    ...["p1", "p2", "p3", "p4", "episode_type"].map(
+        (column) => `typeof(${column}) IN ('text', 'null')`,
+    ),
+    ...["importance", "legacy"].map((column) => `typeof(${column}) IN ('integer', 'real', 'null')`),
+].join(" AND ");
+
+/**
+ * The ends of the rows `getCompartments` returns, newest first, without their
+ * text. Reads a few rows at a time, so a caller that stops at the newest ones
+ * never touches the rest. Rows added while a caller iterates have higher
+ * sequences and don't appear.
+ */
+export function* newestCompartmentEnds(db: Database, sessionId: string): Generator<CompartmentEnd> {
+    let below = Number.MAX_SAFE_INTEGER;
+    for (let limit = 2; ; limit = Math.min(limit * 4, 512)) {
+        const rows = db
+            .prepare(
+                `SELECT sequence, end_message, end_message_id, end_block_index FROM compartments
+                 WHERE session_id = ? AND sequence < ? AND ${READABLE_COMPARTMENT_SQL}
+                 ORDER BY sequence DESC LIMIT ?`,
+            )
+            .all(sessionId, below, limit) as Array<{
+            sequence: number;
+            end_message: number;
+            end_message_id: string;
+            end_block_index: number | null;
+        }>;
+        for (const row of rows) {
+            yield {
+                sequence: row.sequence,
+                endMessage: row.end_message,
+                endMessageId: row.end_message_id,
+                endBlockIndex: row.end_block_index,
+            };
+            below = row.sequence;
+        }
+        if (rows.length < limit) return;
+    }
+}
+
+/** How many compartment rows a session has, counted in an index without reading a row. */
+export function countCompartments(db: Database, sessionId: string): number {
+    const row = db
+        .prepare("SELECT COUNT(*) AS n FROM compartments WHERE session_id = ?")
+        .get(sessionId) as { n: number };
+    return row.n;
+}
+
 /**
  * The ids of a session's `count` newest compartments, oldest first. Called
  * while the caller still holds the write lock it appended them under, so no

@@ -2405,6 +2405,11 @@ export function createTransform(deps: TransformDeps) {
                 : undefined,
         );
         const { historyBudgetTokens, projectPath: projectIdentity } = renderOptions;
+        // Whether this request sends its history as the m[0]/m[1] pair. The
+        // postprocess phase applies the same rule to the same values. A session
+        // whose project directory is unknown gets the legacy text instead.
+        const servesHistoryPair =
+            (!!projectIdentity || !!sessionDirectory) && (fullFeatureMode || compactionOff);
         // Ceiling for the tiered emergency drop = contextLimit × executeThreshold%
         // (the usable working ceiling, NOT scaled by history_budget_percentage).
         // Resolve the limit the same way resolveHistoryBudgetTokens does: prefer
@@ -3076,6 +3081,7 @@ export function createTransform(deps: TransformDeps) {
                           partial: sessionMeta.cachedM0TrimBoundaryPartial ?? true,
                       },
                 restoredBoundaryDiagnostic,
+                servesHistoryPair,
             );
             if (messagesBeforeInitialPrepare) {
                 const skippedVisibleMessages =
@@ -3463,8 +3469,7 @@ export function createTransform(deps: TransformDeps) {
                 reasoning: PricedPassSizingInput["reasoning"];
             },
         ): PricedPassSizingInput => {
-            const servesHead =
-                (!!projectIdentity || !!sessionDirectory) && (fullFeatureMode || compactionOff);
+            const servesHead = servesHistoryPair;
             const prefixBoundModel = isPrefixBoundThinkingModel(
                 modelForBudget?.providerID,
                 modelForBudget?.modelID,
@@ -3595,6 +3600,7 @@ export function createTransform(deps: TransformDeps) {
             messages,
             coveredInstructions: coveredHostInstructions,
             pendingCompartmentInjection,
+            servesHistoryPair,
             restoredBoundaryDiagnostic,
             fallbackModelId,
             projectPath: projectIdentity,
@@ -3702,8 +3708,7 @@ export function createTransform(deps: TransformDeps) {
 
         const protectionFoldWillBust =
             !freezeM0M1 &&
-            (!!projectIdentity || !!sessionDirectory) &&
-            (fullFeatureMode || compactionOff) &&
+            servesHistoryPair &&
             mustMaterialize({
                 db,
                 sessionId,
@@ -3797,8 +3802,7 @@ export function createTransform(deps: TransformDeps) {
             // instruction rows, removes the reasoning earlier passes removed and
             // may clear old reasoning (see servedRequestForSizing). Should that
             // projection fail, the array as it stands is counted.
-            const servesHead =
-                (!!projectIdentity || !!sessionDirectory) && (fullFeatureMode || compactionOff);
+            const servesHead = servesHistoryPair;
             const prefixBoundModel = isPrefixBoundThinkingModel(
                 modelForBudget?.providerID,
                 modelForBudget?.modelID,

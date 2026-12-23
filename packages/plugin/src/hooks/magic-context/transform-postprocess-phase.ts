@@ -177,6 +177,7 @@ import {
     hydrateCachedM0Mural,
     type InjectM0M1Result,
     injectM0M1,
+    legacyHistoryBlock,
     type M0HardSignals,
     type M0M1State,
     MaterializeContentionError,
@@ -2307,7 +2308,7 @@ function legacyHeadDiffersFrom(
             "text" in part,
     )?.text;
     if (typeof text !== "string") return false;
-    const block = `<session-history>\n${args.pendingCompartmentInjection.block}\n</session-history>`;
+    const block = legacyHistoryBlock(args.pendingCompartmentInjection);
     return text !== block && !text.startsWith(`${block}\n\n`);
 }
 

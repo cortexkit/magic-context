@@ -5,12 +5,15 @@ import {
     CACHED_TRIM_PARTIAL_SQL,
     type Compartment,
     type CompartmentDateRanges,
+    type CompartmentEnd,
     cachedHistoryCoversLatestCompartment,
+    countCompartments,
     escapeXmlAttr,
     escapeXmlContent,
     getCompartments,
     getLastCompartmentEndMessageId,
     isPartialCompartmentEnd,
+    newestCompartmentEnds,
     type SessionFact,
 } from "../../features/magic-context/compartment-storage";
 import {
@@ -97,7 +100,11 @@ import { formatDate } from "./temporal-awareness";
 import { renderUserProfileContent } from "./user-profile-render";
 
 export interface PreparedCompartmentInjection {
-    block: string;
+    /**
+     * The whole history as one text, which only a request without the m[0]/m[1]
+     * pair sends. Null when the pass that prepared this serves the pair.
+     */
+    block: string | null;
     compartmentEndMessage: number;
     compartmentEndMessageId: string | null;
     compartmentEndMessagePartial?: boolean;
@@ -133,7 +140,20 @@ export interface PreparedCompartmentInjection {
 const INJECTION_CACHE_MAX = 100;
 type InjectionCacheEntry =
     | { db: Database; kind: "empty"; compartmentEndMessageId: string; renderedBytes: number }
-    | { db: Database; kind: "populated"; injection: PreparedCompartmentInjection };
+    | {
+          db: Database;
+          kind: "populated";
+          injection: PreparedCompartmentInjection;
+          textSource: LegacyTextSource;
+      };
+
+/** What a pass needs to build the legacy text that an earlier pass left out. */
+interface LegacyTextSource {
+    memoryBlock: string | undefined;
+    temporalAwareness: boolean;
+    /** Newest compartment the earlier pass saw; later ones don't belong in its text. */
+    newestSequence: number;
+}
 
 const injectionCache = new BoundedSessionMap<InjectionCacheEntry>(INJECTION_CACHE_MAX);
 
@@ -204,27 +224,90 @@ function logReanchorOnce(sessionId: string, message: string, quiet: boolean): vo
 }
 
 /**
- * Find the newest durable compartment whose end message IS present in the
- * visible window, scanning newest→oldest. Returns its index into
- * `compartments` or -1. This is the layer-B re-anchor target: splicing there
- * removes only messages covered by compartments that are actually in view, so
- * no history is lost even though a newer marker cut the window above us.
+ * Let `rows` be walked several times while each row is read once. All walks of a
+ * pass then agree about the history even if another process publishes meanwhile.
  */
-function findVisibleReanchorIndex(
-    compartments: readonly Compartment[],
-    visibleMessageIds: ReadonlySet<string>,
-): number {
-    for (let index = compartments.length - 1; index >= 0; index -= 1) {
-        const endMessageId = compartments[index]?.endMessageId;
-        if (
-            typeof endMessageId === "string" &&
-            endMessageId.length > 0 &&
-            visibleMessageIds.has(endMessageId)
-        ) {
-            return index;
+function rereadable<T>(rows: Iterator<T>): () => Iterable<T> {
+    const read: T[] = [];
+    return function* () {
+        for (let index = 0; ; index += 1) {
+            if (index === read.length) {
+                const next = rows.next();
+                if (next.done) return;
+                read.push(next.value);
+            }
+            yield read[index];
         }
+    };
+}
+
+/** The first compartment end that satisfies `matches`, looking from the newest back. */
+function findNewestEnd(
+    newestFirst: () => Iterable<CompartmentEnd>,
+    matches: (end: CompartmentEnd) => boolean,
+): CompartmentEnd | undefined {
+    for (const end of newestFirst()) if (matches(end)) return end;
+    return undefined;
+}
+
+/**
+ * Whether a compartment that ends in `endMessageId` stops inside that message.
+ * Several compartments can end in the same message, so every one is checked.
+ */
+function endsInsideMessage(
+    newestFirst: () => Iterable<CompartmentEnd>,
+    endMessageId: string,
+): boolean {
+    return (
+        findNewestEnd(
+            newestFirst,
+            (end) => end.endMessageId === endMessageId && end.endBlockIndex != null,
+        ) !== undefined
+    );
+}
+
+/**
+ * The history as one text: the memory block, then every compartment. With
+ * temporal awareness, each compartment gets the dates of its first and last
+ * message from the host's database, read in one batched query.
+ */
+function buildLegacyHistoryText(
+    sessionId: string,
+    compartments: Compartment[],
+    memoryBlock: string | undefined,
+    temporalAwareness: boolean,
+): string {
+    // v2 faithful facts: session_facts is retired as a render source. Facts are
+    // promoted to project memory and render via <project-memory>. We no longer
+    // read or render session_facts here (matching the runner's removed write
+    // side); legacy pre-v2 rows are left un-rendered.
+    const facts: SessionFact[] = [];
+    let dateRanges: CompartmentDateRanges | undefined;
+    if (temporalAwareness && compartments.length > 0) {
+        const ids = new Set<string>();
+        for (const c of compartments) {
+            if (c.startMessageId) ids.add(c.startMessageId);
+            if (c.endMessageId) ids.add(c.endMessageId);
+        }
+        const times = getMessageTimesFromOpenCodeDb(sessionId, Array.from(ids));
+        const byId = new Map<number, { start: string; end: string }>();
+        for (const c of compartments) {
+            const startMs = times.get(c.startMessageId);
+            const endMs = times.get(c.endMessageId);
+            if (startMs !== undefined && endMs !== undefined) {
+                byId.set(c.id, { start: formatDate(startMs), end: formatDate(endMs) });
+            }
+        }
+        if (byId.size > 0) dateRanges = { byId };
     }
-    return -1;
+    return buildCompartmentBlock(compartments, facts, memoryBlock, dateRanges);
+}
+
+/** The legacy history block, as the first message carries it. */
+export function legacyHistoryBlock(prepared: PreparedCompartmentInjection): string {
+    if (prepared.block === null)
+        throw new Error("The legacy history text was not built for a pass that serves m[0]/m[1]");
+    return `<session-history>\n${prepared.block}\n</session-history>`;
 }
 
 /**
@@ -474,6 +557,12 @@ export function prepareCompartmentInjection(
     temporalAwareness?: boolean,
     frozenBaseline?: CachedBaselineBoundary,
     restoredBoundaryDiagnostic?: RestoredBoundaryDiagnostic,
+    /**
+     * True when this request sends its history as the m[0]/m[1] pair. The pass
+     * then needs only the place of the cut, so the compartments' text and dates
+     * are not read. A caller that leaves it out gets the legacy text.
+     */
+    servesHistoryPair = false,
 ): PreparedCompartmentInjection | null {
     if (restoredBoundaryDiagnostic) restoredBoundaryDiagnostic.expectedAbsence = false;
     // On defer (cache-safe) passes, replay the cached injection result so that
@@ -504,7 +593,21 @@ export function prepareCompartmentInjection(
         if (usableCached.kind === "empty") {
             return null;
         }
-        const prepared = usableCached.injection;
+        let prepared = usableCached.injection;
+        if (prepared.block === null && !servesHistoryPair) {
+            // The pass that made this entry served the pair, and this one can't
+            // (its project directory is unknown). A cached entry stands for the
+            // history as that pass read it, so leave out later compartments.
+            const { memoryBlock, temporalAwareness, newestSequence } = usableCached.textSource;
+            const seen = getCompartments(db, sessionId).filter(
+                (row) => row.sequence <= newestSequence,
+            );
+            prepared = {
+                ...prepared,
+                block: buildLegacyHistoryText(sessionId, seen, memoryBlock, temporalAwareness),
+            };
+            usableCached.injection = prepared;
+        }
         if (prepared.compartmentEndMessageId === null) {
             sessionLog(
                 sessionId,
@@ -553,12 +656,14 @@ export function prepareCompartmentInjection(
     // rows anyway once the host prunes them). Only its start/end coordinates
     // are stale, and range recovery refuses those by rebase_status, so the
     // agent gets the compartment text and a clear refusal instead of a gap.
-    const compartments = getCompartments(db, sessionId);
-    // v2 faithful facts: session_facts is retired as a render source. Facts are
-    // promoted to project memory and render via <project-memory>. We no longer
-    // read or render session_facts here (matching the runner's removed write
-    // side); legacy pre-v2 rows are left un-rendered.
-    const facts: SessionFact[] = [];
+    //
+    // One read supplies both the legacy text and the cut, so they describe the
+    // same history. Without the text, only the newest rows are looked at.
+    const compartments = servesHistoryPair ? null : getCompartments(db, sessionId);
+    const newestFirst = rereadable<CompartmentEnd>(
+        compartments ? [...compartments].reverse().values() : newestCompartmentEnds(db, sessionId),
+    );
+    const lastCompartment = findNewestEnd(newestFirst, () => true);
 
     let memoryBlock: string | undefined;
     let memoryCount = 0;
@@ -614,8 +719,8 @@ export function prepareCompartmentInjection(
         }
     }
 
-    // Nothing to inject if we have no compartments, no facts, and no memories
-    if (compartments.length === 0 && facts.length === 0 && !memoryBlock) {
+    // Nothing to inject if we have no compartments and no memories
+    if (!lastCompartment && !memoryBlock) {
         injectionCache.set(sessionId, {
             db,
             kind: "empty",
@@ -625,52 +730,46 @@ export function prepareCompartmentInjection(
         return null;
     }
 
-    let dateRanges: CompartmentDateRanges | undefined;
-    if (temporalAwareness && compartments.length > 0) {
-        // Resolve start/end message times from OpenCode's DB in a single batched query.
-        const ids = new Set<string>();
-        for (const c of compartments) {
-            if (c.startMessageId) ids.add(c.startMessageId);
-            if (c.endMessageId) ids.add(c.endMessageId);
-        }
-        const times = getMessageTimesFromOpenCodeDb(sessionId, Array.from(ids));
-        const byId = new Map<number, { start: string; end: string }>();
-        for (const c of compartments) {
-            const startMs = times.get(c.startMessageId);
-            const endMs = times.get(c.endMessageId);
-            if (startMs !== undefined && endMs !== undefined) {
-                byId.set(c.id, { start: formatDate(startMs), end: formatDate(endMs) });
-            }
-        }
-        if (byId.size > 0) dateRanges = { byId };
-    }
-
-    const block = buildCompartmentBlock(compartments, facts, memoryBlock, dateRanges);
+    const block =
+        compartments &&
+        buildLegacyHistoryText(sessionId, compartments, memoryBlock, temporalAwareness === true);
+    const remember = (injection: PreparedCompartmentInjection): PreparedCompartmentInjection => {
+        injectionCache.set(sessionId, {
+            db,
+            kind: "populated",
+            injection,
+            textSource: {
+                memoryBlock,
+                temporalAwareness: temporalAwareness === true,
+                newestSequence: lastCompartment?.sequence ?? Number.NEGATIVE_INFINITY,
+            },
+        });
+        return injection;
+    };
 
     // When there are no compartments yet (new session, or memories seeded before
     // historian first run), inject memories/facts without a boundary cutoff.
     // No messages are spliced because there's nothing to replace — the block is
     // prepended to message[0] the same way system-level context is.
-    if (compartments.length === 0) {
-        const result: PreparedCompartmentInjection = {
+    if (!lastCompartment) {
+        return remember({
             block,
             compartmentEndMessage: 0,
             compartmentEndMessageId: "",
             compartmentCount: 0,
             skippedVisibleMessages: 0,
-            factCount: facts.length,
+            factCount: 0,
             memoryCount,
             rebuiltFromDb: true,
-        };
-        injectionCache.set(sessionId, { db, kind: "populated", injection: result });
-        return result;
+        });
     }
 
-    const lastCompartment = compartments[compartments.length - 1];
+    const compartmentCount = compartments?.length ?? countCompartments(db, sessionId);
     const lastEnd = lastCompartment.endMessage;
     // A newest compartment without an end id cannot be placed; trim at the
     // newest one that can (see lastCompartmentBoundaryId).
-    const lastEndMessageId = newestCompartmentEndId(compartments) ?? "";
+    const lastEndMessageId =
+        findNewestEnd(newestFirst, (end) => end.endMessageId.length > 0)?.endMessageId ?? "";
 
     // Modern m0/m1 preparation keeps the persisted baseline boundary. Only final
     // delivery may advance it after prefix preflight, so contention cannot remove
@@ -678,9 +777,9 @@ export function prepareCompartmentInjection(
     // no m0 baseline retain their existing latest-compartment trim behavior.
     let trimEndMessageId = lastEndMessageId;
     const baseline = frozenBaseline ?? readCachedBaselineState(db, sessionId);
-    let trimEndMessagePartial = compartments.some(
-        (row) => row.endMessageId === lastEndMessageId && row.endBlockIndex != null,
-    );
+    // With a cached pair, its own boundary below replaces both values.
+    let trimEndMessagePartial =
+        !baseline.hasCachedM0 && endsInsideMessage(newestFirst, lastEndMessageId);
     if (!isCacheBusting || baseline.hasCachedM0) {
         // A modern prefix is only a candidate for refresh here. Keep its raw
         // boundary frozen until the off-wire renderer has actually chosen bytes.
@@ -712,22 +811,20 @@ export function prepareCompartmentInjection(
             sessionId,
             "injecting legacy compartments without visible-prefix trimming because latest stored compartment has no end_message_id",
             {
-                compartmentCount: compartments.length,
+                compartmentCount,
                 compartmentEndMessage: lastEnd,
             },
         );
-        const result: PreparedCompartmentInjection = {
+        return remember({
             block,
             compartmentEndMessage: lastEnd,
             compartmentEndMessageId: "",
-            compartmentCount: compartments.length,
+            compartmentCount,
             skippedVisibleMessages: 0,
-            factCount: facts.length,
+            factCount: 0,
             memoryCount,
             rebuiltFromDb: true,
-        };
-        injectionCache.set(sessionId, { db, kind: "populated", injection: result });
-        return result;
+        });
     }
 
     let skippedVisibleMessages = 0;
@@ -767,19 +864,24 @@ export function prepareCompartmentInjection(
             for (const message of messages) {
                 if (typeof message.info.id === "string") visibleMessageIds.add(message.info.id);
             }
-            const reAnchorIndex = findVisibleReanchorIndex(compartments, visibleMessageIds);
-            if (reAnchorIndex >= 0) {
-                const reAnchorCompartment = compartments[reAnchorIndex];
+            // The re-anchor target is the newest compartment whose end message is
+            // in the window. Splicing there removes only messages covered by
+            // compartments that are actually in view, so no history is lost even
+            // though a newer marker cut the window above us.
+            const reAnchorCompartment = findNewestEnd(
+                newestFirst,
+                (end) => end.endMessageId.length > 0 && visibleMessageIds.has(end.endMessageId),
+            );
+            if (reAnchorCompartment) {
                 const reAnchorCutoff = findBoundaryIndex(
                     sessionId,
                     messages,
                     reAnchorCompartment.endMessageId,
                 );
                 if (reAnchorCutoff >= 0) {
-                    resultEndMessagePartial = compartments.some(
-                        (row) =>
-                            row.endMessageId === reAnchorCompartment.endMessageId &&
-                            row.endBlockIndex != null,
+                    resultEndMessagePartial = endsInsideMessage(
+                        newestFirst,
+                        reAnchorCompartment.endMessageId,
                     );
                     skippedVisibleMessages = reAnchorCutoff + (resultEndMessagePartial ? 0 : 1);
                     cutCoveredPrefix(messages, skippedVisibleMessages, coveredInstructions);
@@ -817,17 +919,16 @@ export function prepareCompartmentInjection(
         compartmentEndMessage: resultEndMessage,
         compartmentEndMessageId: resultEndMessageId,
         compartmentEndMessagePartial: resultEndMessagePartial,
-        compartmentCount: compartments.length,
+        compartmentCount,
         skippedVisibleMessages,
-        factCount: facts.length,
+        factCount: 0,
         memoryCount,
         rebuiltFromDb: true,
     };
     if (needsFreshMaterialization) {
         result.needsFreshMaterialization = true;
     }
-    injectionCache.set(sessionId, { db, kind: "populated", injection: result });
-    return result;
+    return remember(result);
 }
 
 /**
@@ -870,7 +971,7 @@ export function renderCompartmentInjection(
     messages: MessageLike[],
     prepared: PreparedCompartmentInjection,
 ): CompartmentInjectionResult {
-    const historyBlock = `<session-history>\n${prepared.block}\n</session-history>`;
+    const historyBlock = legacyHistoryBlock(prepared);
     const firstMessage = messages[0];
     const textPart = firstMessage ? findFirstTextPart(firstMessage.parts) : null;
     let prependedMessageCount = 0;
