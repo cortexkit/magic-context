@@ -1,3 +1,4 @@
+import { piOmpMentionedMedia } from "./pi-dispatch-agent-history";
 import {
 	piForeignKnownContentKind,
 	piForeignServerToolBlock,
@@ -216,7 +217,7 @@ export function piOmpRenderedContent(value: unknown): unknown {
 				.join("\n");
 			return [
 				{ type: "text", text },
-				...files.flatMap((file) => (file.image ? [file.image] : [])),
+				...files.flatMap((file) => piOmpMentionedMedia(file)),
 			];
 		}
 		case "custom":
@@ -381,7 +382,7 @@ export function piOmpSessionTexts(value: unknown): string[] {
 				const content = file.content === undefined ? "" : string(file.content);
 				const wrapped = `<file path="${path}">${content ? `\n${content}\n` : "\n"}</file>`;
 				texts.push(path, content, wrapped);
-				groups[file.image ? 1 : 0].push(wrapped);
+				groups[piOmpMentionedMedia(file).length ? 1 : 0].push(wrapped);
 			}
 			for (const [index, group] of groups.entries())
 				if (group.length) {

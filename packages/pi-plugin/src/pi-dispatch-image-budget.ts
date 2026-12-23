@@ -26,6 +26,8 @@ export interface PiImageBudgetPlan<Row> {
 	rows: Map<Row, PiImageRun>;
 	hoistToolImages: boolean;
 	hoistErrorImages: boolean;
+	/** The model is sent a video itself, not its preview image. */
+	readsVideo: boolean;
 }
 
 export function piImageBudgetPlan<Row>(
@@ -48,6 +50,7 @@ export function piImageBudgetPlan<Row>(
 		hoistErrorImages:
 			model.api === "anthropic-messages" ||
 			model.api === "bedrock-converse-stream",
+		readsVideo: object(model.compat)?.supportsVideoRead === true,
 	};
 }
 
@@ -93,9 +96,19 @@ export function piRecordImages<Row>(
 	)
 		return;
 	const images: PiInputImage[] = [];
+	// Oh My Pi replaces a video by its preview image for a model that cannot read
+	// videos (pi-ai providers/vision-guard.ts flattenFallbackMediaBlocks, from
+	// 19.6.0; the Responses converters do the same themselves). In a tool result
+	// only the Responses converters are known to do so; Chat Completions sends
+	// nothing for a video there.
+	const previews =
+		!plan.readsVideo &&
+		(source.role !== "toolResult" || plan.api?.endsWith("responses") === true);
 	for (const value of source.content) {
 		const block = object(value);
-		if (block?.type === "image") images.push(inputImage(block, plan.api));
+		const image =
+			block?.type === "video" && previews ? object(block.preview) : block;
+		if (image?.type === "image") images.push(inputImage(image, plan.api));
 	}
 	if (!images.length) return;
 	plan.rows.set(row, {

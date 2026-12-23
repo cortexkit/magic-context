@@ -6,6 +6,10 @@ import {
 } from "./pi-dispatch-agent-history";
 import { piOmitsTruncatedAssistant } from "./pi-dispatch-assistant-history";
 import type { PiChatHistoryModel } from "./pi-dispatch-chat-history";
+import {
+	piOmpFoldedHistory,
+	piOmpFoldsUserMessages,
+} from "./pi-dispatch-omp-fold";
 import { piOmpUserCustomRow, piOmpUserHistory } from "./pi-dispatch-omp-user";
 import { piResponsesReplayedCalls } from "./pi-dispatch-responses-replay";
 import {
@@ -21,6 +25,37 @@ function object(value: unknown): Record<string, unknown> | undefined {
 	return value && typeof value === "object" && !Array.isArray(value)
 		? (value as Record<string, unknown>)
 		: undefined;
+}
+
+/** A text block's content: a string, or the parts of a text built from rich text. */
+type TailText = string | PiRichTextRowText;
+
+const isTailText = (value: unknown): value is TailText =>
+	typeof value === "string" || value instanceof PiRichTextRowText;
+
+/** The text with `change` applied to each string that is known exactly. */
+function mapText(value: TailText, change: (text: string) => string): TailText {
+	if (typeof value === "string") return change(value);
+	return new PiRichTextRowText(
+		value.tokens.map((token) =>
+			"exact" in token
+				? { exact: change(token.exact) }
+				: "close" in token
+					? { open: change(token.open), close: change(token.close) }
+					: { ...token, open: change(token.open) },
+		),
+	);
+}
+
+/** The texts one behind the other, a line break between two. */
+function joinText(texts: readonly TailText[]): TailText {
+	if (texts.every((value) => typeof value === "string"))
+		return texts.join("\n");
+	const tokens = texts.flatMap((value, index) => [
+		...(index ? [{ exact: "\n" }] : []),
+		...(typeof value === "string" ? [{ exact: value }] : value.tokens),
+	]);
+	return new PiRichTextRowText(tokens);
 }
 
 const OMITTED_IMAGE = "[image omitted: model does not support vision]";
@@ -153,6 +188,24 @@ export function piEncodeChainTail(
 				)
 			: wellFormed;
 	};
+	/** The text of a tool output, in JSON where the model needs that. */
+	const toolOutput = (
+		values: readonly TailText[],
+		result: Record<string, unknown>,
+	): TailText => {
+		const joined = mapText(joinText(values), text);
+		// openai-shared.ts wrapToolResultAsJson; the switch is newer than 19.1.0.
+		if (!object(model.compat)?.wrapToolResultJson) return joined;
+		const [open, close] = [`{"${result.isError ? "error" : "output"}":"`, '"}'];
+		const inner = mapText(joined, (part) => JSON.stringify(part).slice(1, -1));
+		return typeof inner === "string"
+			? open + inner + close
+			: new PiRichTextRowText([
+					{ exact: open },
+					...inner.tokens,
+					{ exact: close },
+				]);
+	};
 	const supportsImages = model.input?.includes("image") === true;
 	const image = (block: Record<string, unknown>) => {
 		const detail =
@@ -187,7 +240,8 @@ export function piEncodeChainTail(
 	}
 	const replayed = replayedTurnItems(assistant, responseItems, outputs, model);
 	if (!replayed) return undefined;
-	const items: unknown[] = [...replayed.items];
+	// The rows Oh My Pi makes of the messages, before the provider encodes them.
+	const rows: Record<string, unknown>[] = [];
 	for (const value of messages) {
 		let message = object(value);
 		if (!message || message.providerPayload !== undefined) return undefined;
@@ -214,30 +268,15 @@ export function piEncodeChainTail(
 		) {
 			const pattern = harmony ? undefined : piRichTextRowPattern(message);
 			if (!pattern || "refusal" in pattern) return undefined;
-			const input: unknown[] = [
-				{
-					type: "input_text",
-					text: new PiRichTextRowText(
-						pattern.tokens.map((token) =>
-							"exact" in token ? { exact: text(token.exact) } : token,
-						),
-					),
-				},
-			];
-			const images: unknown[] = [];
-			for (const part of Array.isArray(message.content)
-				? message.content
-				: []) {
-				const block = object(part);
-				if (block?.type !== "image") continue;
-				const encoded = image(block);
-				if (!encoded) return undefined;
-				images.push(encoded);
-			}
-			if (supportsImages) input.push(...images);
-			else if (images.length)
-				input.push({ type: "input_text", text: OMITTED_IMAGE });
-			items.push({ role: "user", content: input });
+			rows.push({
+				role: "user",
+				content: [
+					{ type: "text", text: new PiRichTextRowText(pattern.tokens) },
+					...(Array.isArray(message.content)
+						? message.content.filter((part) => object(part)?.type === "image")
+						: []),
+				],
+			});
 			continue;
 		}
 		message = piOmpUserHistory(message, ompHostVersion);
@@ -281,6 +320,18 @@ export function piEncodeChainTail(
 				};
 			}
 		}
+		rows.push(message);
+	}
+	const items: unknown[] = [...replayed.items];
+	// Only the custom API names of other extensions leave open whether the host
+	// folds, and a request of theirs never continues a stored response.
+	const history =
+		piOmpFoldsUserMessages(model, ompHostVersion) === "always"
+			? piOmpFoldedHistory(rows, ompHostVersion)
+			: rows;
+	for (const value of history) {
+		const message = object(value);
+		if (!message) return undefined;
 		const user = message.role === "user" || message.role === "developer";
 		if (!user && message.role !== "toolResult") return undefined;
 		const content =
@@ -288,15 +339,17 @@ export function piEncodeChainTail(
 				? [{ type: "text", text: message.content }]
 				: message.content;
 		if (!Array.isArray(content)) return undefined;
-		const texts: string[] = [];
+		const texts: TailText[] = [];
 		const images: unknown[] = [];
 		const ordered: unknown[] = [];
 		for (const value of content) {
 			const block = object(value);
-			if (block?.type === "text" && typeof block.text === "string") {
+			if (block?.type === "text" && isTailText(block.text)) {
 				texts.push(block.text);
-				if (!user || block.text.trim())
-					ordered.push({ type: "input_text", text: text(block.text) });
+				ordered.push({
+					type: "input_text",
+					text: toolOutput([block.text], message),
+				});
 			} else if (block?.type === "image") {
 				const encoded = image(block);
 				if (!encoded) return undefined;
@@ -307,8 +360,8 @@ export function piEncodeChainTail(
 		if (user) {
 			// User input groups text before images; tool output retains block order.
 			const input: unknown[] = texts
-				.filter((value) => value.trim())
-				.map((value) => ({ type: "input_text", text: text(value) }));
+				.filter((value) => typeof value !== "string" || value.trim())
+				.map((value) => ({ type: "input_text", text: mapText(value, text) }));
 			if (supportsImages) input.push(...images);
 			else if (images.length)
 				input.push({ type: "input_text", text: OMITTED_IMAGE });
@@ -330,17 +383,14 @@ export function piEncodeChainTail(
 			(callType !== "function_call" && callType !== "custom_tool_call")
 		)
 			return undefined;
-		const joined = texts.join("\n");
+		if (images.length && !supportsImages) {
+			const only = texts.length === 1 ? texts[0] : undefined;
+			// An empty text leaves no line of its own in front of the note.
+			if (only === "") texts.pop();
+			texts.push(OMITTED_IMAGE);
+		}
 		const output =
-			images.length && supportsImages
-				? ordered
-				: text(
-						images.length && !supportsImages
-							? joined
-								? `${joined}\n${OMITTED_IMAGE}`
-								: OMITTED_IMAGE
-							: joined,
-					);
+			images.length && supportsImages ? ordered : toolOutput(texts, message);
 		items.push({
 			type:
 				callType === "custom_tool_call"

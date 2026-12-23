@@ -1,4 +1,7 @@
-import { PI_HISTORY_ORIGIN } from "./pi-dispatch-agent-history";
+import {
+	PI_HISTORY_ORIGIN,
+	piOmpMentionedMedia,
+} from "./pi-dispatch-agent-history";
 import type { PiChatHistoryModel } from "./pi-dispatch-chat-history";
 import {
 	matchPiKiroText,
@@ -317,7 +320,7 @@ const IMAGE_NOTE_ANYWHERE =
 	/\[(?:\d+ )?images? omitted: |Image reading is disabled\.|<image path="/;
 // vision-guard.ts flattenFallbackMediaBlocks, used by the converter from 19.6.0
 // on. Before that it sends nothing for audio and video.
-const MEDIA_NOTE = /\[\s*(?:audio|video)\s*omitted\s*:[^\]]*\]/y;
+export const PI_OMP_MEDIA_NOTE = /\[\s*(?:audio|video)\s*omitted\s*:[^\]]*\]/y;
 const MEDIA_FALLBACK_SINCE = [19, 6, 0] as const;
 const IMAGE_SLOT: PiKiroToken = {
 	any: [
@@ -362,12 +365,15 @@ interface UserContent {
 }
 
 /** The text and media blocks of one message. */
-function contentTokens(
+export function piOmpContentTokens(
 	content: unknown,
 	ompHostVersion: string | undefined,
 ): UserContent {
 	if (typeof content === "string")
-		return contentTokens([{ type: "text", text: content }], ompHostVersion);
+		return piOmpContentTokens(
+			[{ type: "text", text: content }],
+			ompHostVersion,
+		);
 	if (!Array.isArray(content)) throw new Unmodeled("message content");
 	const fallback = !ompVersionBefore(ompHostVersion, MEDIA_FALLBACK_SINCE);
 	const tokens: PiKiroToken[] = [];
@@ -380,7 +386,9 @@ function contentTokens(
 		} else if (block?.type === "image") tokens.push(IMAGE_SLOT);
 		else if (block?.type === "audio" || block?.type === "video") {
 			if (!fallback) continue;
-			tokens.push(object(block.preview) ? IMAGE_SLOT : { pattern: MEDIA_NOTE });
+			tokens.push(
+				object(block.preview) ? IMAGE_SLOT : { pattern: PI_OMP_MEDIA_NOTE },
+			);
 		} else throw new Unmodeled("content block");
 	}
 	return { tokens, images: imageCount(content, ompHostVersion), blank };
@@ -487,7 +495,7 @@ function executionTokens(message: Fields): PiKiroToken[] {
 }
 
 /** One prepared non-assistant message as the host's convertToLlm sends it. */
-function userTokens(
+export function piOmpUserTokens(
 	message: Fields,
 	staleResult: boolean,
 	ompHostVersion: string | undefined,
@@ -508,21 +516,24 @@ function userTokens(
 	}
 	if (origin.role === "fileMention" && Array.isArray(origin.files)) {
 		const files = origin.files.map(object);
-		const images = files.filter((file) => file?.image);
+		const media = piOmpContentTokens(
+			files.flatMap((file) => piOmpMentionedMedia(file, ompHostVersion)),
+			ompHostVersion,
+		);
 		return {
 			tokens: [
 				...files.map((file) => ({
 					open: `<file path="${String(file?.path)}">`,
 					close: "</file>",
 				})),
-				...images.map(() => IMAGE_SLOT),
+				...media.tokens,
 			],
-			images: images.length,
+			images: media.images,
 		};
 	}
 	if (origin.role === "compactionSummary" || origin.role === "branchSummary") {
 		if (origin.blocks !== undefined || origin.retainedPrompts !== undefined)
-			return contentTokens(
+			return piOmpContentTokens(
 				[
 					{ type: "text", text: origin.summary },
 					...(Array.isArray(origin.retainedPrompts)
@@ -532,7 +543,7 @@ function userTokens(
 				],
 				ompHostVersion,
 			);
-		const images = contentTokens(
+		const images = piOmpContentTokens(
 			Array.isArray(origin.images) ? origin.images : [],
 			ompHostVersion,
 		);
@@ -542,7 +553,7 @@ function userTokens(
 		};
 	}
 	if (origin.role === "bashExecution" || origin.role === "pythonExecution") {
-		const images = contentTokens(
+		const images = piOmpContentTokens(
 			Array.isArray(origin.images) ? origin.images : [],
 			ompHostVersion,
 		);
@@ -554,7 +565,7 @@ function userTokens(
 	const content = message.content;
 	const first = Array.isArray(content) ? object(content[0])?.text : content;
 	const media = () =>
-		contentTokens(
+		piOmpContentTokens(
 			Array.isArray(content)
 				? content.filter((value) => object(value)?.type !== "text")
 				: [],
@@ -620,7 +631,7 @@ function userTokens(
 			images: blocks.images,
 		};
 	}
-	const body = contentTokens(
+	const body = piOmpContentTokens(
 		userCustom ? origin.content : content,
 		ompHostVersion,
 	);
@@ -742,7 +753,7 @@ export function piKiroPlan(
 				entries.push({
 					role: "user",
 					blank: false,
-					...userTokens(message, isStaleResult(message), ompHostVersion),
+					...piOmpUserTokens(message, isStaleResult(message), ompHostVersion),
 					results: [],
 					// session/messages.ts convertMessageAt, from 19.2.0: a quote of
 					// interrupted thinking goes only to models that may read it.

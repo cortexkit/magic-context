@@ -3,6 +3,7 @@
  * Source citations below are in @oh-my-pi/pi-ai/src/providers/.
  */
 import { piOmitsTruncatedAssistant } from "./pi-dispatch-assistant-history";
+import { piChatToolAudio } from "./pi-dispatch-tool-media";
 import { piToolCallPairing } from "./pi-dispatch-tool-pairing";
 
 export interface PiChatHistoryModel {
@@ -17,10 +18,17 @@ export interface PiChatHistoryModel {
 export type PiChatHistoryStep =
 	| { kind: "source"; index: number }
 	| { kind: "note"; text: string }
-	| { kind: "images"; urls: readonly string[] };
+	| {
+			kind: "images";
+			urls: readonly string[];
+			/** Set when audio stands among the images: the whole content of the row. */
+			content?: readonly unknown[];
+	  };
 
 const MAX_EXACT_UNITS = 32 * 1024 * 1024;
 const IMAGE_CAPTION = "Attached image(s) from tool result:";
+// openai-completions.ts convertMessages, 19.8.0 to 19.8.10 :3293.
+const MEDIA_CAPTION = "Attached media from tool result:";
 
 function object(value: unknown): Record<string, unknown> | undefined {
 	return value && typeof value === "object" && !Array.isArray(value)
@@ -65,12 +73,23 @@ function omitsAssistant(
 	);
 }
 
+/**
+ * APIs whose requests can come from the Chat Completions converter. Oh My Pi
+ * sends "openrouter" models through it when PI_OPENROUTER_RESPONSES is 0
+ * (@oh-my-pi/pi-ai stream.ts, 19.8.10 :1542), else through the Responses one,
+ * whose requests are not compared with this plan.
+ */
+export function piChatApi(api: string | undefined): boolean {
+	return api === "openai-completions" || api === "openrouter";
+}
+
 /** Snapshot omitted assistants, exact orphan-result notes and positioned tool images. */
 export function piChatHistoryPlan(
 	messages: readonly unknown[],
 	model: PiChatHistoryModel | undefined,
+	ompHostVersion?: string,
 ): readonly PiChatHistoryStep[] | undefined {
-	if (model?.api !== "openai-completions") return undefined;
+	if (!model || !piChatApi(model.api)) return undefined;
 	const compat = object(model.compat) ?? {};
 	// The input is the shared host-window projection, so every result already
 	// sits in its call's window: Oh My Pi moved it there when another message
@@ -163,11 +182,18 @@ export function piChatHistoryPlan(
 	}
 	const steps: PiChatHistoryStep[] = [];
 	let images: string[] = [];
+	let media: unknown[] = [];
 	const flushImages = () => {
-		if (images.length) {
-			steps.push({ kind: "images", urls: images });
-			images = [];
-		}
+		if (media.length)
+			steps.push({
+				kind: "images",
+				urls: images,
+				...(media.length > images.length
+					? { content: [{ type: "text", text: MEDIA_CAPTION }, ...media] }
+					: {}),
+			});
+		images = [];
+		media = [];
 	};
 	const vision =
 		model.input?.includes("image") === true && compat.stripImageInput !== true;
@@ -176,15 +202,19 @@ export function piChatHistoryPlan(
 			step.kind === "source" ? object(messages[step.index]) : undefined;
 		if (message?.role !== "toolResult") flushImages();
 		steps.push(step);
-		if (
-			message?.role !== "toolResult" ||
-			!vision ||
-			!Array.isArray(message.content)
-		)
+		if (message?.role !== "toolResult" || !Array.isArray(message.content))
 			continue;
 		for (const value of message.content) {
 			const block = object(value);
-			if (block?.type !== "image") continue;
+			const audio =
+				block?.type === "audio" &&
+				piChatToolAudio(block, model, ompHostVersion);
+			if (audio) {
+				if (compat.requiresAssistantAfterToolResult === true) return undefined;
+				media.push(audio);
+				continue;
+			}
+			if (block?.type !== "image" || !vision) continue;
 			// The Chat serializer collects images from adjacent tool results into one
 			// captioned user message after all those results. Its exact position binds
 			// the images to that result group, not to another turn or call.
@@ -201,6 +231,7 @@ export function piChatHistoryPlan(
 			exactUnits += url.length;
 			if (exactUnits > MAX_EXACT_UNITS) return undefined;
 			images.push(url);
+			media.push({ type: "image_url", image_url: { url } });
 		}
 	}
 	flushImages();

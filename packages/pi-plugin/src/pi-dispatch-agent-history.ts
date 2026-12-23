@@ -124,6 +124,22 @@ export function piOmpIncomingAgentMessage(
 }
 
 /**
+ * The media blocks Oh My Pi sends for one mentioned file; none for a text file.
+ * From 19.6.0 a mentioned audio or video file goes into the row of the image
+ * files, a video in place of its preview image (pi-coding-agent
+ * session/messages.ts, convertToLlm case "fileMention", 19.8.10 :1276-1300).
+ * 19.5.1 and earlier know only images there.
+ */
+export function piOmpMentionedMedia(
+	file: Record<string, unknown> | undefined,
+	ompHostVersion?: string,
+): unknown[] {
+	if (ompVersionBefore(ompHostVersion, [19, 6, 0]))
+		return file?.image ? [file.image] : [];
+	return [file?.video || file?.image, file?.audio].filter(Boolean);
+}
+
+/**
  * Map Oh My Pi custom messages and compaction summaries to their outgoing row
  * shapes. `model` is the receiving model, for the rows that depend on it.
  */
@@ -144,13 +160,13 @@ export function piAgentHistory(
 		if (message.role === "fileMention") {
 			if (!api || !CHECKED_FILE_MENTION_APIS.has(api)) return [value];
 			if (!Array.isArray(message.files)) return [value];
-			const text = message.files.filter((file) => !object(file)?.image);
-			const images = message.files.flatMap((file) =>
-				object(file)?.image ? [object(file)!.image] : [],
-			);
-			// OMP 18.18.6 splits text files into a user-attributed developer row
-			// and image files into a user row. Only their shapes are needed here;
-			// exact file envelopes are indexed lazily by the foreign-row guard.
+			const blocks = (file: unknown) =>
+				piOmpMentionedMedia(object(file), ompHostVersion);
+			const text = message.files.filter((file) => !blocks(file).length);
+			const media = message.files.filter((file) => blocks(file).length);
+			// OMP splits text files into a user-attributed developer row and media
+			// files into a user row. Only their shapes are needed here; exact file
+			// envelopes are indexed lazily by the foreign-row guard.
 			return [
 				...(text.length
 					? [
@@ -164,20 +180,17 @@ export function piAgentHistory(
 							},
 						]
 					: []),
-				...(images.length
+				...(media.length
 					? [
 							{
 								...message,
 								role: "user",
 								attribution: "user",
 								content: [
-									{ type: "text", text: "Image file context" },
-									...images,
+									{ type: "text", text: "Media file context" },
+									...media.flatMap(blocks),
 								],
-								[PI_HISTORY_ORIGIN]: {
-									...message,
-									files: message.files.filter((file) => object(file)?.image),
-								},
+								[PI_HISTORY_ORIGIN]: { ...message, files: media },
 							},
 						]
 					: []),

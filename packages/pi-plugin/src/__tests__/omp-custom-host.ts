@@ -92,7 +92,7 @@ export const CUSTOM_HOST_APIS = [
 ] as const;
 export type CustomHostApi = (typeof CUSTOM_HOST_APIS)[number];
 
-const classOf = (api: CustomHostApi) =>
+const classOf = (api: string) =>
 	api === "anthropic-messages" ||
 	api === "bedrock-converse-stream" ||
 	api === "kiro-api"
@@ -100,7 +100,7 @@ const classOf = (api: CustomHostApi) =>
 		: api.startsWith("google")
 			? "gemini"
 			: "gpt";
-const providers: Partial<Record<CustomHostApi, string>> = {
+const providers: Partial<Record<string, string>> = {
 	"anthropic-messages": "anthropic",
 	"openai-codex-responses": "openai-codex",
 	"bedrock-converse-stream": "amazon-bedrock",
@@ -115,7 +115,7 @@ const ids = {
 
 /** A receiving model of `api`, with every compat switch the converters read. */
 export function customHostModel(
-	api: CustomHostApi,
+	api: CustomHostApi | "openrouter" | "extension-api",
 	overrides: Record<string, unknown> = {},
 ) {
 	const family = classOf(api);
@@ -175,131 +175,147 @@ async function capture(
 	return payload;
 }
 
-export const customHosts = await Promise.all(
-	definitions.map(async (definition) => {
-		const agent = packageRoot(`omp-coding-agent-${definition.alias}`);
-		const ai = `${packageRoot(`omp-pi-ai-${definition.alias}`)}src/providers/`;
-		const digest = createHash("sha256")
-			.update(readFileSync(`${agent}src/session/messages.ts`))
-			.digest("hex");
-		if (digest !== definition.messages)
-			throw new Error(
-				`the installed conversion is not the one of ${definition.version}`,
-			);
-		const provider = (file: string) => import(`${ai}${file}.ts`);
-		const optional = (file: string) => provider(file).catch(() => undefined);
-		const messages = await import(`${agent}src/session/messages.ts`);
-		const [anthropic, chat, responses, shared, codex, google] =
-			await Promise.all([
-				provider("anthropic"),
-				provider("openai-completions"),
-				provider("openai-responses"),
-				provider("openai-shared"),
-				provider("openai-codex-responses"),
-				provider("google-shared"),
-			]);
-		const bedrock = await provider("amazon-bedrock");
-		const ollama = await provider("ollama");
-		// 19.x has no Gemini CLI provider; Kiro exists from 18.22.2 on.
-		const geminiCli = await optional("google-gemini-cli");
-		const kiro = await optional("kiro/stream");
+/**
+ * The conversion and the serializers of the packages at `agent` and `aiRoot`,
+ * both ending in a slash. `digest` is the published session/messages.ts.
+ */
+export const loadCustomHost = async (
+	version: string,
+	agent: string,
+	aiRoot: string,
+	digest?: string,
+) => {
+	const ai = `${aiRoot}src/providers/`;
+	const found = createHash("sha256")
+		.update(readFileSync(`${agent}src/session/messages.ts`))
+		.digest("hex");
+	if (digest && found !== digest)
+		throw new Error(`the installed conversion is not the one of ${version}`);
+	const provider = (file: string) => import(`${ai}${file}.ts`);
+	const optional = (file: string) => provider(file).catch(() => undefined);
+	const messages = await import(`${agent}src/session/messages.ts`);
+	const [anthropic, chat, responses, shared, codex, google] = await Promise.all(
+		[
+			provider("anthropic"),
+			provider("openai-completions"),
+			provider("openai-responses"),
+			provider("openai-shared"),
+			provider("openai-codex-responses"),
+			provider("google-shared"),
+		],
+	);
+	const bedrock = await provider("amazon-bedrock");
+	const ollama = await provider("ollama");
+	// 19.x has no Gemini CLI provider; Kiro exists from 18.22.2 on.
+	const geminiCli = await optional("google-gemini-cli");
+	const kiro = await optional("kiro/stream");
 
-		/** What the host hands the provider for `prepared`, the context hook's result. */
-		const convert = (
-			prepared: readonly Message[],
-			model: CustomHostModel,
-		): Message[] =>
-			messages.convertToLlm(
-				// sdk.ts transformContext wraps before convertToLlm.
-				messages.wrapSteeringForModel(structuredClone(prepared)),
-				model,
-			);
-		const encode = async (
-			converted: readonly Message[],
-			model: CustomHostModel,
-		): Promise<Body> => {
-			const context = {
-				systemPrompt: ["base instructions", "more instructions"],
-				messages: converted,
-				tools: [],
-			};
-			switch (model.api) {
-				case "anthropic-messages":
-					return {
-						system: [{ type: "text", text: "base instructions" }],
-						max_tokens: 100,
-						messages: anthropic.convertAnthropicMessages(
-							converted,
-							model,
-							false,
-						),
-					};
-				case "openai-completions":
-					return {
-						messages: chat.convertMessages(model, context, model.compat),
-					};
-				case "openai-responses":
-					return responses.buildParams(model, context, undefined, undefined)
-						.params;
-				case "azure-openai-responses":
-					// The options of azure-openai-responses.ts buildParams.
-					return {
-						input: shared.buildResponsesInput({
-							model,
-							context,
-							strictResponsesPairing: true,
-							supportsImageDetailOriginal: false,
-							systemRole: "system",
-							nativeHistory: { replay: true, filterReasoning: false },
-							includeThinkingSignatures: true,
-							developerStringContent: true,
-							preserveAssistantMessageIds: true,
-							repairOrphanOutputs: true,
-						}),
-					};
-				case "openai-codex-responses":
-					return codex.buildTransformedCodexRequestBody(
+	/** What the host hands the provider for `prepared`, the context hook's result. */
+	const convert = (
+		prepared: readonly Message[],
+		model: CustomHostModel,
+	): Message[] =>
+		messages.convertToLlm(
+			// sdk.ts transformContext wraps before convertToLlm.
+			messages.wrapSteeringForModel(structuredClone(prepared)),
+			model,
+		);
+	const encode = async (
+		converted: readonly Message[],
+		model: CustomHostModel,
+	): Promise<Body> => {
+		const context = {
+			systemPrompt: ["base instructions", "more instructions"],
+			messages: converted,
+			tools: [],
+		};
+		switch (model.api) {
+			case "anthropic-messages":
+				return {
+					system: [{ type: "text", text: "base instructions" }],
+					max_tokens: 100,
+					messages: anthropic.convertAnthropicMessages(converted, model, false),
+				};
+			case "openai-completions":
+			case "openrouter":
+				return {
+					messages: chat.convertMessages(model, context, model.compat),
+				};
+			case "openai-responses":
+				return responses.buildParams(model, context, undefined, undefined)
+					.params;
+			case "azure-openai-responses":
+				// The options of azure-openai-responses.ts buildParams.
+				return {
+					input: shared.buildResponsesInput({
 						model,
 						context,
-						undefined,
-						"fixture-cache",
-					);
-				case "google-generative-ai":
-				case "google-vertex":
-					return google.buildGoogleGenerateContentParams(model, context, {});
-				case "google-gemini-cli":
-					return geminiCli.buildRequest(model, context, "project", {});
-				case "bedrock-converse-stream":
-					return capture(bedrock.streamBedrock, model, context);
-				case "ollama-chat":
-					return capture(ollama.streamOllama, model, context);
-				case "kiro-api":
-					return capture(kiro.streamKiro, model, context);
-			}
-		};
-		return {
-			version: definition.version as string,
-			agent,
-			supports: (api: CustomHostApi) =>
-				(api !== "google-gemini-cli" || !!geminiCli) &&
-				(api !== "kiro-api" || !!kiro),
-			convert,
-			encode,
-			/** The provider request for `prepared`. */
-			send: (prepared: readonly Message[], model: CustomHostModel) =>
-				encode(convert(prepared, model), model),
-			/** The items a Responses converter makes of `converted` alone. */
-			items: (converted: readonly Message[], model: CustomHostModel): Body[] =>
-				model.api === "openai-codex-responses"
-					? codex.convertCodexResponsesMessages(model, { messages: converted })
-					: shared.buildResponsesInput({
-							model,
-							context: { messages: converted },
-							strictResponsesPairing: false,
-							supportsImageDetailOriginal: false,
-							nativeHistory: { replay: true, filterReasoning: false },
-						}),
-		};
-	}),
+						strictResponsesPairing: true,
+						supportsImageDetailOriginal: false,
+						systemRole: "system",
+						nativeHistory: { replay: true, filterReasoning: false },
+						includeThinkingSignatures: true,
+						developerStringContent: true,
+						preserveAssistantMessageIds: true,
+						repairOrphanOutputs: true,
+					}),
+				};
+			case "openai-codex-responses":
+				return codex.buildTransformedCodexRequestBody(
+					model,
+					context,
+					undefined,
+					"fixture-cache",
+				);
+			case "google-generative-ai":
+			case "google-vertex":
+				return google.buildGoogleGenerateContentParams(model, context, {});
+			case "google-gemini-cli":
+				return geminiCli.buildRequest(model, context, "project", {});
+			case "bedrock-converse-stream":
+				return capture(bedrock.streamBedrock, model, context);
+			case "ollama-chat":
+				return capture(ollama.streamOllama, model, context);
+			case "kiro-api":
+				return capture(kiro.streamKiro, model, context);
+			default:
+				// An extension's own API, handed on to the host's Chat streamer.
+				return capture(chat.streamOpenAICompletions, model, context);
+		}
+	};
+	return {
+		version,
+		agent,
+		supports: (api: CustomHostApi) =>
+			(api !== "google-gemini-cli" || !!geminiCli) &&
+			(api !== "kiro-api" || !!kiro),
+		convert,
+		encode,
+		/** The provider request for `prepared`. */
+		send: (prepared: readonly Message[], model: CustomHostModel) =>
+			encode(convert(prepared, model), model),
+		/** The items a Responses converter makes of `converted` alone. */
+		items: (converted: readonly Message[], model: CustomHostModel): Body[] =>
+			model.api === "openai-codex-responses"
+				? codex.convertCodexResponsesMessages(model, { messages: converted })
+				: shared.buildResponsesInput({
+						model,
+						context: { messages: converted },
+						strictResponsesPairing: false,
+						supportsImageDetailOriginal: false,
+						nativeHistory: { replay: true, filterReasoning: false },
+					}),
+	};
+};
+export type CustomHost = Awaited<ReturnType<typeof loadCustomHost>>;
+
+export const customHosts = await Promise.all(
+	definitions.map(({ version, alias, messages }) =>
+		loadCustomHost(
+			version,
+			packageRoot(`omp-coding-agent-${alias}`),
+			packageRoot(`omp-pi-ai-${alias}`),
+			messages,
+		),
+	),
 );
-export type CustomHost = (typeof customHosts)[number];
