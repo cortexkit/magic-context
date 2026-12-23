@@ -5,6 +5,15 @@ use rusqlite::OptionalExtension;
 
 const PAGE_SIZE: usize = 50;
 
+/// A store read that fails now can succeed on a retry, so it is never
+/// `app_op_unavailable` (which tells apps this program has no search).
+fn store_unavailable() -> Refusal {
+    error(
+        "store_unavailable",
+        "The message search index could not be read.",
+    )
+}
+
 fn decode_position(payload: &str) -> Option<(AppPosition, usize)> {
     let mut fields = payload.split(',');
     let bm25 = f64::from_bits(u64::from_str_radix(fields.next()?, 16).ok()?);
@@ -49,8 +58,10 @@ impl Replica {
                 "The message index has an ambiguous session id.",
             ));
         }
-        let conn = self.context.as_ref().ok_or_else(unavailable)?;
-        let tx = conn.unchecked_transaction().map_err(|_| unavailable())?;
+        let conn = self.context.as_ref().ok_or_else(store_unavailable)?;
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|_| store_unavailable())?;
         let read_harness = || {
             tx.query_row(
                 "SELECT harness FROM message_history_index WHERE session_id=?1",
@@ -59,7 +70,7 @@ impl Replica {
             )
             .optional()
             .map(Option::flatten)
-            .map_err(|_| unavailable())
+            .map_err(|_| store_unavailable())
         };
         // Pin the page's SQLite snapshot and coverage generation together.
         let mut coverage = self.message_coverage.borrow_mut();
@@ -80,9 +91,9 @@ impl Replica {
         }
         // The rows can carry an earlier name of this chat. A name the chat
         // left has none.
-        let name = storage_of(conn, &key.harness, &key.session).map_err(|_| unavailable())?;
+        let name = storage_of(conn, &key.harness, &key.session).map_err(|_| store_unavailable())?;
         let mixed: bool = match &name {
-            Some(name) => conn.query_row("SELECT EXISTS(SELECT 1 FROM message_history_source WHERE session_id=?1 AND harness<>?2)", params![name.id(),name.harness()], |row| row.get(0)).map_err(|_| unavailable())?,
+            Some(name) => conn.query_row("SELECT EXISTS(SELECT 1 FROM message_history_source WHERE session_id=?1 AND harness<>?2)", params![name.id(),name.harness()], |row| row.get(0)).map_err(|_| store_unavailable())?,
             None => false,
         };
         if mixed {
@@ -93,7 +104,7 @@ impl Replica {
         }
         let identity =
             summaries::search_identity(conn, &key, query, snapshot.newest, &snapshot.compartments)
-                .map_err(|_| unavailable())?;
+                .map_err(|_| store_unavailable())?;
         let (after, seen) = match p.get("cursor").filter(|v| !v.is_null()) {
             None => (None, 0),
             Some(value) => {
@@ -137,11 +148,15 @@ impl Replica {
                 seen + PAGE_SIZE
             )
         });
-        let hits: Vec<Value> = hits.into_iter().take(PAGE_SIZE).map(|(hit, _)| {
-            let at_ms: Option<i64> = conn.query_row("SELECT message_time_ms FROM message_fts_rowid_map WHERE session_id=?1 AND message_ordinal=?2", params![name.as_ref().map(|name| name.id()), hit.number], |row| row.get(0)).ok().flatten();
-            let compartment = snapshot.compartments.iter().find(|c| c.first_message_ordinal <= hit.number && c.last_message_ordinal >= hit.number);
-            json!({"session":key, "message_id":hit.message_id, "role":hit.role, "at_ms":at_ms, "snippet":hit.content, "match_ranges":match_ranges(&hit.content, query), "source":"message", "ordinal":hit.number, "score":hit.score, "compartment_id":compartment.map(|c| c.id()), "agent_id":null, "agent_resolution":"client", "project":null, "project_source":null, "ref":null})
-        }).collect();
+        let hits: Vec<Value> = hits
+            .into_iter()
+            .take(PAGE_SIZE)
+            .map(|(hit, _)| {
+                let at_ms: Option<i64> = conn.query_row("SELECT message_time_ms FROM message_fts_rowid_map WHERE session_id=?1 AND message_ordinal=?2", params![name.as_ref().map(|name| name.id()), hit.number], |row| row.get(0)).optional().map_err(|_| store_unavailable())?.flatten();
+                let compartment = snapshot.compartments.iter().find(|c| c.first_message_ordinal <= hit.number && c.last_message_ordinal >= hit.number);
+                Ok(json!({"session":key, "message_id":hit.message_id, "role":hit.role, "at_ms":at_ms, "snippet":hit.content, "match_ranges":match_ranges(&hit.content, query), "source":"message", "ordinal":hit.number, "score":hit.score, "compartment_id":compartment.map(|c| c.id()), "agent_id":null, "agent_resolution":"client", "project":null, "project_source":null, "ref":null}))
+            })
+            .collect::<Result<_, Refusal>>()?;
         let mut fields = json!({"next_cursor":next_cursor, "hits":hits, "complete":true, "agent_resolution":"client", "diagnostics":{"omitted_sessions":0, "project_resolution":{"status":"ok"}}, "source_status":{"message":"ok"}});
         envelope("context.search", &mut fields);
         Ok(fields)

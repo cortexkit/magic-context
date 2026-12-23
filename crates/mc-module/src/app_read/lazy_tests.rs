@@ -224,7 +224,7 @@ fn app_read_lazy_search_refuses_unloaded_cross_harness_collision() {
     assert!(!lazy.cache.checkpoints.contains(&other.key));
     assert_eq!(
         lazy.read("context.search", &p).unwrap_err().code,
-        "app_op_unavailable"
+        "store_unavailable"
     );
 }
 
