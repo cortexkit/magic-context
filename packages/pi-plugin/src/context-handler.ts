@@ -6712,7 +6712,7 @@ export function registerPiContextHandler(
 					: { refusedInputTokens, newestRefusedTag }),
 				emergencyWall: {
 					usableWindowTokens: usageContextLimit ?? 0,
-					proven: providerReadingAtWindow,
+					provenBy: providerReadingAtWindow ? "reading" : null,
 				},
 				providerOverflowRecovery:
 					emergencyRecoveryArmed &&

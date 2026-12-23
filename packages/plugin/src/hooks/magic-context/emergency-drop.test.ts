@@ -857,7 +857,7 @@ describe("planEmergencyDrop — a request at the window whose fixed part is abov
         usagePercentage: (served / USABLE) * 100,
         priorInputSample: 0,
         hasPriorDrop: false,
-        wall: { usableWindowTokens: USABLE, proven: true },
+        wall: { usableWindowTokens: USABLE, provenBy: "reading" },
     };
 
     it("drops every candidate in the usual order when the request then fits, and says why", () => {
@@ -877,7 +877,7 @@ describe("planEmergencyDrop — a request at the window whose fixed part is abov
             usagePercentage: 60,
             hasPriorDrop: true,
             priorInputSample: 1,
-            wall: { usableWindowTokens: USABLE, proven: false },
+            wall: { usableWindowTokens: USABLE, provenBy: null },
             refusedInputTokens: served,
         });
         expect(plan.tagNumbers).toEqual([2, 1]);
@@ -885,7 +885,7 @@ describe("planEmergencyDrop — a request at the window whose fixed part is abov
     });
 
     it("keeps everything when the provider has not shown the request is at the window", () => {
-        for (const wall of [undefined, { usableWindowTokens: USABLE, proven: false }]) {
+        for (const wall of [undefined, { usableWindowTokens: USABLE, provenBy: null }]) {
             const plan = planEmergencyDrop({ ...base, wall });
             expect(plan).toMatchObject({ shouldDrop: false, tagNumbers: [] });
             expect(plan.reason).toBe(planEmergencyDrop({ ...base, wall: undefined }).reason);
@@ -911,7 +911,7 @@ describe("planEmergencyDrop — a request at the window whose fixed part is abov
                 .shouldDrop,
         ).toBe(true);
         expect(
-            planEmergencyDrop({ ...base, wall: { usableWindowTokens: 0, proven: true } })
+            planEmergencyDrop({ ...base, wall: { usableWindowTokens: 0, provenBy: "reading" } })
                 .shouldDrop,
         ).toBe(false);
     });
@@ -924,7 +924,7 @@ describe("planEmergencyDrop — a request at the window whose fixed part is abov
         const plan = (tokens: number) =>
             planEmergencyDrop({
                 ...base,
-                wall: { usableWindowTokens: USABLE, proven: false },
+                wall: { usableWindowTokens: USABLE, provenBy: null },
                 floorTags: [...tools, followUp(tokens)],
                 refusedInputTokens: served,
             });
@@ -932,18 +932,56 @@ describe("planEmergencyDrop — a request at the window whose fixed part is abov
         expect(plan(7_000).shouldDrop).toBe(false);
     });
 
-    it("leaves a request that already fits alone for a handful of tokens, not one that does not", () => {
-        const small = [output(1, "bash", 900)];
-        const plan = (current: number) =>
-            planEmergencyDrop({
+    const only = (tokens: number, input: Parameters<typeof planEmergencyDrop>[0]) => {
+        const tags = [output(1, "read", tokens)];
+        return planEmergencyDrop({ ...input, tags, floorTags: tags });
+    };
+
+    it("keeps a small result after a reading, over the usable window or not", () => {
+        // The provider accepted the request it read. Losing a result for a few
+        // tokens would leave the session at the window anyway.
+        for (const current of [USABLE - 500, USABLE + 500])
+            for (const passAlreadyPriced of [false, true]) {
+                const input = {
+                    ...base,
+                    currentTotalInputTokens: current,
+                    usagePercentage: (current / USABLE) * 100,
+                    passAlreadyPriced,
+                };
+                const plan = only(1_999, input);
+                expect(plan).toMatchObject({ shouldDrop: false, tagNumbers: [] });
+                expect(plan.reason).toContain("reclaim≈1999 < 2000");
+                expect(only(2_000, input).tagNumbers).toEqual([1]);
+            }
+    });
+
+    it("drops a small result after a refusal when the request does not fit without that", () => {
+        const refusedAt = (refusedInputTokens: number) =>
+            only(900, {
                 ...base,
-                tags: small,
-                floorTags: small,
-                currentTotalInputTokens: current,
-                usagePercentage: 96,
+                currentTotalInputTokens: 0,
+                usagePercentage: 60,
+                wall: { usableWindowTokens: USABLE, provenBy: null },
+                refusedInputTokens,
             });
-        expect(plan(USABLE - 500).shouldDrop).toBe(false);
-        expect(plan(USABLE + 500).tagNumbers).toEqual([1]);
+        expect(refusedAt(USABLE + 500).tagNumbers).toEqual([1]);
+        // By this count the refused request already fits: too little to gain.
+        expect(refusedAt(USABLE - 500).shouldDrop).toBe(false);
+    });
+
+    it("asks for 2% of a large window after a reading, not after a refusal", () => {
+        const usable = 200_000;
+        const input = {
+            ...base,
+            ceilingTokens: 130_000,
+            currentTotalInputTokens: usable + 500,
+            usagePercentage: 100.25,
+            wall: { usableWindowTokens: usable, provenBy: "reading" as const },
+        };
+        expect(only(3_000, input).reason).toContain("reclaim≈3000 < 4000");
+        expect(only(3_000, input).shouldDrop).toBe(false);
+        expect(only(4_000, input).tagNumbers).toEqual([1]);
+        expect(only(3_000, { ...input, refusedInputTokens: usable + 500 }).tagNumbers).toEqual([1]);
     });
 
     it("changes nothing when the fixed part is below the ceiling", () => {

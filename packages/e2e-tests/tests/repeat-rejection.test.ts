@@ -346,9 +346,14 @@ async function scenario(tightLimit: number): Promise<void> {
 		const hintCounts = [hintCount()];
 		const diagnostic = `[magic-context][${id}] provider rejected a request sent after recovery; no older history is left to summarize`;
 		const diagnosticCounts: number[] = [];
+		const summaryCounts: number[] = [];
+		const sizes = [decisions.at(-1)!.input];
 		tight = true;
 		let handledLog = log();
-		for (const name of ["resend-1", "resend-2", "resend-3"]) {
+		// The provider now refuses everything, so a resend can only make the next
+		// request smaller. Each one summarizes the oldest messages left, until
+		// none are.
+		for (const name of ["resend-1", "resend-2", "resend-3", "resend-4", "resend-5"]) {
 			const offset = handledLog.length;
 			const result = await prompt(
 				name,
@@ -357,29 +362,44 @@ async function scenario(tightLimit: number): Promise<void> {
 			expect(result.info.error?.data?.message).toContain(
 				"413 Request Entity Too Large",
 			);
-			// OpenCode can deliver either overflow event first. Only the recovery
-			// diagnostic proves the plugin has decided whether to show the hint.
-			await until(`${name} recovery rejection diagnostic`, () =>
-				log().slice(offset).includes(diagnostic) ? true : undefined,
+			// OpenCode can deliver either overflow event first. The plugin answers a
+			// rejection with the hint or with the diagnostic, so either one shows
+			// that it has decided.
+			await until(`${name} hint or recovery rejection diagnostic`, () =>
+				hintCount() > hintCounts.at(-1)! ||
+				log().slice(offset).includes(diagnostic)
+					? true
+					: undefined,
 			);
 			await hello();
 			hintCounts.push(hintCount());
 			handledLog = log();
 			diagnosticCounts.push(handledLog.slice(offset).split(diagnostic).length - 1);
 			const wire = decisions.filter((row) => row.stage === name);
+			summaryCounts.push(wire.filter((row) => row.kind === "summary").length);
+			// One request per resend, sent after any summary it waited for.
+			expect(wire.filter((row) => row.kind !== "summary")).toHaveLength(1);
 			expect(wire.at(-1)).toMatchObject({
 				kind: "rejected-413",
 				hasBlob: false,
 			});
-			expect(wire.some((row) => row.kind === "summary")).toBe(
-				name === "resend-1",
-			);
+			sizes.push(wire.at(-1)!.input);
 			console.log(
 				`[${name}] hints=${hintCount()} diagnostics=${diagnosticCounts.at(-1)} wire=${JSON.stringify(wire)}`,
 			);
 		}
-		expect(hintCounts).toEqual([1, 1, 1, 1]);
-		expect(diagnosticCounts).toEqual([1, 1, 1]);
+		expect(summaryCounts).toEqual([1, 1, 1, 0, 0]);
+		// Never both, and never neither: a rejection promises a smaller request
+		// exactly while there is history left to summarize.
+		expect(hintCounts).toEqual([1, 2, 3, 3, 3, 3]);
+		expect(diagnosticCounts).toEqual([0, 0, 1, 1, 1]);
+		// Every hint kept its promise, and no resend after the last one could have.
+		for (const [index, size] of sizes.entries()) {
+			if (index === 0) continue;
+			const hinted = index === 1 || hintCounts[index - 1]! > hintCounts[index - 2]!;
+			if (hinted) expect(size).toBeLessThan(sizes[index - 1]!);
+			else expect(size).toBeGreaterThanOrEqual(sizes[index - 1]!);
+		}
 	} finally {
 		socket?.close();
 		db?.close();

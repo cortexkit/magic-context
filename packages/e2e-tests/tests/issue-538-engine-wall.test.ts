@@ -70,6 +70,7 @@ function replyText(turn: number, targetBytes: number): string {
 interface TurnRecord {
     turn: number;
     mainRequestTokens: number | null;
+    mainRequests: number;
     rejected: boolean;
     storedPercentage: number;
     storedInputTokens: number;
@@ -84,6 +85,8 @@ interface TurnRecord {
     rematerialized: number;
     overflowDetected: number;
     bumpedTo95: number;
+    /** Passes that ran again to wait for the historian (see expectOneRecoveryPass). */
+    ranAgain: number;
 }
 
 interface CaseResult {
@@ -211,8 +214,8 @@ async function runCase(args: {
                 (request) =>
                     !isHistorian(request.body) &&
                     JSON.stringify(request.body.messages ?? []).includes(`user turn ${turn}:`),
-            )
-            .at(-1);
+            );
+        const lastMain = main.at(-1);
         const lines = readLog(logPath)
             .slice(logBefore)
             .split("\n")
@@ -225,7 +228,7 @@ async function runCase(args: {
             .get(sessionId) as Record<string, number | string | null> | null;
         turns.push({
             turn,
-            mainRequestTokens: main ? approxTokens(main.body) : null,
+            mainRequestTokens: lastMain ? approxTokens(lastMain.body) : null,
             rejected,
             storedPercentage: Math.round(Number(meta?.last_context_percentage ?? 0) * 10) / 10,
             storedInputTokens: Number(meta?.last_input_tokens ?? 0),
@@ -240,6 +243,8 @@ async function runCase(args: {
             rematerialized: countLines(lines, "rematerialized=true"),
             overflowDetected: countLines(lines, "overflow detected"),
             bumpedTo95: countLines(lines, "bumping percentage to 95%"),
+            mainRequests: main.length,
+            ranAgain: countLines(lines, "the emergency drop alone is not enough after the size refusal"),
         });
     }
     assertOnlyThrowawayDatabases(h.opencode.pid, h.dataDir);
@@ -260,6 +265,15 @@ const disposers: Array<() => Promise<void>> = [];
 afterEach(async () => {
     for (const dispose of disposers.splice(0)) await dispose();
 });
+
+/**
+ * One pass handled the turn after the rejection, and one request left. That pass
+ * first tries dropping old tool output alone. These sessions have none, so it
+ * runs again to wait for the historian, and logs the 95% bump each time.
+ */
+function expectOneRecoveryPass(turn: TurnRecord | undefined): void {
+    expect(turn).toMatchObject({ bumpedTo95: 2, ranAgain: 1, mainRequests: 1 });
+}
 
 const firstRejected = (turns: readonly TurnRecord[]) => turns.find((turn) => turn.rejected)?.turn;
 
@@ -339,7 +353,7 @@ describe("issue 538: engine rejects oversized prompts before any model call", ()
             expect(turns.some((turn) => turn.overflowDetected > 0)).toBe(true);
             // The next pass is bumped to 95% and recovers: its request is served.
             const next = turns.find((turn) => turn.turn === (wallTurn ?? 0) + 1);
-            expect(next?.bumpedTo95).toBe(1);
+            expectOneRecoveryPass(next);
             expect(next?.rejected).toBe(false);
         },
         900_000,
@@ -363,7 +377,7 @@ describe("issue 538: engine rejects oversized prompts before any model call", ()
             expect(turns.some((turn) => turn.detectedContextLimit === 262144)).toBe(true);
             expect(turns.some((turn) => turn.overflowDetected > 0)).toBe(true);
             const next = turns.find((turn) => turn.turn === (wallTurn ?? 0) + 1);
-            expect(next?.bumpedTo95).toBe(1);
+            expectOneRecoveryPass(next);
             const recoveryTokens = next?.mainRequestTokens;
             if (recoveryTokens == null) {
                 throw new Error("Case E's recovery request did not reach the mock provider");

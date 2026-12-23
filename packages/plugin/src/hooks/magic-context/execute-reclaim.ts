@@ -3,6 +3,7 @@ import { updateReplayDocument } from "../../features/magic-context/storage-repla
 import type { PendingOp, TagEntry } from "../../features/magic-context/types";
 import { sessionLog } from "../../shared/logger";
 import type { Database } from "../../shared/sqlite";
+import { UNREQUESTED_REBUILD_MIN_WINDOW_SHARE } from "./emergency-drop";
 import { capturePendingDropEligibility } from "./pending-drop-eligibility";
 import { postprocessReplaySnapshot } from "./postprocess-read-cache";
 import type { TagTarget } from "./tag-messages";
@@ -151,7 +152,8 @@ export function originateExecuteReclaim(args: {
         !args.alreadyBusting &&
         !args.summaryCanCome &&
         args.reclaimableTokens > 0 &&
-        ((args.usableWindow > 0 && args.reclaimableTokens >= args.usableWindow * 0.02) ||
+        ((args.usableWindow > 0 &&
+            args.reclaimableTokens >= args.usableWindow * UNREQUESTED_REBUILD_MIN_WINDOW_SHARE) ||
             heldPasses >= 3)
     );
 }

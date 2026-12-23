@@ -127,6 +127,8 @@ export function applyHeuristicCleanup(
     droppedInjections: number;
     emergencyDroppedTools: number;
     emergencyReclaimedTokens: number;
+    /** The emergency drop took every tool output it may take, so a later one finds none of these. */
+    emergencyDroppedAllTools: boolean;
     compressedTextTags: number;
     mutatedTextTags: number;
     droppedTokenReductions: DroppedTokenReduction[];
@@ -146,6 +148,7 @@ export function applyHeuristicCleanup(
     let droppedTools = 0;
     let emergencyDroppedTools = 0;
     let emergencyReclaimedTokens = 0;
+    let emergencyDroppedAllTools = false;
     let deduplicatedTools = 0;
     let droppedInjections = 0;
     const droppedTokenReductions: DroppedTokenReduction[] = [];
@@ -250,6 +253,10 @@ export function applyHeuristicCleanup(
                     );
                 }
             }
+            const planned = new Set(plan.tagNumbers);
+            emergencyDroppedAllTools = droppableTags.every(
+                (tag) => planned.has(tag.tagNumber) || protectedTools.has(tag.tagNumber),
+            );
             sessionLog(sessionId, `emergency tiered drop: ${plan.reason}`);
         } else {
             sessionLog(sessionId, `emergency tiered drop skipped: ${plan.reason}`);
@@ -427,6 +434,7 @@ export function applyHeuristicCleanup(
         droppedInjections,
         emergencyDroppedTools,
         emergencyReclaimedTokens,
+        emergencyDroppedAllTools,
         compressedTextTags,
         mutatedTextTags,
         droppedTokenReductions,

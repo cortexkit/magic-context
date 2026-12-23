@@ -23,6 +23,7 @@ import {
 import { getActiveCompartmentRun } from "../hooks/magic-context/compartment-runner";
 import { queueDropsForCompartmentalizedMessages } from "../hooks/magic-context/compartment-runner-drop-queue";
 import * as incremental from "../hooks/magic-context/compartment-runner-incremental";
+import { holdOverflowResendHint } from "../hooks/magic-context/provider-overflow-notice";
 import { preloadTokenizer } from "../hooks/magic-context/read-session-formatting";
 import type { MessageLike } from "../hooks/magic-context/tag-messages";
 import { createTransform, type TransformDeps } from "../hooks/magic-context/transform";
@@ -103,6 +104,8 @@ interface Options {
     lostBoundary?: boolean;
     /** Historian runs that publish a summary; later ones find nothing. */
     publishing?: number;
+    /** Messages one historian run summarizes. */
+    summarized?: number;
 }
 
 function conversation(options: Options): MessageLike[] {
@@ -253,7 +256,7 @@ async function openSession(options: Options = {}) {
         updateSessionMeta(db, SESSION, { compartmentInProgress: false });
         if (runs > (options.publishing ?? Number.POSITIVE_INFINITY)) return;
         const start = deps.boundarySnapshot?.offset ?? 1;
-        const end = start + 3;
+        const end = start + (options.summarized ?? 4) - 1;
         appendCompartments(db, SESSION, [
             {
                 sequence: getCompartments(db, SESSION).length,
@@ -700,6 +703,60 @@ describe("OpenCode 1: the first message after a provider size refusal", () => {
             await pass.finish();
             expect(s.dropped()).toBe(0);
             expect(s.notices).toHaveLength(1);
+        } finally {
+            s.historian.mockRestore();
+        }
+    });
+
+    // What the person is told if the provider refuses this request too: to send
+    // again only while a further request can still get smaller.
+    test("allows the resend hint while a summary is still being written", async () => {
+        const s = await openSession();
+        try {
+            s.refuse();
+            const pass = await s.start();
+            expect(pass.log()).toContain("sending without waiting for the compartment agent");
+            expect(holdOverflowResendHint(SESSION)).toBe(false);
+        } finally {
+            s.historian.mockRestore();
+        }
+    });
+
+    test("allows the resend hint after a wait that left older history to summarize", async () => {
+        const s = await openSession({ promptTokens: 36_000, outputs: 6 });
+        try {
+            s.refuse();
+            const pass = await s.start();
+            expect(await pass.finish()).toBe("sent");
+            expect(holdOverflowResendHint(SESSION)).toBe(false);
+        } finally {
+            s.historian.mockRestore();
+        }
+    });
+
+    test("holds the resend hint after a wait that summarized the last older history", async () => {
+        const s = await openSession({ promptTokens: 36_000, outputs: 6, summarized: 12 });
+        try {
+            s.refuse();
+            const pass = await s.start();
+            expect(pass.first).toBe("waiting");
+            expect(await pass.finish()).toBe("sent");
+            expect(s.runs()).toBe(1);
+            expect(holdOverflowResendHint(SESSION)).toBe(true);
+        } finally {
+            s.historian.mockRestore();
+        }
+    });
+
+    test("holds the resend hint after a drop of everything with no history to summarize", async () => {
+        const s = await openSession({ systemTokens: 27_000, outputs: 1, outputWords: 24_000 });
+        try {
+            s.refuse();
+            const pass = await s.start();
+            expect(pass.first).toBe("sent");
+            expect(pass.log()).not.toContain("force-starting compartment agent");
+            expect(s.dropped()).toBe(1);
+            expect(holdOverflowResendHint(SESSION)).toBe(true);
         } finally {
             s.historian.mockRestore();
         }
