@@ -563,8 +563,7 @@ impl<'a> RunnerMove<'a> {
                 (source, session_id),
                 &numbering,
                 &record,
-                &plan.moved_times(),
-                self.border(),
+                (&plan.moved_times(), self.border()),
                 closed_source.map(|source| source.queued),
                 self.project(store)?,
             )

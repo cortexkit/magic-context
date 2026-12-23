@@ -317,8 +317,8 @@ pub fn set(tx: &Connection, current: (&str, &str), storage: &StorageName) -> rus
 /// No index leads from a harness to its rows, and this is asked under the
 /// write lock, so it looks at single rows: the indexing progress, one per id,
 /// and the first and last message and tag. Two chats that use one id share
-/// the progress and continue each other's numbers, so a second one shows at
-/// an end. Rows of another harness that lie only in the middle are not seen
+/// the progress and continue each other's numbers, so the second one has the
+/// first or the last message or tag. Rows of another harness that lie only in the middle are not seen
 /// here. A harness switch has looked at every row before, in its check
 /// ([`rows_of_another_harness`]). `session_meta` is no evidence: the plugin
 /// can create a chat's row there without saying its harness.

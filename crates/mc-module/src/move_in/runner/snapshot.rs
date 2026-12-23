@@ -271,8 +271,7 @@ impl Preview {
         (harness, session): (&str, &str),
         numbering: &Numbering,
         progress: &Value,
-        timed: &BTreeMap<i64, u64>,
-        border: Option<i64>,
+        (timed, border): (&BTreeMap<i64, u64>, Option<i64>),
         queued: Option<closed::QueuedDrops>,
         project: Option<Project>,
     ) -> Result<Self, String> {

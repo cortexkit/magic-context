@@ -930,39 +930,48 @@ fn closed_move_carries_summaries_that_share_messages() {
 #[test]
 #[ignore = "generated closed-history timing matrix"]
 fn closed_move_lock_measurement() {
-    for total in [2_000, 65_000, 200_000] {
-        let border = total - 300;
-        let fixture = ClosedFixture::new(total, border, border, border);
-        fixture
-            .context()
-            .execute(
-                "INSERT INTO message_history_index(session_id,harness,last_indexed_ordinal,updated_at) VALUES (?1,?2,?3,1)",
-                params![SOURCE, FROM, total as i64],
-            )
-            .unwrap();
-        let list = parse(&list_json(total, border, border));
-        let start = Instant::now();
-        let checked = fixture.check(&list, RUNNER);
-        let check = start.elapsed();
-        assert!(checked.details.is_empty(), "{:?}", checked.details);
-        samples();
-        let start = Instant::now();
-        let moved = fixture.run(&list, RUNNER).unwrap();
-        let run = start.elapsed();
-        assert_eq!(moved.tag_checkpoint, total);
-        let mut phases = BTreeMap::<String, (usize, Duration, Duration)>::new();
-        for (phase, held) in samples() {
-            let (count, sum, max) = phases.entry(phase).or_default();
-            *count += 1;
-            *sum += held;
-            *max = (*max).max(held);
+    // One move takes a fraction of a second, so single runs mostly show what
+    // else the machine does. The rounds take turns between the sizes.
+    const ROUNDS: usize = 5;
+    let mut times = BTreeMap::<u64, [Vec<Duration>; 3]>::new();
+    for round in 0..ROUNDS {
+        for total in [2_000, 65_000, 200_000] {
+            let border = total - 300;
+            let fixture = ClosedFixture::new(total, border, border, border);
+            fixture
+                .context()
+                .execute(
+                    "INSERT INTO message_history_index(session_id,harness,last_indexed_ordinal,updated_at) VALUES (?1,?2,?3,1)",
+                    params![SOURCE, FROM, total as i64],
+                )
+                .unwrap();
+            let list = parse(&list_json(total, border, border));
+            let start = Instant::now();
+            let checked = fixture.check(&list, RUNNER);
+            let check = start.elapsed();
+            assert!(checked.details.is_empty(), "{:?}", checked.details);
+            samples();
+            let start = Instant::now();
+            let moved = fixture.run(&list, RUNNER).unwrap();
+            let run = start.elapsed();
+            assert_eq!(moved.tag_checkpoint, total);
+            let (phase, longest) = samples().into_iter().max_by_key(|(_, held)| *held).unwrap();
+            eprintln!("CLOSED_MOVE round={round} total={total} live=300 check={check:?} run={run:?} longest={longest:?} in {phase}");
+            let kept = times.entry(total).or_default();
+            for (kept, time) in kept.iter_mut().zip([check, run, longest]) {
+                kept.push(time);
+            }
         }
-        let held: Duration = phases.values().map(|(_, sum, _)| *sum).sum();
-        let longest = phases.values().map(|(_, _, max)| *max).max().unwrap();
-        eprintln!("CLOSED_MOVE total={total} live=300 check={check:?} run={run:?} context_write_total={held:?} longest={longest:?}");
-        for (phase, (count, total, longest)) in phases {
-            eprintln!("CLOSED_MOVE_PHASE {phase} transactions={count} total={total:?} longest={longest:?}");
-        }
+    }
+    for (total, mut times) in times {
+        times.iter_mut().for_each(|times| times.sort_unstable());
+        let [check, run, longest] = times;
+        eprintln!(
+            "CLOSED_MOVE_MEDIAN total={total} check={:?} run={:?} longest lock of all rounds={:?}",
+            check[ROUNDS / 2],
+            run[ROUNDS / 2],
+            longest[ROUNDS - 1]
+        );
     }
 }
 

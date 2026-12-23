@@ -881,7 +881,7 @@ fn a_switch_is_refused_while_a_name_is_closed_or_taken() {
     for name in [FIRST, SECOND] {
         let mut chat = Chat::new();
         let list = list(&chat);
-        crate::retire::rows::begin_delete(&mut chat.conn(), name.1, "agent", 1).unwrap();
+        crate::retire::rows::begin_delete(&chat.conn(), name.1, "agent", 1).unwrap();
         refused(&mut chat, &list, "session_retired");
     }
     for taken in [

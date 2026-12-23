@@ -118,8 +118,8 @@ pub(super) fn check_destination(
     if target.1 != stored.session() {
         for table in storage_name::TABLES {
             // The full-text index can't be asked by session id. Every row in
-            // it has an entry in the rowid map, except one a move or an
-            // import that still holds the name is writing.
+            // it has an entry in the rowid map, except while an unfinished
+            // move or import is writing rows for the chat.
             let taken = if table == "message_history_fts" {
                 crate::import::search_import_claims_destination(conn, target.0, target.1)
                     .map_err(text)?
@@ -173,7 +173,8 @@ pub(super) fn check_tag_floor(
 /// message to another, or lose them.
 ///
 /// The session's own index knows the messages best; for a number it doesn't
-/// have, the message index does, up to its dirty mark. `edited` are the
+/// have, the message index does, as far as its rows are the chat's messages
+/// ([`rows_through`]). `edited` are the
 /// messages the applied view or a waiting drop edits. One of them that lies
 /// after the source's cut must be listed. A message neither index has, yet or
 /// any more, is no error.
