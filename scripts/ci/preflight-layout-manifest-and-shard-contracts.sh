@@ -18,6 +18,7 @@ check artifact-download-self-test python3 scripts/download-ci-artifact.py --self
 # path that starts with `./` names exactly one file.
 check artifact-workflow-contracts bun test ./scripts/ci-artifact-workflow.test.ts
 check packed-audit-tests bun test ./scripts/audit-packed-packages.test.ts
+check pi-changelog-tests bun test ./scripts/render-pi-changelog.test.ts
 check install-retry-tests python3 scripts/ci/retry-install.test.py -v
 check host-install-tests python3 scripts/ci/host-install.test.py -v
 check docker-npm-install-retry-tests python3 tests/docker/npm-install-retry.test.py -v

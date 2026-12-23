@@ -87,6 +87,12 @@ jobs:
       - name: Install dependencies
         run: bash scripts/ci/install-workspace.sh
 
+      # All three npm publish jobs wait on this job, so a missing or malformed
+      # release note for this tag stops the whole release before any package
+      # is published.
+      - name: Verify Pi extension changelog renders for this tag
+        run: node scripts/render-pi-changelog.mjs --version "${GITHUB_REF_NAME}" --out "$RUNNER_TEMP/pi-changelog.md"
+
       - name: TypeScript typecheck
         run: bun run typecheck
 
@@ -546,6 +552,9 @@ jobs:
 
       - name: Sync version from tag
         run: node scripts/version-sync.mjs --from-tag
+
+      - name: Generate Pi extension changelog
+        run: node scripts/render-pi-changelog.mjs --version "${GITHUB_REF_NAME}"
 
       - name: Build pi-plugin
         run: bun run --cwd packages/pi-plugin build
