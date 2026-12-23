@@ -821,6 +821,64 @@ fn the_progress_of_an_index_that_is_behind_or_ahead() {
     chat.finds_all("a late row");
 }
 
+/// Stores of the old plugin have text with an entry in the row map and no row
+/// in `message_history_source`. Such a message counts as one the list has to
+/// know, even when the indexing progress doesn't reach it.
+#[test]
+fn a_mapped_message_without_a_source_row_must_be_in_the_list() {
+    let mut chat = Chat::new();
+    let (list, _) = chat.list(SECOND, LAST_CLOSED, "b", None);
+    let conn = chat.conn();
+    conn.execute(
+        "INSERT INTO message_history_fts(session_id,message_ordinal,message_id,role,content) VALUES (?1,13,'m13','user','old text')",
+        [FIRST.1],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO message_fts_rowid_map(session_id,message_ordinal,fts_rowid) VALUES (?1,13,?2)",
+        params![FIRST.1, conn.last_insert_rowid()],
+    )
+    .unwrap();
+    assert_eq!(progress(&conn, FIRST), Some((12, 0)));
+    refused(&mut chat, &list, "ordinal_unmapped");
+}
+
+/// Stored rows at or above a chat's dirty mark (`dirty_floor_ordinal`) can be
+/// out of date, so a move ignores them. When the old indexer adds a message
+/// there during the move, only `last_indexed_ordinal` shows it, and the
+/// answer still has to report it.
+#[test]
+fn a_late_message_behind_a_dirty_mark_is_reported() {
+    for late in [false, true] {
+        let mut chat = Chat::new();
+        chat.conn()
+            .execute(
+                "UPDATE message_history_index SET dirty_floor_ordinal=9 WHERE session_id=?1",
+                [FIRST.1],
+            )
+            .unwrap();
+        let (list, entries) = chat.list(SECOND, LAST_CLOSED, "b", None);
+        let path = chat.fixture.dir.path().join("context.db");
+        let mut read = chat.entries.clone();
+        if late {
+            read.push(page(13, "m13", 13));
+        }
+        at_next_commit("runner/state_save", move || {
+            let mut conn = Connection::open(path).unwrap();
+            messages::as_pre_fence_indexer(|| {
+                messages::index(&mut conn, FIRST.0, FIRST.1, &read).unwrap()
+            });
+            let last = 12 + i64::from(late);
+            assert_eq!(progress(&conn, FIRST), Some((last, 9)));
+        });
+        let moved = chat.fixture.run(&parse(&list), RUNNER).unwrap();
+        assert_eq!(moved.source_advanced, late);
+        (chat.name, chat.entries) = (SECOND, entries);
+        chat.index();
+        chat.finds_all("after a late message");
+    }
+}
+
 /// A move that keeps the session id changes only the harness. The rows stay
 /// under the first harness's name, and the id can go on to a third.
 #[test]
@@ -903,6 +961,42 @@ fn a_switch_is_refused_while_a_name_is_closed_or_taken() {
     }
 }
 
+/// An install or a mover that stopped halfway can still write full-text rows
+/// under the destination's id. Nothing shows there yet except the plan.
+#[test]
+fn a_destination_an_unfinished_plan_writes_to_is_taken() {
+    use crate::agent_data::install;
+    use crate::retire::rows::name_plan;
+    let install_for = |conn: &mut Connection, harness: &str| {
+        let at = SessionRef::new(RUNNER, harness, SECOND.1);
+        assert!(install::claim(conn, "cut", &[at]).unwrap().is_none());
+    };
+    let renumbering_of = |conn: &mut Connection, harness: &str| {
+        let key = crate::move_renumber::record_key(harness, SECOND.1);
+        conn.execute(
+            "INSERT INTO schema_migrations_meta(key,value) VALUES (?1,?2)",
+            [
+                &key,
+                &json!({"state":"applying","next":0,"batches":1}).to_string(),
+            ],
+        )
+        .unwrap();
+        name_plan(conn, &[SECOND.1.to_owned()], &key).unwrap();
+    };
+    for plan in [install_for as fn(&mut Connection, &str), renumbering_of] {
+        let mut chat = Chat::new();
+        let (list, _) = chat.list(SECOND, LAST_CLOSED, "b", None);
+        plan(&mut chat.conn(), SECOND.0);
+        refused(&mut chat, &list, "target_exists");
+        // A plan for another harness's chat with the same id doesn't hold this
+        // destination.
+        let chat = Chat::new();
+        plan(&mut chat.conn(), "codex");
+        let checked = chat.fixture.check(&parse(&list), RUNNER);
+        assert!(checked.details.is_empty(), "{:?}", checked.details);
+    }
+}
+
 /// A list of every message would rename rows that aren't stored under the
 /// chat's name, or another chat's.
 #[test]
@@ -956,7 +1050,8 @@ fn a_list_without_closed_history_cannot_move_a_chat_that_kept_a_storage_name() {
 
 /// What a move costs doesn't depend on how much of the chat is closed: every
 /// statement on the four tables reads rows after the border or one row by
-/// its key, and a chat ten times as long takes the same steps in SQLite.
+/// its key, and a chat twenty times as long takes the same steps in SQLite.
+/// Only the check of a chat that never switched looks at every row once.
 #[test]
 fn no_closed_row_is_read_by_a_check_or_a_move() {
     use rusqlite::trace::{TraceEvent, TraceEventCodes};
@@ -966,7 +1061,7 @@ fn no_closed_row_is_read_by_a_check_or_a_move() {
     };
     const TAIL: u64 = 60;
     let mut steps = Vec::new();
-    for total in [400, 8_000] {
+    for (total, switched) in [(400, false), (8_000, false), (400, true), (8_000, true)] {
         let border = total - TAIL;
         let fixture = ClosedFixture::new(total, border, border, border);
         fixture
@@ -976,6 +1071,23 @@ fn no_closed_row_is_read_by_a_check_or_a_move() {
                 params![SOURCE, FROM, total as i64],
             )
             .unwrap();
+        if switched {
+            // As an earlier switch left it: the rows are under the first name.
+            let conn = fixture.context();
+            let first = StorageName::own("pi", "first");
+            for table in TABLES {
+                conn.execute(
+                    &format!("UPDATE {table} SET session_id=?1 WHERE session_id=?2"),
+                    [first.session(), SOURCE],
+                )
+                .unwrap();
+            }
+            for table in ["message_history_source", "tags"] {
+                conn.execute(&format!("UPDATE {table} SET harness=?1"), [first.harness()])
+                    .unwrap();
+            }
+            crate::storage_name::set(&conn, (FROM, SOURCE), &first).unwrap();
+        }
         let list = parse(&list_json(total, border, border));
         let counted = Arc::new(AtomicU64::new(0));
         let statements = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
@@ -1012,7 +1124,7 @@ fn no_closed_row_is_read_by_a_check_or_a_move() {
         let check = counted.swap(0, Ordering::Relaxed);
         move_list_from_runner(watched(), &fixture.store, &config(), &list, RUNNER).unwrap();
         let run = counted.swap(0, Ordering::Relaxed);
-        eprintln!("CLOSED_STEPS total={total} check={check} run={run}");
+        eprintln!("CLOSED_STEPS total={total} switched={switched} check={check} run={run}");
         steps.push([check, run]);
 
         let conn = fixture.context();
@@ -1066,9 +1178,10 @@ fn no_closed_row_is_read_by_a_check_or_a_move() {
                 .any(|bound| step.contains(bound));
                 // One row each: the highest tag, and whether the
                 // destination's id has any row at all.
-                let whole_check = sql.contains(
-                    "OR EXISTS(SELECT 1 FROM tags WHERE session_id = ?1 AND harness <> ?2)",
-                );
+                let whole_check = !switched
+                    && sql.contains(
+                        "OR EXISTS(SELECT 1 FROM tags WHERE session_id = ?1 AND harness <> ?2)",
+                    );
                 let first_or_last = sql.contains("SC LIMIT 1") && sql.contains("harness <> ?2");
                 let one_row = whole_check
                     || first_or_last
@@ -1082,11 +1195,13 @@ fn no_closed_row_is_read_by_a_check_or_a_move() {
     }
     // The check of a chat that never switched looks once at each message and
     // tag for one of another harness; nothing else grows with the chat.
-    let [short, long] = [steps[0], steps[1]];
-    // How many writes share a commit depends on the time they take, so two
-    // runs differ a little. One read of the closed rows would add 7%.
-    assert!(long[1] <= short[1] + short[1] / 25, "{steps:?}");
-    assert!(long[0] <= short[0] + short[0] / 25 + 2 * 7_600, "{steps:?}");
+    for (pair, once) in steps.chunks(2).zip([2 * 7_600, 0]) {
+        let [short, long] = [pair[0], pair[1]];
+        // How many writes share a commit depends on the time they take, so two
+        // runs differ a little. One read of the closed rows would add 7%.
+        assert!(long[1] <= short[1] + short[1] / 25, "{steps:?}");
+        assert!(long[0] <= short[0] + short[0] / 25 + once, "{steps:?}");
+    }
 }
 
 /// After the clean-up, the next full rebuild shows the head of the first
