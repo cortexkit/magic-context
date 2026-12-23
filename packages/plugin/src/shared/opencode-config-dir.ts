@@ -1,14 +1,6 @@
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 
-import type { OpenCodeConfigDirOptions, OpenCodeConfigPaths } from "./opencode-config-dir-types";
-
-export type {
-    OpenCodeBinaryType,
-    OpenCodeConfigDirOptions,
-    OpenCodeConfigPaths,
-} from "./opencode-config-dir-types";
-
 /**
  * The user's home directory, preferring `$HOME` over the cached value.
  *
@@ -67,20 +59,11 @@ function getCliConfigDir(): string {
  * a value the user set in the global directory is still live when
  * `OPENCODE_CONFIG_DIR` points somewhere that does not override it.
  */
-export function getOpenCodeConfigDir(_options: OpenCodeConfigDirOptions): string {
+export function getOpenCodeConfigDir(): string {
     return getCliConfigDir();
 }
 
-export function getOpenCodeConfigPaths(options: OpenCodeConfigDirOptions): OpenCodeConfigPaths {
-    const configDir = getOpenCodeConfigDir(options);
-    return {
-        configDir,
-        configJson: join(configDir, "opencode.json"),
-        configJsonc: join(configDir, "opencode.jsonc"),
-        packageJson: join(configDir, "package.json"),
-        omoConfig: join(configDir, "magic-context.jsonc"),
-    };
-}
+// TO WRITE: part 3 of the description, the two paths in the folder above.
 
 /**
  * Every user-tier directory OpenCode reads config from, ordered from LOWEST to

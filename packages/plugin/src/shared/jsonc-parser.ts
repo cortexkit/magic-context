@@ -256,28 +256,4 @@ export function parseJsonc<T = unknown>(
     return sanitizeParsedJson(JSON.parse(normalized) as T, options);
 }
 
-export function readJsoncFile<T = unknown>(filePath: string): T | null {
-    try {
-        return parseJsonc<T>(readFileSync(filePath, "utf-8"));
-    } catch (_error) {
-        return null;
-    }
-}
-
-export function detectConfigFile(basePath: string): {
-    format: "json" | "jsonc" | "none";
-    path: string;
-} {
-    const jsoncPath = `${basePath}.jsonc`;
-    const jsonPath = `${basePath}.json`;
-
-    if (existsSync(jsoncPath)) {
-        return { format: "jsonc", path: jsoncPath };
-    }
-
-    if (existsSync(jsonPath)) {
-        return { format: "json", path: jsonPath };
-    }
-
-    return { format: "none", path: jsoncPath };
-}
+// TO WRITE: part 5 of the description, `readJsoncFile` and `detectConfigFile`.

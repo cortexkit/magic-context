@@ -258,83 +258,8 @@ export function getPromptFailureDetail(error: unknown): PromptFailureDetail | nu
         : null;
 }
 
-export interface ModelSuggestionInfo {
-    providerID: string;
-    modelID: string;
-    suggestion: string;
-}
-
-function extractMessage(error: unknown): string {
-    if (typeof error === "string") return error;
-    if (error instanceof Error) return error.message;
-    if (typeof error === "object" && error !== null) {
-        const obj = error as Record<string, unknown>;
-        if (typeof obj.message === "string") return obj.message;
-    }
-
-    try {
-        return JSON.stringify(error);
-    } catch (_error) {
-        return String(error);
-    }
-}
-
-export function parseModelSuggestion(error: unknown): ModelSuggestionInfo | null {
-    if (!error) return null;
-
-    if (typeof error === "object" && error !== null) {
-        const errObj = error as Record<string, unknown>;
-
-        if (
-            errObj.name === "ProviderModelNotFoundError" &&
-            typeof errObj.data === "object" &&
-            errObj.data !== null
-        ) {
-            const data = errObj.data as Record<string, unknown>;
-            const suggestions = data.suggestions;
-            if (Array.isArray(suggestions) && typeof suggestions[0] === "string") {
-                return {
-                    providerID: String(data.providerID ?? ""),
-                    modelID: String(data.modelID ?? ""),
-                    suggestion: suggestions[0],
-                };
-            }
-        }
-
-        for (const key of ["data", "error", "cause"] as const) {
-            const nested = errObj[key];
-            if (nested && typeof nested === "object") {
-                const result = parseModelSuggestion(nested);
-                if (result) return result;
-            }
-        }
-    }
-
-    const terminal = hiddenTerminalFailure(error);
-    if (terminal) {
-        for (const message of terminal.messages) {
-            const result = parseModelSuggestionText(message);
-            if (result) return result;
-        }
-        return null;
-    }
-    return parseModelSuggestionText(extractMessage(error));
-}
-
-function parseModelSuggestionText(message: string): ModelSuggestionInfo | null {
-    const modelMatch = message.match(/model not found:\s*([^/\s]+)\s*\/\s*([^.,\s]+)/i);
-    const suggestionMatch = message.match(/did you mean:\s*([^,?]+)/i);
-
-    if (!modelMatch || !suggestionMatch) {
-        return null;
-    }
-
-    return {
-        providerID: modelMatch[1].trim(),
-        modelID: modelMatch[2].trim(),
-        suggestion: suggestionMatch[1].trim(),
-    };
-}
+// TO WRITE: part 6 of the description: `ModelSuggestionInfo`, `parseModelSuggestion`
+// and the helper `errorText(error: unknown): string` that turns any error into a text.
 
 function externalAbortMessage(signal: AbortSignal): string {
     const reason = signal.reason;
@@ -547,7 +472,7 @@ function shortErr(error: unknown): string {
             ? `${error.name}: ${error.message}`
             : error.message;
     }
-    return extractMessage(error);
+    return errorText(error);
 }
 
 type PromptFailurePhase = "prompt" | "output" | "validation";
@@ -563,7 +488,7 @@ function classifyPromptFailure(
     phase: PromptFailurePhase,
     externalSignal?: AbortSignal,
 ): PromptFailureClass {
-    const message = extractMessage(error);
+    const message = errorText(error);
     if (error instanceof HiddenCompletionRefusal) return "local_refusal";
     if (error instanceof HiddenAgentStepLimit) return "step_limit";
     if (error instanceof DreamTokenBudgetExceeded) return "token_budget";
@@ -597,7 +522,7 @@ function throwWithPromptFailure(
     transport?: PromptTransport,
 ): never {
     const error =
-        legacyError instanceof Error ? legacyError : new Error(extractMessage(legacyError));
+        legacyError instanceof Error ? legacyError : new Error(errorText(legacyError));
     const last = failedAttempts.at(-1);
     const failureClass = last?.failureClass ?? "unknown";
     const providerError =
@@ -660,32 +585,8 @@ async function attemptOnce(
         }
         if (isNonRetryable(error, signal) || !allowModelSuggestions) throw error;
 
-        const suggestion = parseModelSuggestion(error);
-        if (!suggestion || !originalBody.model) {
-            // No suggestion available — caller's fallback loop will decide
-            // whether to try the next chain entry.
-            throw error;
-        }
-
-        log(`[${callContext}] ${label}: model not found, retrying with suggestion`, {
-            original: `${suggestion.providerID}/${suggestion.modelID}`,
-            suggested: suggestion.suggestion,
-        });
-
-        await promptWithTimeout(
-            client,
-            copyPromptArgs(args, {
-                ...originalBody,
-                model: {
-                    providerID: suggestion.providerID,
-                    modelID: suggestion.suggestion,
-                },
-            }),
-            timeoutMs,
-            signal,
-            transport,
-            firstOutputTimeoutMs,
-        );
+        // TO WRITE: part 6 of the description, "The second try".
+        throw error;
     }
 }
 
