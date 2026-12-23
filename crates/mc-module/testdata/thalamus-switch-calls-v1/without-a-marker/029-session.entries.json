@@ -1,0 +1,189 @@
+{
+  "answer": {
+    "result": {
+      "entries": [
+        {
+          "digest": "89bf13316f866c1ffc2bb9176ff0e0b823ff91aa3cf85366d546922628cd9912",
+          "mid": "msg_88e2a4833a92453fdfc8d4dddba71c123951f06a4465e48580530462e16ce588",
+          "ordinal": 33,
+          "parts": [
+            {
+              "digest": "af1b3c11a58742146921261edea7aeb6745071f0b3ae93f52575563f93c39e57",
+              "id": "0",
+              "kind": "text",
+              "tag": 34,
+              "text": "stand-in reply (no plan named)",
+              "tokens": {
+                "count": 11
+              }
+            }
+          ],
+          "role": "assistant",
+          "written_at": 1798012321002
+        },
+        {
+          "digest": "9f64596888d85881fdb93aaa2501e8c4fe49f6884bf6bb962bb76db398ef7bb3",
+          "mid": "msg_459f8c32ed7b041fc75445adb7321e291a8a42422aecbd35cf7ff209509b316a",
+          "ordinal": 34,
+          "parts": [
+            {
+              "digest": "63a4c149b2e91362024974f3461116ca7e2f91cadb87a3845e1ad1018755dfd4",
+              "id": "text",
+              "kind": "text",
+              "tag": 35,
+              "text": "CLAUDE-TURN-2",
+              "tokens": {
+                "count": 10
+              }
+            }
+          ],
+          "role": "user",
+          "written_at": 1798012321244
+        },
+        {
+          "digest": "b347e7b3220111d5bbe81e26d0643c02f103736a9f33fca43eb438bcddece0b1",
+          "mid": "msg_88e2a4833a92453fdfc8d4dddba71c123951f06a4465e48580530462e16ce588.1",
+          "ordinal": 35,
+          "parts": [
+            {
+              "digest": "af1b3c11a58742146921261edea7aeb6745071f0b3ae93f52575563f93c39e57",
+              "id": "0",
+              "kind": "text",
+              "tag": 36,
+              "text": "stand-in reply (no plan named)",
+              "tokens": {
+                "count": 11
+              }
+            }
+          ],
+          "role": "assistant",
+          "written_at": 1798012321474
+        },
+        {
+          "digest": "ff408048e4b39931f8b60fe14290459c90309ee67640026390e447cd82f7a525",
+          "mid": "msg_81f55cecc50855eb20d679d0555964a35a998ab727bda818163fcbca3bd176da",
+          "ordinal": 36,
+          "parts": [
+            {
+              "digest": "b74db86f1044bda3601dbcd8c47d0959b28d0510a085dc06c380d015dbb3d5cf",
+              "id": "text",
+              "kind": "text",
+              "tag": 37,
+              "text": "CLAUDE-TURN-3",
+              "tokens": {
+                "count": 10
+              }
+            }
+          ],
+          "role": "user",
+          "written_at": 1798012321907
+        },
+        {
+          "digest": "b8270bbea435ebb1c3fb6034dd5577421e11659582954b4533ff376c8b607446",
+          "mid": "msg_88e2a4833a92453fdfc8d4dddba71c123951f06a4465e48580530462e16ce588.2",
+          "ordinal": 37,
+          "parts": [
+            {
+              "digest": "af1b3c11a58742146921261edea7aeb6745071f0b3ae93f52575563f93c39e57",
+              "id": "0",
+              "kind": "text",
+              "tag": 38,
+              "text": "stand-in reply (no plan named)",
+              "tokens": {
+                "count": 11
+              }
+            }
+          ],
+          "role": "assistant",
+          "written_at": 1798012322179
+        },
+        {
+          "digest": "552b6c804a663b392f438c2cbf5462f2e68aa93fa0ecc601def7351bc6b84058",
+          "mid": "msg_989171460537dbe35006c88042c850b5afd73ac3bd787c95b7f79c04cc20b1bb",
+          "ordinal": 38,
+          "parts": [
+            {
+              "digest": "c9eee2b50deaef4c6d3f3f86aa71b23f9bcbb5dd44332459eeae36fa37729370",
+              "id": "text",
+              "kind": "text",
+              "tag": 39,
+              "text": "CLAUDE-TURN-4",
+              "tokens": {
+                "count": 10
+              }
+            }
+          ],
+          "role": "user",
+          "written_at": 1798012322799
+        },
+        {
+          "digest": "1a7179b1acf487e77f62b98751fc29cecb1758f4067fdc591d42371a7987ffa0",
+          "mid": "msg_88e2a4833a92453fdfc8d4dddba71c123951f06a4465e48580530462e16ce588.3",
+          "ordinal": 39,
+          "parts": [
+            {
+              "digest": "af1b3c11a58742146921261edea7aeb6745071f0b3ae93f52575563f93c39e57",
+              "id": "0",
+              "kind": "text",
+              "tag": 40,
+              "text": "stand-in reply (no plan named)",
+              "tokens": {
+                "count": 11
+              }
+            }
+          ],
+          "role": "assistant",
+          "written_at": 1798012323100
+        },
+        {
+          "digest": "a57fd1092198dac1d663a09ad9fbe1b0acaca1a94516635f916b2d9e089c3a03",
+          "mid": "msg_2a1e2e1430019dLcWxu7py2Rp7",
+          "ordinal": 40,
+          "parts": [
+            {
+              "digest": "aed04d44f0b5b108c5698d9b822fed9464f3cb67d471037cd7d98843822d2dd5",
+              "id": "text",
+              "kind": "text",
+              "tag": 41,
+              "text": "OPENCODE-TURN-1",
+              "tokens": {
+                "count": 10
+              }
+            }
+          ],
+          "role": "user",
+          "written_at": 1798012330581
+        }
+      ],
+      "head": {
+        "applied_view": {
+          "checksum": "a0b482fc5ee65fbabf6226d2529c487cbe719ea01a0d25aaa26e39c613e767ae",
+          "version": 2
+        },
+        "newest": {
+          "digest": "c22272cf04f2c2615bf5ae0dad352ea72f076d5f10ea595eb9c271a252aecf87",
+          "mid": "msg_2a1e2e72e001bbfeR5M7AtAP5D",
+          "ordinal": 45
+        }
+      },
+      "next_after": 40,
+      "token_family": "o200k/1",
+      "token_family_exact": false
+    }
+  },
+  "request": {
+    "method": "session.entries",
+    "params": {
+      "detail": "full",
+      "select": {
+        "after_ordinal": 32,
+        "by": "after",
+        "limit": 8
+      }
+    }
+  },
+  "route": {
+    "harness": "opencode2",
+    "session": "switch-to-opencode2-chat"
+  }
+}

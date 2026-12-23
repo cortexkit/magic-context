@@ -1,0 +1,94 @@
+{
+  "answer": {
+    "result": {
+      "entries": [
+        {
+          "digest": "2af70be697a0fcd6f8877d98a72ec121da38bb697c13eabfe209655d0fcb08ac",
+          "mid": "3b0f490e48a2ba85783e762266f65efec6b38bcdad6e7df5c9f77b4389fe1a12",
+          "ordinal": 30,
+          "parts": [
+            {
+              "digest": "27a19368041e0f2f8ff9dd3ac2a065da6ad374e3b61a087846ce8e820879f3ad",
+              "id": "0",
+              "kind": "text",
+              "tag": 31,
+              "text": "SOURCE-TURN-2",
+              "tokens": {
+                "count": 8
+              }
+            }
+          ],
+          "role": "user",
+          "written_at": 1798012309950
+        },
+        {
+          "digest": "91b21cce92c86068e3c07f2476534b28d994bc8b61b11f168fd163e6df81bdb3",
+          "mid": "135ab32e6c9c733b7badacaa930b5399cfef32c46a1d4ecde272bffdf1a1ad4f.1",
+          "ordinal": 31,
+          "parts": [
+            {
+              "digest": "357b7874619cd3b6913d5effdbe1ad4d1100d02edd4844d33bc027a6c69f449b",
+              "id": "0",
+              "kind": "text",
+              "tag": 32,
+              "text": "PROBE_DONE",
+              "tokens": {
+                "count": 6
+              }
+            }
+          ],
+          "role": "assistant",
+          "written_at": 1798012308852
+        },
+        {
+          "digest": "50cf721b1ddc234206c79426059b88fbc5b5f0ce73079aeaef9db00cb69ad174",
+          "mid": "02ea99b78b181ad77b8fd27756941a0365c7811863319bb3956f3778f621391f",
+          "ordinal": 32,
+          "parts": [
+            {
+              "digest": "417033779782337bf24b32b6d456036abd3d0835e432de04b72ab9127b4c0de2",
+              "id": "0",
+              "kind": "text",
+              "tag": 33,
+              "text": "CLAUDE-TURN-1",
+              "tokens": {
+                "count": 10
+              }
+            }
+          ],
+          "role": "user",
+          "written_at": 1798012320745
+        }
+      ],
+      "head": {
+        "applied_view": {
+          "checksum": "a0b482fc5ee65fbabf6226d2529c487cbe719ea01a0d25aaa26e39c613e767ae",
+          "version": 2
+        },
+        "newest": {
+          "digest": "c22272cf04f2c2615bf5ae0dad352ea72f076d5f10ea595eb9c271a252aecf87",
+          "mid": "msg_2a1e2e72e001bbfeR5M7AtAP5D",
+          "ordinal": 45
+        }
+      },
+      "next_after": 32,
+      "token_family": "o200k/1",
+      "token_family_exact": false
+    }
+  },
+  "request": {
+    "method": "session.entries",
+    "params": {
+      "detail": "full",
+      "select": {
+        "after_ordinal": 29,
+        "by": "after",
+        "limit": 3
+      }
+    }
+  },
+  "route": {
+    "harness": "opencode2",
+    "session": "switch-to-opencode2-chat"
+  }
+}

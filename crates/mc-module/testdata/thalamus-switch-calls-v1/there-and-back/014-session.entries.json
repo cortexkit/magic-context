@@ -1,0 +1,111 @@
+{
+  "answer": {
+    "result": {
+      "entries": [
+        {
+          "digest": "54a450b2b0b57d5e2fad5e760153d31539c13cc222c64724b1ba9666b8c7a3ee",
+          "mid": "msg_19e7044881b000rder0000000027",
+          "ordinal": 20,
+          "parts": [
+            {
+              "digest": "357b7874619cd3b6913d5effdbe1ad4d1100d02edd4844d33bc027a6c69f449b",
+              "id": "0",
+              "kind": "text",
+              "tag": 20,
+              "text": "PROBE_DONE",
+              "tokens": {
+                "count": 12
+              }
+            }
+          ],
+          "role": "assistant",
+          "usage": {
+            "output_tokens": 1,
+            "prompt_tokens": 1
+          },
+          "written_at": 1780000000027
+        },
+        {
+          "digest": "6bce08c2701e01a24373e2b122eab07a01bafc7cbafdc3f88d6c82e154111350",
+          "mid": "msg_19e7044881d000rder0000000029",
+          "ordinal": 21,
+          "parts": [
+            {
+              "digest": "0231b6104be7a8d8e4e48d6ac6ed82f9a4823024c9c8a245e00e2075062c3c6f",
+              "id": "0",
+              "kind": "text",
+              "tag": 21,
+              "text": "SOURCE-PROMPT-20",
+              "tokens": {
+                "count": 17
+              }
+            }
+          ],
+          "role": "user",
+          "written_at": 1780000000029
+        },
+        {
+          "digest": "f4302881bfe1cf70001e1957e212882c28f31c27b8d28f24d852f82fe55d3c02",
+          "mid": "msg_19e7044881e000rder0000000030",
+          "ordinal": 22,
+          "parts": [
+            {
+              "call_id": "call_probe",
+              "digest": "38a5680ceaf8924e6a942eba55d4963ab05ea3a99be3c64814478fddf0b5fe85",
+              "id": "0",
+              "input": {
+                "command": "printf PROBE_TOOL",
+                "description": "Print a probe marker"
+              },
+              "kind": "tool",
+              "name": "bash",
+              "output": "tool_not_selected",
+              "output_bytes": 17,
+              "status": "error",
+              "tag": 22,
+              "tokens": {
+                "input": 31,
+                "output": 11
+              }
+            }
+          ],
+          "role": "assistant",
+          "usage": {
+            "output_tokens": 1,
+            "prompt_tokens": 1
+          },
+          "written_at": 1780000000030
+        }
+      ],
+      "head": {
+        "applied_view": {
+          "checksum": "bb484e857bea33b160f1eda32cf81906ae5693a67a199582bc339d66a4907d2e",
+          "version": 2
+        },
+        "newest": {
+          "digest": "539fda6571e4c421dbebe13460a390ea9c4be3b479b8a3f6ac418dfc17b8e96c",
+          "mid": "msg_standin_0003",
+          "ordinal": 37
+        }
+      },
+      "next_after": 22,
+      "token_family": "claude-v5-sonnet/1",
+      "token_family_exact": false
+    }
+  },
+  "request": {
+    "method": "session.entries",
+    "params": {
+      "detail": "full",
+      "select": {
+        "after_ordinal": 19,
+        "by": "after",
+        "limit": 3
+      }
+    }
+  },
+  "route": {
+    "harness": "claude-code",
+    "session": "switch-to-claude-code-chat"
+  }
+}

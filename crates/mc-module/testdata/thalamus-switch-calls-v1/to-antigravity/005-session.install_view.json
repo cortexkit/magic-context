@@ -1,0 +1,41 @@
+{
+  "answer": {
+    "result": {
+      "checksum": "498116ee3b76dbf4fad23255611eb13c5033e354f3f07d1a51f4e5e77d5d93c8",
+      "version": 1
+    }
+  },
+  "request": {
+    "method": "session.install_view",
+    "params": {
+      "tag_checkpoint": 31,
+      "view": {
+        "checksum": "498116ee3b76dbf4fad23255611eb13c5033e354f3f07d1a51f4e5e77d5d93c8",
+        "edits": [
+          {
+            "at": "start",
+            "message": {
+              "id": "head",
+              "role": "user",
+              "texts": [
+                "SYNTHETIC-CARRIED-SUMMARY"
+              ]
+            },
+            "op": "insert",
+            "since": 1
+          },
+          {
+            "op": "cut",
+            "since": 1,
+            "through": "step-0"
+          }
+        ],
+        "version": 1
+      }
+    }
+  },
+  "route": {
+    "harness": "antigravity",
+    "session": "switch-to-antigravity-chat"
+  }
+}

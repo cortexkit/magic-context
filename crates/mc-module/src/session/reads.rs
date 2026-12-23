@@ -186,6 +186,13 @@ impl Session {
                     Some(next) => after = Some(next),
                     None => {
                         if !self.index.ends_at(page.head.newest.as_ref()) {
+                            // Claude Code writes an answer to its file a
+                            // moment after its runner has reported it, so the
+                            // newest message can be gone for one notice. That
+                            // must not cost a read of everything since the cut.
+                            if self.index.cut_back_to(page.head.newest.as_ref()) {
+                                return true;
+                            }
                             if !rebuilt {
                                 self.restart_index(&mut rebuilt, &mut after);
                                 continue;

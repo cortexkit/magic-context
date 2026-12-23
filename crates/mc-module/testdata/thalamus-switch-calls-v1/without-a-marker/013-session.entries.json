@@ -1,0 +1,112 @@
+{
+  "answer": {
+    "result": {
+      "entries": [
+        {
+          "digest": "ec252597581c0d8aff1b38ab5d807f5a203552880f52bb9f1df5b617b8da3010",
+          "mid": "msg_19e7044881f000rder0000000031",
+          "ordinal": 23,
+          "parts": [
+            {
+              "digest": "357b7874619cd3b6913d5effdbe1ad4d1100d02edd4844d33bc027a6c69f449b",
+              "id": "0",
+              "kind": "text",
+              "tag": 23,
+              "text": "PROBE_DONE",
+              "tokens": {
+                "count": 12
+              }
+            }
+          ],
+          "role": "assistant",
+          "usage": {
+            "output_tokens": 1,
+            "prompt_tokens": 1
+          },
+          "written_at": 1780000000031
+        },
+        {
+          "digest": "66c6b10295ad06376ed3d56f15b8e7366c38cb6b6a4aea8334be9495bcc34757",
+          "mid": "msg_19e70448821000rder0000000033",
+          "ordinal": 24,
+          "parts": [
+            {
+              "digest": "565d64cdd29d76dbe031ca870bafbbd4828b14595aaf85f861df71265c1cc6e6",
+              "id": "0",
+              "kind": "text",
+              "tag": 24,
+              "text": "SOURCE-PROMPT-23",
+              "tokens": {
+                "count": 17
+              }
+            },
+            {
+              "digest": "462d08bf65e504df49696f4bd7c83a3e1404c00912b28f22fff501449296e34d",
+              "height": 1,
+              "id": "1",
+              "kind": "file",
+              "mime": "image/png",
+              "size": 70,
+              "transport": "reference",
+              "width": 1
+            }
+          ],
+          "role": "user",
+          "written_at": 1780000000033
+        },
+        {
+          "digest": "d6a561d8aa46f753aa545c71e22538049aaebce269b96ac8b050a513f1b61c40",
+          "mid": "msg_19e70448822000rder0000000034",
+          "ordinal": 25,
+          "parts": [
+            {
+              "digest": "357b7874619cd3b6913d5effdbe1ad4d1100d02edd4844d33bc027a6c69f449b",
+              "id": "0",
+              "kind": "text",
+              "tag": 25,
+              "text": "PROBE_DONE",
+              "tokens": {
+                "count": 12
+              }
+            }
+          ],
+          "role": "assistant",
+          "usage": {
+            "output_tokens": 1,
+            "prompt_tokens": 1
+          },
+          "written_at": 1780000000034
+        }
+      ],
+      "head": {
+        "applied_view": {
+          "checksum": "2e7c66195a4299dbb85db1d735615c185e68d240a28f1026b7110750a98f09a8",
+          "version": 2
+        },
+        "newest": {
+          "digest": "b8270bbea435ebb1c3fb6034dd5577421e11659582954b4533ff376c8b607446",
+          "mid": "msg_standin_0003",
+          "ordinal": 37
+        }
+      },
+      "next_after": 25,
+      "token_family": "claude-v5-sonnet/1",
+      "token_family_exact": false
+    }
+  },
+  "request": {
+    "method": "session.entries",
+    "params": {
+      "detail": "full",
+      "select": {
+        "after_ordinal": 22,
+        "by": "after",
+        "limit": 3
+      }
+    }
+  },
+  "route": {
+    "harness": "claude-code",
+    "session": "switch-to-claude-code-chat"
+  }
+}

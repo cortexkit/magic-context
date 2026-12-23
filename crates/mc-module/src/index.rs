@@ -531,6 +531,22 @@ impl Index {
         }
     }
 
+    /// End the index at `newest` if it holds exactly that message. The
+    /// transcript then lost only messages after it: what came before a
+    /// message doesn't change while the message is the same.
+    pub fn cut_back_to(&mut self, newest: Option<&Cursor>) -> bool {
+        let Some(newest) = newest else {
+            return false;
+        };
+        let held = self
+            .at(newest.ordinal)
+            .is_some_and(|entry| entry.mid == newest.mid && entry.digest == newest.digest);
+        if held {
+            self.truncate(newest.ordinal + 1);
+        }
+        held
+    }
+
     /// Forget every entry before `ordinal`, which becomes the base. Returns
     /// the entries forgotten.
     pub fn prune_before(&mut self, ordinal: u64) -> Vec<Entry> {
@@ -891,6 +907,28 @@ mod tests {
         ));
         // Anything else changing in an older message still diverges.
         assert_eq!(index.extend([entry(1, "a", "text now")]), Extend::Diverged);
+    }
+
+    #[test]
+    fn an_index_ends_at_an_earlier_message_only_if_it_holds_exactly_that_one() {
+        let mut index = Index::default();
+        index.extend((1..=5).map(|n| entry(n, &format!("m{n}"), "x")));
+        let cursor = |entry: &Entry| Cursor::new(entry.ordinal, &*entry.mid, entry.digest.clone());
+        let three = cursor(&index.entries()[2]);
+        for other in [
+            None,
+            Some(cursor(&entry(3, "other", "x"))),
+            Some(cursor(&entry(3, "m3", "text now"))),
+            Some(cursor(&entry(6, "m6", "x"))),
+        ] {
+            assert!(!index.cut_back_to(other.as_ref()), "{other:?}");
+            assert_eq!(index.entries().len(), 5);
+        }
+        assert!(index.cut_back_to(Some(&three)));
+        assert!(index.ends_at(Some(&three)));
+        assert_eq!(index.ordinal_of("m4"), None);
+        // The message that was gone for a moment comes back.
+        assert_eq!(index.extend([entry(4, "m4", "x")]), Extend::Continued);
     }
 
     #[test]

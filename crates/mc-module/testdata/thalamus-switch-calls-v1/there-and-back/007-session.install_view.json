@@ -1,0 +1,41 @@
+{
+  "answer": {
+    "result": {
+      "checksum": "7a63cbf31da7f2ce1b635ea9d89d556192c84e9913bfee787ef1c5b1a761f401",
+      "version": 1
+    }
+  },
+  "request": {
+    "method": "session.install_view",
+    "params": {
+      "tag_checkpoint": 31,
+      "view": {
+        "checksum": "7a63cbf31da7f2ce1b635ea9d89d556192c84e9913bfee787ef1c5b1a761f401",
+        "edits": [
+          {
+            "at": "start",
+            "message": {
+              "id": "head",
+              "role": "user",
+              "texts": [
+                "SYNTHETIC-CARRIED-SUMMARY"
+              ]
+            },
+            "op": "insert",
+            "since": 1
+          },
+          {
+            "op": "cut",
+            "since": 1,
+            "through": "135ab32e6c9c733b7badacaa930b5399cfef32c46a1d4ecde272bffdf1a1ad4f"
+          }
+        ],
+        "version": 1
+      }
+    }
+  },
+  "route": {
+    "harness": "claude-code",
+    "session": "switch-to-claude-code-chat"
+  }
+}

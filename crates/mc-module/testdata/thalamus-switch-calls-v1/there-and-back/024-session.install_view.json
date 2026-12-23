@@ -1,0 +1,41 @@
+{
+  "answer": {
+    "result": {
+      "checksum": "a776746e70d8017f3ac6f2be7b9f8316cb114639add5fb088a567264ed69ca97",
+      "version": 1
+    }
+  },
+  "request": {
+    "method": "session.install_view",
+    "params": {
+      "tag_checkpoint": 39,
+      "view": {
+        "checksum": "a776746e70d8017f3ac6f2be7b9f8316cb114639add5fb088a567264ed69ca97",
+        "edits": [
+          {
+            "at": "start",
+            "message": {
+              "id": "head",
+              "role": "user",
+              "texts": [
+                "SYNTHETIC-CARRIED-SUMMARY"
+              ]
+            },
+            "op": "insert",
+            "since": 1
+          },
+          {
+            "op": "cut",
+            "since": 1,
+            "through": "msg_88e2a4833a92453fdfc8d4dddba71c123951f06a4465e48580530462e16ce588"
+          }
+        ],
+        "version": 1
+      }
+    }
+  },
+  "route": {
+    "harness": "opencode2",
+    "session": "switch-to-opencode2-chat"
+  }
+}

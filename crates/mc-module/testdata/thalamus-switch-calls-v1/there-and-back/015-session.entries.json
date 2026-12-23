@@ -1,0 +1,199 @@
+{
+  "answer": {
+    "result": {
+      "entries": [
+        {
+          "digest": "ec252597581c0d8aff1b38ab5d807f5a203552880f52bb9f1df5b617b8da3010",
+          "mid": "135ab32e6c9c733b7badacaa930b5399cfef32c46a1d4ecde272bffdf1a1ad4f",
+          "ordinal": 23,
+          "parts": [
+            {
+              "digest": "357b7874619cd3b6913d5effdbe1ad4d1100d02edd4844d33bc027a6c69f449b",
+              "id": "0",
+              "kind": "text",
+              "tag": 23,
+              "text": "PROBE_DONE",
+              "tokens": {
+                "count": 12
+              }
+            }
+          ],
+          "role": "assistant",
+          "written_at": 1780000000031
+        },
+        {
+          "digest": "0d6596a74ba71f7f75fcdb761e8ac20f46f7f7de6b7ac361bf4a201b696a977a",
+          "mid": "80191f7612cd780e0ff5e6cfd4f7763f6732a2310a3d37c7709c25123c091849",
+          "ordinal": 24,
+          "parts": [
+            {
+              "digest": "565d64cdd29d76dbe031ca870bafbbd4828b14595aaf85f861df71265c1cc6e6",
+              "id": "0",
+              "kind": "text",
+              "tag": 24,
+              "text": "SOURCE-PROMPT-23",
+              "tokens": {
+                "count": 17
+              }
+            },
+            {
+              "digest": "f799cbb25b6b9c0bf92da1601961992054d42112ce6fdd5ef4d92840acbc054f",
+              "height": 1,
+              "id": "1",
+              "kind": "file",
+              "mime": "image/png",
+              "size": 70,
+              "transport": "inline",
+              "width": 1
+            }
+          ],
+          "role": "user",
+          "written_at": 1798012280501
+        },
+        {
+          "digest": "d6a561d8aa46f753aa545c71e22538049aaebce269b96ac8b050a513f1b61c40",
+          "mid": "135ab32e6c9c733b7badacaa930b5399cfef32c46a1d4ecde272bffdf1a1ad4f.1",
+          "ordinal": 25,
+          "parts": [
+            {
+              "digest": "357b7874619cd3b6913d5effdbe1ad4d1100d02edd4844d33bc027a6c69f449b",
+              "id": "0",
+              "kind": "text",
+              "tag": 25,
+              "text": "PROBE_DONE",
+              "tokens": {
+                "count": 12
+              }
+            }
+          ],
+          "role": "assistant",
+          "written_at": 1780000000031
+        },
+        {
+          "digest": "0fbaf9efecfd06f5799b851797d8c41e81a82b6cb3defa9209e65cf3e2a9b2cb",
+          "mid": "c9cdb866579733f8437463aa42c2cd59690384b6841e7c4813925cc864d6d1bd",
+          "ordinal": 26,
+          "parts": [
+            {
+              "digest": "2053d5421c7f3f8a82ad3970df38089f9cae3027b06ff431e2100c734524f4b6",
+              "id": "0",
+              "kind": "text",
+              "tag": 26,
+              "text": "SOURCE-PROMPT-25",
+              "tokens": {
+                "count": 17
+              }
+            }
+          ],
+          "role": "user",
+          "written_at": 1798012280501
+        },
+        {
+          "digest": "c07dc08f429f2901542ca507b563c1d84615704d8a073794421a7980ecaa9aa3",
+          "mid": "0d785421a21aa788435c81dad9f9d64ac6f15137bb260873243ad2a85356761a",
+          "ordinal": 27,
+          "parts": [
+            {
+              "digest": "fe04742e5bc063edc51a7fb1a5c5896e39d3f9dce686d9ac5c21f71a77d186c9",
+              "id": "0",
+              "kind": "text",
+              "tag": 27,
+              "text": "Thought it through.",
+              "tokens": {
+                "count": 10
+              }
+            }
+          ],
+          "role": "assistant",
+          "written_at": 1780000000037
+        },
+        {
+          "digest": "b47730d9161971ce4929bc6c88bcb808f573eacf9482fe582118622a513f828b",
+          "mid": "984c5575b7781746e2c308edcd4a62790b4850f24ffe347e7ee886fcaf24c95d",
+          "ordinal": 28,
+          "parts": [
+            {
+              "digest": "df2a172477bd5cbc0bd9d54ae4eeb5521124775850f4cd4ed556ad093c5f6c58",
+              "id": "0",
+              "kind": "text",
+              "tag": 28,
+              "text": "SOURCE-TURN-1",
+              "tokens": {
+                "count": 15
+              }
+            }
+          ],
+          "role": "user",
+          "written_at": 1798012280501
+        },
+        {
+          "digest": "2317b6f69b405e55a81b642ac57f5a9c3fbebcbba2ebb3cc57e74a4462d812a3",
+          "mid": "135ab32e6c9c733b7badacaa930b5399cfef32c46a1d4ecde272bffdf1a1ad4f.2",
+          "ordinal": 29,
+          "parts": [
+            {
+              "digest": "357b7874619cd3b6913d5effdbe1ad4d1100d02edd4844d33bc027a6c69f449b",
+              "id": "0",
+              "kind": "text",
+              "tag": 29,
+              "text": "PROBE_DONE",
+              "tokens": {
+                "count": 12
+              }
+            }
+          ],
+          "role": "assistant",
+          "written_at": 1780000000031
+        },
+        {
+          "digest": "3ccba17977545ea7bc7a652415b6a69f994ee68bcbf088b00d27f07cc25a9723",
+          "mid": "3b0f490e48a2ba85783e762266f65efec6b38bcdad6e7df5c9f77b4389fe1a12",
+          "ordinal": 30,
+          "parts": [
+            {
+              "digest": "27a19368041e0f2f8ff9dd3ac2a065da6ad374e3b61a087846ce8e820879f3ad",
+              "id": "0",
+              "kind": "text",
+              "tag": 30,
+              "text": "SOURCE-TURN-2",
+              "tokens": {
+                "count": 15
+              }
+            }
+          ],
+          "role": "user",
+          "written_at": 1798012280501
+        }
+      ],
+      "head": {
+        "applied_view": {
+          "checksum": "bb484e857bea33b160f1eda32cf81906ae5693a67a199582bc339d66a4907d2e",
+          "version": 2
+        },
+        "newest": {
+          "digest": "539fda6571e4c421dbebe13460a390ea9c4be3b479b8a3f6ac418dfc17b8e96c",
+          "mid": "msg_standin_0003",
+          "ordinal": 37
+        }
+      },
+      "next_after": 30,
+      "token_family": "claude-v5-sonnet/1",
+      "token_family_exact": false
+    }
+  },
+  "request": {
+    "method": "session.entries",
+    "params": {
+      "detail": "full",
+      "select": {
+        "after_ordinal": 22,
+        "by": "after",
+        "limit": 8
+      }
+    }
+  },
+  "route": {
+    "harness": "claude-code",
+    "session": "switch-to-claude-code-chat"
+  }
+}

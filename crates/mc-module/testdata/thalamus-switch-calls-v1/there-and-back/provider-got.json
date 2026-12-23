@@ -1,0 +1,1496 @@
+[
+  {
+    "harness": "opencode2",
+    "method": "compaction.setup",
+    "params": {
+      "context_window": 32768,
+      "detects": [
+        "model_change",
+        "effort_change",
+        "surface_change",
+        "over_limit"
+      ],
+      "limits": {
+        "page": {
+          "max_bytes": 1048576,
+          "max_entries": 512
+        }
+      },
+      "model": {
+        "model": "probe",
+        "provider": "probe"
+      },
+      "newest": {
+        "digest": "b287b80ec71ee6b52a07bff3e1b1781f9ab3d699265c6f20420c256b9d1758a0",
+        "mid": "msg_2a1e21c4e001tzClVsd53Vm3US",
+        "ordinal": 28
+      },
+      "now": 1798012279959,
+      "output_reserve": 1024,
+      "preset": "head",
+      "rules": {
+        "history_edit_cost": "suffix",
+        "signed_parts": "none"
+      },
+      "view_anchor": true
+    },
+    "session": "ses_harness_move_border"
+  },
+  {
+    "harness": "opencode2",
+    "method": "compaction.notice",
+    "params": {
+      "conditions": {
+        "context_window": 32768,
+        "last_prompt_tokens": 1,
+        "last_prompt_view": 0,
+        "model": {
+          "model": "probe",
+          "provider": "probe"
+        },
+        "output_reserve": 1024,
+        "rules": {
+          "history_edit_cost": "suffix",
+          "signed_parts": "none"
+        },
+        "system_tokens": {
+          "count": 6,
+          "exact": false
+        },
+        "tools_tokens": {
+          "count": 138,
+          "exact": false
+        }
+      },
+      "entries": [
+        {
+          "digest": "2317b6f69b405e55a81b642ac57f5a9c3fbebcbba2ebb3cc57e74a4462d812a3",
+          "mid": "msg_2a1e21c6d001KalaCg4fZejLzj",
+          "ordinal": 29,
+          "parts": [
+            {
+              "digest": "357b7874619cd3b6913d5effdbe1ad4d1100d02edd4844d33bc027a6c69f449b",
+              "id": "0",
+              "kind": "text",
+              "tag": 29,
+              "text": "PROBE_DONE",
+              "tokens": {
+                "count": 6
+              }
+            }
+          ],
+          "role": "assistant",
+          "usage": {
+            "output_tokens": 1,
+            "prompt_tokens": 1
+          },
+          "written_at": 1798012280063
+        }
+      ],
+      "newest": {
+        "digest": "2317b6f69b405e55a81b642ac57f5a9c3fbebcbba2ebb3cc57e74a4462d812a3",
+        "mid": "msg_2a1e21c6d001KalaCg4fZejLzj",
+        "ordinal": 29
+      },
+      "seq": 1,
+      "token_family": "o200k/1",
+      "token_family_exact": false
+    },
+    "session": "ses_harness_move_border"
+  },
+  {
+    "harness": "opencode2",
+    "method": "compaction.notice",
+    "params": {
+      "conditions": {
+        "context_window": 32768,
+        "last_prompt_tokens": 1,
+        "last_prompt_view": 0,
+        "model": {
+          "model": "probe",
+          "provider": "probe"
+        },
+        "output_reserve": 1024,
+        "rules": {
+          "history_edit_cost": "suffix",
+          "signed_parts": "none"
+        },
+        "system_tokens": {
+          "count": 6,
+          "exact": false
+        },
+        "tools_tokens": {
+          "count": 138,
+          "exact": false
+        }
+      },
+      "entries": [
+        {
+          "digest": "5c19934180e73cdb8b5a24e937d7868c41a6190d3260ed8d3f87d95d4ba53081",
+          "mid": "msg_2a1e21e7e001wlGCUN87mnzXj3",
+          "ordinal": 30,
+          "parts": [
+            {
+              "digest": "27a19368041e0f2f8ff9dd3ac2a065da6ad374e3b61a087846ce8e820879f3ad",
+              "id": "text",
+              "kind": "text",
+              "tag": 30,
+              "text": "SOURCE-TURN-2",
+              "tokens": {
+                "count": 8
+              }
+            }
+          ],
+          "role": "user",
+          "written_at": 1798012280459
+        }
+      ],
+      "newest": {
+        "digest": "5c19934180e73cdb8b5a24e937d7868c41a6190d3260ed8d3f87d95d4ba53081",
+        "mid": "msg_2a1e21e7e001wlGCUN87mnzXj3",
+        "ordinal": 30
+      },
+      "seq": 2,
+      "token_family": "o200k/1",
+      "token_family_exact": false
+    },
+    "session": "ses_harness_move_border"
+  },
+  {
+    "harness": "opencode2",
+    "method": "compaction.notice",
+    "params": {
+      "applied_view": {
+        "checksum": "79c73879d89c0fe2762e11913c9c7495d7f94c8775afac0afd6039061f86e96e",
+        "version": 1
+      },
+      "conditions": {
+        "context_window": 32768,
+        "last_prompt_tokens": 1,
+        "last_prompt_view": 1,
+        "model": {
+          "model": "probe",
+          "provider": "probe"
+        },
+        "output_reserve": 1024,
+        "rules": {
+          "history_edit_cost": "suffix",
+          "signed_parts": "none"
+        },
+        "system_tokens": {
+          "count": 6,
+          "exact": false
+        },
+        "tools_tokens": {
+          "count": 138,
+          "exact": false
+        }
+      },
+      "entries": [
+        {
+          "digest": "26f164e623d90dd3c094be1980233e7fdea61bb63de14123abd0937a964f3633",
+          "generated_under": {
+            "checksum": "79c73879d89c0fe2762e11913c9c7495d7f94c8775afac0afd6039061f86e96e",
+            "version": 1
+          },
+          "mid": "msg_2a1e21e91001sFCuIlR13ONcQn",
+          "ordinal": 31,
+          "parts": [
+            {
+              "digest": "357b7874619cd3b6913d5effdbe1ad4d1100d02edd4844d33bc027a6c69f449b",
+              "id": "0",
+              "kind": "text",
+              "tag": 31,
+              "text": "PROBE_DONE",
+              "tokens": {
+                "count": 6
+              }
+            }
+          ],
+          "role": "assistant",
+          "usage": {
+            "output_tokens": 1,
+            "prompt_tokens": 1
+          },
+          "written_at": 1798012280501
+        }
+      ],
+      "newest": {
+        "digest": "26f164e623d90dd3c094be1980233e7fdea61bb63de14123abd0937a964f3633",
+        "mid": "msg_2a1e21e91001sFCuIlR13ONcQn",
+        "ordinal": 31
+      },
+      "seq": 3,
+      "token_family": "o200k/1",
+      "token_family_exact": false
+    },
+    "session": "ses_harness_move_border"
+  },
+  {
+    "harness": "claude-code",
+    "method": "compaction.setup",
+    "params": {
+      "applied_view": {
+        "checksum": "7a63cbf31da7f2ce1b635ea9d89d556192c84e9913bfee787ef1c5b1a761f401",
+        "version": 1
+      },
+      "context_window": 1000000,
+      "detects": [
+        "cache_expired",
+        "model_change",
+        "effort_change",
+        "surface_change",
+        "over_limit",
+        "account_change"
+      ],
+      "limits": {
+        "page": {
+          "max_bytes": 1048576,
+          "max_entries": 512
+        }
+      },
+      "model": {
+        "model": "claude-haiku-5-5",
+        "provider": "anthropic"
+      },
+      "newest": {
+        "digest": "f9d772a45b6a2da6b343d789b9e04c6f4be3bac8aedb529a11365b434421b695",
+        "mid": "02ea99b78b181ad77b8fd27756941a0365c7811863319bb3956f3778f621391f",
+        "ordinal": 32
+      },
+      "now": 1798012282862,
+      "output_reserve": 128000,
+      "preset": "head",
+      "rules": {
+        "history_edit_cost": "suffix",
+        "signed_parts": "bound"
+      },
+      "sealed_through": {
+        "mid": "msg_19e7044881e000rder0000000030",
+        "ordinal": 22,
+        "tag_checkpoint": 22
+      },
+      "view_anchor": true
+    },
+    "session": "switch-to-claude-code-chat"
+  },
+  {
+    "harness": "claude-code",
+    "method": "compaction.notice",
+    "params": {
+      "applied_view": {
+        "checksum": "7a63cbf31da7f2ce1b635ea9d89d556192c84e9913bfee787ef1c5b1a761f401",
+        "version": 1
+      },
+      "conditions": {
+        "context_window": 1000000,
+        "last_prompt_tokens": 1000,
+        "last_prompt_view": 1,
+        "model": {
+          "model": "claude-haiku-5-5",
+          "provider": "anthropic"
+        },
+        "output_reserve": 128000,
+        "rules": {
+          "history_edit_cost": "suffix",
+          "signed_parts": "bound"
+        },
+        "system_tokens": {
+          "count": 13,
+          "exact": false
+        },
+        "tools_tokens": {
+          "count": 231,
+          "exact": false
+        }
+      },
+      "entries": [
+        {
+          "digest": "4ac3934653e9f4409c3d77fb9b719bf00d2518c5983767abfa7b516cfe9720e1",
+          "generated_under": {
+            "checksum": "7a63cbf31da7f2ce1b635ea9d89d556192c84e9913bfee787ef1c5b1a761f401",
+            "version": 1
+          },
+          "mid": "msg_standin_0001",
+          "ordinal": 33,
+          "parts": [
+            {
+              "digest": "af1b3c11a58742146921261edea7aeb6745071f0b3ae93f52575563f93c39e57",
+              "id": "0",
+              "kind": "text",
+              "tag": 33,
+              "text": "stand-in reply (no plan named)",
+              "tokens": {
+                "count": 16
+              }
+            }
+          ],
+          "role": "assistant",
+          "usage": {
+            "output_tokens": 50,
+            "prompt_tokens": 1000
+          },
+          "written_at": 1798012282886
+        }
+      ],
+      "newest": {
+        "digest": "4ac3934653e9f4409c3d77fb9b719bf00d2518c5983767abfa7b516cfe9720e1",
+        "mid": "msg_standin_0001",
+        "ordinal": 33
+      },
+      "sealed_through": {
+        "mid": "msg_19e7044881e000rder0000000030",
+        "ordinal": 22,
+        "tag_checkpoint": 22
+      },
+      "seq": 1,
+      "token_family": "claude-v5-sonnet/1",
+      "token_family_exact": false
+    },
+    "session": "switch-to-claude-code-chat"
+  },
+  {
+    "harness": "claude-code",
+    "method": "compaction.notice",
+    "params": {
+      "applied_view": {
+        "checksum": "7a63cbf31da7f2ce1b635ea9d89d556192c84e9913bfee787ef1c5b1a761f401",
+        "version": 1
+      },
+      "conditions": {
+        "context_window": 1000000,
+        "model": {
+          "model": "claude-haiku-5-5",
+          "provider": "anthropic"
+        },
+        "output_reserve": 128000,
+        "rules": {
+          "history_edit_cost": "suffix",
+          "signed_parts": "bound"
+        },
+        "system_tokens": {
+          "count": 13,
+          "exact": false
+        },
+        "tools_tokens": {
+          "count": 231,
+          "exact": false
+        }
+      },
+      "newest": {
+        "digest": "f9d772a45b6a2da6b343d789b9e04c6f4be3bac8aedb529a11365b434421b695",
+        "mid": "02ea99b78b181ad77b8fd27756941a0365c7811863319bb3956f3778f621391f",
+        "ordinal": 32
+      },
+      "sealed_through": {
+        "mid": "msg_19e7044881e000rder0000000030",
+        "ordinal": 22,
+        "tag_checkpoint": 22
+      },
+      "seq": 2,
+      "token_family": "claude-v5-sonnet/1",
+      "token_family_exact": false
+    },
+    "session": "switch-to-claude-code-chat"
+  },
+  {
+    "harness": "claude-code",
+    "method": "compaction.notice",
+    "params": {
+      "applied_view": {
+        "checksum": "7a63cbf31da7f2ce1b635ea9d89d556192c84e9913bfee787ef1c5b1a761f401",
+        "version": 1
+      },
+      "conditions": {
+        "context_window": 1000000,
+        "last_prompt_tokens": 1000,
+        "last_prompt_view": 1,
+        "model": {
+          "model": "claude-haiku-5-5",
+          "provider": "anthropic"
+        },
+        "output_reserve": 128000,
+        "rules": {
+          "history_edit_cost": "suffix",
+          "signed_parts": "bound"
+        },
+        "system_tokens": {
+          "count": 13,
+          "exact": false
+        },
+        "tools_tokens": {
+          "count": 231,
+          "exact": false
+        }
+      },
+      "entries": [
+        {
+          "digest": "4ac3934653e9f4409c3d77fb9b719bf00d2518c5983767abfa7b516cfe9720e1",
+          "generated_under": {
+            "checksum": "7a63cbf31da7f2ce1b635ea9d89d556192c84e9913bfee787ef1c5b1a761f401",
+            "version": 1
+          },
+          "mid": "msg_standin_0001",
+          "ordinal": 33,
+          "parts": [
+            {
+              "digest": "af1b3c11a58742146921261edea7aeb6745071f0b3ae93f52575563f93c39e57",
+              "id": "0",
+              "kind": "text",
+              "tag": 33,
+              "text": "stand-in reply (no plan named)",
+              "tokens": {
+                "count": 16
+              }
+            }
+          ],
+          "role": "assistant",
+          "usage": {
+            "output_tokens": 50,
+            "prompt_tokens": 1000
+          },
+          "written_at": 1798012282886
+        },
+        {
+          "digest": "3be235d35d80e5d46ab6784f950ef7af5d5dd83e8d1680ed66b7850e309da2b6",
+          "mid": "39e8fe4af0563ca5b8dd5d2016b3907e1ec58c2737bc9e704afdbb46eac8a37e",
+          "ordinal": 34,
+          "parts": [
+            {
+              "digest": "63a4c149b2e91362024974f3461116ca7e2f91cadb87a3845e1ad1018755dfd4",
+              "id": "0",
+              "kind": "text",
+              "tag": 34,
+              "text": "CLAUDE-TURN-2",
+              "tokens": {
+                "count": 16
+              }
+            }
+          ],
+          "role": "user",
+          "written_at": 1798012283058
+        }
+      ],
+      "newest": {
+        "digest": "3be235d35d80e5d46ab6784f950ef7af5d5dd83e8d1680ed66b7850e309da2b6",
+        "mid": "39e8fe4af0563ca5b8dd5d2016b3907e1ec58c2737bc9e704afdbb46eac8a37e",
+        "ordinal": 34
+      },
+      "sealed_through": {
+        "mid": "msg_19e7044881e000rder0000000030",
+        "ordinal": 22,
+        "tag_checkpoint": 22
+      },
+      "seq": 3,
+      "token_family": "claude-v5-sonnet/1",
+      "token_family_exact": false
+    },
+    "session": "switch-to-claude-code-chat"
+  },
+  {
+    "harness": "claude-code",
+    "method": "compaction.notice",
+    "params": {
+      "applied_view": {
+        "checksum": "7a63cbf31da7f2ce1b635ea9d89d556192c84e9913bfee787ef1c5b1a761f401",
+        "version": 1
+      },
+      "conditions": {
+        "context_window": 1000000,
+        "last_prompt_tokens": 1000,
+        "last_prompt_view": 1,
+        "model": {
+          "model": "claude-haiku-5-5",
+          "provider": "anthropic"
+        },
+        "output_reserve": 128000,
+        "rules": {
+          "history_edit_cost": "suffix",
+          "signed_parts": "bound"
+        },
+        "system_tokens": {
+          "count": 13,
+          "exact": false
+        },
+        "tools_tokens": {
+          "count": 231,
+          "exact": false
+        }
+      },
+      "entries": [
+        {
+          "digest": "60f562013baab6716698d4f72f0875483e294c843849ea149c459dd7c17993f8",
+          "generated_under": {
+            "checksum": "7a63cbf31da7f2ce1b635ea9d89d556192c84e9913bfee787ef1c5b1a761f401",
+            "version": 1
+          },
+          "mid": "msg_standin_0002",
+          "ordinal": 35,
+          "parts": [
+            {
+              "digest": "af1b3c11a58742146921261edea7aeb6745071f0b3ae93f52575563f93c39e57",
+              "id": "0",
+              "kind": "text",
+              "tag": 35,
+              "text": "stand-in reply (no plan named)",
+              "tokens": {
+                "count": 16
+              }
+            }
+          ],
+          "role": "assistant",
+          "usage": {
+            "output_tokens": 50,
+            "prompt_tokens": 1000
+          },
+          "written_at": 1798012283287
+        }
+      ],
+      "newest": {
+        "digest": "60f562013baab6716698d4f72f0875483e294c843849ea149c459dd7c17993f8",
+        "mid": "msg_standin_0002",
+        "ordinal": 35
+      },
+      "sealed_through": {
+        "mid": "msg_19e7044881e000rder0000000030",
+        "ordinal": 22,
+        "tag_checkpoint": 22
+      },
+      "seq": 4,
+      "token_family": "claude-v5-sonnet/1",
+      "token_family_exact": false
+    },
+    "session": "switch-to-claude-code-chat"
+  },
+  {
+    "harness": "claude-code",
+    "method": "compaction.notice",
+    "params": {
+      "applied_view": {
+        "checksum": "7a63cbf31da7f2ce1b635ea9d89d556192c84e9913bfee787ef1c5b1a761f401",
+        "version": 1
+      },
+      "conditions": {
+        "context_window": 1000000,
+        "last_prompt_tokens": 1000,
+        "last_prompt_view": 1,
+        "model": {
+          "model": "claude-haiku-5-5",
+          "provider": "anthropic"
+        },
+        "output_reserve": 128000,
+        "rules": {
+          "history_edit_cost": "suffix",
+          "signed_parts": "bound"
+        },
+        "system_tokens": {
+          "count": 13,
+          "exact": false
+        },
+        "tools_tokens": {
+          "count": 231,
+          "exact": false
+        }
+      },
+      "newest": {
+        "digest": "3be235d35d80e5d46ab6784f950ef7af5d5dd83e8d1680ed66b7850e309da2b6",
+        "mid": "39e8fe4af0563ca5b8dd5d2016b3907e1ec58c2737bc9e704afdbb46eac8a37e",
+        "ordinal": 34
+      },
+      "sealed_through": {
+        "mid": "msg_19e7044881e000rder0000000030",
+        "ordinal": 22,
+        "tag_checkpoint": 22
+      },
+      "seq": 5,
+      "token_family": "claude-v5-sonnet/1",
+      "token_family_exact": false
+    },
+    "session": "switch-to-claude-code-chat"
+  },
+  {
+    "harness": "claude-code",
+    "method": "compaction.notice",
+    "params": {
+      "applied_view": {
+        "checksum": "7a63cbf31da7f2ce1b635ea9d89d556192c84e9913bfee787ef1c5b1a761f401",
+        "version": 1
+      },
+      "conditions": {
+        "context_window": 1000000,
+        "last_prompt_tokens": 1000,
+        "last_prompt_view": 1,
+        "model": {
+          "model": "claude-haiku-5-5",
+          "provider": "anthropic"
+        },
+        "output_reserve": 128000,
+        "rules": {
+          "history_edit_cost": "suffix",
+          "signed_parts": "bound"
+        },
+        "system_tokens": {
+          "count": 13,
+          "exact": false
+        },
+        "tools_tokens": {
+          "count": 231,
+          "exact": false
+        }
+      },
+      "entries": [
+        {
+          "digest": "60f562013baab6716698d4f72f0875483e294c843849ea149c459dd7c17993f8",
+          "generated_under": {
+            "checksum": "7a63cbf31da7f2ce1b635ea9d89d556192c84e9913bfee787ef1c5b1a761f401",
+            "version": 1
+          },
+          "mid": "msg_standin_0002",
+          "ordinal": 35,
+          "parts": [
+            {
+              "digest": "af1b3c11a58742146921261edea7aeb6745071f0b3ae93f52575563f93c39e57",
+              "id": "0",
+              "kind": "text",
+              "tag": 35,
+              "text": "stand-in reply (no plan named)",
+              "tokens": {
+                "count": 16
+              }
+            }
+          ],
+          "role": "assistant",
+          "usage": {
+            "output_tokens": 50,
+            "prompt_tokens": 1000
+          },
+          "written_at": 1798012283287
+        },
+        {
+          "digest": "54bc74a0d1a708b72cbab529461da90a78133703211007f778fbac92da45742e",
+          "mid": "a82bfedd50e3722be4eda68a3b5a4c93b3254c40b1e53dcc5a4815ccc401dcf7",
+          "ordinal": 36,
+          "parts": [
+            {
+              "digest": "b74db86f1044bda3601dbcd8c47d0959b28d0510a085dc06c380d015dbb3d5cf",
+              "id": "0",
+              "kind": "text",
+              "tag": 36,
+              "text": "CLAUDE-TURN-3",
+              "tokens": {
+                "count": 16
+              }
+            }
+          ],
+          "role": "user",
+          "written_at": 1798012283570
+        }
+      ],
+      "newest": {
+        "digest": "54bc74a0d1a708b72cbab529461da90a78133703211007f778fbac92da45742e",
+        "mid": "a82bfedd50e3722be4eda68a3b5a4c93b3254c40b1e53dcc5a4815ccc401dcf7",
+        "ordinal": 36
+      },
+      "sealed_through": {
+        "mid": "msg_19e7044881e000rder0000000030",
+        "ordinal": 22,
+        "tag_checkpoint": 22
+      },
+      "seq": 6,
+      "token_family": "claude-v5-sonnet/1",
+      "token_family_exact": false
+    },
+    "session": "switch-to-claude-code-chat"
+  },
+  {
+    "harness": "claude-code",
+    "method": "compaction.notice",
+    "params": {
+      "applied_view": {
+        "checksum": "bb484e857bea33b160f1eda32cf81906ae5693a67a199582bc339d66a4907d2e",
+        "version": 2
+      },
+      "conditions": {
+        "context_window": 1000000,
+        "last_prompt_tokens": 1000,
+        "last_prompt_view": 1,
+        "model": {
+          "model": "claude-haiku-5-5",
+          "provider": "anthropic"
+        },
+        "output_reserve": 128000,
+        "rules": {
+          "history_edit_cost": "suffix",
+          "signed_parts": "bound"
+        },
+        "system_tokens": {
+          "count": 13,
+          "exact": false
+        },
+        "tools_tokens": {
+          "count": 231,
+          "exact": false
+        }
+      },
+      "newest": {
+        "digest": "54bc74a0d1a708b72cbab529461da90a78133703211007f778fbac92da45742e",
+        "mid": "a82bfedd50e3722be4eda68a3b5a4c93b3254c40b1e53dcc5a4815ccc401dcf7",
+        "ordinal": 36
+      },
+      "sealed_through": {
+        "mid": "msg_19e7044881e000rder0000000030",
+        "ordinal": 22,
+        "tag_checkpoint": 22
+      },
+      "seq": 7,
+      "token_family": "claude-v5-sonnet/1",
+      "token_family_exact": false
+    },
+    "session": "switch-to-claude-code-chat"
+  },
+  {
+    "harness": "claude-code",
+    "method": "compaction.notice",
+    "params": {
+      "applied_view": {
+        "checksum": "bb484e857bea33b160f1eda32cf81906ae5693a67a199582bc339d66a4907d2e",
+        "version": 2
+      },
+      "conditions": {
+        "context_window": 1000000,
+        "last_prompt_tokens": 1000,
+        "last_prompt_view": 2,
+        "model": {
+          "model": "claude-haiku-5-5",
+          "provider": "anthropic"
+        },
+        "output_reserve": 128000,
+        "rules": {
+          "history_edit_cost": "suffix",
+          "signed_parts": "bound"
+        },
+        "system_tokens": {
+          "count": 13,
+          "exact": false
+        },
+        "tools_tokens": {
+          "count": 231,
+          "exact": false
+        }
+      },
+      "entries": [
+        {
+          "digest": "539fda6571e4c421dbebe13460a390ea9c4be3b479b8a3f6ac418dfc17b8e96c",
+          "generated_under": {
+            "checksum": "bb484e857bea33b160f1eda32cf81906ae5693a67a199582bc339d66a4907d2e",
+            "version": 2
+          },
+          "mid": "msg_standin_0003",
+          "ordinal": 37,
+          "parts": [
+            {
+              "digest": "af1b3c11a58742146921261edea7aeb6745071f0b3ae93f52575563f93c39e57",
+              "id": "0",
+              "kind": "text",
+              "tag": 37,
+              "text": "stand-in reply (no plan named)",
+              "tokens": {
+                "count": 16
+              }
+            }
+          ],
+          "role": "assistant",
+          "usage": {
+            "output_tokens": 50,
+            "prompt_tokens": 1000
+          },
+          "written_at": 1798012283832
+        }
+      ],
+      "newest": {
+        "digest": "539fda6571e4c421dbebe13460a390ea9c4be3b479b8a3f6ac418dfc17b8e96c",
+        "mid": "msg_standin_0003",
+        "ordinal": 37
+      },
+      "sealed_through": {
+        "mid": "msg_19e7044881e000rder0000000030",
+        "ordinal": 22,
+        "tag_checkpoint": 22
+      },
+      "seq": 8,
+      "token_family": "claude-v5-sonnet/1",
+      "token_family_exact": false
+    },
+    "session": "switch-to-claude-code-chat"
+  },
+  {
+    "harness": "claude-code",
+    "method": "compaction.notice",
+    "params": {
+      "applied_view": {
+        "checksum": "bb484e857bea33b160f1eda32cf81906ae5693a67a199582bc339d66a4907d2e",
+        "version": 2
+      },
+      "conditions": {
+        "context_window": 1000000,
+        "last_prompt_tokens": 1000,
+        "last_prompt_view": 1,
+        "model": {
+          "model": "claude-haiku-5-5",
+          "provider": "anthropic"
+        },
+        "output_reserve": 128000,
+        "rules": {
+          "history_edit_cost": "suffix",
+          "signed_parts": "bound"
+        },
+        "system_tokens": {
+          "count": 13,
+          "exact": false
+        },
+        "tools_tokens": {
+          "count": 231,
+          "exact": false
+        }
+      },
+      "newest": {
+        "digest": "54bc74a0d1a708b72cbab529461da90a78133703211007f778fbac92da45742e",
+        "mid": "a82bfedd50e3722be4eda68a3b5a4c93b3254c40b1e53dcc5a4815ccc401dcf7",
+        "ordinal": 36
+      },
+      "sealed_through": {
+        "mid": "msg_19e7044881e000rder0000000030",
+        "ordinal": 22,
+        "tag_checkpoint": 22
+      },
+      "seq": 9,
+      "token_family": "claude-v5-sonnet/1",
+      "token_family_exact": false
+    },
+    "session": "switch-to-claude-code-chat"
+  },
+  {
+    "harness": "claude-code",
+    "method": "compaction.notice",
+    "params": {
+      "applied_view": {
+        "checksum": "bb484e857bea33b160f1eda32cf81906ae5693a67a199582bc339d66a4907d2e",
+        "version": 2
+      },
+      "conditions": {
+        "context_window": 1000000,
+        "last_prompt_tokens": 1000,
+        "last_prompt_view": 2,
+        "model": {
+          "model": "claude-haiku-5-5",
+          "provider": "anthropic"
+        },
+        "output_reserve": 128000,
+        "rules": {
+          "history_edit_cost": "suffix",
+          "signed_parts": "bound"
+        },
+        "system_tokens": {
+          "count": 13,
+          "exact": false
+        },
+        "tools_tokens": {
+          "count": 231,
+          "exact": false
+        }
+      },
+      "entries": [
+        {
+          "digest": "539fda6571e4c421dbebe13460a390ea9c4be3b479b8a3f6ac418dfc17b8e96c",
+          "generated_under": {
+            "checksum": "bb484e857bea33b160f1eda32cf81906ae5693a67a199582bc339d66a4907d2e",
+            "version": 2
+          },
+          "mid": "msg_standin_0003",
+          "ordinal": 37,
+          "parts": [
+            {
+              "digest": "af1b3c11a58742146921261edea7aeb6745071f0b3ae93f52575563f93c39e57",
+              "id": "0",
+              "kind": "text",
+              "tag": 37,
+              "text": "stand-in reply (no plan named)",
+              "tokens": {
+                "count": 16
+              }
+            }
+          ],
+          "role": "assistant",
+          "usage": {
+            "output_tokens": 50,
+            "prompt_tokens": 1000
+          },
+          "written_at": 1798012283832
+        },
+        {
+          "digest": "d7d76017fa6f9b3b7d4dd673da64a8f99bf64e1a27dfcf9c7e22b72c16e0e0d3",
+          "mid": "9e56b29fec98172daa1dccc9fc4d8de1ae29f1a50b3baab5c57188c893a58f30",
+          "ordinal": 38,
+          "parts": [
+            {
+              "digest": "c9eee2b50deaef4c6d3f3f86aa71b23f9bcbb5dd44332459eeae36fa37729370",
+              "id": "0",
+              "kind": "text",
+              "tag": 38,
+              "text": "CLAUDE-TURN-4",
+              "tokens": {
+                "count": 16
+              }
+            }
+          ],
+          "role": "user",
+          "written_at": 1798012284264
+        }
+      ],
+      "newest": {
+        "digest": "d7d76017fa6f9b3b7d4dd673da64a8f99bf64e1a27dfcf9c7e22b72c16e0e0d3",
+        "mid": "9e56b29fec98172daa1dccc9fc4d8de1ae29f1a50b3baab5c57188c893a58f30",
+        "ordinal": 38
+      },
+      "sealed_through": {
+        "mid": "msg_19e7044881e000rder0000000030",
+        "ordinal": 22,
+        "tag_checkpoint": 22
+      },
+      "seq": 10,
+      "token_family": "claude-v5-sonnet/1",
+      "token_family_exact": false
+    },
+    "session": "switch-to-claude-code-chat"
+  },
+  {
+    "harness": "claude-code",
+    "method": "compaction.notice",
+    "params": {
+      "applied_view": {
+        "checksum": "11219bb11b27850542b08c2f93668941c1665f84f676535d1b51a8a6f0d1373e",
+        "version": 3
+      },
+      "conditions": {
+        "context_window": 1000000,
+        "last_prompt_tokens": 1000,
+        "last_prompt_view": 2,
+        "model": {
+          "model": "claude-haiku-5-5",
+          "provider": "anthropic"
+        },
+        "output_reserve": 128000,
+        "rules": {
+          "history_edit_cost": "suffix",
+          "signed_parts": "bound"
+        },
+        "system_tokens": {
+          "count": 13,
+          "exact": false
+        },
+        "tools_tokens": {
+          "count": 231,
+          "exact": false
+        }
+      },
+      "newest": {
+        "digest": "d7d76017fa6f9b3b7d4dd673da64a8f99bf64e1a27dfcf9c7e22b72c16e0e0d3",
+        "mid": "9e56b29fec98172daa1dccc9fc4d8de1ae29f1a50b3baab5c57188c893a58f30",
+        "ordinal": 38
+      },
+      "sealed_through": {
+        "mid": "msg_19e7044881e000rder0000000030",
+        "ordinal": 22,
+        "tag_checkpoint": 22
+      },
+      "seq": 11,
+      "token_family": "claude-v5-sonnet/1",
+      "token_family_exact": false
+    },
+    "session": "switch-to-claude-code-chat"
+  },
+  {
+    "harness": "claude-code",
+    "method": "compaction.notice",
+    "params": {
+      "applied_view": {
+        "checksum": "11219bb11b27850542b08c2f93668941c1665f84f676535d1b51a8a6f0d1373e",
+        "version": 3
+      },
+      "conditions": {
+        "context_window": 1000000,
+        "last_prompt_tokens": 1000,
+        "last_prompt_view": 3,
+        "model": {
+          "model": "claude-haiku-5-5",
+          "provider": "anthropic"
+        },
+        "output_reserve": 128000,
+        "rules": {
+          "history_edit_cost": "suffix",
+          "signed_parts": "bound"
+        },
+        "system_tokens": {
+          "count": 13,
+          "exact": false
+        },
+        "tools_tokens": {
+          "count": 231,
+          "exact": false
+        }
+      },
+      "entries": [
+        {
+          "digest": "5c9058548a9974069af911a254e4f9129f08974db646d6bc56e364dbf15d3fe1",
+          "generated_under": {
+            "checksum": "11219bb11b27850542b08c2f93668941c1665f84f676535d1b51a8a6f0d1373e",
+            "version": 3
+          },
+          "mid": "msg_standin_0004",
+          "ordinal": 39,
+          "parts": [
+            {
+              "digest": "af1b3c11a58742146921261edea7aeb6745071f0b3ae93f52575563f93c39e57",
+              "id": "0",
+              "kind": "text",
+              "tag": 39,
+              "text": "stand-in reply (no plan named)",
+              "tokens": {
+                "count": 16
+              }
+            }
+          ],
+          "role": "assistant",
+          "usage": {
+            "output_tokens": 50,
+            "prompt_tokens": 1000
+          },
+          "written_at": 1798012284440
+        }
+      ],
+      "newest": {
+        "digest": "5c9058548a9974069af911a254e4f9129f08974db646d6bc56e364dbf15d3fe1",
+        "mid": "msg_standin_0004",
+        "ordinal": 39
+      },
+      "sealed_through": {
+        "mid": "msg_19e7044881e000rder0000000030",
+        "ordinal": 22,
+        "tag_checkpoint": 22
+      },
+      "seq": 12,
+      "token_family": "claude-v5-sonnet/1",
+      "token_family_exact": false
+    },
+    "session": "switch-to-claude-code-chat"
+  },
+  {
+    "harness": "claude-code",
+    "method": "compaction.notice",
+    "params": {
+      "applied_view": {
+        "checksum": "11219bb11b27850542b08c2f93668941c1665f84f676535d1b51a8a6f0d1373e",
+        "version": 3
+      },
+      "conditions": {
+        "context_window": 1000000,
+        "last_prompt_tokens": 1000,
+        "last_prompt_view": 3,
+        "model": {
+          "model": "claude-haiku-5-5",
+          "provider": "anthropic"
+        },
+        "output_reserve": 128000,
+        "rules": {
+          "history_edit_cost": "suffix",
+          "signed_parts": "bound"
+        },
+        "system_tokens": {
+          "count": 13,
+          "exact": false
+        },
+        "tools_tokens": {
+          "count": 231,
+          "exact": false
+        }
+      },
+      "events": [
+        {
+          "event": "marker_written",
+          "version": 3
+        }
+      ],
+      "newest": {
+        "digest": "5c9058548a9974069af911a254e4f9129f08974db646d6bc56e364dbf15d3fe1",
+        "mid": "msg_standin_0004",
+        "ordinal": 39
+      },
+      "sealed_through": {
+        "mid": "msg_19e7044881e000rder0000000030",
+        "ordinal": 22,
+        "tag_checkpoint": 22
+      },
+      "seq": 13,
+      "token_family": "claude-v5-sonnet/1",
+      "token_family_exact": false
+    },
+    "session": "switch-to-claude-code-chat"
+  },
+  {
+    "harness": "opencode2",
+    "method": "compaction.setup",
+    "params": {
+      "applied_view": {
+        "checksum": "a776746e70d8017f3ac6f2be7b9f8316cb114639add5fb088a567264ed69ca97",
+        "version": 1
+      },
+      "context_window": 32768,
+      "detects": [
+        "model_change",
+        "effort_change",
+        "surface_change",
+        "over_limit"
+      ],
+      "limits": {
+        "page": {
+          "max_bytes": 1048576,
+          "max_entries": 512
+        }
+      },
+      "model": {
+        "model": "probe",
+        "provider": "probe"
+      },
+      "newest": {
+        "digest": "2bebc4e54e866491940040e4d3cf403a88e6a2b1a733b384c0f9d222e64e03a9",
+        "mid": "msg_2a1e237f3001sFE79G834rWrSU",
+        "ordinal": 40
+      },
+      "now": 1798012287038,
+      "output_reserve": 1024,
+      "preset": "head",
+      "rules": {
+        "history_edit_cost": "suffix",
+        "signed_parts": "none"
+      },
+      "sealed_through": {
+        "mid": "02ea99b78b181ad77b8fd27756941a0365c7811863319bb3956f3778f621391f",
+        "ordinal": 32,
+        "tag_checkpoint": 32
+      },
+      "view_anchor": true
+    },
+    "session": "switch-to-opencode2-chat"
+  },
+  {
+    "harness": "opencode2",
+    "method": "compaction.notice",
+    "params": {
+      "applied_view": {
+        "checksum": "a776746e70d8017f3ac6f2be7b9f8316cb114639add5fb088a567264ed69ca97",
+        "version": 1
+      },
+      "conditions": {
+        "context_window": 32768,
+        "last_prompt_tokens": 1,
+        "last_prompt_view": 1,
+        "model": {
+          "model": "probe",
+          "provider": "probe"
+        },
+        "output_reserve": 1024,
+        "rules": {
+          "history_edit_cost": "suffix",
+          "signed_parts": "none"
+        },
+        "system_tokens": {
+          "count": 6,
+          "exact": false
+        },
+        "tools_tokens": {
+          "count": 138,
+          "exact": false
+        }
+      },
+      "entries": [
+        {
+          "digest": "09ab87c59d91dd1e38e8336e4740456b9ea6b21419d1a714c6c7d3fb7c03b29a",
+          "generated_under": {
+            "checksum": "a776746e70d8017f3ac6f2be7b9f8316cb114639add5fb088a567264ed69ca97",
+            "version": 1
+          },
+          "mid": "msg_2a1e23817001QAnxkilyyRN0EY",
+          "ordinal": 41,
+          "parts": [
+            {
+              "digest": "357b7874619cd3b6913d5effdbe1ad4d1100d02edd4844d33bc027a6c69f449b",
+              "id": "0",
+              "kind": "text",
+              "tag": 41,
+              "text": "PROBE_DONE",
+              "tokens": {
+                "count": 6
+              }
+            }
+          ],
+          "role": "assistant",
+          "usage": {
+            "output_tokens": 1,
+            "prompt_tokens": 1
+          },
+          "written_at": 1798012287122
+        }
+      ],
+      "newest": {
+        "digest": "09ab87c59d91dd1e38e8336e4740456b9ea6b21419d1a714c6c7d3fb7c03b29a",
+        "mid": "msg_2a1e23817001QAnxkilyyRN0EY",
+        "ordinal": 41
+      },
+      "sealed_through": {
+        "mid": "02ea99b78b181ad77b8fd27756941a0365c7811863319bb3956f3778f621391f",
+        "ordinal": 32,
+        "tag_checkpoint": 32
+      },
+      "seq": 1,
+      "token_family": "o200k/1",
+      "token_family_exact": false
+    },
+    "session": "switch-to-opencode2-chat"
+  },
+  {
+    "harness": "opencode2",
+    "method": "compaction.notice",
+    "params": {
+      "applied_view": {
+        "checksum": "a776746e70d8017f3ac6f2be7b9f8316cb114639add5fb088a567264ed69ca97",
+        "version": 1
+      },
+      "conditions": {
+        "context_window": 32768,
+        "last_prompt_tokens": 1,
+        "last_prompt_view": 1,
+        "model": {
+          "model": "probe",
+          "provider": "probe"
+        },
+        "output_reserve": 1024,
+        "rules": {
+          "history_edit_cost": "suffix",
+          "signed_parts": "none"
+        },
+        "system_tokens": {
+          "count": 6,
+          "exact": false
+        },
+        "tools_tokens": {
+          "count": 138,
+          "exact": false
+        }
+      },
+      "entries": [
+        {
+          "digest": "4391d3fa1439400e2ececa055a6da83524de0e42f970c15287eb1f2f73929a91",
+          "mid": "msg_2a1e2393c001s92LwfKKcmYq2R",
+          "ordinal": 42,
+          "parts": [
+            {
+              "digest": "9fdab0396ace7cdd9bfff442a06a69f3a2dec50e5ccad263145e78177cede95c",
+              "id": "text",
+              "kind": "text",
+              "tag": 42,
+              "text": "OPENCODE-TURN-2",
+              "tokens": {
+                "count": 10
+              }
+            }
+          ],
+          "role": "user",
+          "written_at": 1798012287307
+        },
+        {
+          "digest": "0f120d9574a0443702e0fbcf3093c259667a0a6aa24b51ef6846050744eb1441",
+          "generated_under": {
+            "checksum": "a776746e70d8017f3ac6f2be7b9f8316cb114639add5fb088a567264ed69ca97",
+            "version": 1
+          },
+          "mid": "msg_2a1e2394f0010U8IDbaWEEDJkl",
+          "ordinal": 43,
+          "parts": [
+            {
+              "digest": "357b7874619cd3b6913d5effdbe1ad4d1100d02edd4844d33bc027a6c69f449b",
+              "id": "0",
+              "kind": "text",
+              "tag": 43,
+              "text": "PROBE_DONE",
+              "tokens": {
+                "count": 6
+              }
+            }
+          ],
+          "role": "assistant",
+          "usage": {
+            "output_tokens": 1,
+            "prompt_tokens": 1
+          },
+          "written_at": 1798012287312
+        }
+      ],
+      "newest": {
+        "digest": "0f120d9574a0443702e0fbcf3093c259667a0a6aa24b51ef6846050744eb1441",
+        "mid": "msg_2a1e2394f0010U8IDbaWEEDJkl",
+        "ordinal": 43
+      },
+      "sealed_through": {
+        "mid": "02ea99b78b181ad77b8fd27756941a0365c7811863319bb3956f3778f621391f",
+        "ordinal": 32,
+        "tag_checkpoint": 32
+      },
+      "seq": 2,
+      "token_family": "o200k/1",
+      "token_family_exact": false
+    },
+    "session": "switch-to-opencode2-chat"
+  },
+  {
+    "harness": "opencode2",
+    "method": "compaction.notice",
+    "params": {
+      "applied_view": {
+        "checksum": "a776746e70d8017f3ac6f2be7b9f8316cb114639add5fb088a567264ed69ca97",
+        "version": 1
+      },
+      "conditions": {
+        "context_window": 32768,
+        "last_prompt_tokens": 1,
+        "last_prompt_view": 1,
+        "model": {
+          "model": "probe",
+          "provider": "probe"
+        },
+        "output_reserve": 1024,
+        "rules": {
+          "history_edit_cost": "suffix",
+          "signed_parts": "none"
+        },
+        "system_tokens": {
+          "count": 6,
+          "exact": false
+        },
+        "tools_tokens": {
+          "count": 138,
+          "exact": false
+        }
+      },
+      "entries": [
+        {
+          "digest": "446f06d905995a828a95213a55a1c464beffea2ba0386abf3ef7ce2b37d53a41",
+          "mid": "msg_2a1e23a8e001nCKgrk16h1kBr2",
+          "ordinal": 44,
+          "parts": [
+            {
+              "digest": "1c57f43346abc50e12775e68bd361f6dc5f0a95620e08a725a2f8c678c988494",
+              "id": "text",
+              "kind": "text",
+              "tag": 44,
+              "text": "OPENCODE-TURN-3",
+              "tokens": {
+                "count": 10
+              }
+            }
+          ],
+          "role": "user",
+          "written_at": 1798012287646
+        }
+      ],
+      "newest": {
+        "digest": "446f06d905995a828a95213a55a1c464beffea2ba0386abf3ef7ce2b37d53a41",
+        "mid": "msg_2a1e23a8e001nCKgrk16h1kBr2",
+        "ordinal": 44
+      },
+      "sealed_through": {
+        "mid": "02ea99b78b181ad77b8fd27756941a0365c7811863319bb3956f3778f621391f",
+        "ordinal": 32,
+        "tag_checkpoint": 32
+      },
+      "seq": 3,
+      "token_family": "o200k/1",
+      "token_family_exact": false
+    },
+    "session": "switch-to-opencode2-chat"
+  },
+  {
+    "harness": "opencode2",
+    "method": "compaction.notice",
+    "params": {
+      "applied_view": {
+        "checksum": "a0b482fc5ee65fbabf6226d2529c487cbe719ea01a0d25aaa26e39c613e767ae",
+        "version": 2
+      },
+      "conditions": {
+        "context_window": 32768,
+        "last_prompt_tokens": 1,
+        "last_prompt_view": 2,
+        "model": {
+          "model": "probe",
+          "provider": "probe"
+        },
+        "output_reserve": 1024,
+        "rules": {
+          "history_edit_cost": "suffix",
+          "signed_parts": "none"
+        },
+        "system_tokens": {
+          "count": 6,
+          "exact": false
+        },
+        "tools_tokens": {
+          "count": 138,
+          "exact": false
+        }
+      },
+      "entries": [
+        {
+          "digest": "861384c21f1515fd36dc62c53d8f04301ba6edc826ab59a8066805be1eb529fd",
+          "generated_under": {
+            "checksum": "a0b482fc5ee65fbabf6226d2529c487cbe719ea01a0d25aaa26e39c613e767ae",
+            "version": 2
+          },
+          "mid": "msg_2a1e23aa2001ci0RAEVqczLLR7",
+          "ordinal": 45,
+          "parts": [
+            {
+              "digest": "357b7874619cd3b6913d5effdbe1ad4d1100d02edd4844d33bc027a6c69f449b",
+              "id": "0",
+              "kind": "text",
+              "tag": 45,
+              "text": "PROBE_DONE",
+              "tokens": {
+                "count": 6
+              }
+            }
+          ],
+          "role": "assistant",
+          "usage": {
+            "output_tokens": 1,
+            "prompt_tokens": 1
+          },
+          "written_at": 1798012287736
+        }
+      ],
+      "newest": {
+        "digest": "861384c21f1515fd36dc62c53d8f04301ba6edc826ab59a8066805be1eb529fd",
+        "mid": "msg_2a1e23aa2001ci0RAEVqczLLR7",
+        "ordinal": 45
+      },
+      "sealed_through": {
+        "mid": "02ea99b78b181ad77b8fd27756941a0365c7811863319bb3956f3778f621391f",
+        "ordinal": 32,
+        "tag_checkpoint": 32
+      },
+      "seq": 4,
+      "token_family": "o200k/1",
+      "token_family_exact": false
+    },
+    "session": "switch-to-opencode2-chat"
+  }
+]
