@@ -9,8 +9,11 @@ import { closeQuietly } from "../../shared/sqlite-helpers";
 import { openTestDb } from "../../shared/test-db";
 import { cleanupTestTempDir, createTestTempDir } from "../../shared/test-temp-dir";
 import { renderSearchArchive } from "../../tools/ctx-expand/search-archive";
+import { buildCanonicalChunkTextFromFts } from "./compartment-chunk-embedding";
 import { incrementCompressionDepth } from "./compression-depth-storage";
 import {
+    clearIndexedMessages,
+    deleteIndexedOrdinalRange,
     getDirtyIndexFloor,
     getLastIndexedOrdinal,
     getUndoneIndexBoundary,
@@ -29,7 +32,12 @@ import {
     scheduleReconciliation,
 } from "./message-index-async";
 import { createMessageIndexReconciler } from "./message-index-reconcile-client";
-import { findKeptOrdinal, markMessagesUndone, removeUndoneRows } from "./message-index-undo";
+import {
+    findKeptOrdinal,
+    markMessagesUndone,
+    removeUndoneRows,
+    type UndoneRemovalProgress,
+} from "./message-index-undo";
 import { runMigrations } from "./migrations";
 import { searchMessageHistory, unifiedSearch } from "./search";
 import { initializeDatabase } from "./storage-db";
@@ -135,6 +143,12 @@ async function settled(): Promise<void> {
         await new Promise<void>((resolve) => setTimeout(resolve, 1));
 }
 
+/** Let work start that was only just released, before `settled` looks at the queue. */
+async function started(): Promise<void> {
+    for (let turn = 0; turn < 3; turn++)
+        await new Promise<void>((resolve) => setImmediate(resolve));
+}
+
 /** Holds work that waits for boot quiet until the test lets it run. */
 function holdBootQuiet() {
     const queued: Array<() => void> = [];
@@ -149,6 +163,22 @@ function holdBootQuiet() {
             for (const work of queued.splice(0)) work();
         },
     };
+}
+
+/** Holds the timers of one delay until the test fires them; all others run as usual. */
+function holdTimers(delay: number) {
+    const held: Array<() => void> = [];
+    const schedule = setTimeout;
+    const mock = spyOn(globalThis, "setTimeout").mockImplementation(((
+        fn: () => void,
+        ms?: number,
+        ...args: unknown[]
+    ) => {
+        if (ms !== delay) return schedule(fn, ms, ...args);
+        held.push(fn);
+        return { unref() {} };
+    }) as typeof setTimeout);
+    return { held, restore: () => mock.mockRestore() };
 }
 
 /** Index and host agree on every id, position and text, and nothing is pending. */
@@ -239,6 +269,24 @@ describe("the kept part of an undo", () => {
         expect(storedRows(180)).toEqual(rows);
         expectIndexMatches(host.messages);
         expect(found(db, "needle181")).toEqual([]);
+    });
+
+    it("does not take a position without a message for a common one", async () => {
+        // Positions a Pi branch no longer reaches are indexed with an empty id.
+        const unreachable = Array.from(
+            { length: 5 },
+            (_, i): RawMessage => ({ ordinal: i + 1, id: "", role: "system", parts: [] }),
+        );
+        indexMessagesAfterOrdinal(db, SESSION, [...unreachable, message("m-6", 6, "old")], 0);
+        const host = hostOf(
+            Array.from({ length: 6 }, (_, i) =>
+                message(`x-${i + 1}`, i + 1, `branch word${i + 1}`),
+            ),
+        );
+        scheduleClearAndReindex(db, SESSION, host);
+        await settled();
+        expect(found(db, "word3")).toEqual(["x-3"]);
+        expectIndexMatches(host.messages);
     });
 
     it("indexes the last kept message again when the undo changed its text", async () => {
@@ -365,6 +413,30 @@ describe("the size of each step", () => {
     });
 });
 
+it("tries a removal again when the worker finds the store busy", async () => {
+    const before = history(30);
+    const host = hostOf(before);
+    indexMessagesAfterOrdinal(db, SESSION, before, 0);
+    host.messages = before.slice(0, 20);
+    let requests = 0;
+    const worker = {
+        disposed: false,
+        begin() {},
+        cancel() {},
+        logFallback() {},
+        async retire() {},
+        page: async () => ({ kind: "unavailable" }),
+        removeUndone: async ({ progress }: { progress?: UndoneRemovalProgress }) =>
+            ++requests === 1
+                ? { kind: "busy" }
+                : { kind: "removed", ...removeUndoneRows(db, SESSION, progress) },
+    } as unknown as ReturnType<typeof createMessageIndexReconciler>;
+    scheduleClearAndReindex(db, SESSION, { ...host, reconciliationWorker: worker }, "m-21");
+    await settled();
+    expect(requests).toBe(2);
+    expectIndexMatches(host.messages);
+});
+
 describe("undone text", () => {
     it("is gone from every search on every connection when the event returns", async () => {
         const before = history(120);
@@ -469,6 +541,16 @@ describe("undone text", () => {
         expectIndexMatches(host.messages);
     });
 
+    it("gives no text for the vector of a summary that reaches into it", () => {
+        indexMessagesAfterOrdinal(db, SESSION, history(30), 0);
+        const textOf = (start: number, end: number) =>
+            buildCanonicalChunkTextFromFts(other, SESSION, start, end);
+        expect(textOf(15, 25)).toContain("needle21");
+        markMessagesUndone(db, SESSION, 20);
+        expect(textOf(15, 25)).toBeNull();
+        expect(textOf(15, 20)).toContain("needle19");
+    });
+
     it("does not come back from a search that began before the undo", async () => {
         const before = history(20);
         const host = hostOf(before);
@@ -542,6 +624,57 @@ describe("an interrupted undo", () => {
         scheduleReconciliation(db, SESSION, hostOf([message("unrelated", 1, "else")]));
         await settled();
         expectIndexMatches(before);
+    });
+
+    it.each([
+        ["recorded at the event", "m-21"],
+        ["of a message the index does not know", "never-indexed"],
+    ])("asks a source again that was not ready: an undo %s", async (_, removed) => {
+        const before = history(30);
+        const host = hostOf(before);
+        indexMessagesAfterOrdinal(db, SESSION, before, 0);
+        host.messages = [...before.slice(0, 20), message("next", 21, "fresh words")];
+        host.ready = false;
+        const minute = holdTimers(60_000);
+        try {
+            scheduleClearAndReindex(db, SESSION, host, removed);
+            await settled();
+            expect(found(db, "fresh")).toEqual([]);
+            expect(minute.held).toHaveLength(1);
+            host.ready = true;
+            // Nothing else touches the session: only the retry can finish the work.
+            for (const fire of minute.held.splice(0)) fire();
+            await settled();
+        } finally {
+            minute.restore();
+        }
+        expect(found(db, "fresh")).toEqual(["next"]);
+        expectIndexMatches(host.messages);
+    });
+
+    it("tries again by itself when the store stays busy while it is recorded", async () => {
+        const before = history(30);
+        const host = hostOf(before);
+        indexMessagesAfterOrdinal(db, SESSION, before, 0);
+        host.messages = before.slice(0, 20);
+        const second = holdTimers(1_000);
+        try {
+            other.exec("BEGIN IMMEDIATE");
+            try {
+                scheduleClearAndReindex(db, SESSION, host, "m-21");
+                await settled();
+                expect(isMessageIndexSearchable(SESSION)).toBe(false);
+            } finally {
+                other.exec("ROLLBACK");
+            }
+            expect(second.held).toHaveLength(1);
+            for (const fire of second.held.splice(0)) fire();
+            await settled();
+        } finally {
+            second.restore();
+        }
+        expect(found(db, "needle19")).toEqual(["m-19"]);
+        expectIndexMatches(host.messages);
     });
 
     it("is recorded later when the store is busy at the event", async () => {
@@ -635,7 +768,102 @@ describe("what an undo removes besides the rows", () => {
     });
 });
 
+it("a full clear also drops the mark of an unfinished undo", () => {
+    indexMessagesAfterOrdinal(db, SESSION, history(30), 0);
+    markMessagesUndone(db, SESSION, 10);
+    clearIndexedMessages(db, SESSION);
+    // The session starts over: every message is written and found again.
+    const again = history(30);
+    indexMessagesAfterOrdinal(db, SESSION, again, 0);
+    expect(found(other, "needle29")).toEqual(["m-29"]);
+    expectIndexMatches(again);
+});
+
 describe("the order with other work", () => {
+    it("keeps an earlier undo that could not be recorded when a later one is", async () => {
+        const before = history(30);
+        const host = hostOf(before);
+        indexMessagesAfterOrdinal(db, SESSION, before, 0);
+        host.messages = before.slice(0, 10);
+        other.exec("BEGIN IMMEDIATE");
+        try {
+            scheduleClearAndReindex(db, SESSION, host, "m-11");
+        } finally {
+            other.exec("ROLLBACK");
+        }
+        scheduleClearAndReindex(db, SESSION, host, "m-25");
+        // The store now hides message 25 and later. Message 15 is undone as well, and
+        // only this process knows about it.
+        expect(found(db, "needle15")).toEqual([]);
+        await settled();
+        expect(found(db, "needle9")).toEqual(["m-9"]);
+        expectIndexMatches(host.messages);
+    });
+
+    it("reads the newest history when a second undo joins a waiting one", async () => {
+        const before = history(30);
+        indexMessagesAfterOrdinal(db, SESSION, before, 0);
+        // Pi hands over the branch it had at each event, so the first one is outdated.
+        const first = hostOf(before.slice(0, 20));
+        const last = hostOf([...before.slice(0, 10), message("next", 11, "fresh words")]);
+        const quiet = holdBootQuiet();
+        try {
+            scheduleClearAndReindex(db, SESSION, first, "m-21");
+            scheduleClearAndReindex(db, SESSION, last, "m-11");
+            expect(quiet.queued).toHaveLength(1);
+        } finally {
+            quiet.release();
+        }
+        await started();
+        await settled();
+        expect(first.rowsRead).toBe(0);
+        expectIndexMatches(last.messages);
+    });
+
+    it.each([
+        ["while a page is read", false],
+        ["between two pages", true],
+    ])("finishes an undo that another process records %s", async (_, between) => {
+        const before = history(300);
+        const host = hostOf(before);
+        const undo = () => {
+            host.messages = before.map((entry) =>
+                entry.ordinal <= 50 ? entry : message(`n-${entry.ordinal}`, entry.ordinal, "newer"),
+            );
+            markMessagesUndone(other, SESSION, 50);
+        };
+        let reads = 0;
+        host.onRead = (after) => {
+            // An undo that is never noticed would have its pages refused for ever.
+            if (++reads > 20) throw new Error("the same page is read again and again");
+            if (reads !== 2) return;
+            expect(after).toBe(100);
+            // The page is written in this turn; the turn after it belongs to other work.
+            if (between) setImmediate(undo);
+            else undo();
+        };
+        scheduleReconciliation(db, SESSION, host);
+        await settled();
+        expect(found(other, "needle51")).toEqual([]);
+        expectIndexMatches(host.messages);
+    });
+
+    it("goes on from the old position when the index had not reached the undo yet", async () => {
+        const before = history(30);
+        indexMessagesAfterOrdinal(db, SESSION, before, 0);
+        // A repair is under way: rows exist up to 30, checked only up to 10, and
+        // message 15 is still missing.
+        db.prepare(
+            "UPDATE message_history_index SET last_indexed_ordinal = 10 WHERE session_id = ?",
+        ).run(SESSION);
+        deleteIndexedOrdinalRange(db, SESSION, 15, 15);
+        const host = hostOf(before.slice(0, 20));
+        scheduleClearAndReindex(db, SESSION, host, "m-21");
+        await settled();
+        expect(found(db, "needle15")).toEqual(["m-15"]);
+        expectIndexMatches(host.messages);
+    });
+
     it("handles an undo during a running rebuild", async () => {
         const before = history(450);
         const host = hostOf(before);
@@ -746,8 +974,7 @@ describe("the order with other work", () => {
         const read = host.rowsRead;
         quiet.release();
         // The queue is already empty, so let the released work start before looking.
-        for (let turn = 0; turn < 3; turn++)
-            await new Promise<void>((resolve) => setImmediate(resolve));
+        await started();
         await settled();
         expect(host.rowsRead).toBe(read);
         for (const table of [
