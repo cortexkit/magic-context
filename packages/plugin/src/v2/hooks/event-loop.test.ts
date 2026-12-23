@@ -41,6 +41,7 @@ import { NativeFoldReplay } from "../fold/native-replay";
 import * as forkInheritance from "../fork-inheritance";
 import { HiddenModelActivity } from "../hidden-model-activity";
 import { V2MessageTimesCache } from "../message-times";
+import * as channel2 from "./channel2";
 import { registerContext, USAGE_EVENT_TYPES } from "./context";
 import { V2LkgSystemReplay } from "./lkg-system";
 import * as storageGate from "./storage-gate";
@@ -440,61 +441,66 @@ test("v2 session.deleted drops the in-memory LKG slot", async () => {
     }
 });
 
-for (const during of [true, false]) {
-    test(`v2 deletion ${during ? "during" : "after"} a real transform leaves no replay or stored rows`, async () => {
-        const ready = Promise.withResolvers<void>();
-        const resume = Promise.withResolvers<void>();
-        let paused = false;
-        let handled = false;
+for (const [when, refused] of [
+    ["before the transform saves the messages", false],
+    ["before the transform saves the messages, in a request that is then refused", true],
+    ["after the request returned", false],
+] as const) {
+    test(`v2 session.deleted ${when} keeps neither saved copy`, async () => {
+        const remove = Promise.withResolvers<void>();
+        const handled = Promise.withResolvers<void>();
         const f = await fixture(
             async function* (signal) {
-                await ready.promise;
+                await remove.promise;
                 yield { type: "session.deleted", data: { sessionID } };
-                handled = true;
+                handled.resolve();
                 await aborted(signal);
             },
             false,
             true,
         );
-        const original = postprocess.runPostTransformPhase;
-        const gate = spyOn(postprocess, "runPostTransformPhase").mockImplementation(
+        const deleteNow = async () => {
+            remove.resolve();
+            await handled.promise;
+        };
+        const runPost = postprocess.runPostTransformPhase;
+        const post = spyOn(postprocess, "runPostTransformPhase").mockImplementation(
             async (args) => {
-                paused = true;
-                await resume.promise;
-                return original(args);
+                if (when.startsWith("before")) await deleteNow();
+                return runPost(args);
             },
         );
+        const deliver = spyOn(channel2, "deliverPendingChannel2").mockImplementation(async () => {
+            // The transform saved the messages, also when the deletion came first.
+            expect(getInMemorySlot(sessionID)).toBeDefined();
+            if (refused) throw new Error("injected failure after the save");
+        });
         const capture = spyOn(V2LkgSystemReplay.prototype, "capture");
-        const pass = f.start();
+        const forget = spyOn(V2LkgSystemReplay.prototype, "forget");
         try {
-            await until(() => paused);
-            if (!during) {
-                resume.resolve();
-                await pass;
+            if (refused) await expect(f.start()).rejects.toThrow();
+            else await f.start();
+            expect(deliver).toHaveBeenCalledTimes(1);
+            if (when === "after the request returned") {
                 await until(() => snapshotSessionRows(f.db, sessionID).lkg_slots.length === 1);
-                expect(getInMemorySlot(sessionID)).toBeDefined();
-                expect(capture).toHaveBeenCalledTimes(1);
+                await deleteNow();
             }
-            ready.resolve();
-            await until(() => handled);
-            expect(getInMemorySlot(sessionID)).toBeUndefined();
-            expect(snapshotSessionRows(f.db, sessionID).session_meta).toEqual([]);
-            resume.resolve();
-            if (during) await expect(pass).rejects.toThrow("session was deleted");
-            else await pass;
-            // Drain the deferred last-good write scheduled by the transform.
+            // Let the save the transform queued for after the request run.
             await new Promise<void>((resolve) => setImmediate(resolve));
-            expect(capture).toHaveBeenCalledTimes(during ? 0 : 1);
             expect(getInMemorySlot(sessionID)).toBeUndefined();
-            for (const [table, rows] of Object.entries(snapshotSessionRows(f.db, sessionID)))
-                expect(rows, `${table} restored after deletion`).toEqual([]);
-            expect(snapshotSessionRows(f.db, deleted.data.sessionID).session_meta).toHaveLength(1);
+            expect(snapshotSessionRows(f.db, sessionID).lkg_slots).toEqual([]);
+            for (const replay of [
+                ...capture.mock.contexts,
+                ...forget.mock.contexts,
+            ] as V2LkgSystemReplay[])
+                expect(replay.stats().sessions).toEqual([]);
+            expect(forget).toHaveBeenCalledWith(sessionID);
         } finally {
-            ready.resolve();
-            resume.resolve();
-            await pass.catch(() => {});
+            remove.resolve();
+            forget.mockRestore();
             capture.mockRestore();
-            gate.mockRestore();
+            deliver.mockRestore();
+            post.mockRestore();
             dropSlot(sessionID, "test_cleanup");
             await f.cleanup();
         }

@@ -48,11 +48,6 @@ export class FoldOwner {
     private key(sessionID: string) {
         return `fold/v1/${sessionID}`;
     }
-    async forget(sessionID: string): Promise<void> {
-        const key = this.key(sessionID);
-        if (this.storage.remove) await this.storage.remove(key);
-        else await this.storage.set(key, null);
-    }
     async read(sessionID: string): Promise<FoldIdentity | undefined> {
         return (await this.storage.get(this.key(sessionID))) as FoldIdentity | undefined;
     }

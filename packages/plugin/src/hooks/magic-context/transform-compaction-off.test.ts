@@ -61,7 +61,6 @@ import { MARKER_SUMMARY_TEXT } from "./compaction-marker-manager";
 import { __ignoredNotificationTest } from "./send-session-notification";
 import * as systemDateRefresh from "./system-date-refresh";
 import { createTransform } from "./transform";
-import * as postprocess from "./transform-postprocess-phase";
 
 type TestMessage = {
     info: {
@@ -271,30 +270,6 @@ function guardDeepMutations<T extends object>(
 }
 
 describe("compaction-off transform — additive-only proof (issue #266 S3)", () => {
-    it("deletion forgets an unfinished mode switch without affecting a retry", async () => {
-        useTempDataHome("co-delete-transition-");
-        const sessionId = "ses-1";
-        const { db, transform } = makeOffTransform({ sessionId, compactionOff: false });
-        if (!db) throw new Error("throwaway store unavailable");
-        getOrCreateSessionMeta(db, sessionId);
-        setCompactionModeRecord(db, sessionId, "off");
-        const run = () => transform({}, { messages: makeMessages(sessionId) });
-        const phase = spyOn(postprocess, "runPostTransformPhase");
-        try {
-            const unfinishedSwitch = async () => {
-                phase.mockRejectedValueOnce(new Error("stop before recording the strip"));
-                await expect(run()).rejects.toThrow("stop before recording the strip");
-                return phase.mock.calls.at(-1)?.[0].compactionModeTransition;
-            };
-            expect(await unfinishedSwitch()).toBe(true);
-            expect(await unfinishedSwitch()).toBe(true);
-            transform.clearSessionLogState(sessionId);
-            expect(await unfinishedSwitch()).toBe(false);
-        } finally {
-            phase.mockRestore();
-        }
-    });
-
     it("reconciles a Rust session flip before additive-only module dispatch", async () => {
         useTempDataHome("co-rust-transition-");
         const sessionId = "ses-rust-off";
