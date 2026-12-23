@@ -7,6 +7,7 @@ import * as wire from "../../hooks/magic-context/final-wire-token-estimate";
 import * as compartments from "../../hooks/magic-context/transform-compartment-phase";
 import * as postprocess from "../../hooks/magic-context/transform-postprocess-phase";
 import * as models from "../../shared/models-dev-cache";
+import { aborted } from "../event-subscription.fixture";
 import { rememberHostMedia, resetHostMediaForTests } from "../fold/host-media";
 import { largePngBase64 } from "./__tests__/large-png.fixture";
 import { installBusyAdmission, oc2ContextFixture } from "./__tests__/oc2-context.fixture";
@@ -17,6 +18,7 @@ import {
     projectImageBudget,
 } from "./image-budget";
 import { HEAD_IDS } from "./payload";
+import * as notices from "./storage-notice";
 import type { SessionContext, V2Message } from "./types";
 
 test("every pinned OpenCode version using the post-hook image budget has been checked upstream", () => {
@@ -125,11 +127,16 @@ function tinyImages(count: number) {
     }));
 }
 
-function imageFixture(seed: number, version: string | undefined) {
+function imageFixture(
+    seed: number,
+    version: string | undefined,
+    eventStream?: (options: { signal: AbortSignal }) => AsyncIterable<unknown>,
+) {
     const model = "image-budget-model";
     const limit = { context: 20_000, output: 1_024 };
     return oc2ContextFixture(seed, {
         area: "issue-1117",
+        eventStream,
         appVersion: version,
         model,
         limit,
@@ -200,6 +207,39 @@ function textAndImageTokens(messages: V2Message[]) {
         0,
     );
 }
+
+test("a deleted side question still refuses oversized input without rearming recovery", async () => {
+    const remove = Promise.withResolvers<string>();
+    const handled = Promise.withResolvers<void>();
+    const f = await imageFixture(2810, "2.5.1", async function* ({ signal }) {
+        const sessionID = await remove.promise;
+        yield { type: "session.deleted", data: { sessionID } };
+        handled.resolve();
+        await aborted(signal);
+    });
+    const drop = spyOn(notices, "dropStorageNotices").mockImplementation(async () => {
+        remove.resolve(f.session);
+        await handled.promise;
+        return 0;
+    });
+    try {
+        await expect(
+            f.generate("Which image is newest?", (draft) => {
+                draft.messages
+                    .find((m) => m.role === "user")!
+                    .content.push(...tinyImages(500), ...fiveImages().slice(0, 2));
+            }),
+        ).rejects.toThrow("over the model's context window");
+        expect(drop).toHaveBeenCalled();
+        expect(
+            f.db.prepare("SELECT 1 FROM session_meta WHERE session_id=?").all(f.session),
+        ).toEqual([]);
+    } finally {
+        drop.mockRestore();
+        remove.resolve(f.session);
+        await f.cleanup();
+    }
+});
 
 test("an evicting cold side question cannot send a conversation already over the window", async () => {
     const f = await imageFixture(280, "2.5.1");

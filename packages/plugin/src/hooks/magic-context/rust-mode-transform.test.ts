@@ -5958,6 +5958,96 @@ describe("Rust mode authority adapter", () => {
         }
     });
 
+    it("does not launch a historian or retain wire data after deletion during a Rust call", async () => {
+        const sessionId = `rust-deleted-in-flight-${Date.now()}`;
+        sessions.push(sessionId);
+        const db = makeDb();
+        installRawProvider(sessionId);
+        const input = makeMessages(sessionId);
+        const pump = mock(async () => {});
+        let deleted = false;
+        const moduleClient: RustModeModuleClient = {
+            call: async ({ method }) => {
+                if (method !== "transform") return { ok: true };
+                deleted = true;
+                return {
+                    decision: "HARD",
+                    row_version: 1,
+                    native_messages: structuredClone(input),
+                };
+            },
+        };
+        const transform = createRustModeTransform(
+            {
+                ...makeDeps(db, moduleClient),
+                deletedSessions: { has: () => deleted, beginPass: () => () => {} },
+            },
+            { moduleClient, historianHostRunnerForTests: { pump, stop: async () => {} } },
+        );
+        try {
+            await transform.run(
+                sessionId,
+                input,
+                { messages: [...input] },
+                makeMeta(db, sessionId),
+            );
+            expect(deleted).toBe(true);
+            expect(pump).not.toHaveBeenCalled();
+            expect(transform.getHeapStats().snapshots).toBe(0);
+        } finally {
+            transform.dispose();
+        }
+    });
+
+    it("does not publish a deferred Rust snapshot after host deletion", async () => {
+        const sessionId = `rust-host-deleted-${Date.now()}`;
+        sessions.push(sessionId);
+        const db = makeDb();
+        installRawProvider(sessionId);
+        const input = makeMessages(sessionId);
+        const pending: Array<() => void> = [];
+        let pass = 0;
+        const deletedSessions = new Set<string>();
+        const release = mock(() => {});
+        registerLkgPersistence(createDbLkgPersistence(db));
+        const moduleClient: RustModeModuleClient = {
+            call: async ({ method }) => {
+                if (method !== "transform") return { ok: true };
+                return {
+                    decision: ++pass === 1 ? "HARD" : "SOFT+",
+                    prefix_bust_permitted: pass === 1,
+                    row_version: pass,
+                    native_messages: structuredClone(input),
+                };
+            },
+        };
+        const transform = createRustModeTransform(
+            {
+                ...makeDeps(db, moduleClient),
+                deletedSessions: { has: (id) => deletedSessions.has(id), beginPass: () => release },
+            },
+            { moduleClient, scheduleLkgCapture: (capture) => pending.push(capture) },
+        );
+        const serve = () =>
+            transform.run(sessionId, input, { messages: [...input] }, makeMeta(db, sessionId));
+        try {
+            await serve();
+            expect(loadPersistedLkgSlot(db, sessionId)).toBeDefined();
+            await serve();
+            expect(pending).toHaveLength(1);
+            deletedSessions.add(sessionId);
+            lkgSlot.dropSlot(sessionId, "session_deleted");
+            expect(lkgSlot.getInMemorySlot(sessionId)).toBeUndefined();
+            pending[0]();
+            expect(release).toHaveBeenCalledTimes(1);
+            expect(lkgSlot.getInMemorySlot(sessionId)).toBeUndefined();
+            expect(loadPersistedLkgSlot(db, sessionId, true)).toBeUndefined();
+        } finally {
+            registerLkgPersistence(undefined);
+            transform.dispose();
+        }
+    });
+
     it("does not replay captured bytes over a later same-tick nested writer", async () => {
         const sessionId = `rust-detached-writer-${Date.now()}`;
         sessions.push(sessionId);

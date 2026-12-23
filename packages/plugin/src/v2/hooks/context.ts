@@ -132,7 +132,7 @@ import {
     noteLkgProviderResponse,
 } from "../../hooks/magic-context/lkg-measured-request";
 import { lkgReplayLimit, measureLkgReplay } from "../../hooks/magic-context/lkg-replay-fit";
-import { dropSlot, getSlot } from "../../hooks/magic-context/lkg-slot";
+import { dropSlot, getSlot, onSlotDrop } from "../../hooks/magic-context/lkg-slot";
 import { createModuleToolBackends } from "../../hooks/magic-context/module-tool-backends";
 import { resolveOpenCodeProtectedTailBoundary } from "../../hooks/magic-context/protected-tail-boundary";
 import {
@@ -1242,6 +1242,7 @@ const contextDisposalOrder = [
     "transform",
     "tools",
     "deletedSessions",
+    "slotDrop",
     "dream",
     "maintenance",
     "embeddings",
@@ -2253,6 +2254,8 @@ async function setupContext(
           })
         : undefined;
     const lkgSystems = new V2LkgSystemReplay();
+    const unregisterSlotDrop = onSlotDrop((sessionID) => lkgSystems.forget(sessionID));
+    cleanup.slotDrop = () => unregisterSlotDrop();
     let transform: ReturnType<typeof createTransform> | undefined;
     cleanup.lastGood = () => transform?.disposeLastGood();
     cleanup.transform = () => transform?.disposeRust();
@@ -2260,7 +2263,12 @@ async function setupContext(
     const systemPromptRefreshSessions = new Set<string>();
     const tagger = createTagger();
     const deletedSessions = new DeletedSessionTombstones();
-    cleanup.deletedSessions = () => deletedSessions.clear();
+    cleanup.deletedSessions = () => deletedSessions.clearHistory();
+    const clearDeletedRows = (sessionID: string) => {
+        if (!db) return;
+        markSessionCleanupPending(db, sessionID);
+        clearSession(db, sessionID, false, true);
+    };
     // Sessions whose fork inheritance has been settled in this process (seeded,
     // declined, or not a fork), so the store is asked once per session.
     const forkSeedSettled = new Set<string>();
@@ -2700,6 +2708,86 @@ async function setupContext(
         hiddenModelActivity.dispose();
         httpRefusalCounts.dispose();
     };
+    const clearDeletedSession = async (sessionID: string) => {
+        indexReconciler?.forget(sessionID);
+        forgetDeletedSessionIndex(sessionID);
+        recoveredInstructions.delete(sessionID);
+        overflowRecovery.forget(sessionID);
+        hostFoldIdle?.active(sessionID);
+        clearLkgMeasuredRequest(sessionID);
+        dropServedRecord(sessionID, "session_deleted");
+        forkSeedSettled.delete(sessionID);
+        servedLegacyCarriers.delete(sessionID);
+        // A busy store must not prevent memory cleanup or removal of host fold keys.
+        const failures: unknown[] = [];
+        try {
+            transform?.clearSessionLogState(sessionID);
+            clearDeletedRows(sessionID);
+        } catch (error) {
+            failures.push(error);
+        }
+        try {
+            historianReads.forget(sessionID);
+            rawProviders.get(sessionID)?.();
+            rawProviders.delete(sessionID);
+            usage.delete(sessionID);
+            messageTimesCache.delete(sessionID);
+            hiddenSessionErrors.delete(sessionID);
+            storageNoticeBySession.delete(sessionID);
+            liveModels.delete(sessionID);
+            variants.delete(sessionID);
+            agents.delete(sessionID);
+            channel1.delete(sessionID);
+            commitSeenLastPass.delete(sessionID);
+            clearEmbedSessionState(sessionID);
+            historyRefreshSessions.delete(sessionID);
+            clearPendingMaterialization(pendingMaterializationSessions, sessionID);
+            lastHeuristicsTurnId.delete(sessionID);
+            restoredRows.forget(sessionID);
+            generateReplay.forget(sessionID);
+            dropSlot(sessionID, "session_deleted");
+            if (rustModeModuleClient) transform?.forgetLocalRustSession(sessionID);
+            systemPromptRefreshSessions.delete(sessionID);
+            systemPrompt?.clearSession(sessionID);
+            tagger.cleanup(sessionID);
+            if (nativeFoldReplay) await nativeFoldReplay.forget(sessionID);
+            else await forgetNativeFoldProvenance(context.storage, sessionID);
+        } catch (error) {
+            failures.push(error);
+        }
+        try {
+            await folds.forget(sessionID);
+        } catch (error) {
+            failures.push(error);
+        }
+        if (failures.length === 1) throw failures[0];
+        if (failures.length > 1)
+            throw new AggregateError(failures, "multiple session cleanup operations failed");
+    };
+    // A normal return hands the draft to the host, even when deletion
+    // stopped its transform between restoring the system and the messages.
+    const requireLiveSession = (id: string) => {
+        if (deletedSessions.has(id))
+            throw new V2ContextRefusal("Magic Context: session was deleted.");
+    };
+    const withDeletionGuard = async (id: string, run: () => Promise<void>) => {
+        requireLiveSession(id);
+        const release = deletedSessions.beginPass(id);
+        try {
+            await run();
+            requireLiveSession(id);
+        } finally {
+            // A storage operation already in flight may commit after the event's
+            // cleanup. Sweep again once that hook has settled, including on error.
+            try {
+                if (deletedSessions.has(id)) await clearDeletedSession(id);
+            } catch (error) {
+                sessionLog(id, "v2 late pass cleanup failed:", error);
+            } finally {
+                release();
+            }
+        }
+    };
     const usageDone = (async () => {
         let retry = 0;
         while (!usageController.signal.aborted) {
@@ -2881,67 +2969,9 @@ async function setupContext(
                             continue;
                         }
                         if (event.type === "session.deleted") {
-                            indexReconciler?.forget(sessionID);
-                            forgetDeletedSessionIndex(sessionID);
-                            recoveredInstructions.delete(sessionID);
-                            overflowRecovery.forget(sessionID);
-                            hostFoldIdle?.active(sessionID);
-                            clearLkgMeasuredRequest(sessionID);
-                            dropServedRecord(sessionID, "session_deleted");
                             deletedSessions.add(sessionID);
-                            forkSeedSettled.delete(sessionID);
-                            servedLegacyCarriers.delete(sessionID);
-                            // A failed store clear (a busy writer lock, say) must not skip
-                            // the in-memory cleanup below: the pending-cleanup marker
-                            // retries the rows later, but nothing retries this map
-                            // cleanup. The store error is still rethrown and logged below.
-                            const failures: unknown[] = [];
-                            try {
-                                transform?.clearSessionLogState(sessionID);
-                                if (db) {
-                                    markSessionCleanupPending(db, sessionID);
-                                    clearSession(db, sessionID, false, true);
-                                }
-                            } catch (error) {
-                                failures.push(error);
-                            }
-                            try {
-                                historianReads.forget(sessionID);
-                                rawProviders.get(sessionID)?.();
-                                rawProviders.delete(sessionID);
-                                usage.delete(sessionID);
-                                messageTimesCache.delete(sessionID);
-                                hiddenSessionErrors.delete(sessionID);
-                                storageNoticeBySession.delete(sessionID);
-                                liveModels.delete(sessionID);
-                                variants.delete(sessionID);
-                                agents.delete(sessionID);
-                                channel1.delete(sessionID);
-                                commitSeenLastPass.delete(sessionID);
-                                clearEmbedSessionState(sessionID);
-                                historyRefreshSessions.delete(sessionID);
-                                clearPendingMaterialization(
-                                    pendingMaterializationSessions,
-                                    sessionID,
-                                );
-                                lastHeuristicsTurnId.delete(sessionID);
-                                restoredRows.forget(sessionID);
-                                if (nativeFoldReplay) await nativeFoldReplay.forget(sessionID);
-                                else await forgetNativeFoldProvenance(context.storage, sessionID);
-                                if (usageController.signal.aborted) break;
-                                generateReplay.forget(sessionID);
-                                systemPromptRefreshSessions.delete(sessionID);
-                                systemPrompt?.clearSession(sessionID);
-                                tagger.cleanup(sessionID);
-                            } catch (error) {
-                                failures.push(error);
-                            }
-                            if (failures.length === 1) throw failures[0];
-                            if (failures.length > 1)
-                                throw new AggregateError(
-                                    failures,
-                                    "session deletion failed in both the store clear and the in-memory cleanup",
-                                );
+                            await clearDeletedSession(sessionID);
+                            if (usageController.signal.aborted) break;
                             continue;
                         }
                         if (event.type !== "session.execution.succeeded") continue;
@@ -3087,6 +3117,7 @@ async function setupContext(
             // Compaction may precede the first context callback. Wait for the pending
             // database open instead of refusing while its asynchronous probe is running.
             await storage.probe();
+            if (deletedSessions.has(draft.sessionID)) return;
             const running = reader.latestRunningCompaction(draft.sessionID);
             // The row may become visible while the storage probe yields.
             recovery ??= hostFolds?.runningRecovery(draft.sessionID, () => running?.id);
@@ -3347,13 +3378,16 @@ async function setupContext(
                 reader.close();
             }
         });
-        if (!recovery) return withPassHold(draft.sessionID, () => runCompaction(draft));
+        if (!recovery)
+            return withPassHold(draft.sessionID, () =>
+                withDeletionGuard(draft.sessionID, () => runCompaction(draft)),
+            );
         // A queue admission is not a user turn. Refuse the checkpoint without
         // interrupting the session or sending a reload notice to the user.
         const release = holdPass();
         try {
             if (!release) throw new V2ReloadRefusal();
-            await runCompaction(draft, recovery);
+            await withDeletionGuard(draft.sessionID, () => runCompaction(draft, recovery));
         } catch (error) {
             recovery.failure = getErrorMessage(error);
             throw error;
@@ -3627,6 +3661,7 @@ async function setupContext(
             sampleCacheTtlConfig: () => liveConfigReader.poll().effective,
             db: database,
             trackLastGoodForDispose: true,
+            deletedSessions,
             tagger,
             ...createV2ThresholdDeps(config),
             contextUsageMap: usage,
@@ -4747,6 +4782,7 @@ async function setupContext(
                     });
                 }
             }
+            if (deletedSessions.has(draft.sessionID)) return "skipped";
             await createMessagesTransformHandler({
                 ...wrapperStorageGuard,
                 magicContext: { "experimental.chat.messages.transform": transform },
@@ -4764,6 +4800,7 @@ async function setupContext(
                     ReturnType<typeof createMessagesTransformHandler>
                 >[1],
             );
+            if (deletedSessions.has(draft.sessionID)) return "skipped";
             mapped.commit();
             // Advance the saved value only if the shared reclaim gate let the
             // request omit the restored rows and the hook returns it rather
@@ -4877,6 +4914,7 @@ async function setupContext(
                         }
                       : null;
             const servedHead = head && structuredClone(head);
+            if (deletedSessions.has(draft.sessionID)) return "skipped";
             const headApplied = head ? applyCheckpointHead(draft, head) : false;
             if (headApplied && replayHead === undefined) pass.legacyCarrier = legacyCarrier;
             if (
@@ -4909,6 +4947,7 @@ async function setupContext(
                     );
                 }
             }
+            if (deletedSessions.has(draft.sessionID)) return "skipped";
             if (checkpointPermission === true && replayHead === undefined)
                 admissionRebuildPasses.add(draft.sessionID);
             const capturedSlot = getSlot(draft.sessionID);
@@ -5201,7 +5240,12 @@ async function setupContext(
             throw new V2ContextRefusal("Magic Context refused an oversized host checkpoint.");
         }
         const detail = `estimated input ${tokens} tokens exceeds the usable input limit of ${limit} tokens`;
-        if (kind === "image-budget" && db && !rustModeModuleClient) {
+        if (
+            kind === "image-budget" &&
+            db &&
+            !rustModeModuleClient &&
+            !deletedSessions.has(draft.sessionID)
+        ) {
             // The local refusal has no provider limit to learn. Arm the existing
             // recovery path with the rejected input, not a new provider sample.
             try {
@@ -5246,7 +5290,8 @@ async function setupContext(
             // after a host checkpoint can be rebuilt in the host's own shape.
             rememberHostMedia(draft.messages);
             if (hiddenChildHook.apply(draft)) return run(pass, true);
-            return withPassHold(draft.sessionID, () => run(pass, false));
+            const id = draft.sessionID;
+            return withPassHold(id, () => withDeletionGuard(id, () => run(pass, false)));
         });
     await context.session.hook("context", (draft) =>
         withContextHold(draft, async (pass, routedHidden) => {
@@ -5282,6 +5327,7 @@ async function setupContext(
                             runManagedContext(draft, pass, previousRecovery, refusalPass),
                         )
                       : await runManagedContext(draft, pass, previousRecovery);
+                if (deletedSessions.has(draft.sessionID)) return;
                 // Restoring a host checkpoint can replace a user-shaped tail with the last reply.
                 if (
                     !pass.refused &&
@@ -5312,6 +5358,7 @@ async function setupContext(
                 ) {
                     await nativeFoldReplay?.commitLegacyUpgrade(draft.sessionID, true);
                     await nativeFoldReplay?.commitEditedAdmission(draft.sessionID);
+                    if (deletedSessions.has(draft.sessionID)) return;
                     if (db && hostFoldIdle && !isDisposed()) {
                         const meta = getOrCreateSessionMeta(db, draft.sessionID);
                         // Timers do not survive reloads. Recover an expired window
@@ -5429,18 +5476,23 @@ async function setupContext(
         const managed = !compactionOff && !deletedSessions.has(draft.sessionID);
         // The replay anchor describes the host's original history. Strip after
         // matching it so notices appended to the tail cannot reach the provider.
-        const replayed = managed && generateReplay.apply(draft);
+        const release = managed ? deletedSessions.beginPass(draft.sessionID) : undefined;
         try {
-            await dropRequestStorageNotices(draft);
-        } catch (error) {
-            sessionLog(
-                draft.sessionID,
-                "v2 side question: storage notice lookup failed; sending without notice filtering",
-                error,
-            );
+            const replayed = managed && generateReplay.apply(draft);
+            try {
+                await dropRequestStorageNotices(draft);
+            } catch (error) {
+                sessionLog(
+                    draft.sessionID,
+                    "v2 side question: storage notice lookup failed; sending without notice filtering",
+                    error,
+                );
+            }
+            if (managed)
+                await refuseOversizedRequest(draft, { generate: true, generateReplay: replayed });
+        } finally {
+            release?.();
         }
-        if (managed)
-            await refuseOversizedRequest(draft, { generate: true, generateReplay: replayed });
     });
     // Warm eagerly for cold sidebar/status reads; a failed startup warm releases
     // its latch and the context hook above retries after the host catalog settles.
@@ -5513,7 +5565,10 @@ async function setupContext(
             }
         },
         storageDir,
-        getDebugMemoryHolders: () => ({ generateReplay: generateReplay.stats() }),
+        getDebugMemoryHolders: () => ({
+            generateReplay: generateReplay.stats(),
+            lkgSystemReplay: lkgSystems.stats(),
+        }),
     });
     // The v2 TUI reaches manual dreaming through RPC because this host has no
     // command-template path. The run continues in the background and reports its

@@ -1,8 +1,12 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { queuePendingOp } from "../../features/magic-context/storage-ops";
 import { resetServedHeadsForTest } from "../../hooks/magic-context/host-checkpoint-ride";
+import { aborted } from "../event-subscription.fixture";
+import { NativeFoldReplay } from "../fold/native-replay";
 import { CHECKPOINT_NOTE } from "../fold/summary";
 import { oc2ContextFixture } from "./__tests__/oc2-context.fixture";
+import * as channel2 from "./channel2";
+import { V2LkgSystemReplay } from "./lkg-system";
 
 // A manual host compaction (the user's /compact) on a session with published
 // history makes the compaction hook stage and commit a new history head: the
@@ -23,6 +27,83 @@ const options = {
 
 type Fixture = Awaited<ReturnType<typeof oc2ContextFixture>>;
 type Pass = Awaited<ReturnType<Fixture["pass"]>>;
+
+for (const compaction of [false, true]) {
+    test(`deletion during ${compaction ? "compaction" : "native replay capture"} removes the late storage write`, async () => {
+        const remove = Promise.withResolvers<string>();
+        const handled = Promise.withResolvers<void>();
+        const f = await oc2ContextFixture(compaction ? 43900 : 43901, {
+            ...options,
+            async *eventStream({ signal }) {
+                const sessionID = await remove.promise;
+                yield { type: "session.deleted", data: { sessionID } };
+                handled.resolve();
+                await aborted(signal);
+            },
+        });
+        const key = (compaction ? "fold/v1/" : "native-fold-state/v3/") + f.session;
+        const save = f.hostStorage.set.bind(f.hostStorage);
+        let raced = false;
+        try {
+            f.hostStorage.set = async (name, value) => {
+                if (name === key && value != null && !raced) {
+                    remove.resolve(f.session);
+                    await handled.promise;
+                    raced = true;
+                }
+                await save(name, value);
+            };
+            const request = compaction ? f.prepareCompaction() : f.pass();
+            await expect(request).rejects.toThrow("session was deleted");
+            expect(raced).toBe(true);
+            expect(await f.hostStorage.get(key)).toBeNull();
+            expect(
+                f.db.prepare("SELECT 1 FROM session_meta WHERE session_id=?").all(f.session),
+            ).toEqual([]);
+        } finally {
+            remove.resolve(f.session);
+            await f.cleanup();
+        }
+    });
+}
+
+test("deletion before native capture never publishes a partial request", async () => {
+    const remove = Promise.withResolvers<string>();
+    const handled = Promise.withResolvers<void>();
+    const f = await oc2ContextFixture(43902, {
+        ...options,
+        async *eventStream({ signal }) {
+            const sessionID = await remove.promise;
+            yield { type: "session.deleted", data: { sessionID } };
+            handled.resolve();
+            await aborted(signal);
+        },
+    });
+    const capture = spyOn(NativeFoldReplay.prototype, "capture");
+    const deliver = spyOn(channel2, "deliverPendingChannel2").mockImplementation(async () => {
+        remove.resolve(f.session);
+        await handled.promise;
+    });
+    try {
+        const turn = await f.attempt();
+        expect(deliver).toHaveBeenCalled();
+        expect(capture).not.toHaveBeenCalled();
+        expect(turn.error).toHaveProperty("message", "Magic Context: session was deleted.");
+        // A second hook arriving after deletion must not touch host storage again.
+        const write = spyOn(f.hostStorage, "set");
+        try {
+            await expect(f.pass()).rejects.toThrow("session was deleted");
+            expect(write).not.toHaveBeenCalled();
+        } finally {
+            write.mockRestore();
+        }
+    } finally {
+        deliver.mockRestore();
+        capture.mockRestore();
+        remove.resolve(f.session);
+        await f.cleanup();
+    }
+});
 
 const head = (pass: Pass) => JSON.stringify(pass.draft.messages.slice(0, 2));
 
@@ -118,6 +199,22 @@ test("the pass after a manual host fold that rebuilt the served head applies the
             true,
         );
     } finally {
+        await f.cleanup();
+    }
+}, 60000);
+
+test("a manual host fold forgets the LKG system replay", async () => {
+    const forget = spyOn(V2LkgSystemReplay.prototype, "forget");
+    const f = await oc2ContextFixture(44886, options);
+    try {
+        f.compartment(10);
+        await f.pass();
+        forget.mockClear();
+        await f.nativeFold(3, 0, "", "manual");
+        await f.pass();
+        expect(forget.mock.calls.some(([id]) => id === f.session)).toBe(true);
+    } finally {
+        forget.mockRestore();
         await f.cleanup();
     }
 }, 60000);

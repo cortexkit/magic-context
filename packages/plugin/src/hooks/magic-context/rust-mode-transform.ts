@@ -1823,6 +1823,7 @@ export function createRustModeTransform(
         sessionMeta: ReturnType<typeof getOrCreateSessionMeta>,
     ) => Promise<void>;
     clearSession: (sessionId: string) => Promise<void>;
+    forgetLocalSession: (sessionId: string) => void;
     invalidateWireState: (sessionId: string) => void;
     stopHostRunner: () => Promise<void>;
     dispose: () => void;
@@ -1843,8 +1844,26 @@ export function createRustModeTransform(
         : undefined;
     const captureScheduler =
         options.scheduleLkgCapture ?? ((capture: () => void) => setImmediate(capture));
-    const scheduleLkgCapture = (capture: () => void) =>
-        withoutSqliteTransformPass(() => captureScheduler(capture));
+    const scheduleLkgCapture = (sessionId: string, capture: () => void) => {
+        // A queued SOFT+ write can outlive the context hook that scheduled it.
+        const deleted = deps.deletedSessions;
+        if (!deleted) return withoutSqliteTransformPass(() => captureScheduler(capture));
+        const release = deleted.beginPass(sessionId);
+        try {
+            withoutSqliteTransformPass(() =>
+                captureScheduler(() => {
+                    try {
+                        if (!deleted.has(sessionId)) capture();
+                    } finally {
+                        release();
+                    }
+                }),
+            );
+        } catch (error) {
+            release();
+            throw error;
+        }
+    };
     const installNativeMessages = options.installNativeMessagesForTests ?? replaceMessagesInPlace;
     const rawFallbackEstimator =
         options.rawFallbackEstimatorForTests ?? estimateFinalWireInputTokens;
@@ -4135,6 +4154,7 @@ export function createRustModeTransform(
                     );
             }
             let response = await sendTransformSeriesWithSingleRestart(body);
+            if (deps.deletedSessions?.has(sessionId)) return;
             let servedFinalWireEstimate:
                 | ReturnType<typeof estimateFinalWireInputTokens>
                 | undefined;
@@ -4300,6 +4320,7 @@ export function createRustModeTransform(
                     );
                 }
                 response = await sendTransformSeriesWithSingleRestart(body, " retry=full");
+                if (deps.deletedSessions?.has(sessionId)) return;
                 captureResponseTelemetry(response);
                 if (isNeedFullSync(response)) {
                     // The retry was a genuine full send; a second need_full_sync means
@@ -4699,6 +4720,7 @@ export function createRustModeTransform(
                             if (!isTransientSqliteError(error)) throw error;
                         }
                     }
+                    if (deps.deletedSessions?.has(sessionId)) return;
                     const protectedThinkingMessages = latestAssistantTurnMessages(
                         appliedMessages as MessageLike[],
                     );
@@ -5054,7 +5076,7 @@ export function createRustModeTransform(
                     }
                 } else {
                     try {
-                        scheduleLkgCapture(() => {
+                        scheduleLkgCapture(sessionId, () => {
                             const asyncStartedAt = performance.now();
                             try {
                                 const result = commitRustCapture(state, capturePlan);
@@ -5355,6 +5377,7 @@ export function createRustModeTransform(
                 );
             }
         } catch (error) {
+            if (deps.deletedSessions?.has(sessionId)) return;
             if (markerDefinitelyNoCut) {
                 try {
                     // A snapshot write can finish before later bookkeeping fails, even
@@ -5571,7 +5594,14 @@ export function createRustModeTransform(
         }
     };
 
+    const forgetLocalSession = (sessionId: string) => {
+        states.delete(sessionId);
+        passStampBySession.delete(sessionId);
+        heapHolder.wireCaches.delete(sessionId);
+        promptSurfaceGuidanceEpochs?.clear(sessionId);
+    };
     const adapter = {
+        forgetLocalSession,
         run: async (
             sessionId: string,
             messages: MessageLike[],
@@ -5593,7 +5623,9 @@ export function createRustModeTransform(
                 // take. Never awaited: the fold the loop picks up takes minutes and the
                 // response this pass just built is already correct without it.
                 try {
-                    void withoutSqliteTransformPass(() => resolveHostRunner()?.pump(sessionId));
+                    if (deps.deletedSessions?.has(sessionId)) forgetLocalSession(sessionId);
+                    else
+                        void withoutSqliteTransformPass(() => resolveHostRunner()?.pump(sessionId));
                 } catch (error) {
                     // Failure to start background summarization must not reject the request
                     // already validated and saved for the host's current history.
@@ -5606,10 +5638,7 @@ export function createRustModeTransform(
                 states.get(sessionId)?.recordedSessionDirectory ?? options.projectRoot ?? null;
             const clearLocalState = () => {
                 dropSlot(sessionId, "session-deleted");
-                states.delete(sessionId);
-                passStampBySession.delete(sessionId);
-                heapHolder.wireCaches.delete(sessionId);
-                promptSurfaceGuidanceEpochs?.clear(sessionId);
+                forgetLocalSession(sessionId);
             };
             clearLocalState();
             try {

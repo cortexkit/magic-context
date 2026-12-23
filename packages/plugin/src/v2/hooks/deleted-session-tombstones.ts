@@ -1,5 +1,6 @@
 export class DeletedSessionTombstones {
     readonly #ids = new Set<string>();
+    readonly #active = new Map<string, { count: number; deleted: boolean }>();
 
     constructor(readonly limit = 1_000) {
         if (!Number.isSafeInteger(limit) || limit < 1) {
@@ -7,7 +8,26 @@ export class DeletedSessionTombstones {
         }
     }
 
+    // An old pass can outlive the bounded deletion history. Keep its invalidation
+    // until all overlapping passes for the same host session have unwound.
+    beginPass(sessionID: string): () => void {
+        const active = this.#active.get(sessionID) ?? {
+            count: 0,
+            deleted: this.#ids.has(sessionID),
+        };
+        active.count++;
+        this.#active.set(sessionID, active);
+        let released = false;
+        return () => {
+            if (released) return;
+            released = true;
+            if (--active.count === 0) this.#active.delete(sessionID);
+        };
+    }
+
     add(sessionID: string): void {
+        const active = this.#active.get(sessionID);
+        if (active) active.deleted = true;
         this.#ids.delete(sessionID);
         this.#ids.add(sessionID);
         while (this.#ids.size > this.limit) {
@@ -18,14 +38,16 @@ export class DeletedSessionTombstones {
     }
 
     has(sessionID: string): boolean {
-        return this.#ids.has(sessionID);
+        return this.#ids.has(sessionID) || this.#active.get(sessionID)?.deleted === true;
     }
 
-    clear(): void {
+    // Disposal can precede a queued snapshot callback. Only that pass's
+    // release may retire its guard; dropping it here would permit a late write.
+    clearHistory(): void {
         this.#ids.clear();
     }
 
-    get size(): number {
+    get historySize(): number {
         return this.#ids.size;
     }
 }
