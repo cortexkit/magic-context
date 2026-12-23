@@ -14,6 +14,7 @@ import { cleanupTestTempDir, createTestTempDir } from "../../shared/test-temp-di
 import { renderSearchArchive } from "../../tools/ctx-expand/search-archive";
 import { createV2RawMessageReader } from "../../v2/hooks/store";
 import { V2StoreReader } from "../../v2/store-reader";
+import { backfillMessageFtsRowidMapBatch } from "./message-fts-rowid-map";
 import {
     getDirtyIndexFloor,
     getLastIndexedOrdinal,
@@ -576,6 +577,46 @@ describe("the position a repair starts from", () => {
             scheduleReconciliation(db, SESSION, host);
             await settled();
             expect(host.pagesRead).toBe(read);
+        });
+    });
+
+    describe("for a message indexed before its source was recorded", () => {
+        beforeEach(() => {
+            db.prepare("DELETE FROM message_history_source WHERE session_id = ?").run(SESSION);
+        });
+
+        it.each([
+            ["another text", "edited 205"],
+            ["no text", ""],
+        ])("a live edit leaves only the new text: %s", async (_, text) => {
+            while (!backfillMessageFtsRowidMapBatch(db).completed);
+            await indexSingleMessageOffThread(db, SESSION, message(205, text, 2));
+            expect(searchHits("secretword205")).toEqual([]);
+            expect(indexedTexts().get("m-205")).toBe(text || undefined);
+            expect(indexedTexts().size).toBe(text ? MESSAGES : MESSAGES - 1);
+            expect(danglingMapRows()).toEqual([]);
+            expect(getDirtyIndexFloor(db, SESSION)).toBeNull();
+        });
+
+        it("a live edit waits for the rowid map instead of adding a second row", async () => {
+            // The one-time backfill of the map has reached message 150.
+            db.prepare(
+                "DELETE FROM message_fts_rowid_map WHERE session_id = ? AND message_ordinal > 150",
+            ).run(SESSION);
+            db.exec(`UPDATE message_fts_rowid_map_backfill_state
+                SET completed = 0, watermark_rowid = (SELECT MAX(fts_rowid) FROM message_fts_rowid_map)`);
+            expect(await indexSingleMessageOffThread(db, SESSION, edited(205))).toBe(false);
+            const host = hostWith([205]);
+            await restartAndReconcile(host);
+            expect(indexedTexts().size).toBe(MESSAGES);
+            expect(getDirtyIndexFloor(db, SESSION)).toBe(205);
+
+            while (!backfillMessageFtsRowidMapBatch(db).completed);
+            await restartAndReconcile(host);
+            expect(indexedTexts().get("m-205")).toBe("edited 205");
+            expect(indexedTexts().size).toBe(MESSAGES);
+            expect(searchHits("secretword205")).toEqual([]);
+            expect(getDirtyIndexFloor(db, SESSION)).toBeNull();
         });
     });
 

@@ -554,13 +554,13 @@ export function getReplacedTextBytes(
 }
 
 /**
- * Index one message behind the watermark. Its position can still have a row: a
- * repair moves the watermark back, and the rows above it stay searchable until
+ * Index one message at its position, which can have a row even behind the watermark:
+ * a repair moves the watermark back, and the rows above it stay searchable until
  * they are passed again. Another edit up there may have failed unrecorded, because
  * only the lowest failed position is stored, so a row with a different text is
  * replaced here, or deleted when the message has no text to index any more.
  */
-function indexNextMessage(
+function indexMessageAtPosition(
     db: Database,
     sessionId: string,
     source: MessageIndexSource,
@@ -712,21 +712,11 @@ function indexSingleMessageInTransaction(
         }
 
         // A covered ordinal is a same-ID edit/redaction. Replace that one FTS
-        // document without moving the contiguous watermark.
+        // document without moving the contiguous watermark. A message indexed before
+        // its source was recorded cannot be found by id, only by its position.
         getDeleteMessageFtsStatement(db).run(sessionId, message.id);
         getDeleteMessageFtsMapStatement(db).run(sessionId, sessionId, message.id);
-        const content = writeMessageSource(db, sessionId, source, now);
-        if (content.length > 0 && (message.role === "user" || message.role === "assistant")) {
-            insertMessageFtsRow(
-                db,
-                sessionId,
-                message.ordinal,
-                message.id,
-                message.role,
-                content,
-                message.createdAt,
-            );
-        }
+        indexMessageAtPosition(db, sessionId, source, now);
         // A floor at this ordinal means an earlier attempt failed. The floor keeps only
         // the lowest failed position, so a later message may have failed as well: move
         // the floor on instead of clearing it, unless nothing indexed lies behind it.
@@ -751,7 +741,7 @@ function indexSingleMessageInTransaction(
         return false;
     }
 
-    const inserted = indexNextMessage(db, sessionId, source, now);
+    const inserted = indexMessageAtPosition(db, sessionId, source, now);
 
     setIndexProgress(
         db,
@@ -948,7 +938,7 @@ function indexItemsAfterOrdinal<T extends { ordinal: number }>(
 
             const message = sources.get(ordinal);
             if (!message) continue;
-            if (indexNextMessage(db, sessionId, message, now)) inserted += 1;
+            if (indexMessageAtPosition(db, sessionId, message, now)) inserted += 1;
         }
 
         const missingFloor = coveredWatermark < finalWatermark ? coveredWatermark + 1 : null;
