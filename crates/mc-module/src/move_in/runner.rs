@@ -120,11 +120,10 @@ impl<'a> RunnerMove<'a> {
             .and_then(|scope| scope.project))
     }
 
-    /// The last closed message of a list with closed history. Up to it every
-    /// stored row keeps its number and id.
+    /// The last closed message of a list with closed history, 0 when nothing
+    /// is closed yet. Up to it every stored row keeps its number and id.
     fn border(&self) -> Option<i64> {
-        self.sealed
-            .map(|sealed| sealed.closed.border.ordinal as i64)
+        self.sealed.map(|sealed| sealed.closed.through() as i64)
     }
 
     fn checksum(&self, messages: &[crate::move_renumber::HostMessage]) -> String {
@@ -360,7 +359,7 @@ impl<'a> RunnerMove<'a> {
             return Ok(());
         }
         let messages = self.request.messages.as_deref().unwrap_or_default();
-        let border = self.sealed.map_or(0, |sealed| sealed.closed.border.ordinal);
+        let border = self.sealed.map_or(0, |sealed| sealed.closed.through());
         let unchanged = messages.iter().enumerate().all(|(i, row)| {
             let entry = Some(border + i as u64 + 1);
             row.entry == entry
@@ -462,7 +461,7 @@ impl<'a> RunnerMove<'a> {
             Some(sealed) => Numbering::runner_closed(
                 messages,
                 &request.newest,
-                &sealed.closed.border,
+                sealed.closed.border.as_ref(),
                 &sealed.checksum,
             )?,
             None => Numbering::runner_for_move(messages, &request.newest, request.changes_name())?,
@@ -526,12 +525,9 @@ impl<'a> RunnerMove<'a> {
             params![session_id, source], |row| row.get(0),
         ).optional().map_err(|e| e.to_string())?;
         let cut = match sealed.zip(closed_source.as_ref()) {
-            Some((sealed, state)) => Some(closed_plan::first_cut(
-                conn,
-                (source, session_id),
-                &sealed.closed,
-                state.cut,
-            )?),
+            Some((sealed, state)) => {
+                closed_plan::first_cut(conn, (source, session_id), &sealed.closed, state.cut)?
+            }
             None => last.and_then(|end| numbering.runner_cut(end)),
         };
         let source_cut = if let Some(state) = &closed_source {
@@ -955,8 +951,13 @@ fn run(
         fence["hidden_unsummarized"] = hidden.into();
     }
     if let Some(sealed) = movement.sealed {
-        let border = &sealed.closed.border;
-        fence["move_floor"] = json!({"ordinal": border.ordinal, "mid": border.mid});
+        // Null when nothing is closed: the destination has the whole chat, so
+        // no cut is too early for it.
+        fence["move_floor"] = json!(sealed
+            .closed
+            .border
+            .as_ref()
+            .map(|border| json!({"ordinal": border.ordinal, "mid": border.mid})));
     }
     if let Some(previous_move) = previous_move {
         fence["previous_move"] = previous_move;

@@ -65,12 +65,13 @@ impl MoveList {
         }
         let list: move_list::MoveList = serde_json::from_slice(bytes).map_err(read_error)?;
         move_list::check(&list).map_err(|error| error.to_string())?;
-        if list.sealed_through.ordinal == 0 || list.sealed_through.mid.is_empty() {
+        let border = list.border().cloned();
+        if border.as_ref().is_some_and(|border| border.mid.is_empty()) {
             return Err("list_unreadable: the border must name a numbered message".into());
         }
         let has_view = list.view.is_some();
         let closed = closed::Closed {
-            border: list.sealed_through,
+            border,
             view: list
                 .view
                 .unwrap_or_else(|| cortexkit_role_compaction::view::View::seal(0, Vec::new())),
@@ -104,10 +105,12 @@ impl MoveList {
         }
         request.messages = Some(host_rows(&closed));
         request.tag_floor = Some(
-            request
-                .tag_floor
-                .unwrap_or(0)
-                .max(closed.border.tag_checkpoint),
+            request.tag_floor.unwrap_or(0).max(
+                closed
+                    .border
+                    .as_ref()
+                    .map_or(0, |border| border.tag_checkpoint),
+            ),
         );
         Ok(Self {
             request,

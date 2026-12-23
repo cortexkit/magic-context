@@ -1,5 +1,5 @@
 use super::*;
-use crate::move_in::closed::{sources, Closed, QueuedDrops};
+use crate::move_in::closed::{sources, Closed, QueuedDrops, SealedThrough};
 use cortexkit_role_compaction::{part::PartBody, view::EditOp};
 use std::collections::{HashMap, HashSet};
 
@@ -30,20 +30,97 @@ impl RunnerMove<'_> {
             .ok_or_else(mismatch)?;
         let (cut, queued) = state.move_frozen_state();
         let cut = if sealed.has_view { cut.unwrap_or(0) } else { 0 };
-        let border = &closed.border;
-        if border.ordinal > cut {
+        let through = closed.through();
+        if through > cut {
             return Err(format!(
-                "border_past_cut: border {} is past the source cut {cut}",
-                border.ordinal
+                "border_past_cut: border {through} is past the source cut {cut}"
             ));
         }
+        let stored = source_name(conn, (self.source, self.session_id), true)?;
+        match (&closed.border, &state.move_floor) {
+            (Some(border), _) => {
+                self.check_border(conn, store, (&key, &state), &stored, closed, border)?
+            }
+            (None, Some(floor)) => {
+                return Err(format!(
+                    "border_mismatch: the chat has closed messages through {}, but the list names no border",
+                    floor.ordinal
+                ))
+            }
+            (None, None) => {}
+        }
+        if closed.kept.is_empty() {
+            return Err("first_view_invalid: no destination message after the border".into());
+        }
+        stored_rows::check_tag_floor(conn, &stored, self.request.list_tag_floor())?;
+        let edited = closed
+            .view
+            .edits
+            .iter()
+            .filter_map(|edit| match &edit.op {
+                EditOp::Drop { mid, .. } | EditOp::Replace { mid, .. } => Some(mid.as_str()),
+                _ => None,
+            })
+            .chain(queued.iter().map(|(mid, _)| mid.as_str()));
+        stored_rows::check_source_ids(
+            conn,
+            &stored,
+            store.message_numbers_after(&key, through)?,
+            (through, cut),
+            closed
+                .kept
+                .iter()
+                .flat_map(sources)
+                .map(|message| (message.ordinal, message.mid.as_str())),
+            edited,
+        )?;
+        let stated_cut = closed
+            .view
+            .edits
+            .iter()
+            .filter_map(|edit| match &edit.op {
+                EditOp::Cut { through } => Some(through.as_str()),
+                _ => None,
+            })
+            .next_back();
+        let cut_mid = if cut == through {
+            closed.border_cut().map(|(_, mid)| mid)
+        } else {
+            closed
+                .kept
+                .iter()
+                .flat_map(sources)
+                .find(|message| message.ordinal == cut)
+                .map(|message| message.mid.as_str())
+        };
+        // Without a border nothing is closed, and neither side has a cut.
+        if stated_cut != cut_mid || (cut_mid.is_none() && cut > 0) {
+            return Err(mismatch());
+        }
+        Ok(SourceView {
+            runner: key.runner,
+            cut,
+            queued,
+        })
+    }
+
+    /// The border names a message that the stored rows know by the same number
+    /// and id, and no closed message comes again in the list.
+    fn check_border(
+        &self,
+        conn: &Connection,
+        store: &Store,
+        (key, state): (&SessionRef, &crate::store::Durable),
+        stored: &crate::storage_name::StorageName,
+        closed: &Closed,
+        border: &SealedThrough,
+    ) -> Result<(), String> {
         let ordinal =
             crate::store::bind_unsigned(border.ordinal).map_err(|error| error.to_string())?;
         // Rows the indexer has yet to clean up can hold other messages at the
         // border's number.
-        let stored = source_name(conn, (self.source, self.session_id), true)?;
         let through =
-            crate::storage_name::clean_through(conn, &stored).map_err(|error| error.to_string())?;
+            crate::storage_name::clean_through(conn, stored).map_err(|error| error.to_string())?;
         let stored_mismatch: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM compartments WHERE session_id=?1 AND harness=?2 AND
                         ((start_message=?3 AND start_message_id IS NOT ?4) OR
@@ -56,7 +133,7 @@ impl RunnerMove<'_> {
             params![self.session_id, self.source, ordinal, border.mid, stored.id(), stored.harness(), through], |row| row.get(0),
         ).map_err(|error| error.to_string())?;
         if stored_mismatch
-            || store.move_border_differs(&key, border.ordinal, &border.mid)?
+            || store.move_border_differs(key, border.ordinal, &border.mid)?
             || state.summary_witness.as_ref().is_some_and(|witness| {
                 (witness.cut_ordinal == border.ordinal && witness.cut_mid != border.mid)
                     || (witness.next_ordinal == border.ordinal && witness.next_mid != border.mid)
@@ -92,77 +169,34 @@ impl RunnerMove<'_> {
                 ));
             }
         }
-        if closed.kept.is_empty() {
-            return Err("first_view_invalid: no destination message after the border".into());
-        }
-        stored_rows::check_tag_floor(conn, &stored, self.request.list_tag_floor())?;
-        let edited = closed
-            .view
-            .edits
-            .iter()
-            .filter_map(|edit| match &edit.op {
-                EditOp::Drop { mid, .. } | EditOp::Replace { mid, .. } => Some(mid.as_str()),
-                _ => None,
-            })
-            .chain(queued.iter().map(|(mid, _)| mid.as_str()));
-        stored_rows::check_source_ids(
-            conn,
-            &stored,
-            store.message_numbers_after(&key, border.ordinal)?,
-            (border.ordinal, cut),
-            closed
-                .kept
-                .iter()
-                .flat_map(sources)
-                .map(|message| (message.ordinal, message.mid.as_str())),
-            edited,
-        )?;
-        let stated_cut = closed
-            .view
-            .edits
-            .iter()
-            .filter_map(|edit| match &edit.op {
-                EditOp::Cut { through } => Some(through.as_str()),
-                _ => None,
-            })
-            .next_back();
-        let cut_mid = if cut == border.ordinal {
-            Some(border.mid.as_str())
-        } else {
-            closed
-                .kept
-                .iter()
-                .flat_map(sources)
-                .find(|message| message.ordinal == cut)
-                .map(|message| message.mid.as_str())
-        };
-        if stated_cut.is_none() || stated_cut != cut_mid {
-            return Err(mismatch());
-        }
-        Ok(SourceView {
-            runner: key.runner,
-            cut,
-            queued,
-        })
+        Ok(())
     }
 }
 
 /// The last destination entry that holds only messages through `through`, and
-/// that a cut may end on.
-fn last_whole_entry(closed: &Closed, through: u64, rows: usize) -> (u64, &str) {
+/// that a cut may end on; the border when none after it does.
+fn last_whole_entry(closed: &Closed, through: u64, rows: usize) -> Option<(u64, &str)> {
     let covered = closed
         .kept
         .iter()
         .take(rows)
         .take_while(|row| !sources(row).iter().any(|message| message.ordinal > through))
         .count();
-    avoid_split_tool(closed, covered).checked_sub(1).map_or(
-        (closed.border.ordinal, closed.border.mid.as_str()),
-        |index| {
+    let whole = avoid_split_tool(closed, covered);
+    // Entries that the destination added hold nothing a summary covers. In a
+    // chat without closed history, a cut over them alone would hide them for
+    // no reason.
+    let hides_history = closed.border.is_some()
+        || closed.kept[..whole]
+            .iter()
+            .any(|row| !sources(row).is_empty());
+    match whole.checked_sub(1).filter(|_| hides_history) {
+        Some(index) => {
             let entry = &closed.kept[index].entry;
-            (entry.ordinal, entry.mid.as_str())
-        },
-    )
+            Some((entry.ordinal, entry.mid.as_str()))
+        }
+        None => closed.border_cut(),
+    }
 }
 
 /// The last entry that the chat's summaries may claim, or none when it has no
@@ -181,8 +215,10 @@ pub(super) fn summary_limit(
         .map_err(|error| error.to_string())?;
     Ok(through
         .and_then(|through| u64::try_from(through).ok())
-        .filter(|through| *through > closed.border.ordinal)
-        .map(|through| last_whole_entry(closed, through, closed.kept.len()).0))
+        .filter(|through| *through > closed.through())
+        .map(|through| {
+            last_whole_entry(closed, through, closed.kept.len()).map_or(0, |entry| entry.0)
+        }))
 }
 
 /// Extend coverage only through consecutive written summaries. A merged
@@ -192,7 +228,7 @@ pub(super) fn first_cut<'a>(
     source: (&str, &str),
     closed: &'a Closed,
     applied: u64,
-) -> Result<(u64, &'a str), String> {
+) -> Result<Option<(u64, &'a str)>, String> {
     let mut covered = applied;
     let mut statement = conn
         .prepare(

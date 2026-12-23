@@ -13,6 +13,9 @@ mod closed_first_view_tests;
 #[path = "closed_rows_tests.rs"]
 mod closed_rows_tests;
 
+#[path = "closed_whole_chat_tests.rs"]
+mod closed_whole_chat_tests;
+
 #[path = "recorded_switch_tests.rs"]
 mod recorded_switch_tests;
 

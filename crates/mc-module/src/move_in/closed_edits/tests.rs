@@ -68,7 +68,7 @@ fn source(ordinal: u64, mid: &str, parts: &[(&str, &[&str])]) -> SourceEntry {
 
 fn closed(kept: Vec<MoveRow>, ops: Vec<EditOp>) -> Closed {
     Closed {
-        border: SealedThrough::new(1, "border", 0),
+        border: Some(SealedThrough::new(1, "border", 0)),
         view: view(ops),
         kept,
     }

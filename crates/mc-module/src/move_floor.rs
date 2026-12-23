@@ -338,11 +338,11 @@ impl Session {
         if !names_this_session {
             return;
         }
-        if let (Some(ordinal), Some(mid)) = (
-            record["move_floor"]["ordinal"].as_u64(),
-            record["move_floor"]["mid"].as_str(),
-        ) {
-            self.set_move_floor(Some((ordinal, mid)));
+        if let Some(floor) = record.get("move_floor") {
+            if let (Some(ordinal), Some(mid)) = (floor["ordinal"].as_u64(), floor["mid"].as_str()) {
+                self.set_move_floor(Some((ordinal, mid)));
+            }
+            // Null: the chat moved whole, and its first cut is no floor.
             return;
         }
         let Some(mid) = record["cut"].as_str() else {

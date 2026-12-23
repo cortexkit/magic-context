@@ -375,33 +375,39 @@ impl Preview {
         let mut waiting = closed::QueuedDrops::new();
         let (view, closed) = if let Some(sealed) = sealed {
             let closed = &sealed.closed;
-            let border = &closed.border;
-            let cut = cut.ok_or("first_view_invalid: a closed move must have a cut")?;
-            let carried = closed_edits::carry(closed, cut.0, &self.queued.unwrap_or_default())
-                .map_err(|error| {
-                    if error.starts_with("source_incomplete:") {
-                        error
-                    } else {
-                        format!("first_view_invalid: {error}")
-                    }
-                })?;
+            // Closed messages aren't in the new harness, so the view must cut
+            // at the border or later.
+            if closed.border.is_some() && cut.is_none() {
+                return Err("first_view_invalid: a closed move must have a cut".into());
+            }
+            let cut_through = cut.map_or(0, |(ordinal, _)| ordinal);
+            let carried =
+                closed_edits::carry(closed, cut_through, &self.queued.unwrap_or_default())
+                    .map_err(|error| {
+                        if error.starts_with("source_incomplete:") {
+                            error
+                        } else {
+                            format!("first_view_invalid: {error}")
+                        }
+                    })?;
             waiting = carried.waiting;
             let edits_carried = carried.ops.len() as u64;
             let view = session.prepare_closed_move_view(
                 &settings,
                 cut,
-                border,
+                closed.border_cut(),
                 self.summaries,
                 &self.stretches,
                 carried.ops,
             )?;
-            closed_edits::check_view(&view, &closed.kept, Some(cut), &request.rules)
+            closed_edits::check_view(&view, &closed.kept, cut, &request.rules)
                 .map_err(|error| format!("first_view_invalid: {error}"))?;
             let counter = crate::count::Counter::for_model(Some(&format!(
                 "{}/{}",
                 request.model.provider, request.model.model
             )));
-            let prompt_tokens = closed_edits::prompt_tokens(&view, &closed.kept, cut.0, counter);
+            let prompt_tokens =
+                closed_edits::prompt_tokens(&view, &closed.kept, cut_through, counter);
             let usable = request
                 .context_window
                 .saturating_sub(request.output_reserve);

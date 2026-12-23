@@ -130,7 +130,7 @@ fn applied_cut(closed: &Closed) -> Result<u64, String> {
                 .flat_map(sources)
                 .find(|source| source.mid == mid)
         })
-        .map_or(closed.border.ordinal, |source| source.ordinal))
+        .map_or(closed.through(), |source| source.ordinal))
 }
 
 /// Find the parts after the new cut that come from messages the source's view

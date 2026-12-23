@@ -426,8 +426,10 @@ pub struct Numbering {
     source_by_mid: HashMap<String, i64>,
     merged: HashMap<i64, u64>,
     changes_ids: bool,
-    /// An implicit identity range, not a row per already closed message.
-    closed_through: i64,
+    /// The last closed message, for a list with closed history only: 0 when
+    /// nothing of the chat is closed yet. The messages up to it keep their
+    /// numbers without a row each.
+    closed_through: Option<i64>,
     /// The last entry a summary may claim ([`Numbering::summary_range`]).
     summary_limit: Option<i64>,
 }
@@ -460,10 +462,16 @@ impl Numbering {
     pub(crate) fn runner_closed(
         messages: &[HostMessage],
         newest: &Cursor,
-        border: &crate::move_in::closed::SealedThrough,
+        border: Option<&crate::move_in::closed::SealedThrough>,
         checksum: &str,
     ) -> Result<Self, String> {
-        let mut numbering = Self::runner_rows(messages, newest, true, Some(border))?;
+        let through = border.map_or(0, |border| border.ordinal);
+        let mut numbering = Self::runner_rows(messages, newest, true, Some(through))?;
+        if let Some(border) = border {
+            numbering
+                .runner_mids
+                .insert(border.ordinal, border.mid.clone());
+        }
         numbering.checksum = checksum.to_owned();
         Ok(numbering)
     }
@@ -472,7 +480,7 @@ impl Numbering {
         messages: &[HostMessage],
         newest: &Cursor,
         changes_name: bool,
-        border: Option<&crate::move_in::closed::SealedThrough>,
+        closed_through: Option<u64>,
     ) -> Result<Self, String> {
         let mut by_plugin: Vec<Numbered> = Vec::new();
         let mut source_ordinals = HashMap::new();
@@ -481,7 +489,8 @@ impl Numbering {
         let mut by_mid = HashMap::new();
         let mut source_marker_mids = HashSet::new();
         let translates_ids = messages.iter().any(|message| {
-            message.source_mid.is_some() || (border.is_some() && message.merged_into.is_some())
+            message.source_mid.is_some()
+                || (closed_through.is_some() && message.merged_into.is_some())
         });
         let own_entries: HashSet<u64> = messages
             .iter()
@@ -489,9 +498,8 @@ impl Numbering {
             .filter_map(|row| row.entry)
             .collect();
         let mut destination_ids = HashMap::new();
-        let closed_through = border.map_or(0, |border| border.ordinal);
-        let mut last_entry = closed_through;
-        let mut last_source = closed_through;
+        let mut last_entry = closed_through.unwrap_or(0);
+        let mut last_source = last_entry;
         let mut owner: Option<usize> = None;
         for message in messages {
             let before = last_entry;
@@ -530,7 +538,7 @@ impl Numbering {
             if message.added {
                 if source.is_some()
                     || message.entry.is_none()
-                    || (owner.is_none() && border.is_none())
+                    || (owner.is_none() && closed_through.is_none())
                 {
                     return Err(format!("invalid_messages: added row {} must follow a source entry and have only a target entry", message.mid));
                 }
@@ -563,14 +571,14 @@ impl Numbering {
                 }
                 owner = Some(by_plugin.len());
                 let mut numbered = Numbered::new(source_mid, message.entry);
-                if border.is_some() {
+                if closed_through.is_some() {
                     if let Some(first) = message.merged_into {
                         numbered.covers(Some(first));
                         numbered.covers(Some(last_entry));
                     }
                 }
                 by_plugin.push(numbered);
-            } else if border.is_some() && message.entry.is_some() {
+            } else if closed_through.is_some() && message.entry.is_some() {
                 let owner = owner
                     .ok_or("invalid_messages: a continued destination row has no source owner")?;
                 by_plugin[owner].covers(message.entry);
@@ -593,17 +601,13 @@ impl Numbering {
             .keys()
             .min()
             .map(|&first| (first, last_source as i64));
-        let mut runner_mids = runner_mids(messages);
-        if let Some(border) = border {
-            runner_mids.insert(border.ordinal, border.mid.clone());
-        }
         Ok(Self {
             by_plugin,
             has_added: messages.iter().any(|message| message.added),
             by_mid,
             source_marker_mids,
             destination_ids,
-            runner_mids,
+            runner_mids: runner_mids(messages),
             checksum: Self::runner_checksum(messages),
             alignment_warnings: Vec::new(),
             source_ordinals: Some(source_ordinals),
@@ -612,7 +616,7 @@ impl Numbering {
             source_by_mid,
             merged,
             changes_ids: translates_ids,
-            closed_through: closed_through as i64,
+            closed_through: closed_through.map(|through| through as i64),
             summary_limit: None,
         })
     }
@@ -689,7 +693,7 @@ impl Numbering {
             source_by_mid: HashMap::new(),
             merged: HashMap::new(),
             changes_ids: false,
-            closed_through: 0,
+            closed_through: None,
             summary_limit: None,
         })
     }
@@ -799,7 +803,7 @@ impl Numbering {
             source_by_mid: HashMap::new(),
             merged: HashMap::new(),
             changes_ids: false,
-            closed_through: 0,
+            closed_through: None,
             summary_limit: None,
         })
     }
@@ -1048,11 +1052,11 @@ impl Numbering {
     }
 
     pub(crate) fn closed_ordinal(&self, ordinal: i64) -> bool {
-        (1..=self.closed_through).contains(&ordinal)
+        (1..=self.closed_through.unwrap_or(0)).contains(&ordinal)
     }
 
     pub(crate) fn closed_through(&self) -> Option<i64> {
-        (self.closed_through > 0).then_some(self.closed_through)
+        self.closed_through
     }
 
     pub(crate) fn preview_summary(
@@ -1274,7 +1278,7 @@ impl Numbering {
                 return Some((start, end));
             }
             return self
-                .range(self.closed_through + 1, end)
+                .range(self.closed_through.unwrap_or(0) + 1, end)
                 .map(|(_, last)| (start, last));
         }
         if start < 1 || end < start || self.at(end).is_none() {
@@ -1328,7 +1332,7 @@ impl Numbering {
                 .filter_map(|(_, &index)| self.by_plugin[index].through)
                 .max()
                 .map_or_else(
-                    || ordinal.min(self.closed_through).max(0),
+                    || ordinal.min(self.closed_through.unwrap_or(0)).max(0),
                     |entry| entry as i64,
                 );
         }

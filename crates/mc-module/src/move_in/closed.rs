@@ -11,6 +11,10 @@
 //! The messages in the list stay visible to the model after the switch, with
 //! the reductions that were already applied to them. So the list also carries
 //! the source's applied view, and for each source part the parts it became.
+//!
+//! A chat can switch before anything of it is closed. It then has no border,
+//! the list holds every message, and every rule about rows "after the border"
+//! covers the whole chat.
 
 use std::collections::BTreeSet;
 
@@ -23,11 +27,25 @@ pub use cortexkit_role_compaction::{
 /// What a version 2 list says beyond a plain move request.
 #[derive(Clone, Debug)]
 pub struct Closed {
-    /// The last closed message.
-    pub border: SealedThrough,
+    /// The last closed message, or none when nothing of the chat is closed yet.
+    pub border: Option<SealedThrough>,
     /// The view the source applied last, as it was at the freeze.
     pub view: View,
     pub kept: Vec<MoveRow>,
+}
+
+impl Closed {
+    /// The number of the last closed message; 0 when nothing is closed yet.
+    pub fn through(&self) -> u64 {
+        self.border.as_ref().map_or(0, |border| border.ordinal)
+    }
+
+    /// The last closed message as a place for a cut.
+    pub fn border_cut(&self) -> Option<(u64, &str)> {
+        self.border
+            .as_ref()
+            .map(|border| (border.ordinal, border.mid.as_str()))
+    }
 }
 
 /// The source messages a destination row took something from, in source

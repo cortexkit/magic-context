@@ -363,6 +363,34 @@ async fn move_floor_a_session_moved_earlier_takes_its_floor_from_the_fence() {
     assert!(moved.session.durable().move_floor.is_some());
 }
 
+/// A chat that moved before anything of it was closed is whole at its new
+/// runner. Its fence says so with an empty floor, also when its first view
+/// cut, and the cut named there holds no later one back.
+#[tokio::test]
+async fn move_floor_a_session_moved_whole_has_none() {
+    let mut moved = moved("whole", true);
+    moved.session.move_floor = None;
+    let fence = serde_json::json!({
+        "version": 3, "session": "s1", "harness": "mock", "runner": "test",
+        "state": "moved", "cut": FLOOR.1, "view_version": 1, "move_floor": null,
+    });
+    moved
+        .session
+        .db
+        .as_ref()
+        .unwrap()
+        .with_connection(|conn| {
+            conn.execute(
+                "INSERT INTO schema_migrations_meta (key, value) VALUES (?1, ?2)",
+                rusqlite::params![crate::move_in::fence_key("mock", "s1"), fence.to_string()],
+            )
+            .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    moved.set_up().await;
+    assert_eq!(moved.session.move_floor, None);
+}
+
 /// A moved session holding, after a restart, an unconfirmed view whose cut
 /// is `through`, with its transcript in the runner but not yet in the index.
 async fn reoffering(through: &str) -> (Session, Client, Settings, View) {
