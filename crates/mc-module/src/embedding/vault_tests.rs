@@ -203,6 +203,7 @@ fn timing(refresh: Duration) -> Timing {
         refresh,
         retry_first: Duration::from_millis(10),
         retry_longest: Duration::from_millis(40),
+        settle: Duration::ZERO,
     }
 }
 
@@ -751,6 +752,79 @@ async fn a_refusal_is_a_configuration_problem_logged_once_per_change() {
         None
     );
     assert!(endpoint.seen().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refusal_right_after_the_start_is_asked_again_within_seconds() {
+    let capture = crate::test_log::capture();
+    let dir = tempfile::tempdir().unwrap();
+    let refusal = || ReadError::refused("credential_absent", "not_found");
+    let source = FakeVault::failing(refusal());
+    let vault = Vault::new(source.clone());
+    let user = user_file(
+        dir.path(),
+        "http://127.0.0.1:9/v1",
+        "{vault:apikey:voyage}",
+        json!({}),
+    );
+    let _loader = Loader::with_user_path(user).with_vault(Arc::clone(&vault));
+    let started = tokio::time::Instant::now();
+    vault.start();
+    let refused = || {
+        capture
+            .text()
+            .matches("ck-mc: the vault refused to serve the API key")
+            .count()
+    };
+
+    // The vault knows the module after 6 to 21 seconds. Nobody has to change
+    // anything until then, so the log doesn't ask for it.
+    source.wait_for_reads(4).await;
+    assert_eq!(started.elapsed(), Duration::from_secs(7));
+    assert_eq!((held_version(&vault), refused()), (None, 0));
+    source.serve("key-one", "1");
+    source.wait_for_reads(5).await;
+    assert_eq!(started.elapsed(), Duration::from_secs(15));
+    assert_eq!(held_version(&vault).as_deref(), Some("1"));
+
+    // Later a refusal is what it says: the key is gone, and the log names it.
+    source.fail(refusal());
+    tokio::time::sleep(Duration::from_secs(5 * 60 - 1)).await;
+    assert_eq!(source.reads().len(), 5);
+    source.wait_for_reads(6).await;
+    assert_eq!(started.elapsed(), Duration::from_secs(5 * 60 + 15));
+    assert_eq!((held_version(&vault), refused()), (None, 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refusal_that_outlasts_the_start_is_logged_and_asked_at_the_usual_pace() {
+    let capture = crate::test_log::capture();
+    let dir = tempfile::tempdir().unwrap();
+    let source = FakeVault::failing(ReadError::refused("credential_absent", "not_found"));
+    let vault = Vault::new(source.clone());
+    let user = user_file(
+        dir.path(),
+        "http://127.0.0.1:9/v1",
+        "{vault:apikey:voyage}",
+        json!({}),
+    );
+    let _loader = Loader::with_user_path(user).with_vault(Arc::clone(&vault));
+    let started = tokio::time::Instant::now();
+    vault.start();
+    // 0, 1, 3, 7 and 15 seconds, then the first read after the 30th.
+    source.wait_for_reads(6).await;
+    assert_eq!(started.elapsed(), Duration::from_secs(31));
+    assert_eq!(
+        capture
+            .text()
+            .matches("ck-mc: the vault refused to serve the API key")
+            .count(),
+        1
+    );
+    tokio::time::sleep(Duration::from_secs(5 * 60 - 1)).await;
+    assert_eq!(source.reads().len(), 6);
+    source.wait_for_reads(7).await;
+    assert_eq!(started.elapsed(), Duration::from_secs(5 * 60 + 31));
 }
 
 #[tokio::test(start_paused = true)]

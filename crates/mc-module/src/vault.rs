@@ -24,7 +24,10 @@
 //! - A refusal (an unknown credential id, a missing read grant, a revoked
 //!   credential) is a configuration problem: ck-mc stops sending the key,
 //!   logs the problem once each time it changes, and keeps checking at the
-//!   five-minute pace.
+//!   five-minute pace. In the first 30 seconds of reading, a refusal only
+//!   means that the vault doesn't know ck-mc yet: the grants a module declares
+//!   apply once the daemon has recognised it, a little after it has connected.
+//!   Such a refusal is read again with backoff and logged only if it lasts.
 //!
 //! The key's text is never written to a store, a log line, an error message
 //! or `Debug` output, and it lives in buffers that are wiped when dropped.
@@ -47,12 +50,14 @@ pub type Secret = Zeroizing<String>;
 
 /// How often a held key is read again, and how long to wait before reading
 /// again after the vault could not answer: `retry_first`, doubling up to
-/// `retry_longest`.
+/// `retry_longest`. A refusal less than `settle` after the first read is taken
+/// for a vault that could not answer.
 #[derive(Clone, Copy, Debug)]
 pub struct Timing {
     pub refresh: Duration,
     pub retry_first: Duration,
     pub retry_longest: Duration,
+    pub settle: Duration,
 }
 
 impl Default for Timing {
@@ -61,6 +66,7 @@ impl Default for Timing {
             refresh: Duration::from_secs(5 * 60),
             retry_first: Duration::from_secs(1),
             retry_longest: Duration::from_secs(60),
+            settle: Duration::from_secs(30),
         }
     }
 }
@@ -247,14 +253,17 @@ impl Vault {
 }
 
 /// Read `key` now, then again every `timing.refresh`, or sooner with backoff
-/// while the vault cannot answer. A revoked key stops at its next wake.
+/// while the vault cannot answer or may not know ck-mc yet. A revoked key stops
+/// at its next wake.
 fn spawn_reads(runtime: &tokio::runtime::Handle, key: Arc<HeldKey>, timing: Timing) {
     runtime.spawn(async move {
         let mut retry = timing.retry_first;
+        let settled = tokio::time::Instant::now() + timing.settle;
         loop {
-            let wait = match key.read().await {
+            let settling = tokio::time::Instant::now() < settled;
+            let wait = match key.read(settling).await {
                 None => return,
-                Some(Err(error)) if error.kind == ReadErrorKind::Unavailable => {
+                Some(Err(error)) if settling || error.kind == ReadErrorKind::Unavailable => {
                     let wait = retry;
                     retry = (retry * 2).min(timing.retry_longest);
                     wait
@@ -360,9 +369,10 @@ impl HeldKey {
     }
 
     /// Read the credential from the vault now and keep what the vault says.
-    async fn read(&self) -> Option<Result<(), ReadError>> {
+    /// While `settling`, a refusal is not logged.
+    async fn read(&self, settling: bool) -> Option<Result<(), ReadError>> {
         let _one_read = self.reading.lock().await;
-        self.read_now().await
+        self.read_now(settling).await
     }
 
     /// Read again after the provider refused `used`, unless another request
@@ -374,11 +384,11 @@ impl HeldKey {
             state.held.as_ref().map(|held| held.version.as_str()) == used.version.as_deref()
         };
         if unchanged {
-            let _ = self.read_now().await;
+            let _ = self.read_now(false).await;
         }
     }
 
-    async fn read_now(&self) -> Option<Result<(), ReadError>> {
+    async fn read_now(&self, settling: bool) -> Option<Result<(), ReadError>> {
         let result = match &self.source {
             Some(source) => self.while_live(source.read(&self.id)).await?,
             None => Err(ReadError::unavailable(
@@ -386,10 +396,14 @@ impl HeldKey {
                 "ck-mc has no vault connection in this process",
             )),
         };
-        self.keep(result)
+        self.keep(result, settling)
     }
 
-    fn keep(&self, result: Result<Credential, ReadError>) -> Option<Result<(), ReadError>> {
+    fn keep(
+        &self,
+        result: Result<Credential, ReadError>,
+        settling: bool,
+    ) -> Option<Result<(), ReadError>> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.revoked {
             return None;
@@ -420,7 +434,7 @@ impl HeldKey {
                     .problem
                     .as_ref()
                     .is_some_and(|problem| problem.same_problem(&error));
-                if !logged {
+                if !logged && !(settling && error.kind == ReadErrorKind::Refused) {
                     log_problem(&self.id, &error, state.held.is_some());
                     state.problem = Some(error.clone());
                 }
@@ -461,7 +475,7 @@ impl HeldKey {
                 );
             }
         }
-        let _ = self.read().await;
+        let _ = self.read(false).await;
     }
 }
 
