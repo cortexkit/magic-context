@@ -93,7 +93,7 @@ You can tell an agent to "remember that" or "take a note"; it uses the same tool
 | Memory sharing between computers | yes | yes | yes |
 | `ck doctor` checks of the stores and of memory sharing | yes | yes | yes |
 | `ck doctor` check of file permissions, and `ck doctor --fix` for them | yes | yes | no |
-| Reads by the desktop app on the same computer | yes, for a development build you trusted | not yet | not yet |
+| Reads by the desktop app on the same computer | yes | not yet | not yet |
 
 Some features depend on the session, not the platform:
 
@@ -130,7 +130,7 @@ A newer version upgrades the stores when it starts. An older one refuses a store
 
 - *Settings.* Settings saved for Magic Context are used only once approved. Until then it runs on defaults and says so in its health.
 - *Memory packs.* A project's memory pack decides its memory categories and which maintenance tasks it can have. It is used only when it is trusted. `ck doctor` reports a refused pack; until it is trusted or replaced, no memories are saved for that project and no nightly tasks run. Two packs come with Magic Context: one for software projects and one for everything else.
-- *Local apps.* A local app can read from Magic Context only when the CortexKit service confirms that it is the CortexKit desktop app. Today that is possible only on macOS, where a development build must first be trusted with `ck app trust`. Other callers are refused. The phone reads through its paired relay.
+- *Local apps.* A local app can read from Magic Context only when the CortexKit service confirms that it is the CortexKit desktop app. Today that is possible only on macOS. Other apps are refused. The phone reads through its paired relay.
 - *Deleting for good.* Before memories or notes are deleted for good, CortexKit asks you to confirm.
 
 A project's or a workspace's settings cover only part of the keys, and cannot widen what Magic Context may do. Either can switch search reranking off for its projects, for example, but neither can change where search text is sent.
