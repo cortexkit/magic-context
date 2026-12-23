@@ -2,7 +2,13 @@
 
 import { describe, expect, jest, mock, spyOn, test } from "bun:test";
 
-import { __resetMessageIndexAsyncForTests } from "../../features/magic-context/message-index-async";
+import { indexMessagesAfterOrdinal } from "../../features/magic-context/message-index";
+import {
+    __resetMessageIndexAsyncForTests,
+    isSessionReconciled,
+    scheduleIncrementalIndex,
+    scheduleReconciliation,
+} from "../../features/magic-context/message-index-async";
 import { runMigrations } from "../../features/magic-context/migrations";
 import { initializeDatabase } from "../../features/magic-context/storage-db";
 import {
@@ -413,6 +419,56 @@ describe("createEventHook incremental indexing", () => {
         } finally {
             jest.useRealTimers();
             clearProvider();
+            __resetMessageIndexAsyncForTests();
+            closeQuietly(db);
+        }
+    });
+
+    test("a deleted session forgets the live index writes that still waited", async () => {
+        __resetMessageIndexAsyncForTests();
+        const db = createTestDb();
+        const sessionId = "ses-deleted-index";
+        const raw = [1, 2].map((ordinal) => ({
+            id: `m-${ordinal}`,
+            ordinal,
+            role: "user",
+            parts: [{ type: "text", text: `words ${ordinal}` }],
+        }));
+        const hook = createEventHook({
+            eventHandler: async () => {},
+            contextUsageMap: new Map(),
+            db,
+            liveModelBySession: new Map(),
+            variantBySession: new Map(),
+            agentBySession: new Map(),
+            sessionDirectoryBySession: new Map(),
+            historyRefreshSessions: new Set(),
+            deferredHistoryRefreshSessions: new Set(),
+            systemPromptRefreshSessions: new Set(),
+            pendingMaterializationSessions: new Set(),
+            deferredMaterializationSessions: new Set(),
+            lastHeuristicsTurnId: new Map(),
+            client: undefined as never,
+        });
+        try {
+            indexMessagesAfterOrdinal(db, sessionId, raw, 0);
+            scheduleIncrementalIndex(db, sessionId, "m-1", () => null);
+            await hook({
+                event: { type: "session.deleted", properties: { info: { id: sessionId } } },
+            });
+            // A remembered write would make this reconciliation read messages again.
+            let pages = 0;
+            scheduleReconciliation(db, sessionId, {
+                getCount: () => raw.length,
+                readPage: (_session, after, limit) => {
+                    if (limit > 1) pages++;
+                    return raw.slice(after, after + limit);
+                },
+            });
+            while (!isSessionReconciled(sessionId))
+                await new Promise<void>((resolve) => setImmediate(resolve));
+            expect(pages).toBe(0);
+        } finally {
             __resetMessageIndexAsyncForTests();
             closeQuietly(db);
         }

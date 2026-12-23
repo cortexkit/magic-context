@@ -1,7 +1,7 @@
 import type { MagicContextConfig } from "../../config/schema/magic-context";
 import { capDreamerReadOutput } from "../../features/magic-context/dreamer/verify-read-cap";
 import {
-    clearSessionTracking,
+    forgetDeletedSessionIndex,
     scheduleIncrementalIndex,
     scheduleReconciliation,
 } from "../../features/magic-context/message-index-async";
@@ -468,7 +468,7 @@ export function createEventHook(args: {
             resetNoteNudgeCooldownOnly(sessionId);
             clearAutoSearchForSession(sessionId);
             clearSidebarSnapshotCache(sessionId);
-            clearSessionTracking(sessionId);
+            forgetDeletedSessionIndex(sessionId);
         }
 
         // The harness idle signal, not finish=stop, authorizes notice delivery.

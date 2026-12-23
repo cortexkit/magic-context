@@ -516,26 +516,20 @@ export function markMessageIndexDirty(db: Database, sessionId: string, floorOrdi
     );
 }
 
-const isIndexableRole = (role: string) => role === "user" || role === "assistant";
-
 /**
  * Whether the FTS row at the source's position already holds exactly its text. It
  * reads the row itself: the stored content hash describes the last source written
  * at this position, which older versions recorded without replacing the row.
  */
 function holdsSourceText(db: Database, sessionId: string, source: MessageIndexSource): boolean {
-    return (
-        source.content.length > 0 &&
-        isIndexableRole(source.role) &&
-        Boolean(
-            getStoredTextStatement(db).get(
-                sessionId,
-                source.ordinal,
-                source.id,
-                source.role,
-                source.content,
-            ),
-        )
+    return Boolean(
+        getStoredTextStatement(db).get(
+            sessionId,
+            source.ordinal,
+            source.id,
+            source.role,
+            source.content,
+        ),
     );
 }
 
@@ -576,10 +570,12 @@ function indexNextMessage(
     if (isUnreachableSlot(source) || holdsSourceText(db, sessionId, { ...source, content }))
         return false;
     if (getStoredBytes(db, sessionId, source.ordinal, source.ordinal) > 0) {
+        // SQLite can give the rowid to the next message, so its map entry must go too.
         getDeleteFtsRangeStatement(db).run(sessionId, source.ordinal, source.ordinal);
         getDeleteFtsMapRangeStatement(db).run(sessionId, source.ordinal, source.ordinal);
     }
-    if (content.length === 0 || !isIndexableRole(source.role)) return false;
+    // Only user and assistant messages have content to index; see getIndexableContent.
+    if (content.length === 0) return false;
     insertMessageFtsRow(
         db,
         sessionId,

@@ -26,9 +26,11 @@ import {
 import {
     __resetMessageIndexAsyncForTests,
     clearSessionTracking,
+    forgetDeletedSessionIndex,
     getMessageIndexQueueHeapStats,
     indexSingleMessageOffThread,
     type MessageReconciliationSource,
+    scheduleClearAndReindex,
     scheduleIncrementalIndex,
     scheduleReconciliation,
 } from "./message-index-async";
@@ -83,6 +85,15 @@ function indexedTexts(): Map<string, string> {
     expect(new Set(rows.map((row) => row.id)).size).toBe(rows.length);
     return new Map(rows.map((row) => [row.id, row.content]));
 }
+
+/** Rowid map entries whose search row is gone. SQLite can reuse that rowid for another message. */
+const danglingMapRows = () =>
+    db
+        .prepare(
+            `SELECT message_ordinal AS ordinal FROM message_fts_rowid_map
+             WHERE fts_rowid NOT IN (SELECT rowid FROM message_history_fts)`,
+        )
+        .all();
 
 const searchHits = (word: string) =>
     db
@@ -266,6 +277,7 @@ describe.each([
                 return (texts.get(id) ?? "") === expected ? [] : [`${id}: ${texts.get(id)}`];
             });
             expect(wrong).toEqual([]);
+            expect(danglingMapRows()).toEqual([]);
             for (const ordinal of edited) {
                 expect(searchHits(`secretword${ordinal}`)).toEqual([]);
                 expect(
@@ -321,6 +333,35 @@ describe("a reconciliation that passes messages it indexed before", () => {
         expect(getLastIndexedOrdinal(db, SESSION)).toBe(105);
         expect(searchHits("secretword105")).toEqual([]);
         expect(indexedTexts().get("m-105")).toBe(text || undefined);
+        expect(danglingMapRows()).toEqual([]);
+    });
+
+    it.each([
+        ["message", { id: "another" }],
+        ["role", { role: "assistant" }],
+    ])("replaces a row with the same text but another %s", (_, change) => {
+        const before = [message(1), message(2), message(3)];
+        indexMessagesAfterOrdinal(db, SESSION, before, 0);
+        db.prepare(
+            "UPDATE message_history_index SET last_indexed_ordinal = 0 WHERE session_id = ?",
+        ).run(SESSION);
+        const changed = { ...message(3), ...change };
+        indexMessagesAfterOrdinal(db, SESSION, [message(1), message(2), changed], 0);
+        expect(
+            db
+                .prepare(
+                    "SELECT message_id AS id, role, content FROM message_history_fts WHERE session_id = ? AND message_ordinal = 3",
+                )
+                .all(SESSION),
+        ).toEqual([{ id: changed.id, role: changed.role, content: originalText(3) }]);
+    });
+
+    it("gives a message of another role no search row", () => {
+        const system = { ...message(2), role: "system" };
+        indexMessagesAfterOrdinal(db, SESSION, [message(1), system], 0);
+        indexSingleMessage(db, SESSION, { ...message(3), role: "system" });
+        expect(getLastIndexedOrdinal(db, SESSION)).toBe(3);
+        expect([...indexedTexts().keys()]).toEqual(["m-1"]);
     });
 
     it("waits when rows behind the first page cannot be replaced yet", () => {
@@ -423,8 +464,8 @@ describe("the position a repair starts from", () => {
     const edited = (ordinal: number) => message(ordinal, `edited ${ordinal}`, 2);
 
     /** A host with the given edits, counting the pages a reconciliation reads. */
-    function hostWith(edits: number[]) {
-        const messages = history().map((entry) =>
+    function hostWith(edits: number[], count = MESSAGES) {
+        const messages = history(count).map((entry) =>
             edits.includes(entry.ordinal) ? edited(entry.ordinal) : entry,
         );
         const host = {
@@ -535,6 +576,144 @@ describe("the position a repair starts from", () => {
             scheduleReconciliation(db, SESSION, host);
             await settled();
             expect(host.pagesRead).toBe(read);
+        });
+    });
+
+    it("is remembered for the last indexed message as well", async () => {
+        const recover = failIndexWrites("message_history_index");
+        scheduleIncrementalIndex(db, SESSION, `m-${MESSAGES}`, edited(MESSAGES));
+        await settled();
+        recover();
+        clearSessionTracking(SESSION);
+        scheduleReconciliation(db, SESSION, hostWith([MESSAGES]));
+        await settled();
+        expect(indexedTexts().get(`m-${MESSAGES}`)).toBe(`edited ${MESSAGES}`);
+        expect(getDirtyIndexFloor(db, SESSION)).toBeNull();
+    });
+
+    it("stays remembered while the store refuses it again", async () => {
+        const recover = failIndexWrites("message_history_index");
+        scheduleIncrementalIndex(db, SESSION, "m-5", edited(5));
+        await settled();
+        const host = hostWith([5]);
+        scheduleReconciliation(db, SESSION, host);
+        await settled();
+        expect(indexedTexts().get("m-5")).toBe(originalText(5));
+        recover();
+        clearSessionTracking(SESSION);
+        scheduleReconciliation(db, SESSION, host);
+        await settled();
+        expect(indexedTexts().get("m-5")).toBe("edited 5");
+        expect(getDirtyIndexFloor(db, SESSION)).toBeNull();
+    });
+
+    describe("when live writes are dropped before they ran", () => {
+        // A fixed message object can be older than the host's text by now.
+        const outdated = (ordinal: number) => message(ordinal, `outdated ${ordinal}`, 2);
+        type Source = Parameters<typeof scheduleIncrementalIndex>[3];
+        const waiting: Array<[string, (ordinal: number) => Source]> = [
+            ["a reader in the settle window", (ordinal) => () => edited(ordinal)],
+            ["a message object in the settle window", outdated],
+            [
+                "a reader still being prepared",
+                (ordinal) =>
+                    Object.assign(() => edited(ordinal), {
+                        prepare: () => new Promise<boolean>(() => {}),
+                    }),
+            ],
+            [
+                "a reader waiting for a retry",
+                () => () => {
+                    throw new Error("database is locked");
+                },
+            ],
+            [
+                "a reader that was not ready",
+                () => Object.assign(() => null, { prepare: async () => false }),
+            ],
+        ];
+
+        async function startWrites(
+            kind: string,
+            source: (ordinal: number) => Source,
+            ordinals: number[],
+        ): Promise<void> {
+            for (const ordinal of ordinals)
+                scheduleIncrementalIndex(db, SESSION, `m-${ordinal}`, source(ordinal));
+            if (kind.endsWith("settle window")) return;
+            while (getMessageIndexQueueHeapStats().incrementalTimers > 0)
+                await new Promise<void>((resolve) => setTimeout(resolve, 1));
+            for (let turn = 0; turn < 3; turn++)
+                await new Promise<void>((resolve) => setImmediate(resolve));
+        }
+
+        it.each(waiting)("an undo repairs the kept message only: %s", async (kind, source) => {
+            const host = hostWith([5], 150);
+            await startWrites(kind, source, [5, 200]);
+            scheduleClearAndReindex(db, SESSION, host, "m-151");
+            await settled();
+            expect(indexedTexts().get("m-5")).toBe("edited 5");
+            expect(searchHits("secretword5 OR outdated OR secretword200")).toEqual([]);
+            expect(indexedTexts().size).toBe(150);
+            expect(getLastIndexedOrdinal(db, SESSION)).toBe(150);
+            expect(getDirtyIndexFloor(db, SESSION)).toBeNull();
+        });
+
+        it.each(waiting)("leaving the session repairs it on return: %s", async (kind, source) => {
+            const host = hostWith([5]);
+            await startWrites(kind, source, [5]);
+            clearSessionTracking(SESSION);
+            scheduleReconciliation(db, SESSION, host);
+            await settled();
+            expect(indexedTexts().get("m-5")).toBe("edited 5");
+            expect(searchHits("secretword5 OR outdated")).toEqual([]);
+            expect(getDirtyIndexFloor(db, SESSION)).toBeNull();
+        });
+
+        it("an undo reads nothing again when only undone or new messages waited", async () => {
+            const host = hostWith([], 150);
+            for (const ordinal of [200, 231])
+                scheduleIncrementalIndex(db, SESSION, `m-${ordinal}`, edited(ordinal));
+            scheduleClearAndReindex(db, SESSION, host, "m-151");
+            await settled();
+            expect(host.pagesRead).toBe(0);
+            expect(indexedTexts().size).toBe(150);
+        });
+
+        it("an undo of the whole session leaves nothing to repair", async () => {
+            scheduleIncrementalIndex(db, SESSION, "m-5", outdated(5));
+            scheduleClearAndReindex(db, SESSION, hostWith([], 0), "m-1");
+            await settled();
+            expect(indexedTexts().size).toBe(0);
+            expect(getDirtyIndexFloor(db, SESSION)).toBeNull();
+        });
+
+        it("a deleted session keeps no trace of them", async () => {
+            scheduleIncrementalIndex(db, SESSION, "m-5", outdated(5));
+            forgetDeletedSessionIndex(SESSION);
+            db.transaction(() => deleteSessionScopedRows(db, [SESSION])).immediate();
+            await settled();
+            expect(indexedTexts().size).toBe(0);
+            // The same id can come back by an import, and then has nothing to repair.
+            indexMessagesAfterOrdinal(db, SESSION, history(), 0);
+            const host = hostWith([]);
+            scheduleReconciliation(db, SESSION, host);
+            await settled();
+            expect(host.pagesRead).toBe(0);
+        });
+
+        it("a later write that succeeds leaves nothing to repair", async () => {
+            scheduleIncrementalIndex(db, SESSION, "m-5", () => {
+                throw new Error("the host store cannot be read");
+            });
+            await settled();
+            scheduleIncrementalIndex(db, SESSION, "m-5", () => edited(5));
+            await settled();
+            expect(indexedTexts().get("m-5")).toBe("edited 5");
+            const host = hostWith([5]);
+            scheduleReconciliation(db, SESSION, host);
+            await settled();
+            expect(host.pagesRead).toBe(0);
         });
     });
 });

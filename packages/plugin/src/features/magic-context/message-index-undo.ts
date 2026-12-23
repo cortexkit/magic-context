@@ -37,7 +37,8 @@ export function getHighestIndexedOrdinal(db: Database, sessionId: string): numbe
     return row.ordinal ?? 0;
 }
 
-function indexedMessage(db: Database, sessionId: string, messageId: string) {
+/** What the index stored about a message, or nothing when it was never indexed. */
+export function indexedMessage(db: Database, sessionId: string, messageId: string) {
     return db
         .prepare(
             `SELECT message_ordinal AS ordinal, normalized_content_hash AS contentHash
