@@ -11,6 +11,10 @@ pub(super) struct PendingPublication {
     previous_through: Option<u64>,
 }
 
+/// What a refused request counts as when it asks for a summary, as in the
+/// plugin, whose recovery raises a refused request's usage to this.
+const REFUSED_USAGE_PERCENTAGE: f64 = 95.0;
+
 const PUBLICATION_BACKOFF_MS: [u64; 2] = [50, 150];
 
 #[path = "../summary/stretch/write/owner.rs"]
@@ -68,6 +72,17 @@ impl Session {
     /// summarizer, none is running, and the history it may read is worth a
     /// run at this usage.
     pub(super) fn summary_due(&mut self, settings: &Settings) -> Option<run::Request> {
+        self.summary_due_after(settings, false)
+    }
+
+    /// [`Session::summary_due`]; `refused` says a request that did not fit
+    /// asks, which counts as emergency usage for this decision whatever the
+    /// last reading says.
+    pub(super) fn summary_due_after(
+        &mut self,
+        settings: &Settings,
+        refused: bool,
+    ) -> Option<run::Request> {
         let _timing = crate::notice_cost_timing::span("trigger.summary_due");
         if self.has_pending_publication() {
             return None;
@@ -88,7 +103,7 @@ impl Session {
             reason,
             prompt,
             taken_mark,
-        } = self.plan_automatic_summary(settings, false)?;
+        } = self.plan_automatic_summary(settings, false, refused)?;
         let usage = quota.percentage;
         let lift_floor = taken_mark.is_some();
         let Some(admitted) = self.account_wait_admits(usage) else {
@@ -156,16 +171,23 @@ impl Session {
         Some(request)
     }
 
-    fn automatic_summary_quota(&self, settings: &Settings) -> (u64, crate::summary::drain::Usage) {
+    fn automatic_summary_quota(
+        &self,
+        settings: &Settings,
+        refused: bool,
+    ) -> (u64, crate::summary::drain::Usage) {
         let pressure = self.pressure();
         let window = pass::usable_window(&pressure);
-        let percentage = pass::usage(&pressure).unwrap_or(0.0) * 100.0;
+        let mut percentage = pass::usage(&pressure).unwrap_or(0.0) * 100.0;
+        if refused {
+            percentage = percentage.max(REFUSED_USAGE_PERCENTAGE);
+        }
         let threshold = settings.execute_threshold_percentage;
         let quota = crate::summary::drain::Usage {
             now: self.clock(),
             percentage,
             threshold,
-            force: pass::in_force_band(&pressure, settings),
+            force: refused || pass::in_force_band(&pressure, settings),
             usable: ((window as f64 * threshold / 100.0).round() as u64).max(1),
             per_run_cap: trigger::per_run_cap(window, threshold, percentage),
         };
@@ -179,7 +201,7 @@ impl Session {
         {
             return false;
         }
-        let (_, quota) = self.automatic_summary_quota(settings);
+        let (_, quota) = self.automatic_summary_quota(settings, false);
         quota.percentage >= quota.threshold
             && !self.drain.clone().exhausted(&quota)
             && !self.same_no_progress_history(quota.force)
@@ -191,8 +213,9 @@ impl Session {
         &mut self,
         settings: &Settings,
         probe: bool,
+        refused: bool,
     ) -> Option<AutomaticPlan> {
-        let (window, quota) = self.automatic_summary_quota(settings);
+        let (window, quota) = self.automatic_summary_quota(settings, refused);
         let threshold = quota.threshold;
         let usage = quota.percentage;
         let legacy = self.legacy_summary_scan();
@@ -310,7 +333,9 @@ impl Session {
             let until = trigger::tail_start(entries, entry_tokens, from, tail_tokens, lift);
             trigger::cap_run(entries, entry_removed_tokens, from, until, cap)
         };
-        let after_drops = force
+        // After a refusal the ride has already dropped what it could, and the
+        // last reading allows no other rebuild, so no drops are still to land.
+        let after_drops = (force && !refused)
             .then(|| self.usage_after_drops(settings, usage))
             .flatten();
         let mut scan_at = |until: u64| -> Option<trigger::Scan> {

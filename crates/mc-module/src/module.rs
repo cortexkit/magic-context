@@ -3866,6 +3866,14 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         {
                             session.app_view_status(version, "accepted");
                         }
+                        // After the answer: the runner is waiting for it, and
+                        // ends the turn whether or not a summary starts.
+                        if let Some(request) = session
+                            .as_mut()
+                            .and_then(|session| session.refusal_summary(settings))
+                        {
+                            start_summary(&inner, own.clone(), request, &held_key);
+                        }
                     }
                     Job::Tool {
                         route,

@@ -30,7 +30,7 @@ impl Session {
         !self.summarizing
             && !self.has_pending_publication()
             && !self.summaries_wait_for_account()
-            && self.plan_automatic_summary(settings, true).is_some()
+            && self.plan_automatic_summary(settings, true, false).is_some()
     }
 
     pub(crate) fn stretch_plan(&self, settings: &Settings) -> Plan {

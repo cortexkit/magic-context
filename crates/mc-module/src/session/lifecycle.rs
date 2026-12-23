@@ -116,6 +116,9 @@ impl Session {
             next_covered: Vec::new(),
             refused_once: BTreeSet::new(),
             transcript_retry: None,
+            open_refusal: None,
+            refusal_unjudged: false,
+            refusal_summary_due: false,
             summarizing: false,
             following_restart: None,
             stretch_check_pending: false,
@@ -929,6 +932,7 @@ impl Session {
         self.statement_seq = request.statement_seq;
         self.statement_epoch = request.statement_epoch.clone();
         self.statement_late = false;
+        self.forget_refusal();
         // Setup is the runner's statement afresh: a floor a refusal showed
         // it contradicting is taken again if this Setup names it.
         self.disproved_floor = None;

@@ -1,0 +1,388 @@
+//! A chat whose request does not fit, from the refusal to the message that
+//! goes through again.
+//!
+//! The chats here hold 40k of older conversation, measured by the last
+//! reading, in a window of 99k usable tokens. A message or tool results of
+//! 70k then make a request of 110k, which the provider refuses. No reading
+//! ever shows that size.
+
+use super::*;
+use cortexkit_role_compaction::tokens::PartTokens;
+
+const USABLE: u64 = 99_000;
+const REFUSED: u64 = 110_000;
+const READING: u64 = 40_000;
+
+fn said(ordinal: u64, role: Role, tokens: u64) -> Entry {
+    let mut entry = text(ordinal, &format!("m{ordinal}"));
+    entry.role = role;
+    entry.parts[0].tokens = Some(PartTokens::count(tokens));
+    entry
+}
+
+fn result(ordinal: u64, tokens: u64) -> Entry {
+    let mut part = output_part("p", ordinal);
+    part.tokens = Some(PartTokens::tool(0, tokens));
+    Entry::new(
+        ordinal,
+        format!("m{ordinal}"),
+        Role::Assistant,
+        ordinal,
+        vec![part],
+    )
+}
+
+/// Eight messages of 5k, then `newest`.
+fn chat(preset: &str, newest: Vec<Entry>) -> (Session, Client, Settings) {
+    let (mut session, client, _, _, settings) = fixture();
+    session.preset = crate::catalog::Preset::parse(preset).unwrap();
+    session.features = crate::preset::features(preset).unwrap();
+    session.conditions.last_prompt_tokens = Some(READING);
+    let mut entries: Vec<_> = (1..=8)
+        .map(|n| {
+            let role = if n % 2 == 1 {
+                Role::User
+            } else {
+                Role::Assistant
+            };
+            said(n, role, 5_000)
+        })
+        .collect();
+    entries.extend(newest);
+    *client.entries.lock().unwrap() = entries.clone();
+    session.index.extend_counted(entries, Some("family"));
+    session.index_ready = true;
+    (session, client, settings)
+}
+
+/// Give a head chat the view it starts with, so a ride adds no history head
+/// of its own and the sizes below are exact.
+fn with_head(session: &mut Session, settings: &Settings) {
+    session.fold_due = true;
+    let view = session.build(settings, None, true, None).0.unwrap();
+    session.accept(view.clone());
+    session.settle_unconfirmed(Some(&view.applied()), &[]);
+}
+
+fn long_message() -> Vec<Entry> {
+    vec![said(9, Role::User, 70_000)]
+}
+
+fn over_limit(session: &Session, stated: Option<u64>) -> RideRequest {
+    let mut ride = RideRequest::new(
+        vec![RideCause::OverLimit],
+        1_000,
+        session.conditions.clone(),
+    );
+    ride.request_tokens = stated;
+    ride.applied_view = session.latest.as_ref().map(View::applied);
+    ride
+}
+
+/// The ride's view and whether the refusal starts a summary.
+fn refuse(
+    session: &mut Session,
+    settings: &Settings,
+    stated: Option<u64>,
+) -> (Option<View>, Option<run::Request>) {
+    let ride = over_limit(session, stated);
+    let view = session.ride(settings, &ride);
+    (view, session.refusal_summary(settings))
+}
+
+fn summary_of(session: &Session, from: u64, until: u64) -> run::Summarized {
+    let compartment = serde_json::from_value(serde_json::json!({
+        "sequence": session.summaries.len(), "start_message": from, "end_message": until - 1,
+        "start_message_id": format!("m{from}"), "end_message_id": format!("m{}", until - 1),
+        "title": "Earlier work", "content": "The earlier work.", "p1": "Earlier work."
+    }))
+    .unwrap();
+    run::Summarized {
+        telemetry: None,
+        validated: crate::summary::validate::ValidatedChunk {
+            compartments: vec![compartment],
+            ..Default::default()
+        },
+        source: run::PublicationSource::new(from, until, session.index.entries()),
+        publication: None,
+        continuation: None,
+    }
+}
+
+async fn finish(
+    session: &mut Session,
+    client: &Client,
+    settings: &Settings,
+    run: &run::Request,
+) -> Option<View> {
+    let summary = summary_of(session, run.from, run.until);
+    let before = client.offered.lock().unwrap().len();
+    session
+        .summary_finished(client, settings, Ok(Some(summary)), 100)
+        .await;
+    let offered = client.offered.lock().unwrap();
+    offered.get(before).cloned()
+}
+
+fn drops(view: Option<&View>) -> usize {
+    view.into_iter()
+        .flat_map(|view| &view.edits)
+        .filter(|edit| matches!(edit.op, EditOp::Drop { .. } | EditOp::Replace { .. }))
+        .count()
+}
+
+#[test]
+fn refused_request_that_no_drop_makes_fit_starts_a_summary() {
+    // Stated by the provider, estimated from the window, and counted by the
+    // module itself: the message alone can't make the last one larger than
+    // the window, so there the older messages are larger.
+    let mut own = long_message();
+    own.push(said(10, Role::User, 5_000));
+    for (newest, stated) in [
+        (long_message(), Some(REFUSED)),
+        (vec![said(9, Role::User, 20_000)], None),
+        (own, None),
+    ] {
+        let (mut session, _, settings) = chat("head", newest);
+        let (view, run) = refuse(&mut session, &settings, stated);
+        assert_eq!(drops(view.as_ref()), 0, "{stated:?}");
+        let run = run.expect("a hopeless refusal starts a summary");
+        assert_eq!(run.from, 1);
+        assert!(run.emergency);
+        assert_eq!(run.trigger, Some("force"));
+        // The refusal is no reading: nothing else sees more than 40%.
+        assert_eq!(session.pressure().last_prompt_tokens, Some(READING));
+        assert!(!pass::in_force_band(&session.pressure(), &settings));
+        assert!(!session.emergency_latched);
+        assert!(
+            session.refusal_summary(&settings).is_none(),
+            "asked only once per refusal"
+        );
+    }
+}
+
+#[test]
+fn refused_request_at_exactly_the_usable_window_does_not_fit() {
+    for (stated, starts) in [(USABLE, true), (USABLE - 1, false)] {
+        let (mut session, _, settings) = chat("head", long_message());
+        with_head(&mut session, &settings);
+        let (_, run) = refuse(&mut session, &settings, Some(stated));
+        assert_eq!(run.is_some(), starts, "{stated}");
+    }
+}
+
+#[test]
+fn refused_request_whose_view_makes_it_fit_starts_no_summary() {
+    let results = || (9..=12).map(|n| result(n, 15_000)).collect::<Vec<_>>();
+    let (mut session, _, settings) = chat("head", results());
+    let (view, run) = refuse(&mut session, &settings, Some(REFUSED));
+    assert!(drops(view.as_ref()) > 0);
+    assert!(run.is_none(), "the drop already made room");
+    assert!(!session.refused_request_over());
+
+    // Protected results stay in the request, so the same chat needs a
+    // summary when all of them are protected.
+    let (mut session, _, mut settings) = chat("head", results());
+    settings.protected_tools = [("read".to_owned(), 20)].into();
+    let (view, run) = refuse(&mut session, &settings, Some(REFUSED));
+    assert_eq!(drops(view.as_ref()), 0);
+    assert!(run.is_some());
+}
+
+#[test]
+fn refused_request_drops_the_same_in_every_preset_and_only_a_head_summarizes() {
+    // 20k of results can go from a request of 140k, which still leaves it
+    // over the window. The results go in every preset all the same.
+    let newest = || {
+        let mut entries: Vec<_> = (9..=12).map(|n| result(n, 5_000)).collect();
+        entries.push(said(13, Role::User, 80_000));
+        entries
+    };
+    for (preset, starts) in [
+        ("head", true),
+        ("session", false),
+        ("worker", false),
+        ("reader", false),
+    ] {
+        let (mut session, _, settings) = chat(preset, newest());
+        let logs = crate::test_log::capture();
+        let (view, run) = refuse(&mut session, &settings, Some(140_000));
+        assert_eq!(drops(view.as_ref()), 4, "{preset}");
+        assert_eq!(run.is_some(), starts, "{preset}");
+        // A preset without summaries doesn't claim to look for one.
+        assert_eq!(
+            logs.text().contains("checking whether a summary can start"),
+            starts,
+            "{preset}"
+        );
+    }
+}
+
+#[test]
+fn refused_request_starts_no_second_summary_and_says_why_when_none_can_start() {
+    let (mut session, _, settings) = chat("head", long_message());
+    session.summarizing = true;
+    assert!(refuse(&mut session, &settings, Some(REFUSED)).1.is_none());
+
+    // Everything is summarized but the message the request ends on.
+    let (mut session, _, settings) = chat("head", Vec::new());
+    session.index = Index::default();
+    session
+        .index
+        .extend_counted([said(1, Role::User, 100_000)], Some("family"));
+    let logs = crate::test_log::capture();
+    assert!(refuse(&mut session, &settings, Some(REFUSED)).1.is_none());
+    assert_eq!(
+        logs.text()
+            .matches("ck-mc: session: no summary started")
+            .count(),
+        1,
+        "{}",
+        logs.text()
+    );
+}
+
+#[test]
+fn refused_request_on_a_late_ride_counts_only_under_the_newest_view() {
+    for (named, starts) in [(true, true), (false, false)] {
+        let (mut session, _, settings) = chat("head", long_message());
+        let view = session.seal_unchecked(Vec::new());
+        session.accept(view.clone());
+        session.statement_epoch = Some("epoch".into());
+        session.statement_seq = Some(5);
+        let mut ride = over_limit(&session, Some(REFUSED));
+        ride.conditions.statement_epoch = Some("epoch".into());
+        ride.conditions.statement_seq = Some(4);
+        ride.applied_view = named.then(|| view.applied());
+        session.ride(&settings, &ride);
+        assert_eq!(session.open_refusal.is_some(), starts);
+        assert_eq!(session.refusal_summary(&settings).is_some(), starts);
+    }
+}
+
+#[tokio::test]
+async fn refused_request_is_forgotten_on_a_revert_and_on_setup() {
+    let (mut session, client, settings) = chat("head", long_message());
+    refuse(&mut session, &settings, Some(REFUSED));
+    session.summarizing = false;
+    client.entries.lock().unwrap().pop();
+    let newest = client.entries.lock().unwrap().last().map(cursor);
+    let mut request = notice(&session, 1, newest);
+    request.events = vec![Event::TranscriptChanged { from_ordinal: 9 }];
+    session.notice(&client, &settings, request).await;
+    assert!(session.open_refusal.is_none());
+
+    let (mut session, client, settings) = chat("head", long_message());
+    refuse(&mut session, &settings, Some(REFUSED));
+    let (_, _, route, mut setup, _) = fixture();
+    setup.newest = client.entries.lock().unwrap().last().map(cursor);
+    let features = session.features;
+    session
+        .setup(&client, &settings, &route, &setup, features)
+        .await;
+    assert!(session.open_refusal.is_none());
+}
+
+/// A refusal that a drop answered is still open, but nothing waits for a
+/// summary then: one that ends keeps to the ordinary threshold.
+#[tokio::test]
+async fn refused_request_that_fits_after_its_view_leaves_a_summary_waiting() {
+    let results = (9..=12).map(|n| result(n, 15_000)).collect();
+    let (mut session, client, settings) = chat("head", results);
+    let running = session.begin_summary(&settings, 1, 7, false, false);
+    refuse(&mut session, &settings, Some(REFUSED));
+    assert!(session.open_refusal.is_some());
+    let view = finish(&mut session, &client, &settings, &running).await;
+    assert!(view.is_none(), "{view:?}");
+}
+
+/// Only an over-limit ride asks: a later ride about the cache says nothing
+/// about the size, even while the refusal is open.
+#[test]
+fn refused_request_is_judged_only_on_an_over_limit_ride() {
+    let (mut session, _, settings) = chat("head", long_message());
+    session.summarizing = true;
+    refuse(&mut session, &settings, Some(REFUSED));
+    session.summarizing = false;
+    let mut ride = over_limit(&session, None);
+    ride.causes = vec![RideCause::CacheExpired];
+    session.ride(&settings, &ride);
+    assert!(session.open_refusal.is_some());
+    assert!(session.refusal_summary(&settings).is_none());
+}
+
+/// After a restart ck-mc may not know the view the runner applies, so it
+/// can't tell what the refused request held.
+#[test]
+fn refused_request_under_an_unknown_view_is_not_judged() {
+    let (mut session, _, settings) = chat("head", long_message());
+    session.latest_unknown = true;
+    let (view, run) = refuse(&mut session, &settings, Some(REFUSED));
+    assert!(view.is_none() && run.is_none());
+    assert!(session.open_refusal.is_none());
+}
+
+/// Reasoning an earlier view failed on stays in the request, although the
+/// summary decision counts it as about to go, which would bring 95% down to
+/// 43%. The ride has shown what can go, so the refused chat gets its summary.
+#[test]
+fn refused_request_does_not_wait_for_drops_that_cannot_land() {
+    let (mut session, _, mut settings) = chat("head", Vec::new());
+    settings.keep_reasoning_tokens = 1;
+    let mut entries: Vec<_> = (9..=12)
+        .map(|n| {
+            let mut entry = said(n, Role::Assistant, 0);
+            let mut thought: Part = serde_json::from_value(serde_json::json!({
+                "id":"p", "kind":"reasoning", "text":"thinking", "text_bytes":120_000, "digest":""
+            }))
+            .unwrap();
+            thought.tag = None;
+            entry.parts = vec![thought];
+            entry
+        })
+        .collect();
+    entries.push(said(13, Role::User, 5_000));
+    entries.push(said(14, Role::Assistant, 10));
+    session.index.extend_counted(entries, Some("family"));
+    session
+        .failed_parts
+        .extend((9..=12).map(|n| (format!("m{n}"), "p".to_owned())));
+    assert!(session
+        .usage_after_drops(&settings, 95.0)
+        .is_some_and(|usage| usage < 48.0));
+    assert!(refuse(&mut session, &settings, Some(REFUSED)).1.is_some());
+}
+
+#[tokio::test]
+async fn refused_request_is_forgotten_when_the_transcript_it_was_counted_on_goes() {
+    let refused = || {
+        let (mut session, client, settings) = chat("head", long_message());
+        refuse(&mut session, &settings, Some(REFUSED));
+        session.summarizing = false;
+        assert!(session.open_refusal.is_some());
+        (session, client, settings)
+    };
+    // The runner serves another message at a held place, with no event.
+    let (mut session, client, settings) = refused();
+    let changed = said(9, Role::User, 70_000);
+    let mut changed = Entry::new(9, "other", Role::User, 9, changed.parts);
+    changed.parts[0].id = "q".into();
+    client.entries.lock().unwrap()[8] = changed.clone();
+    let mut request = notice(&session, 1, Some(cursor(&changed)));
+    request.entries = vec![changed];
+    session.notice(&client, &settings, request).await;
+    assert!(session.open_refusal.is_none());
+
+    // An event ck-mc doesn't know: what it changed is unknown too.
+    let (mut session, client, settings) = refused();
+    let newest = client.entries.lock().unwrap().last().map(cursor);
+    let mut request = notice(&session, 1, newest);
+    request.events =
+        vec![serde_json::from_value(serde_json::json!({"event":"later_event"})).unwrap()];
+    session.notice(&client, &settings, request).await;
+    assert!(session.open_refusal.is_none());
+
+    let (mut session, _, _) = refused();
+    session.invalidate_transcript_from(9);
+    assert!(session.open_refusal.is_none());
+}

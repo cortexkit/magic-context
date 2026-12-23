@@ -32,12 +32,29 @@ pub(super) enum RefusalBasis {
     },
 }
 
+impl RefusalBasis {
+    pub(super) fn tokens(self) -> u64 {
+        match self {
+            Self::Total(tokens) => tokens,
+            Self::Own { count, .. } => count.prompt_tokens,
+        }
+    }
+}
+
 impl Session {
+    /// The view that answers a ride, if any. When the ride's request does not
+    /// fit even then, a summary is asked for ([`Session::refusal_summary`]).
+    pub fn ride(&mut self, settings: &Settings, ride: &RideRequest) -> Option<View> {
+        let view = self.ride_view(settings, ride);
+        self.settle_refusal();
+        view
+    }
+
     /// A changed prefix or a request that does not fit lets the pass rebuild.
     /// A media-limit ride lets answered media in the protected tail go, but
     /// does not count as a context-window overflow. Cache-state and soft
     /// window-budget signals land only what a notice would.
-    pub fn ride(&mut self, settings: &Settings, ride: &RideRequest) -> Option<View> {
+    fn ride_view(&mut self, settings: &Settings, ride: &RideRequest) -> Option<View> {
         // No view is built on summaries a resume could not read again.
         if !self.summaries_ready() {
             return None;
@@ -78,10 +95,9 @@ impl Session {
             Standing::Current => self.judge_reading(previous, judged.as_ref()),
             Standing::Older { .. } => self.judge_held_reading(was_stale, judged.as_ref()),
         }
-        let over_limit = ride.has(RideCause::OverLimit).then(|| {
-            ride.request_tokens
-                .map_or_else(|| self.estimate_refused_request(), RefusalBasis::Total)
-        });
+        let over_limit = ride
+            .has(RideCause::OverLimit)
+            .then(|| self.judge_refusal(ride, standing));
         let media_ride = ride.has(RideCause::MediaOverLimit).then(|| match standing {
             Standing::Current => ride.media_over.as_deref().unwrap_or_default(),
             Standing::Older { .. } => &[],
@@ -150,7 +166,7 @@ impl Session {
     /// The size to work from when a provider refused a request for its size
     /// and stated no count: the largest of the usable window, the last
     /// provider reading and the module's own count of what it served.
-    fn estimate_refused_request(&self) -> RefusalBasis {
+    pub(super) fn estimate_refused_request(&self) -> RefusalBasis {
         // A refusal says the request exceeded the window, not by how much.
         // Tool output added since the last reading can put the real request
         // far above the window, and a drop sized from the window alone then
@@ -187,7 +203,7 @@ impl Session {
     /// edits still serve, the history head they insert, and the system and
     /// tool-definition counts the runner reported (`surface_tokens`). The
     /// head and those surfaces are the fixed part.
-    fn size_served_request<'a>(
+    pub(super) fn size_served_request<'a>(
         &self,
         ops: impl IntoIterator<Item = &'a EditOp>,
         surface_tokens: u64,

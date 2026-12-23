@@ -397,6 +397,8 @@ fn the_probe_leaves_the_no_progress_wait_unchanged() {
         .mid
         .clone();
     same.no_progress = Some((newest.clone(), false));
-    assert!(same.plan_automatic_summary(&settings, true).is_some());
+    assert!(same
+        .plan_automatic_summary(&settings, true, false)
+        .is_some());
     assert_eq!(same.no_progress, Some((newest, false)));
 }

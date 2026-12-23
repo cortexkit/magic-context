@@ -27,6 +27,9 @@ mod emergency_credit_review_tests;
 #[path = "emergency_reading_tests.rs"]
 mod emergency_reading_tests;
 
+#[path = "refused_request_tests.rs"]
+mod refused_request_tests;
+
 #[path = "ride_cause_tests.rs"]
 mod ride_cause_tests;
 

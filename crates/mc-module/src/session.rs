@@ -265,6 +265,15 @@ pub struct Session {
     /// Immutable between accepted views: saved-state comparisons and snapshots
     /// share it instead of copying the full history on every quiet notice.
     baseline: Option<Arc<Baseline>>,
+    /// The last request that did not fit, while no later one is known to have
+    /// gone through ([`refusal`]). Not saved.
+    open_refusal: Option<refusal::OpenRefusal>,
+    /// The ride being answered brought a refusal whose outcome is still to be
+    /// judged.
+    refusal_unjudged: bool,
+    /// The last over-limit ride left a request that does not fit, and the
+    /// worker has not yet asked for its summary.
+    refusal_summary_due: bool,
     /// A summarizer run is in progress.
     summarizing: bool,
     /// The run in progress sends nothing: it follows a first turn an earlier
@@ -1434,6 +1443,7 @@ mod pressure;
 mod publish;
 mod reads;
 mod recent;
+mod refusal;
 mod reminders;
 pub use reminders::ReminderRecords;
 pub(crate) mod render_failed;

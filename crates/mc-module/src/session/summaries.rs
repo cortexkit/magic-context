@@ -561,6 +561,7 @@ impl Session {
     }
 
     pub(super) fn invalidate_transcript_from(&mut self, ordinal: u64) {
+        self.forget_refusal();
         self.forget_summaries_from(ordinal);
         self.index.truncate(ordinal);
         self.app_projection.revert(ordinal);

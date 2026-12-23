@@ -181,6 +181,7 @@ impl Session {
         for event in &notice.events {
             match event {
                 Event::TranscriptChanged { from_ordinal } => {
+                    self.forget_refusal();
                     self.search_dirty_from = Some(
                         self.search_dirty_from
                             .map_or(*from_ordinal, |old| old.min(*from_ordinal)),
@@ -251,6 +252,7 @@ impl Session {
                     );
                     self.index = Index::starting_at(self.cut.unwrap_or(1));
                     replace_from = None;
+                    self.forget_refusal();
                 }
             }
         }
@@ -292,6 +294,7 @@ impl Session {
             .index
             .extend_counted(notice.entries, notice.token_family.as_deref());
         if extended == Extend::Diverged {
+            self.forget_refusal();
             self.app_projection.revert(self.index.base());
         }
         if extended == Extend::Diverged || !self.index_ready {

@@ -284,6 +284,11 @@ impl Index {
         (self.app_identity, self.summary_changed.take())
     }
 
+    /// The token family the held counts were made in.
+    pub(crate) fn token_family(&self) -> Option<&str> {
+        self.family.as_deref()
+    }
+
     /// The ordinal of the held entry `mid`, if the index holds it.
     pub fn ordinal_of(&self, mid: &str) -> Option<u64> {
         self.positions.get(mid).copied()
