@@ -3,7 +3,7 @@ import { getHarness } from "../../shared/harness";
 import { type Database, prepareCachedStatement, type Statement } from "../../shared/sqlite";
 import { deleteChunkEmbedBackoffForSession } from "./compartment-chunk-embedding";
 import { deleteUnmappedMessageFtsRows } from "./message-fts-rowid-map";
-import { messageIndexUndoneKey } from "./message-index";
+import { messageIndexSkipKeyRange, messageIndexUndoneKey } from "./message-index";
 import { piIdentityFoldGuardKey } from "./pi-identity-fold-guards";
 import { deletePiRichTextRowsSettledAt } from "./pi-rich-text-settled-at";
 import { removePiServedArrayFiles } from "./pi-served-array-files";
@@ -223,6 +223,12 @@ export function deleteSessionScopedRows(
         "DELETE FROM schema_migrations_meta WHERE key = ?",
     );
     for (const id of deletableSessionIds) deleteUndoneMark.run(messageIndexUndoneKey(id));
+    // Messages too large for the index have a key instead of a search row.
+    const deleteIndexSkips = cleanupStatement(
+        db,
+        "DELETE FROM schema_migrations_meta WHERE key > ? AND key < ?",
+    );
+    for (const id of deletableSessionIds) deleteIndexSkips.run(...messageIndexSkipKeyRange(id));
     if (!options.preserveTagRevisionTombstones) {
         const retireOwner = cleanupStatement(
             db,
