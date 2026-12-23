@@ -851,7 +851,7 @@ async fn each_unavailable_cause_is_logged_once_and_search_uses_words() {
     minute().await;
     search().await;
     search().await;
-    let download = "the Synapse module has not downloaded the model, so search uses words only. Download the model with `ck-synapse-opctl models download` module=synapse model=qwen3-embedding-0.6b";
+    let download = "the Synapse module has not downloaded the model, so search uses words only. Download the model with `ck synapse models download` module=synapse model=qwen3-embedding-0.6b";
     assert_eq!(output.count(download), 1, "{}", output.text());
 
     // No lane admitted.
@@ -860,7 +860,7 @@ async fn each_unavailable_cause_is_logged_once_and_search_uses_words() {
         minute().await;
         search().await;
     }
-    let no_lane = "the Synapse module lists no lane for the model that admits requests, so search uses words only. Download the model with `ck-synapse-opctl models download`, or set an HTTP endpoint in `embedding` (provider \"openai-compatible\") module=synapse model=qwen3-embedding-0.6b";
+    let no_lane = "the Synapse module lists no lane for the model that admits requests, so search uses words only. Download the model with `ck synapse models download`, or set an HTTP endpoint in `embedding` (provider \"openai-compatible\") module=synapse model=qwen3-embedding-0.6b";
     assert_eq!(output.count(no_lane), 1, "{}", output.text());
     // Each cause once, and no line on any single search.
     assert_eq!(

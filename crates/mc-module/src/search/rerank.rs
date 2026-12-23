@@ -955,13 +955,13 @@ fn log_no_lane(module: &str, model: &str, cause: &DiagnosticCause) {
         DiagnosticCause::NotInstalled => tracing::info!(
             %module,
             %model,
-            "ck-mc: reranker is off: the Synapse module has not downloaded the model, so search keeps its ordinary ranking. Download the model with `ck-synapse-opctl models download`"
+            "ck-mc: reranker is off: the Synapse module has not downloaded the model, so search keeps its ordinary ranking. Download the model with `ck synapse models download`"
         ),
         DiagnosticCause::General(state) => tracing::info!(
             %module,
             %model,
             self_check = state.as_deref(),
-            "ck-mc: reranker is off: the Synapse module lists no lane for the model that admits requests, so search keeps its ordinary ranking. Download the model with `ck-synapse-opctl models download`, or set an HTTP endpoint in `rerank_backend` (provider \"remote\")"
+            "ck-mc: reranker is off: the Synapse module lists no lane for the model that admits requests, so search keeps its ordinary ranking. Download the model with `ck synapse models download`, or set an HTTP endpoint in `rerank_backend` (provider \"remote\")"
         ),
     }
 }
