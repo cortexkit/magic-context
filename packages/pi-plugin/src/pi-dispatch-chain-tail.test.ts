@@ -244,3 +244,23 @@ test("chain tail encoding: an interrupted assistant with request controls is kep
 		piEncodeChainTail([interrupted], assistant, [], model, "19.4.3"),
 	).toBeUndefined();
 });
+
+test("a quote of interrupted thinking is left out for a model that may not read it", () => {
+	const quote = {
+		role: "custom",
+		customType: "interrupted-thinking",
+		content: "You were saying this",
+	};
+	const rows = (family: string) =>
+		piEncodeChainTail(
+			[quote, { role: "user", content: "next" }],
+			{ role: "assistant", content: [] },
+			[],
+			{ ...model, identity: { class: family } },
+			"19.8.10",
+		);
+	expect(JSON.stringify(rows("anthropic"))).not.toContain("You were saying");
+	expect(rows("anthropic")).toHaveLength(1);
+	expect(JSON.stringify(rows("gpt"))).toContain("You were saying");
+	expect(rows("gpt")).toHaveLength(2);
+});
