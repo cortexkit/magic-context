@@ -214,6 +214,10 @@ describe("OpenCode 2: a request at the window whose fixed part is above the ceil
         test.each([
             ["primary session: drops all old tool output", false, 1207, "Continue.", 2],
             ["subagent: drops all old tool output", true, 1209, "Continue.", 2],
+            // The count of this request already holds the next message. Counted a second
+            // time, its 20,000 tokens would not fit.
+            ["primary session: counts a long message once", false, 1216, " the".repeat(20_000), 2],
+            ["subagent: counts a long message once", true, 1217, " the".repeat(20_000), 2],
             [
                 "subagent: drops nothing when it would still not fit",
                 true,

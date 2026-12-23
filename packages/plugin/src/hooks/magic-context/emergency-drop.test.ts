@@ -1032,6 +1032,50 @@ describe("planEmergencyDrop — a request at the window whose fixed part is abov
             // Without a known window nothing can be called too large.
             expect(small(true, 34_768, 0).tagNumbers).toEqual([2, 1]);
         });
+
+        it("a chat still gets its reading's drop when the refused size finds another reason not to", () => {
+            // The refused size reads low: it calls for fewer tokens than a drop is
+            // worth. That is no proof that dropping would not help.
+            const input = {
+                ...base,
+                currentTotalInputTokens: 5_000 + 8_078 * 2 + 40,
+                usagePercentage: 95,
+                wall: { usableWindowTokens: USABLE, provenBy: null, primary: true },
+            };
+            const refusedOnly = planEmergencyDrop({
+                ...input,
+                currentTotalInputTokens: 0,
+                refusedInputTokens: 9_000,
+            });
+            expect(refusedOnly.shouldDrop).toBe(false);
+            expect(refusedOnly.reason).toContain("reclaim<=min");
+            expect(planEmergencyDrop({ ...input, refusedInputTokens: 9_000 }).tagNumbers).toEqual([
+                2, 1,
+            ]);
+        });
+
+        // Both hosts pass the planner active tool tags only, so this guards the
+        // planner itself: only such a tag is room a drop can win.
+        it.each([
+            ["a tool output dropped earlier", { status: "dropped" }],
+            ["message text", { type: "message" }],
+        ] as const)("%s is no room to win", (_, kind) => {
+            const tags = [...tools, { ...output(5, "bash", 10_000), ...kind }];
+            const wall = { usableWindowTokens: USABLE, provenBy: null, primary: true };
+            // The fixed part above the ceiling, and below it with a long message.
+            for (const input of [
+                { ...base, refusedInputTokens: USABLE - 40 + 8_078 * 2 + 40 },
+                {
+                    ...base,
+                    refusedInputTokens: 5_000 + 8_078 * 2 + 40,
+                    floorTags: [...tools, message(34_768)],
+                },
+            ]) {
+                const plan = planEmergencyDrop({ ...input, tags, wall });
+                expect(plan).toMatchObject({ shouldDrop: false, tagNumbers: [] });
+                expect(plan.reason).toContain("dropping all 2 tags would not make it fit");
+            }
+        });
     });
 
     const only = (tokens: number, input: Parameters<typeof planEmergencyDrop>[0]) => {
