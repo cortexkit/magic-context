@@ -14,9 +14,11 @@ import { ompVersionBefore } from "./pi-harness-kind";
  * A folded message has no row, so the row count no longer shows that one is
  * missing. Its text is therefore read inside the result's text, with the reader
  * made for Kiro, whose requests join messages into one string as well: every
- * prepared text must be there, unchanged and in order; what Oh My Pi writes
- * itself is recognised by its frame; a hidden secret may stand for a piece of a
- * text. The result's own text is not judged, as in any other request.
+ * prepared text must be there, unchanged and in order. Two things are allowed:
+ * text that Oh My Pi writes itself, such as a file's contents, is recognised by
+ * its opening and closing tag only, and a placeholder that Oh My Pi puts in for
+ * a password or key may stand where the prepared text has the real value. The
+ * result's own text is not judged, as in any other request.
  */
 
 function object(value: unknown): Record<string, unknown> | undefined {
@@ -121,8 +123,9 @@ export function piFoldedTextDiffers(
 				HOST_ROWS,
 			);
 		} catch {
-			// A block kind newer than this plugin. As a row of its own the message
-			// would be accepted unread, so it is here too.
+			// The message has a block of a kind this plugin does not know. In a row
+			// of its own its text would not be compared, so it is not compared here
+			// either.
 			return false;
 		}
 	}
