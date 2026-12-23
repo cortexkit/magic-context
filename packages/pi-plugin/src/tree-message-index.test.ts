@@ -1,5 +1,9 @@
 import { afterEach, beforeEach, expect, it, jest } from "bun:test";
-import { indexMessagesAfterOrdinal } from "@magic-context/core/features/magic-context/message-index";
+import {
+	getDirtyIndexFloor,
+	indexMessagesAfterOrdinal,
+	indexSingleMessage,
+} from "@magic-context/core/features/magic-context/message-index";
 import {
 	__resetMessageIndexAsyncForTests,
 	getMessageIndexQueueHeapStats,
@@ -236,6 +240,84 @@ it("a search begun on the old branch cannot return its delayed worker result", a
 		release.resolve();
 		expect(await pending).toEqual([]);
 	} finally {
+		db.close();
+	}
+});
+
+it.each([
+	["another text", "replacement words"],
+	["no text", ""],
+])("a repair removes the old text of every edited Pi entry: %s", async (_, text) => {
+	const { db } = fixture();
+	try {
+		const id = "ses-pi-edits";
+		// The first three ordinals belong to entries the branch no longer reaches.
+		const unreachable = 3;
+		const read = (edited: number[]) => {
+			const numbers = Array.from({ length: 150 }, (_, i) => i + 1);
+			const entries = fakeContext(
+				id,
+				process.cwd(),
+				numbers.map((n) => `entry-${n}`),
+				numbers.map((n) =>
+					userMessage(edited.includes(n) ? text : `secretword${n} words`, n),
+				),
+			).sessionManager.getBranch();
+			return {
+				whole: convertEntriesToRawMessages(entries),
+				cut: convertEntriesToRawMessages(
+					entries.slice(unreachable),
+					unreachable,
+				),
+			};
+		};
+		const before = read([]).whole;
+		indexMessagesAfterOrdinal(db, id, before, 0);
+		const { whole, cut } = read([5, 140]);
+		const exec = db.exec.bind(db);
+		for (const ordinal of [140, 5]) {
+			db.exec = ((sql: string) => {
+				if (sql === "BEGIN IMMEDIATE") throw new Error("database is locked");
+				return exec(sql);
+			}) as typeof db.exec;
+			const edited = whole[ordinal - 1];
+			if (!edited) throw new Error("Missing edited fixture message");
+			expect(() => indexSingleMessage(db, id, edited)).toThrow("locked");
+			db.exec = exec;
+		}
+		expect(getDirtyIndexFloor(db, id)).toBe(5);
+
+		scheduleReconciliation(db, id, () => cut);
+		for (let page = 0; page < 3; page++) await dispatchIndexTimers(0);
+		expect(isSessionReconciled(id)).toBe(true);
+		const texts = new Map(
+			(
+				db
+					.prepare(
+						"SELECT message_id AS id, content FROM message_history_fts WHERE session_id = ?",
+					)
+					.all(id) as Array<{ id: string; content: string }>
+			).map((row) => [row.id, row.content]),
+		);
+		expect(texts.get("entry-5")).toBe(text || undefined);
+		expect(texts.get("entry-140")).toBe(text || undefined);
+		expect(texts.size).toBe(text ? 150 : 148);
+
+		// A repair that starts below them passes the unreachable slots. They carry no
+		// text to compare with, so the rows of those messages stay searchable.
+		db.prepare(
+			"UPDATE message_history_index SET last_indexed_ordinal = 0 WHERE session_id = ?",
+		).run(id);
+		indexMessagesAfterOrdinal(db, id, cut, 0, 150);
+		expect(
+			db
+				.prepare(
+					"SELECT COUNT(*) AS n FROM message_history_fts WHERE session_id = ? AND message_history_fts MATCH 'secretword1 OR secretword2 OR secretword3'",
+				)
+				.get(id),
+		).toEqual({ n: 3 });
+	} finally {
+		clearContextHandlerSession("ses-pi-edits");
 		db.close();
 	}
 });

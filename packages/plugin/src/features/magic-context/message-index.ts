@@ -37,7 +37,8 @@ const upsertDirtyFloorStatements = new WeakMap<Database, PreparedStatement>();
 const deleteFtsStatements = new WeakMap<Database, PreparedStatement>();
 const deleteFtsRangeStatements = new WeakMap<Database, PreparedStatement>();
 const deleteIndexStatements = new WeakMap<Database, PreparedStatement>();
-const countIndexedMessageStatements = new WeakMap<Database, PreparedStatement>();
+const storedTextStatements = new WeakMap<Database, PreparedStatement>();
+const storedBytesStatements = new WeakMap<Database, PreparedStatement>();
 const getMessageSourceStatements = new WeakMap<Database, PreparedStatement>();
 const upsertMessageSourceStatements = new WeakMap<Database, PreparedStatement>();
 const deleteMessageSourceStatements = new WeakMap<Database, PreparedStatement>();
@@ -185,18 +186,32 @@ function getDeleteIndexStatement(db: Database): PreparedStatement {
     return stmt;
 }
 
-function getCountIndexedMessageStatement(db: Database): PreparedStatement {
-    let stmt = countIndexedMessageStatements.get(db);
+function getStoredTextStatement(db: Database): PreparedStatement {
+    let stmt = storedTextStatements.get(db);
     if (!stmt) {
         stmt = db.prepare(
-            `SELECT COUNT(*) AS count
-             FROM message_history_source AS source
-             JOIN message_fts_rowid_map AS map
-               ON map.session_id = source.session_id
-              AND map.message_ordinal = source.message_ordinal
-             WHERE source.session_id = ? AND source.message_id = ?`,
+            `SELECT 1 AS found FROM message_history_fts
+             WHERE rowid = (
+                 SELECT fts_rowid FROM message_fts_rowid_map
+                 WHERE session_id = ? AND message_ordinal = ?
+             ) AND message_id = ? AND role = ? AND content = ?`,
         );
-        countIndexedMessageStatements.set(db, stmt);
+        storedTextStatements.set(db, stmt);
+    }
+    return stmt;
+}
+
+function getStoredBytesStatement(db: Database): PreparedStatement {
+    let stmt = storedBytesStatements.get(db);
+    if (!stmt) {
+        stmt = db.prepare(
+            `SELECT coalesce(sum(length(CAST(content AS BLOB))),0) AS bytes
+             FROM message_history_fts WHERE rowid IN (
+                 SELECT fts_rowid FROM message_fts_rowid_map
+                 WHERE session_id = ? AND message_ordinal BETWEEN ? AND ?
+             )`,
+        );
+        storedBytesStatements.set(db, stmt);
     }
     return stmt;
 }
@@ -334,15 +349,18 @@ function insertMessageFtsRow(
     );
 }
 
-interface CountRow {
-    count: number;
-}
-
-function normalizeSourceVersion(version: RawMessage["version"]): string {
+export function normalizeSourceVersion(version: RawMessage["version"]): string {
     if (typeof version === "number") return `number:${version}`;
     if (typeof version === "string") return `string:${version}`;
     return "null";
 }
+
+/**
+ * The form in which live indexing stored a version before it used the same form as
+ * reconciliation. Such rows are still current, so nothing has to rewrite them.
+ */
+const legacySourceVersion = (version: string) =>
+    version === "null" ? "" : version.slice(version.indexOf(":") + 1);
 
 /**
  * Everything the search index keeps from one message. A caller that has to hold
@@ -409,7 +427,8 @@ function isIndexSourceCurrent(
     ) as MessageHistorySourceRow | null;
     return (
         row?.message_ordinal === source.ordinal &&
-        row.source_version === source.sourceVersion &&
+        (row.source_version === source.sourceVersion ||
+            row.source_version === legacySourceVersion(source.sourceVersion)) &&
         row.normalized_content_hash === source.contentHash &&
         row.role === source.role
     );
@@ -497,9 +516,80 @@ export function markMessageIndexDirty(db: Database, sessionId: string, floorOrdi
     );
 }
 
-function isMessageAlreadyIndexed(db: Database, sessionId: string, messageId: string): boolean {
-    const row = getCountIndexedMessageStatement(db).get(sessionId, messageId) as CountRow | null;
-    return (typeof row?.count === "number" ? row.count : 0) > 0;
+const isIndexableRole = (role: string) => role === "user" || role === "assistant";
+
+/**
+ * Whether the FTS row at the source's position already holds exactly its text. It
+ * reads the row itself: the stored content hash describes the last source written
+ * at this position, which older versions recorded without replacing the row.
+ */
+function holdsSourceText(db: Database, sessionId: string, source: MessageIndexSource): boolean {
+    return (
+        source.content.length > 0 &&
+        isIndexableRole(source.role) &&
+        Boolean(
+            getStoredTextStatement(db).get(
+                sessionId,
+                source.ordinal,
+                source.id,
+                source.role,
+                source.content,
+            ),
+        )
+    );
+}
+
+function getStoredBytes(db: Database, sessionId: string, from: number, through: number): number {
+    return (getStoredBytesStatement(db).get(sessionId, from, through) as { bytes: number }).bytes;
+}
+
+/**
+ * A slot without an id stands for a message the host's history no longer reaches.
+ * It says nothing about that message's text, so the row it had stays searchable.
+ */
+const isUnreachableSlot = (source: MessageIndexSource) => source.id === "";
+
+/** Bytes of old text that indexing this source deletes from the FTS table. */
+export function getReplacedTextBytes(
+    db: Database,
+    sessionId: string,
+    source: MessageIndexSource,
+): number {
+    if (isUnreachableSlot(source) || holdsSourceText(db, sessionId, source)) return 0;
+    return getStoredBytes(db, sessionId, source.ordinal, source.ordinal);
+}
+
+/**
+ * Index one message behind the watermark. Its position can still have a row: a
+ * repair moves the watermark back, and the rows above it stay searchable until
+ * they are passed again. Another edit up there may have failed unrecorded, because
+ * only the lowest failed position is stored, so a row with a different text is
+ * replaced here, or deleted when the message has no text to index any more.
+ */
+function indexNextMessage(
+    db: Database,
+    sessionId: string,
+    source: MessageIndexSource,
+    now: number,
+): boolean {
+    const content = writeMessageSource(db, sessionId, source, now);
+    if (isUnreachableSlot(source) || holdsSourceText(db, sessionId, { ...source, content }))
+        return false;
+    if (getStoredBytes(db, sessionId, source.ordinal, source.ordinal) > 0) {
+        getDeleteFtsRangeStatement(db).run(sessionId, source.ordinal, source.ordinal);
+        getDeleteFtsMapRangeStatement(db).run(sessionId, source.ordinal, source.ordinal);
+    }
+    if (content.length === 0 || !isIndexableRole(source.role)) return false;
+    insertMessageFtsRow(
+        db,
+        sessionId,
+        source.ordinal,
+        source.id,
+        source.role,
+        content,
+        source.createdAt,
+    );
+    return true;
 }
 
 function setIndexProgress(
@@ -661,24 +751,7 @@ function indexSingleMessageInTransaction(
         return false;
     }
 
-    const content = writeMessageSource(db, sessionId, source, now);
-    let inserted = false;
-    if (
-        content.length > 0 &&
-        (message.role === "user" || message.role === "assistant") &&
-        !isMessageAlreadyIndexed(db, sessionId, message.id)
-    ) {
-        insertMessageFtsRow(
-            db,
-            sessionId,
-            message.ordinal,
-            message.id,
-            message.role,
-            content,
-            message.createdAt,
-        );
-        inserted = true;
-    }
+    const inserted = indexNextMessage(db, sessionId, source, now);
 
     setIndexProgress(
         db,
@@ -829,15 +902,11 @@ function indexItemsAfterOrdinal<T extends { ordinal: number }>(
 
         // A dirty rewind may delete only rowid-mapped documents. Deferring keeps the
         // existing prefix intact instead of duplicating legacy rows during startup.
+        // The later pages of the rewind replace rows too, so all of them must be mapped.
         if (
             dirtyFloor !== null &&
-            dirtyFloor <= currentWatermark &&
-            !messageFtsOrdinalRangeIsMapped(
-                db,
-                sessionId,
-                dirtyFloor,
-                Math.min(currentWatermark, finalWatermark),
-            )
+            dirtyFloor <= Math.min(currentWatermark, finalWatermark) &&
+            !messageFtsOrdinalRangeIsMapped(db, sessionId, dirtyFloor, currentWatermark)
         ) {
             if (fence) throw new MessageIndexPageTooLarge("legacy-unmapped");
             db.exec("COMMIT");
@@ -848,17 +917,13 @@ function indexItemsAfterOrdinal<T extends { ordinal: number }>(
 
         if (dirtyFloor !== null && dirtyFloor <= finalWatermark) {
             if (fence) {
-                const old = db
-                    .prepare(`SELECT coalesce(sum(length(CAST(content AS BLOB))),0) AS bytes
-                    FROM message_history_fts WHERE rowid IN (SELECT fts_rowid FROM message_fts_rowid_map
-                        WHERE session_id = ? AND message_ordinal BETWEEN ? AND ?)`)
-                    .get(sessionId, dirtyFloor, finalWatermark) as { bytes: number };
+                const old = getStoredBytes(db, sessionId, dirtyFloor, finalWatermark);
                 let incoming = 0;
                 for (const source of sources.values())
                     incoming += Buffer.byteLength(source.content);
-                if (old.bytes + incoming > fence.maxBytes)
+                if (old + incoming > fence.maxBytes)
                     throw new MessageIndexPageTooLarge("dirty-byte-limit");
-                fence.onBytes?.(old.bytes + incoming);
+                fence.onBytes?.(old + incoming);
             }
             // Rebuild only the portion represented by this source snapshot. A
             // stale snapshot must never delete newer live rows beyond its end.
@@ -883,24 +948,7 @@ function indexItemsAfterOrdinal<T extends { ordinal: number }>(
 
             const message = sources.get(ordinal);
             if (!message) continue;
-            const content = writeMessageSource(db, sessionId, message, now);
-            if (
-                content.length === 0 ||
-                (message.role !== "user" && message.role !== "assistant") ||
-                isMessageAlreadyIndexed(db, sessionId, message.id)
-            ) {
-                continue;
-            }
-            insertMessageFtsRow(
-                db,
-                sessionId,
-                message.ordinal,
-                message.id,
-                message.role,
-                content,
-                message.createdAt,
-            );
-            inserted += 1;
+            if (indexNextMessage(db, sessionId, message, now)) inserted += 1;
         }
 
         const missingFloor = coveredWatermark < finalWatermark ? coveredWatermark + 1 : null;

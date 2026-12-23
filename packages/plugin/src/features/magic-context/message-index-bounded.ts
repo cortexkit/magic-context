@@ -14,6 +14,7 @@ import {
     type MessageIndexSource,
     markMessageIndexDirty,
     messageIndexSkipKey,
+    normalizeSourceVersion,
 } from "./message-index";
 
 const IDENTITY_CHUNK_BYTES = 256 * 1024;
@@ -118,10 +119,7 @@ export async function indexMessageInShortChunks(
             ordinal: message.ordinal,
             role: message.role,
             createdAt: message.createdAt,
-            sourceVersion:
-                message.version === null || message.version === undefined
-                    ? ""
-                    : String(message.version),
+            sourceVersion: normalizeSourceVersion(message.version),
             contentHash: hash.digest("hex"),
             content: oversized ? "" : content,
             ...(oversized ? { ftsSkippedBytes: measurements.sourceBytes } : {}),

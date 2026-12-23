@@ -10,6 +10,7 @@ import { V2StoreReader, V2StoreReaderPool } from "../../v2/store-reader";
 import {
     getDirtyIndexFloor,
     getMessageIndexReconciliationStartOrdinal,
+    getReplacedTextBytes,
     indexBoundedMessagePage,
     MESSAGE_INDEX_MAX_FTS_BYTES,
     MessageIndexPageTooLarge,
@@ -126,16 +127,20 @@ export async function reconcileFtsPage(
             }
             const message = rawMessagePage([row.row], end)[0]!;
             const source = toMessageIndexSource(message);
-            const size = Buffer.byteLength(source.content);
+            let size = Buffer.byteLength(source.content);
             if (size > MESSAGE_INDEX_MAX_FTS_BYTES) {
                 source.content = "";
                 source.ftsSkippedBytes = size;
-            } else {
-                if (dirty && bytes + size > MAX_BATCH_BYTES)
-                    return { kind: "fallback", reason: "dirty-byte-limit" };
-                if (bytes + size > MAX_BATCH_BYTES) break;
-                bytes += size;
+                size = 0;
             }
+            // Deleting old text costs the writer as much as inserting new text.
+            size += getReplacedTextBytes(db, input.sessionId, source);
+            if (bytes + size > MAX_BATCH_BYTES) {
+                if (dirty) return { kind: "fallback", reason: "dirty-byte-limit" };
+                // Old text from before the size limit can fill a page by itself.
+                if (sources.length > 0) break;
+            }
+            bytes += size;
             sources.push(source);
             fingerprints.push(row.digest);
             rawRemaining -= row.bytes;
