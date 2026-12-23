@@ -13,6 +13,11 @@
 //! through, the transcript changes under it, the model or its token counts
 //! change, or a new Setup arrives. It is kept in memory only: after a restart
 //! the next ride carries the newer view.
+//!
+//! While it is open, a runner can ride again with the same count, before the
+//! first request of its next run. That count holds neither the person's new
+//! message nor what a newer view has removed since, so it is corrected by the
+//! change in the module's own count.
 
 use super::views::RefusalBasis;
 use super::*;
@@ -20,6 +25,8 @@ use cortexkit_role_compaction::setup::ModelRef;
 
 #[derive(Clone, Debug)]
 pub(super) struct OpenRefusal {
+    /// The count the ride stated, the provider's or the runner's own.
+    stated: Option<u64>,
     /// The refused request's size, stated or estimated.
     size: u64,
     /// The module's own count of the same request.
@@ -30,30 +37,83 @@ pub(super) struct OpenRefusal {
     /// same transcript differently.
     model: ModelRef,
     family: Option<String>,
+    /// A repeat of the stated count was taken as fitting once.
+    fit_assumed: bool,
+}
+
+impl OpenRefusal {
+    #[cfg(test)]
+    pub(super) fn size(&self) -> u64 {
+        self.size
+    }
+
+    #[cfg(test)]
+    pub(super) fn fit_assumed(&self) -> bool {
+        self.fit_assumed
+    }
 }
 
 impl Session {
-    /// What an over-limit ride's emergency drop works from.
-    pub(super) fn judge_refusal(&mut self, ride: &RideRequest, standing: Standing) -> RefusalBasis {
-        let basis = ride
-            .request_tokens
-            .map_or_else(|| self.estimate_refused_request(), RefusalBasis::Total);
+    /// What an over-limit ride's emergency drop works from. `None` when the
+    /// ride only repeats the count of a refusal that the runner's current
+    /// view has answered since.
+    pub(super) fn judge_refusal(
+        &mut self,
+        ride: &RideRequest,
+        standing: Standing,
+    ) -> Option<RefusalBasis> {
+        let basis = |session: &Self| {
+            ride.request_tokens
+                .map_or_else(|| session.estimate_refused_request(), RefusalBasis::Total)
+        };
         // A late ride can name a request built on another view than ck-mc's
         // newest: its size says nothing about what the runner sends now.
         let late = matches!(standing, Standing::Older { .. })
             && ride.applied_view != self.latest.as_ref().map(View::applied);
         if late || self.latest_unknown {
-            return basis;
+            return Some(basis(self));
         }
+        self.close_answered_refusal();
+        let own = self.own_count(self.view_in_force());
+        let usable = pass::usable_window(&self.conditions);
+        let repeated = self
+            .open_refusal
+            .as_mut()
+            .filter(|open| open.stated.is_some() && open.stated == ride.request_tokens)
+            .filter(|open| !open.fit_assumed);
+        if let Some(open) = repeated {
+            open.size = (open.size + own).saturating_sub(open.own);
+            open.own = own;
+            // Only a stated count can be told from a new refusal, and only
+            // once: if the module's own count is too low, a second "it fits"
+            // would leave the chat refused for good.
+            if open.size < usable {
+                open.fit_assumed = true;
+                tracing::info!(
+                    session = %self.key.session,
+                    request_tokens = ?ride.request_tokens,
+                    corrected_tokens = %open.size,
+                    usable_tokens = %usable,
+                    "ck-mc: session: over_limit repeats the count of a request refused before the current view; the request fits now"
+                );
+                return None;
+            }
+            let size = open.size;
+            self.refusal_unjudged = true;
+            return Some(RefusalBasis::Total(size));
+        }
+        let basis = basis(self);
         self.open_refusal = Some(OpenRefusal {
+            stated: ride.request_tokens,
             size: basis.tokens(),
-            own: self.own_count(self.view_in_force()),
+            own,
             reading: reading_of(&self.conditions),
             model: self.conditions.model.clone(),
             family: self.index.token_family().map(str::to_owned),
+            fit_assumed: false,
         });
         self.refusal_unjudged = true;
-        basis
+        Some(basis)
     }
 
     /// After the ride: a request that still doesn't fit, with the ride's view

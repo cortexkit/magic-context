@@ -97,7 +97,8 @@ impl Session {
         }
         let over_limit = ride
             .has(RideCause::OverLimit)
-            .then(|| self.judge_refusal(ride, standing));
+            .then(|| self.judge_refusal(ride, standing))
+            .flatten();
         let media_ride = ride.has(RideCause::MediaOverLimit).then(|| match standing {
             Standing::Current => ride.media_over.as_deref().unwrap_or_default(),
             Standing::Older { .. } => &[],

@@ -312,6 +312,92 @@ async fn refused_request_is_forgotten_on_a_revert_and_on_setup() {
     assert!(session.open_refusal.is_none());
 }
 
+/// A runner whose ride got no view rides again before its next run's first
+/// request, with the count the provider stated for the earlier one.
+#[test]
+fn refused_request_repeated_with_its_count_adds_the_new_message() {
+    let (mut session, _, settings) = chat("head", long_message());
+    with_head(&mut session, &settings);
+    refuse(&mut session, &settings, Some(REFUSED));
+    session.summarizing = false;
+    session
+        .index
+        .extend_counted([said(10, Role::User, 3_000)], Some("family"));
+    refuse(&mut session, &settings, Some(REFUSED));
+    assert_eq!(session.open_refusal.as_ref().unwrap().size(), 113_000);
+    // The correction starts from the last one, not from the first ride.
+    refuse(&mut session, &settings, Some(REFUSED));
+    assert_eq!(session.open_refusal.as_ref().unwrap().size(), 113_000);
+}
+
+#[tokio::test]
+async fn refused_request_repeated_after_the_summary_fits_once() {
+    let mut newest: Vec<_> = (9..=11).map(|n| result(n, 5_000)).collect();
+    newest.push(said(12, Role::User, 65_000));
+    let (mut session, client, mut settings) = chat("head", newest);
+    settings.protected_tools = [("read".to_owned(), 20)].into();
+    let run = refuse(&mut session, &settings, Some(120_000)).1.unwrap();
+    finish(&mut session, &client, &settings, &run)
+        .await
+        .unwrap();
+    settings.protected_tools.clear();
+
+    let (view, run) = refuse(&mut session, &settings, Some(120_000));
+    assert!(view.is_none(), "results dropped from a request that fits");
+    assert!(run.is_none());
+    // The same count again is a new refusal: the module's count was wrong.
+    let (view, _) = refuse(&mut session, &settings, Some(120_000));
+    assert!(drops(view.as_ref()) > 0);
+}
+
+/// Another count is another refusal, whatever the module's own count says.
+#[tokio::test]
+async fn refused_request_with_another_count_is_a_new_refusal() {
+    let (mut session, client, settings) = chat("head", long_message());
+    let run = refuse(&mut session, &settings, Some(REFUSED)).1.unwrap();
+    finish(&mut session, &client, &settings, &run)
+        .await
+        .unwrap();
+    let (_, run) = refuse(&mut session, &settings, Some(REFUSED + 1));
+    assert!(run.is_some());
+    assert_eq!(session.open_refusal.as_ref().unwrap().size(), REFUSED + 1);
+}
+
+#[tokio::test]
+async fn refused_request_without_a_count_never_counts_as_fitting() {
+    let (mut session, client, settings) = chat("head", long_message());
+    let run = refuse(&mut session, &settings, None).1.unwrap();
+    finish(&mut session, &client, &settings, &run)
+        .await
+        .unwrap();
+    let (_, run) = refuse(&mut session, &settings, None);
+    assert!(run.is_some(), "a repeat looks like a new refusal");
+}
+
+#[tokio::test]
+async fn refused_request_count_is_forgotten_when_the_model_changes() {
+    let (mut session, client, settings) = chat("head", long_message());
+    let run = refuse(&mut session, &settings, Some(REFUSED)).1.unwrap();
+    finish(&mut session, &client, &settings, &run)
+        .await
+        .unwrap();
+    session.conditions.model = ModelRef::new("test", "other");
+    let (_, run) = refuse(&mut session, &settings, Some(REFUSED));
+    assert!(run.is_some(), "another model's count says nothing here");
+}
+
+#[test]
+fn refused_request_count_is_forgotten_when_the_token_family_changes() {
+    let (mut session, _, settings) = chat("head", long_message());
+    refuse(&mut session, &settings, Some(REFUSED));
+    session.summarizing = false;
+    session
+        .index
+        .extend_counted([said(10, Role::User, 3_000)], Some("other"));
+    refuse(&mut session, &settings, Some(REFUSED));
+    assert_eq!(session.open_refusal.as_ref().unwrap().size(), REFUSED);
+}
+
 #[tokio::test]
 async fn refused_request_during_a_summary_shows_that_summary_when_it_ends() {
     let (mut session, client, settings) = chat("head", long_message());
@@ -425,4 +511,42 @@ async fn refused_request_is_forgotten_when_the_transcript_it_was_counted_on_goes
     let (mut session, _, _) = refused();
     session.invalidate_transcript_from(9);
     assert!(session.open_refusal.is_none());
+}
+
+/// The correction counts what the runner renders with, up to exactly the
+/// usable window.
+#[test]
+fn refused_request_repeated_is_corrected_by_the_applied_view() {
+    for (stated, applied, fits) in [
+        (USABLE + 11_000, true, false),
+        (USABLE + 10_999, true, true),
+        (USABLE + 10_999, false, false),
+    ] {
+        let mut newest = vec![result(9, 11_000)];
+        newest.extend(long_message().into_iter().map(|entry| {
+            let mut entry = Entry::new(10, "m10", Role::User, 10, entry.parts);
+            entry.parts[0].tag = Some(10);
+            entry
+        }));
+        let (mut session, _, mut settings) = chat("head", newest);
+        settings.protected_tools = [("read".to_owned(), 20)].into();
+        with_head(&mut session, &settings);
+        refuse(&mut session, &settings, Some(stated));
+        session.summarizing = false;
+        let first = session.latest.as_ref().map(View::applied);
+        let view = session.seal_unchecked(vec![EditOp::Drop {
+            mid: "m9".into(),
+            part: Some("p".into()),
+        }]);
+        session.accept(view.clone());
+        // Accepted, but waiting for the runner's next step in the last case.
+        let mut ride = over_limit(&session, Some(stated));
+        ride.applied_view = if applied { Some(view.applied()) } else { first };
+        session.ride(&settings, &ride);
+        assert_eq!(
+            session.open_refusal.as_ref().unwrap().fit_assumed(),
+            fits,
+            "{stated} applied={applied}"
+        );
+    }
 }
