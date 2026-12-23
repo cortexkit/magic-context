@@ -12,14 +12,14 @@ import { hiddenTerminalFailure } from "../../shared/hidden-provider-failure";
  *      session-specific override so pressure math is accurate going forward.
  *
  * Pattern list adapted from OpenCode's `packages/opencode/src/provider/error.ts`
- * (BSD-licensed). We keep our own copy rather than importing OpenCode internals
- * so the plugin stays decoupled from OpenCode versioning.
- *
- * References:
- *   - OpenCode overflow detection (origin of patterns):
- *     https://github.com/sst/opencode/blob/main/packages/opencode/src/provider/error.ts
- *   - Adapted originally from:
- *     https://github.com/earendil-works/pi-mono/blob/main/packages/ai/src/utils/overflow.ts
+ * (MIT-licensed, not BSD). We keep our own copy rather than importing OpenCode
+ * internals so the plugin stays decoupled from OpenCode versioning. Licences:
+ * - OpenCode MIT, exact line `Copyright (c) 2025 opencode`
+ *   (https://github.com/sst/opencode/blob/dev/LICENSE); pattern source:
+ *   https://github.com/sst/opencode/blob/dev/packages/opencode/src/provider/error.ts
+ * - pi-mono (original source of patterns) MIT: `Copyright (c) 2025 Mario Zechner`
+ *   (https://github.com/badlogic/pi-mono/blob/v0.70.0/LICENSE) and `Copyright (c) 2026 Earendil Inc.`
+ *   (https://github.com/earendil-works/pi-mono/blob/main/LICENSE).
  */
 
 // Capture the whole number, including malformed grouping, so it cannot be read

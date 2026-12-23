@@ -30,10 +30,11 @@
     },
     "files": [
         "dist",
-        "README.md"
+        "README.md",
+        "THIRD_PARTY_NOTICES.md"
     ],
     "scripts": {
-        "build": "bun ../../scripts/check-bun.mjs && bun build src/index.ts --outfile dist/index.js --target node --format esm --external node:sqlite",
+        "build": "bun ../../scripts/check-bun.mjs && bun build src/index.ts --outfile dist/index.js --target node --format esm --external node:sqlite && bun ../../scripts/generate-third-party-notices.ts",
         "typecheck": "tsc --noEmit",
         "test": "bun ../../scripts/check-bun.mjs && bun run src/test-runner.ts",
         "lint": "bun ../../scripts/check-bun.mjs && biome check src",
