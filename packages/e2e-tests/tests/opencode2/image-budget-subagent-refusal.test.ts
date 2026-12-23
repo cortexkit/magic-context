@@ -29,7 +29,7 @@ const STEPS = 3;
 // Real host, real subagent (started with the host's own `subagent` tool), three
 // reads whose results carry a large image each, a stale usage reading of 100
 // tokens, and a provider that refuses the fourth request for its size.
-test.skipIf(!["2.4.6", "2.5.0", "2.5.1", "2.6.0", "2.6.3", "2.6.4", "2.6.5", "2.6.6"].some((checked) => checked === version))(
+test.skipIf(!["2.4.6", "2.5.0", "2.5.1", "2.6.0", "2.6.3", "2.6.4", "2.6.5", "2.6.6", "2.6.7"].some((checked) => checked === version))(
 	"a subagent whose images the host replaced drops its old tool output right after a size refusal",
 	async () => {
 		const fixture = isolation();
