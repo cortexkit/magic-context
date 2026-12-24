@@ -519,13 +519,12 @@ pub fn should_execute(
         return BaseDecision::Defer;
     }
 
-    let effective_context_limit = context_limit.or_else(|| {
-        if usage.percentage > 0.0 && usage.input_tokens > 0.0 {
+    let effective_context_limit =
+        context_limit.or(if usage.percentage > 0.0 && usage.input_tokens > 0.0 {
             Some(usage.input_tokens / (usage.percentage / 100.0))
         } else {
             None
-        }
-    });
+        });
     let threshold = resolve_execute_threshold(
         &config.execute_threshold_percentage,
         model_key,
@@ -748,13 +747,13 @@ pub fn parse_reported_limit(message: &str) -> Option<ReportedContextLimit> {
 
 /// Compose scheduler, pressure, boundary, latch, and overflow transitions.
 pub fn decide(inputs: &SchedulerInputs) -> SchedulerOutcome {
-    let effective_context_limit = inputs.context_limit.or_else(|| {
+    let effective_context_limit = inputs.context_limit.or(
         if inputs.usage.percentage > 0.0 && inputs.usage.input_tokens > 0.0 {
             Some(inputs.usage.input_tokens / (inputs.usage.percentage / 100.0))
         } else {
             None
-        }
-    });
+        },
+    );
     let threshold = resolve_execute_threshold(
         &inputs.config.execute_threshold_percentage,
         inputs.model_key.as_deref(),
