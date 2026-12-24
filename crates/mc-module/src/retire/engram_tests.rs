@@ -95,14 +95,21 @@ async fn a_deleted_chat_is_discarded_in_every_session_it_was_held_in_once() {
 /// discard pending; a later round succeeds. The delete stays done.
 #[tokio::test]
 async fn a_discard_refused_for_now_stays_pending_and_succeeds_later() {
-    for code in ["trim_cut_reserved", "lease_acquiring", "unavailable"] {
+    for code in [
+        "trim_cut_reserved",
+        "lease_acquiring",
+        "lease_unavailable",
+        "unavailable",
+    ] {
         let (retire, host, _dir) = deleted().await;
         host.discard_answers
             .lock()
             .unwrap()
             .extend([Err(refusal(code)), Err(refusal(code))]);
+        let log = crate::test_log::capture();
         retire.discard_pending().await;
         assert_eq!(pending(&host), [(GONE.to_owned(), refs())], "{code}");
+        assert_eq!(log.count("Engram did not discard"), 0, "{code}");
         assert_eq!(
             rows::decided(&host.conn.lock().unwrap(), GONE)
                 .unwrap()

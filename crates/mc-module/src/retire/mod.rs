@@ -112,6 +112,7 @@ const DISCARD_BUDGET: Duration = Duration::from_secs(10);
 const DISCARD_RETRY: &[&str] = &[
     "trim_cut_reserved",
     "lease_acquiring",
+    "lease_unavailable",
     "unavailable",
     "busy",
 ];
