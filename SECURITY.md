@@ -37,8 +37,8 @@ Magic Context runs inside your coding agent, with your user account's rights.
   replace the prompts, permissions or tools of background agents, send text to
   another embedding or reranking service, or loosen file permissions. They can
   choose the model and the schedule of the dreamer.
-- **Background agents.** The historian and the dreamer can't edit files or run
-  shell commands. One dreamer task updates `ARCHITECTURE.md` and `STRUCTURE.md`
+- **Background agents.** The historian and the dreamer can't edit files, run
+  shell commands or open web addresses. One dreamer task updates `ARCHITECTURE.md` and `STRUCTURE.md`
   in your project; Magic Context writes those files itself, and the task is off
   by default.
 - **Memories of other projects.** A project sees only its own memories, unless
