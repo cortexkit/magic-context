@@ -884,7 +884,7 @@ it("keeps a clone owed when tag readiness fails after a busy admission BEGIN", a
 					beforeRetry(error) {
 						const ready = spyOn(
 							tagSnapshot,
-							"assertPiTagSnapshotReady",
+							"isPiTagSnapshotReady",
 						).mockImplementation(hydrationFailed);
 						try {
 							return options.beforeRetry?.(error);

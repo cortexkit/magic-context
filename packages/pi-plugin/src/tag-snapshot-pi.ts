@@ -8,6 +8,7 @@ import {
 	getTagsByNumbers,
 	getTagsBySession,
 } from "@magic-context/core/features/magic-context/storage-tags";
+import { sessionLog } from "@magic-context/core/shared/logger";
 import {
 	type Database,
 	getSqliteDatabasePath,
@@ -167,6 +168,38 @@ export function createPiTagSnapshotReader(db: Database) {
 		AND NOT EXISTS (SELECT 1 FROM pi_tag_first_rows first_row WHERE first_row.session_id = allocation.session_id
 		AND NOT EXISTS (SELECT 1 FROM pi_tag_changes change WHERE change.session_id = first_row.session_id AND change.tag_number IS first_row.tag_number))`);
 	const managed = new Set<string>();
+	// One entry per running pass, not one flag per session: a superseded pass
+	// may still be unwinding while its replacement runs on the same session.
+	const holds = new Map<string, Set<symbol>>();
+	const allocatedIncarnation = db.prepare(
+		"SELECT incarnation FROM pi_tag_first_allocation WHERE session_id = ?",
+	);
+	// A counter that only gained a lifetime since an unallocated snapshot was
+	// written by this connection alone (any foreign write moves its count). If
+	// ownFirstAllocation still rejected it, this connection's own bookkeeping
+	// is incomplete and the journal cannot bring the rows up to date, so a hold
+	// must not cover it. A lifetime this connection did not allocate is another
+	// writer's.
+	const ownAllocationUnproven = (snapshot: SnapshotEntry, external: string) => {
+		if (!snapshot.firstAllocationPending) return false;
+		const [serial, count] = external.split(":");
+		if (snapshot.foreignRevision.split(":")[1] !== count) return false;
+		const own = allocatedIncarnation.get(snapshot.sessionId) as
+			| { incarnation: string }
+			| null
+			| undefined;
+		return !own || own.incarnation === serial;
+	};
+	/** Drop the oldest snapshot no running pass holds, with its journal. */
+	const evictOldest = () => {
+		for (const oldest of cache.keys()) {
+			if (holds.has(oldest)) continue;
+			cache.delete(oldest);
+			unwatch.run(oldest);
+			clearChanged.run(oldest);
+			return;
+		}
+	};
 	const epoch = ++connectionEpoch;
 	const sessionEpochs = new Map<string, number>();
 	let closed = false;
@@ -225,6 +258,31 @@ export function createPiTagSnapshotReader(db: Database) {
 		return (
 			stamp.durable - cached.durableVersion === stamp.own - cached.ownVersion
 		);
+	};
+	/** Log which readiness condition failed, with its numbers, and build the refusal. */
+	const refuse = (sessionId: string, message: string) => {
+		const cached = cache.get(sessionId);
+		const external = revisionReaders.get(db)?.(sessionId)?.[1];
+		const stamp = versionStamp.get(sessionId, sessionId) as {
+			durable: number;
+			own: number;
+		};
+		const durable = cached ? stamp.durable - cached.durableVersion : undefined;
+		const own = cached ? stamp.own - cached.ownVersion : undefined;
+		const reason = !cached
+			? "no_snapshot"
+			: cached.foreignRevision !== external
+				? "foreign_revision"
+				: !cached.fallback
+					? "fallback_missing"
+					: durable !== own
+						? "untracked_write"
+						: "changed_since";
+		sessionLog(
+			sessionId,
+			`tag snapshot refused: reason=${reason} foreignRevision=${cached?.foreignRevision ?? "none"} current=${external ?? "none"} durableWrites=${durable ?? "none"} ownWrites=${own ?? "none"} fallback=${cached?.fallback ? "present" : "missing"} projection=${cached?.projection ?? "full"} held=${holds.has(sessionId)}`,
+		);
+		return new PiTagHydrationError(message);
 	};
 	const cancel = (sessionId: string) => {
 		sessionEpochs.set(sessionId, (sessionEpochs.get(sessionId) ?? 0) + 1);
@@ -356,6 +414,7 @@ export function createPiTagSnapshotReader(db: Database) {
 							"stale",
 						);
 					const snapshot: SnapshotEntry = {
+						sessionId,
 						projection,
 						firstAllocationPending: live.revisionPresent
 							? undefined
@@ -375,14 +434,7 @@ export function createPiTagSnapshotReader(db: Database) {
 						durableVersion: live.durableVersion,
 						ownVersion: live.ownVersion,
 					};
-					if (cache.size >= 100 && !cache.has(sessionId)) {
-						const oldest = cache.keys().next().value;
-						if (oldest !== undefined) {
-							cache.delete(oldest);
-							unwatch.run(oldest);
-							clearChanged.run(oldest);
-						}
-					}
+					if (cache.size >= 100 && !cache.has(sessionId)) evictOldest();
 					if (!legacyFallbackOnly) clearChanged.run(sessionId);
 					if (snapshot.firstAllocationPending) {
 						db.prepare(
@@ -446,6 +498,7 @@ export function createPiTagSnapshotReader(db: Database) {
 	owners.set(db, {
 		ready,
 		load,
+		refuse,
 		addNativeWaiter: (remaining) => {
 			nativeWaiters.add(remaining);
 			return () => {
@@ -454,6 +507,31 @@ export function createPiTagSnapshotReader(db: Database) {
 		},
 		manage: (sessionId) => managed.add(sessionId),
 		cancel,
+		hold: (sessionId) => {
+			const pass = Symbol();
+			const passes = holds.get(sessionId) ?? new Set();
+			holds.set(sessionId, passes.add(pass));
+			return () => {
+				if (passes.delete(pass) && !passes.size) holds.delete(sessionId);
+			};
+		},
+		held: (sessionId, numbers) => {
+			if (!holds.has(sessionId)) return undefined;
+			const external = revisionReaders.get(db)?.(sessionId)?.[1];
+			if (external === undefined) return undefined;
+			if (cache.get(sessionId)?.foreignRevision === external) return undefined;
+			// sync also settles this connection's own first counter allocation,
+			// which moves the counter without any foreign write.
+			const snapshot = sync(sessionId);
+			if (!snapshot || snapshot.foreignRevision === external) return undefined;
+			// When both connections tag the same message, tagging serves the number
+			// the other one stored for it. The request carries that number, so its
+			// row belongs to this pass too.
+			const known = new Set(snapshot.tags.map((tag) => tag.tagNumber));
+			const adopted = numbers.filter((number) => !known.has(number));
+			if (adopted.length > 0) refreshRows(snapshot, adopted);
+			return snapshot.tags;
+		},
 	});
 	const fallbackRows = db.prepare(
 		`SELECT ${PI_FALLBACK_ROW_COLUMNS} FROM tags WHERE session_id = ? AND ${PI_FALLBACK_ROW_PREDICATE}`,
@@ -462,6 +540,40 @@ export function createPiTagSnapshotReader(db: Database) {
 		`SELECT ${PI_FALLBACK_ROW_COLUMNS} FROM tags WHERE session_id = ?
 		 AND tag_number IN (SELECT value FROM json_each(?)) AND ${PI_FALLBACK_ROW_PREDICATE}`,
 	);
+	/** Reread the rows of `numbers` into `snapshot`, keeping every other row object. */
+	const refreshRows = (snapshot: SnapshotEntry, numbers: readonly number[]) => {
+		const dirty = new Set(numbers);
+		const replacements = getTagsByNumbers(db, snapshot.sessionId, numbers);
+		for (const tag of replacements) Object.freeze(tag);
+		snapshot.tags = mergeChangedRows(
+			snapshot.tags,
+			dirty,
+			snapshot.projection === "pass"
+				? replacements.map(projectPiPassTag)
+				: replacements,
+		);
+		// The active projection follows the same rows: only changed numbers
+		// can enter or leave it, so it is merged rather than refiltered.
+		snapshot.active = mergeChangedRows(
+			snapshot.active,
+			dirty,
+			replacements.filter(isActive),
+		);
+		if (!numbers.every(Number.isSafeInteger)) {
+			// A NULL tag number cannot be re-read by number; rescan on next use.
+			snapshot.fallback = undefined;
+		} else if (snapshot.fallback) {
+			// A changed number may have gained, lost or rewritten a fallback
+			// row. Re-read only those numbers with the same predicate.
+			snapshot.fallback = [
+				...snapshot.fallback.filter((row) => !dirty.has(row.tag_number)),
+				...(fallbackRowsByNumbers.all(
+					snapshot.sessionId,
+					JSON.stringify(numbers),
+				) as PiFallbackTagRow[]),
+			];
+		}
+	};
 	/** Bring the cached entry up to date, or return null inside a transaction. */
 	const sync = (sessionId: string): SnapshotEntry | null => {
 		// Do not publish or consume journal entries inside a transaction: its
@@ -503,11 +615,16 @@ export function createPiTagSnapshotReader(db: Database) {
 				sessionId,
 			);
 		}
-		if (!snapshot || snapshot.foreignRevision !== external) {
-			if (managed.has(sessionId))
-				throw new PiTagHydrationError(
-					"tag snapshot is not ready; turn not sent, retry",
-				);
+		// A foreign write during a held pass is served as if it had been committed
+		// right after that pass: the snapshot keeps its rows and foreignRevision,
+		// so ready() stays false and the next pass loads the tags again.
+		const heldOff =
+			snapshot !== undefined &&
+			snapshot.foreignRevision !== external &&
+			holds.has(sessionId) &&
+			!ownAllocationUnproven(snapshot, external);
+		if (!snapshot || (snapshot.foreignRevision !== external && !heldOff)) {
+			if (managed.has(sessionId)) throw refuse(sessionId, SNAPSHOT_NOT_READY);
 			// Another connection changed this session's tags. There is no record
 			// of which rows, so reread them all, but reuse the cached object for
 			// every unchanged row. Consumers that diff rows by object identity
@@ -517,6 +634,7 @@ export function createPiTagSnapshotReader(db: Database) {
 				? reuseUnchangedRows(snapshot.tags, getTagsBySession(db, sessionId))
 				: getTagsBySession(db, sessionId);
 			snapshot = {
+				sessionId,
 				revision: local,
 				foreignRevision: external,
 				tags,
@@ -524,14 +642,7 @@ export function createPiTagSnapshotReader(db: Database) {
 				durableVersion: stamp.durable,
 				ownVersion: stamp.own,
 			};
-			if (cache.size >= 100 && !cache.has(sessionId)) {
-				const oldest = cache.keys().next().value;
-				if (oldest !== undefined) {
-					cache.delete(oldest);
-					unwatch.run(oldest);
-					clearChanged.run(oldest);
-				}
-			}
+			if (cache.size >= 100 && !cache.has(sessionId)) evictOldest();
 			cache.set(sessionId, snapshot);
 			for (const tag of snapshot.tags) Object.freeze(tag);
 			watch.run(sessionId);
@@ -539,40 +650,15 @@ export function createPiTagSnapshotReader(db: Database) {
 			const numbers = (changed.all(sessionId) as { tag_number: number }[]).map(
 				(row) => row.tag_number,
 			);
-			if (numbers.length > 0) {
-				const dirty = new Set(numbers);
-				const replacements = getTagsByNumbers(db, sessionId, numbers);
-				for (const tag of replacements) Object.freeze(tag);
-				snapshot.tags = mergeChangedRows(
-					snapshot.tags,
-					dirty,
-					snapshot.projection === "pass"
-						? replacements.map(projectPiPassTag)
-						: replacements,
-				);
-				// The active projection follows the same rows: only changed numbers
-				// can enter or leave it, so it is merged rather than refiltered.
-				snapshot.active = mergeChangedRows(
-					snapshot.active,
-					dirty,
-					replacements.filter(isActive),
-				);
-				if (!numbers.every(Number.isSafeInteger)) {
-					// A NULL tag number cannot be re-read by number; rescan on next use.
-					snapshot.fallback = undefined;
-				} else if (snapshot.fallback) {
-					// A changed number may have gained, lost or rewritten a fallback
-					// row. Re-read only those numbers with the same predicate.
-					snapshot.fallback = [
-						...snapshot.fallback.filter((row) => !dirty.has(row.tag_number)),
-						...(fallbackRowsByNumbers.all(
-							sessionId,
-							JSON.stringify(numbers),
-						) as PiFallbackTagRow[]),
-					];
-				}
-			}
+			if (numbers.length > 0) refreshRows(snapshot, numbers);
 			snapshot.revision = local;
+		}
+		if (heldOff) {
+			// The foreign write also advanced tags_version. The stamps stay where
+			// they are: read as a legacy write, that advance would discard the
+			// fallback rows this pass still needs.
+			clearChanged.run(sessionId);
+			return snapshot;
 		}
 		if (
 			stamp.durable - snapshot.durableVersion !==
@@ -632,7 +718,8 @@ export function createPiTagSnapshotReader(db: Database) {
 		const snapshot = sync(sessionId);
 		if (!snapshot) return null;
 		if (!snapshot.fallback && managed.has(sessionId))
-			throw new PiTagHydrationError(
+			throw refuse(
+				sessionId,
 				"fallback snapshot is not ready; turn not sent, retry",
 			);
 		snapshot.fallback ??= fallbackRows.all(sessionId) as PiFallbackTagRow[];
@@ -722,6 +809,7 @@ export const PI_FALLBACK_ROW_PREDICATE = `((type = 'message' AND message_id LIKE
 	OR (type = 'tool' AND tool_owner_message_id LIKE 'pi-msg-%'))`;
 
 interface SnapshotEntry {
+	sessionId: string;
 	projection?: "pass";
 	firstAllocationPending?: "empty" | "legacy";
 	legacyFallback?: boolean;
@@ -1162,11 +1250,13 @@ type PiSnapshotWorkerFactory = (
 	cancel: () => void;
 };
 
+const SNAPSHOT_NOT_READY = "tag snapshot is not ready; turn not sent, retry";
 let connectionEpoch = 0;
 const owners = new WeakMap<
 	Database,
 	{
 		ready: (sessionId: string, projection?: "pass") => boolean;
+		refuse: (sessionId: string, message: string) => PiTagHydrationError;
 		load: (
 			sessionId: string,
 			kind: PiTagSnapshotLoadKind,
@@ -1175,6 +1265,11 @@ const owners = new WeakMap<
 		addNativeWaiter: (remaining: () => number) => () => void;
 		manage: (sessionId: string) => void;
 		cancel: (sessionId: string) => void;
+		hold: (sessionId: string) => () => void;
+		held: (
+			sessionId: string,
+			numbers: readonly number[],
+		) => readonly PiPassTag[] | undefined;
 	}
 >();
 const workerFactories = new WeakMap<Database, PiSnapshotWorkerFactory>();
@@ -1232,16 +1327,62 @@ export async function drainPiTagSnapshotSession(
 	);
 }
 
+/** Whether a complete snapshot of the store's current tags is loaded. */
+export function isPiTagSnapshotReady(db: Database, sessionId: string): boolean {
+	createPiTagSnapshotReader(db);
+	const owner = owners.get(db);
+	owner?.manage(sessionId);
+	return !!owner?.ready(sessionId, "pass") || !!owner?.ready(sessionId);
+}
+
+/**
+ * From this call until the returned release, a tag write of another connection
+ * neither refuses the pass nor makes it reread the session: snapshot reads keep
+ * the rows the pass started with, plus this connection's own writes. Every pass
+ * takes its own hold and must release it on every exit; releasing twice is
+ * harmless. It covers the snapshot readers and piTagsAsHeld (the replay of
+ * stored drops and compression). Tag allocation, reads inside transactions,
+ * active-tag lists and the protection window still read the table: allocation
+ * must follow the store's unique keys, and for the others a tag another
+ * connection just dropped is only no candidate on this pass.
+ */
+export function holdPiTagSnapshot(db: Database, sessionId: string): () => void {
+	createPiTagSnapshotReader(db);
+	return owners.get(db)?.hold(sessionId) ?? (() => {});
+}
+
+/**
+ * `live` as the running pass holds it. Pass rows just read from the table for
+ * `numbers`; they are returned as they are unless a foreign write is being held
+ * off, and are then replaced by the held rows of those numbers. The counter is
+ * compared after the rows were read, so no foreign write can be in them unseen.
+ * Held rows that are not active carry only PiTagMetadata.
+ */
+export function piTagsAsHeld(
+	db: Database,
+	sessionId: string,
+	numbers: readonly number[],
+	live: SnapshotTag[],
+	status?: SnapshotTag["status"],
+): SnapshotTag[] {
+	const held = owners.get(db)?.held(sessionId, numbers);
+	if (!held) return live;
+	const wanted = new Set(numbers);
+	return held.filter(
+		(tag) =>
+			wanted.has(tag.tagNumber) &&
+			(status === undefined || tag.status === status),
+	) as SnapshotTag[];
+}
+
 export function assertPiTagSnapshotReady(
 	db: Database,
 	sessionId: string,
 ): void {
-	createPiTagSnapshotReader(db);
-	const owner = owners.get(db);
-	owner?.manage(sessionId);
-	if (!owner?.ready(sessionId, "pass") && !owner?.ready(sessionId))
-		throw new PiTagHydrationError(
-			"tag snapshot is not ready; turn not sent, retry",
+	if (!isPiTagSnapshotReady(db, sessionId))
+		throw (
+			owners.get(db)?.refuse(sessionId, SNAPSHOT_NOT_READY) ??
+			new PiTagHydrationError(SNAPSHOT_NOT_READY)
 		);
 }
 
@@ -1307,8 +1448,8 @@ export function ensurePiTagSnapshotReady(
 					]),
 				);
 				budget.assert();
-				assertPiTagSnapshotReady(db, sessionId);
-				return;
+				// Another connection can commit between the load and this check.
+				if (owner.ready(sessionId, projection)) return;
 			} catch (error) {
 				budget.assert();
 				if (
