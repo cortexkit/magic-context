@@ -1,6 +1,7 @@
 import { getLastCompartmentEndMessageId } from "../../features/magic-context/compartment-storage";
 import { getOrCreateSessionMeta } from "../../features/magic-context/storage";
 import { readSessionMeta } from "../../features/magic-context/storage-meta-session";
+import { instructionRowSource } from "../../hooks/magic-context/host-served-rows";
 import { loadPersistedLkgSlot } from "../../hooks/magic-context/lkg-persist";
 import { getSlot } from "../../hooks/magic-context/lkg-slot";
 import { HEAD_IDS } from "../hooks/payload";
@@ -95,13 +96,20 @@ export function bindNativeRowID(message: V2Message, id: string, seq?: number): v
     coordinates.set(message, id);
     if (seq !== undefined) sequences.set(message, seq);
 }
+/**
+ * Copies of a pass's input for the row cache, each with the stored row it came
+ * from. A row restored from behind the history summary carries only its source
+ * mark; without the coordinate it would be found again by its text and cached
+ * as part of a newer row with the same text.
+ */
 export function copyNativeInput(messages: readonly V2Message[]): V2Message[] {
     const copies = reviveNative(encodeNative(messages));
     copies.forEach((copy, i) => {
         const original = messages[i];
-        const id = original && nativeRowID(original);
+        const source = original && (instructionRowSource(original) as StoreRow | undefined);
+        const id = (original && nativeRowID(original)) ?? source?.id;
         if (id !== undefined) coordinates.set(copy, id);
-        const seq = original && sequences.get(original);
+        const seq = (original && sequences.get(original)) ?? source?.seq;
         if (seq !== undefined) sequences.set(copy, seq);
     });
     return copies;
@@ -587,15 +595,18 @@ export class NativeFoldReplay {
         const keptOut = retiredByStoredSequence(this.storage.db, sessionID);
         for (const instruction of [...instructions].reverse()) {
             const text = instruction.data.text ?? "";
-            // Beyond summary coverage, retire only a same-identity replacement
-            // (the host's catalog notice) or content re-stated by the fresh fold.
+            // A row that only the previous record left out stays listed even once
+            // the summary covers it: covered rows are served unless something
+            // retires them. Beyond summary coverage, also retire a same-identity
+            // replacement (the host's catalog notice) or content re-stated by
+            // the fresh fold.
             if (
-                instruction.seq > floor.after &&
-                (liveRetired.has(instruction.id) ||
-                    (alreadyLeftOut(instruction) && !keptOut(instruction)) ||
-                    (headChanged &&
-                        (superseded.has(instruction.id) ||
-                            (text.length > 0 && summary.includes(text)))))
+                (alreadyLeftOut(instruction) && !keptOut(instruction)) ||
+                (instruction.seq > floor.after &&
+                    (liveRetired.has(instruction.id) ||
+                        (headChanged &&
+                            (superseded.has(instruction.id) ||
+                                (text.length > 0 && summary.includes(text))))))
             )
                 retiredInstructionIDs.push(instruction.id);
         }

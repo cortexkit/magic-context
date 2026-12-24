@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { queuePendingOp } from "../../features/magic-context/storage-ops";
 import { replaceCodeModeCatalog } from "./__tests__/code-mode-catalog.fixture";
+import { runFuzzSession } from "./__tests__/fold-replay-fuzz";
 import { drainLastGoodSaves, oc2ContextFixture } from "./__tests__/oc2-context.fixture";
 import { HEAD_IDS } from "./payload";
 
@@ -148,6 +149,58 @@ test("a restart between a manual fold and the next request keeps the rebuild que
     } finally {
         await f.cleanup();
     }
+}, 60000);
+
+test("an instruction row the summary covers is not sent again as a second copy of a newer row with the same text", async () => {
+    const problems = await runFuzzSession({
+        seed: 1565,
+        signed: true,
+        ops: [
+            { op: "instruction", catalog: 0 },
+            { op: "compartment", back: 1 },
+            { op: "instruction", catalog: 1 },
+            { op: "pass", hot: true },
+            { op: "instruction", catalog: 0 },
+            { op: "native", manual: true, recent: false },
+            { op: "instruction", catalog: 1 },
+            { op: "instruction", catalog: 0 },
+            { op: "pass", hot: true },
+            { op: "instruction", catalog: 1 },
+            { op: "compartment", back: 2 },
+            { op: "native", manual: true, recent: false },
+            { op: "compartment", back: 0 },
+            { op: "instruction", catalog: 0 },
+            { op: "instruction", catalog: 1 },
+            { op: "pass", hot: true },
+            { op: "native", manual: false, recent: true },
+            { op: "pass", hot: false },
+        ],
+    });
+    expect(problems).toEqual([]);
+}, 60000);
+
+test("an instruction row one manual fold left out stays out after the next one, once the summary covers it", async () => {
+    const problems = await runFuzzSession({
+        seed: 1782,
+        signed: false,
+        ops: [
+            { op: "native", manual: false, recent: false },
+            { op: "compartment", back: 3 },
+            { op: "instruction", catalog: 0 },
+            { op: "instruction", catalog: 1 },
+            { op: "pass", hot: false },
+            { op: "answer" },
+            { op: "pass", hot: false },
+            { op: "native", manual: true, recent: false },
+            { op: "instruction", catalog: 0 },
+            { op: "compartment", back: 3 },
+            { op: "fold", kept: 3 },
+            { op: "pass", hot: true },
+            { op: "native", manual: true, recent: true },
+            { op: "pass", hot: false },
+        ],
+    });
+    expect(problems).toEqual([]);
 }, 60000);
 
 test("the fixture's host sends its checkpoint and only the rows written after it", async () => {
