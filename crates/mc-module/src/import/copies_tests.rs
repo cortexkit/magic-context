@@ -118,7 +118,7 @@ impl Old {
     }
 
     fn writer(&self) -> Connection {
-        Connection::open(self.path()).unwrap()
+        crate::retire::metadata::test_guard::open(self.path()).unwrap()
     }
 
     fn remember(&self, project: usize, text: &str) {
