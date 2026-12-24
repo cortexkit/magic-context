@@ -59,9 +59,11 @@ jobs:
     name: Build and verify ${{ matrix.target }}
     needs: verify
     runs-on: ${{ matrix.runner }}
-    # GitHub's standard macOS runner needs well over an hour to compile and
-    # test the module natively; the other targets finish far sooner.
-    timeout-minutes: 300
+    # Builds, signs and packs, but runs no tests: `verify` has already required
+    # that CI tested this exact revision on all five targets, natively and with
+    # the release's features (`ci-gate.py verify-ck-mc`). Repeating them here
+    # took more than three hours on the macOS and Windows runners.
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -152,18 +154,6 @@ jobs:
           else
             bash scripts/ck-mc-build.sh build
           fi
-      - name: Install pinned nats-server
-        if: matrix.target == 'linux-arm64'
-        run: bash scripts/ci/install-nats-server.sh
-      # Preflight already checked every Linux x64 library shard and the
-      # integration job on this exact revision, including in a rehearsal.
-      - name: Test release features natively
-        if: matrix.target != 'linux-x64'
-        env:
-          MC_REQUIRE_NATS_SERVER: ${{ matrix.target == 'linux-arm64' && '1' || '' }}
-        run: |
-          if [[ "$RELEASE_TARGET" != linux-arm64 ]]; then unset MC_REQUIRE_NATS_SERVER; fi
-          bash scripts/ck-mc-build.sh test
 
       - name: Generate the third-party notices for this target
         uses: cortexkit/commons/.github/actions/third-party-notices@eab5798f49b5b69b9a16d1ea7dd845980ca7ccf0
