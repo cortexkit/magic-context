@@ -29,8 +29,12 @@ The destination numbers its rows in order, from the border's `tag_checkpoint` on
 
 At Claude Code and OpenCode 2 the harness's own compaction marker stands after the last row for which both hold: every row up to and including it lists only source entries that the source's view covers, and no call up to it has its result in a later row. A provider that cuts there needs no second marker. In all four files that row is the last one before the newest turn. When there is no such row, there is no marker, and a view that cuts at the border's own `mid` leaves everything in use. Antigravity's history holds no marker.
 
+## Antigravity's message ids
+
+Antigravity numbers its steps from 0 in every conversation. A chat can go there twice, and its ids have to stay unique, so each `mid` names the conversation as well: `step-<first 8 hex digits of the conversation id>-<N>`. The conversation of these files is `00000000-0000-0000-0000-000000000007`, so its rows are `step-00000000-0`, `step-00000000-1` and so on. A chat that began on Antigravity, or moved there with its whole history, has `step-<N>`.
+
 ## The rest
 
-The model and its limits are the test's, the same in all four files. At Claude Code a message that isn't a reply has the time of the last message on its side of the marker, because the session file dates such messages by the request that first carried them.
+The model and its limits are the test's, the same in all four files. Every message has the time at which the source's runner recorded it, also at Claude Code, whose session file dates each message that isn't a reply by the request that first carried it.
 
-`harness_move_lists_match_the_published_samples` checks the files. `SHA256SUMS` pins them. A change of the format or of a file gets a new folder. Against v2 only `opencode2-to-claude-code.json` changed: there the two prompts, and the results and the prompt after them, shared a row.
+`harness_move_lists_match_the_published_samples` checks the files. `SHA256SUMS` pins them. A change of the format or of a file gets a new folder. Against v2.2 only Antigravity's message ids changed (`mid`), in the two files that move a chat there.

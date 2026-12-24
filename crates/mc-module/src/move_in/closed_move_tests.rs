@@ -469,7 +469,7 @@ fn source_of_recorded_list(value: &mut Value) -> ClosedFixture {
 #[test]
 fn closed_move_runs_thalamus_recorded_lists() {
     let folder =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/thalamus-move-list-v2.1");
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/thalamus-move-list-v2.4");
     for (name, destination_cut) in [
         (
             "opencode2-to-claude-code",
@@ -479,8 +479,8 @@ fn closed_move_runs_thalamus_recorded_lists() {
             "claude-code-to-opencode2",
             "msg_a46bdbab8825b90b0347a4762d79872c26c065ba226f0adf2597d4a7a19e8b0f",
         ),
-        ("opencode2-to-antigravity", "step-6"),
-        ("claude-code-to-antigravity", "step-6"),
+        ("opencode2-to-antigravity", "step-00000000-6"),
+        ("claude-code-to-antigravity", "step-00000000-6"),
     ] {
         let mut value: Value =
             serde_json::from_slice(&std::fs::read(folder.join(format!("{name}.json"))).unwrap())
