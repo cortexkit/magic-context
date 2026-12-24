@@ -1,96 +1,36 @@
-import { createHash } from "node:crypto";
 import { sessionLog } from "../../shared/logger";
+import {
+    digestHostPrefix,
+    type HostPrefixRecord,
+    recordHostPrefix,
+} from "./generate-anchor-record";
 import { clonePreservingInstances, clonePreservingInstancesMeasured } from "./payload";
 import type { SessionContext, V2Message } from "./types";
 
-interface GenerateReplayAnchor {
-    id: string;
-    prefixDigest: string;
-    tailCount: number;
-}
+class GenerateReplayAnchor {
+    private digest?: Promise<string | undefined>;
+    onRelease?: () => void;
 
-// The built-in typed-array tag getter gives a typed-array subclass and its structured
-// clone the same name (for example "Uint8Array"), so a host class and its clone match.
-const typedArrayName = Object.getOwnPropertyDescriptor(
-    Object.getPrototypeOf(Uint8Array.prototype),
-    Symbol.toStringTag,
-)?.get;
+    constructor(
+        readonly id: string,
+        readonly tailCount: number,
+        private record: HostPrefixRecord | undefined,
+    ) {}
 
-function hostPrefixDigest(messages: V2Message[], end: number): string {
-    const hash = createHash("sha256");
-    const chunks: string[] = [];
-    let pendingCodeUnits = 0;
-    const batchCodeUnits = 16 * 1024 * 1024;
-    const flush = () => {
-        if (chunks.length === 0) return;
-        // Hash the original code units; UTF-8 merges distinct lone surrogates.
-        hash.update(chunks.join(""), "utf16le");
-        chunks.length = 0;
-        pendingCodeUnits = 0;
-    };
-    const append = (chunk: string): void => {
-        if (pendingCodeUnits + chunk.length > batchCodeUnits) flush();
-        if (chunk.length > batchCodeUnits) hash.update(chunk, "utf16le");
-        else {
-            chunks.push(chunk);
-            pendingCodeUnits += chunk.length;
-        }
-    };
-    const text = (type: string, value: string): void => {
-        append(`${type}${value.length}:`);
-        append(value);
-    };
-    const binary = (value: Uint8Array): void => {
-        append(`b${value.byteLength}:`);
-        flush();
-        hash.update(value);
-    };
-    const visit = (value: unknown): void => {
-        if (typeof value === "string") {
-            text("s", value);
-        } else if (typeof value === "number") {
-            text("n", Object.is(value, -0) ? "-0" : String(value));
-        } else if (typeof value === "boolean") {
-            append(value ? "t" : "f");
-        } else if (value === null) {
-            append("0");
-        } else if (value === undefined) {
-            append("u");
-        } else if (ArrayBuffer.isView(value)) {
-            text("v", typedArrayName?.call(value) ?? "DataView");
-            binary(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
-        } else if (value instanceof ArrayBuffer) {
-            binary(new Uint8Array(value));
-        } else if (Array.isArray(value)) {
-            append("[");
-            for (let index = 0; index < value.length; index++) {
-                if (Object.hasOwn(value, index)) visit(value[index]);
-                else append("h");
-            }
-            append("]");
-        } else if (typeof value === "object") {
-            append("{");
-            for (const key in value) {
-                if (!Object.hasOwn(value, key)) continue;
-                text("s", key);
-                visit((value as Record<string, unknown>)[key]);
-            }
-            append("}");
-        } else if (typeof value === "bigint") {
-            text("i", value.toString());
-        } else {
-            // Functions and symbols are not wire content. Record their presence, not their identity.
-            append(typeof value === "function" ? "x" : "y");
-        }
-    };
-    for (let index = 0; index < end; index++) {
-        if (Object.hasOwn(messages, index)) visit(messages[index]);
-        else append("h");
+    get recordBytes(): number {
+        return this.record?.bytes ?? 0;
     }
-    // Batch one length-framed serialization, passing binary data directly and
-    // bounding the temporary string even for very large histories.
-    flush();
-    return hash.digest("hex");
+
+    get prefixDigest(): Promise<string | undefined> {
+        return (this.digest ??= digestHostPrefix(() => this.record).finally(() => this.release()));
+    }
+
+    release(): void {
+        this.record = undefined;
+        const release = this.onRelease;
+        this.onRelease = undefined;
+        release?.();
+    }
 }
 
 /** Preserve the host boundary before Magic Context tags or drops tool results. */
@@ -100,11 +40,11 @@ export function generateReplayAnchor(messages: V2Message[]): GenerateReplayAncho
     if (index < 0) return undefined;
     const id = messages.at(index)?.id;
     if (!id) return undefined;
-    return {
+    return new GenerateReplayAnchor(
         id,
-        prefixDigest: hostPrefixDigest(messages, messages.length),
-        tailCount: messages.length - index - 1,
-    };
+        messages.length - index - 1,
+        recordHostPrefix(messages, messages.length),
+    );
 }
 
 interface ServedPrefix {
@@ -125,6 +65,8 @@ export interface GenerateReplayLimits {
     sessionMaxBytes: number;
     /** Ceiling on the estimate summed over every kept session. */
     totalMaxBytes: number;
+    /** Separate ceiling on host records that no side question has hashed yet. */
+    maxRecordBytes?: number;
 }
 
 /**
@@ -142,6 +84,31 @@ export const DEFAULT_GENERATE_REPLAY_LIMITS: Readonly<GenerateReplayLimits> = Ob
     totalMaxBytes: 256 * 1024 * 1024,
 });
 
+class AnchorRecordBudget {
+    private readonly records = new Map<GenerateReplayAnchor, () => void>();
+    private bytes = 0;
+
+    constructor(readonly limit: number) {}
+
+    add(anchor: GenerateReplayAnchor, evict: () => void): void {
+        const bytes = anchor.recordBytes;
+        if (bytes === 0) return;
+        while (this.bytes + bytes > this.limit) {
+            const oldest = this.records.values().next().value;
+            if (!oldest) throw new Error("Replay record budget has no entry to evict");
+            oldest();
+        }
+        this.records.set(anchor, evict);
+        this.bytes += bytes;
+        anchor.onRelease = () => {
+            this.records.delete(anchor);
+            this.bytes -= bytes;
+        };
+    }
+}
+
+const recordBudgets = new WeakMap<Readonly<GenerateReplayLimits>, AnchorRecordBudget>();
+
 /** OpenCode's /btw requests reuse the last main request's system and history.
  * They never run the turn transform, which executes drops and advances counters.
  *
@@ -154,6 +121,8 @@ export class V2GenerateReplay {
     private readonly prefixes = new Map<string, ServedPrefix>();
     private totalBytes = 0;
     private readonly limits: Readonly<GenerateReplayLimits>;
+    private readonly records: AnchorRecordBudget;
+    private disposed = false;
 
     constructor(limits: GenerateReplayLimits = DEFAULT_GENERATE_REPLAY_LIMITS) {
         if (
@@ -166,29 +135,45 @@ export class V2GenerateReplay {
         )
             throw new Error("Generate replay limits must be positive integers");
         this.limits = { ...limits };
+        const recordLimit =
+            limits.maxRecordBytes ?? Math.min(128 * 1024 * 1024, limits.totalMaxBytes);
+        if (!Number.isSafeInteger(recordLimit) || recordLimit < 1)
+            throw new Error("Generate replay record limit must be a positive integer");
+        let records = recordBudgets.get(limits);
+        if (!records) recordBudgets.set(limits, (records = new AnchorRecordBudget(recordLimit)));
+        this.records = records;
     }
 
     capture(draft: SessionContext, anchor: GenerateReplayAnchor | undefined): void {
+        if (this.disposed) {
+            anchor?.release();
+            return;
+        }
+        const sessionID = draft.sessionID;
         // Drop the previous request first: if this one is not kept, a later replay
         // must find nothing rather than the older request.
-        this.forget(draft.sessionID);
+        this.forget(sessionID);
         if (!anchor) {
             sessionLog(draft.sessionID, "generate replay capture skipped: no-anchor");
             return;
         }
+        if (anchor.recordBytes > this.records.limit) {
+            // A record that cannot fit must not push out other sessions.
+            anchor.release();
+            sessionLog(draft.sessionID, "generate replay capture skipped: over-record-cap");
+            return;
+        }
         const parts = {
-            anchor: clonePreservingInstancesMeasured(anchor),
             system: clonePreservingInstancesMeasured(draft.system),
             messages: clonePreservingInstancesMeasured(draft.messages),
             tools: clonePreservingInstancesMeasured(draft.tools),
         };
+        // The record has its own limit. Charge only the anchor ID and digest here.
+        const anchorBytes = 32 + 3 * 16 + 2 * anchor.id.length + 2 * 64 + 8;
         const bytes =
-            256 +
-            parts.anchor.bytes +
-            parts.system.bytes +
-            parts.messages.bytes +
-            parts.tools.bytes;
+            256 + anchorBytes + parts.system.bytes + parts.messages.bytes + parts.tools.bytes;
         if (bytes > this.limits.sessionMaxBytes || bytes > this.limits.totalMaxBytes) {
+            anchor.release();
             sessionLog(
                 draft.sessionID,
                 `generate replay capture skipped: over-session-cap (${bytes} > ${Math.min(this.limits.sessionMaxBytes, this.limits.totalMaxBytes)} bytes)`,
@@ -204,8 +189,8 @@ export class V2GenerateReplay {
             if (oldest === undefined) break;
             this.forget(oldest);
         }
-        this.prefixes.set(draft.sessionID, {
-            anchor: parts.anchor.copy,
+        this.prefixes.set(sessionID, {
+            anchor,
             model: `${draft.model.providerID}/${draft.model.id}`,
             agent: draft.agent,
             system: parts.system.copy,
@@ -214,6 +199,7 @@ export class V2GenerateReplay {
             bytes,
         });
         this.totalBytes += bytes;
+        this.records.add(anchor, () => this.forget(sessionID));
     }
 
     forget(sessionID: string): void {
@@ -221,6 +207,12 @@ export class V2GenerateReplay {
         if (!prefix) return;
         this.prefixes.delete(sessionID);
         this.totalBytes -= prefix.bytes;
+        prefix.anchor.release();
+    }
+
+    dispose(): void {
+        this.disposed = true;
+        for (const sessionID of this.prefixes.keys()) this.forget(sessionID);
     }
 
     /** Kept sessions and their estimated bytes, for debug memory diagnostics. */
@@ -234,7 +226,7 @@ export class V2GenerateReplay {
         };
     }
 
-    apply(draft: SessionContext): boolean {
+    async apply(draft: SessionContext): Promise<boolean> {
         const prefix = this.prefixes.get(draft.sessionID);
         const skip = (reason: string): false => {
             sessionLog(draft.sessionID, `generate replay apply skipped: ${reason}`);
@@ -257,8 +249,16 @@ export class V2GenerateReplay {
         if (draft.messages.length < end) return skip("anchor-tail-mismatch");
         // Edit and revert events also discard the saved prefix, but a generate
         // request can race a late event or follow an edit whose event never reached us.
-        if (hostPrefixDigest(draft.messages, end) !== prefix.anchor.prefixDigest)
-            return skip("history-mismatch");
+        const input = recordHostPrefix(draft.messages, end);
+        const digest = await prefix.anchor.prefixDigest;
+        if (digest === undefined || this.prefixes.get(draft.sessionID) !== prefix)
+            return skip("no-prefix");
+        const observed = await digestHostPrefix(() =>
+            this.prefixes.get(draft.sessionID) === prefix ? input : undefined,
+        );
+        // Another main turn, edit, or undo can invalidate the prefix while hashing yields.
+        if (this.prefixes.get(draft.sessionID) !== prefix) return skip("no-prefix");
+        if (observed !== digest) return skip("history-mismatch");
         const tail = draft.messages.slice(end);
         draft.messages.splice(
             0,
