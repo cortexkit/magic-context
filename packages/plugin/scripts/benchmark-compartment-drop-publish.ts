@@ -38,7 +38,8 @@ for (const name of [
 }
 const dbPath = realpathSync(process.argv[2] ?? "");
 if (dbPath !== `${root}/context.db`) throw new Error("Pass the throwaway root's context.db copy");
-const sessionId = "ses_114f158ccffet7znXAgI7lc3Kp";
+const sessionId = process.argv[3] ?? "";
+if (!sessionId) throw new Error("Pass the session id to benchmark as the second argument");
 let db = new Database(dbPath);
 db.prepare("PRAGMA journal_mode=WAL").all();
 db.exec("PRAGMA busy_timeout=250");

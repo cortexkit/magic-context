@@ -4,8 +4,8 @@
  * or provider serialization is included. The phase receives a fresh host array
  * each time, with the real persisted replay decisions and attribution rows.
  *
- * NODE_ENV=production bun packages/plugin/scripts/benchmark-postprocess-defer.ts
- * Optional: OPENCODE_DB_PATH, MC_BENCH_SESSION, MC_BENCH_MESSAGES.
+ * NODE_ENV=production MC_BENCH_SESSION=<session-id> bun packages/plugin/scripts/benchmark-postprocess-defer.ts
+ * Required: MC_BENCH_SESSION. Optional: OPENCODE_DB_PATH, MC_BENCH_MESSAGES.
  * The source fixture is not a captured post-tagger array: prefix injection and
  * auto-search are disabled to isolate replay, not simulate a full request.
  */
@@ -23,7 +23,8 @@ import { Database } from "../src/shared/sqlite";
 import { resolveOpenCodeDatabasePath } from "./context-dump/database-paths";
 import { readOpenCodeSessionMessages } from "./context-dump/read-opencode-session";
 
-const sessionId = process.env.MC_BENCH_SESSION ?? "ses_099ff1cb2ffeTSE956AjbUYyF3";
+const sessionId = process.env.MC_BENCH_SESSION ?? "";
+if (!sessionId) throw new Error("Set MC_BENCH_SESSION to the session id to benchmark");
 const count = Number(process.env.MC_BENCH_MESSAGES ?? 2252);
 const temporary = mkdtempSync(join(process.cwd(), ".postprocess-profile-"));
 const path = join(temporary, "context.db");

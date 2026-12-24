@@ -19,10 +19,6 @@ import { cavemanCompress } from "../packages/plugin/src/hooks/magic-context/cave
 import { computeTargetDepth } from "../packages/plugin/src/hooks/magic-context/caveman-cleanup";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const RUST_SESSIONS = [
-	"ses_0ad83017cffexe0g5N8UG0y3LZ",
-	"ses_08df2045bffeBcWcqw60elghER",
-];
 const FIXED_SELF_CAUSED_REASONS = [
 	"tool_set_hash",
 	"project_docs_hash",
@@ -46,6 +42,7 @@ interface Options {
 	skipRpc: boolean;
 	skipRustOracle: boolean;
 	captureSessionHashes: string[];
+	rustSessions: string[];
 }
 
 function parseArgs(argv: string[]): Options {
@@ -87,6 +84,10 @@ function parseArgs(argv: string[]): Options {
 		skipRpc: flags.has("--skip-rpc"),
 		skipRustOracle: flags.has("--skip-rust-oracle"),
 		captureSessionHashes: (values.get("--capture-session-hashes") ?? "")
+			.split(",")
+			.map((value) => value.trim())
+			.filter(Boolean),
+		rustSessions: (values.get("--rust-sessions") ?? "")
 			.split(",")
 			.map((value) => value.trim())
 			.filter(Boolean),
@@ -317,9 +318,10 @@ function engineEvidence(
 	store: Database,
 	bindings: ReturnType<typeof bindingRows>,
 	afterMs: number,
+	rustSessions: readonly string[],
 ): Record<string, unknown> {
 	const bySession = new Map(bindings.map((row) => [row.sessionId, row]));
-	const sessions = RUST_SESSIONS.map((sessionId) => {
+	const sessions = rustSessions.map((sessionId) => {
 		const binding = bySession.get(sessionId);
 		const projectPath = binding?.projectPath ?? "";
 		const compartmentTotal = tableExists(context, "compartments")
@@ -675,6 +677,7 @@ function rustCavemanCandidate(
 	context: Database,
 	store: Database,
 	bindings: ReturnType<typeof bindingRows>,
+	rustSessions: readonly string[],
 ): {
 	sessionId: string;
 	rows: Row[];
@@ -690,7 +693,7 @@ function rustCavemanCandidate(
 	const projectBySession = new Map(
 		bindings.map((row) => [row.sessionId, row.projectPath]),
 	);
-	for (const sessionId of RUST_SESSIONS) {
+	for (const sessionId of rustSessions) {
 		if (bindingLane(context, projectBySession.get(sessionId) ?? "") !== "rust")
 			continue;
 		const units = (
@@ -784,6 +787,7 @@ function cavemanEvidence(
 	store: Database,
 	bindings: ReturnType<typeof bindingRows>,
 	skipRustOracle: boolean,
+	rustSessions: readonly string[],
 ): Record<string, unknown> {
 	const projectBySession = new Map(
 		bindings.map((row) => [row.sessionId, row.projectPath]),
@@ -817,7 +821,7 @@ function cavemanEvidence(
 			: [];
 	const sessions = [
 		tsCavemanCandidate(context, bindings),
-		rustCavemanCandidate(context, store, bindings),
+		rustCavemanCandidate(context, store, bindings, rustSessions),
 	].filter((value): value is NonNullable<typeof value> => value !== null);
 	const inputs = sessions.flatMap((session) => session.samples);
 	const rust = rustCavemanFingerprints(inputs, skipRustOracle);
@@ -1852,12 +1856,14 @@ async function main(): Promise<void> {
 				store,
 				bindings,
 				options.engineAfterMs,
+				options.rustSessions,
 			),
 			caveman: cavemanEvidence(
 				context,
 				store,
 				bindings,
 				options.skipRustOracle,
+				options.rustSessions,
 			),
 			pi_real_jsonl: piEvidence(context, options.piSessionDir),
 			operator_reads: await operatorEvidence(

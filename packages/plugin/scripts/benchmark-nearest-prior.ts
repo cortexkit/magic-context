@@ -9,7 +9,7 @@
  * Result on prior measurement run (recorded in commit message of the
  * v3.3.1 backfill commit `7e542bd`): 0.0455 ms average across 10,000
  * iterations on the user's playground DB session
- * `ses_331acff95fferWZOYF1pG0cjOn` (30,828 tool tags). That's ~10× under
+ * `ses_example0000000000000000014` (30,828 tool tags). That's ~10× under
  * the 0.5 ms budget — JOIN-only stays. No migration v11 (denormalized
  * `tool_owner_time_created` column) is needed.
  *

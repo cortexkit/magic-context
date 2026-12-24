@@ -1,18 +1,24 @@
 import { strict as assert } from "node:assert";
 import { mkdirSync, readdirSync, readFileSync, unlinkSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
-
-import { renderTextToImages } from "/Users/ufukaltinok/Work/OSS/pxpipe/src/core/library.ts";
-import { encodeRgbPng } from "/Users/ufukaltinok/Work/OSS/pxpipe/src/core/png.ts";
-import {
-    PAD_X,
-    PAD_Y,
-    renderCellHeight,
-    renderCellWidth,
-} from "/Users/ufukaltinok/Work/OSS/pxpipe/src/core/render.ts";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
+// Renderer modules come from a caller-supplied directory rather than a fixed local path.
+const rendererDir = process.env.PALACE_RENDERER_DIR;
+if (!rendererDir) {
+    throw new Error(
+        "Set PALACE_RENDERER_DIR to the directory providing src/core/library.ts, png.ts and render.ts",
+    );
+}
+const rendererRoot = resolve(rendererDir);
+const { renderTextToImages } = await import(
+    pathToFileURL(join(rendererRoot, "src/core/library.ts")).href
+);
+const { encodeRgbPng } = await import(pathToFileURL(join(rendererRoot, "src/core/png.ts")).href);
+const { PAD_X, PAD_Y, renderCellHeight, renderCellWidth } = await import(
+    pathToFileURL(join(rendererRoot, "src/core/render.ts")).href
+);
 const SOURCE_PATH = process.env.PALACE_SOURCE_PATH ?? "/tmp/visual-memory/trimmed-memories-source.txt";
 const REVIEW_RENDER = Boolean(process.env.PALACE_RENDER_DESPITE_VALIDATOR);
 const OUTPUT_DIR = process.env.PALACE_OUTPUT_DIR ?? "/tmp/visual-memory";

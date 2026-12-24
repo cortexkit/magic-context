@@ -4,7 +4,7 @@ Investigative harness only: no production renderer, model configuration, migrati
 
 ## Isolation and inputs
 
-The exact root is `$TMPDIR/magic-context/compartment-rescore-bg_a526ac86bdd83bf2` (Node `tmpdir()` on this machine). This fence deliberately rejects live storage and other paths. `prepare.ts` refuses to replace an existing manifest. Resume with `run.ts`; a genuinely new experiment needs a fresh private root and a corresponding explicit fence change, not an overwritten prior run.
+The root is a direct `compartment-rescore-*` child of `$TMPDIR/magic-context` (Node `tmpdir()` on this machine). This fence deliberately rejects live storage and other paths. `prepare.ts` refuses to replace an existing manifest. Resume with `run.ts`; a genuinely new experiment needs a fresh private root rather than an overwritten prior run.
 
 Only the task-provided `$TMPDIR/magic-context/memory-trials/trial.db` is read. Copy it with read-only SQLite `VACUUM INTO` before preparing, into a newly created 0700 root. Copy **only** the subc connection descriptor from the credential path used by the anchoring harness, `~/.local/share/cortexkit/run/subc-connection.json`, as `subc-connection.json` in the root (0600). No live Magic Context/OpenCode databases, raw transcripts, auth databases or user model config are required or permitted. This trial hardcodes the requested `google/antigravity-gemini-3.8-flash`, temperature 0.1 (the previous anchoring harness setting), empty tools and 32,000 max output tokens. Preparation isolates HOME/XDG/storage paths before importing the pure production reference renderer.
 
@@ -13,10 +13,10 @@ Only the task-provided `$TMPDIR/magic-context/memory-trials/trial.db` is read. C
 Run from `packages/plugin`, with an **outer timeout** on every command:
 
 ```sh
-timeout 30s bun scripts/compartment-rescore-trial/prepare.ts "$TMPDIR/magic-context/compartment-rescore-bg_a526ac86bdd83bf2"
-timeout 700s bun scripts/compartment-rescore-trial/run.ts "$TMPDIR/magic-context/compartment-rescore-bg_a526ac86bdd83bf2" 1
-timeout 1800s bun scripts/compartment-rescore-trial/run.ts "$TMPDIR/magic-context/compartment-rescore-bg_a526ac86bdd83bf2" 30
-timeout 30s bun scripts/compartment-rescore-trial/analyze.ts "$TMPDIR/magic-context/compartment-rescore-bg_a526ac86bdd83bf2"
+timeout 30s bun scripts/compartment-rescore-trial/prepare.ts "$TMPDIR/magic-context/compartment-rescore-trial"
+timeout 700s bun scripts/compartment-rescore-trial/run.ts "$TMPDIR/magic-context/compartment-rescore-trial" 1
+timeout 1800s bun scripts/compartment-rescore-trial/run.ts "$TMPDIR/magic-context/compartment-rescore-trial" 30
+timeout 30s bun scripts/compartment-rescore-trial/analyze.ts "$TMPDIR/magic-context/compartment-rescore-trial"
 ```
 
 * Each session contributes 100 evenly spaced non-overlapping triplets, 300 rows, including first/last rows. This provides 200 **true immediately time-previous** pairs per session; gaps between sampled triplets are never treated as neighbours. The complete supplied sessions' old-score statistics are also reported.
@@ -28,7 +28,7 @@ timeout 30s bun scripts/compartment-rescore-trial/analyze.ts "$TMPDIR/magic-cont
 
 The analyzer emits sanitized `evidence.json` with input/system/P2 hashes, row identities, numeric scores, seed scores, provider usage and run ids. It contains **no candidate prose, titles, reasons, credentials or provider raw events**. The committed examples table is the only retained candidate-title list. Model reasons there are paraphrased to avoid reproducing P1 text. Private P1s are reviewed to judge rubric fit; more spread alone is not the success criterion.
 
-Keep the private root only while reviewing/reproducing; then remove that **exact throwaway root**, never the supplied `memory-trials` root or a worktree. For this delivery it is retained temporarily for parent review; its path is recorded in the report.
+Keep the private root only while reviewing/reproducing; then remove that **exact throwaway root**, never the supplied `memory-trials` root or a worktree.
 
 ## Offline checks
 

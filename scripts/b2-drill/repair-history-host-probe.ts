@@ -7,7 +7,7 @@
 //     --root   "$TMPDIR/magic-context/b2-repair/run-repaired" \
 //     --stores "$TMPDIR/magic-context/b2-repair/apply-1" \
 //     --opencode-db "$TMPDIR/magic-context/b2-repair/host-oc/opencode.db" \
-//     --project ~/Work/Projects/CortexKit/subconscious \
+//     --project /path/to/project-checkout \
 //     --session ses_... --model anthropic/claude-opus-5-5
 //
 // Everything the host opens is an APFS clone under --root, which must sit below

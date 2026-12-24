@@ -35,15 +35,15 @@ import type { ContextTagRow, DumpMessage } from "./context-dump/types";
 const CALIBRATION_SESSIONS = [
     {
         label: "primary-872k",
-        sessionId: "ses_331acff95fferWZOYF1pG0cjOn",
+        sessionId: "ses_example0000000000000000014",
     },
     {
         label: "sol-mason",
-        sessionId: "ses_ff4877c64ffeuz39TRkYrWS2eg",
+        sessionId: "ses_example0000000000000000055",
     },
     {
         label: "fresh-session",
-        sessionId: "ses_ff48ad7efffeL51ppGolXXefEd",
+        sessionId: "ses_example0000000000000000056",
     },
 ] as const;
 const PROTECTED_TOKEN_FLOOR = 16_000;

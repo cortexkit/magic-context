@@ -13,7 +13,7 @@
  *
  * Usage:
  *   bun packages/plugin/scripts/benchmark-message-fts.ts <session_id> "<query>"
- *   bun packages/plugin/scripts/benchmark-message-fts.ts ses_331acff95fferWZOYF1pG0cjOn "auto search"
+ *   bun packages/plugin/scripts/benchmark-message-fts.ts ses_example0000000000000000014 "auto search"
  */
 
 import { getMagicContextStorageDir } from "../src/shared/data-path";

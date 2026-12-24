@@ -33,7 +33,7 @@
  *     warm the cache once and time many iterations to get reliable mean.
  *
  * Run:
- *   cd packages/plugin && bun run scripts/benchmark-tag-queries.ts
+ *   cd packages/plugin && BENCH_SESSION_ID=<session-id> bun run scripts/benchmark-tag-queries.ts
  */
 
 import { Database, type Statement } from "bun:sqlite";
@@ -47,9 +47,9 @@ type Stmt = Statement;
 
 const LIVE_DB_PATH = process.env.MAGIC_CONTEXT_DB ?? join(getMagicContextStorageDir(), "context.db");
 
-// AFT session — 48,949 tags total, 399 active (0.8%). Worst-case for the
-// current scan-everything approach, best-case for partial indexes.
-const SESSION_ID = process.env.BENCH_SESSION_ID ?? "ses_331acff95fferWZOYF1pG0cjOn";
+// A high-tag-count session stresses the full-table scan and the partial indexes.
+const SESSION_ID = process.env.BENCH_SESSION_ID ?? "";
+if (!SESSION_ID) throw new Error("Set BENCH_SESSION_ID to the session id to benchmark");
 
 // Iterations per phase. With 48k rows the current path is ~70ms so
 // 200 iters = ~14s per phase, ~45s total. Tweak if you want tighter

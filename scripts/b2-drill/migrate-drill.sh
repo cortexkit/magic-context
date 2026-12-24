@@ -21,7 +21,7 @@ ROOT_ARG="${1:?drill root}"
 NAME="${2:?run name}"
 WORKTREE="$(cd "$(dirname "$0")/../.." && pwd)"
 CK_MC="${CK_MC:?set CK_MC to target/release/ck-mc built from this tree}"
-ALF_SESSION="${ALF_SESSION:-ses_227ce5788ffeRPA9THoPLOQreO}"
+ALF_SESSION="${ALF_SESSION:?set ALF_SESSION to the session id to count in the spot-check}"
 
 DRILL_ROOT="$(cd "$ROOT_ARG" && pwd -P)"
 ALLOWED_ROOT="$(cd "${TMPDIR:-/tmp}" && pwd -P)/magic-context/"

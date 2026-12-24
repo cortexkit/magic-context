@@ -22,10 +22,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
-RUST_SESSIONS = {
-    "ses_0ad83017cffexe0g5N8UG0y3LZ",  # ENGRAM Rust transform session
-    "ses_08df2045bffeBcWcqw60elghER",  # ASTROCYTE Rust transform session
-}
 SESSION_PATTERN = re.compile(r"-(ses_[^-]+)-")
 CAPTURE_TIMESTAMP_PATTERN = re.compile(
     r"^(?P<stamp>\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z)"
@@ -4205,6 +4201,8 @@ def invoke_live_probe(
     )
     if capture_hashes:
         command.extend(["--capture-session-hashes", ",".join(capture_hashes)])
+    if args.rust_sessions:
+        command.extend(["--rust-sessions", ",".join(sorted(set(args.rust_sessions)))])
     if args.skip_live_rpc:
         command.append("--skip-rpc")
     if args.skip_live_rust_oracle:
@@ -4379,7 +4377,7 @@ def live_leg_verdicts(
 
 
 def run_live(args: argparse.Namespace) -> None:
-    expected_rust_sessions = set(args.rust_sessions or RUST_SESSIONS)
+    expected_rust_sessions = set(args.rust_sessions or ())
     directories = live_dump_directories(args.dump_dir)
     paths, capture_window = choose_live_paths(
         directories,
@@ -4468,7 +4466,7 @@ def main() -> None:
         return
     if args.dump_dir is None:
         raise SystemExit("dump_dir is required unless --live is used")
-    expected_rust_sessions = set(args.rust_sessions or RUST_SESSIONS)
+    expected_rust_sessions = set(args.rust_sessions or ())
     try:
         config_overrides = project_config_overrides(args.project_config)
     except ValueError as error:

@@ -28,12 +28,6 @@ PERIODS = [
     ("Sep 24-30", "2026-09-24", "2026-10-01"),
     ("Oct 01-04", "2026-10-01", "2026-10-05"),
 ]
-SESSIONS = {
-    "ses_227ce5788ffeRPA9THoPLOQreO": "ALF",
-    "ses_313660571ffeZTsf4koSJwk50Q": "AFT",
-    "ses_114f158ccffet7znXAgI7lc3Kp": "BROCA",
-    "ses_331acff95fferWZOYF1pG0cjOn": "MC",
-}
 FIRE_PATTERNS = {
     "force_band": "compartment trigger: force-firing",
     "commit_clusters": "compartment trigger: commit-cluster fire",
@@ -125,7 +119,7 @@ def scan_logs(paths):
     }
 
 
-def analyze(path, logs):
+def analyze(path, logs, sessions):
     db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro")
     db.row_factory = sqlite3.Row
     try:
@@ -138,17 +132,18 @@ def analyze(path, logs):
               AND r.created_at >= ? AND r.created_at < ?
             ORDER BY r.created_at, r.id
         """, (timestamp("2026-09-01"), timestamp("2026-10-05")))]
-        batches = [dict(r) for r in db.execute("""
+        placeholders = ", ".join("?" for _ in sessions)
+        batches = [dict(r) for r in db.execute(f"""
             SELECT session_id, harness, created_at,
                    min(start_message) chunk_start_ordinal,
                    max(end_message) chunk_end_ordinal,
                    count(*) compartments_produced, 0 discarded_last
             FROM compartments
             WHERE created_at >= ? AND created_at < ?
-              AND session_id IN (?, ?, ?, ?)
+              AND session_id IN ({placeholders})
               AND coalesce(episode_type, '') != 'filtered-noise'
             GROUP BY session_id, harness, created_at
-        """, (timestamp("2026-09-01"), timestamp("2026-10-05"), *SESSIONS))]
+        """, (timestamp("2026-09-01"), timestamp("2026-10-05"), *sessions))]
     finally:
         db.close()
     successes = [r for r in rows if r["status"] == "success"]
@@ -158,18 +153,18 @@ def analyze(path, logs):
         "period_harness": group(successes, lambda r: (period(r["created_at"]), r["harness"])),
         "daily": group(successes, lambda r: (
             dt.datetime.fromtimestamp(r["created_at"] / 1000, dt.timezone.utc).date().isoformat(),)),
-        "session_period": group([r for r in successes if r["session_id"] in SESSIONS],
-                                lambda r: (SESSIONS[r["session_id"]], period(r["created_at"]))),
+        "session_period": group([r for r in successes if r["session_id"] in sessions],
+                                lambda r: (sessions[r["session_id"]], period(r["created_at"]))),
         "model_period": group(successes, lambda r: (period(r["created_at"]), r["model"])),
-        "model_session": group([r for r in successes if r["session_id"] in SESSIONS],
-                               lambda r: (SESSIONS[r["session_id"]], r["model"])),
+        "model_session": group([r for r in successes if r["session_id"] in sessions],
+                               lambda r: (sessions[r["session_id"]], r["model"])),
         "opencode_span_150_300": group(
             [r for r in successes if r["harness"] == "opencode"
              and r["chunk_start_ordinal"] is not None and r["chunk_end_ordinal"] is not None
              and 150 <= r["chunk_end_ordinal"] - r["chunk_start_ordinal"] + 1 <= 300],
             lambda r: (r["model"],)),
         "publication_batches": group(batches, lambda r: (
-            SESSIONS[r["session_id"]], period(r["created_at"]))),
+            sessions[r["session_id"]], period(r["created_at"]))),
     }
     # Publication batches expose retained spans, NOT input chunk size or discard.
     # Those fields cannot be reconstructed from the surviving compartment rows.
@@ -241,18 +236,20 @@ class AnalysisTests(unittest.TestCase):
                 INSERT INTO subagent_invocations VALUES (1, 'google', 'flash');
             """)
             now = timestamp("2026-09-24")
+            sessions = {"ses_examplehistory00000001": "EXAMPLE"}
+            session_id = next(iter(sessions))
             for id_, status, kind in [(1, "success", "incremental"),
                                       (2, "noop", "incremental"),
                                       (3, "success", "recomp")]:
                 db.execute("INSERT INTO historian_runs VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                           (id_, 1, next(iter(SESSIONS)), "opencode", kind, status,
+                           (id_, 1, session_id, "opencode", kind, status,
                             now, 1, 100, 1, 0))
             db.execute("INSERT INTO compartments VALUES (?,?,?,?,?,?)",
-                       (next(iter(SESSIONS)), "opencode", now, 1, 75, "feature"))
+                       (session_id, "opencode", now, 1, 75, "feature"))
             db.commit()
             db.close()
             before = path.read_bytes()
-            result = analyze(path, [])
+            result = analyze(path, [], sessions)
             self.assertEqual(result["status_counts"], {"success": 1, "noop": 1})
             self.assertEqual(result["model_period"][0]["group"],
                              ["Sep 24-30", "google/flash"])
@@ -280,6 +277,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--context-copy", type=Path)
     parser.add_argument("--log", type=Path, action="append", default=[])
+    parser.add_argument("--session", action="append", default=[], metavar="SESSION_ID=LABEL",
+                        help="label a session id for per-session groups (repeatable)")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
     if args.self_test:
@@ -288,7 +287,15 @@ def main():
         raise SystemExit(not result.wasSuccessful())
     if not args.context_copy:
         parser.error("--context-copy must name an already-created database copy")
-    print(json.dumps(analyze(args.context_copy, args.log), indent=2))
+    sessions = {}
+    for item in args.session:
+        session_id, sep, label = item.partition("=")
+        if not sep or not session_id or not label:
+            parser.error("--session must be SESSION_ID=LABEL")
+        sessions[session_id] = label
+    if not sessions:
+        parser.error("--session SESSION_ID=LABEL is required unless --self-test")
+    print(json.dumps(analyze(args.context_copy, args.log, sessions), indent=2))
 
 
 if __name__ == "__main__":

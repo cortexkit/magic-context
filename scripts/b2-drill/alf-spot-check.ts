@@ -4,7 +4,7 @@
  * Single-store rehearsal spot check: after migration, do the dashboard reader and the
  * plugin's ctx_expand see a session's full compartment history in context.db?
  *
- *   bun scripts/b2-drill/alf-spot-check.ts <host-root> [session-id]
+ *   bun scripts/b2-drill/alf-spot-check.ts <host-root> <session-id>
  *
  * <host-root> is a throwaway copy under $TMPDIR/magic-context/ holding the migrated
  * data/cortexkit/magic-context/context.db and data/opencode/opencode.db (the subset
@@ -21,8 +21,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const [rootArg, sessionArg] = process.argv.slice(2);
-if (!rootArg) {
-    console.error("usage: alf-spot-check.ts <host-root> [session-id]");
+if (!rootArg || !sessionArg) {
+    console.error("usage: alf-spot-check.ts <host-root> <session-id>");
     process.exit(2);
 }
 const root = realpathSync(rootArg);
@@ -30,7 +30,7 @@ if (!root.startsWith(`${realpathSync(tmpdir())}/magic-context/`)) {
     console.error(`refusing root outside $TMPDIR/magic-context: ${root}`);
     process.exit(2);
 }
-const sessionId = sessionArg ?? "ses_227ce5788ffeRPA9THoPLOQreO";
+const sessionId = sessionArg;
 const dataDir = join(root, "data");
 // Point every path resolver at the copy before any plugin module loads.
 process.env.XDG_DATA_HOME = dataDir;

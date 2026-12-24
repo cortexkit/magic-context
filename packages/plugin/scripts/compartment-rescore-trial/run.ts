@@ -5,8 +5,12 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { hash, MODEL, parseScores } from "./core";
 
-const root = resolve(tmpdir(), "magic-context/compartment-rescore-bg_a526ac86bdd83bf2");
-if (resolve(process.argv[2] ?? "") !== root) throw new Error("Root outside trial fence");
+const trialParent = join(resolve(tmpdir()), "magic-context");
+const root = resolve(process.argv[2] ?? "");
+const childName = root.startsWith(`${trialParent}/`) ? root.slice(trialParent.length + 1) : "";
+if (!childName.startsWith("compartment-rescore-") || childName.length <= "compartment-rescore-".length || childName.includes("/")) {
+    throw new Error(`Root must be a direct compartment-rescore-* child under ${trialParent}`);
+}
 const limit = Number(process.argv[3] ?? 30);
 if (!Number.isInteger(limit) || limit < 1 || limit > 30) throw new Error("Batch limit must be 1-30");
 const retryFailed = process.argv[4] === "--retry-failed";

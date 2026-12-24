@@ -6,17 +6,17 @@
 		"magic-context": {
 			"label": "magic-context / Magic CTX",
 			"projectPath": "git:93eea8cdeebd2eb57f476137abf32fa0c42cd3f5",
-			"sessionId": "ses_331acff95fferWZOYF1pG0cjOn"
+			"sessionId": "ses_example0000000000000000014"
 		},
 		"aft": {
 			"label": "AFT",
 			"projectPath": "git:3fba0e3dcc1cb26da9af7a0ccbd98b749e46219b",
-			"sessionId": "ses_313660571ffeZTsf4koSJwk50Q"
+			"sessionId": "ses_example0000000000000000013"
 		},
 		"alfonso": {
 			"label": "Alfonso / prefrontal",
 			"projectPath": "git:1e394c247b8d97d63170b90b218b766fc95704aa",
-			"sessionId": "ses_227ce5788ffeRPA9THoPLOQreO"
+			"sessionId": "ses_example0000000000000000012"
 		}
 	},
 	"queries": [

@@ -5,8 +5,12 @@ import { join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { batches, hash, MODEL, prompt, rubric, sample, SESSIONS, type Row } from "./core";
 
-export const root = resolve(tmpdir(), "magic-context/compartment-rescore-bg_a526ac86bdd83bf2");
-if (resolve(process.argv[2] ?? "") !== root) throw new Error("Root outside trial fence");
+const trialParent = join(resolve(tmpdir()), "magic-context");
+export const root = resolve(process.argv[2] ?? "");
+const childName = root.startsWith(`${trialParent}/`) ? root.slice(trialParent.length + 1) : "";
+if (!childName.startsWith("compartment-rescore-") || childName.length <= "compartment-rescore-".length || childName.includes("/")) {
+    throw new Error(`Root must be a direct compartment-rescore-* child under ${trialParent}`);
+}
 if (await Bun.file(join(root, "manifest.json")).exists()) throw new Error("Manifest already exists; resume run.ts instead");
 // The renderer is pure, but its dependency graph must never see live storage or config paths.
 for (const key of ["HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"]) process.env[key] = join(root, "isolated", key);

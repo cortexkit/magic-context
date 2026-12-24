@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 // Set isolation before importing any plugin module, including lazy store readers.
-const requestedRoot = join(tmpdir(), "magic-context", "bg_7204a03b349b5f25");
+const requestedRoot = join(tmpdir(), "magic-context", "bg_0000000000000005");
 mkdirSync(requestedRoot, { recursive: true });
 const root = realpathSync(requestedRoot);
 for (const name of ["home", "data/opencode", "config", "cache"]) mkdirSync(join(root, name), { recursive: true });

@@ -26,8 +26,11 @@ import { createDatabaseTimer } from "./instrumentation";
 // configuration is read from the original directory, never modified.
 const root = resolve(process.argv[2] ?? "");
 const seed = join(root, "context.db");
-const sessionId = "019de471-4fdc-762d-9286-624dfad0b5fe";
-const cwd = "/Users/ufukaltinok/Work/Projects/CortexKit/anthropic-auth";
+const sessionId = process.env.PROFILE_SESSION_ID ?? "";
+const cwd = process.env.PROFILE_CWD ?? "";
+if (!sessionId || !cwd) {
+	throw new Error("Set PROFILE_SESSION_ID and PROFILE_CWD to the session id and project directory to profile");
+}
 process.env.NODE_ENV = "test";
 process.env.MAGIC_CONTEXT_DATA_DIR = join(root, "auto-search-profile");
 mkdirSync(process.env.MAGIC_CONTEXT_DATA_DIR, { recursive: true });
