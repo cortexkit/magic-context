@@ -199,7 +199,8 @@ async fn agent_data_archive_samples_v1_describe() {
                 "broca-session",
                 "opencode2-session",
                 "pi-session",
-                "claude-code-session"
+                "claude-code-session",
+                "antigravity-session"
             ]),
         ),
         (

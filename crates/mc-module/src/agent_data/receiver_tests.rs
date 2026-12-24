@@ -1746,6 +1746,7 @@ async fn import_refuses_a_cut_under_a_broca_ref_that_names_another_session() {
 async fn a_ref_that_is_the_sessions_id_moves_to_a_machine_that_does_not_bind_it_yet() {
     for (kind, runner, harness) in [
         ("claude-code-session", RUNNER, "claude-code"),
+        ("antigravity-session", RUNNER, "antigravity"),
         ("opencode2-session", RUNNER, "opencode2"),
         ("pi-session", RUNNER, "pi"),
         ("broca-session", "broca", "broca"),

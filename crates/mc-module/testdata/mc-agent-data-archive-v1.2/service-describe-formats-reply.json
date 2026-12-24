@@ -14,6 +14,7 @@
       "mc-agent-data-session/1+context.db/121"
     ],
     "writes": {
+      "antigravity-session": "mc-agent-data-session/1+context.db/121",
       "broca-session": "mc-agent-data-session/1+context.db/121",
       "claude-code-session": "mc-agent-data-session/1+context.db/121",
       "opencode2-session": "mc-agent-data-session/1+context.db/121",
@@ -24,7 +25,8 @@
     "broca-session",
     "opencode2-session",
     "pi-session",
-    "claude-code-session"
+    "claude-code-session",
+    "antigravity-session"
   ],
   "stores": [
     {

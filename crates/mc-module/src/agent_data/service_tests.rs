@@ -646,7 +646,8 @@ async fn describe_declares_its_stores_and_broca_session_only_while_broca_is_a_re
                 "broca-session",
                 "opencode2-session",
                 "pi-session",
-                "claude-code-session"
+                "claude-code-session",
+                "antigravity-session"
             ]),
         ),
         (

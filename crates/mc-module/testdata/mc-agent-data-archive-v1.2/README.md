@@ -39,7 +39,7 @@ differ; every other body is byte-identical:
 Every file describes the same computer: a ck-mc whose `context.db` is at
 store version 115, on which both session runners, `broca` and
 `thalamus-harness`, are ready, verified `agent-data/v1` participants. The
-main describe sample therefore declares all four ref kinds, and every ref
+main describe sample therefore declares all five ref kinds, and every ref
 kind a request of this set names (`pi-session`) appears in that reply's
 `ref_kinds` and in its `formats.writes`. A test checks this on each run.
 The one file recorded under another setup is
@@ -48,8 +48,8 @@ The one file recorded under another setup is
 ## Files
 
 - `service-describe-formats`: `describe` with both runners ready. It
-  declares `broca-session`, `opencode2-session`, `pi-session` and
-  `claude-code-session`. `formats.writes` names, for every declared ref
+  declares `broca-session`, `opencode2-session`, `pi-session`,
+  `claude-code-session` and `antigravity-session`. `formats.writes` names, for every declared ref
   kind, the snapshot format this build writes,
   `mc-agent-data-session/1+context.db/115`. `formats.reads` lists every
   store version from the oldest this build can install to its own: 113,

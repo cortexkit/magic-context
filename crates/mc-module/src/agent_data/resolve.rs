@@ -30,6 +30,7 @@ pub const REF_KINDS: &[(&str, &str)] = &[
     ("opencode2-session", "thalamus-harness"),
     ("pi-session", "thalamus-harness"),
     ("claude-code-session", "thalamus-harness"),
+    ("antigravity-session", "thalamus-harness"),
 ];
 
 /// The module that owns a ref kind, if the kind is one a move can name.
@@ -47,6 +48,7 @@ fn harness(kind: &str) -> Option<&'static str> {
         "opencode2-session" => "opencode2",
         "pi-session" => "pi",
         "claude-code-session" => "claude-code",
+        "antigravity-session" => "antigravity",
         _ => return None,
     })
 }
