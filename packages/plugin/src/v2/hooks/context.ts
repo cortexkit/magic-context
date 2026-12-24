@@ -2631,6 +2631,7 @@ async function setupContext(
         });
     };
     cleanup.idle = () => {
+        generateReplay.dispose();
         messageTimesCache.clear();
         recoveredInstructions.clear();
         servedLegacyCarriers.clear();
@@ -5570,7 +5571,7 @@ async function setupContext(
         const managed = !compactionOff && !deletedSessions.has(draft.sessionID);
         // The replay anchor describes the host's original history. Strip after
         // matching it so notices appended to the tail cannot reach the provider.
-        const replayed = managed && generateReplay.apply(draft);
+        const replayed = managed && (await generateReplay.apply(draft));
         try {
             await dropRequestStorageNotices(draft);
         } catch (error) {
