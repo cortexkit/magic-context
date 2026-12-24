@@ -32,7 +32,7 @@ mod provider_wait;
 use cortexkit_role_compaction::read::SessionRef;
 use cortexkit_role_tool_provider::catalog::{
     check_presets, composition_digest, serves_call_mode, system_text_digest, CatalogAnswer,
-    CatalogRequest, SystemTextItem,
+    CatalogRequest, SystemTextAnswer, SystemTextItem,
 };
 use cortexkit_role_tool_provider::CallMode;
 use serde_json::{json, Value};
@@ -55,7 +55,14 @@ pub(super) struct Sidekick {
     pub tool: ReaderTool,
     pub item: Value,
     pub guidance: String,
+    pub guidance_digests: Value,
     pub catalog_digest: String,
+}
+
+/// The digests a provider sent with its guidance, as the lab records them.
+pub(super) fn guidance_digests(guidance: &SystemTextAnswer) -> Value {
+    json!({"item_digest":guidance.item_digest,"preflight_digest":guidance.preflight_digest,
+        "composition_digest":guidance.composition_digest})
 }
 
 /// The lab may fetch only a preset that offers exactly the read-only research
@@ -138,6 +145,7 @@ pub(super) async fn sidekick_tool<C: RunnerClient>(
     let guidance = catalog
         .system_text
         .ok_or_else(|| error("catalog did not return system_text guidance"))?;
+    let guidance_digests = guidance_digests(&guidance);
     let text = guidance
         .text
         .filter(|text| !text.is_empty())
@@ -160,6 +168,7 @@ pub(super) async fn sidekick_tool<C: RunnerClient>(
         },
         item: json!({"provider": SIDEKICK_PROVIDER, "preset": request.preset, "params": request.params}),
         guidance: text,
+        guidance_digests,
         catalog_digest: catalog.catalog_digest,
     })
 }

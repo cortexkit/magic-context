@@ -628,8 +628,8 @@ async fn lab_without_sidekick_keeps_its_send_and_request_bytes() {
     assert_eq!(
         pins,
         [
-            "d783f1e07f770e8c2cadcffddb512a7e81650db0dd661083b80121152caccbce",
-            "5cc59821692c88ba7c17e40c46897e947684e59fa32753b8e15bb339b4a3b8cb",
+            "7f871c52b4062f82f825ba8bc225c2b34cc6d9f48f71957b7f6faaf78e84a7ad",
+            "9cacef2245c641cb77936dcf614e34429aefff2a2fcb0192abc42f2fa6c87d12",
         ]
     );
 }

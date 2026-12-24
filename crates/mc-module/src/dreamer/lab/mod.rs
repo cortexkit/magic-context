@@ -36,7 +36,7 @@ use cortexkit_role_tool_provider::catalog::{
     self, composition_digest, CatalogAnswer, CatalogRequest, SystemTextItem,
 };
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use crate::attribution::{Attribution, Purpose};
 use crate::child_scopes::{WorkerScope, WorkerScopeGuard, LAB_WORKER_SCOPE};
@@ -678,7 +678,7 @@ impl Lab {
             (AFT_PROVIDER, String::new()),
             (plan::SIDEKICK_PROVIDER, String::new()),
         ]);
-        let mut tool_guidance_digests = None;
+        let mut tool_guidance_digests = Map::new();
         let mut providers = BTreeMap::new();
         let mut tool_items = Vec::new();
         if let Some(reader) = reader {
@@ -696,7 +696,7 @@ impl Lab {
             if reader == AFT_PROVIDER {
                 let (text, digests) = reader_guidance(reader, preset, &catalog, &definitions)?;
                 tool_guidance.insert(AFT_PROVIDER, text.to_owned());
-                tool_guidance_digests = Some(json!({(AFT_PROVIDER): digests}));
+                tool_guidance_digests.insert(AFT_PROVIDER.into(), digests);
             }
             for tool in &definitions {
                 tools.insert(tool.name.clone(), true);
@@ -732,6 +732,7 @@ impl Lab {
                 guidance_bytes: sidekick.guidance.len(),
             });
             tool_guidance.insert(plan::SIDEKICK_PROVIDER, sidekick.guidance);
+            tool_guidance_digests.insert(plan::SIDEKICK_PROVIDER.into(), sidekick.guidance_digests);
             if default_root.is_some() {
                 Vec::new()
             } else {
@@ -1263,7 +1264,8 @@ pub(super) struct Prepared {
     pub system: String,
     pub prompt: String,
     reader_tools: Vec<Value>,
-    tool_guidance_digests: Option<Value>,
+    /// By provider; empty when no offered provider sent guidance.
+    tool_guidance_digests: Map<String, Value>,
     sidekick_catalog: Option<SidekickCatalog>,
     service_tier: Option<ServiceTier>,
     pub plan: PlanRun,
@@ -1311,8 +1313,8 @@ impl Observed {
         }
         let mut request = json!({"system_text":prepared.system, "first_message":prepared.prompt,
             "lab_tools":lab_tools, "reader_tools_at_preflight":prepared.reader_tools});
-        if let Some(digests) = &prepared.tool_guidance_digests {
-            request["tool_guidance_digests"] = digests.clone();
+        if !prepared.tool_guidance_digests.is_empty() {
+            request["tool_guidance_digests"] = json!(prepared.tool_guidance_digests);
         }
         self.request = Some(request);
     }
@@ -1425,11 +1427,7 @@ pub(crate) fn reader_guidance<'a>(
             "{provider} {preset} catalog system_text.item_digest does not match its text"
         ));
     }
-    Ok((
-        text,
-        json!({"item_digest":guidance.item_digest,"preflight_digest":guidance.preflight_digest,
-        "composition_digest":guidance.composition_digest}),
-    ))
+    Ok((text, plan::guidance_digests(guidance)))
 }
 
 pub(crate) fn composition_tools(mut tools: Vec<plan::ReaderTool>) -> Vec<Value> {

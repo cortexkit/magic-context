@@ -142,6 +142,23 @@ impl Persona {
             .render("first-message", &first_facts, RenderLimits::default())
             .map_err(show)?
             .text;
+        // A template without a provider's slot renders without an error, so
+        // the run would measure a model that was never told how to use the
+        // tools. The ends are ignored because a template may trim them.
+        let missing: Vec<String> = tool_guidance
+            .iter()
+            .filter(|(_, text)| {
+                let text = text.trim();
+                !system.contains(text) && !message.contains(text)
+            })
+            .map(|(provider, _)| format!("{{{{ tool_guidance.{provider} }}}}"))
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!(
+                "the rendered persona leaves out the guidance of an offered tool provider; add {} to PERSONA.md or first-message.md",
+                missing.join(" and ")
+            ));
+        }
         Ok((system, message))
     }
 }
