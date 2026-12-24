@@ -1,5 +1,6 @@
 import { isRecord } from "../../shared/record-type-guard";
 import { hasAnthropicPartMetadata, isInActiveAnthropicTurn } from "./active-anthropic-turn";
+import { isSentAssistantMessage, messageContent, messageRole } from "./assistant-on-wire";
 import { removeReasoningParts } from "./reasoning-removal";
 import { isAnthropicFamilyRoute } from "./sentinel";
 import {
@@ -9,17 +10,9 @@ import {
 } from "./strip-content";
 import type { MessageLike, TagTarget } from "./tag-messages";
 
+export { isSentAssistantMessage } from "./assistant-on-wire";
+
 const THINKING_TYPES = new Set(["reasoning", "thinking", "redacted_thinking"]);
-
-function role(message: unknown): unknown {
-    if (!isRecord(message)) return undefined;
-    return isRecord(message.info) ? message.info.role : message.role;
-}
-
-function content(message: unknown): unknown {
-    if (!isRecord(message)) return undefined;
-    return Array.isArray(message.parts) ? message.parts : message.content;
-}
 
 /**
  * First index of the active Anthropic turn: everything after the last real user
@@ -45,30 +38,6 @@ export function latestAssistantTurnStart(messages: readonly unknown[]): number {
 /** Signed blocks are frozen for the whole tool loop, not just its newest step. */
 export function latestAssistantTurnMessages<T>(messages: readonly T[]): Set<T> {
     return new Set(messages.slice(latestAssistantTurnStart(messages)));
-}
-
-/**
- * Whether the host puts this assistant row on the wire. A row the host drops
- * is not part of any turn the provider sees. OpenCode 1 drops a row carrying
- * an error unless the error is an abort and the row holds more than step
- * markers and reasoning. Pi drops rows that stopped on an error or an abort.
- * OpenCode 2 hands a failed row over with no content. A row with no content
- * sends nothing on any host.
- */
-export function isSentAssistantMessage(message: unknown): boolean {
-    if (!isRecord(message) || role(message) !== "assistant") return false;
-    const parts = content(message);
-    if (!Array.isArray(parts) || parts.length === 0) return false;
-    if (message.stopReason === "error" || message.stopReason === "aborted") return false;
-    const error = isRecord(message.info) ? message.info.error : undefined;
-    if (error === undefined || error === null) return true;
-    return (
-        isRecord(error) &&
-        error.name === "MessageAbortedError" &&
-        parts.some(
-            (part) => isRecord(part) && part.type !== "step-start" && part.type !== "reasoning",
-        )
-    );
 }
 
 /**
@@ -185,8 +154,8 @@ export function hasActiveAnthropicThinkingTurn(
 ): boolean {
     const familyRoute = isAnthropicFamilyRoute(provider, model);
     for (const message of messages.slice(latestAssistantTurnStart(messages))) {
-        if (role(message) !== "assistant") continue;
-        const parts = content(message);
+        if (messageRole(message) !== "assistant") continue;
+        const parts = messageContent(message);
         if (!Array.isArray(parts)) continue;
         if (parts.some((part) => isAnthropicThinkingPart(part, familyRoute))) return true;
     }

@@ -1,3 +1,4 @@
+import { markProviderRunCalls } from "../../hooks/magic-context/assistant-on-wire";
 import { isDroppedToolOutput } from "../../hooks/magic-context/ctx-reduce-nudge";
 import {
     instructionRowSource,
@@ -579,6 +580,16 @@ export function adaptPayload(
             });
         }
         if (cutOff) markCutOffParts(mapped.info, cutOffParts);
+        // The host puts no result message behind a call the provider ran itself
+        // (its result stays in this message), nor behind a result whose call is
+        // missing. A converted OpenCode 1 row always goes back as a local call.
+        const providerRunCalls = [...byCallID]
+            .filter(
+                ([, bridge]) =>
+                    !bridge.native && (!bridge.call || bridge.call.providerExecuted === true),
+            )
+            .map(([callID]) => callID);
+        if (providerRunCalls.length > 0) markProviderRunCalls(mapped.info, providerRunCalls);
         originals.set(mapped, message);
         const instruction = instructionRows.get(nativeRowID(message) ?? "");
         if (message.role === "system" && instruction)

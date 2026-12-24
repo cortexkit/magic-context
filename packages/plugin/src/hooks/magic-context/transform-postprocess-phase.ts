@@ -1,6 +1,7 @@
 import { compareOpenCodeMessagesByCanonicalOrder } from "../../features/magic-context/compaction-marker";
 import {
     type FrozenReasoningPart,
+    MERGED_REASONING_PARTS_PREFIX,
     readFrozenMergedReasoningParts,
 } from "../../features/magic-context/merged-reasoning-decisions";
 import {
@@ -5475,6 +5476,15 @@ export async function runPostTransformPhase(
                     (id) => !mergedReasoningStrippedIds.has(id),
                 );
                 if (newlyDetectedIds.length > 0) {
+                    // Messages that still send thinking: an id already saved was
+                    // chosen before, and the other two sets hold messages whose
+                    // thinking earlier passes took out whole.
+                    const newlyStrippedIds = newlyDetectedIds.filter(
+                        (id) =>
+                            !id.startsWith(MERGED_REASONING_PARTS_PREFIX) &&
+                            !frozenThinkingBindingMessageIds.has(id) &&
+                            !removedReasoningIds.has(id),
+                    );
                     const persisted = addMergedReasoningStrippedIds(
                         args.db,
                         args.sessionId,
@@ -5491,6 +5501,19 @@ export async function runPostTransformPhase(
                         // consecutive assistants and strips the later ones: a removal
                         // from the middle of the history.
                         recordFirstApplicationWireEdit(true);
+                        if (newlyStrippedIds.length > 0) {
+                            const committed = readFrozenMergedReasoningParts(
+                                mergedReasoningStrippedIds,
+                            );
+                            const parts = newlyStrippedIds.reduce(
+                                (sum, id) => sum + (committed.get(id)?.length ?? 0),
+                                0,
+                            );
+                            sessionLog(
+                                args.sessionId,
+                                `neighbouring assistant messages: removing ${parts} thinking part(s) from ${newlyStrippedIds.length} message(s); the provider merges assistant messages with nothing between them and refuses thinking behind other parts`,
+                            );
+                        }
                     } else {
                         failPass("merged-reasoning-strip-persistence-failure");
                         sessionLog(

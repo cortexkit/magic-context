@@ -7,6 +7,11 @@ import { isMarkerOnlyText } from "../../shared/marker-only-text";
 import { createProcessedImageEligibility } from "../../shared/processed-image-eligibility";
 import { isRecord } from "../../shared/record-type-guard";
 import {
+    assistantSendsNothing,
+    sendsToolResultMessage,
+    UNSENT_PART_TYPES,
+} from "./assistant-on-wire";
+import {
     isSentinel,
     makeSentinel,
     makeWholeMessageSentinel,
@@ -445,20 +450,6 @@ export function stripInlineThinking(
     return stripped;
 }
 
-// Parts that the AI SDK ignores when converting OpenCode messages to the
-// Anthropic request body. Treating them as invisible when deciding whether
-// a reasoning part lands at the start of the eventual assistant block.
-const REASONING_IGNORED_PART_TYPES = new Set([
-    "step-start",
-    "step-finish",
-    "snapshot",
-    "patch",
-    "agent",
-    "retry",
-    "subtask",
-    "compaction",
-]);
-
 // Every part type that becomes an Anthropic thinking/redacted_thinking block
 // on the wire. OpenCode's internal "reasoning" gets converted by @ai-sdk
 // into a thinking block, while "thinking" and "redacted_thinking" are the
@@ -471,7 +462,7 @@ function hasReasoningReplayContent(message: MessageLike): boolean {
     return message.parts.some((part) => {
         if (!isRecord(part) || part.ignored === true) return false;
         const type = typeof part.type === "string" ? part.type : "";
-        if (REASONING_IGNORED_PART_TYPES.has(type)) return false;
+        if (UNSENT_PART_TYPES.has(type)) return false;
         return type !== "text" || typeof part.text !== "string" || part.text.trim().length > 0;
     });
 }
@@ -514,7 +505,22 @@ interface MergedReasoningStripPlan {
     stripIndices: number[];
 }
 
+/**
+ * Which assistant messages count as one run, that is, as one message to
+ * Anthropic, which accepts thinking only at its start.
+ *
+ * - `served`: judged on what the host sends. A tool result goes out as a
+ *   message of its own, so a message that still sends a call ends its run, and
+ *   a row that sends nothing is passed over. Every new choice uses this.
+ * - `listed`: judged on the roles in the message list alone, in which a whole
+ *   tool loop looks like one run. Older versions chose this way and saved only
+ *   the message id, not the parts, so replaying such an id has to repeat the
+ *   same judgement. Anything else would change bytes that are already cached.
+ */
+type AssistantRunRule = "served" | "listed";
+
 function planMergedAssistantReasoningStrip(
+    runRule: AssistantRunRule,
     messages: MessageLike[],
     mutationExemptMessage?: MessageLike,
     frozenMessageIds?: ReadonlySet<string>,
@@ -532,6 +538,10 @@ function planMergedAssistantReasoningStrip(
             keptReasoningInRun = false;
             continue;
         }
+        if (runRule === "served" && assistantSendsNothing(message)) continue;
+        // The role the next message in the list finds in front of it.
+        const roleBehind =
+            runRule === "served" && sendsToolResultMessage(message) ? "tool" : role;
 
         const firstInRun = prevRole !== "assistant";
         if (firstInRun) keptReasoningInRun = false;
@@ -541,7 +551,7 @@ function planMergedAssistantReasoningStrip(
             message === mutationExemptMessage ||
             frozenMessageIds?.has(message.info.id ?? "")
         ) {
-            prevRole = role;
+            prevRole = roleBehind;
             continue;
         }
 
@@ -564,7 +574,7 @@ function planMergedAssistantReasoningStrip(
                 const part = message.parts[i];
                 if (!isRecord(part)) continue;
                 const partType = part.type as string;
-                if (REASONING_IGNORED_PART_TYPES.has(partType)) continue;
+                if (UNSENT_PART_TYPES.has(partType)) continue;
                 if (part.ignored === true) continue;
                 if (isSentinel(part)) continue;
                 // Anthropic has already accepted newest assistants with a leading
@@ -598,7 +608,7 @@ function planMergedAssistantReasoningStrip(
         }
         if (stripIndices.length > 0) plan.push({ message, stripIndices });
 
-        prevRole = role;
+        prevRole = roleBehind;
     }
 
     return plan;
@@ -819,6 +829,7 @@ export function findMergedReasoningStripCandidateIds(
 
     const ids = new Set<string>();
     for (const entry of planMergedAssistantReasoningStrip(
+        "served",
         messages,
         options?.mutationExemptMessage,
     )) {
@@ -838,10 +849,12 @@ export function findMergedReasoningStripCandidateIds(
  *    original response."
  *
  * (1) ACROSS assistants: @ai-sdk/anthropic's groupIntoBlocks merges
- *     consecutive OpenCode assistant messages into one Anthropic assistant
- *     block. Each source assistant's signed reasoning gets emitted as its
- *     own thinking block — the merged block ends up with thinking
- *     INTERLEAVED between text/tool_use.
+ *     assistant messages with no user or tool message between them on the wire
+ *     into one Anthropic assistant block. Each source assistant's signed
+ *     reasoning gets emitted as its own thinking block — the merged block
+ *     ends up with thinking INTERLEAVED between text/tool_use. The steps of a
+ *     tool loop are not merged: the host sends each step's tool results as a
+ *     message between two steps.
  *
  * (2) WITHIN ONE assistant: opus-4.7 with interleaved thinking produces
  *     multiple reasoning parts in a single OpenCode assistant message
@@ -854,7 +867,8 @@ export function findMergedReasoningStripCandidateIds(
  * thinking block must be the very first non-metadata part.
  *
  * Rule enforced here:
- *   - For each consecutive assistant run, keep AT MOST ONE reasoning part.
+ *   - For each run of assistant messages (see `AssistantRunRule`), keep AT
+ *     MOST ONE reasoning part.
  *   - That reasoning part must be the first non-metadata content part of
  *     the first assistant in the run. Otherwise strip all reasoning from
  *     the run.
@@ -864,9 +878,9 @@ export function findMergedReasoningStripCandidateIds(
  *   - When frozenMessageIds is supplied, mutate only those persisted ids. An
  *     empty set therefore performs replay without first-applying new candidates.
  *
- * Trade-off: the model loses visibility into its own intermediate-step
- * reasoning for multi-step turns. The first step's reasoning is preserved
- * when possible, which carries enough cache continuity for Anthropic.
+ * Trade-off: where a run does hold several messages, for example after a
+ * dropped tool call left nothing between two steps, the model loses the
+ * reasoning of every message but the first.
  *
  * Upstream bug (track with smart note #38, remove this workaround when
  * fixed): @ai-sdk/anthropic's groupIntoBlocks +
@@ -906,6 +920,10 @@ export function stripReasoningFromAssistantIds(
 /**
  * Record which reasoning parts to remove before first application. Also retain
  * the plain message id for older readers that do not understand part selections.
+ *
+ * A message that has only the plain id saved was chosen by an older version.
+ * It gets the parts its replay removes anyway, so the saved choice from then on
+ * no longer depends on the messages around it and its bytes stay the same.
  */
 export function findMergedReasoningStripDecisions(
     messages: MessageLike[],
@@ -916,12 +934,24 @@ export function findMergedReasoningStripDecisions(
     if (providerID !== "anthropic") return [];
     const frozenParts = readFrozenMergedReasoningParts(frozenIds);
     const decisions: string[] = [];
-    for (const entry of planMergedAssistantReasoningStrip(
-        messages,
-        options?.mutationExemptMessage,
-        new Set(frozenParts.keys()),
-        options?.protectedMessages,
-    )) {
+    const chosenByOlderVersion = (message: MessageLike): boolean => {
+        const id = message.info.id;
+        return typeof id === "string" && frozenIds.has(id) && !frozenParts.has(id);
+    };
+    const plan = (runRule: AssistantRunRule) =>
+        planMergedAssistantReasoningStrip(
+            runRule,
+            messages,
+            options?.mutationExemptMessage,
+            new Set(frozenParts.keys()),
+            options?.protectedMessages,
+        );
+    for (const entry of [
+        ...plan("served").filter(({ message }) => !chosenByOlderVersion(message)),
+        ...(messages.some(chosenByOlderVersion)
+            ? plan("listed").filter(({ message }) => chosenByOlderVersion(message))
+            : []),
+    ]) {
         const id = entry.message.info.id;
         if (typeof id !== "string" || id.length === 0 || frozenParts.has(id)) continue;
         const parts = entry.stripIndices.map((index) => {
@@ -980,11 +1010,14 @@ export function stripReasoningFromMergedAssistants(
             stripped++;
         }
     }
-    // Bare legacy ids lack exact part evidence. Replay the established layout
-    // rule rather than first-stripping a previously kept sibling on a defer.
+    // With saved ids this loop only replays the ones an older version saved
+    // without their parts, by the rule that version chose them with, rather than
+    // first-stripping a previously kept sibling on a defer. Without saved ids it
+    // is a new choice over the whole list.
     // Active-turn protection applies to first selection, not frozen replay.
     // An anchored recovery may explicitly retain the rejected turn's originals.
     for (const entry of planMergedAssistantReasoningStrip(
+        options?.frozenMessageIds ? "listed" : "served",
         messages,
         options?.mutationExemptMessage,
         options?.frozenPartMessageIds ?? new Set(frozenParts.keys()),
