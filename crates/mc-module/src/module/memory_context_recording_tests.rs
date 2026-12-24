@@ -189,6 +189,57 @@ async fn workspace_head_project_and_plain_chats_keep_their_own_memory_scope() {
     assert_eq!(fixture.client.0.lock().unwrap().fleet_reads, 0);
 }
 
+/// ck-mc restarts under a running chat: its next memory call can come before
+/// the runner sets the chat up again.
+#[tokio::test]
+async fn workspace_head_memory_calls_work_after_a_restart_before_the_next_setup() {
+    let mut fixture = Fixture::new(Reply::NoProject);
+    fixture.route.project = None;
+    fixture.client.0.lock().unwrap().fleet = Some(fleet("workspace_head", None));
+    let module = fixture.start();
+    fixture.setup(&module).await;
+    drop(module);
+
+    let module = fixture.start();
+    let write = |content: &str| {
+        module.tool(
+            &fixture.route,
+            "ctx_memory",
+            json!({"action":"write", "category":"PROJECT_RULES", "content":content}),
+        )
+    };
+    write("Review every deployment.").await.unwrap();
+    let reads = fixture.client.0.lock().unwrap().fleet_reads;
+    write("Write the release notes first.").await.unwrap();
+    assert_eq!(fixture.client.0.lock().unwrap().fleet_reads, reads);
+    let owners: Vec<(String, String)> = module
+        .inner
+        .db
+        .as_ref()
+        .unwrap()
+        .with_connection(|conn| {
+            conn.prepare("SELECT level, owner_id FROM memories ORDER BY id")?
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect()
+        })
+        .unwrap();
+    assert_eq!(owners, vec![("agent".to_owned(), AGENT.to_owned()); 2]);
+
+    // The agent has left the fleet meanwhile: the stored context gives it nothing.
+    drop(module);
+    fixture.client.0.lock().unwrap().fleet = Some(json!({"result":{"agents":[]}}));
+    let module = fixture.start();
+    let refused = module
+        .tool(
+            &fixture.route,
+            "ctx_memory",
+            json!({"action":"write", "category":"PROJECT_RULES", "content":"not learned"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused, ModuleError::Tool(NO_PROJECT.into()));
+}
+
 #[tokio::test]
 async fn workspace_head_setup_rebuilds_for_moves_and_failed_fleet_reads() {
     const MOVED: &str = "wk-moved";

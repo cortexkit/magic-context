@@ -417,7 +417,15 @@ pub(super) async fn ensure<C: RunnerClient + Send + Sync + 'static>(
             .fleet_placement
             .reject_project(&route.session, project);
     }
-    if folder.is_none() && !at_setup {
+    // The stored context doesn't hold the workspace a workspace-level agent
+    // belongs to, so its first memory call after a restart asks as a Setup
+    // would; without the answer the call would be refused.
+    let summarizer = setup.map_or_else(|| session.features().summarizer, |it| it.summarizer);
+    let fleet_agent = route
+        .agent_id
+        .as_deref()
+        .filter(|_| stamped.is_none() && summarizer);
+    if folder.is_none() && !at_setup && fleet_agent.is_none() {
         return;
     }
     let keep_live_pack =
@@ -437,10 +445,6 @@ pub(super) async fn ensure<C: RunnerClient + Send + Sync + 'static>(
                 .current_memory_context()
                 .is_none_or(|context| context.session_read_incomplete)
     });
-    let fleet_agent = route
-        .agent_id
-        .as_deref()
-        .filter(|_| stamped.is_none() && setup.is_some_and(|features| features.summarizer));
     let (mut answer, agent, head) = tokio::join!(
         async {
             match folder.as_deref() {

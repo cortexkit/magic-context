@@ -367,21 +367,16 @@ async fn switch_view_of_a_restored_chat_loads_its_memory_context_first() {
     let views = offered(&f);
     assert_eq!(views.len(), 1);
     assert!(
-        views[0].edits.iter().any(|edit| matches!(
-            &edit.op,
-            EditOp::Insert { message, .. }
-                if message.texts.iter().any(|text| text.contains("deploys on Fridays"))
-        )),
+        inserts(&views[0], "deploys on Fridays"),
         "{:?}",
         views[0].edits
     );
 }
 
-#[tokio::test(start_paused = true)]
-async fn switch_view_keeps_the_live_workspace_heads_memory_without_rereading_placement() {
-    use std::sync::atomic::Ordering::Relaxed;
-
-    let mut f = chat(Mode::Publish).await;
+/// The chat of an agent that heads a workspace and works in no project, with
+/// one memory of its own.
+async fn workspace_agents_chat(mode: Mode) -> Fixture {
+    let mut f = chat(mode).await;
     let agent = "agent_0000000000000002";
     f.route.project = None;
     f.route.agent_id = Some(agent.into());
@@ -395,6 +390,20 @@ async fn switch_view_keeps_the_live_workspace_heads_memory_without_rereading_pla
             [agent],
         ))
         .unwrap();
+    f
+}
+
+fn inserts(view: &View, text: &str) -> bool {
+    view.edits.iter().any(|edit| {
+        matches!(&edit.op, EditOp::Insert { message, .. } if message.texts.iter().any(|t| t.contains(text)))
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn switch_view_keeps_the_live_workspace_heads_memory_without_rereading_placement() {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    let f = workspace_agents_chat(Mode::Publish).await;
     let module = f.start().await;
     let reads = f.trace.fleet_reads.load(Relaxed);
     assert_eq!(reads, 1, "Setup learns the chat's workspace placement");
@@ -408,13 +417,39 @@ async fn switch_view_keeps_the_live_workspace_heads_memory_without_rereading_pla
     let newest = views.last().expect("the runner got the wrap-up view");
     assert_eq!(cut(newest), Some("m23"));
     assert!(
-        newest.edits.iter().any(|edit| matches!(
-            &edit.op,
-            EditOp::Insert { message, .. }
-                if message.texts.iter().any(|text| text.contains("The agent reviews deployments."))
-        )),
+        inserts(newest, "The agent reviews deployments."),
         "the wrap-up view lost the agent's memory: {:?}",
         newest.edits
     );
     assert_eq!(f.trace.fleet_reads.load(Relaxed), reads);
+}
+
+/// A memory call after a restart loads the chat's saved memory context, which
+/// does not say where the agent belongs. When that could not be read at the
+/// call, the view that follows still has to read it.
+#[tokio::test(start_paused = true)]
+async fn switch_view_after_a_restart_and_a_memory_call_keeps_the_agents_own_memories() {
+    let f = workspace_agents_chat(Mode::BlockedResult).await;
+    stopped_before_the_view(&f).await;
+    let module = f.new_module();
+    let fleet = f.trace.fleet.lock().unwrap().take();
+    let listed = module
+        .tool(
+            &f.route,
+            "ctx_memory",
+            json!({"action":"list","content":"","category":"","ids":[]}),
+        )
+        .await;
+    assert!(listed.is_err(), "nothing says yet where the agent belongs");
+    *f.trace.fleet.lock().unwrap() = fleet;
+    module.resume_saved_wrapups().await;
+    f.idle(&module).await;
+    let views = offered(&f);
+    let newest = views.last().expect("the runner got the wrap-up view");
+    assert_eq!(cut(newest), Some("m23"));
+    assert!(
+        inserts(newest, "The agent reviews deployments."),
+        "{:?}",
+        newest.edits
+    );
 }
