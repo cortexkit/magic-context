@@ -16,6 +16,7 @@ import {
 	toolImageHistories,
 } from "./__tests__/omp-fold-shapes";
 import {
+	piDispatchMismatchDiagnostic,
 	piDispatchRowCount,
 	piPreparedDispatchRowLimit,
 	piPreparedStructureMismatch,
@@ -157,12 +158,27 @@ for (const host of customHosts)
 			expect(piPreparedDispatchRowLimit(structure)).toBe(5);
 			// What the host sends after it dropped the oldest image for a limit.
 			const note = foldText("[1 image omitted: provider image limit]");
+			const trimmed = [
+				foldText("a picture"),
+				...(host.version.startsWith("18.") ? [] : [note]),
+			];
 			expect(
 				difference(
-					await host.send(history(foldText("a picture"), note), model),
+					await host.send(history(...trimmed), model),
 					messages,
 					model,
 				),
 			).toBeUndefined();
+			// The refusal's log compares the rows that were really expected.
+			const changed = JSON.parse(
+				JSON.stringify(body).replace("T05F", "T1RIRVI="),
+			);
+			const mismatch = difference(changed, messages, model) ?? "";
+			expect(mismatch).toContain("comparison=content");
+			const log = piDispatchMismatchDiagnostic(changed, structure, mismatch);
+			expect(log.expected).toHaveLength(log.actual.length);
+			expect(log.expected.map(({ role }) => role)).toEqual(
+				log.actual.map(({ role }) => role),
+			);
 		});
 	}

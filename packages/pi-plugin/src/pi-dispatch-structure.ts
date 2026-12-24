@@ -2392,7 +2392,7 @@ export function piPreparedStructureMismatch(
 				? (prepared.responsesMessages ?? prepared.messages)
 				: prepared.api === "openai-completions"
 					? (prepared.chatMessages ?? prepared.messages)
-					: (prepared.googleMessages ?? prepared.messages);
+					: prepared.messages;
 			const firstUser = routeRows.indexOf(root);
 			if (firstUser < 0) return mismatch;
 			const filtered = piWithoutDateReminders(
