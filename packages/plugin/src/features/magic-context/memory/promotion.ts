@@ -6,7 +6,7 @@ import { computeNormalizedHash } from "./normalize-hash";
 import {
     getMemoryByHash,
     getMemoryById,
-    insertMemory,
+    insertMemoryIdempotent,
     updateMemorySeenCount,
 } from "./storage-memory";
 import { saveEmbeddingIfHashMatches } from "./storage-memory-embeddings";
@@ -85,8 +85,11 @@ export function promoteSessionFactsDurable(
             expiresAt: resolveExpiresAt(fact.category),
         };
 
-        const memory = insertMemory(db, memoryInput);
-        newMemoryRefs.push({ memoryId: memory.id, content: memory.content });
+        // Another process can store the same fact after the lookup above. Its
+        // row then counts as seen again, like one the lookup finds, and that
+        // process embeds it.
+        const { memory, inserted } = insertMemoryIdempotent(db, memoryInput);
+        if (inserted) newMemoryRefs.push({ memoryId: memory.id, content: memory.content });
         factsPromoted += 1;
     }
 

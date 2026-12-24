@@ -53,6 +53,7 @@ import {
 	hasMemoryClassifiedAtColumn,
 	hasMemoryShareableColumn,
 	insertMemory,
+	insertMemoryIdempotent,
 	type Memory,
 	type MemoryCategory,
 	mergeMemoryStats,
@@ -628,13 +629,21 @@ export function createCtxMemoryTool(
 					);
 				}
 
-				const memory = insertMemory(deps.db, {
+				// Another process can store the same memory after the lookup above.
+				// Its row, which may even be archived by now, gets the same answer
+				// as a row the lookup finds.
+				const { memory, inserted } = insertMemoryIdempotent(deps.db, {
 					projectPath: projectIdentity,
 					category: rawCategory,
 					content,
 					sourceSessionId: sessionId,
 					sourceType: dreamerAllowed ? "dreamer" : "agent",
 				});
+				if (!inserted) {
+					return ok(
+						`Memory already exists [ID: ${memory.id}] in ${rawCategory} (seen count incremented).`,
+					);
+				}
 
 				queueEmbedding({ deps, projectIdentity, memoryId: memory.id, content });
 				// Do NOT invalidate the m[0]/m[1] cache here. An additive write is a
@@ -852,19 +861,6 @@ export function createCtxMemoryTool(
 				}
 
 				const normalizedHash = computeNormalizedHash(content);
-				const duplicate = getMemoryByHash(
-					deps.db,
-					projectIdentity,
-					category,
-					normalizedHash,
-				);
-				const canonicalExisting =
-					duplicate && ids.includes(duplicate.id) ? duplicate : null;
-				if (duplicate && !canonicalExisting) {
-					return err(
-						`Error: Memory content already exists as ID ${duplicate.id}; update or archive existing duplicates instead.`,
-					);
-				}
 
 				// Aggregate stats from all source memories.
 				const mergedSeenCount = sourceMemories.reduce(
@@ -905,8 +901,25 @@ export function createCtxMemoryTool(
 					: "active";
 
 				let canonicalMemory!: Memory;
+				let conflictId: number | undefined;
 				deps.db
 					.transaction(() => {
+						// Looked up under the writer lock: a row another process stores
+						// with this content before the lock refuses the merge instead of
+						// failing the insert, and none can appear after it.
+						const duplicate = getMemoryByHash(
+							deps.db,
+							projectIdentity,
+							category,
+							normalizedHash,
+						);
+						const canonicalExisting =
+							duplicate && ids.includes(duplicate.id) ? duplicate : null;
+						if (duplicate && !canonicalExisting) {
+							conflictId = duplicate.id;
+							return;
+						}
+
 						let canonicalContentChanged = false;
 						if (canonicalExisting) {
 							// One of the source memories already has the merged content.
@@ -975,6 +988,11 @@ export function createCtxMemoryTool(
 						}
 					})
 					.immediate();
+				if (conflictId !== undefined) {
+					return err(
+						`Error: Memory content already exists as ID ${conflictId}; update or archive existing duplicates instead.`,
+					);
+				}
 
 				queueEmbedding({
 					deps,

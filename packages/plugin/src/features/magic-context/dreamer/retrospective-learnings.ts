@@ -2,7 +2,7 @@ import type { Database } from "../../../shared/sqlite";
 import { unescapeXml } from "../../../shared/xml-unescape";
 import { V2_MEMORY_CATEGORIES } from "../memory/constants";
 import { computeNormalizedHash } from "../memory/normalize-hash";
-import { getMemoryByHash, insertMemory } from "../memory/storage-memory";
+import { getMemoryByHash, insertMemoryIdempotent } from "../memory/storage-memory";
 import type { MemoryCategory } from "../memory/types";
 import { insertUserMemoryCandidates } from "../user-memory/storage-user-memory";
 
@@ -178,7 +178,9 @@ export function applyRetrospectiveLearnings(args: {
                 computeNormalizedHash(learning.content),
             );
             if (existing) continue;
-            insertMemory(args.db, {
+            // Another process can store the same learning after that lookup. Its
+            // row counts as seen once more, and nothing was written here.
+            const { inserted } = insertMemoryIdempotent(args.db, {
                 projectPath: args.projectIdentity,
                 category: learning.category,
                 content: learning.content,
@@ -186,7 +188,7 @@ export function applyRetrospectiveLearnings(args: {
                 sourceType: "dreamer",
                 metadataJson: JSON.stringify({ source: "retrospective" }),
             });
-            result.memoryWritten += 1;
+            if (inserted) result.memoryWritten += 1;
             continue;
         }
 
