@@ -146,7 +146,9 @@ describe("Pi deferred compaction marker manager", () => {
 			expect(appendCompaction).toHaveBeenCalledWith(
 				"summary",
 				"entry-3",
-				200,
+				// Staged tokensBefore is the chunk size and is never written; this
+				// fixture branch has no host or post-compaction usage to report.
+				0,
 				{ source: "magic-context", lastCompactedOrdinal: 2 },
 				true,
 			);

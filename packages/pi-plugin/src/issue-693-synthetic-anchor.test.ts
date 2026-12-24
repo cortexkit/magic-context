@@ -126,7 +126,8 @@ for (const harness of ["pi", "omp"] as const) {
 						expect(appendCompaction).toHaveBeenCalledWith(
 							captured.summary,
 							"u1",
-							2151,
+							// Staged tokensBefore is ignored; fixture replies carry no usage, so size is 0.
+							0,
 							{ source: "magic-context", lastCompactedOrdinal: 6988 },
 							true,
 						);

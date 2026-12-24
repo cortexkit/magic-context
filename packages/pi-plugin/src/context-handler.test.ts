@@ -6946,7 +6946,8 @@ describe("registerPiContextHandler", () => {
 				expect(appendCompaction).toHaveBeenCalledWith(
 					"summary",
 					"entry-3",
-					10,
+					// Host usage and fixture assistant usage are both 0 here, so size is unknown.
+					0,
 					expect.objectContaining({ lastCompactedOrdinal: 2 }),
 					true,
 				);
@@ -7248,7 +7249,8 @@ describe("registerPiContextHandler", () => {
 				expect(appendCompaction).toHaveBeenCalledWith(
 					pending.summary,
 					"5fedebb3",
-					1186,
+					// Host getContextUsage() reports 81_000 on the busting pass, not the staged 1186.
+					81_000,
 					{ source: "magic-context", lastCompactedOrdinal: 9 },
 					true,
 				);
