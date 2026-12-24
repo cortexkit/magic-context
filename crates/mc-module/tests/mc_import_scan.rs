@@ -496,6 +496,7 @@ async fn one_table_with_a_chats_rows_is_enough_to_count_it() {
              INSERT INTO compartments
                (session_id, harness, sequence, start_message, end_message, title, content, created_at) VALUES
                ('by-summary', 'opencode', 1, 1, 3, 'one', 'one', 5),
+               ('by-summary-too', 'opencode', 1, 1, 3, 'one', 'one', 5),
                ('two-tables', 'opencode2', 1, 1, 3, 'one', 'one', 5);
              INSERT INTO message_history_source
                (session_id, harness, message_id, message_ordinal, source_version, normalized_content_hash, role, updated_at) VALUES
@@ -503,7 +504,7 @@ async fn one_table_with_a_chats_rows_is_enough_to_count_it() {
         )
         .unwrap();
     let after = stores.page(&listing, None, None).await.opencode1_chats;
-    assert_eq!(after.unwrap() - before.unwrap(), 4);
+    assert_eq!(after.unwrap() - before.unwrap(), 5);
 }
 
 #[tokio::test]
