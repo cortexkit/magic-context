@@ -1,0 +1,27 @@
+{
+  "sidekick": "text",
+  "experimental": {
+    "temporal_awareness": true,
+    "caveman_text_compression": {
+      "enabled": true
+    },
+    "auto_search": {
+      "enabled": true
+    },
+    "git_commit_indexing": {
+      "enabled": true
+    },
+    "mural": true,
+    "user_memories": true,
+    "pin_key_files": true
+  },
+  "historian": {
+    "enabled": true
+  },
+  "dreamer": {
+    "enabled": true,
+    "prompt": "text",
+    "tools": "text",
+    "permission": "text"
+  }
+}

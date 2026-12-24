@@ -1,0 +1,34 @@
+{
+  "dreamer": {
+    "tasks": {
+      "maintain-memory": {
+        "schedule": "0 3 * * *",
+        "broad_interval_days": 1,
+        "prompt": "text",
+        "tools": "text",
+        "permission": "text"
+      },
+      "consolidate": {
+        "schedule": "0 3 * * *",
+        "broad_interval_days": 1,
+        "prompt": "text",
+        "tools": "text",
+        "permission": "text"
+      },
+      "archive-stale": {
+        "schedule": "0 3 * * *",
+        "broad_interval_days": 1,
+        "prompt": "text",
+        "tools": "text",
+        "permission": "text"
+      },
+      "improve": {
+        "schedule": "0 3 * * *",
+        "broad_interval_days": 1,
+        "prompt": "text",
+        "tools": "text",
+        "permission": "text"
+      }
+    }
+  }
+}

@@ -1873,6 +1873,8 @@ mod convert_tests;
 #[cfg(test)]
 mod equivalence_tests;
 #[cfg(test)]
+mod plugin_project_settings_tests;
+#[cfg(test)]
 mod project_vectors_tests;
 #[cfg(test)]
 mod review_tests;

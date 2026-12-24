@@ -1,0 +1,41 @@
+{
+  "sidekick": {
+    "enabled": true
+  },
+  "experimental": {
+    "temporal_awareness": true,
+    "caveman_text_compression": {
+      "enabled": true
+    },
+    "auto_search": {
+      "enabled": true
+    },
+    "git_commit_indexing": {
+      "enabled": true
+    },
+    "mural": {
+      "enabled": true
+    },
+    "user_memories": {
+      "enabled": true
+    },
+    "pin_key_files": {
+      "enabled": true
+    }
+  },
+  "historian": {
+    "enabled": true
+  },
+  "dreamer": {
+    "enabled": true,
+    "prompt": {
+      "enabled": true
+    },
+    "tools": {
+      "enabled": true
+    },
+    "permission": {
+      "enabled": true
+    }
+  }
+}

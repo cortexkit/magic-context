@@ -1,0 +1,18 @@
+{
+  "dreamer": {
+    "schedule": "02:00-06:00",
+    "tasks": [
+      "verify"
+    ],
+    "max_runtime_minutes": 1,
+    "user_memories": {
+      "enabled": true,
+      "promotion_threshold": 2
+    },
+    "pin_key_files": {
+      "enabled": true,
+      "token_budget": 1,
+      "min_reads": 1
+    }
+  }
+}

@@ -1,0 +1,553 @@
+{
+  "enabled": true,
+  "allow_home_project": true,
+  "mural": {
+    "enabled": true,
+    "model": "text"
+  },
+  "transform_mode": "ts",
+  "rust_pipeline": "full_request",
+  "signed_thinking_hold": "off",
+  "rust_provider_preparation": true,
+  "rust_background_enabled": true,
+  "auto_update": true,
+  "language": "de",
+  "profile": "text",
+  "profiles": {
+    "work": {
+      "historian": {
+        "opencode": {
+          "model": "text",
+          "fallback_models": [
+            "text",
+            {
+              "model": "text",
+              "variant": "text"
+            }
+          ],
+          "variant": "text"
+        },
+        "pi": {
+          "model": "text",
+          "fallback_models": [
+            "text",
+            {
+              "model": "text",
+              "thinking_level": "off"
+            }
+          ],
+          "thinking_level": "off"
+        },
+        "omp": {
+          "model": "text",
+          "fallback_models": [
+            "text",
+            {
+              "model": "text",
+              "thinking_level": "off"
+            }
+          ],
+          "thinking_level": "off"
+        },
+        "broca": {
+          "model": "text",
+          "fallback_models": [
+            "text",
+            {
+              "model": "text",
+              "variant": "text"
+            }
+          ],
+          "variant": "text"
+        }
+      },
+      "dreamer": {
+        "opencode": {
+          "model": "text",
+          "fallback_models": [
+            "text",
+            {
+              "model": "text",
+              "variant": "text"
+            }
+          ],
+          "variant": "text"
+        },
+        "pi": {
+          "model": "text",
+          "fallback_models": [
+            "text",
+            {
+              "model": "text",
+              "thinking_level": "off"
+            }
+          ],
+          "thinking_level": "off"
+        },
+        "omp": {
+          "model": "text",
+          "fallback_models": [
+            "text",
+            {
+              "model": "text",
+              "thinking_level": "off"
+            }
+          ],
+          "thinking_level": "off"
+        }
+      }
+    }
+  },
+  "historian": {
+    "temperature": 0,
+    "top_p": 0,
+    "prompt": "text",
+    "tools": {
+      "read": true
+    },
+    "disable": true,
+    "description": "text",
+    "mode": "subagent",
+    "color": "#a1b2c3",
+    "maxSteps": 1,
+    "permission": {
+      "edit": "ask",
+      "bash": "ask",
+      "webfetch": "ask",
+      "doom_loop": "ask",
+      "external_directory": "ask"
+    },
+    "maxTokens": 1,
+    "expand_tools": {
+      "read": "${input.path}"
+    },
+    "opencode": {
+      "model": "text",
+      "fallback_models": [
+        "text",
+        {
+          "model": "text",
+          "variant": "text"
+        }
+      ],
+      "variant": "text",
+      "thinking_level": "text",
+      "prompt": "text",
+      "tools": "text",
+      "permission": "text",
+      "runner": "text",
+      "host_runner": "text",
+      "turn_two": "text"
+    },
+    "pi": {
+      "model": "text",
+      "fallback_models": [
+        "text",
+        {
+          "model": "text",
+          "thinking_level": "off"
+        }
+      ],
+      "thinking_level": "off",
+      "variant": "text",
+      "prompt": "text",
+      "tools": "text",
+      "permission": "text",
+      "runner": "text",
+      "host_runner": "text",
+      "turn_two": "text"
+    },
+    "omp": {
+      "model": "text",
+      "fallback_models": [
+        "text",
+        {
+          "model": "text",
+          "thinking_level": "off"
+        }
+      ],
+      "thinking_level": "off",
+      "variant": "text",
+      "prompt": "text",
+      "tools": "text",
+      "permission": "text",
+      "runner": "text",
+      "host_runner": "text",
+      "turn_two": "text"
+    },
+    "broca": {
+      "model": "text",
+      "fallback_models": [
+        "text",
+        {
+          "model": "text",
+          "variant": "text"
+        }
+      ],
+      "variant": "text",
+      "thinking_level": "text",
+      "runner": "text",
+      "host_runner": "text",
+      "turn_two": "text"
+    },
+    "runner": "broca",
+    "host_runner": {
+      "enabled": true
+    },
+    "two_pass": true,
+    "turn_two": "on",
+    "disallowed_tools": [
+      "*"
+    ]
+  },
+  "dreamer": {
+    "temperature": 0,
+    "top_p": 0,
+    "disable": true,
+    "description": "text",
+    "mode": "subagent",
+    "color": "#a1b2c3",
+    "maxSteps": 1,
+    "maxTokens": 1,
+    "runner": "broca",
+    "opencode": {
+      "model": "text",
+      "fallback_models": [
+        "text",
+        {
+          "model": "text",
+          "variant": "text",
+          "prompt": "text",
+          "tools": "text",
+          "permission": "text"
+        }
+      ],
+      "variant": "text",
+      "tasks": {
+        "curate": {
+          "model": "text",
+          "fallback_models": [
+            "text",
+            {
+              "model": "text",
+              "variant": "text",
+              "prompt": "text",
+              "tools": "text",
+              "permission": "text"
+            }
+          ],
+          "variant": "text",
+          "timeout_minutes": 5,
+          "prompt": "text",
+          "tools": "text",
+          "permission": "text"
+        }
+      },
+      "prompt": "text",
+      "tools": "text",
+      "permission": "text"
+    },
+    "pi": {
+      "model": "text",
+      "fallback_models": [
+        "text",
+        {
+          "model": "text",
+          "thinking_level": "off",
+          "prompt": "text",
+          "tools": "text",
+          "permission": "text"
+        }
+      ],
+      "thinking_level": "off",
+      "tasks": {
+        "curate": {
+          "model": "text",
+          "fallback_models": [
+            "text",
+            {
+              "model": "text",
+              "thinking_level": "off",
+              "prompt": "text",
+              "tools": "text",
+              "permission": "text"
+            }
+          ],
+          "thinking_level": "off",
+          "timeout_minutes": 5,
+          "prompt": "text",
+          "tools": "text",
+          "permission": "text"
+        }
+      },
+      "prompt": "text",
+      "tools": "text",
+      "permission": "text"
+    },
+    "omp": {
+      "model": "text",
+      "fallback_models": [
+        "text",
+        {
+          "model": "text",
+          "thinking_level": "off",
+          "prompt": "text",
+          "tools": "text",
+          "permission": "text"
+        }
+      ],
+      "thinking_level": "off",
+      "tasks": {
+        "curate": {
+          "model": "text",
+          "fallback_models": [
+            "text",
+            {
+              "model": "text",
+              "thinking_level": "off",
+              "prompt": "text",
+              "tools": "text",
+              "permission": "text"
+            }
+          ],
+          "thinking_level": "off",
+          "timeout_minutes": 5,
+          "prompt": "text",
+          "tools": "text",
+          "permission": "text"
+        }
+      },
+      "prompt": "text",
+      "tools": "text",
+      "permission": "text"
+    },
+    "tasks": {
+      "map-memories": {
+        "schedule": "0 3 * * *",
+        "token_budget": 1,
+        "prompt": "text",
+        "tools": "text",
+        "permission": "text"
+      },
+      "verify": {
+        "schedule": "0 3 * * *",
+        "token_budget": 1,
+        "prompt": "text",
+        "tools": "text",
+        "permission": "text"
+      },
+      "verify-broad": {
+        "schedule": "0 3 * * *",
+        "token_budget": 1,
+        "prompt": "text",
+        "tools": "text",
+        "permission": "text"
+      },
+      "curate": {
+        "schedule": "0 3 * * *",
+        "token_budget": 1,
+        "prompt": "text",
+        "tools": "text",
+        "permission": "text"
+      },
+      "compress-cues": {
+        "schedule": "0 3 * * *",
+        "token_budget": 1,
+        "prompt": "text",
+        "tools": "text",
+        "permission": "text"
+      },
+      "classify-memories": {
+        "schedule": "0 3 * * *",
+        "token_budget": 1,
+        "prompt": "text",
+        "tools": "text",
+        "permission": "text"
+      },
+      "retrospective": {
+        "schedule": "0 3 * * *",
+        "token_budget": 1,
+        "recency_days": 1,
+        "prompt": "text",
+        "tools": "text",
+        "permission": "text"
+      },
+      "maintain-docs": {
+        "schedule": "0 3 * * *",
+        "token_budget": 1,
+        "max_tokens": 1,
+        "prompt": "text",
+        "tools": "text",
+        "permission": "text"
+      },
+      "evaluate-smart-notes": {
+        "schedule": "0 3 * * *",
+        "token_budget": 1,
+        "prompt": "text",
+        "tools": "text",
+        "permission": "text"
+      },
+      "review-user-memories": {
+        "schedule": "0 3 * * *",
+        "token_budget": 1,
+        "promotion_threshold": 2,
+        "prompt": "text",
+        "tools": "text",
+        "permission": "text"
+      },
+      "promote-primers": {
+        "schedule": "0 3 * * *",
+        "token_budget": 1,
+        "promotion_threshold": 2,
+        "prompt": "text",
+        "tools": "text",
+        "permission": "text"
+      },
+      "refresh-primers": {
+        "schedule": "0 3 * * *",
+        "token_budget": 1,
+        "prompt": "text",
+        "tools": "text",
+        "permission": "text"
+      }
+    },
+    "inject_docs": true
+  },
+  "smart_notes": {
+    "enabled": true,
+    "retina_handoff": true
+  },
+  "cache_ttl": "1h",
+  "prompt_surface": {
+    "default": "full",
+    "models": {
+      "openai/gpt-5": "full"
+    },
+    "guidance_override_path": "text",
+    "tool_descriptions": {
+      "ctx_search": "text"
+    }
+  },
+  "output_reserve": 0,
+  "models": {
+    "window_overlay_path": "text"
+  },
+  "toast_duration_ms": 0,
+  "execute_threshold_percentage": 20,
+  "execute_threshold_tokens": {
+    "default": 5000,
+    "openai/gpt-5": 5000
+  },
+  "protected_tokens": 4000,
+  "protected_tags": "text",
+  "clear_reasoning_age": "text",
+  "keep_reasoning_tokens": 0,
+  "history_budget_percentage": 0.05,
+  "historian_timeout_ms": 60000,
+  "commit_cluster_trigger": {
+    "enabled": true,
+    "min_clusters": 1
+  },
+  "system_prompt_injection": {
+    "enabled": true,
+    "skip_signatures": [
+      "text"
+    ]
+  },
+  "sqlite": {
+    "cache_size_mb": 2,
+    "mmap_size_mb": 0
+  },
+  "storage": {
+    "enforce_private_permissions": true
+  },
+  "rerank": {
+    "provider": "synapse",
+    "module": "text",
+    "endpoint": "text",
+    "model": "text",
+    "api_key": "text",
+    "timeout_ms": 1,
+    "top_n": 1
+  },
+  "embedding": {
+    "provider": "local",
+    "fallback_provider": "local",
+    "model": "text",
+    "endpoint": "text",
+    "api_key": "text",
+    "input_type": "text",
+    "query_input_type": "text",
+    "query_instruction": "text",
+    "document_prefix": "text",
+    "truncate": "text",
+    "dimensions": 1,
+    "max_input_tokens": 1,
+    "local_runtime": "auto",
+    "local_dtype": "auto"
+  },
+  "subc": {
+    "connection_file": "text"
+  },
+  "dashboard": {
+    "opencode_db_paths": [
+      "/srv/opencode.db"
+    ]
+  },
+  "shadow_embedding": {
+    "enabled": true
+  },
+  "temporal_awareness": true,
+  "keep_subagents": true,
+  "debug_rpc": true,
+  "fail_closed_blocking": true,
+  "compaction": {
+    "enabled": true
+  },
+  "todowrite": {
+    "enabled": true,
+    "overlay": true
+  },
+  "pi": {
+    "subagent_extensions": [
+      "text"
+    ]
+  },
+  "smart_drops": "text",
+  "protected_tools": {
+    "read": 0
+  },
+  "caveman_text_compression": {
+    "enabled": true,
+    "min_chars": 100
+  },
+  "memory": {
+    "enabled": true,
+    "injection_budget_tokens": 500,
+    "auto_promote": true,
+    "retrieval_count_promotion_threshold": 1,
+    "auto_search": {
+      "enabled": true,
+      "score_threshold": 0.3,
+      "min_prompt_chars": 5
+    },
+    "git_commit_indexing": {
+      "enabled": true,
+      "since_days": 7,
+      "max_commits": 100
+    }
+  },
+  "$schema": "text",
+  "disabled_hooks": [
+    "text"
+  ],
+  "command": {
+    "check": {
+      "template": "text",
+      "description": "text",
+      "agent": "text",
+      "model": "text",
+      "subtask": true
+    }
+  }
+}

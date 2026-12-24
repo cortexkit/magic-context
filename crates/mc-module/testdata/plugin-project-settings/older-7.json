@@ -1,0 +1,85 @@
+{
+  "dreamer": {
+    "tasks": {
+      "map-memories": {
+        "broad_interval_days": 1,
+        "prompt": "text",
+        "tools": "text",
+        "permission": "text"
+      },
+      "verify": {
+        "broad_interval_days": 1,
+        "prompt": "text",
+        "tools": "text",
+        "permission": "text"
+      },
+      "verify-broad": {
+        "broad_interval_days": 1,
+        "prompt": "text",
+        "tools": "text",
+        "permission": "text"
+      },
+      "curate": {
+        "broad_interval_days": 1,
+        "prompt": "text",
+        "tools": "text",
+        "permission": "text"
+      },
+      "compress-cues": {
+        "broad_interval_days": 1,
+        "prompt": "text",
+        "tools": "text",
+        "permission": "text"
+      },
+      "classify-memories": {
+        "broad_interval_days": 1,
+        "prompt": "text",
+        "tools": "text",
+        "permission": "text"
+      },
+      "retrospective": {
+        "broad_interval_days": 1,
+        "prompt": "text",
+        "tools": "text",
+        "permission": "text"
+      },
+      "maintain-docs": {
+        "broad_interval_days": 1,
+        "prompt": "text",
+        "tools": "text",
+        "permission": "text"
+      },
+      "evaluate-smart-notes": {
+        "broad_interval_days": 1,
+        "prompt": "text",
+        "tools": "text",
+        "permission": "text"
+      },
+      "review-user-memories": {
+        "broad_interval_days": 1,
+        "prompt": "text",
+        "tools": "text",
+        "permission": "text"
+      },
+      "promote-primers": {
+        "broad_interval_days": 1,
+        "prompt": "text",
+        "tools": "text",
+        "permission": "text"
+      },
+      "refresh-primers": {
+        "broad_interval_days": 1,
+        "prompt": "text",
+        "tools": "text",
+        "permission": "text"
+      },
+      "key-files": {
+        "schedule": "0 3 * * *",
+        "broad_interval_days": 1,
+        "prompt": "text",
+        "tools": "text",
+        "permission": "text"
+      }
+    }
+  }
+}

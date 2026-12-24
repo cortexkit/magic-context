@@ -1,0 +1,273 @@
+{
+  "historian": {
+    "model": {
+      "model": "text"
+    },
+    "fallback_models": [
+      "text"
+    ],
+    "variant": "text",
+    "thinking_level": "low"
+  },
+  "dreamer": {
+    "model": {
+      "model": "text",
+      "prompt": {
+        "enabled": true
+      },
+      "tools": {
+        "enabled": true
+      },
+      "permission": {
+        "enabled": true
+      }
+    },
+    "fallback_models": [
+      "text"
+    ],
+    "variant": "text",
+    "thinking_level": "low",
+    "tasks": {
+      "map-memories": {
+        "model": {
+          "model": "text"
+        },
+        "fallback_models": [
+          "text"
+        ],
+        "variant": "text",
+        "thinking_level": "low",
+        "timeout_minutes": 5,
+        "prompt": {
+          "enabled": true
+        },
+        "tools": {
+          "enabled": true
+        },
+        "permission": {
+          "enabled": true
+        }
+      },
+      "verify": {
+        "model": {
+          "model": "text"
+        },
+        "fallback_models": [
+          "text"
+        ],
+        "variant": "text",
+        "thinking_level": "low",
+        "timeout_minutes": 5,
+        "prompt": {
+          "enabled": true
+        },
+        "tools": {
+          "enabled": true
+        },
+        "permission": {
+          "enabled": true
+        }
+      },
+      "verify-broad": {
+        "model": {
+          "model": "text"
+        },
+        "fallback_models": [
+          "text"
+        ],
+        "variant": "text",
+        "thinking_level": "low",
+        "timeout_minutes": 5,
+        "prompt": {
+          "enabled": true
+        },
+        "tools": {
+          "enabled": true
+        },
+        "permission": {
+          "enabled": true
+        }
+      },
+      "curate": {
+        "model": {
+          "model": "text"
+        },
+        "fallback_models": [
+          "text"
+        ],
+        "variant": "text",
+        "thinking_level": "low",
+        "timeout_minutes": 5,
+        "prompt": {
+          "enabled": true
+        },
+        "tools": {
+          "enabled": true
+        },
+        "permission": {
+          "enabled": true
+        }
+      },
+      "compress-cues": {
+        "model": {
+          "model": "text"
+        },
+        "fallback_models": [
+          "text"
+        ],
+        "variant": "text",
+        "thinking_level": "low",
+        "timeout_minutes": 5,
+        "prompt": {
+          "enabled": true
+        },
+        "tools": {
+          "enabled": true
+        },
+        "permission": {
+          "enabled": true
+        }
+      },
+      "classify-memories": {
+        "model": {
+          "model": "text"
+        },
+        "fallback_models": [
+          "text"
+        ],
+        "variant": "text",
+        "thinking_level": "low",
+        "timeout_minutes": 5,
+        "prompt": {
+          "enabled": true
+        },
+        "tools": {
+          "enabled": true
+        },
+        "permission": {
+          "enabled": true
+        }
+      },
+      "retrospective": {
+        "model": {
+          "model": "text"
+        },
+        "fallback_models": [
+          "text"
+        ],
+        "variant": "text",
+        "thinking_level": "low",
+        "timeout_minutes": 5,
+        "prompt": {
+          "enabled": true
+        },
+        "tools": {
+          "enabled": true
+        },
+        "permission": {
+          "enabled": true
+        }
+      },
+      "maintain-docs": {
+        "model": {
+          "model": "text"
+        },
+        "fallback_models": [
+          "text"
+        ],
+        "variant": "text",
+        "thinking_level": "low",
+        "timeout_minutes": 5,
+        "prompt": {
+          "enabled": true
+        },
+        "tools": {
+          "enabled": true
+        },
+        "permission": {
+          "enabled": true
+        }
+      },
+      "evaluate-smart-notes": {
+        "model": {
+          "model": "text"
+        },
+        "fallback_models": [
+          "text"
+        ],
+        "variant": "text",
+        "thinking_level": "low",
+        "timeout_minutes": 5,
+        "prompt": {
+          "enabled": true
+        },
+        "tools": {
+          "enabled": true
+        },
+        "permission": {
+          "enabled": true
+        }
+      },
+      "review-user-memories": {
+        "model": {
+          "model": "text"
+        },
+        "fallback_models": [
+          "text"
+        ],
+        "variant": "text",
+        "thinking_level": "low",
+        "timeout_minutes": 5,
+        "prompt": {
+          "enabled": true
+        },
+        "tools": {
+          "enabled": true
+        },
+        "permission": {
+          "enabled": true
+        }
+      },
+      "promote-primers": {
+        "model": {
+          "model": "text"
+        },
+        "fallback_models": [
+          "text"
+        ],
+        "variant": "text",
+        "thinking_level": "low",
+        "timeout_minutes": 5,
+        "prompt": {
+          "enabled": true
+        },
+        "tools": {
+          "enabled": true
+        },
+        "permission": {
+          "enabled": true
+        }
+      },
+      "refresh-primers": {
+        "model": {
+          "model": "text"
+        },
+        "fallback_models": [
+          "text"
+        ],
+        "variant": "text",
+        "thinking_level": "low",
+        "timeout_minutes": 5,
+        "prompt": {
+          "enabled": true
+        },
+        "tools": {
+          "enabled": true
+        },
+        "permission": {
+          "enabled": true
+        }
+      }
+    }
+  }
+}
