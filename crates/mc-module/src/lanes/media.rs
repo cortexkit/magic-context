@@ -304,10 +304,12 @@ fn wide_images(
         .iter()
         .find(|rule| {
             let near = after.all >= rule.above.saturating_mul(TRIGGER_PERCENT) / 100;
-            wider(rule.px) > 0 && (near || reported_px == Some(rule.px))
+            wider(rule.px) > 0 && near
         })
         .map(|rule| (Some(rule.above), rule.px))
-        // The provider can name a side that the runner never stated.
+        // The provider can name a side that the runner never stated, or refuse
+        // one while the chat is far from the stated number. Fewer items cure
+        // neither, so all that are too wide go.
         .or_else(|| reported_px.map(|px| (None, px)))?;
     let (above, px) = rule;
     let held = wider(px);

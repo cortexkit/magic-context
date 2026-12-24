@@ -489,6 +489,25 @@ fn a_side_only_the_provider_named_removes_the_wide_ones() {
     assert_eq!(stripped(&view), [("media-2", "[image stripped]")]);
 }
 
+/// Fewer pictures don't help when the provider refuses a side although the
+/// chat is far from the number from which the stated rule counts.
+#[test]
+fn many_wide_pictures_all_go_when_the_provider_refuses_them_early() {
+    let mut entries: Vec<_> = (1..=8).map(|at| persons_picture(at, 4_096)).collect();
+    entries.extend([persons_picture(9, 1_024), answer(10)]);
+    let (mut session, _, settings) = session_with(Some(claude_edges()), entries);
+    let ask = too_wide(&session);
+    let view = session.ride(&settings, &ask).expect("an answer");
+    let wide: Vec<_> = (1..=8).map(|at| format!("media-{at}")).collect();
+    assert_eq!(
+        stripped(&view)
+            .iter()
+            .map(|(id, _)| *id)
+            .collect::<Vec<_>>(),
+        wide
+    );
+}
+
 /// A runner that gets no view for too many pictures removes some by itself,
 /// again and again. The log then says why none could go.
 #[test]
