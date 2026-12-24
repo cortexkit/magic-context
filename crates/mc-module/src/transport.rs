@@ -373,6 +373,7 @@ fn build_manifest(
         // chat. It reads this claim from the daemon catalog instead of
         // probing a mutating operation.
         crate::module::chat_erase::WORKERS_PROVIDES.to_owned(),
+        crate::import::OLD_PROJECTS_PROVIDES.to_owned(),
         "doctor/v1".to_owned(),
         cortexkit_role_user_commands::PROVIDES.to_owned(),
         // Core finds tool providers and step-transform providers in

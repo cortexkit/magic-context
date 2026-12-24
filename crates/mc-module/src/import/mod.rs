@@ -32,6 +32,10 @@ pub const IMPORT_PROJECTS: &str = "import.projects";
 pub const IMPORT_CHECK: &str = "import.check";
 pub const IMPORT_PROJECT: &str = "import.project";
 pub const IMPORT_RUN: &str = "import.run";
+/// The capability claim saying `import.project` takes `old_projects`. A caller
+/// sends the member only to a module with this claim, because one from before
+/// refuses it as unknown.
+pub(crate) const OLD_PROJECTS_PROVIDES: &str = "import-old-projects/v1";
 pub const OPS: [&str; 5] = [
     IMPORT_SCAN,
     IMPORT_PROJECTS,

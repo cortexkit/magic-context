@@ -91,6 +91,9 @@ so the files are identical on both systems.
   outside that is refused with `invalid_params`. When `old_projects` is empty
   or left out it is not written in the JSON request, so a stored request digest
   from before it existed still matches.
+- A Magic Context that takes `old_projects` declares the capability
+  `import-old-projects/v1` in its manifest. One from before refuses the member
+  with `invalid_params`.
 - `folders` may be empty (`[]`) when at least one id is given. A request with
   neither is still accepted and behaves as before: it copies shared user
   memories and no project knowledge.
