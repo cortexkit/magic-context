@@ -523,3 +523,81 @@ export function* shellImageHistories(
 	for (const [name, messages] of Object.entries(cases))
 		yield [name, stampFolds(messages)];
 }
+
+/** Images that tools returned, for models that may not take them in the result. */
+export function* toolImageHistories(
+	model: FoldModel,
+): Generator<[string, FoldMessage[]]> {
+	const image = (data: string, extra: FoldMessage = {}) => ({
+		...FOLD_IMAGE,
+		data,
+		...extra,
+	});
+	const step = (from: number, ...contents: unknown[][]): FoldMessage[] => [
+		foldAssistant(
+			model,
+			contents.map((_, index) => foldCall(`call_${from + index}`)),
+		),
+		...contents.map((content, index) =>
+			foldResult(`call_${from + index}`, content),
+		),
+	];
+	const prompt = foldUser([foldText("prompt")]);
+	const answer = foldAssistant(model, [foldText("done")]);
+	const next = foldUser([foldText("next")]);
+	const picture = [foldText("a picture"), image("T05F")];
+	const [call, ...results] = step(1, picture, [image("VFdP")]);
+	const cases: Record<string, FoldMessage[]> = {
+		"at the end": [prompt, ...step(1, picture)],
+		"in front of an answer": [prompt, ...step(1, picture), answer, next],
+		"in front of a prompt": [prompt, ...step(1, picture), next, answer],
+		"without a text": [prompt, ...step(1, [image("T05F")]), answer],
+		"between texts": [
+			prompt,
+			...step(1, [foldText("a"), image("T05F"), foldText("b"), image("VFdP")]),
+			next,
+		],
+		"in a failed result": [
+			prompt,
+			call,
+			{ ...results[0], isError: true },
+			results[1],
+			next,
+		],
+		"in several results of a row": [
+			prompt,
+			...step(1, picture, [foldText("only text")], [image("VFdP")]),
+			answer,
+		],
+		"in results out of the calls' order": [
+			prompt,
+			call,
+			results[1],
+			results[0],
+			next,
+		],
+		"in every step": [prompt, ...step(1, picture), ...step(2, picture), next],
+		"beside images of prompts": [
+			foldUser([foldText("look"), image("VVNFUg==")]),
+			...step(1, picture),
+			foldUser([image("VVNFUg=="), foldText("again")]),
+		],
+		"as an address": [
+			prompt,
+			...step(1, [image("", { url: "https://example.test/a.png" })]),
+			answer,
+		],
+		"as a file of the provider": [
+			prompt,
+			...step(1, [
+				image("T05F", {
+					providerFile: { provider: "google", uri: "https://files.test/1" },
+				}),
+			]),
+			answer,
+		],
+		"without a result": [prompt, call, results[0], next],
+	};
+	for (const [name, messages] of Object.entries(cases))
+		yield [name, stampFolds(messages)];
+}

@@ -27,7 +27,13 @@ import {
 	piWithoutDateReminders,
 } from "./pi-dispatch-date-reminder";
 import { piFoldedTextDiffers } from "./pi-dispatch-fold-text";
-import { piGoogleConversation } from "./pi-dispatch-google";
+import {
+	type PiGoogleToolImages,
+	piGoogleConversation,
+	piGoogleNotesDroppedImage,
+	piGoogleToolImageParts,
+	piGoogleToolImageRow,
+} from "./pi-dispatch-google";
 import {
 	type PiImageBudgetPlan,
 	type PiImageRun,
@@ -78,6 +84,7 @@ import {
 import { piToolCallWireId } from "./pi-dispatch-tool-ids";
 import { piResponsesToolMedia } from "./pi-dispatch-tool-media";
 import { piToolCallPairing } from "./pi-dispatch-tool-pairing";
+import { ompVersionBefore } from "./pi-harness-kind";
 
 interface MessageStructure {
 	role: "user" | "assistant" | "toolResult" | "system";
@@ -93,7 +100,7 @@ interface MessageStructure {
 	exactTextAlternatives?: readonly string[];
 	systemText?: readonly string[];
 	exactImages?: readonly string[];
-	/** The whole content of a row the host writes for audio in tool results. */
+	/** The whole content of a row the host writes for media in tool results. */
 	exactContent?: readonly unknown[];
 	/** The output of a tool result on the wire. */
 	wireResult?: unknown;
@@ -101,6 +108,8 @@ interface MessageStructure {
 	folded?: PiFoldedMessages;
 	/** Set when the request lacks some of this prepared row's images. */
 	imagesDropped?: true;
+	/** Set when the host writes a note into this tool result for such images. */
+	notesDroppedImages?: true;
 	wireContent?: unknown;
 	wireRole?: unknown;
 	/** Physical row references, collected only by the foreign-row alignment reader. */
@@ -142,6 +151,8 @@ interface PiAnthropicOptionalPlan {
 export interface PiPreparedStructure {
 	messages: readonly MessageStructure[];
 	chatMessages?: readonly MessageStructure[];
+	/** The rows of a Google request when images of tool results have rows of their own. */
+	googleMessages?: readonly MessageStructure[];
 	responsesMessages?: readonly MessageStructure[];
 	/** An unknown phase makes the prepared Responses side unreadable, not exempt from comparison. */
 	responsesPhaseUnreadable?: true;
@@ -1410,8 +1421,38 @@ function buildPiPreparedStructure(
 		}
 		return [row];
 	});
+	const googleMessages: MessageStructure[] = [];
+	if (model?.api?.startsWith("google-") && imageBudget?.hoistToolImages) {
+		let toolImages: PiGoogleToolImages[] = [];
+		const appendToolImages = () => {
+			if (toolImages.length)
+				googleMessages.push({
+					role: "user",
+					calls: [],
+					results: [],
+					exactContent: piGoogleToolImageRow(toolImages, ompHostVersion),
+				});
+			toolImages = [];
+		};
+		const calls = new Map<string, number>();
+		// Before 19.0.0 a result that keeps its text says nothing of the images
+		// the host dropped (session/provider-image-budget.ts clampContent).
+		const notes = !ompVersionBefore(ompHostVersion, [19, 0, 0]);
+		for (const [index, row] of byIndex) {
+			if (row.role !== "toolResult") appendToolImages();
+			googleMessages.push(row);
+			for (const id of row.calls) calls.set(id, calls.size);
+			if (row.role !== "toolResult") continue;
+			const parts = piGoogleToolImageParts(projectedMessages[index]);
+			if (!parts.length) continue;
+			if (notes) row.notesDroppedImages = true;
+			toolImages.push({ parts, call: calls.get(row.results[0]) });
+		}
+		appendToolImages();
+	}
 	const prepared: PiPreparedStructure = {
 		messages: rows,
+		...(googleMessages.length > rows.length ? { googleMessages } : {}),
 		...(imageBudget?.count ? { imageBudget } : {}),
 		...(responsesApi && !responsesMessages
 			? { structuralSkipReason: "Responses history transform is not modeled" }
@@ -1818,6 +1859,7 @@ function googleStructure(
 					calls: [],
 					results: [(result.id as string) ?? ""],
 					resultNames: [result.name],
+					wireResult: result.response,
 					...(trackRows ? { wireRows: [value] } : {}),
 					...(imageProjection ? { images: piWireImages(result.parts) } : {}),
 				});
@@ -2045,7 +2087,7 @@ function trimPreparedImageRows(
 							}),
 				});
 		} else if (run.hoisted) {
-			projected.push(row);
+			projected.push({ ...row, ...dropped });
 			hoisted.push(...images);
 		} else projected.push({ ...row, ...dropped, images });
 	}
@@ -2350,7 +2392,7 @@ export function piPreparedStructureMismatch(
 				? (prepared.responsesMessages ?? prepared.messages)
 				: prepared.api === "openai-completions"
 					? (prepared.chatMessages ?? prepared.messages)
-					: prepared.messages;
+					: (prepared.googleMessages ?? prepared.messages);
 			const firstUser = routeRows.indexOf(root);
 			if (firstUser < 0) return mismatch;
 			const filtered = piWithoutDateReminders(
@@ -2517,7 +2559,10 @@ function preparedStructureMismatch(
 				? prepared.responsesMessages
 				: chat && prepared?.chatMessages
 					? prepared.chatMessages
-					: prepared?.messages;
+					: // With images left out, trimPreparedImageRows writes this row itself.
+						piGoogleConversation(payload) && !imageProjection
+						? (prepared?.googleMessages ?? prepared?.messages)
+						: prepared?.messages;
 		if (responses && rows && prepared?.responsesAlternatives) {
 			const actual = rows;
 			const candidates = [
@@ -2692,6 +2737,12 @@ function preparedStructureMismatch(
 			)
 				return "content";
 			if (
+				expected.imagesDropped &&
+				expected.notesDroppedImages &&
+				!piGoogleNotesDroppedImage(actual.wireResult)
+			)
+				return "images";
+			if (
 				expected.folded &&
 				piFoldedTextDiffers(
 					actual.wireResult,
@@ -2840,6 +2891,7 @@ export function piPreparedDispatchRowLimit(
 		piPreparedDispatchRowLimit(prepared.delegated) ?? 0,
 		prepared.messages.length,
 		prepared.chatMessages?.length ?? 0,
+		prepared.googleMessages?.length ?? 0,
 		prepared.responsesMessages?.length ?? 0,
 		...(prepared.responsesAlternatives ?? []).map((rows) => rows.length),
 		// Optional Anthropic rows can move developer text into system rows and
@@ -2941,6 +2993,8 @@ export function piDispatchMismatchDiagnostic(
 			body?.inferenceConfig === undefined
 		)
 			expected = prepared.chatMessages;
+		else if (piGoogleConversation(payload))
+			expected = prepared?.googleMessages ?? expected;
 		actual = payloadStructure(
 			payload,
 			prepared?.api === "ollama-chat",
