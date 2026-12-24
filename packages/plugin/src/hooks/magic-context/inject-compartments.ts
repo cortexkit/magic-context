@@ -217,10 +217,10 @@ function clearDegradedRebuild(sessionId: string): void {
 }
 
 /** Announce a re-anchor loudly once per degraded episode, not per pass. */
-function logReanchorOnce(sessionId: string, message: string, quiet: boolean): void {
+function logReanchorOnce(sessionId: string, message: string): void {
     if (reAnchorLoggedBySession.get(sessionId)) return;
     reAnchorLoggedBySession.set(sessionId, true);
-    if (!quiet) sessionLog(sessionId, message);
+    sessionLog(sessionId, message);
 }
 
 /**
@@ -843,8 +843,9 @@ export function prepareCompartmentInjection(
         resultEndMessagePartial = trimEndMessagePartial;
     } else {
         // The adapter can prove that this boundary was deliberately left out of
-        // the restored window. Keep the existing missing-boundary decisions;
-        // only the diagnostics distinguish that case from an unexpected gap.
+        // the restored window, which starts right after it. Nothing is left to
+        // cut then: re-anchoring would remove rows of a newer summary that the
+        // replayed m[0]/m[1] does not carry when this pass may not refresh it.
         const quiet = restoredBoundaryDiagnostic?.restoredAfterId === trimEndMessageId;
         if (restoredBoundaryDiagnostic) restoredBoundaryDiagnostic.expectedAbsence = quiet;
         const degradedCount = noteDegradedRebuild(sessionId);
@@ -856,7 +857,7 @@ export function prepareCompartmentInjection(
         }
 
         let reAnchored = false;
-        if (degradedCount >= REANCHOR_MIN_DEGRADED_PASSES && isCacheBusting) {
+        if (!quiet && degradedCount >= REANCHOR_MIN_DEGRADED_PASSES && isCacheBusting) {
             // Layer B (#264): the boundary has stayed invisible for long enough;
             // stop looping and re-anchor. This changes bytes, so it only runs on a
             // cache-busting pass (never first-applied on a defer pass).
@@ -891,7 +892,6 @@ export function prepareCompartmentInjection(
                     logReanchorOnce(
                         sessionId,
                         `compartment injection re-anchored: natural boundary ${trimEndMessageId} not visible for ${degradedCount} passes; splicing at visible compartment boundary ${resultEndMessageId} (ordinal ${resultEndMessage})`,
-                        quiet,
                     );
                 }
             }
@@ -903,7 +903,6 @@ export function prepareCompartmentInjection(
                 logReanchorOnce(
                     sessionId,
                     `compartment injection degraded: boundary ${trimEndMessageId} not visible for ${degradedCount} passes and no compartment boundary is visible; requesting fresh materialization to re-cut the baseline`,
-                    quiet,
                 );
             }
         } else if (!quiet) {
