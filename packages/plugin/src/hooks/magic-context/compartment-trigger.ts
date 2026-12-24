@@ -22,7 +22,10 @@ import {
     EMERGENCY_DRAIN_FAILURE_BACKOFF_MS,
     getHistorianFailureState,
 } from "../../features/magic-context/storage-meta-persisted";
-import { tryGetReasoningTokenEstimatesByMessage } from "../../features/magic-context/storage-tags";
+import {
+    readLiveTags,
+    tryGetReasoningTokenEstimatesByMessage,
+} from "../../features/magic-context/storage-tags";
 import type { ContextUsage, SessionMeta, TagEntry } from "../../features/magic-context/types";
 import { escalationBands } from "../../shared/escalation-bands";
 import { sessionLog } from "../../shared/logger";
@@ -143,22 +146,11 @@ function getActiveOrDroppedTagOwnerMessageIds(
     // the set to the live wire with an identical loop result, while avoiding the
     // full-session tag scan (~64-72ms on a 100k-tag session, the residual
     // compartmentTrigger cost). floor=0 (Pi / no-floor) keeps the full scan.
-    const rows = (
-        floor > 0
-            ? db
-                  .prepare(
-                      `SELECT type, message_id, tool_owner_message_id
-                       FROM tags
-                       WHERE session_id = ? AND status IN ('active', 'dropped') AND tag_number >= ?`,
-                  )
-                  .all(sessionId, floor)
-            : db
-                  .prepare(
-                      `SELECT type, message_id, tool_owner_message_id
-                       FROM tags
-                       WHERE session_id = ? AND status IN ('active', 'dropped')`,
-                  )
-                  .all(sessionId)
+    const rows = readLiveTags(
+        db,
+        sessionId,
+        "type, message_id, tool_owner_message_id",
+        floor,
     ) as Array<{
         type: string;
         message_id: string;

@@ -434,22 +434,17 @@ export function getTriggerTagTokenUpperBound(
     // tail), so a whole-session nullCount stays ~95k forever and the cheap-skip
     // can NEVER trust the bound — scoping drops nullCount to ~0 so the gate finally
     // works. floor=0 (Pi / no-floor fallback) keeps the full-session scan.
-    const sql =
-        floor > 0
-            ? `SELECT
-                COALESCE(SUM(COALESCE(token_count, 0) + COALESCE(input_token_count, 0) + COALESCE(reasoning_token_count, 0)), 0) AS bound,
-                COALESCE(SUM(CASE WHEN token_count IS NULL THEN 1 ELSE 0 END), 0) AS null_count
-             FROM tags
-             WHERE session_id = ? AND status IN ('active', 'dropped') AND tag_number >= ?`
-            : `SELECT
-                COALESCE(SUM(COALESCE(token_count, 0) + COALESCE(input_token_count, 0) + COALESCE(reasoning_token_count, 0)), 0) AS bound,
-                COALESCE(SUM(CASE WHEN token_count IS NULL THEN 1 ELSE 0 END), 0) AS null_count
-             FROM tags
-             WHERE session_id = ? AND status IN ('active', 'dropped')`;
-    const row = (
-        floor > 0 ? db.prepare(sql).get(sessionId, floor) : db.prepare(sql).get(sessionId)
-    ) as { bound: number; null_count: number } | undefined;
-    return { bound: row?.bound ?? 0, nullCount: row?.null_count ?? 0 };
+    const rows = readLiveTags(
+        db,
+        sessionId,
+        `COALESCE(SUM(COALESCE(token_count, 0) + COALESCE(input_token_count, 0) + COALESCE(reasoning_token_count, 0)), 0) AS bound,
+         COALESCE(SUM(CASE WHEN token_count IS NULL THEN 1 ELSE 0 END), 0) AS null_count`,
+        floor,
+    ) as { bound: number; null_count: number }[];
+    return {
+        bound: rows.reduce((sum, row) => sum + row.bound, 0),
+        nullCount: rows.reduce((sum, row) => sum + row.null_count, 0),
+    };
 }
 
 const scopedActiveTokenTotalStatements = new WeakMap<Database, PreparedStatement>();
@@ -2724,6 +2719,31 @@ function hasLiveTagIndexes(db: Database): boolean {
         )
         .get(LIVE_TAG_INDEXES.active, LIVE_TAG_INDEXES.dropped) as { n: number };
     return row.n === 2;
+}
+
+/**
+ * Read `columns` of a session's active and dropped tags, from `floor` when it is
+ * above 0. Each status is read through its own partial index, because one query
+ * for both statuses visits every compacted tag of the session. Rows come in no
+ * fixed order. An aggregate in `columns` gives one row for each query.
+ */
+export function readLiveTags(
+    db: Database,
+    sessionId: string,
+    columns: string,
+    floor: number,
+): unknown[] {
+    const read = (source: string, status: string) =>
+        `SELECT ${columns} FROM ${source}
+         WHERE session_id = ? AND ${status}${floor > 0 ? " AND tag_number >= ?" : ""}`;
+    const reads = hasLiveTagIndexes(db)
+        ? [
+              read(`tags INDEXED BY ${LIVE_TAG_INDEXES.active}`, "status = 'active'"),
+              read(`tags INDEXED BY ${LIVE_TAG_INDEXES.dropped}`, "status = 'dropped'"),
+          ]
+        : [read("tags", "status IN ('active', 'dropped')")];
+    const parameters = floor > 0 ? [sessionId, floor] : [sessionId];
+    return db.prepare(reads.join(" UNION ALL ")).all(...reads.flatMap(() => parameters));
 }
 
 /**
