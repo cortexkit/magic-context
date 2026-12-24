@@ -582,7 +582,8 @@ export function adaptPayload(
         if (cutOff) markCutOffParts(mapped.info, cutOffParts);
         // The host puts no result message behind a call the provider ran itself
         // (its result stays in this message), nor behind a result whose call is
-        // missing. A converted OpenCode 1 row always goes back as a local call.
+        // missing. A converted OpenCode 1 row always goes back as a call with its
+        // result in a message behind it.
         const providerRunCalls = [...byCallID]
             .filter(
                 ([, bridge]) =>

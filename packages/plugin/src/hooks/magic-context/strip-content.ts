@@ -8,8 +8,8 @@ import { createProcessedImageEligibility } from "../../shared/processed-image-el
 import { isRecord } from "../../shared/record-type-guard";
 import {
     assistantSendsNothing,
+    REASONING_IGNORED_PART_TYPES,
     sendsToolResultMessage,
-    UNSENT_PART_TYPES,
 } from "./assistant-on-wire";
 import {
     isSentinel,
@@ -462,7 +462,7 @@ function hasReasoningReplayContent(message: MessageLike): boolean {
     return message.parts.some((part) => {
         if (!isRecord(part) || part.ignored === true) return false;
         const type = typeof part.type === "string" ? part.type : "";
-        if (UNSENT_PART_TYPES.has(type)) return false;
+        if (REASONING_IGNORED_PART_TYPES.has(type)) return false;
         return type !== "text" || typeof part.text !== "string" || part.text.trim().length > 0;
     });
 }
@@ -540,8 +540,7 @@ function planMergedAssistantReasoningStrip(
         }
         if (runRule === "served" && assistantSendsNothing(message)) continue;
         // The role the next message in the list finds in front of it.
-        const roleBehind =
-            runRule === "served" && sendsToolResultMessage(message) ? "tool" : role;
+        const roleBehind = runRule === "served" && sendsToolResultMessage(message) ? "tool" : role;
 
         const firstInRun = prevRole !== "assistant";
         if (firstInRun) keptReasoningInRun = false;
@@ -574,7 +573,7 @@ function planMergedAssistantReasoningStrip(
                 const part = message.parts[i];
                 if (!isRecord(part)) continue;
                 const partType = part.type as string;
-                if (UNSENT_PART_TYPES.has(partType)) continue;
+                if (REASONING_IGNORED_PART_TYPES.has(partType)) continue;
                 if (part.ignored === true) continue;
                 if (isSentinel(part)) continue;
                 // Anthropic has already accepted newest assistants with a leading
@@ -1012,8 +1011,8 @@ export function stripReasoningFromMergedAssistants(
     }
     // With saved ids this loop only replays the ones an older version saved
     // without their parts, by the rule that version chose them with, rather than
-    // first-stripping a previously kept sibling on a defer. Without saved ids it
-    // is a new choice over the whole list.
+    // stripping a sibling it had kept on a pass that must not change cached
+    // bytes. Without saved ids it is a new choice over the whole list.
     // Active-turn protection applies to first selection, not frozen replay.
     // An anchored recovery may explicitly retain the rejected turn's originals.
     for (const entry of planMergedAssistantReasoningStrip(

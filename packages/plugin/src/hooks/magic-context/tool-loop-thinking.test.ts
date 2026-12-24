@@ -4,17 +4,30 @@
 // both the call and its result. What the provider really receives is worked out
 // here with the host's own converter (`ai`, the version OpenCode 1 uses), so
 // the expectations do not depend on how Magic Context reads the parts.
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { convertToModelMessages, type UIMessage } from "ai";
 import {
     MERGED_REASONING_PARTS_PREFIX,
     readFrozenMergedReasoningParts,
 } from "../../features/magic-context/merged-reasoning-decisions";
+import { runMigrations } from "../../features/magic-context/migrations";
+import { createScheduler } from "../../features/magic-context/scheduler";
+import {
+    getOrCreateSessionMeta,
+    getTagsBySession,
+    queuePendingOp,
+    updateSessionMeta,
+} from "../../features/magic-context/storage";
+import { openDatabase } from "../../features/magic-context/storage-db";
+import { createTagger } from "../../features/magic-context/tagger";
+import * as logger from "../../shared/logger";
+import { cleanupTestTempDir, createTestTempDir } from "../../shared/test-temp-dir";
 import {
     findMergedReasoningStripDecisions,
     stripReasoningFromMergedAssistants,
 } from "./strip-content";
 import type { MessageLike } from "./tag-messages";
+import { createTransform, type TransformDeps } from "./transform";
 
 type Part = Record<string, unknown>;
 
@@ -97,7 +110,13 @@ async function assistantBlocks(messages: MessageLike[]): Promise<string[][]> {
 
 /** Anthropic accepts thinking only in front of a merged message's other parts. */
 const isAccepted = (blocks: string[][]) =>
-    blocks.every((types) => !types.join(" ").replace(/^(reasoning ?)*/, "").includes("reasoning"));
+    blocks.every(
+        (types) =>
+            !types
+                .join(" ")
+                .replace(/^(reasoning ?)*/, "")
+                .includes("reasoning"),
+    );
 const keptThinking = (messages: MessageLike[]) =>
     messages.flatMap((message) =>
         (message.parts as Part[])
@@ -242,5 +261,122 @@ describe("OpenCode 1: choices an older version saved over a tool loop", () => {
         ]);
         expect(keptThinking(replay(loop(), exact))).toEqual(["1", "3", "4"]);
         expect(findMergedReasoningStripDecisions(loop(), "anthropic", exact)).toEqual([]);
+    });
+});
+
+describe("OpenCode 1 primary session: a fold that lands a drop", () => {
+    let cleanup: (() => void) | undefined;
+    afterEach(() => {
+        cleanup?.();
+        cleanup = undefined;
+    });
+
+    test("removing the call between two steps leaves a request Anthropic accepts", async () => {
+        const directory = createTestTempDir("tool-loop-fold-").dir;
+        const db = openDatabase(`${directory}/context.db`)!;
+        cleanup = () => {
+            db.close();
+            cleanupTestTempDir(directory);
+        };
+        runMigrations(db);
+        const session = "fold-session";
+        // This model does not bind thinking to the bytes in front of it, so a
+        // fold keeps the thinking it does not have to remove.
+        const model = { providerID: "anthropic", modelID: "claude-opus-4-8" };
+        getOrCreateSessionMeta(db, session);
+        updateSessionMeta(db, session, { systemPromptHash: "before", systemPromptTokens: 500 });
+        const transform = createTransform({
+            db,
+            tagger: createTagger(),
+            scheduler: createScheduler({ executeThresholdPercentage: 65 }),
+            contextUsageMap: new Map([
+                [
+                    session,
+                    {
+                        usage: { percentage: 20, inputTokens: 40_000 },
+                        updatedAt: Date.now(),
+                        hasUsageTokens: true,
+                    },
+                ],
+            ]),
+            historyRefreshSessions: new Set(),
+            pendingMaterializationSessions: new Set(),
+            deferredHistoryRefreshSessions: new Set(),
+            deferredMaterializationSessions: new Set(),
+            lastHeuristicsTurnId: new Map(),
+            liveModelBySession: new Map([[session, model]]),
+            historianRunnable: false,
+            client: {
+                session: { get: async () => ({ data: { directory } }) },
+            } as unknown as TransformDeps["client"],
+            memoryConfig: { enabled: false, injectionBudgetTokens: 1000, autoPromote: false },
+        });
+        const source = (): MessageLike[] => {
+            const messages = loop({
+                // No thinking of its own and a large input: a drop removes the
+                // whole call, which is what stands between steps 2 and 3.
+                2: [
+                    { type: "text", text: "step 2" },
+                    call("2", { input: { file: "x".repeat(4_000) } }),
+                ],
+            });
+            messages.push(
+                // The newest three calls are never dropped, nor is the newest tool
+                // output up to a set size, so step 2 needs both behind it.
+                assistant("s5", [
+                    thinking("5"),
+                    call("5", { output: `output 5${" word".repeat(25_000)}` }),
+                ]),
+                assistant("done", [thinking("done"), { type: "text", text: "All read." }]),
+                {
+                    info: { id: "u2", role: "user" },
+                    parts: [{ type: "text", text: "Thanks, go on." }],
+                },
+            );
+            for (const message of messages)
+                Object.assign(message.info, {
+                    sessionID: session,
+                    ...(message.info.role === "assistant" ? model : {}),
+                });
+            return messages;
+        };
+        const pass = async () => {
+            const lines: string[] = [];
+            const spy = spyOn(logger, "sessionLog").mockImplementation((_id, ...rest) => {
+                lines.push(rest.map(String).join(" "));
+            });
+            const output = { messages: source() };
+            try {
+                await transform({}, output as never);
+            } finally {
+                spy.mockRestore();
+            }
+            return {
+                lines,
+                kept: keptThinking(output.messages),
+                accepted: isAccepted(await assistantBlocks(output.messages)),
+                calls: JSON.stringify(output.messages).match(/"callID":"call-\d"/g)?.length,
+                served: JSON.stringify(output.messages),
+            };
+        };
+        const before = await pass();
+        expect(before.kept).toEqual(["1", "3", "4", "5", "done"]);
+        expect(before.accepted).toBe(true);
+
+        const dropped = getTagsBySession(db, session).find(
+            (tag) => tag.type === "tool" && tag.messageId.includes("call-2"),
+        );
+        queuePendingOp(db, session, dropped!.tagNumber, "drop", Date.now());
+        updateSessionMeta(db, session, { systemPromptHash: "after" });
+        const fold = await pass();
+        expect(fold.lines.join("\n")).toMatch(/HARD fold decision: .*executed=true/);
+        expect(before.calls).toBe(5);
+        expect(fold.calls).toBe(4);
+        expect(fold.kept).toEqual(["1", "4", "5", "done"]);
+        expect(fold.accepted).toBe(true);
+        expect(fold.lines.join("\n")).toContain(
+            "neighbouring assistant messages: removing 1 thinking part(s) from 1 message(s)",
+        );
+        expect((await pass()).served).toBe(fold.served);
     });
 });

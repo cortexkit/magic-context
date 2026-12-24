@@ -134,7 +134,8 @@ export interface EmergencyDropPlan {
     /**
      * Nothing is selected although the request is above its target: what the
      * drops could remove does not reach it. Not set when the request is near
-     * its target or when the plan was not made (unknown sizes, latched episode).
+     * its target, when its size is unknown, or when this stay in the force band
+     * already had its one batch of drops.
      */
     targetOutOfReach?: true;
 }

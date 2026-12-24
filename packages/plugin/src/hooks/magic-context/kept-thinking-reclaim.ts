@@ -61,7 +61,7 @@ export function keptThinkingReclaim(
     };
 }
 
-/** Provider tokens of the thinking in `messages`, by the count the signed-thinking hold uses. */
+/** Provider tokens of the thinking in `messages`: the host's recorded count, else an estimate. */
 export function keptThinkingTokens(messages: readonly unknown[], proseRatio: number): number {
     let tokens = 0;
     for (const message of messages)

@@ -42,8 +42,11 @@ export function isSentAssistantMessage(message: unknown): boolean {
     );
 }
 
-/** Part types a host stores beside the content and never sends to a provider. */
-export const UNSENT_PART_TYPES: ReadonlySet<string> = new Set([
+/**
+ * Part types a host stores beside the content and never sends to a provider, so
+ * they don't count when deciding whether reasoning stands in front.
+ */
+export const REASONING_IGNORED_PART_TYPES: ReadonlySet<string> = new Set([
     "step-start",
     "step-finish",
     "snapshot",
@@ -70,7 +73,8 @@ export function assistantSendsNothing(message: {
         message.parts.every(
             (part) =>
                 isRecord(part) &&
-                ((UNSENT_PART_TYPES.has(String(part.type)) && part.type !== "compaction") ||
+                ((REASONING_IGNORED_PART_TYPES.has(String(part.type)) &&
+                    part.type !== "compaction") ||
                     (part.type === "text" && part.text === "")),
         )
     );

@@ -88,7 +88,11 @@ function assistantBlocks(messages: readonly V2Message[]): string[][] {
 }
 const isAccepted = (messages: readonly V2Message[]) =>
     assistantBlocks(messages).every(
-        (types) => !types.join(" ").replace(/^(reasoning ?)*/, "").includes("reasoning"),
+        (types) =>
+            !types
+                .join(" ")
+                .replace(/^(reasoning ?)*/, "")
+                .includes("reasoning"),
     );
 const keptThinking = (messages: readonly V2Message[]) =>
     messages.flatMap((message) =>
@@ -96,7 +100,10 @@ const keptThinking = (messages: readonly V2Message[]) =>
     );
 
 /** One pass that may choose, with an optional edit by an earlier lane. */
-function serve(draft: SessionContext, edit: (messages: ReturnType<typeof adapted>) => void = () => {}) {
+function serve(
+    draft: SessionContext,
+    edit: (messages: ReturnType<typeof adapted>) => void = () => {},
+) {
     const acceptedBefore = isAccepted(draft.messages);
     const projection = adaptPayload(draft);
     edit(projection.messages);
@@ -176,7 +183,9 @@ describe("OpenCode 2: thinking in a tool loop", () => {
     });
 
     test("nothing about provider-run tools reaches the parts or the visible message fields", () => {
-        const [, , message] = adapted(draftOf(hosted([call(2, byProvider), result(2, byProvider)])));
+        const [, , message] = adapted(
+            draftOf(hosted([call(2, byProvider), result(2, byProvider)])),
+        );
         expect(JSON.stringify(message)).not.toMatch(/provider(Executed|RunCalls)/);
     });
 });
@@ -233,9 +242,9 @@ describe("a session that is almost only its own thinking, with nothing else to r
         expect(idle.length).toBeGreaterThanOrEqual(3);
         for (const pass of idle) {
             const before = lowThreshold.passes[pass.step - 2]!;
-            expect(
-                pass.servedMessageDigests.slice(0, before.servedMessageDigests.length),
-            ).toEqual(before.servedMessageDigests);
+            expect(pass.servedMessageDigests.slice(0, before.servedMessageDigests.length)).toEqual(
+                before.servedMessageDigests,
+            );
             expect(pass.served.thinkingBlocks).toBe(before.served.thinkingBlocks + 1);
             expect(pass.proactiveStripFroze).toBeNull();
         }
