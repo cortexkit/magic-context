@@ -432,7 +432,16 @@ async fn by_message<C: EntryReader>(
     offset: usize,
 ) -> Result<String, String> {
     // Ordinals count from 1, so a message's number is its ordinal.
-    let entries = reads::full_range(client, session, number, number + 1, limits, |_| true).await?;
+    let entries = reads::full_range(
+        client,
+        session,
+        number,
+        number + 1,
+        limits,
+        reads::Purpose::Expand,
+        |_| true,
+    )
+    .await?;
     let Some(entry) = entries.into_iter().find(|entry| entry.ordinal == number) else {
         return Ok(format!(
             "No message at ordinal {number} in this session's stored history — it was deleted (session prune/revert) or the ordinal is wrong, so it can't be recovered. Re-run the tool if you still need the data."
@@ -627,10 +636,18 @@ async fn read_range<C: EntryReader>(
     byte_cap: u64,
 ) -> Result<(Vec<Entry>, bool), String> {
     let mut hit_read_budget = false;
-    let entries = reads::full_range(client, session, start, end + 1, limits, |read| {
-        hit_read_budget = read.iter().map(entry_bytes).sum::<u64>() > byte_cap;
-        hit_read_budget
-    })
+    let entries = reads::full_range(
+        client,
+        session,
+        start,
+        end + 1,
+        limits,
+        reads::Purpose::Expand,
+        |read| {
+            hit_read_budget = read.iter().map(entry_bytes).sum::<u64>() > byte_cap;
+            hit_read_budget
+        },
+    )
     .await?;
     Ok((entries, hit_read_budget))
 }

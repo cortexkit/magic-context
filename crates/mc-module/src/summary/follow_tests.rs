@@ -2804,6 +2804,7 @@ async fn a_transcript_read_that_fails_gives_the_run_up() {
         .unwrap()
         .is_none());
     assert!(log.text().contains("reason=unread"), "{}", log.text());
+    crate::reads::tests::assert_one_failure(&log.text(), "summary_chunk", "none", "no_answer");
     assert_eq!(states_of(&db), ["superseded"]);
     assert!(runner.bodies("decision-1").is_empty(), "nothing reported");
     assert_eq!(runner.sends(), 1);

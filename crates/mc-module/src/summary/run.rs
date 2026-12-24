@@ -3545,6 +3545,7 @@ pub(super) async fn read_range<C: crate::reads::EntryReader>(
         job.from,
         job.until,
         job.limits,
+        crate::reads::Purpose::SummaryChunk,
         |_| false,
     )
     .await

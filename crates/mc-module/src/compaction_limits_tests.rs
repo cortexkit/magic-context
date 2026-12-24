@@ -173,6 +173,7 @@ async fn full_after_three_pages_obey_limits_and_next_after() {
         1,
         6,
         Limits::from_setup(Some(&stated())),
+        crate::reads::Purpose::Expand,
         |_| false,
     )
     .await
@@ -325,6 +326,7 @@ async fn runner_fault_empty_continuing_page_fails_compact_and_full_reads_once() 
                 8,
                 20,
                 Limits::default(),
+                crate::reads::Purpose::Expand,
                 |_| false
             )
             .await

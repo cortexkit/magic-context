@@ -255,6 +255,10 @@ impl<C: RunnerClient> EntryReader for Reader<'_, C> {
         })
         .await
     }
+
+    fn failure_logged(&self) -> bool {
+        self.wait_logged()
+    }
 }
 
 impl<C: RunnerClient> Reader<'_, C> {

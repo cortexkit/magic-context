@@ -1270,6 +1270,7 @@ impl Session {
             source.from,
             source.until,
             self.limits,
+            crate::reads::Purpose::PublicationCheck,
             |_| false,
         )
         .await

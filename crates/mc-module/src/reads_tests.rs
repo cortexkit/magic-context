@@ -11,6 +11,7 @@ use std::sync::Mutex;
 struct Client {
     reads: Mutex<Vec<ReadRequest>>,
     fail_at: Option<usize>,
+    refusal: Option<ClientError>,
 }
 
 impl RunnerClient for Client {
@@ -19,6 +20,9 @@ impl RunnerClient for Client {
         reads.push(request.clone());
         if self.fail_at == Some(reads.len()) {
             return Err(ClientError::new("connection lost"));
+        }
+        if let Some(refusal) = &self.refusal {
+            return Err(refusal.clone());
         }
         let Select::Tags { tags } = request.select else {
             panic!("expected a tag read");
@@ -163,6 +167,119 @@ async fn by_tags_error_on_second_of_three_requests_fails_the_read() {
             .unwrap()
         );
     }
+}
+
+/// The log names one failed read, and no text of the runner's error.
+pub(crate) fn assert_one_failure(log: &str, purpose: &str, code: &str, class: &str) {
+    let lines: Vec<_> = log
+        .lines()
+        .filter(|line| line.contains("a transcript read failed"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{log}");
+    let line = lines[0];
+    assert!(line.contains("WARN") && line.contains("session="), "{line}");
+    for (field, value) in [("purpose", purpose), ("code", code), ("class", class)] {
+        assert!(line.contains(&format!("{field}=\"{value}\"")), "{line}");
+    }
+    assert!(!line.contains("unavailable"), "{line}");
+}
+
+struct Pages(Mutex<Vec<Option<Result<ReadPage, ClientError>>>>);
+
+impl EntryReader for Pages {
+    async fn read_entries(&self, _: &SessionRef, _: ReadRequest) -> Result<ReadPage, ClientError> {
+        let next = self.0.lock().unwrap().remove(0);
+        match next {
+            Some(answer) => answer,
+            None => std::future::pending().await,
+        }
+    }
+}
+
+async fn read_logged(
+    pages: Vec<Option<Result<ReadPage, ClientError>>>,
+) -> (Option<Result<Vec<Entry>, String>>, String) {
+    let log = crate::test_log::capture();
+    let read = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        full_range(
+            &Pages(Mutex::new(pages)),
+            &SessionRef::new("test", "mock", "s1"),
+            3,
+            9,
+            Limits::default(),
+            Purpose::SummaryChunk,
+            |_| false,
+        ),
+    )
+    .await
+    .ok();
+    (read, log.text())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_range_read_is_logged_once_with_its_range_and_class() {
+    for (code, class) in [
+        (Some("transient"), "transient"),
+        (Some("invalid_params"), "permanent"),
+        (Some("numbers_unknown"), "permanent"),
+        (Some("account_limit_exhausted"), "wait"),
+        (Some("a_later_code"), "unknown"),
+        (None, "no_answer"),
+    ] {
+        let mut first = ReadPage::new(vec![entry(3)], Head::new());
+        first.next_after = Some(3);
+        let error = code.map_or_else(
+            || ClientError::unanswered("read unavailable"),
+            |code| ClientError::refused(code, "read unavailable"),
+        );
+        let (read, log) = read_logged(vec![Some(Ok(first)), Some(Err(error))]).await;
+        assert!(read.unwrap().is_err());
+        assert_one_failure(&log, "summary_chunk", code.unwrap_or("none"), class);
+        assert!(log.contains("from=3 until=9"), "{log}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_finished_or_cancelled_range_read_logs_nothing() {
+    let page = ReadPage::new(vec![entry(3)], Head::new());
+    let (read, log) = read_logged(vec![Some(Ok(page))]).await;
+    assert!(read.unwrap().is_ok());
+    assert_eq!(log, "");
+    let (read, log) = read_logged(vec![None]).await;
+    assert!(read.is_none(), "the read was dropped while it waited");
+    assert_eq!(log, "");
+}
+
+/// A refusal that names a retry time starts a wait, which has its own line,
+/// and the reads that wait refuses never reach the runner.
+#[tokio::test(start_paused = true)]
+async fn a_read_wait_keeps_one_line_for_every_read_it_refuses() {
+    let mut refusal = ClientError::refused("transient", "read unavailable");
+    refusal.detail = Some(serde_json::json!({"cause": "index_mismatch", "retry_after_ms": 1000}));
+    let client = Client {
+        refusal: Some(refusal),
+        ..Default::default()
+    };
+    let wait = ReadWait::default();
+    let log = crate::test_log::capture();
+    for _ in 0..2 {
+        assert!(full_range(
+            &wait.reader(&client),
+            &SessionRef::new("test", "mock", "s1"),
+            1,
+            2,
+            Limits::default(),
+            Purpose::PublicationCheck,
+            |_| false,
+        )
+        .await
+        .is_err());
+    }
+    assert_eq!(client.reads.lock().unwrap().len(), 1);
+    let log = log.text();
+    assert_eq!(log.lines().count(), 1, "{log}");
+    assert!(log.contains("waiting to retry a runner read"), "{log}");
 }
 
 /// Thalamus's `compaction-undo-v1` bodies (an undo behind

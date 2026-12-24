@@ -17,6 +17,12 @@ pub trait EntryReader: Sync {
         session: &SessionRef,
         request: ReadRequest,
     ) -> impl std::future::Future<Output = Result<ReadPage, ClientError>> + Send;
+
+    /// Whether the last read's failure already has a log line: the one that
+    /// announced the wait which refused it or which it started.
+    fn failure_logged(&self) -> bool {
+        false
+    }
 }
 
 impl<C: RunnerClient> EntryReader for C {
@@ -166,16 +172,65 @@ pub async fn named_detail<C: EntryReader, N: Clone>(
     Ok(entries)
 }
 
+/// What a range read is for, named in the log when it fails.
+#[derive(Clone, Copy, Debug)]
+pub enum Purpose {
+    Expand,
+    SummaryChunk,
+    PublicationCheck,
+}
+
+impl Purpose {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Expand => "expand",
+            Self::SummaryChunk => "summary_chunk",
+            Self::PublicationCheck => "publication_check",
+        }
+    }
+}
+
+/// How the log names a failed read's refusal: whether the same read can be
+/// answered later.
+fn failure_class(error: &ClientError) -> &'static str {
+    use cortexkit_role_compaction::wire::codes;
+    use cortexkit_role_llm_runner::errors;
+
+    let Some(code) = error.code.as_deref() else {
+        return "no_answer";
+    };
+    if errors::is_retryable(code) {
+        "transient"
+    } else if errors::is_wait(code) {
+        "wait"
+    } else if errors::CODES.contains(&code)
+        || matches!(
+            code,
+            "invalid_request"
+                | codes::UNKNOWN_METHOD
+                | codes::ROUTE_UNBOUND
+                | codes::COMPACTION_NOT_PERMITTED
+                | codes::NUMBERS_UNKNOWN
+        )
+    {
+        "permanent"
+    } else {
+        "unknown"
+    }
+}
+
 /// The messages with ordinals from `from` up to, not including, `until`,
 /// oldest first. `stop` ends the read early once it returns true for the
 /// messages read so far, so a caller with a budget never reads further than
-/// it can use.
+/// it can use. A failure is logged here, because some callers drop the error;
+/// the line leaves out the error's own text, which can quote the runner.
 pub async fn full_range<C: EntryReader>(
     client: &C,
     session: &SessionRef,
     from: u64,
     until: u64,
     limits: Limits,
+    purpose: Purpose,
     mut stop: impl FnMut(&[Entry]) -> bool,
 ) -> Result<Vec<Entry>, String> {
     let mut entries = Vec::new();
@@ -185,7 +240,20 @@ pub async fn full_range<C: EntryReader>(
         let page = client
             .read_entries(session, request)
             .await
-            .map_err(|error| format!("session.read: {error:?}"))?;
+            .map_err(|error| {
+                if !client.failure_logged() {
+                    tracing::warn!(
+                        session = %session.session,
+                        purpose = purpose.name(),
+                        from,
+                        until,
+                        code = error.code.as_deref().unwrap_or("none"),
+                        class = failure_class(&error),
+                        "ck-mc: session: a transcript read failed"
+                    );
+                }
+                format!("session.read: {error:?}")
+            })?;
         check_page(session, after, &page).map_err(|error| format!("session.read: {error:?}"))?;
         let next = page.next_after;
         for entry in page.entries {
@@ -304,4 +372,4 @@ pub fn numbers_unknown_error_for(tags: &[u64], summarized: bool, names_expand: b
 
 #[cfg(test)]
 #[path = "reads_tests.rs"]
-mod tests;
+pub(crate) mod tests;

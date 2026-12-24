@@ -326,10 +326,19 @@ async fn recovery_tools_keep_the_no_hint_error_text() {
             .lock()
             .unwrap()
             .push_back(Err(refusal("transient", None)));
+        let log = crate::test_log::capture();
         assert_eq!(
             session.tool(&client, &settings, name, &input).await,
             Err(expected.to_owned())
         );
+        if name == "ctx_expand" {
+            crate::reads::tests::assert_one_failure(
+                &log.text(),
+                "expand",
+                "transient",
+                "transient",
+            );
+        }
     }
     assert_eq!(client.reads.lock().unwrap().len(), 3);
 }
