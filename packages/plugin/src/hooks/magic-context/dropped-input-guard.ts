@@ -1,6 +1,7 @@
 import { refuseBudgetedToolCall } from "../../features/magic-context/dreamer/token-budget";
-import { blockedReadSessionRefusal } from "../../shared/hidden-zen-read";
+import { blockedReadSessionRefusal, isHiddenSession } from "../../shared/hidden-zen-read";
 import { sessionLog } from "../../shared/logger";
+import { remoteAddressRefusal } from "./local-files-only";
 
 // The pre-fix truncated render kept at most five characters of the original
 // value before the sentinel, so a copied placeholder always has that exact
@@ -278,6 +279,15 @@ export function createDroppedInputToolExecuteBeforeHook() {
                     });
                 }
                 throw new Error(refusal.message);
+            }
+            if (typeof call.tool === "string" && isHiddenSession(call.sessionID)) {
+                const remote = remoteAddressRefusal(call.tool, args);
+                if (remote) {
+                    sessionLog(call.sessionID, "hidden run named a remote address", {
+                        tool: call.tool,
+                    });
+                    throw new Error(remote);
+                }
             }
         }
         assertExecutableToolInput(guard, {

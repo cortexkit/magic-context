@@ -1,4 +1,5 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { remoteAddressRefusal } from "@magic-context/core/hooks/magic-context/local-files-only";
 
 export const SUBAGENT_TOOL_ALLOWLIST_FLAG = "magic-context-tool-allowlist";
 export const OMP_CHILD_TOOL_CONFIG =
@@ -13,6 +14,14 @@ export const OMP_CHILD_TOOL_ENV = { PI_AUTO_QA: "0" } as const;
 
 /** Select child tools without disabling extensions that supply model providers. */
 export function registerSubagentToolBoundary(pi: ExtensionAPI): void {
+	// The launcher sets this variable on every hidden child and on nothing else,
+	// so a session a person works in never gets the rule.
+	if (process.env.MAGIC_CONTEXT_PI_SUBAGENT === "1") {
+		pi.on("tool_call", (event) => {
+			const reason = remoteAddressRefusal(event.toolName, event.input);
+			return reason === undefined ? undefined : { block: true, reason };
+		});
+	}
 	pi.registerFlag(SUBAGENT_TOOL_ALLOWLIST_FLAG, {
 		description: "Exact active tool names for a Magic Context hidden child.",
 		type: "string",

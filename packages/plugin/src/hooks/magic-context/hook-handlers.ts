@@ -24,6 +24,7 @@ import {
 import { clearSidebarSnapshotCache } from "../../plugin/sidebar-snapshot-cache";
 import type { PluginContext } from "../../plugin/types";
 import { seedSessionCacheTtlIfUnsynced } from "../../shared/cache-ttl-seed";
+import { forgetHiddenSession } from "../../shared/hidden-zen-read";
 import { sessionLog } from "../../shared/logger";
 import { clearAutoSearchForSession } from "./auto-search-runner";
 import type { CommandExecuteInput, CommandExecuteOutput } from "./command-handler";
@@ -492,6 +493,7 @@ export function createEventHook(args: {
             args.lastHeuristicsTurnId.delete(sessionId);
             args.commitSeenLastPass?.delete(sessionId);
             clearIgnoredMessages(sessionId);
+            forgetHiddenSession(sessionId);
             resetNoteNudgeCooldownOnly(sessionId);
             clearAutoSearchForSession(sessionId);
             clearSidebarSnapshotCache(sessionId);

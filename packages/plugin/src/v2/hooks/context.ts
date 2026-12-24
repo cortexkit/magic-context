@@ -319,7 +319,12 @@ import { startDreamTrigger } from "./dream-trigger";
 import { createV2EmbeddingScope } from "./embedding-lifecycle";
 import { readForkHistoryGap } from "./fork-history-status";
 import { generateReplayAnchor, V2GenerateReplay } from "./generate";
-import { HiddenChildHook, hiddenToolCallRefusal, registerHiddenChildAgents } from "./hidden-child";
+import {
+    HiddenChildHook,
+    hiddenRemoteAddressRefusal,
+    hiddenToolCallRefusal,
+    registerHiddenChildAgents,
+} from "./hidden-child";
 import { hiddenTerminalError } from "./hidden-terminal-error";
 import { readOpenCode2RefusalMessage, V2HttpRefusalCounts } from "./http-refusal-count";
 import {
@@ -1823,7 +1828,14 @@ async function setupContext(
     // own, so the agent registration alone cannot keep edit or shell away.
     await context.tool.hook("execute.before", (draft) => {
         const refusal = hiddenToolCallRefusal(draft, hiddenChildHook);
-        if (refusal === undefined) return;
+        if (refusal === undefined) {
+            const remote = hiddenRemoteAddressRefusal(draft, hiddenChildHook);
+            if (remote === undefined) return;
+            sessionLog(draft.sessionID, "hidden run named a remote address", { tool: draft.tool });
+            // A plain error: the host makes its message this call's result and
+            // continues the run, so the model reads only the sentence itself.
+            throw new Error(remote);
+        }
         sessionLog(draft.sessionID, "hidden child tool call refused", {
             tool: draft.tool,
             agent: draft.agent ?? null,

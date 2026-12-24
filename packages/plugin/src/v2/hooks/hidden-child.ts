@@ -17,6 +17,7 @@ import {
     HiddenCompletionRefusal,
     type HiddenRunIdentity,
 } from "../../hooks/magic-context/compartment-runner-types";
+import { remoteAddressRefusal } from "../../hooks/magic-context/local-files-only";
 import { createTokenCountMemo } from "../../hooks/magic-context/read-session-formatting";
 import { stripWellFormedLeadingTagPrefix } from "../../hooks/magic-context/tag-content-primitives";
 import {
@@ -238,6 +239,19 @@ export function hiddenToolCallRefusal(
     if (allowed.includes(call.tool)) return undefined;
     if (owned && allowed.length === 0) return `${TOOL_USE_DISABLED}; ${call.tool} refused`;
     return `Magic Context hidden agent ${agent} may only use ${allowed.length > 0 ? allowed.join(", ") : "no tools"}; ${call.tool} refused`;
+}
+
+/**
+ * Why an allowed tool call of a hidden run must not run, or undefined when it
+ * names only local files. A call from a user's own session is never refused.
+ */
+export function hiddenRemoteAddressRefusal(
+    call: { tool: string; sessionID: string; agent?: string; input: unknown },
+    hook: Pick<HiddenChildHook, "owns">,
+): string | undefined {
+    if (!hook.owns(call.sessionID) && hiddenAgentAllowedTools(call.agent) === undefined)
+        return undefined;
+    return remoteAddressRefusal(call.tool, call.input);
 }
 
 export class HiddenAgentStepLimit extends Error {

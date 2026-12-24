@@ -1,3 +1,4 @@
+import { forgetHiddenSession } from "./hidden-zen-read";
 import { shouldKeepSubagents } from "./keep-subagents";
 
 interface ChildSessionRequest {
@@ -45,9 +46,10 @@ export async function teardownChildSession(args: TeardownChildSessionArgs): Prom
 
     // Retention keeps every settled child; only unsettled children go to the age-gated sweep.
     if (promptSettled && !shouldKeepSubagents()) {
-        await client.session.delete(request).catch((error: unknown) => {
-            log(`${context}: session cleanup failed: ${String(error)}`);
-        });
+        await client.session.delete(request).then(
+            () => forgetHiddenSession(sessionId),
+            (error: unknown) => log(`${context}: session cleanup failed: ${String(error)}`),
+        );
         return;
     }
 

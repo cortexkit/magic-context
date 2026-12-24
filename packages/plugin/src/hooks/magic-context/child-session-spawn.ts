@@ -4,7 +4,9 @@ import {
     probeChildSpawnFence,
 } from "../../features/magic-context/schema-fence-probe";
 import { updateSessionMeta } from "../../features/magic-context/storage";
+import { rememberHiddenSession } from "../../shared/hidden-zen-read";
 import { sessionLog } from "../../shared/logger";
+import { isRecord } from "../../shared/record-type-guard";
 import { pushNotification } from "../../shared/rpc-notifications";
 import type { Database } from "../../shared/sqlite";
 import type { NotificationParams } from "./send-session-notification";
@@ -105,11 +107,16 @@ export async function createChildSessionWithFence(
         return null;
     }
 
-    return args.client.session.create({
+    const response = await args.client.session.create({
         body: {
             ...(args.parentSessionId ? { parentID: args.parentSessionId } : {}),
             title: args.title,
         },
         query: { directory: args.directory },
     } as never);
+    // Every background run is opened here, so this is where its tool calls
+    // become recognizable to the `tool.execute.before` hook.
+    const created = isRecord(response) && isRecord(response.data) ? response.data : response;
+    if (isRecord(created) && typeof created.id === "string") rememberHiddenSession(created.id);
+    return response;
 }
