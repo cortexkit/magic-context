@@ -387,7 +387,15 @@ wait "$DUAL_B_PID" || DUAL_B_EXIT=$?
 unset DUAL_B_PID
 wait "$DUAL_HOLDER_PID" 2>/dev/null || true
 DUAL_READY_MS=$(( $(date +%s%3N) - DUAL_STARTED_MS ))
-DUAL_RPC_FILE_COUNT=$(find "$DUAL_STORAGE/rpc" -type f -name 'port-*.json' 2>/dev/null | wc -l || true)
+# Instance A opens the same database, so the held write transaction stops its
+# boot as well. It publishes its port only after that, in its own time.
+DUAL_RPC_FILE_COUNT=0
+for _ in $(seq 1 200); do
+    DUAL_RPC_FILE_COUNT=$(find "$DUAL_STORAGE/rpc" -type f -name 'port-*.json' 2>/dev/null | wc -l || true)
+    [[ "$DUAL_RPC_FILE_COUNT" -gt 0 ]] && break
+    kill -0 "$DUAL_A_PID" 2>/dev/null || break
+    sleep 0.1
+done
 
 echo "  instance B first Magic Context log: ${DUAL_FIRST_LOG_MS}ms"
 echo "  instance B host config ready: ${DUAL_READY_MS}ms (exit=$DUAL_B_EXIT)"
