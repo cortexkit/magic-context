@@ -176,6 +176,7 @@ impl Machine {
                 project_id: format!("pj-{index}"),
                 import_id: import.into(),
                 folders: vec![self.folders[index].display().to_string()],
+                old_projects: Vec::new(),
             },
             &self.old,
             self.module.clone(),

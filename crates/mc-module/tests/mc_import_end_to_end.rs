@@ -834,5 +834,5 @@ async fn projects_without_folder_ids_bring_memories_by_old_projects() {
     assert_eq!(after.projects_without_folder.len(), 1);
     assert_ne!(after.projects_without_folder[0].id, row_a.id);
     assert_eq!(after.without_folder.memories, 1);
-    fixture.assert_snapshot_removed();
+    fixture.assert_one_copy();
 }
