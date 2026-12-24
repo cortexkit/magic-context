@@ -36,7 +36,20 @@ const step = (ordinal: number, words: number): RawMessage => ({
 function decide(
     head: number,
     percentage: number,
-    { recovery = false, contextLimit = WINDOW }: { recovery?: boolean; contextLimit?: number } = {},
+    {
+        recovery = false,
+        contextLimit = WINDOW,
+        reportedLimit = contextLimit,
+        execute = EXECUTE,
+        triggerBudget = 12_600,
+    }: {
+        recovery?: boolean;
+        contextLimit?: number;
+        /** What the caller knows of the window; 0 when it knows nothing. */
+        reportedLimit?: number;
+        execute?: number;
+        triggerBudget?: number;
+    } = {},
 ) {
     const db = new Database(":memory:");
     const sessionId = "proactive-gain";
@@ -60,12 +73,12 @@ function decide(
                 getOrCreateSessionMeta(db, sessionId),
                 { percentage, inputTokens: (contextLimit * percentage) / 100 },
                 percentage,
-                EXECUTE,
-                12_600,
+                execute,
+                triggerBudget,
                 undefined,
                 { enabled: false, min_clusters: 3 },
                 undefined,
-                contextLimit,
+                reportedLimit,
             ),
         );
         return {
@@ -103,4 +116,22 @@ test.each([
 test("overflow recovery and a small window do not wait", () => {
     expect(decide(2, FLOOR + 0.5, { recovery: true }).reason).toBe("projected_headroom");
     expect(decide(2, FLOOR + 0.5, { contextLimit: 200_000 }).reason).toBe("projected_headroom");
+});
+
+test("an unknown window is taken from the usage reading", () => {
+    expect(decide(2, FLOOR + 0.5, { reportedLimit: 0 }).reason).toBeUndefined();
+    expect(decide(3, FLOOR + 0.5, { reportedLimit: 0 }).reason).toBe("projected_headroom");
+});
+
+// A threshold set in tokens gives a fraction of a percent.
+test.each([
+    84, 12.5,
+])("at a threshold of %d percent a small head waits only below the threshold", (execute) => {
+    expect(decide(2, execute - 1, { execute }).reason).toBeUndefined();
+    expect(decide(3, execute - 1, { execute }).reason).toBe("projected_headroom");
+    expect(decide(2, execute, { execute }).reason).toBe("projected_headroom");
+});
+
+test("a head large enough to summarize for its size does not wait for the smallest gain", () => {
+    expect(decide(2, FLOOR + 0.5, { triggerBudget: 1 }).reason).toBe("tail_size");
 });
