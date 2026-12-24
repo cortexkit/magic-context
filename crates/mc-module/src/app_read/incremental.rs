@@ -1271,6 +1271,15 @@ fn message(
             state,
             origin: part.origin.clone(),
             tool: part.tool.as_deref().map(Into::into),
+            // A dropped call counts as gone, as in the breakdown: when its
+            // stub stays in the request, that stub is small.
+            call_tokens: (part.kind == Kind::Tool).then(|| {
+                if removed || part.omitted {
+                    0
+                } else {
+                    part.tokens.saturating_sub(part.item_tokens)
+                }
+            }),
         });
     }
     let row = Row::Typed(Typed::new(

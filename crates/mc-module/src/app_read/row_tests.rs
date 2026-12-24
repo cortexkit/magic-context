@@ -13,6 +13,7 @@ fn part(id: &str, kind: Kind, state: PartState, origin: PartOrigin) -> Part {
         state,
         origin,
         tool: None,
+        call_tokens: None,
     }
 }
 
@@ -52,6 +53,7 @@ fn typed_rows() -> Vec<Typed> {
         PartOrigin::None,
     );
     tool.tool = Some("read".into());
+    tool.call_tokens = Some(12);
     tool.source = Source::Runner;
     let mut reasoning = part(
         "think",
@@ -152,7 +154,26 @@ fn a_typed_row_renders_the_projections_json_and_reads_back_typed() {
         assert!(matches!(read, Row::Typed(_)), "{value}");
         assert_eq!(read, row, "{value}");
         assert_eq!(read.to_value("m7"), value);
-        assert_eq!(Row::decode(&row.encode()).unwrap(), row, "{value}");
+        assert_eq!(
+            Row::decode(&row.encode_as(TYPED_CALLS)).unwrap(),
+            row,
+            "{value}"
+        );
+        // The stored form leaves out the calls' own sizes and nothing else.
+        let mut stored = value.clone();
+        for item in stored["items"].as_array_mut().unwrap() {
+            item.as_object_mut().unwrap().remove("call_tokens");
+        }
+        assert_eq!(Row::decode(&row.encode()).unwrap().to_value("m7"), stored);
+    }
+}
+
+/// Versions before `call_tokens` load no chat that has a row they can't
+/// read, and a person can go back to one of them.
+#[test]
+fn a_stored_row_is_one_that_earlier_versions_read() {
+    for typed in typed_rows() {
+        assert_eq!(Row::Typed(typed).encode()[0], 1);
     }
 }
 
@@ -172,7 +193,7 @@ fn a_typed_row_renders_every_member_the_projection_wrote() {
             {"kind":"reasoning","part_ref":{"part_key":"think"},"size":{"bytes":null,"tokens":3,"input_bytes":null,"input_tokens":null},"dropped_at_ms":null,"dropped_at_source":"not_recorded","drop_mode":null}
         ],
         "items":[
-            {"part_ref":{"part_key":"call"},"kind":"tool","tokens":7,"source":"runner","state":"stamped","tool":"read"},
+            {"part_ref":{"part_key":"call"},"kind":"tool","tokens":7,"source":"runner","state":"stamped","tool":"read","call_tokens":12},
             {"part_ref":{"part_key":"think"},"kind":"reasoning","tokens":7,"source":"reported","state":"dropped"},
             {"part_ref":{"part_key":"later"},"kind":"opaque","tokens":7,"source":"estimate","state":"stamped"}
         ]

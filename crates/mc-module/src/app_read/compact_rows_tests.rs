@@ -49,7 +49,14 @@ fn version_seven_store(path: &std::path::Path) -> Vec<Saved> {
                 sample
                     .messages
                     .iter()
-                    .map(|(mid, m)| (mid.clone(), m.ordinal, m.at_ms, m.row.clone()))
+                    .map(|(mid, m)| {
+                        let mut row = m.row.clone();
+                        // Version 7 knew no size of a call's own.
+                        for item in row["items"].as_array_mut().into_iter().flatten() {
+                            item.as_object_mut().unwrap().remove("call_tokens");
+                        }
+                        (mid.clone(), m.ordinal, m.at_ms, row)
+                    })
                     .collect(),
             ),
         },
@@ -408,6 +415,8 @@ fn generated_row(n: u64) -> Row {
         state: state(at),
         origin,
         tool: tool.map(Into::into),
+        // A stored row doesn't hold it.
+        call_tokens: None,
     };
     if n.is_multiple_of(3) {
         let origin = if n.is_multiple_of(2) {

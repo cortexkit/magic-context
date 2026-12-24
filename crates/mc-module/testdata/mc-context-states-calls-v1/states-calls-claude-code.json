@@ -1,0 +1,119 @@
+{
+  "name": "states-calls-claude-code",
+  "request": {
+    "method": "context.states",
+    "params": {
+      "message_ids": [
+        "calls",
+        "results"
+      ],
+      "session": {
+        "harness": "claude-code",
+        "runner": "thalamus-harness",
+        "session": "s-calls"
+      }
+    }
+  },
+  "response": {
+    "result": {
+      "as_of_ms": 1700000000000,
+      "compartments": [],
+      "messages": [
+        {
+          "compartment_id": null,
+          "dropped_parts": [],
+          "items": [
+            {
+              "kind": "text",
+              "part_ref": {
+                "part_key": "0"
+              },
+              "source": "runner",
+              "state": "live",
+              "tokens": 7
+            },
+            {
+              "call_tokens": 10,
+              "kind": "tool",
+              "part_ref": {
+                "part_key": "toolu_01A"
+              },
+              "source": "runner",
+              "state": "live",
+              "tokens": 1500,
+              "tool": "read"
+            },
+            {
+              "call_tokens": 11,
+              "kind": "tool",
+              "part_ref": {
+                "part_key": "toolu_01B"
+              },
+              "source": "runner",
+              "state": "stamped",
+              "tokens": 900,
+              "tool": "read"
+            },
+            {
+              "call_tokens": 8,
+              "kind": "tool",
+              "part_ref": {
+                "part_key": "toolu_01C"
+              },
+              "source": "runner",
+              "state": "live",
+              "tokens": 200,
+              "tool": "grep"
+            }
+          ],
+          "message_id": "calls",
+          "outside_reason": null,
+          "parts": {
+            "dropped": 0,
+            "stamped": 1,
+            "tagged": 4
+          },
+          "split": null,
+          "stamped_parts": [
+            {
+              "kind": "tool",
+              "part_ref": {
+                "part_key": "toolu_01B"
+              },
+              "size": {
+                "bytes": 3600,
+                "input_bytes": null,
+                "input_tokens": null,
+                "tokens": 911
+              },
+              "stage": "queued",
+              "stamped_at_ms": 1699999940000,
+              "stamped_at_source": "recorded"
+            }
+          ],
+          "state": "raw"
+        },
+        {
+          "compartment_id": null,
+          "dropped_parts": [],
+          "items": [],
+          "message_id": "results",
+          "outside_reason": null,
+          "parts": {
+            "dropped": 0,
+            "stamped": 0,
+            "tagged": 0
+          },
+          "split": null,
+          "stamped_parts": [],
+          "state": "raw"
+        }
+      ],
+      "moved_from_standalone": false,
+      "op": "context.states",
+      "schema": 1,
+      "state": "ready",
+      "version": "mca1:af65f01cf4a03c3cade08f23ab2c1a8480451aac3ef260207d1dabde50fe65b2"
+    }
+  }
+}

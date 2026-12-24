@@ -1790,6 +1790,27 @@ pub(crate) fn pin_retired_session_kind(result: &mut Value, frozen_sample: &std::
         .clone();
 }
 
+/// Takes the calls' own sizes (`call_tokens`) out of a live `context.states`
+/// reply and gives it the version it has without them, so it can be checked
+/// against samples tagged before that member. Asserts that exactly the tool
+/// items carried one.
+#[cfg(test)]
+pub(crate) fn without_call_tokens(result: &mut Value) {
+    let mut calls = 0;
+    for message in result["messages"].as_array_mut().unwrap() {
+        let items = message.get_mut("items").and_then(Value::as_array_mut);
+        for item in items.into_iter().flatten() {
+            let item = item.as_object_mut().unwrap();
+            let own = item.remove("call_tokens").is_some();
+            assert_eq!(own, item["kind"] == "tool", "{item:?}");
+            calls += usize::from(own);
+        }
+    }
+    assert!(calls > 0, "no call in {result}");
+    let body = json!({"messages": result["messages"], "compartments": result["compartments"]});
+    result["version"] = json!(version(&body));
+}
+
 /// Takes out of a live `sessions.page` or `dreamer.status` reply the members
 /// the v27 samples added (each session row's `note_count`, each task's
 /// `title` and `description`), so it can be checked against a sample set
@@ -1882,6 +1903,8 @@ pub(crate) mod dreamer_tests;
 #[cfg(test)]
 mod sessions_tests;
 
+#[cfg(test)]
+mod calls_samples_tests;
 #[cfg(test)]
 mod samples_v15_tests;
 #[cfg(test)]

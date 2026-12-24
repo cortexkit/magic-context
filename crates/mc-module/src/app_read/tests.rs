@@ -922,6 +922,9 @@ async fn samples_v10() {
             row.remove("historian_failures_since_success");
             response["version"] = json!(version(&response["row"]));
         }
+        if name == "states" {
+            without_call_tokens(&mut response);
+        }
         if matches!(name, "states" | "cache-why") {
             pin_retired_session_kind(&mut response, &v10.join(format!("{name}.json")));
         }
@@ -1089,7 +1092,7 @@ fn samples_v24() {
 
     let method = "context.states";
     let params = json!({"session":key,"message_ids":["completed-reply","cut-reply"]});
-    let result = replica.read(method, &params).unwrap();
+    let mut result = replica.read(method, &params).unwrap();
     let ordinary = result["messages"][0]["items"].as_array().unwrap();
     assert_eq!(ordinary.len(), 1);
     assert!(ordinary[0].get("not_sent").is_none());
@@ -1102,6 +1105,7 @@ fn samples_v24() {
         assert_eq!(item["not_sent"], true, "cut reply's {kind} item");
         assert_eq!(item["tokens"], 0);
     }
+    without_call_tokens(&mut result);
     add("states-not-sent", method, params, result);
 
     let method = "session_data.read";
@@ -1758,7 +1762,17 @@ pub(super) fn check_tagged_samples(
     version: &str,
     samples: BTreeMap<String, Vec<u8>>,
 ) {
-    let mut root = testdata.join(format!("mc-app-read-samples-{version}"));
+    check_samples(
+        &testdata.join(format!("mc-app-read-samples-{version}")),
+        samples,
+    );
+}
+
+/// Compare `samples` with the files of `root` and their checksums, or write
+/// them there when `MC_REGENERATE_APP_READ_SAMPLES` is set.
+pub(super) fn check_samples(root: &std::path::Path, samples: BTreeMap<String, Vec<u8>>) {
+    let set = root.file_name().unwrap().to_string_lossy().into_owned();
+    let mut root = root.to_owned();
     let output = std::env::var_os("MC_REGENERATE_APP_READ_SAMPLES");
     let regenerate = output.is_some();
     if let Some(output) = output.filter(|value| value != "1") {
@@ -1774,7 +1788,7 @@ pub(super) fn check_tagged_samples(
         if regenerate && current.as_ref().ok() != Some(&bytes) {
             std::fs::write(path, &bytes).unwrap();
         } else {
-            assert_eq!(current.unwrap(), bytes, "stale {version} sample {name}");
+            assert_eq!(current.unwrap(), bytes, "stale sample {name} of {set}");
         }
         sums.push_str(&format!("{:x}  {name}\n", Sha256::digest(&bytes)));
     }
@@ -1784,7 +1798,7 @@ pub(super) fn check_tagged_samples(
     assert_eq!(
         std::fs::read_to_string(root.join("SHA256SUMS")).unwrap(),
         sums,
-        "stale {version} sample checksums"
+        "stale checksums of {set}"
     );
 }
 

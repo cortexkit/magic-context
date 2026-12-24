@@ -603,7 +603,14 @@ async fn omitted_born_parts_stay_in_app_rows_and_raw_expansion() {
     ))
     .unwrap();
     for name in ["cut-reply", "cut-final"] {
-        assert_eq!(snapshot.messages[name].row, sample[name]);
+        let mut row = snapshot.messages[name].row.clone();
+        // The sample is older than the calls' own sizes, and a part that was
+        // never sent has none.
+        for item in row["items"].as_array_mut().unwrap() {
+            let own = item.as_object_mut().unwrap().remove("call_tokens");
+            assert!(own.is_none_or(|own| own == 0), "{name}");
+        }
+        assert_eq!(row, sample[name]);
     }
     for input in [
         json!({"message":2}),

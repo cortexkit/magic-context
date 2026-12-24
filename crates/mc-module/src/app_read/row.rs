@@ -281,6 +281,9 @@ pub(crate) struct Part {
     pub state: PartState,
     pub origin: PartOrigin,
     pub tool: Option<Box<str>>,
+    /// What the model wrote to make a tool call, which `tokens` leaves out.
+    /// `None` for other parts, and for a call read back from a stored row.
+    pub call_tokens: Option<u64>,
 }
 
 /// A row as the projection builds it.
@@ -325,6 +328,9 @@ impl Typed {
             }
             if let Some(tool) = &part.tool {
                 item["tool"] = json!(tool);
+            }
+            if let Some(tokens) = part.call_tokens {
+                item["call_tokens"] = json!(tokens);
             }
             items.push(item);
             match part.state {
@@ -414,6 +420,10 @@ impl Typed {
                 state,
                 origin,
                 tool: optional_text(item.get("tool"))?,
+                call_tokens: match item.get("call_tokens") {
+                    None => None,
+                    Some(tokens) => Some(tokens.as_u64()?),
+                },
             });
         }
         let host_parts: Vec<HostPart> = match row.get("host_parts") {
@@ -461,11 +471,21 @@ impl Row {
     }
 
     /// The row's compact binary form for `sessions.db`.
+    ///
+    /// It leaves the calls' own sizes out for now. A version that knows only
+    /// [`TYPED`] fails to load a chat with any other row, so a person who goes
+    /// back one version would lose the context page of their chats. This
+    /// version reads [`TYPED_CALLS`]; once every version in use does, `encode`
+    /// can write it.
     pub(crate) fn encode(&self) -> Vec<u8> {
+        self.encode_as(TYPED)
+    }
+
+    pub(super) fn encode_as(&self, format: u8) -> Vec<u8> {
         let mut out = Vec::new();
         match self {
             Row::Typed(typed) => {
-                out.push(TYPED);
+                out.push(format);
                 put_varint(&mut out, typed.tagged);
                 match typed.user_origin.as_deref() {
                     None => out.push(0),
@@ -494,6 +514,9 @@ impl Row {
                     out.push(part.kind.code());
                     out.push(part.source as u8);
                     put_varint(&mut out, part.tokens);
+                    if format == TYPED_CALLS {
+                        put_optional_varint(&mut out, part.call_tokens);
+                    }
                     match part.state {
                         PartState::Live => out.push(0),
                         PartState::Stamped { at_ms, size } => {
@@ -544,9 +567,11 @@ impl Row {
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, String> {
         let (&format, rest) = bytes.split_first().ok_or("an empty app row")?;
         match format {
-            TYPED => {
+            TYPED | TYPED_CALLS => {
                 let mut input = Input(rest);
-                let row = input.typed().ok_or("a truncated or malformed app row")?;
+                let row = input
+                    .typed(format)
+                    .ok_or("a truncated or malformed app row")?;
                 if !input.0.is_empty() {
                     return Err("an app row with trailing bytes".into());
                 }
@@ -563,6 +588,8 @@ impl Row {
 /// The first byte of an encoded row: what follows.
 const TYPED: u8 = 1;
 const JSON: u8 = 2;
+/// [`TYPED`] with each part's `call_tokens` after its `tokens`.
+pub(super) const TYPED_CALLS: u8 = 3;
 
 fn put_varint(out: &mut Vec<u8>, mut value: u64) {
     while value >= 0x80 {
@@ -673,7 +700,7 @@ impl Input<'_> {
             .filter(|count| *count <= self.0.len())
     }
 
-    fn typed(&mut self) -> Option<Typed> {
+    fn typed(&mut self, format: u8) -> Option<Typed> {
         let tagged = self.varint()?;
         let user_origin = match self.byte()? {
             0 => None,
@@ -699,6 +726,11 @@ impl Input<'_> {
             let kind = Kind::from_code(self.byte()?)?;
             let source = Source::from_code(self.byte()?)?;
             let tokens = self.varint()?;
+            let call_tokens = if format == TYPED_CALLS {
+                self.optional_varint()?
+            } else {
+                None
+            };
             let state = match self.byte()? {
                 0 => PartState::Live,
                 1 => PartState::Stamped {
@@ -723,6 +755,7 @@ impl Input<'_> {
                 state,
                 origin,
                 tool: self.optional_text()?,
+                call_tokens,
             });
         }
         let count = self.count()?;

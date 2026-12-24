@@ -380,6 +380,55 @@ mod tests {
             .is_none());
     }
 
+    /// The call can stay in the request as a small stub. Neither size counts
+    /// it, so an app doesn't show room that the drop has already given back.
+    #[test]
+    fn a_dropped_call_has_no_size_left() {
+        let mut session = Session::three_calls(
+            SessionRef::new("broca", "broca", "s-dropped"),
+            ["1", "2", "3"],
+            &[("results", Role::User)],
+        );
+        let sizes = |session: &mut Session| {
+            session.app_snapshot().messages["calls"].row["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|item| item["kind"] == "tool")
+                .map(|item| {
+                    (
+                        item["state"].as_str().unwrap().to_owned(),
+                        item["tokens"].as_u64().unwrap(),
+                        item["call_tokens"].as_u64().unwrap(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let live = |result, call| ("live".to_owned(), result, call);
+        assert_eq!(
+            sizes(&mut session),
+            [live(1500, 10), ("stamped".into(), 900, 11), live(200, 8)]
+        );
+        let view = session
+            .seal(
+                vec![EditOp::Drop {
+                    mid: "calls".into(),
+                    part: Some("2".into()),
+                }],
+                &[("calls".into(), "2".into())],
+            )
+            .unwrap();
+        session.accept(view.clone());
+        session.settle_unconfirmed(
+            Some(&AppliedView::new(view.version, view.checksum.clone())),
+            &[],
+        );
+        assert_eq!(
+            sizes(&mut session),
+            [live(1500, 10), ("dropped".into(), 0, 0), live(200, 8)]
+        );
+    }
+
     impl Session {
         pub(crate) fn app_sample_snapshot() -> Snapshot {
             let mut session = Self::app_sample_session();
@@ -665,6 +714,78 @@ mod tests {
             session.app.stamps.insert(stamped, 1_699_999_940_000);
             let _ = session.app_update();
             session.app_materialize()
+        }
+
+        /// A session whose one reply made three calls at once. `call_ids` are
+        /// the ids its runner gives the parts of the calls, and `results` are
+        /// the messages in which the runner stores their results: they carry
+        /// no parts, because a call's part holds its result. The agent
+        /// stamped the second call.
+        pub(crate) fn app_sample_calls(
+            session: SessionRef,
+            call_ids: [&str; 3],
+            results: &[(&str, Role)],
+        ) -> crate::app_read::Update {
+            Self::three_calls(session, call_ids, results).app_update()
+        }
+
+        fn three_calls(session: SessionRef, call_ids: [&str; 3], results: &[(&str, Role)]) -> Self {
+            use cortexkit_role_compaction::tokens::PartTokens;
+            let route = Route {
+                session,
+                project: None,
+                workdir: None,
+                agent_id: None,
+            };
+            let preset = crate::catalog::Preset::Head.as_str();
+            let setup = SetupRequest::new(
+                preset,
+                ModelRef::new("provider", "model"),
+                100_000,
+                1000,
+                ProviderRules::new(SignedParts::None, EditCost::Suffix),
+                vec![],
+                1,
+            );
+            let mut session = Session::new(
+                &route,
+                &setup,
+                crate::preset::features(preset).unwrap(),
+                None,
+            );
+            session.index_ready = true;
+            let mut text = Part::new(
+                "0",
+                PartBody::Text {
+                    text: "I look at three files.".into(),
+                },
+            );
+            text.tag = Some(1);
+            text.tokens = Some(PartTokens::count(7));
+            let mut parts = vec![text];
+            for (at, (id, (name, input, result))) in (2..).zip(call_ids.into_iter().zip([
+                ("read", 10, 1500),
+                ("read", 11, 900),
+                ("grep", 8, 200),
+            ])) {
+                let mut call: Part = serde_json::from_value(json!({
+                    "id": id, "kind": "tool", "call_id": id, "name": name, "input": {"n": at},
+                    "status": "completed", "digest": format!("d-{at}"), "output_bytes": 4 * result
+                }))
+                .unwrap();
+                call.tag = Some(at);
+                call.tokens = Some(PartTokens::tool(input, result));
+                parts.push(call);
+            }
+            let mut entries = vec![Entry::new(1, "calls", Role::Assistant, 10, parts)];
+            for (at, (mid, role)) in (2..).zip(results) {
+                entries.push(Entry::new(at, *mid, role.clone(), 10 * at, vec![]));
+            }
+            session.index.extend_counted(entries, Some("claude-v5/1"));
+            let stamped = ("calls".to_owned(), call_ids[1].to_owned());
+            session.queued.insert(stamped.clone());
+            session.app.stamps.insert(stamped, 1_699_999_940_000);
+            session
         }
 
         pub(crate) fn app_sample_not_sent() -> (crate::app_read::Update, rusqlite::Connection) {
@@ -1187,7 +1308,7 @@ mod tests {
         assert_eq!(
             session.app_snapshot().messages["tool-message"].row["items"],
             json!([
-                {"part_ref":{"part_key":"tool"}, "kind":"tool", "tool":"read", "tokens":700, "source":"runner", "state":"live"}
+                {"part_ref":{"part_key":"tool"}, "kind":"tool", "tool":"read", "tokens":700, "call_tokens":12, "source":"runner", "state":"live"}
             ])
         );
     }

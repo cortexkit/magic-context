@@ -444,6 +444,7 @@ async fn samples_v19() {
         crate::app_read::without_text_changed_at(method, &mut response["result"]);
         let name = format!("fed-app-{}", method.replace(['.', '_'], "-"));
         if method == "context.states" {
+            crate::app_read::without_call_tokens(&mut response["result"]);
             crate::app_read::pin_retired_session_kind(
                 &mut response["result"],
                 &testdata()
@@ -519,6 +520,12 @@ async fn samples_v20() {
     assert_eq!(unchanged["result"]["state"], "unchanged");
     assert_eq!(unchanged["result"]["version"], rows["result"]["version"]);
     assert!(unchanged["result"].get("messages").is_none());
+
+    // v20 predates the calls' own sizes, and the version covers the rows.
+    crate::app_read::without_call_tokens(&mut rows["result"]);
+    let mut again = again;
+    again["params"]["if_version"] = rows["result"]["version"].clone();
+    unchanged["result"]["version"] = rows["result"]["version"].clone();
 
     for (name, request, response) in [
         ("fed-phone-context-states", &first, &rows),
