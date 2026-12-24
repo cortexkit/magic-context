@@ -904,11 +904,13 @@ describe("tail hygiene image content memoization", () => {
             content.startsWith("fable-output-") ? 10_000 : 0,
         );
         try {
+            // The walk memoizes token counts by content for the whole process, so an
+            // input that another test file measured would bring its real count along.
             const messages = [1, 2, 3, 4].map((number) =>
                 nativeTool(
                     `fable-owner-${number}`,
                     `fable-call-${number}`,
-                    {},
+                    { fable: number },
                     `fable-output-${number}`,
                 ),
             );
