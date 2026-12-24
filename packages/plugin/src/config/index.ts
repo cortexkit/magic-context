@@ -435,7 +435,6 @@ export function parsePluginConfig(
         parsed,
         recoveredTopLevelKeys,
         recoveredFieldPaths,
-        true,
     );
     return {
         ...config,

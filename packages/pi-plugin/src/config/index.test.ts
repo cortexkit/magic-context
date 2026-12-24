@@ -1031,6 +1031,21 @@ describe("loadPiConfig — project config cannot reset user settings", () => {
 		expect(isConfigLoadUntrusted(result)).toBe(false);
 	});
 
+	it("says which required embedding setting is missing", () => {
+		const result = load(
+			{
+				embedding: {
+					provider: "openai-compatible",
+					endpoint: "https://embeddings.example/v1",
+				},
+			},
+			{},
+		);
+		expect(result.warnings.join("\n")).toContain(
+			"model is required when embedding.provider is openai-compatible",
+		);
+	});
+
 	it("keeps an invalid embedding model untrusted after field recovery", () => {
 		const result = load({ embedding: { model: 123 } }, {});
 		expect(result.recoveredFieldPaths).toEqual(["embedding.model"]);

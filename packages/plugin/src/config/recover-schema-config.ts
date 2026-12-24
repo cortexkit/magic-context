@@ -52,7 +52,6 @@ export function recoverSchemaConfig(
     parsed: ReturnType<typeof MagicContextConfigSchema.safeParse>,
     recoveredTopLevelKeys: string[],
     recoveredFieldPaths: string[],
-    includeIssueReasons = false,
 ) {
     const warnings: string[] = [];
     if (parsed.success) return { config: parsed.data, warnings };
@@ -74,7 +73,6 @@ export function recoverSchemaConfig(
                 entry.paths.push(issue.path);
             }
             if (
-                includeIssueReasons &&
                 !entry.reason &&
                 issue.message &&
                 !GENERIC_ZOD_PREFIXES.some((prefix) => issue.message.startsWith(prefix))
