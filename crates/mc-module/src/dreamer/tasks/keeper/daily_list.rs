@@ -15,9 +15,7 @@ const MAX_BODY_BYTES: usize = 24 * 1024;
 pub(crate) fn event_declaration() -> subc_protocol::manifest::EventDeclaration {
     subc_protocol::manifest::EventDeclaration::new(EVENT_NAME, EVENT_VERSION)
         .with_headers(docs_proposals::EVENT_HEADERS.map(str::to_owned).into())
-        .with_summary(Some(
-            "Magic Context's daily list of memory keeper decisions".into(),
-        ))
+        .with_summary(Some("the daily list of memory suggestions is ready".into()))
 }
 
 #[derive(Debug)]

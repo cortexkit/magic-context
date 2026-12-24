@@ -7327,22 +7327,22 @@ mod flow_tests {
                 "name": "docs_proposal",
                 "version": 1,
                 "headers": ["agent", "event_key", "project_id"],
-                "summary": "Magic Context proposed edits to a project's ARCHITECTURE.md and STRUCTURE.md",
+                "summary": "Magic Context suggests changes to a project's documents",
             }, {
                 "name": "memory_keeper_list",
                 "version": 1,
                 "headers": ["agent", "event_key", "project_id"],
-                "summary": "Magic Context's daily list of memory keeper decisions",
+                "summary": "the daily list of memory suggestions is ready",
             }, {
                 "name": "memory_changed",
                 "version": 1,
                 "headers": ["level", "owner_id", "revision"],
-                "summary": "Magic Context memories of a project, a workspace or the person changed",
+                "summary": "memories of a project, a workspace or the person change",
             }, {
                 "name": "attribution_fact",
                 "version": 1,
                 "headers": [],
-                "summary": "Magic Context recorded the agent, task and project a child session it started works for",
+                "summary": "Magic Context starts a chat of its own for a Fonso, a task or a project",
             }])
         );
         subc_protocol::manifest::validate_hello_event_declarations(&json!({"manifest": manifest}))

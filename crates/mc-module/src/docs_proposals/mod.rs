@@ -130,7 +130,7 @@ pub(crate) fn event_declaration() -> subc_protocol::manifest::EventDeclaration {
                 .collect(),
         )
         .with_summary(Some(
-            "Magic Context proposed edits to a project's ARCHITECTURE.md and STRUCTURE.md".into(),
+            "Magic Context suggests changes to a project's documents".into(),
         ))
 }
 

@@ -56,8 +56,7 @@ const MAX_WORKLOAD_BYTES: usize = 64;
 /// digest headers, and the fact as its payload.
 pub(crate) fn event_declaration() -> subc_protocol::manifest::EventDeclaration {
     subc_protocol::manifest::EventDeclaration::new(EVENT_NAME, EVENT_VERSION).with_summary(Some(
-        "Magic Context recorded the agent, task and project a child session it started works for"
-            .into(),
+        "Magic Context starts a chat of its own for a Fonso, a task or a project".into(),
     ))
 }
 

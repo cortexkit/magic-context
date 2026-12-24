@@ -53,7 +53,7 @@ pub(crate) fn event_declaration() -> subc_protocol::manifest::EventDeclaration {
                 .collect(),
         )
         .with_summary(Some(
-            "Magic Context memories of a project, a workspace or the person changed".into(),
+            "memories of a project, a workspace or the person change".into(),
         ))
 }
 
