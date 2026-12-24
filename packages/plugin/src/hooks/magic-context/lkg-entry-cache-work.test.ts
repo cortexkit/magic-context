@@ -273,7 +273,9 @@ describe("entry digest cache work per pass", () => {
             maxSessions: 4,
         });
         const sessions = ["a", "b", "c"].map((id) => history(id, 8, 4_000));
-        sessions.forEach((messages, index) => cache.digests(String(index), reloaded(messages)));
+        for (const [index, messages] of sessions.entries()) {
+            cache.digests(String(index), reloaded(messages));
+        }
         const work = workDuring(() => {
             sessions.forEach((messages, index) => {
                 expect(cache.digests(String(index), reloaded(messages)).digests).toEqual(
@@ -296,7 +298,11 @@ describe("entry digest cache work per pass", () => {
         const messages = history("a", 1, 4_000);
         const state = (messages[0]?.parts[1] as { state: { output: string } }).state;
         const prefix = state.output.slice(0, -1);
-        for (const [before, after] of [["a", "b"], ["\ud800", "\ud801"], ["\ufffd", "\ud800"]]) {
+        for (const [before, after] of [
+            ["a", "b"],
+            ["\ud800", "\ud801"],
+            ["\ufffd", "\ud800"],
+        ]) {
             state.output = prefix + before;
             const old = cache.digests("a", messages).digests;
             expect(cache.digests("a", reloaded(messages)).stats.reused).toBe(1);
@@ -310,11 +316,11 @@ describe("entry digest cache work per pass", () => {
 
     it("trims sessions to a fair share when another joins, and never exceeds the ceiling", () => {
         const cache = new LkgEntryDigestCache({
-            sessionMaxBytes: 2_000_000,
-            totalMaxBytes: 3_000_000,
+            sessionMaxBytes: 120_000,
+            totalMaxBytes: 192_000,
             maxSessions: 16,
         });
-        // About 1.4 MB of estimated bytes per session (70 messages of about 20 KB).
+        // Each session needs about 104 KB. Its share is 64 KB when all three join.
         const sessions = ["a", "b", "c"].map((name) => history(name, 70, 10_000));
         const reusedBySession = new Map<number, number[]>();
         for (let pass = 0; pass < 4; pass += 1) {
@@ -322,7 +328,7 @@ describe("entry digest cache work per pass", () => {
                 const { digests, stats } = cache.digests(String(index), reloaded(current));
                 expect(digests).toEqual(current.map((entry) => lkgContentDigest(entry)));
                 const totals = cache.stats();
-                expect(totals.totalBytes).toBeLessThanOrEqual(3_000_000);
+                expect(totals.totalBytes).toBeLessThanOrEqual(192_000);
                 expect(totals.sessions.reduce((sum, item) => sum + item.bytes, 0)).toBe(
                     totals.totalBytes,
                 );
@@ -338,7 +344,10 @@ describe("entry digest cache work per pass", () => {
         // later pass reuses that share instead of starting from nothing.
         expect(cache.stats().sessions.map((item) => item.sessionId)).toEqual(["0", "1", "2"]);
         for (const reused of reusedBySession.values()) {
-            for (const count of reused) expect(count).toBeGreaterThan(40);
+            for (const count of reused) {
+                expect(count).toBeGreaterThan(40);
+                expect(count).toBeLessThan(70);
+            }
         }
     });
 });

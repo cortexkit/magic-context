@@ -883,24 +883,51 @@ export function noteEntry(sessionId: string, input: MessageLike[]): LkgEntryNote
     };
 }
 
-/**
- * Whether `value` flattens to exactly `fields`, the tokens
- * {@link lkgContentFields} produced for it earlier, so the earlier digest is
- * the one a recompute would give.
- *
- * Walks the value the way {@link lkgContentFields} does but builds nothing: an
- * unchanged message costs one visit per token and one string comparison per
- * string, and a string the host hands over again as the same object compares in
- * constant time. A cyclic value never matches, because the walk runs past the
- * end of the finite token list; that and any other failure fall back to
- * flattening, which reports the cycle.
- *
- * Strings that compare equal are written back into `fields`, so the cache holds
- * the newest pass's string objects: the previous pass's copies can be freed,
- * and a second walk over the same messages in the same pass compares them by
- * identity.
- */
-function contentMatchesFields(value: unknown, fields: LkgContentField[]): boolean {
+const LITERAL_ENTRY_FIELD_UNITS = 256;
+const ENTRY_PROOF_BYTES = 144;
+const entryHash = typeof Bun === "undefined" ? undefined : Bun.hash;
+const entryIsWellFormed = (String.prototype as { isWellFormed?: () => boolean }).isWellFormed;
+
+interface LkgStringProof {
+    length: number;
+    first: bigint | string;
+    second?: bigint;
+}
+
+type LkgEntryField = LkgContentField | LkgStringProof;
+
+function entryUtf16Hash(text: string): string {
+    return createHash("sha256").update(text, "utf16le").digest("base64url");
+}
+
+function retainEntryFields(fields: readonly LkgContentField[]): LkgEntryField[] {
+    return fields.map((field) => {
+        if (typeof field !== "string" || field.length <= LITERAL_ENTRY_FIELD_UNITS) return field;
+        // UTF-8 can replace different lone surrogates with the same character.
+        if (entryHash && entryIsWellFormed?.call(field)) {
+            return {
+                length: field.length,
+                first: entryHash.xxHash3(field),
+                second: entryHash.wyhash(field),
+            };
+        }
+        return { length: field.length, first: entryUtf16Hash(field) };
+    });
+}
+
+function matchesEntryProof(prior: LkgEntryField | undefined, text: string): boolean {
+    if (typeof prior !== "object" || prior.length !== text.length) return false;
+    if (typeof prior.first === "string") return prior.first === entryUtf16Hash(text);
+    return (
+        entryHash !== undefined &&
+        entryIsWellFormed?.call(text) === true &&
+        prior.first === entryHash.xxHash3(text) &&
+        prior.second === entryHash.wyhash(text)
+    );
+}
+
+/** A cycle runs past the end of the token list and falls back to flattening. */
+function contentMatchesFields(value: unknown, fields: LkgEntryField[]): boolean {
     let cursor = 0;
     const visit = (child: unknown): boolean => {
         if (child === null) return fields[cursor++] === LKG_SNAPSHOT_NULL;
@@ -908,10 +935,9 @@ function contentMatchesFields(value: unknown, fields: LkgContentField[]): boolea
             case "string": {
                 if (fields[cursor] !== LKG_SNAPSHOT_STRING) return false;
                 const prior = fields[cursor + 1];
-                if (typeof prior !== "string" || prior.length !== child.length) return false;
-                if (prior !== child) return false;
+                if (prior === child) fields[cursor + 1] = child;
+                else if (!matchesEntryProof(prior, child)) return false;
                 lkgEntryWork.comparedChars += child.length;
-                fields[cursor + 1] = child;
                 cursor += 2;
                 return true;
             }
@@ -951,9 +977,9 @@ function contentMatchesFields(value: unknown, fields: LkgContentField[]): boolea
                 for (const key of keys) {
                     const entry = (child as Record<string, unknown>)[key];
                     if (!isSnapshotObjectChild(entry)) continue;
-                    if (fields[cursor] !== LKG_SNAPSHOT_KEY || fields[cursor + 1] !== key) {
-                        return false;
-                    }
+                    if (fields[cursor] !== LKG_SNAPSHOT_KEY) return false;
+                    const prior = fields[cursor + 1];
+                    if (prior !== key && !matchesEntryProof(prior, key)) return false;
                     cursor += 2;
                     if (!visit(entry)) return false;
                 }
@@ -1003,8 +1029,7 @@ export function getLkgEntryWorkForTest(): LkgEntryWork {
 }
 
 interface LkgEntryCacheEntry {
-    /** Exact tokens of the pristine message; never handed out. */
-    fields: LkgContentField[];
+    fields: LkgEntryField[];
     digest: string;
     bytes: number;
 }
@@ -1020,12 +1045,15 @@ export interface LkgEntryDigestStats {
     retainedBytes: number;
 }
 
-/** Estimated heap bytes one retained entry holds, counting strings at two bytes per character. */
+/** Estimated heap bytes, including the object and hashes for a long field. */
 function lkgEntryBytes(id: string, fields: readonly LkgContentField[]): number {
     let bytes = id.length * 2 + 166;
     for (const field of fields) {
         bytes += 16;
-        if (typeof field === "string") bytes += field.length * 2;
+        if (typeof field === "string") {
+            bytes +=
+                field.length > LITERAL_ENTRY_FIELD_UNITS ? ENTRY_PROOF_BYTES : field.length * 2;
+        }
     }
     return bytes;
 }
@@ -1035,12 +1063,10 @@ function lkgEntryBytes(id: string, fields: readonly LkgContentField[]): number {
  * next.
  *
  * Tokens cover only what the provider sees of a message (see
- * provider-visible-parts.ts). Each retained message keeps its exact typed
- * tokens. A message reuses its digest only when it has the same id as a
- * retained entry and its visible content still flattens to that entry's tokens, checked by {@link contentMatchesFields}
- * without building anything; neither the id nor the object alone is trusted.
- * Anything else is flattened and hashed. So an ordinary pass flattens and hashes
- * only new or changed messages, and compares the rest at memory speed.
+ * provider-visible-parts.ts). A retained message keeps typed tokens, with a
+ * length and at least 128 hash bits in place of each long string. The id alone
+ * cannot prove a match. {@link contentMatchesFields} also checks the tokens.
+ * A miss flattens the message and calculates its replay digest.
  *
  * Retention is per session. A session keeps entries in message order up to
  * its share of the total budget (the total divided by the number of sessions
@@ -1094,7 +1120,7 @@ export class LkgEntryDigestCache {
                     }
                     lkgEntryWork.hashedMessages += 1;
                     entry = {
-                        fields,
+                        fields: retainEntryFields(fields),
                         digest: lkgContentDigestFromFields(fields),
                         bytes: lkgEntryBytes(id, fields),
                     };
