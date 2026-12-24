@@ -1235,8 +1235,9 @@ function coveredInstructionRows(
     return reader
         .instructionRowsThrough(sessionID, throughSeq)
         .filter((row) => !retired(row))
-        .flatMap((row) => restoreRow(row, model))
-        .map((message) => markCoveredInstructionRow(message));
+        .flatMap((row) =>
+            restoreRow(row, model).map((message) => markCoveredInstructionRow(message, row)),
+        );
 }
 
 // Shutdown order matters: interrupt hidden runs before joining the event workers,

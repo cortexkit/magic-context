@@ -1,5 +1,6 @@
 import { isDroppedToolOutput } from "../../hooks/magic-context/ctx-reduce-nudge";
 import {
+    coveredInstructionRowSource,
     isCoveredInstructionRow,
     markCoveredInstructionRow,
     markHostInstructionRow,
@@ -583,7 +584,8 @@ export function adaptPayload(
             markHostInstructionRow(mapped.info, instruction);
         markServedShapeRepair(mapped.info, copiedTagOnly);
         // The transform decides whether a restored covered instruction is served.
-        if (isCoveredInstructionRow(message)) markCoveredInstructionRow(mapped.info);
+        if (isCoveredInstructionRow(message))
+            markCoveredInstructionRow(mapped.info, coveredInstructionRowSource(message));
         if (typeof message.id !== "string") bridgesByCarrier.set(mapped, byCallID);
         messages.push(mapped);
     }

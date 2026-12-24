@@ -179,9 +179,9 @@ export function isRetiredInstructionRow(target: object): boolean {
  * this session serves them (see storage-host-instruction-retention.ts).
  * Non-enumerable, like `markHostUnservedRow`, so the request bytes are unchanged.
  */
-export function markCoveredInstructionRow<T extends object>(target: T): T {
+export function markCoveredInstructionRow<T extends object>(target: T, source?: object): T {
     Object.defineProperty(target, COVERED_INSTRUCTION_ROW, {
-        value: true,
+        value: source ?? true,
         enumerable: false,
         configurable: true,
     });
@@ -192,8 +192,14 @@ export function isCoveredInstructionRow(value: unknown): boolean {
     return (
         typeof value === "object" &&
         value !== null &&
-        (value as Record<string, unknown>)[COVERED_INSTRUCTION_ROW] === true
+        ((value as Record<string, unknown>)[COVERED_INSTRUCTION_ROW] === true ||
+            coveredInstructionRowSource(value) !== undefined)
     );
+}
+
+export function coveredInstructionRowSource(target: object): object | undefined {
+    const source = (target as Record<string, unknown>)[COVERED_INSTRUCTION_ROW];
+    return typeof source === "object" && source !== null ? source : undefined;
 }
 
 /**

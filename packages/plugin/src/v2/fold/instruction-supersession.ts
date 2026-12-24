@@ -3,6 +3,7 @@ import {
     updateReplayDocument,
 } from "../../features/magic-context/storage-replay-document";
 import {
+    coveredInstructionRowSource,
     type HostRowReclaim,
     hostInstructionRow,
     markRetiredInstructionRow,
@@ -21,6 +22,7 @@ const namespace = "instructionSupersession";
 // may rewrite the whole prefix, and every later pass reads it. Its own
 // namespace in the per-session replay document, so no schema change is needed.
 const coveredNamespace = "coveredInstructionSupersession";
+const coveredSourceNamespace = "coveredInstructionSource";
 
 function decode(value: unknown): Set<string> {
     if (value === undefined) return new Set();
@@ -323,16 +325,42 @@ export function reclaimInstructionRows(
     localCheckpointSequence?: number,
 ): HostRowReclaim {
     const builtAfterReverts = revertCount(db, sessionID);
-    const instructionRows = (list: readonly MessageLike[]) =>
+    const instructionRows = (list: readonly MessageLike[], preferSource = false) =>
         list.flatMap((message) => {
-            const row = hostInstructionRow(message.info) as SupersessionRow | undefined;
-            return row ? [{ message, row }] : [];
+            const inferred = hostInstructionRow(message.info) as SupersessionRow | undefined;
+            const source = preferSource
+                ? (coveredInstructionRowSource(message.info) as SupersessionRow | undefined)
+                : undefined;
+            const row = source ?? inferred;
+            return row ? [{ message, row, inferred }] : [];
         });
-    const coveredRows = coveredSupersessionEnabled ? instructionRows(covered) : [];
-    const rows = [...coveredRows, ...instructionRows(messages)];
+    const liveRows = instructionRows(messages);
+    const hasCovered = coveredSupersessionEnabled && covered.length > 0;
+    const inferredCoveredRows = hasCovered ? instructionRows(covered) : [];
+    const readRequired = liveRows.length > 0 || inferredCoveredRows.length > 0;
+    let envelope = readRequired ? readReplayEnvelope(db, sessionID) : undefined;
+    if (!readRequired && (hasCovered || checkpointSequence !== undefined)) {
+        try {
+            envelope = readReplayEnvelope(db, sessionID);
+        } catch {
+            // No row with an inferred ID needs this decision on this pass.
+        }
+    }
+    // Older passes may have sent a row with no inferred ID. Keep those bytes
+    // until a pass can rebuild the prefix and record the new rule.
+    const useSource = coveredOn(envelope?.[coveredSourceNamespace]);
+    const switchSource =
+        permitted &&
+        coveredSupersessionEnabled &&
+        envelope !== undefined &&
+        !useSource &&
+        (hasCovered || localCheckpointSequence !== undefined);
+    const coveredRows =
+        hasCovered && (useSource || switchSource) ? instructionRows(covered, true) : inferredCoveredRows;
+    const rows = [...coveredRows, ...liveRows];
     const coveredMessages = new Set(coveredRows.map(({ message }) => message));
     // A copy: the rows the stored `seq` covers are added to it below.
-    const retired = new Set(rows.length ? retiredLiveInstructionIDs(db, sessionID) : []);
+    const retired = decode(rows.length ? envelope?.[namespace] : undefined);
     let stored: RetiredThrough = { kind: "foreign" };
     if (rows.length) stored = readThrough(db, sessionID);
     else if (checkpointSequence !== undefined) {
@@ -348,7 +376,7 @@ export function reclaimInstructionRows(
     const coveredFollowed =
         rows.length > 0 &&
         (coveredRows.length > 0 || permitted) &&
-        coveredInstructionSupersessionOn(db, sessionID);
+        coveredOn(envelope?.[coveredNamespace]);
     // The first pass that may rewrite the whole prefix and carries instruction
     // rows turns the switch on, whether or not they are covered yet: a row
     // this pass retires while uncovered becomes a covered row on a later pass
@@ -397,11 +425,20 @@ export function reclaimInstructionRows(
             ? Math.max(-1, coverable(localCheckpointSequence - 1))
             : undefined;
     const edits: MessageLike[] = [];
-    for (const { message, row } of rows) {
+    for (const { message, row, inferred } of rows) {
+        const omissionChanged =
+            switchSource &&
+            coveredMessages.has(message) &&
+            row.id !== inferred?.id &&
+            omits(message, row.id) !==
+                (inferred !== undefined &&
+                    coveredFollowed &&
+                    (retired.has(inferred.id) || isRetiredThrough(inferred, through)));
+        if (omissionChanged && message.parts.length > 0) edits.push(message);
         if (!omits(message, row.id)) continue;
         const firstApplication =
             newlyRetired.has(row.id) || (coveredMessages.has(message) && switchCovered);
-        if (firstApplication && message.parts.length > 0) edits.push(message);
+        if (firstApplication && !omissionChanged && message.parts.length > 0) edits.push(message);
         // Empty the row in place rather than removing it. On some Anthropic models
         // a thinking block's signature covers every byte before it, so removing
         // this row invalidates later thinking. The transform still needs the
@@ -409,7 +446,7 @@ export function reclaimInstructionRows(
         // leaves the emptied row out of the request.
         message.parts = [];
     }
-    const decisions = newlyRetired.size > 0 || switchCovered;
+    const decisions = newlyRetired.size > 0 || switchCovered || switchSource;
     // A lowering a committed revert could not save yet applies to any value
     // written below, so this pass cannot write the old, higher value back.
     const pending = pendingLowering(db, sessionID);
@@ -422,11 +459,16 @@ export function reclaimInstructionRows(
         record(doc) {
             if (!decisions) return false;
             const current = decode(doc[namespace]);
+            const sourceChanged = switchSource && !coveredOn(doc[coveredSourceNamespace]);
+            if (sourceChanged) {
+                doc.version = 2;
+                doc[coveredSourceNamespace] = { on: true };
+            }
             if (
                 [...newlyRetired].every((id) => current.has(id)) &&
                 (!switchCovered || coveredOn(doc[coveredNamespace]))
             )
-                return false;
+                return sourceChanged;
             const storedNow = decodeThrough(doc[throughNamespace], sessionID);
             let nextThrough =
                 storedNow.kind === "own"
