@@ -120,3 +120,37 @@ it("merge: a memory another process stored with the merged text refuses the merg
 			supersededByMemoryId: null,
 		});
 });
+
+it("update: a memory another process stored with the new text refuses the update", async () => {
+	const { memory, execute } = setup();
+	const updated = insertMemory(db, { ...memory, content: "Old text." }).id;
+	let id = 0;
+	// The last moment another process can write: before this update has the lock.
+	const exec = db.exec.bind(db);
+	db.exec = ((sql: string) => {
+		if (sql === "BEGIN IMMEDIATE" && id === 0)
+			id = insertMemory(other, memory).id;
+		return exec(sql);
+	}) as typeof db.exec;
+	const result = await execute({
+		action: "update",
+		ids: [updated],
+		content: CONTENT,
+		category: memory.category,
+	});
+	expect(id).toBeGreaterThan(0);
+	expect(result).toEqual({
+		isError: true,
+		text: `Error: Memory content already exists as ID ${id}; merge or archive duplicates instead.`,
+	});
+	expect(getMemoryById(db, updated)).toMatchObject({
+		content: "Old text.",
+		seenCount: 1,
+		status: "active",
+	});
+	expect(getMemoryById(db, id)).toMatchObject({
+		content: CONTENT,
+		seenCount: 1,
+		status: "active",
+	});
+});

@@ -731,19 +731,20 @@ export function createCtxMemoryTool(
 				const normalizedHash = computeNormalizedHash(content);
 				const targetCategory = params.category ?? memory.category;
 				const targetIdentity = targetIdentityForStoredPath(memory.projectPath);
-				const duplicate = getMemoryByHash(
-					deps.db,
-					targetIdentity,
-					targetCategory,
-					normalizedHash,
-				);
-				if (duplicate && duplicate.id !== memory.id) {
-					return err(
-						`Error: Memory content already exists as ID ${duplicate.id}; merge or archive duplicates instead.`,
-					);
-				}
-
+				let duplicateId: number | undefined;
 				runImmediateTransaction(deps.db, () => {
+					// Looked up under the writer lock, so another process cannot store
+					// this content between the lookup and the write.
+					const duplicate = getMemoryByHash(
+						deps.db,
+						targetIdentity,
+						targetCategory,
+						normalizedHash,
+					);
+					if (duplicate && duplicate.id !== memory.id) {
+						duplicateId = duplicate.id;
+						return;
+					}
 					updateMemoryContentInCurrentTransaction(
 						deps.db,
 						memory,
@@ -759,6 +760,11 @@ export function createCtxMemoryTool(
 						newContent: content,
 					});
 				});
+				if (duplicateId !== undefined) {
+					return err(
+						`Error: Memory content already exists as ID ${duplicateId}; merge or archive duplicates instead.`,
+					);
+				}
 				queueEmbedding({
 					deps,
 					projectIdentity: targetIdentity,
