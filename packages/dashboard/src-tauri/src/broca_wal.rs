@@ -1326,15 +1326,15 @@ pub(crate) mod tests {
                 "df1b928c664b11c7",
             ),
             (
-                "/Users/ufukaltinok/Work/Projects/CortexKit/magic-context",
+                "/Users/example/Work/Projects/CortexKit/magic-context",
                 "alfonso",
                 "ses_abc123",
                 "f834cd13cc5f3335",
             ),
             (
-                "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/c0c39eea197fcc68/bg_c9b6c173169d2c81",
+                "/Users/example/.local/share/cortexkit/alfonso/worktrees/00000000000000a3/bg_000000000000000c",
                 "broca",
-                "alfonso:bg_c9b6c173169d2c81",
+                "alfonso:bg_000000000000000c",
                 "04c32fce149fa16f",
             ),
             (

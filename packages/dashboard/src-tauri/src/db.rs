@@ -10167,7 +10167,7 @@ mod representative_dir_tests {
         let main = tmp.join("aft");
         // A worktree path is LONGER than the main checkout here, AND we also test
         // the reverse so length never overrides the main-vs-worktree preference.
-        let worktree = tmp.join("alfonso/worktrees/abc/bg_90a7f9ae");
+        let worktree = tmp.join("alfonso/worktrees/abc/bg_00000004");
         fs::create_dir_all(main.join(".git")).unwrap(); // main: .git is a DIR
         fs::create_dir_all(&worktree).unwrap();
         fs::write(worktree.join(".git"), "gitdir: /somewhere\n").unwrap(); // worktree: .git is a FILE
@@ -14864,7 +14864,7 @@ mod broca_cache_tests {
 
     #[test]
     fn errored_run_fact_is_listed_with_its_terminal_reason() {
-        // Shaped like the live alfonso:bg_711008a6a7a365d1 fact: one
+        // Shaped like the live alfonso:bg_0000000000000004 fact: one
         // segment, terminal_reason "error", full usage recorded.
         let conn = store();
         let id = identity("alfonso:bg_errored");

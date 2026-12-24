@@ -3,11 +3,11 @@ import { runNameLabel, sessionLabel } from "./session-label";
 
 describe("runNameLabel", () => {
   test("an Alfonso background task reads as a Mason task with its copyable id", () => {
-    expect(runNameLabel("alfonso:bg_c6f3cef176d331b2")).toEqual({
+    expect(runNameLabel("alfonso:bg_000000000000000b")).toEqual({
       name: "Mason task",
       owner: "alfonso",
-      id: "bg_c6f3cef176d331b2",
-      tooltip: "alfonso:bg_c6f3cef176d331b2",
+      id: "bg_000000000000000b",
+      tooltip: "alfonso:bg_000000000000000b",
     });
   });
 
@@ -44,12 +44,12 @@ describe("sessionLabel", () => {
     const id = JSON.stringify({
       project_root: "/work/app",
       harness: "broca",
-      session: "alfonso:bg_b1b7fea62af10d66",
+      session: "alfonso:bg_0000000000000009",
     });
-    const label = sessionLabel("broca", id, "alfonso:bg_b1b7fea62af10d66");
+    const label = sessionLabel("broca", id, "alfonso:bg_0000000000000009");
     expect(label.name).toBe("Mason task");
-    expect(label.id).toBe("bg_b1b7fea62af10d66");
-    expect(label.tooltip).toContain("alfonso:bg_b1b7fea62af10d66");
+    expect(label.id).toBe("bg_0000000000000009");
+    expect(label.tooltip).toContain("alfonso:bg_0000000000000009");
     expect(label.tooltip).toContain("project: /work/app");
   });
 

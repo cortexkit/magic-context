@@ -33,7 +33,7 @@ const RUN_KINDS: Record<string, string> = {
 const ID_WITH_ROLE = /^((?:[a-z]+_)?[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})-([a-z][\w-]*)$/i;
 
 /**
- * Splits a run name like `alfonso:bg_c6f3cef176d331b2` into its readable parts.
+ * Splits a run name like `alfonso:bg_000000000000000b` into its readable parts.
  * Names that do not follow the `<owner>:<kind>-<id>` pattern are returned
  * whole as the primary text, so nothing is ever hidden or guessed at.
  */

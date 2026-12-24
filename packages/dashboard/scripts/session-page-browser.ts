@@ -135,7 +135,7 @@ const historianRows = {
     },
   ],
 };
-const longPiPath = "/Users/fixture/.pi/agent/sessions/-Users-fixture-Work-fixture-project/2026-05-01T16-48-44-508Z_019de471-4fdc-762d-9286-624dfad0b5fe.jsonl";
+const longPiPath = "/Users/fixture/.pi/agent/sessions/-Users-fixture-Work-fixture-project/2026-05-01T16-48-44-508Z_00000000-0000-7000-8000-000000000001.jsonl";
 const sessionDetail = (isPi: boolean) => ({
   harness: isPi ? "pi" : "opencode",
   session_id: isPi ? "pi-fixture-session" : "oc-fixture-session",
