@@ -4,8 +4,9 @@
 //! (`agent.session_for_ref` on its management surface), and its answer is
 //! the only place the session's runner, harness and id come from: nothing
 //! in the request is trusted to name a session. The one exception is a
-//! receiver whose Entorhinal does not bind the ref yet, which takes the
-//! session from the cut it imports ([`super::receiver`]).
+//! receiver whose Entorhinal does not bind the ref yet: the ref leads it to
+//! a stream of the cut ([`stream`]), and the snapshot there names the
+//! session ([`super::receiver`]).
 
 use std::time::Duration;
 
@@ -14,7 +15,7 @@ use cortexkit_agent_identity::{
     RefusalCode as EntorhinalCode, Request as EntorhinalRequest,
 };
 use cortexkit_role_agent_data::errors::{Detail, ErrorBody, RefusalCode, UnknownRefDetail};
-use cortexkit_role_agent_data::refs::Ref;
+use cortexkit_role_agent_data::refs::{self, Ref};
 use cortexkit_role_compaction::read::SessionRef;
 
 use super::service::Host;
@@ -39,12 +40,31 @@ pub fn owner(kind: &str) -> Option<&'static str> {
         .map(|(_, owner)| *owner)
 }
 
-/// The ref kinds whose ref is the session's llm-runner `sessionRef`, the
-/// hash of its runner, harness and id ([`super::source::session_ref`]),
-/// which is also the session's stream on the door. Broca registers its
-/// sessions so. THALAMUS's harness registers a hash of the harness, the
-/// project folder and the session instead, which no snapshot carries.
-pub const SESSION_REF_KINDS: &[&str] = &["broca-session"];
+/// The harness a kind's sessions run under, as their runner names it.
+fn harness(kind: &str) -> Option<&'static str> {
+    Some(match kind {
+        "broca-session" => "broca",
+        "opencode2-session" => "opencode2",
+        "pi-session" => "pi",
+        "claude-code-session" => "claude-code",
+        _ => return None,
+    })
+}
+
+/// The session's stream on the door, found from the ref alone.
+///
+/// The stream has the name of the session's llm-runner `sessionRef`, a hash
+/// of its runner, harness and id ([`super::source::session_ref`]). A ref is
+/// that hash or the plain id: Broca registers the hash, and registered the id
+/// before November 2026; the THALAMUS harnesses register the id. The ref's
+/// kind adds the runner and the harness to an id.
+pub(super) fn stream(r: &Ref) -> Option<String> {
+    if refs::is_session_ref(&r.r#ref) {
+        return Some(r.r#ref.clone());
+    }
+    let session = SessionRef::new(owner(&r.ref_kind)?, harness(&r.ref_kind)?, &r.r#ref);
+    Some(super::source::session_ref(&session))
+}
 
 const SESSION_FOR_REF: &str = "agent.session_for_ref";
 

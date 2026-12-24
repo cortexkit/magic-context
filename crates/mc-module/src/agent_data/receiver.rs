@@ -12,12 +12,11 @@
 //!
 //! A ref names its session by Entorhinal's binding. On a machine a session
 //! moves to, Entorhinal binds the ref only when the move is activated,
-//! after every participant's `activate`. Until then a ref that is itself
-//! the session's `sessionRef` (a Broca ref) is a session this machine does
-//! not hold yet: `diverged` answers it `at_cut` without reading the cut,
-//! and `import` takes the session from the snapshot the cut holds under
-//! the ref. `activate` and `abort` work from what `import` recorded, so
-//! they never need the binding.
+//! after every participant's `activate`. Until then the ref is a session
+//! this machine does not hold yet: `diverged` answers it `at_cut` without
+//! reading the cut, and `import` takes the session from the snapshot in the
+//! stream the ref leads to ([`resolve::stream`]). `activate` and `abort`
+//! work from what `import` recorded, so they never need the binding.
 //!
 //! `import` reads the cut through Engram's session door, checks it, and
 //! stages it in a private file; nothing of it is live until `activate`.
@@ -117,8 +116,8 @@ pub(crate) async fn diverged<H: Host>(
     let mut entries = Vec::with_capacity(refs.len());
     for r in refs.iter() {
         let Some(session) = lookup(host, r).await? else {
-            // A receiver may be installing a Broca ref before Entorhinal
-            // has bound it. Its import already identified the local chat.
+            // A receiver may be installing a ref before Entorhinal has
+            // bound it. Its import already identified the local chat.
             let contents = host.journal().contents().ok_or_else(journal_unreadable)?;
             let activating = contents.cuts.iter().any(|(cut, record)| {
                 record
@@ -679,18 +678,12 @@ async fn check_local(
 /// machine holds of the session. On a machine a session moves to,
 /// Entorhinal binds its ref only once the move is activated, after every
 /// participant's `activate`, so a ref with no binding here is a session no
-/// move brought here yet. For a kind whose ref is the session's
-/// `sessionRef` ([`resolve::SESSION_REF_KINDS`]) that is `None`: the cut's
-/// stream under the ref names the session ([`identify`]). For any other
-/// kind it is `unavailable`, which stops a move at `diverged`, before
-/// anything is staged: its ref does not name the session's stream on the
-/// door, so the cut cannot be read without the binding. Any other failure
-/// of the lookup is `unavailable` too, and may pass on the next attempt.
+/// move brought here yet. That is `None`: the cut names the session
+/// ([`identify`]). Any other failure of the lookup is `unavailable`, and may
+/// pass on the next attempt.
 async fn lookup<H: Host>(host: &H, r: &Ref) -> Result<Option<SessionRef>, ErrorBody> {
     let refusal = match resolve::bound(host, r).await {
-        Ok(Some(session)) => return Ok(Some(session)),
-        Ok(None) if resolve::SESSION_REF_KINDS.contains(&r.ref_kind.as_str()) => return Ok(None),
-        Ok(None) => resolve::unknown_ref(r, "Entorhinal has no session under this ref"),
+        Ok(session) => return Ok(session),
         Err(refusal) => refusal,
     };
     if refusal.code == RefusalCode::UnknownRef {
@@ -706,7 +699,7 @@ async fn lookup<H: Host>(host: &H, r: &Ref) -> Result<Option<SessionRef>, ErrorB
 /// version or at an older one whose carried tables have the same shape
 /// ([`formats::readable`]), while this machine's `mc.db` is at this
 /// build's version. `named` is the
-/// session Entorhinal's binding names; without one, the ref is the
+/// session Entorhinal's binding names; without one, the ref leads to the
 /// session's stream and the snapshot names the session ([`identify`]).
 async fn read<H: Host>(
     host: &H,
@@ -718,7 +711,8 @@ async fn read<H: Host>(
 ) -> Result<Incoming, ErrorBody> {
     let session_ref = match &named {
         Some(session) => session_ref(session),
-        None => r.r#ref.clone(),
+        None => resolve::stream(r)
+            .ok_or_else(|| unavailable(format!("ck-mc holds no ref of kind {}.", r.ref_kind)))?,
     };
     let stream = door::read_cut(host, &session_ref, cut)
         .await
@@ -747,7 +741,7 @@ async fn read<H: Host>(
     let header = &snapshot.header;
     let session = match named {
         Some(session) => session,
-        None => identify(cut, r, &snapshot)?,
+        None => identify(cut, r, &session_ref, &snapshot)?,
     };
     if (
         header.runner.as_str(),
@@ -827,21 +821,25 @@ async fn read<H: Host>(
 }
 
 /// The session a cut's snapshot names, for a ref Entorhinal binds no
-/// session under here. The snapshot was read from the door stream the ref
-/// names, and its bytes checked against the end and digest the cut
-/// recorded. It is the ref's session only if that session's `sessionRef`
-/// is the ref itself, and if it runs under the module that owns the ref's
-/// kind, so nothing in the request names the session. Anything else is
-/// refused `incompatible_version`.
-fn identify(cut: &str, r: &Ref, snapshot: &Snapshot) -> Result<SessionRef, ErrorBody> {
+/// session under here. The snapshot was read from `stream`, the door stream
+/// the ref leads to, and its bytes checked against the end and digest the
+/// cut recorded. It is the ref's session only if `stream` is that session's
+/// `sessionRef`, and if it runs under the module that owns the ref's kind.
+/// Anything else is refused `incompatible_version`.
+fn identify(
+    cut: &str,
+    r: &Ref,
+    stream: &str,
+    snapshot: &Snapshot,
+) -> Result<SessionRef, ErrorBody> {
     let header = &snapshot.header;
     let session = SessionRef::new(&header.runner, &header.harness, &header.session);
     let hashed = session_ref(&session);
-    if hashed != r.r#ref {
+    if hashed != stream {
         return Err(incompatible(
             snapshot,
             format!(
-                "the snapshot under {}/{} in cut {cut} is of session {}, whose sessionRef is {hashed}, not the ref",
+                "the snapshot under {}/{} in cut {cut} is of session {}, whose sessionRef is {hashed}, not the ref's {stream}",
                 r.ref_kind,
                 r.r#ref,
                 label(&session)

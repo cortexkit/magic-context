@@ -1556,6 +1556,19 @@ impl Machine {
         self.call(&format!("agent_data.{op}"), params).await
     }
 
+    /// `op` for refs given as `(kind, value)`.
+    async fn refs(&self, op: &str, cut: &str, refs: &[(&str, &str)]) -> Result<Value, ErrorBody> {
+        let refs: Vec<Value> = refs
+            .iter()
+            .map(|(kind, value)| json!({"ref_kind": kind, "ref": value}))
+            .collect();
+        let mut params = json!({"refs": refs, "cutId": cut});
+        if op == "release" {
+            params["holder"] = json!("the other machine");
+        }
+        self.call(&format!("agent_data.{op}"), params).await
+    }
+
     /// [`Self::send_out`] for `broca-session` refs.
     async fn broca_out(&self, cut: &str, values: &[impl AsRef<str>]) -> Value {
         let prepared = self.broca("prepare", cut, values).await.unwrap();
@@ -1726,24 +1739,128 @@ async fn import_refuses_a_cut_under_a_broca_ref_that_names_another_session() {
     }
 }
 
-/// A THALAMUS harness ref is a hash of the harness, the project folder and
-/// the session, so it does not name the session's stream on the door: on a
-/// machine whose Entorhinal binds no session under it, `diverged` and
-/// `import` stay `unavailable`, and nothing is staged.
+/// A ref can also be the session's own id. Its kind then says under which
+/// runner and harness to look for the session in the cut. Such a session
+/// moves to a machine whose Entorhinal does not bind it yet, and back.
 #[tokio::test]
-async fn a_thalamus_ref_without_a_binding_stays_unavailable() {
-    let (a, b) = machines(&["s1"]);
-    seed(&a.conn(), "s1", PROJECT);
-    a.send_out(CUT, &["s1"]).await;
-    unbind(&a.shared, "s1");
-    for op in ["diverged", "import"] {
-        let refused = b.op(op, CUT, &["s1"]).await.unwrap_err();
-        assert_eq!(code(&refused), "unavailable", "{op}");
+async fn a_ref_that_is_the_sessions_id_moves_to_a_machine_that_does_not_bind_it_yet() {
+    for (kind, runner, harness) in [
+        ("claude-code-session", RUNNER, "claude-code"),
+        ("opencode2-session", RUNNER, "opencode2"),
+        ("pi-session", RUNNER, "pi"),
+        ("broca-session", "broca", "broca"),
+    ] {
+        let session = SessionRef::new(runner, harness, "ses_one");
+        let shared = Arc::new(Shared::default());
+        let bind = || {
+            shared.bindings.lock().unwrap().insert(
+                "ses_one".into(),
+                json!({
+                    "agent_id": "agent_0000000000000101",
+                    "ref_kind": kind,
+                    "ref": "ses_one",
+                    "harness": harness,
+                    "session_id": "ses_one",
+                    "project_root": null,
+                    "incarnation": "0123456789abcdef",
+                    "runner": runner,
+                }),
+            );
+        };
+        bind();
+        let (a, b) = (Machine::new(&shared), Machine::new(&shared));
+        let refs = [(kind, "ses_one")];
+        a.conn()
+            .execute(
+                "INSERT INTO session_projects (session_id, harness, project_path, updated_at)
+                 VALUES ('ses_one', ?1, ?2, 1)",
+                params![harness, PROJECT],
+            )
+            .unwrap();
+        let rows = |machine: &Machine| -> i64 {
+            machine
+                .conn()
+                .query_row(
+                    "SELECT count(*) FROM session_projects WHERE session_id = 'ses_one' AND harness = ?1",
+                    [harness],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        let gate = |machine: &Machine| {
+            machine
+                .module
+                .journal()
+                .gate()
+                .check(&session)
+                .map_err(|gated| gated.code)
+        };
+
+        let prepared = a.refs("prepare", CUT, &refs).await.unwrap();
         assert_eq!(
-            refused.message,
-            "Magic Context does not hold pi-session/s1: Entorhinal has no session under this ref."
+            prepared["items"][0]["sessionRef"],
+            json!(source::session_ref(&session)),
+            "{kind}"
+        );
+        a.seal(CUT, &prepared);
+        a.refs("export", CUT, &refs).await.unwrap();
+        unbind(&shared, "ses_one");
+
+        assert_eq!(
+            b.refs("diverged", CUT, &refs).await.unwrap(),
+            json!({"refs": [{"state": "at_cut"}]}),
+            "{kind}"
+        );
+        let imported = b.refs("import", CUT, &refs).await.unwrap();
+        assert_eq!(imported["items"][0]["digest"], prepared["items"][0]["digest"]);
+        assert_eq!((rows(&b), gate(&b)), (0, Err(SESSION_MOVING)), "{kind}");
+        a.refs("release", CUT, &refs).await.unwrap();
+        b.refs("activate", CUT, &refs).await.unwrap();
+        assert_eq!((rows(&b), gate(&b)), (1, Ok(())), "{kind}");
+        assert_eq!(gate(&a), Err(SESSION_MOVED), "{kind}");
+
+        bind();
+        let prepared = b.refs("prepare", BACK, &refs).await.unwrap();
+        b.seal(BACK, &prepared);
+        b.refs("export", BACK, &refs).await.unwrap();
+        a.refs("import", BACK, &refs).await.unwrap();
+        b.refs("release", BACK, &refs).await.unwrap();
+        a.refs("activate", BACK, &refs).await.unwrap();
+        assert_eq!((rows(&a), gate(&a)), (1, Ok(())), "{kind}");
+        assert_eq!(gate(&b), Err(SESSION_MOVED), "{kind}");
+    }
+}
+
+/// The stream a ref leads to can hold a snapshot of another session, or none
+/// at all. Neither is taken for the ref's session, and nothing is staged.
+#[tokio::test]
+async fn import_refuses_a_cut_without_the_session_that_an_id_names() {
+    let shared = Arc::new(Shared::default());
+    let (a, _) = machines(&["s2"]);
+    seed(&a.conn(), "s2", PROJECT);
+    a.send_out(CUT, &["s2"]).await;
+    {
+        let from = a.shared.door.lock().unwrap();
+        let mut door = shared.door.lock().unwrap();
+        let (s1, s2) = (source::session_ref(&key("s1")), source::session_ref(&key("s2")));
+        door.streams.insert(s1.clone(), from.streams[&s2].clone());
+        door.sealed.insert(
+            (CUT.to_owned(), s1),
+            from.sealed[&(CUT.to_owned(), s2)].clone(),
         );
     }
+    let b = Machine::new(&shared);
+    let refused = b.op("import", CUT, &["s1"]).await.unwrap_err();
+    assert_eq!(code(&refused), "incompatible_version");
+    assert!(
+        refused.message.contains("whose sessionRef is"),
+        "{}",
+        refused.message
+    );
+    // The door has a stream of the Pi chat s1, not of a Claude Code chat s1.
+    let other = [("claude-code-session", "s1")];
+    let refused = b.refs("import", CUT, &other).await.unwrap_err();
+    assert_ne!(code(&refused), "incompatible_version", "{refused:?}");
     assert_eq!(b.status(CUT).await, "none");
     assert!(!source::cut_folder(&b.db, CUT).exists());
 }
