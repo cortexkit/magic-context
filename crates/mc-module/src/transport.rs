@@ -3688,6 +3688,16 @@ impl Handler {
                 }
                 self.module
                     .catalog_for_project(root, project, &call.arguments)
+                    .inspect_err(|error| {
+                        // The message can quote the request, so it's cut.
+                        let error: String = format!("{error:?}").chars().take(400).collect();
+                        tracing::warn!(
+                            session = %route.session.session,
+                            harness = %route.session.harness,
+                            %error,
+                            "ck-mc: tool.catalog: refused; the runner can't start or refresh this session"
+                        );
+                    })
             }
             _ => return None,
         };

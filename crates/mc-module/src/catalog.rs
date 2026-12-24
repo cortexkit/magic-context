@@ -31,7 +31,9 @@ use cortexkit_role_tool_provider::call::ToolMajorPin;
 use cortexkit_role_tool_provider::catalog::{
     self, CapabilityGuide, CatalogRequest, SystemTextItem, ToolVersion,
 };
-use cortexkit_role_tool_provider::{errors, ops, CATALOG_DIRECT, CATALOG_TOOLS, PROVIDES};
+use cortexkit_role_tool_provider::{
+    errors, ops, CATALOG_DIRECT, CATALOG_TOOLS, CATALOG_TOOLS_OMIT, PROVIDES,
+};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -441,6 +443,7 @@ pub fn role_describe_bytes() -> Result<Vec<u8>, CatalogError> {
         subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY.to_string(),
         cortexkit_role_tool_provider::STOP_SESSION_V1.to_owned(),
         CATALOG_TOOLS.to_owned(),
+        CATALOG_TOOLS_OMIT.to_owned(),
         CATALOG_DIRECT.to_owned(),
     ];
     jcs_bytes(&json!({
@@ -520,15 +523,16 @@ fn catalog_answer_with_tools(
             .collect(),
         None => served.iter().map(|tool| tool.name.as_str()).collect(),
     };
-    let has_selection =
-        request.params.contains_key("tools") || request.params.contains_key("direct");
+    let has_selection = ["tools", "tools_missing", "direct"]
+        .iter()
+        .any(|key| request.params.contains_key(*key));
     let selection = has_selection
         .then(|| select_catalog_tools(&request.params, &available))
         .transpose()?;
     let available_names = available.iter().map(|name| (*name).to_owned()).collect();
     let served_names = selection
         .as_ref()
-        .map_or(&available_names, |(direct, _)| direct);
+        .map_or(&available_names, |selection| &selection.returned);
     let narrowed = has_selection && served_names.len() < available.len();
     let own = own_tool_names(&request, served_names);
     if request.composition.is_some() && &own != served_names {
@@ -621,7 +625,7 @@ fn catalog_answer_with_tools(
             selection
                 .as_ref()
                 .filter(|_| narrowed)
-                .map(|(_, codemode_only)| codemode_only),
+                .map(|selection| &selection.codemode_only),
             config,
         )?;
         let item_digest = sha256_hex(&text);
@@ -648,6 +652,10 @@ fn catalog_answer_with_tools(
     answer.insert("catalog_digest".to_string(), json!(catalog_digest));
     if request.digest_only != Some(true) {
         answer.extend(content);
+    }
+    // Outside the digest, which covers only what is served.
+    if let Some(omitted) = selection.and_then(|selection| selection.omitted) {
+        answer.insert("omitted".to_string(), json!(omitted));
     }
     Ok(Value::Object(answer))
 }
@@ -718,7 +726,7 @@ fn check_tool_params(
             "behavior" => one_of(value, &["autonomous", "interactive"]),
             "model" => value.is_string(),
             "compacting" => value.is_boolean(),
-            "tools" | "direct" if accepts_selectors => continue,
+            "tools" | "tools_missing" | "direct" if accepts_selectors => continue,
             "exclude" => value.as_array().is_some_and(|names| {
                 names.iter().all(|name| {
                     name.as_str()
@@ -744,10 +752,20 @@ fn check_tool_params(
 
 type ToolNames = BTreeSet<String>;
 
+struct CatalogSelection {
+    /// The tools the answer lists.
+    returned: ToolNames,
+    /// Selected tools that only a program can call.
+    codemode_only: ToolNames,
+    /// Requested names that aren't served, when the request asked to leave
+    /// them out.
+    omitted: Option<Vec<String>>,
+}
+
 fn select_catalog_tools(
     params: &Map<String, Value>,
     served: &[&str],
-) -> Result<(ToolNames, ToolNames), CatalogError> {
+) -> Result<CatalogSelection, CatalogError> {
     // The crate's selectors need names only. Keep the original entries and
     // order when projecting the selection back onto the wire catalog.
     let entries: Vec<_> = served
@@ -759,7 +777,8 @@ fn select_catalog_tools(
     let invalid_direct = |error| CatalogError::invalid_selector(error, "params.direct");
     // The selection checks shape and availability together, to report an
     // unserved name before a later malformed element.
-    let selected = catalog::select_tools(params, &entries).map_err(invalid_tools)?;
+    let selection = catalog::select_tools_omitting(params, &entries).map_err(invalid_tools)?;
+    let selected = selection.tools;
     shape.map_err(invalid_tools)?;
     catalog::check_direct_param(params).map_err(invalid_direct)?;
     let direct = catalog::select_direct(params, &selected).map_err(invalid_direct)?;
@@ -769,7 +788,11 @@ fn select_catalog_tools(
         .filter(|tool| !returned.contains(&tool.name))
         .map(|tool| tool.name.clone())
         .collect();
-    Ok((returned, codemode_only))
+    Ok(CatalogSelection {
+        returned,
+        codemode_only,
+        omitted: selection.omitted,
+    })
 }
 
 fn check_text_params(preset: Preset, params: &Map<String, Value>) -> Result<(), CatalogError> {

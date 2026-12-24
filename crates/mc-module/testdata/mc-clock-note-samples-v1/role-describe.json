@@ -6,6 +6,7 @@
     "scope-workdir/v1",
     "stop-session/v1",
     "tool-catalog-tools/v1",
+    "tool-catalog-tools-omit/v1",
     "tool-catalog-direct/v1"
   ],
   "implementation_version": "ck-mc (normalized)",

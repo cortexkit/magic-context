@@ -696,6 +696,7 @@ async fn stop_session_manifest_and_role_describe_declare_the_provider_capability
             subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY,
             "stop-session/v1",
             "tool-catalog-tools/v1",
+            "tool-catalog-tools-omit/v1",
             "tool-catalog-direct/v1",
         ])
     );

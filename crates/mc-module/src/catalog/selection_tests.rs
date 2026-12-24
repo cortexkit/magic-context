@@ -265,6 +265,77 @@ fn selectors_refuse_the_first_invalid_element() {
     }
 }
 
+/// A saved plan can name a tool that is gone. `tools_missing` costs it that
+/// tool instead of the whole answer.
+#[test]
+fn unserved_names_are_left_out_only_when_the_request_asks_for_it() {
+    let session = |params: Value| {
+        json!({
+            "preset": "session", "params": params,
+            "system_text": {"preset": "session", "params": {"compacting": true}},
+        })
+    };
+    let plain = answer(&session(
+        json!({"compacting": true, "tools": ["ctx_keep", "ctx_reduce"]}),
+    ));
+    assert!(plain.get("omitted").is_none());
+
+    let mut stale = session(json!({
+        "compacting": true, "tools_missing": "omit",
+        "tools": ["ctx_search", "ctx_reduce", "gone", "ctx_keep"],
+    }));
+    let mut left_out = answer(&stale);
+    assert_eq!(
+        left_out.as_object_mut().unwrap().remove("omitted"),
+        Some(json!(["ctx_search", "gone"]))
+    );
+    // Everything else is the answer to the same request without those names.
+    for member in ["tools", "catalog_digest", "generation", "capability_guides"] {
+        assert_eq!(left_out[member], plain[member], "{member}");
+    }
+    for member in ["text", "tool_names", "item_digest"] {
+        assert_eq!(
+            left_out["system_text"][member], plain["system_text"][member],
+            "{member}"
+        );
+    }
+
+    stale["digest_only"] = json!(true);
+    let digest = answer(&stale);
+    assert_eq!(digest["catalog_digest"], plain["catalog_digest"]);
+    assert_eq!(digest["omitted"], json!(["ctx_search", "gone"]));
+    assert!(digest.get("tools").is_none());
+
+    let all_served = answer(&session(
+        json!({"compacting": true, "tools_missing": "omit", "tools": ["ctx_keep"]}),
+    ));
+    assert_eq!(all_served["omitted"], json!([]));
+    assert_eq!(all_served["system_text"]["tool_names"], json!(["ctx_keep"]));
+    let none_served = answer(&json!({
+        "preset": "session",
+        "params": {"compacting": true, "tools_missing": "omit", "tools": ["gone"]},
+    }));
+    assert_eq!(none_served["tools"], json!([]));
+    assert_eq!(none_served["omitted"], json!(["gone"]));
+
+    for (params, field) in [
+        (json!({"tools": ["gone"]}), "params.tools[0]"),
+        (
+            json!({"tools": ["ctx_keep"], "tools_missing": "refuse"}),
+            "params.tools_missing",
+        ),
+        (json!({"tools_missing": "omit"}), "params.tools_missing"),
+        (
+            json!({"tools": ["gone", ""], "tools_missing": "omit"}),
+            "params.tools[1]",
+        ),
+    ] {
+        let error = refusal(json!({"preset": "session", "params": params}));
+        assert_eq!(error.code, "invalid_request");
+        assert_eq!(error.detail, Some(json!({"field": field})), "{params}");
+    }
+}
+
 #[test]
 fn selectors_cannot_restore_tools_removed_by_existing_filters() {
     let mut config = example_catalog_config();
