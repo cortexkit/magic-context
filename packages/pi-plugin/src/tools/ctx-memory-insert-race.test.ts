@@ -154,3 +154,19 @@ it("update: a memory another process stored with the new text refuses the update
 		status: "active",
 	});
 });
+
+it("update: a text that differs only in capitals from the memory's own is no duplicate", async () => {
+	const { memory, execute } = setup();
+	const { id } = insertMemory(db, {
+		...memory,
+		content: CONTENT.toLowerCase(),
+	});
+	const result = await execute({
+		action: "update",
+		ids: [id],
+		content: CONTENT,
+		category: memory.category,
+	});
+	expect(result.isError).toBeUndefined();
+	expect(getMemoryById(db, id)?.content).toBe(CONTENT);
+});
