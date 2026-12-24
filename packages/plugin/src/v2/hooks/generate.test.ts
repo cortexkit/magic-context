@@ -430,7 +430,104 @@ test("generate history digest distinguishes value shapes and hashes only the byt
         ["1", 1],
         [null, false],
         ["\ud800", "\ud801"],
+        [["asb"], ["a", "b"]],
+        [
+            [new Uint8Array([1]).buffer, new Uint8Array([2]).buffer],
+            [new Uint8Array([1, 0x62, 0, 2]).buffer],
+        ],
+        [0, -0],
+        // An empty slot is not the same as undefined.
+        [Object.assign(new Array(2), { 1: 1 }), [undefined, 1]],
+        // Longer than one piece of the hash: the difference is in the last one.
+        [`${"a".repeat(40_000)}x`, `${"a".repeat(40_000)}y`],
+        [longBinary(1), longBinary(2)],
     ]) {
         expect(await digest(left)).not.toBe(await digest(right));
     }
+});
+
+function longBinary(last: number): Uint8Array {
+    const bytes = new Uint8Array(40_000);
+    bytes[bytes.length - 1] = last;
+    return bytes;
+}
+
+test("bytes that change after the main turn do not change what was recorded", async () => {
+    const replay = new V2GenerateReplay();
+    const raw = draft();
+    const bytes = new Uint8Array([1, 2]);
+    raw.messages[0]!.content.push({ type: "media", media: bytes });
+    const side = structuredClone(raw);
+    side.messages.push({ role: "user", content: [{ type: "text", text: "btw" }] });
+    replay.capture(structuredClone(raw), generateReplayAnchor(raw.messages));
+    bytes[0] = 9;
+    expect(await replay.apply(side)).toBe(true);
+});
+
+test("hashing a long history lets other work of the process run in between", async () => {
+    const replay = new V2GenerateReplay();
+    capture(replay, sized("long", 1_000_000));
+    let ran = false;
+    setTimeout(() => {
+        ran = true;
+    }, 0);
+    expect(await replay.apply(sideQuestion("long", 1_000_000))).toBe(true);
+    expect(ran).toBe(true);
+});
+
+test("an edit while the side question's own history is hashed leaves the request as the host built it", async () => {
+    const replay = new V2GenerateReplay();
+    capture(replay, sized("s", 1_000_000));
+    // The first question hashes the saved history, so the second waits only for its own.
+    expect(await replay.apply(sideQuestion("s", 1_000_000))).toBe(true);
+    const side = sideQuestion("s", 1_000_000);
+    const unchanged = JSON.stringify(side);
+    const hashing = replay.apply(side);
+    setTimeout(() => replay.forget("s"), 0);
+    expect(await hashing).toBe(false);
+    expect(JSON.stringify(side)).toBe(unchanged);
+});
+
+test("a hashed record no longer counts against the record limit", async () => {
+    const replay = new V2GenerateReplay({
+        maxSessions: 16,
+        sessionMaxBytes: 1024 * 1024,
+        totalMaxBytes: 1024 * 1024,
+        maxRecordBytes: 30_000,
+    });
+    const kept = () => replay.stats().sessions.map(({ sessionId }) => sessionId);
+    capture(replay, sized("asked", 9_000));
+    expect(await replay.apply(sideQuestion("asked", 9_000))).toBe(true);
+    capture(replay, sized("second", 9_000));
+    expect(kept()).toEqual(["asked", "second"]);
+    capture(replay, sized("third", 9_000));
+    expect(kept()).toEqual(["asked", "third"]);
+    replay.dispose();
+});
+
+test("a disposed replay keeps nothing and takes nothing more", async () => {
+    const replay = new V2GenerateReplay();
+    capture(replay, sized("before", 100));
+    replay.dispose();
+    expect(replay.stats()).toEqual({ totalBytes: 0, sessions: [] });
+    capture(replay, sized("after", 100));
+    expect(replay.stats()).toEqual({ totalBytes: 0, sessions: [] });
+    expect(await replay.apply(sideQuestion("after"))).toBe(false);
+});
+
+test("two instances with the same limits share one record limit", () => {
+    const limits = {
+        maxSessions: 16,
+        sessionMaxBytes: 1024 * 1024,
+        totalMaxBytes: 1024 * 1024,
+        maxRecordBytes: 30_000,
+    };
+    const first = new V2GenerateReplay(limits);
+    const second = new V2GenerateReplay(limits);
+    capture(first, sized("one", 9_000));
+    capture(second, sized("two", 9_000));
+    expect(first.stats().sessions).toEqual([]);
+    expect(second.stats().sessions).toHaveLength(1);
+    first.dispose();
+    second.dispose();
 });
