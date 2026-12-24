@@ -1093,6 +1093,26 @@ function checkCompartmentTriggerImpl(
         return { shouldFire: false };
     }
 
+    // A summary gives its room back only at the next history rebuild. Until then usage
+    // stays above the floor, and each few messages would start one more run. An early
+    // run protects only the distance from the floor to the execute threshold, so wait
+    // until the replaced text is at least that large.
+    const minGainTokens =
+        (resolveBoundaryContextLimit(usage, contextLimit) * PROACTIVE_TRIGGER_OFFSET_PERCENTAGE) /
+        100;
+    if (
+        usage.percentage < executeThresholdPercentage &&
+        !recovery &&
+        tailInfo.trueRawEligibleTokens < minGainTokens
+    ) {
+        const boundary = tailInfo.boundarySnapshot;
+        sessionLog(
+            sessionId,
+            `compartment trigger: not firing at ${usage.percentage.toFixed(1)}% — below meaningfulness; offset=${tailInfo.nextStartOrdinal} protectedStart=${boundary?.protectedTailStart ?? "none"} eligibleEnd=${boundary?.eligibleEndOrdinal ?? "none"} rawTokens=${tailInfo.trueRawEligibleTokens} chunkTokens=${tailInfo.tokenEstimate}`,
+        );
+        return { shouldFire: false };
+    }
+
     sessionLog(
         sessionId,
         `compartment trigger: proactive fire at ${usage.percentage.toFixed(1)}% (floor=${proactiveTriggerPercentage}% projected post-drop=${formatProjectedPostDropPercentage(projectedPostDropPercentage)} target=${relativePostDropTarget.toFixed(1)}%) admittedBy=${tailInfo.proactiveAdmission} trueRawTokens=${tailInfo.trueRawEligibleTokens} formattedTokens=${tailInfo.tokenEstimate}`,
