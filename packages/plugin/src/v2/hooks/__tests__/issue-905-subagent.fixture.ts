@@ -85,6 +85,8 @@ export interface Issue905Scenario {
     reportUsage?: boolean;
     /** Extra plugin settings. */
     configOverrides?: Record<string, unknown>;
+    /** Record the session without a parent: a person's own chat instead of a subagent. */
+    primary?: boolean;
 }
 
 /** Token counts of one served request, by class, in provider tokens. */
@@ -124,6 +126,8 @@ export interface Issue905Pass {
     served: Composition;
     /** SHA-256 of the messages the hook served, as JSON. */
     servedDigest: string;
+    /** SHA-256 of each served message, in request order. */
+    servedMessageDigests: string[];
     logs: string[];
     /** `signed thinking hold:` line of this pass, when it logged one. */
     holdLine: string | null;
@@ -245,6 +249,7 @@ export async function runIssue905Session(scenario: Issue905Scenario): Promise<Is
         taskTokens = 400,
         reportUsage = true,
         configOverrides = {},
+        primary = false,
     } = scenario;
     const random = rng(seed);
     setHarness("opencode2");
@@ -338,7 +343,7 @@ export async function runIssue905Session(scenario: Issue905Scenario): Promise<Is
     raw.prepare("INSERT OR IGNORE INTO session_v2(id,directory,parent_id) VALUES (?,?,?)").run(
         session,
         root,
-        "ses905-parent",
+        primary ? null : "ses905-parent",
     );
     resetCtxReduceRegisteredGloballyForTest();
     resetLkgSlotsForTest();
@@ -574,6 +579,9 @@ export async function runIssue905Session(scenario: Issue905Scenario): Promise<Is
                 servedDigest: createHash("sha256")
                     .update(JSON.stringify(draft.messages))
                     .digest("hex"),
+                servedMessageDigests: draft.messages.map((message) =>
+                    createHash("sha256").update(JSON.stringify(message)).digest("hex"),
+                ),
                 logs: passLogs,
                 holdLine: find(/signed thinking hold: /),
                 thinkingHold: permission ? /thinking_hold=true/.test(permission) : null,

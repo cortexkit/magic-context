@@ -120,7 +120,12 @@ describe("reasoning token budget adversarial review", () => {
     });
 
     it("review: a frozen merged-assistant strip never restores thinking on a host subset", () => {
-        const history = [assistant("a", "one"), assistant("b", "two"), assistant("c", "three")];
+        // Without a tool call between them the provider merges these answers into one.
+        const answer = (id: string, text: string): MessageLike => ({
+            ...assistant(id, text),
+            parts: [assistant(id, text).parts[0], { type: "text", text: `answer ${id}` }],
+        });
+        const history = [answer("a", "one"), answer("b", "two"), answer("c", "three")];
         const frozen = new Set(
             findMergedReasoningStripDecisions(history, "anthropic", new Set(), {
                 mutationExemptMessage: history[2],
@@ -133,7 +138,7 @@ describe("reasoning token budget adversarial review", () => {
         });
         expect(history[1].parts[0]).toEqual({ type: "text", text: "" });
         const served = JSON.stringify(history[1].parts);
-        const subset = [assistant("b", "two")];
+        const subset = [answer("b", "two")];
         stripReasoningFromMergedAssistants(subset, "anthropic", {
             mutationExemptMessage: subset[0],
             frozenMessageIds: frozen,

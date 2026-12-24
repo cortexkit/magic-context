@@ -131,6 +131,12 @@ export interface EmergencyDropPlan {
     reason: string;
     /** Nothing is selected because dropping everything would still not make the request fit. */
     cannotFit?: true;
+    /**
+     * Nothing is selected although the request is above its target: what the
+     * drops could remove does not reach it. Not set when the request is near
+     * its target or when the plan was not made (unknown sizes, latched episode).
+     */
+    targetOutOfReach?: true;
 }
 
 export function estimateEmergencyDropReclaimTokens(tag: EmergencyDropTag): number {
@@ -279,7 +285,11 @@ export function planEmergencyDrop(
     if (extra.length === 0)
         return usual.shouldDrop
             ? usual
-            : { ...usual, reason: `provider size refusal: ${recovery.reason}` };
+            : {
+                  ...usual,
+                  ...(recovery.targetOutOfReach ? { targetOutOfReach: true } : {}),
+                  reason: `provider size refusal: ${recovery.reason}`,
+              };
 
     return {
         shouldDrop: true,
@@ -323,6 +333,10 @@ function planFromReading(input: EmergencyDropInput, refused = false): EmergencyD
         tagNumbers: [],
         reclaimTokens: 0,
         reason,
+    });
+    const missed = (reason: string): EmergencyDropPlan => ({
+        ...noop(reason),
+        targetOutOfReach: true,
     });
 
     // Guard: unknown / not-yet-resolved context limit → skip (the 95% block is
@@ -426,7 +440,7 @@ function planFromReading(input: EmergencyDropInput, refused = false): EmergencyD
     // would make fit (planWallDrop).
     if (fixedFloor > ceilingTokens) {
         const outOfReach = `fixed floor ≈${Math.round(fixedFloor)} already exceeds ceiling ${Math.round(ceilingTokens)}: tool drops cannot reach the target${servedNote}`;
-        if (!input.wall?.provenBy || !absoluteEmergency) return noop(outOfReach);
+        if (!input.wall?.provenBy || !absoluteEmergency) return missed(outOfReach);
         return planWallDrop(input, {
             usableWindowTokens: input.wall.usableWindowTokens,
             refused: input.wall.provenBy === "refusal",
@@ -439,7 +453,7 @@ function planFromReading(input: EmergencyDropInput, refused = false): EmergencyD
     // too long for any drop to make the request fit.
     if (refused && input.wall?.primary && input.wall.usableWindowTokens > 0) {
         const everything = dropEverything(input, servedInputTokens);
-        if (!everything.fits) return { ...noop(everything.wouldNotFit), cannotFit: true };
+        if (!everything.fits) return { ...missed(everything.wouldNotFit), cannotFit: true };
     }
 
     // Already at/under target, or reclaim too small to justify a cache bust.
@@ -526,13 +540,13 @@ function planFromReading(input: EmergencyDropInput, refused = false): EmergencyD
     if (selected.length === 0) {
         // No cache rewrite occurred; the caller leaves the episode armed so
         // later completed outputs can form a batch.
-        return noop("no-candidates");
+        return missed("no-candidates");
     }
 
     // Price the selection before committing it. Skipping leaves the episode
     // armed, so the candidates can still ride a later rewrite.
     if (!input.passAlreadyPriced && reclaimed < EMERGENCY_MIN_ACHIEVABLE_RECLAIM_TOKENS) {
-        return noop(
+        return missed(
             `achievable reclaim below minimum (${selected.length} tags, reclaim≈${Math.round(reclaimed)} < ${EMERGENCY_MIN_ACHIEVABLE_RECLAIM_TOKENS} against gap ${reclaimTokens})`,
         );
     }
@@ -602,6 +616,7 @@ function planWallDrop(
         tagNumbers: [],
         reclaimTokens: 0,
         reason: `${outOfReach}; ${why}`,
+        targetOutOfReach: true,
     });
     if (!Number.isFinite(usableWindowTokens) || usableWindowTokens <= 0)
         return skip("usable window unknown");

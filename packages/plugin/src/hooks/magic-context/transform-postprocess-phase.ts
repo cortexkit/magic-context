@@ -192,6 +192,7 @@ import {
     renderCompartmentInjection,
     servedHeadTexts,
 } from "./inject-compartments";
+import { keptThinkingReclaim, keptThinkingTokens } from "./kept-thinking-reclaim";
 import {
     isAnthropicThinkingPart,
     protectNewTagMutations,
@@ -636,6 +637,8 @@ export function freezeReasoningOnBustingPass(args: {
     messages: MessageLike[];
     protectedMessages?: ReadonlySet<MessageLike>;
     alreadyFrozen: ReadonlySet<string>;
+    /** Why the pass strips when nothing in front of the thinking changed, for the log. */
+    cause?: string;
     /** Also record the strip for compaction-off, which replays only its own strips. */
     compactionOff?: boolean;
 }): { strip: ProactiveThinkingStrip | null; persistenceFailed: boolean } {
@@ -662,7 +665,7 @@ export function freezeReasoningOnBustingPass(args: {
     }
     sessionLog(
         args.sessionId,
-        `proactive thinking strip: busting pass froze reasoning of ${messageIds.length} assistant(s) [${messageIds.join(",")}]`,
+        `proactive thinking strip: busting pass froze reasoning of ${messageIds.length} assistant(s) [${messageIds.join(",")}]${args.cause === undefined ? "" : ` cause=${args.cause}`}`,
     );
     return { strip: { messageIds }, persistenceFailed: false };
 }
@@ -2055,6 +2058,7 @@ export interface PostTransformPhaseResult {
     m0ToolSetHashNew: string | null;
     /** Estimated nonnegative tokens removed by tag reductions first applied this pass. */
     droppedTokens: number;
+    /** Tokens the emergency drop freed, or the kept thinking a pass removed to make room. */
     emergencyReclaimedTokens: number;
     /** The emergency drop took every tool output it may take. */
     emergencyDroppedAllTools: boolean;
@@ -3195,6 +3199,16 @@ export async function runPostTransformPhase(
         unservedRewrite,
     };
     const protectedToolTags = protectedToolTagNumbers(args.tags, args.protectedTools);
+    // Whether a history summary can still make room soon: one is running or
+    // waiting to be served, or the next pass may start one.
+    const summaryCanCome =
+        compartmentRunning ||
+        args.sessionMeta.compartmentInProgress ||
+        ((prefixPreflightFailed || freezeM0M1 || activeThinkingPrefixHold) &&
+            (args.deferredHistoryRefreshSessions.has(args.sessionId) ||
+                args.deferredMaterializationSessions.has(args.sessionId) ||
+                args.historyRefreshSessions?.has(args.sessionId) === true)) ||
+        readExecuteReclaimState(args.db, args.sessionId).floorOrdinal !== null;
     // From the force band up, the force ride normally takes over from the
     // execute pass's own rebuild. A reading that only a local count put there
     // gets no force ride below 95%, so cutting the execute rebuild off at the
@@ -3213,14 +3227,7 @@ export async function runPostTransformPhase(
                 (args.contextUsage.percentage < args.forceMaterializationPercentage ||
                     forceRideWaitsOnLocalCount),
             alreadyBusting: Object.values(rideSignals).some(Boolean) || args.historyRebuiltThisPass,
-            summaryCanCome:
-                compartmentRunning ||
-                args.sessionMeta.compartmentInProgress ||
-                ((prefixPreflightFailed || freezeM0M1 || activeThinkingPrefixHold) &&
-                    (args.deferredHistoryRefreshSessions.has(args.sessionId) ||
-                        args.deferredMaterializationSessions.has(args.sessionId) ||
-                        args.historyRefreshSessions?.has(args.sessionId) === true)) ||
-                readExecuteReclaimState(args.db, args.sessionId).floorOrdinal !== null,
+            summaryCanCome,
             reclaimableTokens: estimateExecuteReclaimTokens({
                 db: args.db,
                 sessionId: args.sessionId,
@@ -3727,6 +3734,7 @@ export async function runPostTransformPhase(
     const droppedTokenReductions: DroppedTokenReduction[] = [];
     let emergencyReclaimedTokens = 0;
     let emergencyDroppedAllTools = false;
+    let emergencyDropMissedTarget = false;
     let emergency = false;
     let m0M1InjectedThisPass = false;
     let deliveredPrefix: InjectM0M1Result | undefined;
@@ -3981,6 +3989,7 @@ export async function runPostTransformPhase(
                     emergencyDroppedTools: cleanup.emergencyDroppedTools,
                     emergencyReclaimedTokens: cleanup.emergencyReclaimedTokens,
                     emergencyDroppedAllTools: cleanup.emergencyDroppedAllTools,
+                    emergencyDropMissedTarget: cleanup.emergencyDropMissedTarget,
                     compressedTextTags:
                         cleanup.compressedTextTags + ridingCleanup.compressedTextTags,
                     mutatedTextTags: cleanup.mutatedTextTags + ridingCleanup.mutatedTextTags,
@@ -4013,6 +4022,7 @@ export async function runPostTransformPhase(
             emergency ||= cleanup.emergencyDroppedTools > 0;
             emergencyReclaimedTokens += cleanup.emergencyReclaimedTokens;
             emergencyDroppedAllTools ||= cleanup.emergencyDroppedAllTools;
+            emergencyDropMissedTarget ||= cleanup.emergencyDropMissedTarget;
             droppedTokenReductions.push(...cleanup.droppedTokenReductions);
             const t7 = performance.now();
             // Typed reasoning clearing is canonical-Anthropic-only. clearOldReasoning
@@ -5710,6 +5720,9 @@ export async function runPostTransformPhase(
     // materialization, which may come from a changed system prompt); an
     // unclassified pass strips, which is the safe direction.
     //
+    // Without such an edit the thinking also goes when it is what has to make
+    // room (see kept-thinking-reclaim.ts).
+    //
     // Subagents are included: a subagent's busting pass invalidates its signed
     // blocks exactly as a primary's does.
     // The first rebuilding pass after upgrade switches how reasoning a drop
@@ -5729,13 +5742,7 @@ export async function runPostTransformPhase(
                 message.info.role === "assistant" &&
                 message.parts.some((part) => isNeutralizedReasoningPart(part)),
         );
-    if (
-        prefixBoundModel &&
-        firstApplicationLocations.size > 0 &&
-        !firstApplicationEdits.beforeNewerThinking
-    ) {
-        // Check the remaining representation, not reasoning already frozen for
-        // removal. Only real first edits pay for this positional replay preview.
+    const messagesAfterSavedThinkingStrips = (): MessageLike[] => {
         const remaining = args.messages.map((message) => ({
             ...message,
             parts: [...message.parts],
@@ -5751,6 +5758,16 @@ export async function runPostTransformPhase(
             mutationExemptMessage:
                 remaining[args.messages.indexOf(reasoningMutationExemptMessage as MessageLike)],
         });
+        return remaining;
+    };
+    if (
+        prefixBoundModel &&
+        firstApplicationLocations.size > 0 &&
+        !firstApplicationEdits.beforeNewerThinking
+    ) {
+        // Check the remaining representation, not reasoning already frozen for
+        // removal. Only real first edits pay for this positional replay preview.
+        const remaining = messagesAfterSavedThinkingStrips();
         let newerThinking = false;
         for (let index = remaining.length - 1; index >= 0; index--) {
             const message = remaining[index];
@@ -5804,11 +5821,30 @@ export async function runPostTransformPhase(
         releasedFrozenHeadChanged ||
         firstApplicationEdits.beforeNewerThinking;
     let proactiveThinkingStrip: ProactiveThinkingStrip | null = null;
+    const proactiveThinkingStripAvailable =
+        !compactionOff && prefixBoundModel && proactiveThinkingStripPermitted;
+    // Removing all thinking is valid without any other edit, so under pressure
+    // the thinking itself can be what makes room.
+    const thinkingReclaim =
+        proactiveThinkingStripAvailable && !prefixEditBesidesReasoningTrim
+            ? keptThinkingReclaim({
+                  sizeRefused: measuredSizeRefusal,
+                  toolDropsMissTarget: emergencyDropMissedTarget,
+                  usagePercentage: args.contextUsage.percentage,
+                  summaryCanCome: args.fullFeatureMode && summaryCanCome,
+                  usableWindow: args.usableWindow,
+                  keptThinkingTokens: () =>
+                      keptThinkingTokens(
+                          messagesAfterSavedThinkingStrips().filter(
+                              (message) => !removedReasoningIds.has(message.info.id ?? ""),
+                          ),
+                          sessionDecisionCalibration(args.db, args.sessionId).proseRatio,
+                      ),
+              })
+            : null;
     if (
-        !compactionOff &&
-        args.thinkingBindingRecoveryEnabledForModel === true &&
-        proactiveThinkingStripPermitted &&
-        prefixEditBesidesReasoningTrim
+        proactiveThinkingStripAvailable &&
+        (prefixEditBesidesReasoningTrim || thinkingReclaim !== null)
     ) {
         const outcome = freezeReasoningOnBustingPass({
             db: args.db,
@@ -5816,9 +5852,11 @@ export async function runPostTransformPhase(
             messages: args.messages,
             protectedMessages: protectedThinkingMessages,
             alreadyFrozen: frozenThinkingBindingMessageIds,
+            cause: thinkingReclaim?.cause,
         });
         if (outcome.strip) {
             proactiveThinkingStrip = outcome.strip;
+            emergencyReclaimedTokens += thinkingReclaim?.tokens ?? 0;
             for (const messageId of outcome.strip.messageIds) {
                 frozenThinkingBindingMessageIds.add(messageId);
                 mergedReasoningStrippedIds.add(thinkingBindingRecoveryFrozenId(messageId));
@@ -5829,8 +5867,9 @@ export async function runPostTransformPhase(
             if (unheldSignedTurnBust) rewritingSignedPrefix = true;
         } else if (outcome.persistenceFailed) {
             // The open turn's edits are already applied in front of its kept
-            // thinking; serving them without the strip would be rejected.
-            if (unheldSignedTurnBust)
+            // thinking; serving them without the strip would be rejected. A
+            // pass that only wanted to make room has changed nothing yet.
+            if (unheldSignedTurnBust && prefixEditBesidesReasoningTrim)
                 throw new Error("Cannot persist signed thinking omission after a mid-turn edit");
             failPass("proactive-thinking-strip-persistence-failure");
         }

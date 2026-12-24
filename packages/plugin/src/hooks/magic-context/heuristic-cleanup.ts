@@ -129,6 +129,8 @@ export function applyHeuristicCleanup(
     emergencyReclaimedTokens: number;
     /** The emergency drop took every tool output it may take, so a later one finds none of these. */
     emergencyDroppedAllTools: boolean;
+    /** The emergency drop removed nothing although the request is above its target. */
+    emergencyDropMissedTarget: boolean;
     compressedTextTags: number;
     mutatedTextTags: number;
     droppedTokenReductions: DroppedTokenReduction[];
@@ -149,6 +151,7 @@ export function applyHeuristicCleanup(
     let emergencyDroppedTools = 0;
     let emergencyReclaimedTokens = 0;
     let emergencyDroppedAllTools = false;
+    let emergencyDropMissedTarget = false;
     let deduplicatedTools = 0;
     let droppedInjections = 0;
     const droppedTokenReductions: DroppedTokenReduction[] = [];
@@ -261,6 +264,8 @@ export function applyHeuristicCleanup(
         } else {
             sessionLog(sessionId, `emergency tiered drop skipped: ${plan.reason}`);
         }
+        emergencyDropMissedTarget =
+            emergencyDroppedTools === 0 && (plan.shouldDrop || plan.targetOutOfReach === true);
         // A no-op spent no cache rewrite and must not consume the episode's batch.
         if (emergencyDroppedTools > 0) {
             setEmergencyDropSample(db, sessionId, emergency.currentTotalInputTokens);
@@ -435,6 +440,7 @@ export function applyHeuristicCleanup(
         emergencyDroppedTools,
         emergencyReclaimedTokens,
         emergencyDroppedAllTools,
+        emergencyDropMissedTarget,
         compressedTextTags,
         mutatedTextTags,
         droppedTokenReductions,

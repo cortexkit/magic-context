@@ -44,7 +44,14 @@ afterEach(() => {
     clearModelsDevCache();
 });
 
-async function openSession(options: { system?: string; subagent?: boolean } = {}) {
+async function openSession(
+    options: {
+        system?: string;
+        subagent?: boolean;
+        /** One open turn of two steps with this many words of signed thinking and tiny outputs. */
+        thinkingWords?: number;
+    } = {},
+) {
     await preloadTokenizer();
     const dir = createTestTempDirFromPath(join(tmpdir(), "request-at-window-"));
     const db = openDatabase(join(dir, "context.db"))!;
@@ -106,40 +113,37 @@ async function openSession(options: { system?: string; subagent?: boolean } = {}
         recordToolDefinition(PROVIDER, modelID, "default", "bash", "Run a step", {}, sessionId);
     };
     route();
+    const step = (index: number, parts: MessageLike["parts"]): MessageLike => ({
+        info: {
+            id: `step-${index}`,
+            role: "assistant",
+            sessionID: sessionId,
+            providerID: PROVIDER,
+            modelID: MODEL,
+        },
+        parts,
+    });
+    const call = (index: number, output: string) => ({
+        type: "tool",
+        tool: "bash",
+        callID: `step-${index}`,
+        state: { status: "completed", input: { command: `step-${index}` }, output },
+    });
     const messages: MessageLike[] = [
         {
             info: { id: "user-1", role: "user", sessionID: sessionId },
             parts: [{ type: "text", text: "Investigate the build." }],
         },
-        ...Array.from(
-            { length: 2 },
-            (_, index): MessageLike => ({
-                info: {
-                    id: `step-${index}`,
-                    role: "assistant",
-                    sessionID: sessionId,
-                    providerID: PROVIDER,
-                    modelID: MODEL,
-                },
-                parts: [
-                    {
-                        type: "tool",
-                        tool: "bash",
-                        callID: `step-${index}`,
-                        state: {
-                            status: "completed",
-                            input: { command: `step-${index}` },
-                            output: `${index}${" the".repeat(5_000)}`,
-                        },
-                    },
-                ],
-            }),
-        ),
-        {
-            info: { id: "user-2", role: "user", sessionID: sessionId },
-            parts: [{ type: "text", text: "Go on." }],
-        },
     ];
+    if (!options.thinkingWords)
+        messages.push(
+            step(0, [call(0, `0${" the".repeat(5_000)}`)]),
+            step(1, [call(1, `1${" the".repeat(5_000)}`)]),
+            {
+                info: { id: "user-2", role: "user", sessionID: sessionId },
+                parts: [{ type: "text", text: "Go on." }],
+            },
+        );
     const pass = async () => {
         const lines: string[] = [];
         const spy = spyOn(logger, "sessionLog").mockImplementation((_id, ...rest) => {
@@ -159,10 +163,25 @@ async function openSession(options: { system?: string; subagent?: boolean } = {}
             refused,
             served: JSON.stringify(output.messages),
             planner: lines.filter((line) => line.startsWith("emergency tiered drop")),
+            strips: lines.filter((line) => line.startsWith("proactive thinking strip: busting")),
         };
     };
     // The first pass of a process resets any saved reading, so serve it first.
     await pass();
+    // It also renders a primary session's history head for the first time, which
+    // takes thinking along, so the open turn's thinking comes after it.
+    if (options.thinkingWords)
+        for (const index of [0, 1])
+            messages.push(
+                step(index, [
+                    {
+                        type: "reasoning",
+                        text: `${index}${" thought".repeat(options.thinkingWords)}`,
+                        metadata: { anthropic: { signature: `sig-${index}` } },
+                    },
+                    call(index, "ok"),
+                ]),
+            );
     return {
         pass,
         db,
@@ -305,6 +324,30 @@ describe("OpenCode 1: a request at the window whose fixed part is above the ceil
             closeOpen?.();
         }
     });
+
+    for (const subagent of [true, false])
+        test(`a refused request that is almost only its own thinking is sent without it (${subagent ? "subagent" : "primary"})`, async () => {
+            const s = await openSession({
+                system: " the".repeat(2_000),
+                subagent,
+                thinkingWords: 17_000,
+            });
+            // The last accepted reading is low: only the refusal shows the size.
+            s.reading(12_000);
+            s.refuse();
+            const { refused, served, strips } = await s.pass();
+            expect(refused).toBe(false);
+            expect(served).not.toContain(" thought thought");
+            expect(strips).toHaveLength(1);
+            expect(strips[0]).toContain(
+                "cause=the provider refused the size of the previous request",
+            );
+            // The next pass replays the removal and has nothing new to remove.
+            s.reading(5_000);
+            const next = await s.pass();
+            expect(next.served).toBe(served);
+            expect(next.strips).toEqual([]);
+        });
 
     test("another model's reading at 95% proves nothing about this model", async () => {
         const s = await openSession();

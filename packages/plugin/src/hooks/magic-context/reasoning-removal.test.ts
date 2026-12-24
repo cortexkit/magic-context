@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it } from "bun:test";
 import { createHash } from "node:crypto";
 import prefixBoundGolden from "../../../../../crates/mc-module/testdata/prefix-bound-reasoning-trim.json";
 import budgetGolden from "../../../../../crates/mc-module/testdata/reasoning-budget-trim.json";
+import { MERGED_REASONING_PARTS_PREFIX } from "../../features/magic-context/merged-reasoning-decisions";
 import { sessionDecisionCalibration } from "../../features/magic-context/session-decision-calibration";
 import {
     getActiveTagsBySession,
@@ -41,7 +42,7 @@ import {
     makeSentinel,
     neutralizeDroppedReasoningPart,
 } from "./sentinel";
-import { findMergedReasoningStripDecisions, replayClearedReasoning } from "./strip-content";
+import { replayClearedReasoning } from "./strip-content";
 import type { MessageLike } from "./tag-messages";
 import { type TagTarget, tagMessages } from "./tag-messages";
 import { runPostTransformPhase } from "./transform-postprocess-phase";
@@ -474,10 +475,12 @@ describe("reasoning removal through postprocess", () => {
         (session.messages[2].info as unknown as Record<string, unknown>).tokens = {
             reasoning: 20_000,
         };
-        const frozen = findMergedReasoningStripDecisions(session.messages, "anthropic", new Set(), {
-            mutationExemptMessage: session.messages[3],
-        });
-        expect(frozen).toContain("assistant-1");
+        // A choice an earlier version saved. The steps of a tool loop are not
+        // neighbours for the provider, so no new pass would choose it.
+        const frozen = [
+            "assistant-1",
+            `${MERGED_REASONING_PARTS_PREFIX}${JSON.stringify(["assistant-1", [1]])}`,
+        ];
         expect(addMergedReasoningStrippedIds(database, sessionId, frozen)).toBe(true);
         await pass(database, sessionId, session, {
             busting: true,
@@ -801,7 +804,7 @@ describe("reasoning removal through postprocess", () => {
             }),
         ).rejects.toMatchObject({
             name: "DegradedPassRefusalError",
-            site: "merged-reasoning-strip-exception",
+            site: "proactive-thinking-strip-persistence-failure",
         });
         expect(getOrCreateSessionMeta(database, sessionId).clearedReasoningThroughTag ?? 0).toBe(0);
         const next = withInline();
@@ -824,7 +827,7 @@ describe("reasoning removal through postprocess", () => {
             }),
         ).rejects.toMatchObject({
             name: "DegradedPassRefusalError",
-            site: "merged-reasoning-strip-exception",
+            site: "proactive-thinking-strip-persistence-failure",
         });
         expect(getOrCreateSessionMeta(database, sessionId).clearedReasoningThroughTag ?? 0).toBe(0);
         expect(JSON.stringify(session.messages)).not.toContain("[cleared]");

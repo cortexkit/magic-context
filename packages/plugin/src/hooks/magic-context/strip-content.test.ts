@@ -1102,7 +1102,7 @@ describe("strip-content", () => {
         });
 
         describe("#given a long consecutive assistant run with tool calls and reasoning", () => {
-            it("#then keeps only the first reasoning; intermediate reasoning becomes sentinels", () => {
+            it("#then keeps every step's reasoning: the host sends each tool result between two steps", () => {
                 const u = message("m-u", "user", [{ type: "text", text: "do it" }]);
                 const a1 = message("m-a1", "assistant", [
                     { type: "reasoning", text: "plan" },
@@ -1111,6 +1111,31 @@ describe("strip-content", () => {
                 const a2 = message("m-a2", "assistant", [
                     { type: "reasoning", text: "next" },
                     { type: "tool", state: { status: "completed" } },
+                ]);
+                const a3 = message("m-a3", "assistant", [
+                    { type: "reasoning", text: "done" },
+                    { type: "text", text: "finished" },
+                ]);
+
+                const stripped = stripReasoningFromMergedAssistants([u, a1, a2, a3], "anthropic");
+
+                expect(stripped).toBe(0);
+                expect(a1.parts[0]).toEqual({ type: "reasoning", text: "plan" });
+                expect(a2.parts[0]).toEqual({ type: "reasoning", text: "next" });
+                expect(a3.parts[0]).toEqual({ type: "reasoning", text: "done" });
+            });
+
+            it("#then keeps only the first reasoning where the tool calls between the steps are gone", () => {
+                const u = message("m-u", "user", [{ type: "text", text: "do it" }]);
+                const a1 = message("m-a1", "assistant", [
+                    { type: "reasoning", text: "plan" },
+                    { type: "text", text: "first" },
+                    { type: "text", text: "" },
+                ]);
+                const a2 = message("m-a2", "assistant", [
+                    { type: "reasoning", text: "next" },
+                    { type: "text", text: "second" },
+                    { type: "text", text: "" },
                 ]);
                 const a3 = message("m-a3", "assistant", [
                     { type: "reasoning", text: "done" },
