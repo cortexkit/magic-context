@@ -565,44 +565,63 @@ export function estimateTokens(text: string, scope?: "session"): number {
     }
 }
 
-/** Exact-content, bounded counts; fallback invalidates counts from the previous tokenizer. */
+const LITERAL_MEMO_KEY_UNITS = 64;
+const memoKeyHash = typeof Bun === "undefined" ? undefined : Bun.hash;
+const memoKeyIsWellFormed = (String.prototype as { isWellFormed?: () => boolean }).isWellFormed;
+
+function compactTokenCountKey(text: string): string {
+    // Reserve one NUL for hash keys and two for escaped literal keys.
+    if (text.length <= LITERAL_MEMO_KEY_UNITS) return text.startsWith("\0") ? `\0${text}` : text;
+    if (memoKeyHash && memoKeyIsWellFormed?.call(text)) {
+        return `\0${text.length}:${memoKeyHash.xxHash3(text).toString(36)}:${memoKeyHash.wyhash(text).toString(36)}`;
+    }
+    // UTF-8 can replace different lone surrogates with the same character.
+    return `\0${text.length}:${createHash("sha256").update(text, "utf16le").digest("base64url")}`;
+}
+
+/** Bounded counts by content; fallback invalidates counts from the previous tokenizer. */
 export function createTokenCountMemo(
     maxEntries: number,
     maxBytes: number,
     scope?: "session",
+    compactKeys = false,
 ): (text: string) => number {
     const counts = new Map<
         string,
         { tokenizer: ReturnType<typeof getTokenizer>; tokens: number }
     >();
     let bytes = 0;
+    const entryBytes = (key: string) => (compactKeys ? 96 : 0) + key.length * 2;
     return (text) => {
-        const cached = counts.get(text);
+        const key = compactKeys ? compactTokenCountKey(text) : text;
+        const cached = counts.get(key);
         if (cached && cached.tokenizer === getTokenizer()) return cached.tokens;
         const tokens = estimateTokens(text, scope);
+        const cost = entryBytes(key);
         if (cached) {
-            bytes -= text.length * 2;
-            counts.delete(text);
+            bytes -= cost;
+            counts.delete(key);
         }
-        if (text.length * 2 <= maxBytes) {
-            while (counts.size >= maxEntries || bytes + text.length * 2 > maxBytes) {
+        if (cost <= maxBytes) {
+            while (counts.size >= maxEntries || bytes + cost > maxBytes) {
                 const oldest = counts.keys().next().value;
                 if (oldest === undefined) break;
-                bytes -= oldest.length * 2;
+                bytes -= entryBytes(oldest);
                 counts.delete(oldest);
             }
-            counts.set(text, { tokenizer: getTokenizer(), tokens });
-            bytes += text.length * 2;
+            counts.set(key, { tokenizer: getTokenizer(), tokens });
+            bytes += cost;
         }
         return tokens;
     };
 }
 
-/** Wire and reclaim walkers can reuse an identical projected string. */
+/** The wire and reclaim walkers share this memo across all sessions. */
 export const estimateMemoizedSessionTokens = createTokenCountMemo(
-    100_000,
+    500_000,
     128 * 1024 * 1024,
     "session",
+    true,
 );
 
 const promptTokenCounts = new Map<
