@@ -314,7 +314,7 @@ elif [[ "$deployed_store_name" != "$current_store_name" && "$deployed_store_name
     die "invalid deployed --print-fences output: $deployed_fences"
 fi
 # Every pin the deployed build serves must still be honoured by the staged one
-# (same tool, semantics and schema digest), or running sessions' calls to that
+# (same legacy pin or same tool major), or running sessions' calls to that
 # tool are refused. An older build without --print-tool-pins would start
 # serving on the unknown flag, so it is only asked when its revision contains
 # the commit that added the flag. (Searching the binary for the flag's text
@@ -327,18 +327,32 @@ if git merge-base --is-ancestor "$tool_pins_commit" "$deployed_sha" 2>/dev/null;
     deployed_pins=$("$deployed" --print-tool-pins) || die "deployed binary does not report its tool pins"
     dropped=$(python3 - "$deployed_pins" "$staged_pins" <<'PY'
 import sys
-deployed, staged = sys.argv[1], sys.argv[2]
-honoured = {tuple(line.split()[:3]) for line in staged.splitlines() if line.strip()}
-for line in deployed.splitlines():
-    fields = line.split()
-    if len(fields) == 4 and fields[3] == "current" and tuple(fields[:3]) not in honoured:
-        print(" ".join(fields[:3]))
+
+def pins(report):
+    for line in report.splitlines():
+        fields = line.split()
+        if len(fields) == 4:
+            yield tuple(fields[:3]), fields[3]
+
+def accepted_major(pin, status):
+    return pin[1] == "major" and status == "accepted"
+
+# A rollback build may only accept a major, but chats may still hold pins
+# from the build that advertised it.
+honoured = {
+    pin for pin, status in pins(sys.argv[2])
+    if status == "current" or accepted_major(pin, status)
+    or (pin[1] != "major" and status == "earlier")
+}
+for pin, status in pins(sys.argv[1]):
+    if (status == "current" or accepted_major(pin, status)) and pin not in honoured:
+        print(" ".join(pin))
 PY
 ) || die "cannot compare tool pins"
     if [[ -n "$dropped" ]]; then
         echo "tool pins the deployed build serves and the staged build no longer honours:" >&2
         echo "$dropped" >&2
-        ((tool_schemas_changed)) || die "running sessions' calls to these tools would be refused until their hosts restart: honour the old pins (HONOURED_EARLIER in crates/mc-module/src/catalog.rs) or place with --tool-schemas-changed in a host-restart window"
+        ((tool_schemas_changed)) || die "running sessions' calls to these tools would be refused until their hosts restart: keep the deployed majors and honour the old legacy pins (HONOURED_EARLIER in crates/mc-module/src/catalog.rs) or place with --tool-schemas-changed in a host-restart window"
         echo "placing with changed tool schemas (--tool-schemas-changed)"
     else
         echo "tool pins: every pin the deployed build serves is honoured"

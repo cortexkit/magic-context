@@ -1009,6 +1009,7 @@ async fn assert_project_pack_ignored(case: &str) {
         serde_json::from_str(classic_output["catalog"].as_str().unwrap()).unwrap();
     let mut opt_ins = Vec::new();
     for tool in classic_catalog["tools"].as_array_mut().unwrap() {
+        tool.as_object_mut().unwrap().remove("version");
         if let Some(modes) = tool.as_object_mut().unwrap().remove("modes") {
             assert_eq!(modes, json!(["classic", "codemode"]));
             opt_ins.push(tool["name"].as_str().unwrap());
@@ -1019,8 +1020,8 @@ async fn assert_project_pack_ignored(case: &str) {
         opt_ins,
         ["ctx_expand", "ctx_memory", "ctx_note", "ctx_search"]
     );
-    // Pin the stored context and both outputs: the classic catalog and the
-    // variant that advertises codemode alongside it.
+    // Pin the stored context and both outputs: the legacy catalog and the
+    // live catalog with codemode and tool versions.
     let fields = classic_catalog.as_object_mut().unwrap();
     fields.remove("catalog_digest");
     fields.remove("generation");
@@ -1037,9 +1038,9 @@ async fn assert_project_pack_ignored(case: &str) {
         (
             "5183b2a86929f632ed59c3b259f30090daadfdfe4e7858d57875efdbbcdbeb50".to_owned(),
             "02c8142f0d9dc00222482ae4d3ee76861760adf5ad41da77b87a7363c30486f7".to_owned(),
-            "bcba38f5051d8707f28b93a3383de4cc7923e4582d54dbf31b1927a74cb65ea6".to_owned(),
+            "98910e14435e6b090b29615687c6d42b7cb0ad2e4dbea0587df58978afcb2c30".to_owned(),
         ),
-        "Stored context hash, then the combined Setup, view, catalog and historian prompt hash (classic, then codemode) for bundled SWE 1.3.2 when there is no project pack"
+        "Stored context hash, then the combined Setup, view, catalog and historian prompt hash (legacy, then live) for bundled SWE 1.3.2 when there is no project pack"
     );
 
     if let Some(dir) = std::env::var_os("MC_ROUND2_STORE_ROWS") {

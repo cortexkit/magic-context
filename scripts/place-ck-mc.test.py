@@ -464,6 +464,42 @@ printf '0000000100000000 T _main\\n'
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertIn("every pin the deployed build serves is honoured", run.stdout)
 
+    def test_a_different_or_missing_staged_major_refuses_even_with_matching_legacy_pins(self):
+        legacy = "ctx_memory 1 aaa current\nctx_note 1 bbb current"
+        self.env["FAKE_DEPLOYED_PINS"] = legacy + "\nctx_memory major 1 current"
+        for staged in (legacy, legacy + "\nctx_memory major 2 current\nctx_note major 1 current"):
+            with self.subTest(staged=staged):
+                self.env["FAKE_STAGED_PINS"] = staged
+                run = self.run_script()
+                self.assertNotEqual(run.returncode, 0)
+                self.assertIn("ctx_memory major 1", run.stderr)
+                self.assertEqual(self.run_script("--tool-schemas-changed").returncode, 0)
+
+    def test_a_matching_staged_major_passes_even_if_it_only_accepts_tp2(self):
+        self.env["FAKE_DEPLOYED_PINS"] = "ctx_memory 1 aaa current\nctx_memory major 1 current"
+        for status in ("current", "accepted"):
+            with self.subTest(status=status):
+                self.env["FAKE_STAGED_PINS"] = f"ctx_memory 1 aaa earlier\nctx_memory major 1 {status}"
+                run = self.run_script()
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertIn("every pin the deployed build serves is honoured", run.stdout)
+
+    def test_a_rollback_build_still_protects_its_accepted_major(self):
+        legacy = "ctx_memory 1 aaa current"
+        self.env["FAKE_DEPLOYED_PINS"] = legacy + "\nctx_memory major 1 accepted"
+        self.env["FAKE_STAGED_PINS"] = legacy + "\nctx_memory major 2 current"
+        run = self.run_script()
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("ctx_memory major 1", run.stderr)
+
+    def test_a_deployed_report_without_majors_only_compares_legacy_pins(self):
+        legacy = "ctx_memory 1 aaa current"
+        self.env["FAKE_DEPLOYED_PINS"] = legacy
+        self.env["FAKE_STAGED_PINS"] = legacy + "\nctx_memory major 2 current"
+        self.assertEqual(self.run_script().returncode, 0)
+        self.env["FAKE_STAGED_PINS"] = "ctx_memory 1 bbb current\nctx_memory major 1 current"
+        self.assertNotEqual(self.run_script().returncode, 0)
+
     def test_a_deployed_build_without_pin_reports_needs_a_reviewed_comparison(self):
         # Asked an unknown flag, an older ck-mc would start serving, so it is
         # not asked at all.

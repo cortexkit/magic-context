@@ -21,9 +21,9 @@
       "title": "Session notes"
     }
   },
-  "catalog_digest": "f1b98995a7b8678e615a90cfd729028e3cf50ef0018dcc126de5aa823f307dab",
+  "catalog_digest": "81bbf79ff2dc7f43bc34ca653e2859109ac3d2b4175450be127e3421752aafd7",
   "composition_digest": "c7dd640f65180d13af85feec11f66b90b7a184ef351485c4e68c7b974be5cb1c",
-  "generation": "f1b98995a7b8678e615a90cfd729028e3cf50ef0018dcc126de5aa823f307dab",
+  "generation": "81bbf79ff2dc7f43bc34ca653e2859109ac3d2b4175450be127e3421752aafd7",
   "system_text": {
     "composition_digest": "c7dd640f65180d13af85feec11f66b90b7a184ef351485c4e68c7b974be5cb1c",
     "item_digest": "d8f6f5d3884833c00c2c9f219a3b9155884cbb7b174847402821c3022a123428",
@@ -62,7 +62,8 @@
         "append"
       ],
       "schema_digest": "69c7dd3393dc8af19386eb80f849df7a1943126bfe1a14769bfff1182b88abf6",
-      "semantics": 1
+      "semantics": 1,
+      "version": "1.0.0"
     },
     {
       "capabilities": [
@@ -118,7 +119,8 @@
         "append"
       ],
       "schema_digest": "7abd0770dcabf0e5d41e08d389136307b6a61e42a151f52d9a155bbf0bdf96e4",
-      "semantics": 1
+      "semantics": 1,
+      "version": "1.0.0"
     },
     {
       "capabilities": [
@@ -193,7 +195,8 @@
         "append"
       ],
       "schema_digest": "cf84d0fffd0c46b40b50c6297d8d02f73ef5e0527f66cd14e24718ce1e3ef4f4",
-      "semantics": 1
+      "semantics": 1,
+      "version": "1.0.0"
     },
     {
       "capabilities": [
@@ -270,7 +273,8 @@
         "append"
       ],
       "schema_digest": "c1f6d6e614ad645787c4add45d5bca00edd62bfaff5b8ebdca06b34c715435b3",
-      "semantics": 1
+      "semantics": 1,
+      "version": "1.0.0"
     },
     {
       "capabilities": [
@@ -324,7 +328,8 @@
         "append"
       ],
       "schema_digest": "36ed2de214be00f8a0a281dc7e6bb3da815b9da5c2a233b9c9006f148ee11561",
-      "semantics": 1
+      "semantics": 1,
+      "version": "1.0.0"
     }
   ],
   "user_commands": [

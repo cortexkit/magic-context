@@ -2,6 +2,10 @@
 
 What apps, runners and other modules can rely on when they call `ck-mc`, and what an operator sees in the rarer cases. The page for people who use Magic Context is [`docs/module/magic-context.md`](../module/magic-context.md); the design is in [`rust-module.md`](rust-module.md).
 
+## Chat tool versions
+
+Raise the middle number when changing a tool description or adding an optional argument, and the last number for a correction that changes neither what the model sees nor what a call means. Raise the first number only for a change in meaning, after discussing it with the module owner: chats pinned to the old major can no longer call that tool. Publishing a new version does not rewrite a running chat's prompt; the runner decides when to pick up a newer definition of the same major.
+
 ## Summarizer status and "Summarize history"
 
 Apps read one chat's status with `session_data.read`, section `summarizer`, and can reread it when `context.watch` names the chat. The status is `idle`, `running`, `waiting`, or `paused`. When waiting, `on: "account"` means a model account hit its limit, `on: "person"` means a person must sign in, and `on: "capacity"` means no model can take the run right now and no one needs to act. Account and capacity waits show `until_ms` when known. A person wait has no end time: it stays until the person signs in, also after the time of the next scheduled retry has passed. When paused, `until_ms` is the next scheduled wrap-up retry. A pause without `until_ms` goes on with the chat's next message. Raw message and token counts are absent when a live chat's transcript index is not ready; a chat that is not live may show the counts the module saved when it last counted them. The read also shows the progress of “Summarize history” and keeps its result until both the next user turn and ten minutes after it ended. The progress shows `stopped` if the history the run was to summarize changes or the chat loses its summarizer. After a module restart, Setup reconciles committed summaries with the saved progress; the run that committed last before the restart may be missing from the recorded run count.

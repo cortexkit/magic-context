@@ -30,6 +30,7 @@ impl Handler {
         let pin = check_versioned_call(&call)
             .map_err(|error| Refusal::new(&error.code, error.message, error.detail))?;
         let mut versioned_tool = None;
+        let expected = || call.schema_pin.as_deref().expect("parsed pin was present");
         match pin {
             Some(VersionedSchemaPin::Tp1(pin)) => {
                 if let Err(refused) = crate::catalog::check_pin(&pin) {
@@ -39,16 +40,17 @@ impl Handler {
                         Some(refused.detail),
                     ));
                 }
+                if let Some(tool) = crate::catalog::definition().tool(&pin.tool) {
+                    if tool.version().major != crate::catalog::LEGACY_TOOL_VERSION.major {
+                        return Err(self.tool_major_refusal(route, tool, expected()));
+                    }
+                }
             }
             Some(VersionedSchemaPin::Tp2(pin)) => {
                 versioned_tool = crate::catalog::definition().tool(&pin.tool);
                 if let Some(tool) = versioned_tool {
-                    if pin.major != crate::catalog::INITIAL_TOOL_MAJOR {
-                        return Err(self.tool_major_refusal(
-                            route,
-                            tool,
-                            call.schema_pin.as_deref().expect("parsed pin was present"),
-                        ));
+                    if pin.major != tool.version().major {
+                        return Err(self.tool_major_refusal(route, tool, expected()));
                     }
                 }
             }

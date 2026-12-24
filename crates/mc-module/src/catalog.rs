@@ -2,12 +2,11 @@
 //! `tool-provider/v1` role (commons `cortexkit-role-tool-provider`).
 //!
 //! Pinned request/response fixtures in `src/catalog/fixtures/tool-catalog/`
-//! hold the exact bytes this module serves; tests compare them byte for byte.
+//! hold the shared catalog bytes; tests compare them independently of metadata
+//! the module adds for its own consumers.
 //!
-//! Everything the answer says comes from one shared definition,
-//! `assets/tool_catalog_v1.json`: the
-//! tools, their argument-schema structures, descriptions and parameter
-//! descriptions, and the guidance templates. The fixture generator
+//! The tools, their argument schemas and descriptions, and the guidance
+//! templates come from `assets/tool_catalog_v1.json`. The fixture generator
 //! (`crates/mc-module/gen/gen-tool-catalog.ts`)
 //! reads the same files and checks them against the plugin's shipped
 //! strings.
@@ -30,7 +29,7 @@ use cortexkit_persona::{FactsShape, GuidanceSet, RenderLimits};
 use cortexkit_role_compaction::wire::Refusal;
 use cortexkit_role_tool_provider::call::ToolMajorPin;
 use cortexkit_role_tool_provider::catalog::{
-    self, CapabilityGuide, CatalogRequest, SystemTextItem,
+    self, CapabilityGuide, CatalogRequest, SystemTextItem, ToolVersion,
 };
 use cortexkit_role_tool_provider::{errors, ops, CATALOG_DIRECT, CATALOG_TOOLS, PROVIDES};
 use serde::Deserialize;
@@ -931,7 +930,8 @@ pub(crate) struct PinRefusal {
 /// earlier shape is a valid call now and means what it meant then.
 /// A session keeps the tool schema it was started with until its host
 /// restarts it, so without these a schema change would refuse every call
-/// such a session makes.
+/// such a session makes. These digests still admit calls with legacy (`tp1`)
+/// pins: each honoured earlier or current legacy pin maps to version 1.0.0.
 ///
 /// - `ctx_memory` before 0.50: without the optional `level` (a write without
 ///   a level goes to the project, as every write did then), and with
@@ -972,9 +972,31 @@ const HONOURED_EARLIER: &[(&str, &str)] = &[
     ),
 ];
 
-// Accept the first versioned catalog's pins before publishing that catalog,
-// so sessions can still call their frozen tools after a rollback.
-pub(crate) const INITIAL_TOOL_MAJOR: u64 = 1;
+// Every shipped legacy pin predates explicit versions and belongs to major 1.
+pub(crate) const LEGACY_TOOL_VERSION: ToolVersion = ToolVersion::new(1, 0, 0);
+
+// Raise the middle number for changed descriptions or optional arguments.
+// Raise the last for a correction that changes no meaning or model-visible
+// text. Raise the first only for a change in meaning, after checking with the
+// owner: running chats pinned to the previous major will be refused.
+// Keep the shared asset version-free: other repositories pin its bytes.
+const TOOL_VERSIONS: &[(&str, ToolVersion)] = &[
+    ("ctx_reduce", ToolVersion::new(1, 0, 0)),
+    ("ctx_expand", ToolVersion::new(1, 0, 0)),
+    ("ctx_note", ToolVersion::new(1, 0, 0)),
+    ("ctx_memory", ToolVersion::new(1, 0, 0)),
+    ("ctx_search", ToolVersion::new(1, 0, 0)),
+    ("ctx_keep", ToolVersion::new(1, 0, 0)),
+];
+
+impl ToolDefinition {
+    pub(crate) fn version(&self) -> ToolVersion {
+        TOOL_VERSIONS
+            .iter()
+            .find_map(|(name, version)| (*name == self.name).then_some(*version))
+            .unwrap_or_else(|| panic!("{} has no tool version", self.name))
+    }
+}
 
 pub(crate) fn current_major_pin(
     tool: &ToolDefinition,
@@ -985,7 +1007,7 @@ pub(crate) fn current_major_pin(
     let schema = schema_variant(tool, config.surface_default, config.smart_notes_enabled)?;
     let digest = catalog::schema_digest(&schema)
         .map_err(|error| CatalogError::Internal(error.to_string()))?;
-    ToolMajorPin::new(&tool.name, digest, INITIAL_TOOL_MAJOR)
+    ToolMajorPin::new(&tool.name, digest, tool.version().major)
         .encode()
         .map_err(|error| CatalogError::Internal(error.to_string()))
 }
@@ -1034,16 +1056,18 @@ fn current_digests(tool: &ToolDefinition) -> Vec<String> {
 
 /// Every legacy pin this build honours, one line each: `<tool> <semantics>
 /// <digest> current` for a schema it renders, `... earlier` for one in
-/// [`HONOURED_EARLIER`]. `<tool> major <major> accepted` records `tp2`
-/// admission without claiming the catalog advertises it. The placement
-/// script compares the deployed build's
-/// `current` lines with the staged build's lines: a running session keeps
-/// the schemas it started with, so a pin the staged build no longer honours
-/// would refuse that session's calls until its host restarts it.
+/// [`HONOURED_EARLIER`]. `<tool> major <major> current` records the major
+/// advertised for versioned (`tp2`) pins. The placement script checks what
+/// the deployed build serves against what the staged build admits: a running
+/// session may still call a tool with its frozen pin after placement.
 pub fn pin_report() -> Vec<String> {
     let mut lines = Vec::new();
     for tool in &definition().tools {
-        lines.push(format!("{} major {INITIAL_TOOL_MAJOR} accepted", tool.name));
+        let major = tool.version().major;
+        lines.push(format!("{} major {major} current", tool.name));
+        if major != LEGACY_TOOL_VERSION.major {
+            continue;
+        }
         for digest in current_digests(tool) {
             lines.push(format!("{} {} {digest} current", tool.name, tool.semantics));
         }
@@ -1230,7 +1254,7 @@ mod pin_tests {
             assert_eq!(fields.len(), 4, "{line}");
             if fields[1] == "major" {
                 assert!(definition().tool(fields[0]).is_some(), "{line}");
-                assert_eq!(&fields[2..], &["1", "accepted"], "{line}");
+                assert_eq!(&fields[2..], &["1", "current"], "{line}");
                 continue;
             }
             assert!(matches!(fields[3], "current" | "earlier"), "{line}");
@@ -1238,7 +1262,7 @@ mod pin_tests {
             assert!(check_pin(&pin).is_ok(), "{line}");
         }
         for tool in &definition().tools {
-            assert!(report.contains(&format!("{} major 1 accepted", tool.name)));
+            assert!(report.contains(&format!("{} major 1 current", tool.name)));
             for digest in current_digests(tool) {
                 assert!(report.contains(&format!(
                     "{} {} {digest} current",
@@ -1381,6 +1405,7 @@ fn catalog_tool(
         "name": tool.name,
         "schema_digest": schema_digest,
         "semantics": tool.semantics,
+        "version": tool.version(),
         "result_ops": tool.result_ops,
         "capabilities": tool.capabilities,
         "description": description,
@@ -1863,3 +1888,7 @@ mod neutral_text_tests;
 #[cfg(test)]
 #[path = "catalog/selection_tests.rs"]
 mod selection_tests;
+
+#[cfg(test)]
+#[path = "catalog/tool_version_tests.rs"]
+mod tool_version_tests;

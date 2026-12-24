@@ -5,9 +5,9 @@
       "title": "Choose what to keep"
     }
   },
-  "catalog_digest": "8bfb02b0bb11d1010ef6a4f007c3f6e901a8e2cee631d349995889d071748fc7",
+  "catalog_digest": "785c435ecf5c430e7333b621907937eef8f9a80fedc5cf4932479832b2681eaf",
   "composition_digest": "93626f1035e6bd0b835aa43291bcf1ff6bb84e728afe610a6c629b60ab9edb9b",
-  "generation": "8bfb02b0bb11d1010ef6a4f007c3f6e901a8e2cee631d349995889d071748fc7",
+  "generation": "785c435ecf5c430e7333b621907937eef8f9a80fedc5cf4932479832b2681eaf",
   "system_text": {
     "composition_digest": "93626f1035e6bd0b835aa43291bcf1ff6bb84e728afe610a6c629b60ab9edb9b",
     "item_digest": "e3a2ce25017096b05a77c075d3182c1f34f4c7f4068baf6daae728bef658cab3",
@@ -47,7 +47,8 @@
         "append"
       ],
       "schema_digest": "561806892f006137c79069467e315c4c979b416c7e6d0392088039ea809fde70",
-      "semantics": 1
+      "semantics": 1,
+      "version": "1.0.0"
     }
   ]
 }

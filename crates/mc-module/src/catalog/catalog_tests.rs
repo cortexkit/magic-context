@@ -2,7 +2,7 @@
 //!
 //! `src/catalog/fixtures/tool-catalog/` pins the classic catalog bytes for each
 //! example request under `config.json` (prompt surface, tool enablement, and
-//! guidance feature flags), independently of the codemode opt-in metadata, and
+//! guidance feature flags), independently of Rust-only catalog metadata, and
 //! `testdata/tool-catalog-guidance-matrix.json` the digest of every guidance text
 //! for every combination of config inputs. Both are written by
 //! `crates/mc-module/gen/gen-tool-catalog.ts` from the same shared definition
@@ -259,7 +259,7 @@ fn examples() -> Vec<(String, Value, Vec<u8>)> {
 }
 
 #[test]
-fn every_example_request_preserves_pinned_bytes_except_codemode_metadata() {
+fn every_example_request_preserves_pinned_bytes_except_rust_tool_metadata() {
     let config = example_catalog_config();
     let examples = examples();
     assert_eq!(examples.len(), 12, "the fixture pins twelve examples");
@@ -283,14 +283,14 @@ fn every_example_request_preserves_pinned_bytes_except_codemode_metadata() {
             full_request.as_object_mut().unwrap().remove("digest_only");
             let full = tool_catalog::catalog_answer(&full_request, &config).unwrap();
             assert_eq!(answer.catalog_digest, full["catalog_digest"]);
-            let classic: Value = serde_json::from_slice(&without_modes(full)).unwrap();
+            let classic: Value = serde_json::from_slice(&without_rust_tool_metadata(full)).unwrap();
             assert_eq!(
                 serde_jcs::to_vec(&json!({"catalog_digest": classic["catalog_digest"], "generation": classic["generation"]})).unwrap(),
                 expected
             );
             continue;
         }
-        let actual = without_modes(serde_json::from_slice(&actual).unwrap());
+        let actual = without_rust_tool_metadata(serde_json::from_slice(&actual).unwrap());
         assert!(
             actual == expected,
             "{name}: served\n{}\npinned\n{}",
@@ -300,13 +300,15 @@ fn every_example_request_preserves_pinned_bytes_except_codemode_metadata() {
     }
 }
 
-fn without_modes(mut catalog: Value) -> Vec<u8> {
+fn without_rust_tool_metadata(mut catalog: Value) -> Vec<u8> {
     let fields = catalog.as_object_mut().unwrap();
     let digest = fields.remove("catalog_digest").unwrap();
     assert_eq!(fields.remove("generation").unwrap(), digest);
     assert_eq!(sha256_hex(&serde_jcs::to_vec(fields).unwrap()), digest);
     for tool in fields.get_mut("tools").unwrap().as_array_mut().unwrap() {
-        tool.as_object_mut().unwrap().remove("modes");
+        let tool = tool.as_object_mut().unwrap();
+        tool.remove("modes");
+        tool.remove("version");
     }
     let digest = sha256_hex(&serde_jcs::to_vec(fields).unwrap());
     fields.insert("catalog_digest".into(), json!(digest));
@@ -734,7 +736,7 @@ fn plain_preflight_answer_bytes_stay_pinned() {
     let expected = std::fs::read(examples_dir().join("preflight.answer.jcs")).unwrap();
     let actual = tool_catalog::catalog_answer_bytes(&request, &example_catalog_config()).unwrap();
     let answer: Value = serde_json::from_slice(&actual).unwrap();
-    assert_eq!(without_modes(answer), expected);
+    assert_eq!(without_rust_tool_metadata(answer), expected);
 }
 
 #[test]

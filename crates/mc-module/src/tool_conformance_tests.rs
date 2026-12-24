@@ -9,6 +9,8 @@
 //! system_text_{digests_match_text,preflight_digest_stable,facts_legacy_omitted};
 //! terminal_frame_on_{success,refusal}; call_key_{malformed_refused,
 //! well_formed_accepted}; schema_pin_{current_accepted,malformed_refused};
+//! tool_versions_{older_minor_accepted,newer_minor_argument_refused,
+//! different_major_refused,malformed_pin_refused,shipped_tp1_admitted};
 //! fork_calls_honour_marker.
 //!
 //! The skipped cases include every reply_custody_* case; user_commands_{
@@ -33,8 +35,9 @@ use cortexkit_role_tool_provider_conformance::harness::{
     Harness, HarnessError, KillPoint, KillReport, PointDeclaration, RouteStamp, Trigger,
 };
 use cortexkit_role_tool_provider_conformance::{
-    run_suite, CallSpec, Capability, CaseOutcome, Exchange, ObservedFrame, RouteFailure,
-    ScopedPrincipals, SuiteVerdict, ToolProviderSubject, ToolRoute, CASES,
+    run_suite, CallSpec, Capability, CaseOutcome, Exchange, InitialToolVersionFixture,
+    MinorVersionProbe, ObservedFrame, RouteFailure, ScopedPrincipals, SuiteVerdict,
+    ToolProviderSubject, ToolRoute, CASES,
 };
 use std::{
     collections::BTreeSet,
@@ -207,6 +210,35 @@ impl ToolProviderSubject for Subject {
             ("ctx_note".into(), json!({"action": "read"}))
         }
     }
+    fn initial_tool_version_fixture(&self) -> Option<InitialToolVersionFixture> {
+        use cortexkit_role_tool_provider::{call::SchemaPin, catalog::ToolVersion};
+
+        // Search is read-only and available in every preset tested here.
+        let tool = crate::catalog::definition().tool("ctx_search").unwrap();
+        let arguments = json!({"query": "conformance", "sources": ["note"]});
+        let mut newer_schema = tool.structure.clone();
+        newer_schema["properties"]["scope_hint"] = json!({"type":"string"});
+        let mut newer_arguments = arguments.clone();
+        newer_arguments["scope_hint"] = json!("current thread");
+        let legacy = SchemaPin::new(
+            "ctx_search",
+            "36ed2de214be00f8a0a281dc7e6bb3da815b9da5c2a233b9c9006f148ee11561",
+            1,
+        )
+        .encode()
+        .unwrap();
+        Some(InitialToolVersionFixture::new(
+            "ctx_search",
+            arguments,
+            MinorVersionProbe {
+                version: ToolVersion::new(1, 1, 0),
+                input_schema: newer_schema,
+                arguments: newer_arguments,
+            },
+            Some(legacy),
+            "invalid_arguments",
+        ))
+    }
     fn slow_call(&self) -> Option<CallSpec> {
         None
     }
@@ -337,6 +369,11 @@ async fn check(preset: &'static str, compacting: bool) {
         "call_key_well_formed_accepted",
         "schema_pin_current_accepted",
         "schema_pin_malformed_refused",
+        "tool_versions_older_minor_accepted",
+        "tool_versions_newer_minor_argument_refused",
+        "tool_versions_different_major_refused",
+        "tool_versions_malformed_pin_refused",
+        "tool_versions_shipped_tp1_admitted",
         // Every preset's catalog marks ctx_search read-only, and the head's
         // and the subagents' also mark ctx_expand.
         "fork_calls_honour_marker",
