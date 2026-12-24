@@ -1,0 +1,441 @@
+/// <reference types="bun-types" />
+
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import { join } from "node:path";
+import { leadInFromIds, type RawMessage } from "../../hooks/magic-context/read-session-raw";
+import * as bootQuiet from "../../plugin/boot-quiet";
+import type { Database } from "../../shared/sqlite";
+import { openTestDatabase, openTestDb } from "../../shared/test-db";
+import { cleanupTestTempDir, createTestTempDir } from "../../shared/test-temp-dir";
+import { createV2RawMessageReader } from "../../v2/hooks/store";
+import { V2StoreReader } from "../../v2/store-reader";
+import {
+    getDirtyIndexFloor,
+    getLastIndexedOrdinal,
+    getUndoneIndexBoundary,
+    indexMessagesAfterOrdinal,
+    markMessageIndexDirty,
+} from "./message-index";
+import {
+    __resetMessageIndexAsyncForTests,
+    getMessageIndexQueueHeapStats,
+    type MessageReconciliationSource,
+    scheduleClearAndReindex,
+    scheduleIncrementalIndex,
+    scheduleReconciliation,
+} from "./message-index-async";
+import { createMessageIndexReconciler } from "./message-index-reconcile-client";
+import { markMessagesUndone } from "./message-index-undo";
+import { searchMessageHistory } from "./search";
+
+/*
+ * No request to index may get lost. Nothing touches these chats again after the last
+ * event, so whatever is missing then stays missing. Timers and the quiet period after a
+ * start are held and released by the tests.
+ */
+
+const SESSION = "ses-runs";
+type Reconciler = ReturnType<typeof createMessageIndexReconciler>;
+
+let root: string;
+let db: Database;
+let other: Database;
+
+const message = (id: string, ordinal: number, text = `text of ${id}`): RawMessage => ({
+    id,
+    ordinal,
+    role: ordinal % 2 === 1 ? "user" : "assistant",
+    parts: [{ type: "text", text }],
+    version: null,
+    createdAt: ordinal,
+});
+const history = (count: number, from = 1, name = "m") =>
+    Array.from({ length: count }, (_, i) => message(`${name}-${from + i}`, from + i));
+
+/** A host whose messages the test replaces, with the readers of OpenCode 1. */
+function hostOf(messages: RawMessage[]) {
+    const host = {
+        messages,
+        runs: 0,
+        getCount: () => {
+            host.runs++;
+            return host.messages.length;
+        },
+        readPage: (_session: string, after: number, limit: number, through: number) =>
+            host.messages.slice(after, Math.min(after + limit, through)),
+        readIds: (_session: string, after: number, limit: number) =>
+            host.messages.slice(after, after + limit).map((entry) => entry.id),
+        readBefore: (_session: string, next: RawMessage, distance: number) =>
+            leadInFromIds(
+                next,
+                distance,
+                host.messages
+                    .slice(0, next.ordinal - 1)
+                    .reverse()
+                    .slice(0, distance)
+                    .map((entry) => entry.id),
+                (id) => host.messages.find((entry) => entry.id === id) ?? null,
+            ),
+    };
+    return host;
+}
+
+const liveSource = (host: ReturnType<typeof hostOf>) =>
+    Object.assign(
+        (_session: string, id: string) => host.messages.find((entry) => entry.id === id) ?? null,
+        { readBefore: host.readBefore },
+    );
+
+/** An OpenCode 2 store file. A row's sequence number never comes back. */
+function hostFile() {
+    const path = join(root, "opencode2.db");
+    const raw = openTestDb(path);
+    raw.exec(`PRAGMA journal_mode=WAL; CREATE TABLE session_message (
+        id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, data TEXT);
+        CREATE INDEX session_message_seq ON session_message(session_id,seq);`);
+    let seq = 0;
+    return {
+        reader: createV2RawMessageReader(() => new V2StoreReader(path), path),
+        append(...ids: string[]) {
+            for (const id of ids) {
+                const role = seq++ % 2 === 0 ? "user" : "assistant";
+                const part = { type: "text", text: `text of ${id}` };
+                raw.prepare("INSERT INTO session_message VALUES (?,?,?,?,?,?)").run(
+                    id,
+                    SESSION,
+                    role,
+                    seq,
+                    seq,
+                    JSON.stringify(role === "user" ? part : { content: [part] }),
+                );
+            }
+        },
+        remove: (from: number) =>
+            raw.prepare("DELETE FROM session_message WHERE seq >= ?").run(from),
+        close: () => raw.close(),
+    };
+}
+
+const indexedIds = () =>
+    (
+        db
+            .prepare(
+                "SELECT message_id AS id FROM message_history_source WHERE session_id = ? ORDER BY message_ordinal",
+            )
+            .all(SESSION) as Array<{ id: string }>
+    ).map((row) => row.id);
+const isFound = (id: string) =>
+    searchMessageHistory(db, {
+        sessionId: SESSION,
+        query: `text of ${id}`,
+        probes: [],
+        limit: 50,
+        collectDiagnostics: false,
+        dateRange: null,
+    }).results.some((hit) => hit.messageId === id);
+
+async function idle(isBusy: () => boolean): Promise<void> {
+    while (isBusy()) await new Promise<void>((resolve) => setImmediate(resolve));
+}
+const settled = () =>
+    idle(() => {
+        const stats = getMessageIndexQueueHeapStats();
+        return stats.queueLength > 0 || stats.activeSessionLocks > 0;
+    });
+/** Live writes and undos are over. Runs may still wait for the quiet period. */
+const writesSettled = () =>
+    idle(() => {
+        const stats = getMessageIndexQueueHeapStats();
+        return stats.incrementalTimers + stats.pendingIncremental + stats.activeSessionLocks > 0;
+    });
+
+/** Hold the timers of one delay. The others run as usual. */
+function holdTimers(delay: number) {
+    const held: Array<() => void> = [];
+    const schedule = setTimeout;
+    const mock = spyOn(globalThis, "setTimeout").mockImplementation(((
+        work: () => void,
+        ms?: number,
+    ) => {
+        if (ms !== delay) return schedule(work, ms);
+        const timer = schedule(() => {}, 0);
+        held.push(work);
+        return timer;
+    }) as typeof setTimeout);
+    return {
+        held,
+        async fire() {
+            for (const work of held.splice(0)) work();
+            await settled();
+        },
+        restore: () => mock.mockRestore(),
+    };
+}
+
+/** The process has just started: background runs wait until the test releases them. */
+function holdQuietPeriod() {
+    const queued: Array<() => void> = [];
+    const mock = spyOn(bootQuiet, "scheduleAfterBootQuiet").mockImplementation((work) => {
+        queued.push(work);
+        return setTimeout(() => {}, 0);
+    });
+    return { queued, restore: () => mock.mockRestore() };
+}
+
+beforeEach(async () => {
+    bootQuiet.setBootQuietPeriodForTests(null);
+    __resetMessageIndexAsyncForTests();
+    root = createTestTempDir("index-runs-").dir;
+    db = await openTestDatabase(join(root, "context.db"));
+    db.exec("UPDATE message_fts_rowid_map_backfill_state SET completed = 1");
+    other = openTestDb(join(root, "context.db"));
+});
+
+afterEach(async () => {
+    __resetMessageIndexAsyncForTests();
+    other.close();
+    db.close();
+    cleanupTestTempDir(root);
+});
+
+describe("a message that follows an undo in the quiet period after a start", () => {
+    /** A chat of four messages whose last two are undone, and that goes on at once. */
+    async function undoAndGoOn(undo: (host: ReturnType<typeof hostOf>) => Promise<void> | void) {
+        const host = hostOf(history(4));
+        indexMessagesAfterOrdinal(db, SESSION, host.messages, 0);
+        const quiet = holdQuietPeriod();
+        try {
+            scheduleReconciliation(db, SESSION, host);
+            host.messages = host.messages.slice(0, 2);
+            await undo(host);
+            host.messages = [...host.messages, message("n-3", 3), message("n-4", 4)];
+            // OpenCode 2 announces the answer only.
+            scheduleIncrementalIndex(db, SESSION, "n-4", liveSource(host));
+            await writesSettled();
+            // Nothing but the runs waited.
+            expect(quiet.queued.length).toBeGreaterThan(0);
+            expect(host.runs).toBe(0);
+            expect([isFound("n-3"), isFound("n-4"), isFound("m-3")]).toEqual([true, true, false]);
+            expect(indexedIds()).toEqual(["m-1", "m-2", "n-3", "n-4"]);
+        } finally {
+            quiet.restore();
+        }
+    }
+
+    it("is found at once", () =>
+        undoAndGoOn((host) => scheduleClearAndReindex(db, SESSION, host, "m-3")));
+
+    it("is found when an edit in front of the undo was dropped by it", () =>
+        undoAndGoOn((host) => {
+            // An undo stops the writes that wait. Their messages are left to the next run.
+            const edited = { ...message("m-1", 1, "edited words"), version: 2 };
+            host.messages = [edited, ...host.messages.slice(1)];
+            scheduleIncrementalIndex(db, SESSION, "m-1", liveSource(host));
+            scheduleClearAndReindex(db, SESSION, host, "m-3");
+        }).then(() => expect(getDirtyIndexFloor(db, SESSION)).toBe(1)));
+
+    it("is found when an earlier process left the undo unfinished", () =>
+        undoAndGoOn(() => markMessagesUndone(db, SESSION, 2)));
+
+    it("is found when the store was busy at the undo", async () => {
+        const second = holdTimers(1000);
+        try {
+            await undoAndGoOn(async (host) => {
+                other.exec("BEGIN IMMEDIATE");
+                try {
+                    scheduleClearAndReindex(db, SESSION, host, "m-3");
+                    await idle(() => second.held.length === 0);
+                } finally {
+                    other.exec("ROLLBACK");
+                }
+                expect(getUndoneIndexBoundary(db, SESSION)).toBeNull();
+            });
+        } finally {
+            second.restore();
+        }
+    });
+
+    it("is found with a real OpenCode 2 store and the worker", async () => {
+        const file = hostFile();
+        const worker = createMessageIndexReconciler(db, () => false);
+        const source = { ...file.reader, reconciliationWorker: worker };
+        const live = Object.assign(file.reader.findById, { readBefore: file.reader.readBefore });
+        const quiet = holdQuietPeriod();
+        try {
+            file.append("m-1", "m-2");
+            scheduleReconciliation(db, SESSION, source);
+            scheduleIncrementalIndex(db, SESSION, "m-2", live);
+            await writesSettled();
+            file.append("m-3", "m-4");
+            scheduleIncrementalIndex(db, SESSION, "m-4", live);
+            await writesSettled();
+            expect(indexedIds()).toEqual(["m-1", "m-2", "m-3", "m-4"]);
+
+            file.remove(3);
+            scheduleClearAndReindex(db, SESSION, source, "m-3");
+            file.append("n-3", "n-4");
+            scheduleIncrementalIndex(db, SESSION, "n-4", live);
+            await writesSettled();
+            expect([isFound("n-3"), isFound("n-4"), isFound("m-3")]).toEqual([true, true, false]);
+        } finally {
+            quiet.restore();
+            await worker.stop();
+            file.close();
+        }
+    });
+});
+
+describe("a run that ends before the host's end", () => {
+    /** A worker that answers a page as the test says, and does nothing else. */
+    const workerAnswering = (page: Reconciler["page"]) =>
+        ({
+            disposed: false,
+            begin() {},
+            cancel() {},
+            logFallback() {},
+            hold: () => async () => {},
+            retire: async () => {},
+            sweep: async () => ({ kind: "cancelled" as const }),
+            removeUndone: async () => ({ kind: "unavailable" as const }),
+            page,
+        }) as unknown as Reconciler;
+
+    /** The ways to end early. Each breaks while `broken()` says so. */
+    const ways: Array<
+        [string, (host: ReturnType<typeof hostOf>, broken: () => boolean) => object]
+    > = [
+        [
+            "because a page has no message",
+            (host, broken) => ({
+                readPage: (...args: Parameters<typeof host.readPage>) =>
+                    broken() && args[1] === 2 ? [] : host.readPage(...args),
+            }),
+        ],
+        [
+            "because the host cannot be read",
+            (host, broken) => ({
+                readPage: (...args: Parameters<typeof host.readPage>) => {
+                    if (broken() && args[1] === 2) throw new Error("the host cannot be read");
+                    return host.readPage(...args);
+                },
+            }),
+        ],
+        [
+            "because the worker gave a page up",
+            (_host, broken) => ({
+                storePath: "host.db",
+                reconciliationWorker: workerAnswering(async () => ({
+                    kind: broken() ? "cancelled" : "unavailable",
+                })),
+            }),
+        ],
+        [
+            "because a difference is not confirmed",
+            (_host, broken) => ({
+                storePath: "host.db",
+                reconciliationWorker: workerAnswering(async () =>
+                    broken() ? { kind: "diverged", ordinal: 99 } : { kind: "unavailable" },
+                ),
+                hasCurrentView: () => !broken(),
+            }),
+        ],
+        [
+            "because other processes keep marking failed writes",
+            (host, broken) => ({
+                readPage: (...args: Parameters<typeof host.readPage>) => {
+                    if (broken() && args[2] > 1) markMessageIndexDirty(other, SESSION, 2);
+                    return host.readPage(...args);
+                },
+            }),
+        ],
+    ];
+
+    /** Two messages are indexed, and the run for the other two is broken `times` times. */
+    async function runBroken(way: (typeof ways)[number][1], times: number) {
+        const host = hostOf(history(4));
+        indexMessagesAfterOrdinal(db, SESSION, host.messages.slice(0, 2), 0);
+        const source = {
+            ...host,
+            ...way(host, () => host.runs <= times),
+        } as MessageReconciliationSource;
+        const second = holdTimers(1000);
+        try {
+            scheduleReconciliation(db, SESSION, source);
+            await settled();
+            expect(getLastIndexedOrdinal(db, SESSION)).toBe(2);
+            expect(second.held).toHaveLength(1);
+            await second.fire();
+            return { runs: host.runs, waiting: second.held.length };
+        } finally {
+            second.restore();
+        }
+    }
+
+    for (const [name, way] of ways) {
+        it(`is followed by one more: ${name}`, async () => {
+            expect(await runBroken(way, 1)).toMatchObject({ waiting: 0 });
+            expect(indexedIds()).toEqual(["m-1", "m-2", "m-3", "m-4"]);
+        });
+
+        it(`rests after that one: ${name}`, async () => {
+            expect(await runBroken(way, 1000)).toMatchObject({ waiting: 0 });
+            expect(getLastIndexedOrdinal(db, SESSION)).toBeLessThan(4);
+        });
+    }
+
+    it("is followed by one more after an undo as well", async () => {
+        const host = hostOf(history(4));
+        indexMessagesAfterOrdinal(db, SESSION, host.messages, 0);
+        host.messages = [...host.messages.slice(0, 2), message("n-3", 3), message("n-4", 4)];
+        let broken = true;
+        const second = holdTimers(1000);
+        try {
+            scheduleClearAndReindex(
+                db,
+                SESSION,
+                {
+                    ...host,
+                    readPage: (...args: Parameters<typeof host.readPage>) =>
+                        broken && args[1] === 2 ? [] : host.readPage(...args),
+                },
+                "m-3",
+            );
+            await settled();
+            expect(indexedIds()).toEqual(["m-1", "m-2"]);
+            broken = false;
+            await second.fire();
+        } finally {
+            second.restore();
+        }
+        expect(indexedIds()).toEqual(["m-1", "m-2", "n-3", "n-4"]);
+    });
+
+    it("covers a message that arrives while the run after an undo is going", async () => {
+        const host = hostOf(history(4));
+        indexMessagesAfterOrdinal(db, SESSION, host.messages, 0);
+        host.messages = [...host.messages.slice(0, 2), message("n-3", 3)];
+        const source = {
+            ...host,
+            getRevision: () => host.messages.length,
+            readPage: (...args: Parameters<typeof host.readPage>) => {
+                const page = host.readPage(...args);
+                if (host.messages.length === 3) host.messages.push(message("n-4", 4));
+                return page;
+            },
+        };
+        scheduleClearAndReindex(db, SESSION, source, "m-3");
+        await settled();
+        expect(indexedIds()).toEqual(["m-1", "m-2", "n-3", "n-4"]);
+    });
+});
+
+it("a finished message that the host cannot place yet is left to a run", async () => {
+    const host = hostOf(history(2));
+    scheduleReconciliation(db, SESSION, host);
+    await settled();
+    host.messages = history(4);
+    // A Pi branch whose positions cannot be placed gives no message at that moment.
+    scheduleIncrementalIndex(db, SESSION, "m-4", () => null);
+    await settled();
+    expect(indexedIds()).toEqual(["m-1", "m-2", "m-3", "m-4"]);
+});

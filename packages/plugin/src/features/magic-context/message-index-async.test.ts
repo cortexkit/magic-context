@@ -269,7 +269,8 @@ describe("message-index-async", () => {
     it("reconciles a same-ID replacement after its transaction fails", async () => {
         const original = message("m-retry-edit", 1, "stale before retry", 1);
         const edited = message("m-retry-edit", 1, "fresh after retry", 2);
-        scheduleReconciliation(db, "ses-retry-edit", () => [original]);
+        let present = original;
+        scheduleReconciliation(db, "ses-retry-edit", () => [present]);
         await waitUntil(() => isSessionReconciled("ses-retry-edit"));
 
         const originalExec = db.exec.bind(db);
@@ -282,17 +283,12 @@ describe("message-index-async", () => {
             return originalExec(sql);
         }) as typeof db.exec;
 
+        present = edited;
         scheduleIncrementalIndex(db, "ses-retry-edit", edited.id, edited);
-        // The failed commit records a dirty floor asynchronously; wait for that
-        // transition instead of a fixed delay, which loses under CI load.
-        await waitUntil(() => getDirtyIndexFloor(db, "ses-retry-edit") === 1);
-        expect(getDirtyIndexFloor(db, "ses-retry-edit")).toBe(1);
-        expect(searchMessageIds(db, "ses-retry-edit", "stale")).toEqual(["m-retry-edit"]);
-        expect(searchMessageIds(db, "ses-retry-edit", "fresh")).toEqual([]);
-
+        await waitUntil(() => !failCommit);
+        // The failed write asks for a reconciliation itself. No other event follows.
+        await waitUntil(queueIsEmpty);
         (db as unknown as { exec: typeof db.exec }).exec = originalExec;
-        scheduleReconciliation(db, "ses-retry-edit", () => [edited]);
-        await waitUntil(() => getDirtyIndexFloor(db, "ses-retry-edit") === null);
 
         expect(getDirtyIndexFloor(db, "ses-retry-edit")).toBeNull();
         expect(searchMessageIds(db, "ses-retry-edit", "stale")).toEqual([]);
@@ -384,32 +380,32 @@ describe("message-index-async", () => {
             message("m-1", 1, "first"),
             message("m-2", 2, "recovered after marker failure"),
         ];
-        scheduleReconciliation(db, "ses-marker-failure", () => [history[0]!]);
+        let stored = 1;
+        scheduleReconciliation(db, "ses-marker-failure", () => history.slice(0, stored));
         await waitUntil(() => isSessionReconciled("ses-marker-failure"));
         expect(isSessionReconciled("ses-marker-failure")).toBe(true);
 
         const originalPrepare = db.prepare.bind(db);
+        let failures = 0;
         (db as unknown as { prepare: typeof db.prepare }).prepare = ((sql: string) => {
             if (
                 sql.includes("dirty_floor_ordinal") &&
                 sql.includes("CASE WHEN message_history_index.dirty_floor_ordinal")
             ) {
+                failures++;
                 throw new Error("synthetic dirty marker failure");
             }
             return originalPrepare(sql);
         }) as typeof db.prepare;
 
+        stored = 2;
         scheduleIncrementalIndex(db, "ses-marker-failure", "m-2", () => history[1] ?? null);
-        // The failed marker write must clear the reconciled latch; poll for that
-        // transition instead of assuming the async write lands inside a fixed sleep.
-        await waitUntil(() => !isSessionReconciled("ses-marker-failure"));
-        expect(isSessionReconciled("ses-marker-failure")).toBe(false);
-        expect(countMessageRows(db, "ses-marker-failure", "m-2")).toBe(0);
-
-        (db as unknown as { prepare: typeof db.prepare }).prepare = originalPrepare;
-        scheduleReconciliation(db, "ses-marker-failure", () => history);
+        await waitUntil(() => failures > 0);
+        // The failed write asks for a run. If the session still counted as reconciled, that
+        // run would do nothing.
         await waitUntil(() => countMessageRows(db, "ses-marker-failure", "m-2") === 1);
         expect(countMessageRows(db, "ses-marker-failure", "m-2")).toBe(1);
+        (db as unknown as { prepare: typeof db.prepare }).prepare = originalPrepare;
     });
 
     it("does not advance past out-of-order live events", async () => {
@@ -748,11 +744,12 @@ describe("message-index-async", () => {
 });
 
 /**
- * A stand-in for the off-thread writer whose first retirement waits for the test.
+ * A stand-in for the off-thread writer, with one retirement that waits for the test.
+ * An undo retires the writer once after it removed its rows, and the run after it again.
  * Retirement runs after a run has published its result, which is the window the
  * tests below use to deliver a transform's request.
  */
-function heldRetireWorker() {
+function heldRetireWorker(heldRetirement = 1) {
     let enter!: () => void;
     let release!: () => void;
     const retiring = new Promise<void>((resolve) => {
@@ -773,7 +770,7 @@ function heldRetireWorker() {
         // No worker thread: the undo removal runs its steps on this thread instead.
         removeUndone: async () => ({ kind: "unavailable" as const }),
         async retire() {
-            if (++retires !== 1) return;
+            if (++retires !== heldRetirement) return;
             enter();
             await held;
         },
@@ -830,7 +827,7 @@ describe("message-index-async requests dropped while a run is in flight", () => 
     it("indexes a message a transform requests while a revert rebuild retires its writer", async () => {
         const session = "rebuild-retire";
         const messages = [stored("kept-1", 1, "kept one"), stored("kept-2", 2, "kept two")];
-        const held = heldRetireWorker();
+        const held = heldRetireWorker(2);
         const source = storeSource(messages, held.worker);
         scheduleClearAndReindex(db, session, source);
         await held.retiring;
@@ -842,7 +839,8 @@ describe("message-index-async requests dropped while a run is in flight", () => 
         expect(getLastIndexedOrdinal(db, session)).toBe(3);
         expect(searchMessageIds(db, session, "replacement")).toEqual(["replacement"]);
         await settleTurns();
-        expect(held.worker.runs).toBe(2);
+        // The removal, the run after it, and the replay.
+        expect(held.worker.runs).toBe(3);
         expect(queueIsEmpty()).toBe(true);
     });
 
@@ -869,7 +867,7 @@ describe("message-index-async requests dropped while a run is in flight", () => 
     it("replays a dropped request once and then settles when nothing is new", async () => {
         const session = "quiet-replay";
         const messages = [stored("only", 1, "only bytes")];
-        const held = heldRetireWorker();
+        const held = heldRetireWorker(2);
         const source = storeSource(messages, held.worker);
         scheduleClearAndReindex(db, session, source);
         await held.retiring;
@@ -878,7 +876,8 @@ describe("message-index-async requests dropped while a run is in flight", () => 
         held.release();
         await waitUntil(queueIsEmpty);
         await settleTurns();
-        expect(held.worker.runs).toBe(2);
+        // The removal, the run after it, and the replay.
+        expect(held.worker.runs).toBe(3);
         expect(queueIsEmpty()).toBe(true);
         expect(getLastIndexedOrdinal(db, session)).toBe(1);
     });
@@ -906,7 +905,7 @@ describe("message-index-async requests dropped while a run is in flight", () => 
     it("schedules no work for a dropped request after the worker is disposed", async () => {
         const session = "disposed-replay";
         const messages = [stored("only", 1, "only bytes")];
-        const held = heldRetireWorker();
+        const held = heldRetireWorker(2);
         const source = storeSource(messages, held.worker);
         scheduleClearAndReindex(db, session, source);
         await held.retiring;
@@ -916,7 +915,8 @@ describe("message-index-async requests dropped while a run is in flight", () => 
         held.release();
         await waitUntil(queueIsEmpty);
         await settleTurns();
-        expect(held.worker.runs).toBe(1);
+        // The removal and the run after it.
+        expect(held.worker.runs).toBe(2);
         expect(getMessageIndexQueueHeapStats()).toMatchObject({
             queueLength: 0,
             activeSessionLocks: 0,

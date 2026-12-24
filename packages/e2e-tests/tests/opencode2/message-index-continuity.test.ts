@@ -4,6 +4,7 @@ import { OpenCode } from "@opencode/client";
 import { getLastIndexedOrdinal } from "../../../plugin/src/features/magic-context/message-index";
 import { searchMessageHistory } from "../../../plugin/src/features/magic-context/search";
 import { getTagsBySession } from "../../../plugin/src/features/magic-context/storage-tags";
+import { BOOT_QUIET_MS } from "../../../plugin/src/plugin/boot-quiet";
 import { Database } from "../../../plugin/src/shared/sqlite";
 import { contentTagOwnerMessageId } from "../../../plugin/src/shared/tag-owner-id";
 import { renderSearchArchive } from "../../../plugin/src/tools/ctx-expand/search-archive";
@@ -20,6 +21,7 @@ import {
 } from "../../src/opencode2-runner/spawn";
 
 test("OpenCode 2 real host advances the raw index after a new post-rebase message", async () => {
+	const startedAt = Date.now();
 	const host = await spawnOpencode2();
 	const storage = host.env.MAGIC_CONTEXT_STORAGE_DIR;
 	const dataHome = host.env.XDG_DATA_HOME;
@@ -54,11 +56,13 @@ test("OpenCode 2 real host advances the raw index after a new post-rebase messag
 			)
 			.get(session.id) as { coordinate_generation: string };
 		expect(generation.coordinate_generation).toBe("v2");
-		// Production defers indexing through the fixed two-minute boot quiet period.
-		const bootDeadline = Date.now() + 150000;
+		// The whole test runs inside the two-minute quiet period after a start, in which
+		// background index runs wait. Live writes do not: an answer takes its question
+		// along. An undo does not wait either, or nothing after it could be indexed.
+		const indexDeadline = Date.now() + 15000;
 		while (
 			getLastIndexedOrdinal(db, session.id) === 0 &&
-			Date.now() < bootDeadline
+			Date.now() < indexDeadline
 		)
 			await Bun.sleep(100);
 		const before = getLastIndexedOrdinal(db, session.id);
@@ -189,6 +193,8 @@ test("OpenCode 2 real host advances the raw index after a new post-rebase messag
 			rawCount(),
 		);
 		expect(searchFor("revertedneedle772")).toEqual([]);
+		// Later, a background run could have indexed the message instead.
+		expect(Date.now() - startedAt).toBeLessThan(BOOT_QUIET_MS); // timing-ok: the test needs a real host, and outside its quiet period it would prove nothing
 		expect(host.pluginLog()).not.toContain("reconciliation stalled");
 		inspectOpenFiles(pid, host.root, host.env);
 		console.log(

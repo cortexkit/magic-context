@@ -541,9 +541,11 @@ describe("undone text", () => {
             expect(found(db, "needle29")).toEqual([]);
             while (!isMessageIndexSearchable(SESSION))
                 await new Promise<void>((resolve) => setImmediate(resolve));
-            // Recording did not wait for boot quiet, and hides the text everywhere.
+            // Recording and removing did not wait for boot quiet. Only the run does.
+            while (getMessageIndexQueueHeapStats().activeSessionLocks > 0)
+                await new Promise<void>((resolve) => setImmediate(resolve));
             expect(quiet.queued).toHaveLength(1);
-            expect(count("message_history_source")).toBe(30);
+            expect(count("message_history_source")).toBe(20);
             expect(found(other, "needle29")).toEqual([]);
             expect(found(other, "needle19")).toEqual(["m-19"]);
         } finally {
@@ -690,7 +692,8 @@ describe("an interrupted undo", () => {
             } finally {
                 other.exec("ROLLBACK");
             }
-            expect(second.held).toHaveLength(1);
+            // One attempt right after the event, and one in the run that follows an undo.
+            expect(second.held).toHaveLength(2);
             for (const fire of second.held.splice(0)) fire();
             await settled();
         } finally {

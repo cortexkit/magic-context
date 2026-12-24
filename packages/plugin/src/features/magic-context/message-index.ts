@@ -808,9 +808,11 @@ function indexSingleMessageInTransaction(
     }
 
     const dirtyFloor = getDirtyIndexFloor(db, sessionId);
+    // A floor in front of the end stands for an old text there, not for a missing message.
+    // It stays, and the run that repairs it does not hold this message up.
     const isBehindEnd =
         message.ordinal === currentWatermark + 1 &&
-        (dirtyFloor === null || dirtyFloor === message.ordinal);
+        (dirtyFloor === null || dirtyFloor <= message.ordinal);
     const isAppend =
         currentWatermark === 0 ||
         (previousId !== undefined && indexedIdAt(db, sessionId, currentWatermark) === previousId);

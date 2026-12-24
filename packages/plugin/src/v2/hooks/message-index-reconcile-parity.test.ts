@@ -89,6 +89,9 @@ test("worker reconciliation matches the existing index after catch-up, edits and
             } else scheduleReconciliation(db, session, reader);
             await drain(queued);
             expect(isMessageIndexSearchable(session)).toBe(true);
+            // The rowid map is not filled here, so a repair has to wait and its run is
+            // repeated after a second. That run would count for the next session.
+            clearSessionTracking(session);
         }
         if (clear) clears++;
         expect(rows(target, session)).toEqual(rows(control, session));
@@ -200,6 +203,7 @@ test("worker reconciliation matches the existing index after catch-up, edits and
         clearSessionTracking(over);
         scheduleReconciliation(target, over, bounded);
         await drain(queued);
+        clearSessionTracking(over);
         expect(rows(target, over)).toEqual(rows(control, over));
         const rawFallbacks = worker.stats().fallbacks - before;
         expect(rawFallbacks).toBe(1);

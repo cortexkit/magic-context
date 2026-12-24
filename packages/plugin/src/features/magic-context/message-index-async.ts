@@ -194,6 +194,10 @@ class MagicContextMessageIndexHeapHolder {
      * settle replays the request once with the source it carried.
      */
     readonly reconciliationRerunRequests = new Map<string, MessageReconciliationSource>();
+    /** Sessions whose last run ended before the host's end, so that one more run follows. */
+    readonly repeatedRuns = new Set<string>();
+    /** The timer of the next run per session, when the last one ended without its work done. */
+    readonly runTimers = new Map<string, ReturnType<typeof setTimeout>>();
     readonly clearAndReindexScheduledSessions = new Map<string, PendingUndo>();
     /**
      * Sessions whose last indexed message was read again. It can have been indexed half
@@ -252,6 +256,7 @@ interface RevisionedSource {
 }
 
 const PREPARE_RETRY_MS = 60_000;
+const BUSY_RETRY_MS = 1000;
 
 async function sourceReady(source: unknown, sessionId: string): Promise<boolean> {
     const prepare = (source as PreparedSource | null)?.prepare;
@@ -670,28 +675,37 @@ async function readEndAgain(
         await indexSingleMessageOffThread(db, sessionId, current);
 }
 
+/**
+ * How a run ended. "early" is before the end that the host had when the run began, for
+ * example because the host changed under it. A run that an undo or the end of the
+ * session stopped is "done": nothing of it is left to do.
+ */
+type RunOutcome = "done" | "early" | "unready" | "busy";
+
 async function reconcileSessionIndex(
     db: Database,
     sessionId: string,
     readMessages: MessageReconciliationSource,
-    epoch = getMessageIndexEpoch(sessionId),
-): Promise<boolean> {
+    epoch: number,
+): Promise<RunOutcome> {
     const worker =
         typeof readMessages === "function" ? undefined : readMessages.reconciliationWorker;
     const hostPath = typeof readMessages === "function" ? undefined : readMessages.storePath;
-    if (worker?.disposed) return true;
+    if (worker?.disposed) return "done";
     // Wait for the warm-up outside the session lock, so live indexing of this
     // session is not held behind it.
     if (!(await sourceReady(readMessages, sessionId))) {
         logReconciliationStall(sessionId, "raw message reader is not ready");
-        return false;
+        return "unready";
     }
     let complete = false;
+    let outcome: RunOutcome = "done";
     await runWithSessionLock(sessionId, async () => {
         const current = () => getMessageIndexEpoch(sessionId) === epoch && !worker?.disposed;
         if (!current()) return;
         if (!readMessages.getRevision && heapHolder.reconciledSessions.has(sessionId)) return;
 
+        outcome = "early";
         worker?.begin();
         let fallbackSnapshot: RawMessage[] | null = null;
         try {
@@ -940,6 +954,7 @@ async function reconcileSessionIndex(
 
             if (!current()) return;
             if (isMessageIndexReconciledThrough(db, sessionId, finalWatermark)) {
+                outcome = "done";
                 heapHolder.reconciledSessions.add(sessionId);
                 // A shorter history can be another store's, which proves nothing here.
                 complete =
@@ -974,7 +989,79 @@ async function reconcileSessionIndex(
     });
     if (complete && getMessageIndexEpoch(sessionId) === epoch)
         startSweep(db, sessionId, readMessages, epoch);
-    return true;
+    return outcome;
+}
+
+function clearRunTimer(sessionId: string): void {
+    clearTimeout(heapHolder.runTimers.get(sessionId));
+    heapHolder.runTimers.delete(sessionId);
+}
+
+/**
+ * Run a reconciliation and decide what follows. Every run ends here, so no request can
+ * get lost: a run that did not reach the host's end is followed by exactly one more.
+ * When that one ends early as well, the session rests until the next touch.
+ */
+async function runReconciliation(
+    db: Database,
+    sessionId: string,
+    source: MessageReconciliationSource,
+    epoch: number,
+    settleFirst?: () => Promise<boolean>,
+): Promise<void> {
+    const isObsolete = () => getMessageIndexEpoch(sessionId) !== epoch;
+    if (isObsolete()) return;
+    clearRunTimer(sessionId);
+    const before = heapHolder.reconciledSnapshots.get(sessionId);
+    let outcome: RunOutcome;
+    try {
+        const settled = !settleFirst || (await settleFirst());
+        if (isObsolete()) return;
+        outcome = settled ? await reconcileSessionIndex(db, sessionId, source, epoch) : "unready";
+        const snapshot = heapHolder.reconciledSnapshots.get(sessionId);
+        // Messages that arrived during the run need another one, as if it had just begun.
+        if (
+            outcome === "done" &&
+            snapshot !== undefined &&
+            snapshot !== before &&
+            !isObsolete() &&
+            source.getRevision !== undefined &&
+            source.getRevision(sessionId) !== snapshot.revision
+        )
+            heapHolder.reconciliationRerunRequests.set(sessionId, source);
+    } catch (error) {
+        if (isObsolete()) return;
+        if (settleFirst) logIndexingError(sessionId, "clear and reindex", error);
+        else
+            logReconciliationStall(
+                sessionId,
+                error instanceof Error ? error.message : String(error),
+            );
+        outcome = isDatabaseLockedError(error) ? "busy" : "early";
+    }
+    if (isObsolete()) return;
+    heapHolder.reconciliationScheduledSessions.delete(sessionId);
+    const isRepeated = heapHolder.repeatedRuns.delete(sessionId);
+    if (outcome === "done" || outcome === "early") {
+        const follows = heapHolder.reconciliationRerunRequests.has(sessionId);
+        if (outcome === "early" && !isRepeated) heapHolder.repeatedRuns.add(sessionId);
+        replayDroppedReconciliation(db, sessionId);
+        if (follows || outcome === "done" || isRepeated) return;
+    } else heapHolder.reconciliationRerunRequests.delete(sessionId);
+    // The timer reads the store afresh, which covers any request dropped during this run.
+    const timer = inRootAsyncContext(() =>
+        setTimeout(
+            () => {
+                heapHolder.runTimers.delete(sessionId);
+                const newest = heapHolder.sources.get(sessionId) ?? source;
+                scheduleReconciliation(db, sessionId, newest);
+            },
+            outcome === "unready" ? PREPARE_RETRY_MS : BUSY_RETRY_MS,
+        ),
+    );
+    timer.unref?.();
+    clearRunTimer(sessionId);
+    heapHolder.runTimers.set(sessionId, timer);
 }
 
 export function scheduleReconciliation(
@@ -1001,65 +1088,9 @@ export function scheduleReconciliation(
     }
     heapHolder.reconciliationScheduledSessions.add(sessionId);
 
-    scheduleAfterBootQuiet(() => {
-        defer(() => {
-            let appendedDuringReconciliation = false;
-            let retryScheduled = false;
-            const previousSnapshot = heapHolder.reconciledSnapshots.get(sessionId);
-            if (getMessageIndexEpoch(sessionId) !== epoch) return;
-            void reconcileSessionIndex(db, sessionId, readMessages, epoch)
-                .then((ran) => {
-                    if (getMessageIndexEpoch(sessionId) !== epoch) return;
-                    if (ran) {
-                        const snapshot = heapHolder.reconciledSnapshots.get(sessionId);
-                        // A failed catch-up keeps the old snapshot. Wait for another
-                        // touch after a gap rather than repeatedly retrying that snapshot.
-                        appendedDuringReconciliation =
-                            snapshot !== undefined &&
-                            snapshot !== previousSnapshot &&
-                            readMessages.getRevision !== undefined &&
-                            readMessages.getRevision(sessionId) !== snapshot.revision;
-                        return;
-                    }
-                    // The source could not be prepared: try again later.
-                    retryScheduled = true;
-                    inRootAsyncContext(() =>
-                        setTimeout(() => {
-                            if (getMessageIndexEpoch(sessionId) !== epoch) return;
-                            heapHolder.reconciliationScheduledSessions.delete(sessionId);
-                            scheduleReconciliation(db, sessionId, readMessages);
-                        }, PREPARE_RETRY_MS),
-                    ).unref?.();
-                })
-                .catch((error) => {
-                    if (getMessageIndexEpoch(sessionId) !== epoch) return;
-                    logReconciliationStall(
-                        sessionId,
-                        error instanceof Error ? error.message : String(error),
-                    );
-                    if (isDatabaseLockedError(error)) {
-                        retryScheduled = true;
-                        inRootAsyncContext(() =>
-                            setTimeout(() => {
-                                if (getMessageIndexEpoch(sessionId) === epoch)
-                                    scheduleReconciliation(db, sessionId, readMessages);
-                            }, 1000),
-                        ).unref();
-                    }
-                })
-                .finally(() => {
-                    if (getMessageIndexEpoch(sessionId) !== epoch) return;
-                    heapHolder.reconciliationScheduledSessions.delete(sessionId);
-                    // A pending retry timer reads the store afresh, which covers any
-                    // request dropped during this run.
-                    if (retryScheduled) heapHolder.reconciliationRerunRequests.delete(sessionId);
-                    else if (appendedDuringReconciliation) {
-                        heapHolder.reconciliationRerunRequests.delete(sessionId);
-                        scheduleReconciliation(db, sessionId, readMessages);
-                    } else replayDroppedReconciliation(db, sessionId);
-                });
-        });
-    });
+    scheduleAfterBootQuiet(() =>
+        defer(() => void runReconciliation(db, sessionId, readMessages, epoch)),
+    );
 }
 
 /**
@@ -1120,7 +1151,11 @@ export function scheduleIncrementalIndex(
                     typeof messageSource === "function"
                         ? messageSource(sessionId, messageId)
                         : messageSource;
-                if (!message) return;
+                if (!message) {
+                    // The host removed it, or cannot place it now. Only a run can tell.
+                    requestReconciliation(db, sessionId);
+                    return;
+                }
 
                 const revision = getMessageIndexSourceIdentity(message);
                 if (heapHolder.completedIncrementalKeys.get(schedulingKey) === revision) return;
@@ -1157,9 +1192,16 @@ export function scheduleIncrementalIndex(
                 heapHolder.completedIncrementalKeys.set(schedulingKey, revision);
             };
             void sourceReady(messageSource, sessionId)
-                .then((ready) => {
+                .then(async (ready) => {
                     if ((sessionEpochs.get(sessionId) ?? 0) !== epoch) return;
-                    if (ready) return runWithSessionLock(sessionId, indexMessage);
+                    if (ready)
+                        return settleUndo(
+                            db,
+                            sessionId,
+                            heapHolder.sources.get(sessionId),
+                            epoch,
+                            indexMessage,
+                        );
                     // Try again after PREPARE_RETRY_MS. A later reconciliation of the
                     // session also indexes this message, in a later process as well.
                     rememberUnwrittenMessage(sessionId, messageId, write.source);
@@ -1186,7 +1228,8 @@ export function scheduleIncrementalIndex(
                         setTimeout(() => {
                             if (getMessageIndexEpoch(sessionId) === epoch)
                                 scheduleIncrementalIndex(db, sessionId, messageId, write.source);
-                        }, 1000).unref();
+                        }, BUSY_RETRY_MS).unref();
+                    else requestReconciliation(db, sessionId);
                 })
                 .finally(() => {
                     if ((sessionEpochs.get(sessionId) ?? 0) !== epoch) return;
@@ -1257,28 +1300,49 @@ export async function indexSingleMessageOffThread(
     return result.inserted;
 }
 
-/** Record a known undo, or find out first what it kept. False while the host cannot tell. */
-async function recordUndo(
+/**
+ * Bring an undo to its end: record it in the store when that is still to be done, and
+ * delete the rows it left. Both hold the session lock, so a live write of the session
+ * waits behind them and then finds the kept part; `write` runs under the same lock. An
+ * undo that another process recorded and did not finish is finished here as well.
+ * False while the host cannot tell what the undo kept.
+ */
+async function settleUndo(
     db: Database,
     sessionId: string,
-    source: MessageReconciliationSource,
+    source: MessageReconciliationSource | undefined,
     epoch: number,
+    write?: () => Promise<void>,
 ): Promise<boolean> {
     const ready = !unrecordedUndos.get(sessionId)?.ask || (await sourceReady(source, sessionId));
-    await runWithSessionLock(sessionId, () => {
+    const worker = typeof source === "function" ? undefined : source?.reconciliationWorker;
+    const current = () => getMessageIndexEpoch(sessionId) === epoch && !worker?.disposed;
+    await runWithSessionLock(sessionId, async () => {
+        if (getMessageIndexEpoch(sessionId) !== epoch) return;
         const undo = unrecordedUndos.get(sessionId);
-        if (getMessageIndexEpoch(sessionId) !== epoch || !undo) return;
-        if (undo.ask) {
-            const kept = findKeptByHost(db, sessionId, source, ready);
-            if (kept === undefined) return;
-            undo.kept = Math.min(undo.kept ?? kept, kept);
-            undo.ask = false;
-            // Another branch can begin inside the last common message.
-            heapHolder.endReadSessions.delete(sessionId);
+        if (undo?.ask) {
+            const kept = source && findKeptByHost(db, sessionId, source, ready);
+            if (kept !== undefined) {
+                undo.kept = Math.min(undo.kept ?? kept, kept);
+                undo.ask = false;
+                // Another branch can begin inside the last common message.
+                heapHolder.endReadSessions.delete(sessionId);
+            }
         }
-        const { kept = 0 } = undo;
-        withSqliteBackgroundWriter(() => markMessagesUndone(db, sessionId, kept));
-        unrecordedUndos.delete(sessionId);
+        if (undo && !undo.ask) {
+            const { kept = 0 } = undo;
+            withSqliteBackgroundWriter(() => markMessagesUndone(db, sessionId, kept));
+            unrecordedUndos.delete(sessionId);
+        }
+        if (getUndoneIndexBoundary(db, sessionId) !== null) {
+            worker?.begin();
+            try {
+                await removeUndoneIndexRows(db, sessionId, worker, current);
+            } finally {
+                await worker?.retire();
+            }
+        }
+        if (getMessageIndexEpoch(sessionId) === epoch) await write?.();
     });
     return !unrecordedUndos.has(sessionId);
 }
@@ -1313,7 +1377,12 @@ export function scheduleClearAndReindex(
     startUndo(db, sessionId, readMessages);
 }
 
-/** Stop the work on the old history, record the undo, and go on behind the kept part. */
+/**
+ * Stop the work on the old history, record the undo, and go on behind the kept part.
+ * Recording it and deleting its rows does not wait for boot quiet, as live writes do not
+ * either: until then other processes can find the undone text, and no message that
+ * follows the undo can be indexed. Only the reconciliation waits.
+ */
 function startUndo(
     db: Database,
     sessionId: string,
@@ -1341,19 +1410,21 @@ function startUndo(
     const existing = heapHolder.clearAndReindexScheduledSessions.get(sessionId);
     const pending: PendingUndo = existing ?? { source: readMessages };
     pending.source = readMessages;
-    if (unrecordedUndos.has(sessionId)) {
-        // Recording takes a few small reads and one small write. It does not wait for
-        // boot quiet: until it is done, other processes can still find the undone text.
-        defer(() => {
+    heapHolder.repeatedRuns.delete(sessionId);
+    clearRunTimer(sessionId);
+    if (!existing) heapHolder.clearAndReindexScheduledSessions.set(sessionId, pending);
+    const settle = () => {
+        const isWaiting = heapHolder.clearAndReindexScheduledSessions.get(sessionId) === pending;
+        if (getMessageIndexEpoch(sessionId) !== epoch || !isWaiting) return;
+        void settleUndo(db, sessionId, pending.source, epoch).catch((error) => {
             if (getMessageIndexEpoch(sessionId) !== epoch) return;
-            void recordUndo(db, sessionId, pending.source, epoch).catch((error) => {
-                if (getMessageIndexEpoch(sessionId) === epoch)
-                    logIndexingError(sessionId, "undo record", error);
-            });
+            logIndexingError(sessionId, "undo record", error);
+            if (isDatabaseLockedError(error))
+                inRootAsyncContext(() => setTimeout(settle, BUSY_RETRY_MS)).unref?.();
         });
-    }
+    };
+    defer(settle);
     if (existing) return;
-    heapHolder.clearAndReindexScheduledSessions.set(sessionId, pending);
 
     scheduleAfterBootQuiet(() => {
         defer(() => {
@@ -1361,36 +1432,11 @@ function startUndo(
             // Coalesce removals only until the work starts. A later removal bumps the
             // epoch, which stops this run, and schedules its own.
             heapHolder.clearAndReindexScheduledSessions.delete(sessionId);
+            const { source } = pending;
             const startEpoch = getMessageIndexEpoch(sessionId);
-            const current = () => getMessageIndexEpoch(sessionId) === startEpoch;
-            let retryDelay: number | undefined;
-            void (async () => {
-                const recorded = await recordUndo(db, sessionId, pending.source, startEpoch);
-                if (!current()) return;
-                if (
-                    !recorded ||
-                    !(await reconcileSessionIndex(db, sessionId, pending.source, startEpoch))
-                )
-                    retryDelay = PREPARE_RETRY_MS;
-            })()
-                .catch((error) => {
-                    if (!current()) return;
-                    logIndexingError(sessionId, "clear and reindex", error);
-                    if (isDatabaseLockedError(error)) retryDelay = 1000;
-                })
-                .finally(() => {
-                    if (!current()) return;
-                    heapHolder.reconciliationScheduledSessions.delete(sessionId);
-                    // The rebuild publishes its snapshot before it retires the writer,
-                    // and a transform in between finds this schedule still held.
-                    replayDroppedReconciliation(db, sessionId);
-                    if (retryDelay === undefined) return;
-                    inRootAsyncContext(() =>
-                        setTimeout(() => {
-                            if (current()) scheduleReconciliation(db, sessionId, pending.source);
-                        }, retryDelay),
-                    ).unref?.();
-                });
+            void runReconciliation(db, sessionId, source, startEpoch, () =>
+                settleUndo(db, sessionId, source, startEpoch),
+            );
         });
     });
 }
@@ -1445,6 +1491,8 @@ export function clearSessionTracking(sessionId: string): void {
     heapHolder.stalledSessions.delete(sessionId);
     heapHolder.reconciliationScheduledSessions.delete(sessionId);
     heapHolder.reconciliationRerunRequests.delete(sessionId);
+    heapHolder.repeatedRuns.delete(sessionId);
+    clearRunTimer(sessionId);
     heapHolder.sessionLocks.delete(sessionId);
     heapHolder.activeReconcilerBuffers.delete(sessionId);
 }
@@ -1496,6 +1544,9 @@ export function __resetMessageIndexAsyncForTests(): void {
     heapHolder.stalledSessions.clear();
     heapHolder.reconciliationScheduledSessions.clear();
     heapHolder.reconciliationRerunRequests.clear();
+    heapHolder.repeatedRuns.clear();
+    for (const timer of heapHolder.runTimers.values()) clearTimeout(timer);
+    heapHolder.runTimers.clear();
     heapHolder.sessionLocks.clear();
     heapHolder.incrementalTimers.clear();
     heapHolder.pendingIncrementalKeys.clear();
