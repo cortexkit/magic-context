@@ -5600,6 +5600,7 @@ export function createRustModeTransform(
                 }
                 throw error;
             } finally {
+                abandonUnfinishedSystemDateMessages(deps.historyRefreshSessions, output);
                 // The pass is the loop's clock. A run can only be queued by a pass, so
                 // looking right after one is when there is most likely something to
                 // take. Never awaited: the fold the loop picks up takes minutes and the
@@ -5751,6 +5752,7 @@ import {
     rememberLkgDirtyRevision,
 } from "./lkg-recovery-prefix";
 import {
+    abandonUnfinishedSystemDateMessages,
     beginSystemDateRequest,
     bindSystemDateRequest,
     finishSystemDateRefresh,

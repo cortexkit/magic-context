@@ -5525,6 +5525,8 @@ export function createTransform(deps: TransformDeps) {
                 if (sessionId && !deps.compactionOff && error instanceof EmergencyFailClosedError)
                     recordUsageRefusal(deps.db, sessionId);
                 throw error;
+            } finally {
+                abandonUnfinishedSystemDateMessages(deps.historyRefreshSessions, output);
             }
         });
     return Object.assign(timedTransform, {
@@ -5607,6 +5609,7 @@ import { protectedToolTokenCount } from "../../features/magic-context/reclaim-pr
 import { resolveDecisionCalibration } from "./decision-calibration";
 import { noteServedModel } from "./served-check";
 import {
+    abandonUnfinishedSystemDateMessages,
     beginSystemDateRequest,
     bindSystemDateRequest,
     finishSystemDateRefresh,

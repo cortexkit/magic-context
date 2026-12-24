@@ -17,7 +17,12 @@ interface RequestState extends SystemDateRequest {
     ambiguous: boolean;
     waiting?: (permitted: boolean, signedThinkingKept: boolean | undefined) => void;
 }
-type Channel = Map<string, Map<SystemDateRequestIdentity, RequestState>>;
+interface SessionRequests {
+    paired: Map<SystemDateRequestIdentity, RequestState>;
+    drafts: WeakMap<object, RequestState>;
+    draftCount: number;
+}
+type Channel = Map<string, SessionRequests>;
 const channels = new WeakMap<Set<string>, Channel>();
 const outputUpdates = new WeakMap<string[], () => void>();
 const outputIdentities = new WeakMap<object, SystemDateRequestIdentity>();
@@ -86,10 +91,13 @@ export function beginSystemDateRequest(
     const channel = channels.get(history);
     if (!channel) return;
     let requests = channel.get(sessionId);
-    if (!requests) channel.set(sessionId, (requests = new Map()));
-    let request = identity === undefined ? undefined : requests.get(identity);
+    if (!requests) {
+        requests = { paired: new Map(), drafts: new WeakMap(), draftCount: 0 };
+        channel.set(sessionId, requests);
+    }
+    let request = identity === undefined ? undefined : lookup(requests, identity);
     if (identity === undefined) {
-        const candidates = [...requests.values()].filter(
+        const candidates = [...requests.paired.values()].filter(
             (candidate) =>
                 !candidate.explicit &&
                 !(candidate.systemSeen && candidate.messagesSeen) &&
@@ -109,7 +117,7 @@ export function beginSystemDateRequest(
         }
     }
     if (!request) {
-        const sameTurn = [...requests.values()].some(
+        const sameTurn = [...requests.paired.values()].some(
             (candidate) =>
                 !candidate.explicit &&
                 !(candidate.systemSeen && candidate.messagesSeen) &&
@@ -127,26 +135,40 @@ export function beginSystemDateRequest(
             signedThinkingKept: undefined,
             ambiguous: identity === undefined && (turnId === undefined || sameTurn),
         };
-        const blocked = [...requests.values()].filter(
+        const blocked = [...requests.paired.values()].filter(
             (candidate) =>
                 !candidate.explicit &&
                 candidate.ambiguous &&
                 !(candidate.systemSeen && candidate.messagesSeen) &&
                 candidate.turnId === turnId,
         ).length;
-        if (request.explicit || !request.ambiguous || blocked < 2)
-            requests.set(request.identity, request);
+        if (typeof identity === "object") {
+            requests.drafts.set(identity, request);
+            requests.draftCount++;
+        } else if (request.explicit || !request.ambiguous || blocked < 2) {
+            requests.paired.set(request.identity, request);
+        }
     }
     if (stage === "messages") request.messagesSeen = true;
     else request.systemSeen = true;
     return request;
+}
+function lookup(
+    requests: SessionRequests | undefined,
+    identity: SystemDateRequestIdentity,
+): RequestState | undefined {
+    if (typeof identity === "object") {
+        const draft = requests?.drafts.get(identity);
+        if (draft) return draft;
+    }
+    return requests?.paired.get(identity);
 }
 function state(
     history: Set<string>,
     request: SystemDateRequest | undefined,
 ): RequestState | undefined {
     if (!request) return;
-    const current = channels.get(history)?.get(request.sessionId)?.get(request.identity);
+    const current = lookup(channels.get(history)?.get(request.sessionId), request.identity);
     return current === request ? current : undefined;
 }
 export function systemDateRefreshPermission(
@@ -186,10 +208,7 @@ function retire(history: Set<string>, current: RequestState): void {
         current.waiting = undefined;
         apply?.(false, undefined);
     }
-    const channel = channels.get(history);
-    const requests = channel?.get(current.sessionId);
-    requests?.delete(current.identity);
-    if (requests?.size === 0) channel?.delete(current.sessionId);
+    endSystemDateRequest(history, current.sessionId, current.identity);
 }
 /**
  * Records the messages pass's decision. `permitted` lets a queued date refresh
@@ -223,4 +242,23 @@ export function finishSystemDateHook(
 }
 export function clearSystemDateRefresh(history: Set<string>, sessionId: string): void {
     channels.get(history)?.delete(sessionId);
+}
+
+export function endSystemDateRequest(
+    history: Set<string>,
+    sessionId: string,
+    identity: SystemDateRequestIdentity,
+): void {
+    const channel = channels.get(history);
+    const requests = channel?.get(sessionId);
+    if (!requests) return;
+    if (typeof identity === "object" && requests.drafts.delete(identity)) requests.draftCount--;
+    requests.paired.delete(identity);
+    if (requests.draftCount === 0 && requests.paired.size === 0) channel?.delete(sessionId);
+}
+
+export function abandonUnfinishedSystemDateMessages(history: Set<string>, output: object): void {
+    const request = state(history, outputRequests.get(output));
+    if (request && request.permitted === undefined)
+        endSystemDateRequest(history, request.sessionId, request.identity);
 }
