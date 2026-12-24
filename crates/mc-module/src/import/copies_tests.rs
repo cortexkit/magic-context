@@ -353,6 +353,17 @@ async fn two_operations_at_once_wait_for_one_preparation() {
     assert_eq!(copies.preparations(), 1);
 }
 
+#[tokio::test]
+async fn a_copy_of_one_store_never_serves_another_store() {
+    let (one, other) = (Old::new(), Old::new());
+    other.remember(0, "only in the other store");
+    let copies = Copies::default();
+    let first = one.module("module").project(&copies, "import", 0).await;
+    assert_eq!(first.unwrap().memories, 1);
+    let second = other.module("module").project(&copies, "import", 0).await;
+    assert_eq!(second.unwrap().memories, 2);
+}
+
 #[tokio::test(start_paused = true)]
 async fn another_import_sees_what_the_old_store_gained() {
     // A plugin that is still running keeps its writes in the WAL; one that
