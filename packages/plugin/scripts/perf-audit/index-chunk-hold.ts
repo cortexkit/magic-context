@@ -41,6 +41,8 @@ for (let start = 0; start < rows; start += 500) {
     if (start % 250_000 === 0) console.log(JSON.stringify({ builtRows: start, payloadBytes: payload.length }));
 }
 db.prepare("INSERT INTO message_history_index(session_id,last_indexed_ordinal,updated_at) VALUES (?,?,0)").run(session, rows);
+// A live write appends only behind a message that the index knows by its id.
+db.prepare("INSERT INTO message_history_source(session_id,message_id,message_ordinal,source_version,normalized_content_hash,role,harness,updated_at) VALUES (?,?,?,'null','','user','opencode',0)").run(session, `seed-${rows - 1}`, rows);
 db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
 const config = () => db.prepare("SELECT * FROM message_history_fts_config ORDER BY k").all();
 const initialConfig = JSON.stringify(config());
@@ -48,7 +50,7 @@ const holds: number[] = []; const commits: number[] = []; const foreground: numb
 const shared = new Int32Array(indexCoordinationInput().indexCoordination);
 for (let step = 1; step <= 512; step++) {
     let done = false;
-    const pending = indexSingleMessageOffThread(db, session, { id: `new-${step}`, ordinal: rows + step, role: "user", parts: [{ type: "text", text: `${payload.repeat(2)} step${step}` }] });
+    const pending = indexSingleMessageOffThread(db, session, { id: `new-${step}`, ordinal: rows + step, role: "user", parts: [{ type: "text", text: `${payload.repeat(2)} step${step}` }] }, { previousId: step === 1 ? `seed-${rows - 1}` : `new-${step - 1}`, between: [] });
     void pending.finally(() => { done = true; });
     while (!done && Atomics.load(shared, 1) === 0) await new Promise<void>(resolve => setImmediate(resolve));
     const began = performance.now();

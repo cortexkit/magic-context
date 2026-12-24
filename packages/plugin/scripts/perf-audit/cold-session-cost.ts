@@ -189,6 +189,8 @@ for (const session of sessions) {
         const start = performance.now();
         try { return execute(sql); } finally { if (/BEGIN IMMEDIATE|COMMIT/.test(sql)) (endTimings[sql] ??= []).push(performance.now() - start); }
     }) as typeof writer.exec;
+    // A live write appends only behind a message that the index knows by its id.
+    if (label !== "before") writer.prepare("INSERT INTO message_history_source(session_id,message_id,message_ordinal,source_version,normalized_content_hash,role,harness,updated_at) VALUES (?,?,?,'null','','user','opencode',0)").run(session, id(session, length), length);
     const segments = () => (writer.prepare("SELECT COUNT(DISTINCT segid) AS n FROM message_history_fts_idx").get() as { n: number }).n;
     const revision = () => writer.prepare("SELECT value FROM schema_migrations_meta WHERE key=?").get(`tag_identity_revision:${session}`);
     const segmentBefore = segments();
@@ -197,7 +199,7 @@ for (const session of sessions) {
     const commit = await measure(async () => {
         if (label === "before") return withSqliteBackgroundWriter(() => index.indexSingleMessage(writer, session, message));
         const worker = await load("features/magic-context/message-index-async.ts") as typeof import("../../src/features/magic-context/message-index-async");
-        return worker.indexSingleMessageOffThread(writer, session, message);
+        return worker.indexSingleMessageOffThread(writer, session, message, { previousId: id(session, length), between: [] });
     });
     const row = writer.prepare("SELECT content FROM message_history_fts WHERE rowid=(SELECT MAX(rowid) FROM message_history_fts)").get() as { content: string };
     if (row.content !== payload.trim()) throw new Error("indexed bytes differ");
@@ -208,7 +210,7 @@ for (const session of sessions) {
             const next = { ...message, id: `${session}-append-${step}`, ordinal: length + step };
             if (label === "before") return withSqliteBackgroundWriter(() => index.indexSingleMessage(writer, session, next));
             const worker = await load("features/magic-context/message-index-async.ts") as typeof import("../../src/features/magic-context/message-index-async");
-            return worker.indexSingleMessageOffThread(writer, session, next);
+            return worker.indexSingleMessageOffThread(writer, session, next, { previousId: step === 2 ? message.id : `${session}-append-${step - 1}`, between: [] });
         });
         if (timed.result !== true) throw new Error("incremental index did not extend the prefix");
         warmCommits.push(timed);
