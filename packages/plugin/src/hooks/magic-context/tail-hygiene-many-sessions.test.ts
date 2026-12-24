@@ -1,0 +1,99 @@
+/// <reference types="bun-types" />
+
+/**
+ * The replay snapshot lets a pass skip the comparison and the count of every
+ * tail part that did not change. One server serves more than eight sessions in
+ * turn, so a limit of eight snapshots removed each one before its next use.
+ */
+
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import type { TagEntry } from "../../features/magic-context/types";
+import type { MessageLike } from "./tag-messages";
+import { refreshTailHygieneBaseline, type TailHygieneBaseline } from "./tail-hygiene-walk";
+
+function session(name: string): { messages: MessageLike[]; tags: TagEntry[] } {
+    const messages: MessageLike[] = [
+        { info: { id: `${name}-user`, role: "user" }, parts: [{ type: "text", text: "go" }] },
+        {
+            info: { id: `${name}-assistant`, role: "assistant" },
+            parts: [
+                {
+                    type: "tool",
+                    callID: `${name}-call`,
+                    tool: "read",
+                    state: { status: "completed", input: { path: name }, output: `${name} line` },
+                },
+            ],
+        },
+        { info: { id: `${name}-next`, role: "user" }, parts: [{ type: "text", text: "next" }] },
+    ];
+    const tags: TagEntry[] = [
+        {
+            tagNumber: 1,
+            messageId: `${name}-call`,
+            type: "tool",
+            status: "active",
+            dropMode: "full",
+            toolName: "read",
+            inputByteSize: 0,
+            byteSize: 100,
+            reasoningByteSize: 0,
+            sessionId: name,
+            cavemanDepth: 0,
+            toolOwnerMessageId: `${name}-assistant`,
+        },
+    ];
+    return { messages, tags };
+}
+
+function pass(
+    current: { messages: MessageLike[]; tags: TagEntry[] },
+    previous: TailHygieneBaseline | undefined,
+    cacheBusting: boolean,
+): TailHygieneBaseline {
+    return refreshTailHygieneBaseline({
+        // A host hands over new objects with the same content on each request.
+        messages: JSON.parse(JSON.stringify(current.messages)) as MessageLike[],
+        tags: current.tags,
+        protectedTagNumbers: new Set(),
+        cacheBusting,
+        previous,
+    });
+}
+
+describe("tail hygiene snapshots of many sessions", () => {
+    const restores: Array<() => void> = [];
+    afterEach(() => {
+        for (const restore of restores.splice(0)) restore();
+    });
+
+    /** Passes that measured again: only those make a new snapshot and copy the tags. */
+    function measuredAgain(run: () => void): number {
+        const copies = spyOn(globalThis, "structuredClone");
+        restores.push(() => copies.mockRestore());
+        run();
+        return copies.mock.calls.length;
+    }
+
+    it("still has the snapshot of each of 30 sessions at its next request", () => {
+        const sessions = Array.from({ length: 30 }, (_, index) => session(`s${index}`));
+        const baselines = sessions.map((current) => pass(current, undefined, true));
+        expect(
+            measuredAgain(() => {
+                sessions.forEach((current, index) => {
+                    pass(current, baselines[index], false);
+                });
+            }),
+        ).toBe(0);
+    });
+
+    it("does not lose a session's snapshot to old snapshots of another session", () => {
+        const quiet = session("quiet");
+        const quietBaseline = pass(quiet, undefined, true);
+        const busy = session("busy");
+        let baseline = pass(busy, undefined, true);
+        // More new baselines than the store has places.
+        for (let turn = 0; turn < 150; turn += 1) baseline = pass(busy, baseline, true);
+        expect(measuredAgain(() => pass(quiet, quietBaseline, false))).toBe(0);
+    });
+});
