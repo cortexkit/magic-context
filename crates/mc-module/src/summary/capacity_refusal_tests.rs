@@ -13,7 +13,7 @@ const CAPTURE_CALLER_NEXT_MS: i64 = 1_796_240_574_113;
 
 fn reply<T: DeserializeOwned>(name: &str) -> T {
     let path = format!(
-        "{}/testdata/capacity-refusal-1125b/{name}",
+        "{}/testdata/capacity-refusal-1201/{name}",
         env!("CARGO_MANIFEST_DIR"),
     );
     read_reply(&std::fs::read(&path).expect(&path)).expect(&path)
@@ -101,7 +101,7 @@ fn assert_absolute_floor(refusal: &AccountWait, hint_ms: i64) {
 #[tokio::test(start_paused = true)]
 async fn direct_admission_refusal_reselects_then_waits_one_minute() {
     let error = crate::transport::send_refusal_from_wire_for_test(include_bytes!(
-        "../../testdata/capacity-refusal-1125b/admission-direct.session.send.json"
+        "../../testdata/capacity-refusal-1201/admission-direct.session.send.json"
     ));
     assert_eq!(
         error.detail.as_ref().unwrap()["routing_detail"]["reason"],
@@ -122,7 +122,7 @@ async fn ordered_admission_pending_replays_the_same_send_until_named() {
     assert_eq!(pending.state, send_states::PENDING);
     assert_eq!(
         pending.submission_id.as_deref(),
-        Some("sub-run-sid-vsDCMgsVSiMIfw2VM4iAq")
+        Some("sub-run-sid-Example00000000000001")
     );
     assert!(pending.run_id.is_none());
     let client = Runner::ended(

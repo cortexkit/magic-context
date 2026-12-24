@@ -1,9 +1,9 @@
 # Broca capacity-refusal reader samples
 
 All seven response frame bodies and `SHA256SUMS` were copied byte for byte
-from `capacity-refusal-1125b/`, the shared Broca reader set that includes the
+from `capacity-refusal-1201/`, the shared Broca reader set that includes the
 new paused-continuation status. The SHA-256 of
-`SHA256SUMS` is `b49206d72712fec92ab7152f24ae566ef8ab8d45955ae45396ebc64fc52ad5ce`;
+`SHA256SUMS` is `30dc4de8090b1d0967da828afbf00bc10bb39117b48f27037cf98407eb1cdf35`;
 all seven entries were checked against it before and after copying.
 
 Broca captured these through a real `ck-subc` daemon in
