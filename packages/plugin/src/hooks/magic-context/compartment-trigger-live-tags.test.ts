@@ -96,23 +96,27 @@ test.skipIf(!canCountFileReads).each([
             check(db, messageOf("new"), 12_600);
         },
     ],
-])("compacted tags don't add page reads to %s", (_name, read) => {
-    const { dir, cleanup } = createTestTempDir("trigger-tags-reads-");
-    const measure = (compacted: number) => {
-        const path = join(dir, `${compacted}.db`);
-        const db = new Database(path);
-        fillStore(db, compacted);
-        db.close();
-        return countPageReads(path, read).reads;
-    };
-    try {
-        const few = measure(100);
-        const many = measure(50_000);
-        expect(many).toBeLessThan(few + 20);
-    } finally {
-        cleanup();
-    }
-}, 120_000);
+])(
+    "compacted tags don't add page reads to %s",
+    (_name, read) => {
+        const { dir, cleanup } = createTestTempDir("trigger-tags-reads-");
+        const measure = (compacted: number) => {
+            const path = join(dir, `${compacted}.db`);
+            const db = new Database(path);
+            fillStore(db, compacted);
+            db.close();
+            return countPageReads(path, read).reads;
+        };
+        try {
+            const few = measure(100);
+            const many = measure(50_000);
+            expect(many).toBeLessThan(few + 20);
+        } finally {
+            cleanup();
+        }
+    },
+    120_000,
+);
 
 test("the check counts active and dropped tags, with and without the live-tag indexes", () => {
     const db = new Database(":memory:");
