@@ -100,7 +100,8 @@ jobs:
         with:
           ref: ${{ needs.verify.outputs.revision }}
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@1.100.1
+      # `@master` because the action's version refs ignore `toolchain:`.
+      - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.100.1-${{ matrix.host }}
       - uses: actions/setup-python@v5
