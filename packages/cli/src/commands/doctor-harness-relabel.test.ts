@@ -22,7 +22,7 @@ function recordUnresolved(db: Database, sessionIds: string[]): void {
         OPENCODE2_RELABEL_STATE_KEY,
         JSON.stringify({
             reason: "store_not_found",
-            lookedFor: "/home/qoole/.local/share/opencode/opencode.db",
+            lookedFor: "/home/example/.local/share/opencode/opencode.db",
             sessionIds,
             recordedAt: 1_700_000_000_000,
         }),
@@ -63,7 +63,7 @@ describe("doctor: unverified OpenCode harness labels", () => {
             expect(warnings).toHaveLength(1);
             expect(warnings[0]).toContain("2 session(s)");
             expect(warnings[0]).toContain("store_not_found");
-            expect(warnings[0]).toContain("/home/qoole/.local/share/opencode/opencode.db");
+            expect(warnings[0]).toContain("/home/example/.local/share/opencode/opencode.db");
             expect(warnings[0]).toContain("OPENCODE_DB");
             expect(details).toEqual(["  ses-a", "  ses-b"]);
         } finally {

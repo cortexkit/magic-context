@@ -11,22 +11,22 @@
     },
     {
       "name": "component-logger-and-bound-session",
-      "event": { "at_ms": 1788604863130, "level": "warn", "logger": "magic-context.perf", "bound": [["harness", "opencode"], ["session", "opencode:ses_0758f6ce7ffeJ0A9sV8Qvema7d"]],
+      "event": { "at_ms": 1788604863130, "level": "warn", "logger": "magic-context.perf", "bound": [["harness", "opencode"], ["session", "opencode:ses_example0000000000000000002"]],
                  "message": "transform stage folded", "fields": [["ms", "412"], ["retry", "2"]] },
-      "line": "2026-09-05T10:41:03.130Z WARN  magic-context.perf: [harness=opencode session=opencode:ses_0758f6ce7ffeJ0A9sV8Qvema7d] transform stage folded ms=412 retry=2",
+      "line": "2026-09-05T10:41:03.130Z WARN  magic-context.perf: [harness=opencode session=opencode:ses_example0000000000000000002] transform stage folded ms=412 retry=2",
       "note": "what r1 expressed as tag=perf is now the logger's component; the session id is whole, never truncated"
     },
     {
       "name": "error-level-padding",
       "event": { "at_ms": 1788604864002, "level": "error", "logger": "insula.refresh", "bound": [],
-                 "message": "refresh failed", "fields": [["provider", "codex"], ["account", "ufuk3"], ["class", "auth_invalid"]] },
-      "line": "2026-09-05T10:41:04.002Z ERROR insula.refresh: refresh failed provider=codex account=ufuk3 class=auth_invalid"
+                 "message": "refresh failed", "fields": [["provider", "codex"], ["account", "user3"], ["class", "auth_invalid"]] },
+      "line": "2026-09-05T10:41:04.002Z ERROR insula.refresh: refresh failed provider=codex account=user3 class=auth_invalid"
     },
     {
       "name": "debug-padding-and-pi-session-shape",
-      "event": { "at_ms": 1788604865000, "level": "debug", "logger": "magic-context.historian", "bound": [["harness", "pi"], ["session", "pi:01a0b7fc-bba1-7f60-aa2b-27c2df4481ab"]],
+      "event": { "at_ms": 1788604865000, "level": "debug", "logger": "magic-context.historian", "bound": [["harness", "pi"], ["session", "pi:00000000-0000-7000-8000-000000000013"]],
                  "message": "child spawned", "fields": [["attempt", "first"], ["pid", "53523"]] },
-      "line": "2026-09-05T10:41:05.000Z DEBUG magic-context.historian: [harness=pi session=pi:01a0b7fc-bba1-7f60-aa2b-27c2df4481ab] child spawned attempt=first pid=53523",
+      "line": "2026-09-05T10:41:05.000Z DEBUG magic-context.historian: [harness=pi session=pi:00000000-0000-7000-8000-000000000013] child spawned attempt=first pid=53523",
       "note": "session shapes differ by issuer; the renderer carries whatever it is given"
     },
     {

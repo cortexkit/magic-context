@@ -302,8 +302,8 @@ describe("migrateOpenCodeSessionToPi", () => {
             now: new Date("2026-04-30T11:46:47.422Z"),
         });
 
-        expect(projectPathToPiDirSlug("/Users/ufukaltinok/Work/OSS/opencode-magic-context")).toBe(
-            "--Users-ufukaltinok-Work-OSS-opencode-magic-context--",
+        expect(projectPathToPiDirSlug("/Users/example/Work/OSS/opencode-magic-context")).toBe(
+            "--Users-example-Work-OSS-opencode-magic-context--",
         );
         expect(result.outputPath).toContain(projectPathToPiDirSlug(cwd));
         expect(result.sourceMessageCount).toBe(3);
