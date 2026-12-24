@@ -7,6 +7,7 @@ import {
     refreshTailHygieneBaseline,
     type TailHygieneBaseline,
 } from "./tail-hygiene-walk";
+import { textProofHash } from "./text-proof";
 
 const sessionId = "tail-snapshot-text";
 const long = "source line\n".repeat(340);
@@ -162,4 +163,78 @@ test("snapshot replay gives the same measurement as a fresh walk across seeded e
         previous = refreshTailHygieneBaseline({ ...input, previous });
         expectFresh(input, previous);
     }
+});
+
+test("a tool output beside a call whose result was dropped is still measured", () => {
+    // Dropping the result of `first` changes how its call counts, so the unchanged
+    // message is measured again, with the output of `second` in it.
+    const result = { type: "tool_result", tool_use_id: "first", content: long };
+    const input = {
+        ...fixture(),
+        messages: [
+            {
+                info: { id: "assistant", role: "assistant" },
+                parts: [
+                    { type: "tool_use", id: "first", input: { query: "short" } },
+                    { type: "tool", callID: "second", state: { input: {}, output: long } },
+                ],
+            },
+            { info: { id: "user", role: "user" }, parts: [result] },
+        ],
+    } as unknown as ReturnType<typeof fixture>;
+    const previous = refreshTailHygieneBaseline(input);
+    result.content = "[dropped]";
+    expectFresh(input, refreshTailHygieneBaseline({ ...input, previous }));
+});
+
+test("a baseline handed to another session makes a snapshot of its own", () => {
+    const previous = refreshTailHygieneBaseline(fixture());
+    const other = { ...fixture(), sessionId: "tail-snapshot-fork" };
+    try {
+        refreshTailHygieneBaseline({ ...other, previous });
+        clearTailHygieneSnapshot(sessionId);
+        expect(getTailHygieneSnapshotBytesForTest(other.sessionId)).toBeGreaterThan(0);
+    } finally {
+        clearTailHygieneSnapshot(other.sessionId);
+    }
+});
+
+test.skipIf(textProofHash === null)(
+    "a snapshot that holds literal text is replaced once there are hashes",
+    () => {
+        const previous = refreshTailHygieneBaseline(fixture(), null);
+        const literalBytes = getTailHygieneSnapshotBytesForTest(sessionId);
+        refreshTailHygieneBaseline({ ...fixture(), previous });
+        expect(getTailHygieneSnapshotBytesForTest(sessionId)).toBeLessThan(literalBytes / 2);
+    },
+);
+
+test("an object that can hide data keeps no snapshot", () => {
+    refreshTailHygieneBaseline(fixture(long, { found: new Map([["query", long]]) }));
+    expect(getTailHygieneSnapshotBytesForTest(sessionId)).toBe(0);
+});
+
+test("a snapshot counts the description of each part in the measurement and in the baseline", () => {
+    const input = fixture();
+    input.messages[0].parts = Array.from({ length: 1000 }, () => ({ type: "text", text: "x" }));
+    const { baselineParts } = refreshTailHygieneBaseline(input);
+    expect(baselineParts.length).toBe(1000);
+    expect(getTailHygieneSnapshotBytesForTest(sessionId)).toBeGreaterThan(
+        2 * 2 * JSON.stringify(baselineParts).length,
+    );
+});
+
+test("an input with a property named __proto__ is kept and compared like any other", () => {
+    const parsed = (value: number): unknown => JSON.parse(`{"__proto__":{"count":${value}}}`);
+    const previous = refreshTailHygieneBaseline(fixture(long, parsed(1)));
+    expect(getTailHygieneSnapshotBytesForTest(sessionId)).toBeGreaterThan(0);
+    const copies = spyOn(globalThis, "structuredClone");
+    try {
+        refreshTailHygieneBaseline({ ...fixture(long, parsed(1)), previous });
+        expect(copies).not.toHaveBeenCalled();
+    } finally {
+        copies.mockRestore();
+    }
+    const changed = fixture(long, parsed(2));
+    expectFresh(changed, refreshTailHygieneBaseline({ ...changed, previous }));
 });

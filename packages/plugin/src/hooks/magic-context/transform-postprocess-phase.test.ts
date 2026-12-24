@@ -1806,6 +1806,32 @@ describe("tail hygiene last-writer guard", () => {
     });
 });
 
+describe("tail measurement snapshot of a pass", () => {
+    it("is kept under the session's id, so that deleting the session removes it", async () => {
+        db = new Database(":memory:");
+        initializeDatabase(db);
+        const sessionId = "ses-tail-snapshot-owner";
+        const messages = [
+            {
+                info: { id: "tail-user", role: "user" },
+                parts: [{ type: "text", text: "measured tail" }],
+            },
+        ] as unknown as MessageLike[];
+        try {
+            await runPostTransformPhase(
+                basePostTransformArgs(db, sessionId, messages, {
+                    channel1StateBySession: new Map<string, Channel1State>(),
+                }),
+            );
+            expect(getTailHygieneSnapshotBytesForTest(sessionId)).toBeGreaterThan(0);
+            clearTailHygieneSnapshot(sessionId);
+            expect(getTailHygieneSnapshotBytesForTest(sessionId)).toBe(0);
+        } finally {
+            clearTailHygieneSnapshot(sessionId);
+        }
+    });
+});
+
 describe("Channel-2 measured-collapse cycle reset", () => {
     it("CAS-rearms delivered at the baseline-refresh site when measured U falls below 25k", async () => {
         db = new Database(":memory:");
@@ -13721,7 +13747,12 @@ it("rotation on SOFT+ preserves served bytes and keeps queued mass out of U", as
     expect(effectiveTailHygiene(state.get(id)!).u).toBe(beforeU);
 });
 
-import { effectiveTailHygiene, refreshTailHygieneBaseline } from "./tail-hygiene-walk";
+import {
+    clearTailHygieneSnapshot,
+    effectiveTailHygiene,
+    getTailHygieneSnapshotBytesForTest,
+    refreshTailHygieneBaseline,
+} from "./tail-hygiene-walk";
 
 it("unchanged defaults do not imply identical emergency selection on a rebuilding upgrade", () => {
     const id = "protected-upgrade-emergency";
