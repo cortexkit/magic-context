@@ -141,14 +141,25 @@ async fn assert_served_from_store(module: &Module<SubcRunnerClient>, session: &V
         .await
         .unwrap();
     assert_eq!(summarizer["state"], "ready");
-    let meta = module
-        .app_request(
+    for (method, params) in [
+        (
             "session_data.read",
             json!({"session": session, "section": "meta"}),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(meta.code, "store_unavailable", "meta needs the first Setup");
+        ),
+        (
+            "session_data.read",
+            json!({"session": session, "section": "token_breakdown"}),
+        ),
+        ("context.cache_why", json!({"session": session})),
+    ] {
+        let refusal = module.app_request(method, params).await.unwrap_err();
+        assert_eq!(refusal.code, "store_unavailable", "{method}");
+        assert_eq!(
+            refusal.detail,
+            Some(json!({"reason": "waits_for_next_message"})),
+            "{method} needs the first Setup, which the next message starts"
+        );
+    }
 }
 
 #[tokio::test]

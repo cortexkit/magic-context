@@ -382,6 +382,15 @@ fn app_read_lazy_failed_load_retains_updates_until_checkpoint_can_be_read() {
         lazy.read("context.states", &p).unwrap_err().code,
         "store_unavailable"
     );
+    // A chat that was moved here, but whose data the store holds already: no
+    // message of the person would help.
+    lazy.known.insert(snapshot.key.clone());
+    let meta = json!({"session":snapshot.key,"section":"meta"});
+    let refusal = lazy.read("session_data.read", &meta).unwrap_err();
+    assert_eq!(
+        (refusal.code.as_str(), refusal.detail),
+        ("store_unavailable", None)
+    );
     store.save_app_snapshot(&snapshot).unwrap();
     let result = lazy.read("context.states", &p).unwrap();
     assert_eq!(result["messages"][0]["state"], "summarized");

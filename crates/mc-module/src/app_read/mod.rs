@@ -1454,6 +1454,18 @@ impl Replica {
                 stored_only = true;
                 &stored
             }
+            // Nothing is on its way here, unlike in the other cases with this
+            // code: a moved or imported chat gets its projection with its next
+            // message. An app that doesn't read the reason treats both alike.
+            Err(refusal)
+                if refusal.code == "store_unavailable" && unsaved && self.known.contains(&key) =>
+            {
+                return Err(Refusal::new(
+                    "store_unavailable",
+                    "The session is ready with its next message.",
+                    Some(json!({"reason": "waits_for_next_message"})),
+                ))
+            }
             result => result?,
         };
         if matches!(method, "context.head" | "context.head_section") {
