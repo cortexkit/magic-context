@@ -69,7 +69,10 @@ import {
     withdrawSessionCleanup,
 } from "../../features/magic-context/storage-meta-session";
 import { clearCachedM0 } from "../../features/magic-context/storage-meta-shared";
-import { owedHostCheckpointHead } from "../../features/magic-context/storage-unserved-rewrite";
+import {
+    owedHostCheckpointHead,
+    recordReturningHead,
+} from "../../features/magic-context/storage-unserved-rewrite";
 import { rebaseSessionCoordinatesAsync } from "../../features/magic-context/store-generation-rebase";
 import { createTagger } from "../../features/magic-context/tagger";
 import {
@@ -344,6 +347,7 @@ import {
     untrimmedImageTokenOverhead,
 } from "./image-budget";
 import { type V2LkgCheckpointHead, type V2LkgHostInput, V2LkgSystemReplay } from "./lkg-system";
+import { lastRequestLackedHistoryHead } from "./missing-history-head";
 import { modelFacingToolText } from "./model-facing-tool-text";
 import {
     catalogProvidersPayload,
@@ -3214,9 +3218,18 @@ async function setupContext(
         }
     };
     /**
-     * A manual /compact replaced the history head and the process ended before
-     * a request carried it: ask again for the rebuild the compaction hook asked
-     * for, so queued work rides the prefix that is already lost.
+     * The next request starts with another history head than the provider has:
+     * it is the rebuild every queued reduction rides, and signed thinking bound
+     * to the old bytes leaves with it (see host-checkpoint-ride.ts).
+     */
+    const rideChangedHead = (sessionID: string, previousCoverage: number | null) => {
+        historyRefreshSessions.add(sessionID);
+        noteHostCheckpointCommit(sessionID, { changed: true, previousCoverage });
+        requestPendingMaterialization(pendingMaterializationSessions, sessionID, "host_compaction");
+    };
+    /**
+     * Ask again for the rebuild a changed head is owed when the process ended
+     * before a request carried it (a restart right after a manual /compact).
      */
     const resumeHostCheckpointRide = (sessionID: string) => {
         if (hostCheckpointRidesResumed.has(sessionID)) return;
@@ -3230,13 +3243,7 @@ async function setupContext(
         )
             return;
         const owed = owedHostCheckpointHead(storage.require(), sessionID);
-        if (!owed) return;
-        historyRefreshSessions.add(sessionID);
-        noteHostCheckpointCommit(sessionID, {
-            changed: true,
-            previousCoverage: owed.previousCoverage,
-        });
-        requestPendingMaterialization(pendingMaterializationSessions, sessionID, "host_compaction");
+        if (owed) rideChangedHead(sessionID, owed.previousCoverage);
     };
     const runCompaction = async (draft: SessionContext, recovery?: RunningLegacyRecovery) => {
         if (nativeFoldReplay) rememberHostMedia(draft.messages);
@@ -4768,6 +4775,19 @@ async function setupContext(
                     legacyInstructions?.leftOut,
                 );
                 messageTimes = readTimes(reader, draft.messages);
+                if (
+                    !rustModeModuleClient &&
+                    !compactionOff &&
+                    localCut &&
+                    lastRequestLackedHistoryHead(db, draft.sessionID, draft.messages)
+                ) {
+                    sessionLog(
+                        draft.sessionID,
+                        "the last request went out without the history head: rendering it again",
+                    );
+                    recordReturningHead(db, draft.sessionID);
+                    rideChangedHead(draft.sessionID, null);
+                }
             } finally {
                 reader.close();
             }

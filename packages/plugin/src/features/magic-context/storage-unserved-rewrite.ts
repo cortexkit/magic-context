@@ -335,9 +335,11 @@ export function recordServedRewriteEpoch(db: Database, sessionId: string, epoch:
 }
 
 /**
- * The head a manual OpenCode 2 /compact committed in place of one requests had
- * already carried: the `rewriteEpoch` of that commit and the newest summary the
- * replaced head covered (see HostCheckpointCommit.previousCoverage).
+ * A history head no served request has carried yet although requests before it
+ * carried other bytes in its place, saved outside any pass: a manual OpenCode 2
+ * /compact replaced it, or older releases left it out of the last request. Holds
+ * the `rewriteEpoch` of that change and the newest summary the replaced head
+ * covered (see HostCheckpointCommit.previousCoverage).
  */
 const HOST_CHECKPOINT_HEAD_KEY = "hostCheckpointHead";
 
@@ -358,6 +360,18 @@ export function recordHostCheckpointHead(
         doc[HOST_CHECKPOINT_HEAD_KEY] = { epoch: state.rewriteEpoch, previousCoverage };
         return true;
     });
+}
+
+/**
+ * Save that the stored head comes back into a conversation whose last request
+ * lacked it. A pass saves tags, so it cannot recognise that request again; this
+ * record keeps the rebuild owed if the pass is refused or the process ends.
+ */
+export function recordReturningHead(db: Database, sessionId: string): void {
+    db.transaction(() => {
+        raiseRewriteEpoch(db, sessionId);
+        recordHostCheckpointHead(db, sessionId, null);
+    }).immediate();
 }
 
 /** The saved record above while no served request has carried that head yet. */
