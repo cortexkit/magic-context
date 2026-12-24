@@ -1080,10 +1080,14 @@ async fn recorded_samples_match_the_serving_code() {
         folders: Vec::new(),
         old_projects: vec![gone_key.clone(), unlisted_key.clone()],
     };
-    let done =
-        super::super::project::project(import_params.clone(), &fixture.old, fixture.module.clone())
-            .await
-            .unwrap();
+    let done = super::super::project::project(
+        import_params.clone(),
+        &fixture.old,
+        fixture.module.clone(),
+        &Default::default(),
+    )
+    .await
+    .unwrap();
 
     let projects_request = super::super::wire::Request::Projects(Default::default());
     let project_request = super::super::wire::Request::Project(import_params);
