@@ -2147,6 +2147,22 @@
             "project"
           ]
         },
+        "provider": {
+          "type": "string",
+          "enum": [
+            "on",
+            "off"
+          ],
+          "default": "on",
+          "title": "Reranking switched off by an older file",
+          "description": "`off` in a project's file from the 0.49 plugin turns reranking off there. New files use `enabled`.",
+          "x-ck-hidden": true,
+          "x-ck-level": "expert",
+          "x-ck-apply": "live",
+          "x-ck-layers": [
+            "project"
+          ]
+        },
         "timeout_ms": {
           "type": "integer",
           "default": 1500,

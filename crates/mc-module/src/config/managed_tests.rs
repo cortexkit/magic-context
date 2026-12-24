@@ -334,6 +334,38 @@ fn workspace_then_project_applies_the_same_rules_at_each_tier() {
     ));
 }
 
+/// `rerank.provider: "off"` is how the 0.49 plugin's project files switch
+/// reranking off. Only a project's file may have it.
+#[test]
+fn an_old_project_file_still_switches_reranking_off() {
+    let old = r#"{"rerank":{"provider":"off"}}"#;
+    let schema = subc_config::Schema::new(crate::config::review::catalog_value().clone()).unwrap();
+    for (layer, taken) in [
+        (Layer::User, false),
+        (Layer::Workspace, false),
+        (Layer::Project, true),
+    ] {
+        let reviewed = schema.review_tuple(
+            &[LayerValue::new(layer, serde_json::from_str(old).unwrap())],
+            &ValidationContext::new(crate::MODULE_ID, Some("pj-0123456789abcdef".into())),
+        );
+        assert_eq!(reviewed.is_ok(), taken, "{layer:?}: {reviewed:?}");
+    }
+
+    let home = home(&file_at_80());
+    let loader = Loader::with_user_path(home.user.clone()).managed(&home.data);
+    loader
+        .config_apply(&project_view(
+            "pj-a",
+            &[(ConfigLayer::User, "{}"), (ConfigLayer::Project, old)],
+        ))
+        .unwrap();
+    assert!(matches!(
+        project_config(&loader, "pj-a").rerank,
+        crate::search::rerank::Reranker::Off
+    ));
+}
+
 #[test]
 fn only_an_unsupported_config_refusal_falls_back_globally() {
     for code in ["unknown_control_op", "capability_not_advertised"] {

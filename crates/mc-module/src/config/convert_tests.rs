@@ -588,6 +588,10 @@ fn every_schema_default_survives_conversion() {
         let Some(default) = node.and_then(|node| node.get("default")) else {
             continue;
         };
+        // The conversion rewrites the person's file only.
+        if node.unwrap()["x-ck-layers"] == json!(["project"]) {
+            continue;
+        }
         let mut file = json!({});
         let mut slot = &mut file;
         let keys: Vec<&str> = field.pointer.split('/').skip(1).collect();

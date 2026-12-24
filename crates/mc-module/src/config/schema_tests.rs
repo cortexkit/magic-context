@@ -603,6 +603,7 @@ fn simple_and_expert_settings_are_pinned() {
             "/prompt_surface/tool_descriptions/ctx_search",
             "/protected_tokens",
             "/protected_tools",
+            "/rerank/provider",
             "/rerank/timeout_ms",
             "/rerank/top_n",
         ])
@@ -692,6 +693,9 @@ fn every_node_carries_its_metadata_and_keeps_the_daemons_rules() {
             node["x-ck-layers"],
             if shared {
                 json!(["user", "workspace", "project"])
+            } else if path == "/rerank/provider" {
+                // Only a project's file from the 0.49 plugin still has it.
+                json!(["project"])
             } else {
                 json!(["user"])
             },
@@ -975,10 +979,11 @@ fn each_key_todays_reader_takes_appears_in_the_schema_and_no_other() {
         missing.is_empty(),
         "read today, missing from the schema: {missing:?}"
     );
-    // `rerank.enabled` is how the schema says `rerank.provider: "off"`.
+    // `rerank.enabled` is how the schema says `rerank.provider: "off"`, and
+    // only a project's file from the 0.49 plugin may still say it that way.
     let extra: Vec<_> = fields
         .difference(&readers)
-        .filter(|field| *field != "/rerank/enabled")
+        .filter(|field| !["/rerank/enabled", "/rerank/provider"].contains(&field.as_str()))
         .collect();
     assert!(
         extra.is_empty(),

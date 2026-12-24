@@ -1,8 +1,9 @@
 # The 0.49 plugin's project settings
 
 What the plugin accepts in a project's `.cortexkit/magic-context.jsonc`, and what the module's
-schema (`assets/settings-schema.json`) makes of it. The daemon refuses a project file whole when
-it holds one setting the schema doesn't take.
+schema (`assets/settings-schema.json`) makes of it. From core 0.25.34 on, the daemon leaves out
+the settings of a project file that the schema doesn't take, names them, and uses the rest. An
+older daemon refuses the whole file.
 
 - `paths.json`: every accepted path with the shapes of its value and example files. In a path,
   `*` is any key of a map and `[]` an array's items. `outside_schema` marks a setting that the

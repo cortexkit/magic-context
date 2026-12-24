@@ -699,7 +699,7 @@
   {"comparison":"unknown to the module","module":null,"path":"/rerank/endpoint","plugin":[{"type":"string"}]},
   {"comparison":"unknown to the module","module":null,"path":"/rerank/model","plugin":[{"type":"string"}]},
   {"comparison":"unknown to the module","module":null,"path":"/rerank/module","plugin":[{"type":"string"}]},
-  {"comparison":"unknown to the module","module":null,"path":"/rerank/provider","plugin":[{"enum":["synapse","remote","off"],"type":"string"}]},
+  {"comparison":"other shape","module":{"enum":["on","off"],"layers":["project"],"type":"string"},"path":"/rerank/provider","plugin":[{"enum":["synapse","remote","off"],"type":"string"}],"refused":[{"rerank":{"provider":"synapse"}},{"rerank":{"provider":"remote"}}]},
   {"comparison":"other shape","module":{"layers":["user"],"maximum":15000,"minimum":50,"type":"integer"},"path":"/rerank/timeout_ms","plugin":[{"type":"integer"}],"refused":[{"rerank":{"timeout_ms":1}}]},
   {"comparison":"user only","module":{"layers":["user"],"maximum":20,"minimum":1,"type":"integer"},"path":"/rerank/top_n","plugin":[{"maximum":20,"minimum":1,"type":"integer"}]},
   {"comparison":"unknown to the module","module":null,"path":"/rust_background_enabled","plugin":[{"type":"boolean"}]},

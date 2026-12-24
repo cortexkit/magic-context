@@ -150,6 +150,8 @@ In the Alfonso app, open Settings, then **Context and Memory Manager**. Simple s
 
 Settings apply as soon as they are saved; no restart is needed. Each setting below says who can set it: you alone, or also a workspace and a project. Your own settings are in `~/.config/cortexkit/magic-context.jsonc` (`%APPDATA%\cortexkit\magic-context.jsonc` on Windows); a project's are in `.cortexkit/magic-context.jsonc` in the project. The Settings screen edits the same keys.
 
+**A project's file from the 0.49 plugin keeps working.** Settings that this version doesn't know, or that it takes in another form, are left out; the rest counts. `ck config status` names what isn't used and why. Three settings that could be a single number need the new form: `"execute_threshold_percentage": {"default": 65}`, `"keep_reasoning_tokens": {"default": 10000}` and `"protected_tokens": {"kind": "tokens", "tokens": 20000}`. The plugin reads the first two in this form as well, but not the third.
+
 Some settings, such as the execute threshold, can differ from model to model: `default` applies to every model, and an entry for a provider and model (`anthropic/claude-opus-5-6`) or a model alone takes its place there.
 
 Several settings mention the *history head*: the block at the very start of every request in which Magic Context places the summaries of older history, the project's memories and its architecture documents.
@@ -473,6 +475,12 @@ Magic Context sends at most the Local AI Engine's per-call candidate limit. If t
 **Enable search reranking.** Rerank explicit prose searches.
 
 Default: on. Set by: you, a workspace or a project. Level: Advanced.
+
+### `/rerank/provider`
+
+**Reranking switched off by an older file.** `off` in a project's file from the 0.49 plugin turns reranking off there. New files use [`/rerank/enabled`](#/rerank/enabled), and the Settings screen doesn't show this key.
+
+Default: on. Set by: a project. Level: Expert.
 
 ### `/rerank/timeout_ms`
 

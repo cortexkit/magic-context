@@ -1,8 +1,8 @@
 //! What the 0.49 plugin accepts in a project's settings file, compared with
 //! `assets/settings-schema.json` by the validator the daemon uses.
 //!
-//! The daemon refuses a project file whole when it holds one setting the
-//! schema doesn't take. `testdata/plugin-project-settings` has every path the
+//! The daemon leaves out the settings of a project file that the schema doesn't
+//! take, and uses the rest. `testdata/plugin-project-settings` has every path the
 //! plugin accepts (written by `packages/plugin/scripts/project-settings-paths.ts`)
 //! and, in `comparison.json`, what the schema makes of each.
 
@@ -106,11 +106,15 @@ fn compare(schema: &Schema, declaration: &Value, accepted: &Value) -> Value {
     let path = accepted["path"].as_str().expect("a path");
     let examples = accepted["examples"].as_array().expect("examples");
     assert!(!examples.is_empty(), "{path}: no example");
-    // Every setting of the schema can be set in the user's file, so that
-    // layer tells a refused shape from a refused layer.
+    // The user's file can set all settings but the ones that only an old
+    // project file still has. So a value that neither layer takes has another
+    // shape, and one that only the user's takes is refused for its layer.
     let mut unknown = false;
     let mut refused = Vec::new();
     for example in examples {
+        if review(schema, Layer::Project, example).is_ok() {
+            continue;
+        }
         if let Err(refusal) = review(schema, Layer::User, example) {
             unknown |= matches!(refusal.rule.as_deref(), Some(RefusalRule::Undeclared));
             refused.push(example.clone());
@@ -203,7 +207,8 @@ fn the_comparison_has_each_verdict_where_it_belongs() {
         ("/cache_ttl", UNKNOWN),
         ("/historian/opencode/model", UNKNOWN),
         ("/memory/retrieval_count_promotion_threshold", UNKNOWN),
-        ("/rerank/provider", UNKNOWN),
+        ("/rerank/module", UNKNOWN),
+        ("/rerank/provider", OTHER_SHAPE),
         ("/protected_tokens", OTHER_SHAPE),
         ("/execute_threshold_percentage", OTHER_SHAPE),
         ("/keep_reasoning_tokens", OTHER_SHAPE),
@@ -219,6 +224,12 @@ fn the_comparison_has_each_verdict_where_it_belongs() {
     assert_eq!(
         entries["/keep_reasoning_tokens"]["refused"],
         json!([{"keep_reasoning_tokens": 0}, {"keep_reasoning_tokens": 1_000_000}])
+    );
+    // A project that switched reranking off keeps that. It can't choose a
+    // service, and never could.
+    assert_eq!(
+        entries["/rerank/provider"]["refused"],
+        json!([{"rerank": {"provider": "synapse"}}, {"rerank": {"provider": "remote"}}])
     );
 }
 
