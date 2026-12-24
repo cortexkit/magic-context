@@ -129,15 +129,16 @@ test("the second open folder finds nothing to remove and takes no write lock", (
 
 test("an undo keeps tags that only look like those of a removed message", () => {
     const [removed] = REMOVED;
-    db.prepare(
+    const insert = db.prepare(
         `INSERT INTO tags (session_id, message_id, type, status, byte_size, tag_number, tool_owner_message_id)
-         VALUES (?1, 'msg_1:p0', 'message', 'active', 10, 1, NULL),
-                (?1, ?3 || '0:p0', 'message', 'active', 10, 2, NULL),
-                (?1, ?3, 'tool', 'active', 10, 3, NULL),
-                (?1, ?3 || ':p0', 'message', 'active', 10, 4, NULL),
-                (?2, ?3 || ':p0', 'message', 'active', 10, 1, NULL),
-                (?2, 'call', 'tool', 'active', 10, 2, ?3)`,
-    ).run(SESSION, "ses-fork", removed);
+         VALUES (?, ?, ?, 'active', 10, ?, ?)`,
+    );
+    insert.run(SESSION, "msg_1:p0", "message", 1, null);
+    insert.run(SESSION, `${removed}0:p0`, "message", 2, null);
+    insert.run(SESSION, removed, "tool", 3, null);
+    insert.run(SESSION, `${removed}:p0`, "message", 4, null);
+    insert.run("ses-fork", `${removed}:p0`, "message", 1, null);
+    insert.run("ses-fork", "call", "tool", 2, removed);
 
     openFolder().commit();
 
