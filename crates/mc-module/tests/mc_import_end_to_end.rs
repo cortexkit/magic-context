@@ -4,7 +4,7 @@
 
 use std::{
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -187,15 +187,33 @@ impl Fixture {
         )
     }
 
-    fn assert_snapshot_removed(&self) {
-        assert!(fs::read_dir(self.dir.path()).unwrap().all(|entry| {
-            !entry
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .starts_with("mc-import-snapshot-")
-        }));
+    /// Every operation reads the same private copy of the old store.
+    fn assert_one_copy(&self) {
+        assert_eq!(copies_on_disk(self.dir.path()), 1);
     }
+
+    /// Drop everything that holds the module's state, as its end does. The
+    /// private copy goes with it.
+    fn stop(self) {
+        let Self {
+            dir,
+            backend,
+            service,
+            ..
+        } = self;
+        drop((service, backend));
+        assert_eq!(copies_on_disk(dir.path()), 0);
+    }
+}
+
+fn copies_on_disk(dir: &Path) -> usize {
+    fs::read_dir(dir)
+        .unwrap()
+        .filter(|entry| {
+            let name = entry.as_ref().unwrap().file_name();
+            name.to_string_lossy().starts_with("mc-import-snapshot-")
+        })
+        .count()
 }
 
 fn decode<T: DeserializeOwned>(bytes: &[u8]) -> T {
@@ -582,7 +600,7 @@ async fn both_legacy_schemas_drive_all_four_ops_without_writes() {
                 ),
                 2
             );
-            fixture.assert_snapshot_removed();
+            fixture.assert_one_copy();
 
             let (_, run): (_, RunDone) = fixture.done(&fixture.run(check.floor, false)).await;
             assert_eq!(
@@ -613,7 +631,7 @@ async fn both_legacy_schemas_drive_all_four_ops_without_writes() {
                 .edits
                 .iter()
                 .any(|edit| matches!(edit.op, EditOp::Cut { .. } | EditOp::Drop { .. })));
-            fixture.assert_snapshot_removed();
+            fixture.assert_one_copy();
 
             let scan: ScanReply = decode(&fixture.call(&scan_request).await);
             assert_eq!(scan.chats[0].reason, Some(ScanReason::Imported));
@@ -625,6 +643,7 @@ async fn both_legacy_schemas_drive_all_four_ops_without_writes() {
             if writer_held {
                 fixture.old.execute_batch("ROLLBACK").unwrap();
             }
+            fixture.stop();
         }
     }
 }
@@ -734,7 +753,7 @@ async fn report_import_limits_on_a_generated_100k_message_chat() {
             ),
             LONG_CHAT as i64
         );
-        fixture.assert_snapshot_removed();
+        fixture.assert_one_copy();
         #[cfg(feature = "context-db-timing")]
         {
             let samples = meter.samples();
@@ -750,6 +769,8 @@ async fn report_import_limits_on_a_generated_100k_message_chat() {
                   longest_observed_chat_hold_ms={:.3} snapshot_ms={:.3} snapshot_bytes={snapshot_bytes} run_poll_ms={:.3}",
             imported.summaries, longest_hold.as_secs_f64()*1000.0,
             snapshot_time.as_secs_f64()*1000.0, run_time.as_secs_f64()*1000.0);
+        drop(conn);
+        fixture.stop();
     }
 }
 
