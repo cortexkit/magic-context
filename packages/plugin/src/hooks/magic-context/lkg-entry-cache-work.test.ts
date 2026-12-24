@@ -13,9 +13,11 @@ import {
     captureSlot,
     getLkgEntryWorkForTest,
     LkgEntryDigestCache,
+    type LkgEntryHash,
     type LkgEntryWork,
     lkgContentDigest,
     lkgContentFields,
+    lkgEntryCacheMaxSessions,
     noteEntry,
     resetLkgSlotsForTest,
     sharedLkgEntryDigests,
@@ -344,6 +346,38 @@ describe("entry digest cache work per pass", () => {
         const changed = cache.digests("a", reloaded(messages));
         expect(changed.stats.reused).toBe(messages.length - 1);
         expect(changed.digests).toEqual(messages.map(lkgContentDigest));
+    });
+
+    it("needs the length and both hashes to know a long text again", () => {
+        const differ = { length: false, first: false, second: false };
+        const hash = {
+            xxHash3: (text: string) => (differ.first ? BigInt(text.charCodeAt(299)) : 1n),
+            wyhash: (text: string) => (differ.second ? BigInt(text.charCodeAt(299)) : 1n),
+        } as unknown as LkgEntryHash;
+        const served = (text: string): MessageLike[] => [
+            { info: { id: "m", role: "user" } as never, parts: [{ type: "text", text }] },
+        ];
+        const body = "x".repeat(299);
+        const reusedAfter = (text: string) => {
+            const limits = { sessionMaxBytes: 48_000, totalMaxBytes: 48_000, maxSessions: 1 };
+            const cache = new LkgEntryDigestCache(limits, hash);
+            cache.digests("a", served(`${body}a`));
+            return cache.digests("a", served(text)).stats.reused;
+        };
+        // Equal lengths and made-up hashes that are equal, too: not told apart.
+        expect(reusedAfter(`${body}b`)).toBe(1);
+        expect(reusedAfter(`${body}ab`)).toBe(0);
+        for (const part of ["first", "second"] as const) {
+            differ[part] = true;
+            expect(reusedAfter(`${body}b`)).toBe(0);
+            expect(reusedAfter(`${body}a`)).toBe(1);
+            differ[part] = false;
+        }
+    });
+
+    it("gives a long session a larger share where the texts themselves are kept", () => {
+        expect(lkgEntryCacheMaxSessions(null)).toBe(16);
+        expect(lkgEntryCacheMaxSessions(Bun.hash)).toBe(64);
     });
 
     it("knows a long argument name again and counts what it keeps for each long text", () => {

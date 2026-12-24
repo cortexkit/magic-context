@@ -1444,6 +1444,11 @@ describe("createCtxMemoryTool", () => {
 						"expired foreign memory",
 						`${shared}, expires_at = 0`,
 					),
+					insert(
+						"git:foreign",
+						"foreign memory of a scope that isn't shared",
+						"shareable = 1, scope = 'session'",
+					),
 				];
 				const primary = createCtxMemoryTool({
 					db,

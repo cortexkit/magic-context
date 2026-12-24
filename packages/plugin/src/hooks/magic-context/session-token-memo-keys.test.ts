@@ -21,6 +21,22 @@ test("sessions can reuse their counts when their combined texts exceed the byte 
     }
 });
 
+test("a count from another tokenizer is not used again", () => {
+    let tokenizer = "approximate";
+    const memo = createTokenCountMemo(10, 10_000, "session", true, () => tokenizer);
+    const count = spyOn(tokenCount, "countTokensExactly").mockReturnValue(7);
+    try {
+        expect([memo("a text"), memo("a text")]).toEqual([7, 7]);
+        expect(count).toHaveBeenCalledTimes(1);
+        tokenizer = "exact";
+        count.mockReturnValue(5);
+        expect([memo("a text"), memo("a text")]).toEqual([5, 5]);
+        expect(count).toHaveBeenCalledTimes(2);
+    } finally {
+        count.mockRestore();
+    }
+});
+
 test("the session memo keeps malformed UTF-16 distinct from replacement characters", () => {
     const prefix = "code unit ".repeat(20);
     const texts = [`${prefix}\ud800`, `${prefix}\ud801`, `${prefix}\ufffd`];

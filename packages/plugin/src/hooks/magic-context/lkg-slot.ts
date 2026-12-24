@@ -887,7 +887,7 @@ const LITERAL_ENTRY_FIELD_UNITS = 256;
 const ENTRY_PROOF_BYTES = 144;
 const isWellFormed = (String.prototype as { isWellFormed?: () => boolean }).isWellFormed;
 
-type LkgEntryHash = Pick<typeof Bun.hash, "xxHash3" | "wyhash">;
+export type LkgEntryHash = Pick<typeof Bun.hash, "xxHash3" | "wyhash">;
 
 /** What the cache keeps of a long string: enough to tell the same text again. */
 interface LkgStringProof {
@@ -1233,12 +1233,18 @@ export const LKG_ENTRY_CACHE_SESSION_BYTES = 128 * 1024 * 1024;
 // A server with many people or agents has more than a dozen sessions with a
 // request every few minutes. One that loses its entries between two of its own
 // requests hashes its whole history each time.
-const LKG_ENTRY_CACHE_MAX_SESSIONS = 64;
+//
+// Without Bun's hashes the cache holds the texts themselves. An equal share for
+// each of 64 sessions is then too small for one long session, even if the others
+// are idle.
+export function lkgEntryCacheMaxSessions(hash: LkgEntryHash | null): number {
+    return hash ? 64 : 16;
+}
 
 export const sharedLkgEntryDigests = new LkgEntryDigestCache({
     sessionMaxBytes: LKG_ENTRY_CACHE_SESSION_BYTES,
     totalMaxBytes: LKG_ENTRY_CACHE_TOTAL_BYTES,
-    maxSessions: LKG_ENTRY_CACHE_MAX_SESSIONS,
+    maxSessions: lkgEntryCacheMaxSessions(typeof Bun === "undefined" ? null : Bun.hash),
 });
 
 let lkgDigestsComputed = 0;

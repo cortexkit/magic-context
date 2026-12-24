@@ -606,17 +606,15 @@ export function createTokenCountMemo(
     maxBytes: number,
     scope?: "session",
     compactKeys = false,
+    currentTokenizer: () => unknown = getTokenizer,
 ): (text: string) => number {
-    const counts = new Map<
-        string,
-        { tokenizer: ReturnType<typeof getTokenizer>; tokens: number }
-    >();
+    const counts = new Map<string, { tokenizer: unknown; tokens: number }>();
     let bytes = 0;
     const entryBytes = (key: string) => (compactKeys ? 96 : 0) + key.length * 2;
     return (text) => {
         const key = compactKeys ? compactTokenCountKey(text) : text;
         const cached = counts.get(key);
-        if (cached && cached.tokenizer === getTokenizer()) return cached.tokens;
+        if (cached && cached.tokenizer === currentTokenizer()) return cached.tokens;
         const tokens = estimateTokens(text, scope);
         const cost = entryBytes(key);
         if (cached) {
@@ -630,7 +628,7 @@ export function createTokenCountMemo(
                 bytes -= entryBytes(oldest);
                 counts.delete(oldest);
             }
-            counts.set(key, { tokenizer: getTokenizer(), tokens });
+            counts.set(key, { tokenizer: currentTokenizer(), tokens });
             bytes += cost;
         }
         return tokens;
