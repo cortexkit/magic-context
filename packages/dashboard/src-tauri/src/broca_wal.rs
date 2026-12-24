@@ -1311,11 +1311,10 @@ pub(crate) mod tests {
     }
 
     /// Addresses produced by Broca's own `scripts/wal-addressability.py --key`
-    /// for each triple, including canonical macOS temp roots and two triples
-    /// taken from live WAL filenames. A port that got the separator, the
-    /// field order, or the hash constants wrong fails here.
+    /// for each triple, including canonical macOS temp roots. A port that got
+    /// the separator, the field order, or the hash constants wrong fails here.
     #[test]
-    fn session_addr_matches_broca_for_real_triples() {
+    fn session_addr_matches_brocas_own_script() {
         for (root, harness, session, expected) in [
             ("/tmp/p", "runner", "s1", "31a7840439280f40"),
             ("/private/tmp/p", "runner", "s1", "ec7cdb7928891188"),
@@ -1329,13 +1328,13 @@ pub(crate) mod tests {
                 "/Users/example/Work/Projects/CortexKit/magic-context",
                 "alfonso",
                 "ses_abc123",
-                "f834cd13cc5f3335",
+                "be2a1487669ea206",
             ),
             (
                 "/Users/example/.local/share/cortexkit/alfonso/worktrees/00000000000000a3/bg_000000000000000c",
                 "broca",
                 "alfonso:bg_000000000000000c",
-                "04c32fce149fa16f",
+                "d61797c44c327f80",
             ),
             (
                 "/private/var/folders/18/257zzylx4h1gbkcvs4cnpqqc0000gn/T/prefrontal-core-manager",

@@ -124,6 +124,26 @@ describe("loadPiConfig", () => {
 		).toHaveLength(1);
 	});
 
+	it("keeps an old setting's new name when another field is invalid", () => {
+		const cwd = makeTempRoot("mc-pi-cwd-");
+		const home = makeTempRoot("mc-pi-home-");
+		withHome(home);
+		writeUserConfig(
+			home,
+			JSON.stringify({
+				dreamer: { enabled: false },
+				memory: { injection_budget_tokens: "not-a-number" },
+			}),
+		);
+
+		const loaded = loadPiConfigDetailed({ cwd });
+
+		expect(loaded.recoveredFieldPaths).toContain(
+			"memory.injection_budget_tokens",
+		);
+		expect(loaded.config.dreamer?.disable).toBe(true);
+	});
+
 	it("recovers a leading invalid symbol and returns a located file-parse warning", () => {
 		const cwd = makeTempRoot("mc-pi-cwd-");
 		const home = makeTempRoot("mc-pi-home-");
