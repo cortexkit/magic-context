@@ -206,6 +206,23 @@ fn import_samples_manifest_covers_exactly_the_contract_samples() {
     assert_manifest(&projects_directory(), &expected);
 }
 
+#[test]
+fn import_scan_samples_decode_to_the_wire_types() {
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/mc-import-scan-v3");
+    let mut names = BTreeSet::new();
+    for name in [
+        "scan.reply.json",
+        "scan.opencode2_unavailable.reply.json",
+        "scan.opencode1_only.reply.json",
+    ] {
+        let text = fs::read_to_string(directory.join(name)).unwrap();
+        let reply: Reply<ScanReply> = serde_json::from_str(&text).unwrap();
+        assert!(reply.result.listings.harnesses.is_some(), "{name}");
+        names.insert(name.to_owned());
+    }
+    assert_manifest(&directory, &names);
+}
+
 fn assert_manifest(directory: &Path, expected: &BTreeSet<String>) {
     let json_files: BTreeSet<_> = fs::read_dir(directory)
         .unwrap()

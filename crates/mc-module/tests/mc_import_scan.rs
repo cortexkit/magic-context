@@ -1015,7 +1015,7 @@ async fn newer_activity_can_skip_an_unseen_chat_but_does_not_repeat_a_returned_c
 /// `MC_UPDATE_IMPORT_SCAN_SAMPLES=1`.
 fn recorded(name: &str, result: ScanReply) {
     let folder =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/mc-import-scan-v2");
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/mc-import-scan-v3");
     let mut text = serde_json::to_string_pretty(&Reply { result }).unwrap();
     text.push('\n');
     if std::env::var_os("MC_UPDATE_IMPORT_SCAN_SAMPLES").is_some() {
