@@ -15,6 +15,7 @@
 
 import * as path from "node:path";
 import { stripUnsafeProjectConfigFields } from "../src/config/project-security";
+import { PiThinkingLevelSchema } from "../src/config/schema/magic-context";
 import { CANONICAL_DREAM_TASKS } from "../src/features/magic-context/dreamer/task-registry";
 import { buildSchema } from "./build-schema";
 import { writeIfChanged } from "./write-if-changed";
@@ -86,11 +87,16 @@ const BESIDE_THE_SCHEMA = object({
     },
 });
 
+const thinkingLevel = { type: "string", enum: PiThinkingLevelSchema.unwrap().options };
+const flatEntry = either(text, {
+    ...object({ model: text, variant: text, thinking_level: thinkingLevel }),
+    required: ["model"],
+});
 const FLAT_MODEL = {
-    model: either(text, { ...object({ model: text }), required: ["model"] }),
-    fallback_models: either(text, { type: "array", items: text }),
+    model: flatEntry,
+    fallback_models: either(text, { type: "array", items: flatEntry }),
     variant: text,
-    thinking_level: { type: "string", enum: ["low"] },
+    thinking_level: thinkingLevel,
 };
 const perTask = (task: JsonSchema): JsonSchema =>
     object(Object.fromEntries(CANONICAL_DREAM_TASKS.map((name) => [name, task])));
