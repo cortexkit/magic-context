@@ -1,3 +1,5 @@
+import { ompVersionBefore } from "./pi-harness-kind";
+
 interface Range {
 	start: number;
 	end: number;
@@ -49,44 +51,75 @@ const bytes = (n: number) =>
 			: n < 1024 ** 3
 				? `${(n / 1024 ** 2).toFixed(1)}MB`
 				: `${(n / 1024 ** 3).toFixed(1)}GB`;
-const artifact = (id: string, missing?: number) =>
-	missing !== undefined && missing > 0
-		? `Read artifact://${id} for a head/tail sample of the output; ${bytes(missing)} from its middle was not saved`
-		: `Read artifact://${id} for full output`;
+/** From 19.6.0 the next larger unit is used when one decimal would print 1024.0. */
+const roundedBytes = (n: number) => {
+	if (n < 1024) return `${n}B`;
+	const units = ["KB", "MB", "GB"];
+	let value = n / 1024;
+	while (units.length > 1 && Number(value.toFixed(1)) >= 1024) {
+		value /= 1024;
+		units.shift();
+	}
+	return `${value.toFixed(1)}${units[0]}`;
+};
+/** What the notice of a shell or Python run words differently by host version. */
+interface Wording {
+	size(bytes: number): string;
+	/** The address of the saved full output. */
+	saved(id: string): string;
+}
+const OLDEST: Wording = { size: bytes, saved: (id) => `artifact://${id}` };
 
-function truncation(t: Truncation, source: Meta["source"]): string {
+/** pi-utils src/spill-url.ts spillUrl from 19.0.0, src/format.ts formatBytes from 19.6.0; both up to 19.8.12. */
+export const piOmpOutputWording = (ompHostVersion?: string): Wording => ({
+	size: ompVersionBefore(ompHostVersion, [19, 6, 0]) ? bytes : roundedBytes,
+	saved: ompVersionBefore(ompHostVersion, [19, 0, 0])
+		? OLDEST.saved
+		: (id) => `local://${id}.log`,
+});
+
+const artifact = (id: string, missing: number | undefined, wording: Wording) =>
+	missing !== undefined && missing > 0
+		? `Read ${wording.saved(id)} for a head/tail sample of the output; ${wording.size(missing)} from its middle was not saved`
+		: `Read ${wording.saved(id)} for full output`;
+
+function truncation(
+	t: Truncation,
+	source: Meta["source"],
+	wording: Wording,
+): string {
+	const { size } = wording;
 	const reference =
 		t.artifactId == null
 			? undefined
 			: source?.type === "report"
-				? `Read artifact://${t.artifactId} for full report (${source.value})`
-				: artifact(t.artifactId, t.artifactElidedBytes);
+				? `Read ${wording.saved(t.artifactId)} for full report (${source.value})`
+				: artifact(t.artifactId, t.artifactElidedBytes, wording);
 	let text: string;
 	if (t.direction === "middle") {
 		const head = t.headRange
 			? `lines ${t.headRange.start}-${t.headRange.end}`
 			: "";
-		const tail = t.tailRange
-			? `lines ${t.tailRange.start}-${t.tailRange.end}`
-			: "";
+		const tail = t.tailRange ? `${t.tailRange.start}-${t.tailRange.end}` : "";
 		const hiddenBytes =
 			t.elidedBytes ?? Math.max(0, t.totalBytes - t.outputBytes);
 		const hiddenLines =
 			t.elidedLines ?? Math.max(0, t.totalLines - t.outputLines);
 		text =
 			head && tail
-				? `Showing ${head} and ${tail} of ${t.totalLines}; ${hiddenLines.toLocaleString()} middle line${hiddenLines === 1 ? "" : "s"} (${bytes(hiddenBytes)}) elided`
+				? `Showing ${head} and ${tail} of ${t.totalLines}; ${hiddenLines.toLocaleString()} middle line${hiddenLines === 1 ? "" : "s"} (${size(hiddenBytes)}) elided`
 				: hiddenBytes > 0
-					? `Showing head and tail bytes of ${t.totalLines.toLocaleString()} line${t.totalLines === 1 ? "" : "s"}; ${bytes(hiddenBytes)} elided`
+					? `Showing head and tail bytes of ${t.totalLines.toLocaleString()} line${t.totalLines === 1 ? "" : "s"}; ${size(hiddenBytes)} elided`
 					: `Showing ${Math.min(t.outputLines, t.totalLines)} of ${t.totalLines} lines; middle elided`;
 	} else if (t.partialLine)
-		text = `Showing line ${t.shownRange?.start ?? 1} (partial, ${bytes(t.outputBytes)} of ${bytes(t.totalBytes)}) of ${t.totalLines}`;
+		text = `Showing line ${t.shownRange?.start ?? 1} (partial, ${size(t.outputBytes)} of ${size(t.totalBytes)}) of ${t.totalLines}`;
 	else {
-		text = t.shownRange
-			? `Showing lines ${t.shownRange.start}-${t.shownRange.end} of ${t.totalLines}`
-			: `Showing ${t.outputLines} of ${t.totalLines} lines`;
+		text =
+			t.shownRange && t.shownRange.end >= t.shownRange.start
+				? `Showing lines ${t.shownRange.start}-${t.shownRange.end} of ${t.totalLines}`
+				: `Showing ${t.outputLines} of ${t.totalLines} lines`;
 		if (t.truncatedBy === "bytes")
-			text += ` (${bytes(t.maxBytes ?? t.outputBytes)} limit)`;
+			text += ` (${size(t.maxBytes ?? t.outputBytes)} limit)`;
 	}
 	if (!t.partialLine && t.nextOffset != null)
 		text += `. Use :${t.nextOffset} to continue`;
@@ -158,14 +191,18 @@ function diagnosticGroups(messages: string[]): string {
 	return lines.join("\n");
 }
 
-/** Model-visible execution suffix from OMP 18.18.6 pi-tui/tools/output-meta.ts. */
-export function piOmpOutputNotice(value: unknown): string {
+/** Model-visible execution suffix from OMP 18.18.6 pi-tui/tools/output-meta.ts, or in a later wording. */
+export function piOmpOutputNotice(
+	value: unknown,
+	wording: Wording = OLDEST,
+): string {
 	if (value === undefined || value === null) return "";
 	if (typeof value !== "object" || Array.isArray(value))
 		throw new Error("unreadable output metadata");
 	const meta = value as Meta;
 	const parts: string[] = [];
-	if (meta.truncation) parts.push(truncation(meta.truncation, meta.source));
+	if (meta.truncation)
+		parts.push(truncation(meta.truncation, meta.source, wording));
 	if (meta.artifactError)
 		parts.push(
 			`Full output was not saved completely (artifact ${meta.artifactError} failed)`,
@@ -196,18 +233,18 @@ export function piOmpOutputNotice(value: unknown): string {
 		const base =
 			limit.selectorBase ??
 			(limit.artifactId != null && !limit.artifactElidedBytes
-				? `artifact://${limit.artifactId}`
+				? wording.saved(limit.artifactId)
 				: undefined);
 		if (limit.lines && base !== undefined) {
 			const { first, last } = limit.lines;
 			text +=
 				limit.rawByteCap === undefined
 					? `. Use ${base}:raw:${first}-${first} to read line ${first} whole`
-					: `. Use ${base}:raw:${first}-${first} to read line ${first} uncut, byte-capped at ${bytes(limit.rawByteCap)}`;
+					: `. Use ${base}:raw:${first}-${first} to read line ${first} uncut, byte-capped at ${wording.size(limit.rawByteCap)}`;
 			if (last > first)
 				text += `; cut lines run to line ${last}, each read the same way`;
 		} else if (limit.artifactId != null)
-			text += `. ${artifact(limit.artifactId, limit.artifactElidedBytes)}`;
+			text += `. ${artifact(limit.artifactId, limit.artifactElidedBytes, wording)}`;
 		parts.push(text);
 	}
 	const diagnostics = meta.diagnostics?.messages.length

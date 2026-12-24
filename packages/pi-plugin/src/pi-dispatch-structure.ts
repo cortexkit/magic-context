@@ -58,6 +58,7 @@ import {
 	piOmpFoldedHistory,
 	piOmpFoldsUserMessages,
 } from "./pi-dispatch-omp-fold";
+import { piOmpVideoReferences } from "./pi-dispatch-omp-video";
 import { piOmpVoiceRows } from "./pi-dispatch-omp-voice";
 import {
 	type PiResponsesTextAlternatives,
@@ -75,7 +76,7 @@ import {
 	piDispatchRowDiagnostic,
 } from "./pi-dispatch-row-diagnostic";
 import { piToolCallWireId } from "./pi-dispatch-tool-ids";
-import { piResponsesToolAudio } from "./pi-dispatch-tool-media";
+import { piResponsesToolMedia } from "./pi-dispatch-tool-media";
 import { piToolCallPairing } from "./pi-dispatch-tool-pairing";
 
 interface MessageStructure {
@@ -968,7 +969,10 @@ function buildPiPreparedStructure(
 	let projectedMessages = projectMissingToolResults(
 		model?.api && host === "omp"
 			? piAgentHistory(
-					piOmpVoiceRows(messages, ompHostVersion),
+					piOmpVoiceRows(
+						piOmpVideoReferences(messages, model, ompHostVersion),
+						ompHostVersion,
+					),
 					model.api,
 					ompHostVersion,
 					model,
@@ -1032,7 +1036,7 @@ function buildPiPreparedStructure(
 			continue;
 		}
 		// These providers omit a user/developer row with no nonblank text or
-		// images. In particular, a compaction summary with blocks: [] has no wrapper.
+		// media (audio and video a model cannot take leave a note). In particular, a compaction summary with blocks: [] has no wrapper.
 		if (
 			[
 				"openai-completions",
@@ -1053,7 +1057,7 @@ function buildPiPreparedStructure(
 					!source.content.some((value) => {
 						const block = object(value);
 						return (
-							block?.type === "image" ||
+							["image", "audio", "video"].includes(String(block?.type)) ||
 							(block?.type === "text" &&
 								typeof block.text === "string" &&
 								block.text.trim())
@@ -1254,30 +1258,30 @@ function buildPiPreparedStructure(
 			});
 	};
 	if (responsesMessages) {
-		let toolAudio: unknown[] = [];
+		let toolMedia: unknown[] = [];
 		const appendRow = (row: MessageStructure) => {
 			responsesMessages?.push(row);
 			fallbackMessages.push(row);
 			coldMessages.push(row);
 			planRows.push({ row });
 		};
-		const appendToolAudio = () => {
-			if (toolAudio.length)
+		const appendToolMedia = () => {
+			if (toolMedia.length)
 				appendRow({
 					role: "user",
 					calls: [],
 					results: [],
-					exactContent: toolAudio,
+					exactContent: toolMedia,
 				});
-			toolAudio = [];
+			toolMedia = [];
 		};
 		for (const [index, row] of byIndex) {
-			if (row.role !== "toolResult") appendToolAudio();
+			if (row.role !== "toolResult") appendToolMedia();
 			if (row.role !== "assistant") {
 				appendRow(row);
 				if (host === "omp")
-					toolAudio.push(
-						...piResponsesToolAudio(
+					toolMedia.push(
+						...piResponsesToolMedia(
 							projectedMessages[index],
 							model,
 							ompHostVersion,
@@ -1330,7 +1334,7 @@ function buildPiPreparedStructure(
 						: undefined,
 			});
 		}
-		appendToolAudio();
+		appendToolMedia();
 	}
 	// A turn whose stored items OMP replays with other calls than the rebuilt
 	// turn (a reused call id; see pi-dispatch-responses-replay) changes the rows

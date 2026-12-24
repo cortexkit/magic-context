@@ -40,24 +40,27 @@ export function piOmpRenderNotice(
 // whitespace-only lines at the value's edges are dropped and every other line
 // is kept byte for byte; the template's own final newline after it is
 // dropped. A value with no non-whitespace leaves only the template's lines.
-// Only the notice templates pinned here are passed in: each holds the
-// placeholder alone on its last line, with lines in front of it that the engine
-// keeps as they are. The voice notice can quote speech there, which may contain
-// the placeholder's text, so the last occurrence is the placeholder.
+// Only the templates pinned here are passed in: each holds the placeholder
+// alone on a line, with lines around it that the engine keeps as they are. Only
+// the branch summary has a line behind it. The voice notice can quote speech in
+// front, which may contain the placeholder's text, so the last occurrence is the
+// placeholder.
 function interpolateVerbatim(
 	template: string,
 	placeholder: string,
 	text: string,
 ): string {
-	const head = template.slice(0, template.lastIndexOf(placeholder));
+	const at = template.lastIndexOf(placeholder);
+	const head = template.slice(0, at);
+	const tail = template.slice(at + placeholder.length).trimEnd();
 	const lines = text.split("\n");
 	let first = 0;
 	let last = lines.length - 1;
 	while (first <= last && !/\S/.test(lines[first])) first++;
 	while (last >= first && !/\S/.test(lines[last])) last--;
 	return first > last
-		? head.slice(0, -1)
-		: head + lines.slice(first, last + 1).join("\n");
+		? head.slice(0, -1) + tail
+		: head + lines.slice(first, last + 1).join("\n") + tail;
 }
 
 // OMP's prompt.render up to 19.3.0 runs prompt.format after interpolation, even
@@ -322,8 +325,9 @@ export function piOmpUserHistory(
 				? wrapped
 				: [
 						{ type: "text", text: wrapped },
+						// Images, and from 19.6.0 audio and video, which no earlier host has.
 						...(Array.isArray(content)
-							? content.filter((part) => object(part)?.type === "image")
+							? content.filter((part) => object(part)?.type !== "text")
 							: []),
 					],
 	};

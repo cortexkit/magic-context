@@ -236,6 +236,157 @@ const MEDIA_ROWS = [
 	"mentioned media of every kind",
 ];
 
+/** The hidden notice a prompt with an attached file has in front of it. */
+const attached = (kind: string, details: FoldMessage): FoldMessage =>
+	foldCustom(`${kind}-attachment`, `The user attached ${details.path}`, {
+		attribution: "user",
+		display: false,
+		details,
+	});
+const RESULT_AUDIO = { ...FOLD_AUDIO, format: { type: "audio/pcm" } };
+
+/** The tail of a long shell command, cut in the middle by the host. */
+const CUT_OUTPUT = {
+	truncation: {
+		direction: "middle",
+		truncatedBy: "middle",
+		totalLines: 4210,
+		totalBytes: 1_048_600,
+		outputLines: 201,
+		outputBytes: 50_000,
+		headRange: { start: 1, end: 100 },
+		tailRange: { start: 4111, end: 4210 },
+		elidedBytes: 1_048_570,
+		elidedLines: 4010,
+		artifactId: "7",
+	},
+};
+
+/**
+ * What can follow the response a request continues, beside the single rows
+ * above. `result` is the content of the tool result in front; the response is a
+ * text answer when there is none.
+ */
+export const CHAIN_TAILS: Record<
+	string,
+	{ result?: unknown[]; failed?: true; rows: FoldMessage[] }
+> = {
+	"failed call": {
+		result: [foldText('no "such" file')],
+		failed: true,
+		rows: [foldUser([foldText("try another")])],
+	},
+	"tool image behind an empty text": {
+		result: [foldText(""), FOLD_IMAGE],
+		rows: [],
+	},
+	"typed audio": {
+		rows: [
+			attached("audio", { path: "/fixture/talk.mp3" }),
+			foldUser([foldText("hear this"), FOLD_AUDIO, foldText("twice")]),
+		],
+	},
+	"audio alone": { rows: [foldUser([FOLD_AUDIO])] },
+	"steered audio": {
+		result: [foldText("file body")],
+		rows: [foldUser([foldText("hear"), FOLD_AUDIO], { steering: true })],
+	},
+	"typed video": {
+		rows: [
+			attached("image", { index: 1, path: "/fixture/a.png" }),
+			attached("video", { index: 2, ref: 5, path: "/fixture/clip.mp4" }),
+			foldUser([foldText("see these"), FOLD_IMAGE, FOLD_VIDEO.preview]),
+		],
+	},
+	"two typed videos": {
+		rows: [
+			attached("video", { index: 1, path: "/fixture/one.mp4" }),
+			attached("video", {
+				index: 2,
+				path: "/fixture/two.mp4",
+				videoId: "vid_two",
+			}),
+			foldUser([FOLD_IMAGE, foldText("see these"), FOLD_VIDEO.preview]),
+		],
+	},
+	"video without a preview": {
+		rows: [foldUser([{ ...FOLD_VIDEO, preview: undefined }])],
+	},
+	"audio from a tool": { result: [foldText("heard"), FOLD_AUDIO], rows: [] },
+	"audio and video from a tool, then a prompt": {
+		result: [FOLD_VIDEO, foldText("got"), RESULT_AUDIO, FOLD_IMAGE],
+		rows: [foldUser([foldText("go on")])],
+	},
+	"mentioned files behind their prompt": {
+		rows: [
+			foldUser([foldText("read @a.md @a.png")]),
+			mention(file("a.png", { image: FOLD_IMAGE }), file("a.md")),
+		],
+	},
+	"mentioned empty file": { rows: [mention(file("a.md", { content: "" }))] },
+	"shell commands in front of a prompt": {
+		rows: [
+			execution({ images: [FOLD_IMAGE] }),
+			execution({ command: "ls", output: "", exitCode: undefined }),
+			foldUser([foldText("what now?"), FOLD_VIDEO.preview]),
+		],
+	},
+	"cancelled shell command": {
+		rows: [execution({ cancelled: true, exitCode: undefined })],
+	},
+	"long shell command": { rows: [execution({ meta: CUT_OUTPUT })] },
+	"shell command cut at its start": {
+		rows: [
+			execution({
+				exitCode: 2,
+				meta: {
+					truncation: {
+						direction: "tail",
+						truncatedBy: "bytes",
+						totalLines: 900,
+						totalBytes: 90_000,
+						outputLines: 400,
+						outputBytes: 51_200,
+						shownRange: { start: 501, end: 900 },
+					},
+					limits: { columnTruncated: { maxColumn: 768, unit: "bytes" } },
+				},
+			}),
+		],
+	},
+	"failed Python run": {
+		rows: [
+			{
+				role: "pythonExecution",
+				code: "fail()",
+				output: "no",
+				exitCode: 1,
+				cancelled: false,
+			},
+		],
+	},
+	"branch summary with odd lines": {
+		rows: [
+			{
+				role: "branchSummary",
+				summary: "\n  first  \n\n\n| a |b |\n|--|:-:|\n</x>\n\n",
+			},
+			foldUser([foldText("go on")]),
+		],
+	},
+	"blank branch summary": { rows: [{ role: "branchSummary", summary: " " }] },
+	"todo reminder": {
+		result: [foldText("file body")],
+		rows: [
+			{ role: "developer", content: [foldText("todos are open")] },
+			{ role: "developer", content: "still open" },
+		],
+	},
+};
+
+/** Whether `name` needs a host that has audio and video blocks. */
+export const holdsMedia = (name: string) => /audio|video|every kind/.test(name);
+
 /** What can stand in front of the message: one result, several, or none at all. */
 export const FOLD_FRONTS: Record<
 	string,
@@ -318,10 +469,6 @@ export function* foldHistories(
 			const next = names[(index + 7) % names.length];
 			const last = names[(index + 19) % names.length];
 			for (const rows of [[name], [name, next], [name, next, last]]) {
-				// The plan does not count a shell command's images outside a tool
-				// result, so a second image in the history would be one too many.
-				if (rows.length > 1 && rows.includes("shell command with image"))
-					continue;
 				const label = `${rows.join(" + ")} behind ${front}`;
 				const messages = [
 					...history(model),
@@ -342,4 +489,37 @@ export function* foldHistories(
 			]),
 		]),
 	];
+}
+
+/** Shell commands with images beside every other place an image can stand. */
+export function* shellImageHistories(
+	model: FoldModel,
+): Generator<[string, FoldMessage[]]> {
+	const shell = (...data: string[]) =>
+		execution({ images: data.map((data) => ({ ...FOLD_IMAGE, data })) });
+	const prompt = foldUser([foldText("prompt")]);
+	const shown = foldUser([foldText("look here"), FOLD_IMAGE]);
+	const answer = foldAssistant(model, [foldText("done")]);
+	const call = [
+		foldAssistant(model, [foldCall("call_1")]),
+		foldResult("call_1", [foldText("a picture"), RESULT_IMAGE]),
+	];
+	const cases: Record<string, FoldMessage[]> = {
+		"no other image": [prompt, answer, shell("U0hFTEw="), foldUser("next")],
+		"an image in front": [shown, answer, shell("U0hFTEw="), foldUser("next")],
+		"an image behind": [prompt, answer, shell("U0hFTEw="), shown],
+		"the same image twice": [shown, answer, shell(FOLD_IMAGE.data)],
+		"two images of one command": [shown, answer, shell("T05F", "VFdP")],
+		"two commands": [shown, answer, shell("T05F"), shell("VFdP")],
+		"an image from a tool": [prompt, ...call, shell("U0hFTEw="), answer],
+		"a command without images": [shown, answer, shell(), foldUser("next")],
+		"an excluded command": [
+			shown,
+			answer,
+			{ ...shell("U0hFTEw="), excludeFromContext: true },
+			foldUser("next"),
+		],
+	};
+	for (const [name, messages] of Object.entries(cases))
+		yield [name, stampFolds(messages)];
 }

@@ -380,16 +380,14 @@ describe("in the tail of a continued Responses request", () => {
 					]) {
 						const tail = stamp(messages);
 						const planned = encode(tail);
-						// An older host splits images into a second row, and wraps
-						// nothing for a user-attributed custom row the plugin does not
-						// model; both tails stay without a plan.
+						// An older host splits images into a second row; that tail stays
+						// without a plan.
 						if (
 							host.version === "18.18.8" &&
 							tail.some(
 								(message) =>
 									message.customType === "irc:incoming" &&
-									(message.attribution === "user" ||
-										JSON.stringify(message.content).includes('"image"')),
+									JSON.stringify(message.content).includes('"image"'),
 							)
 						)
 							expect(planned).toBeUndefined();

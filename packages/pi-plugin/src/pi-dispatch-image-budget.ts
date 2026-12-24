@@ -1,4 +1,5 @@
 import type { PiChatHistoryModel } from "./pi-dispatch-chat-history";
+import { piReadsVideo } from "./pi-dispatch-tool-media";
 
 function object(value: unknown): Record<string, unknown> | undefined {
 	return value && typeof value === "object" && !Array.isArray(value)
@@ -50,7 +51,7 @@ export function piImageBudgetPlan<Row>(
 		hoistErrorImages:
 			model.api === "anthropic-messages" ||
 			model.api === "bedrock-converse-stream",
-		readsVideo: object(model.compat)?.supportsVideoRead === true,
+		readsVideo: piReadsVideo(model),
 	};
 }
 
@@ -88,13 +89,18 @@ export function piRecordImages<Row>(
 	row: Row,
 	source: Record<string, unknown> | undefined,
 ): void {
-	if (
-		!plan ||
-		!source ||
-		!["user", "developer", "toolResult"].includes(String(source.role)) ||
-		!Array.isArray(source.content)
-	)
-		return;
+	if (!plan || !source) return;
+	// The images of a shell command the user ran stand behind the text the host
+	// writes for it (pi-coding-agent session/messages.ts, convertToLlm case
+	// "bashExecution"; the same in every release from 18.12.0 to 19.8.12). A
+	// Python run has none.
+	const blocks =
+		source.role === "bashExecution"
+			? source.images
+			: ["user", "developer", "toolResult"].includes(String(source.role))
+				? source.content
+				: undefined;
+	if (!Array.isArray(blocks)) return;
 	const images: PiInputImage[] = [];
 	// Oh My Pi replaces a video by its preview image for a model that cannot read
 	// videos (pi-ai providers/vision-guard.ts flattenFallbackMediaBlocks, from
@@ -104,7 +110,7 @@ export function piRecordImages<Row>(
 	const previews =
 		!plan.readsVideo &&
 		(source.role !== "toolResult" || plan.api?.endsWith("responses") === true);
-	for (const value of source.content) {
+	for (const value of blocks) {
 		const block = object(value);
 		const image =
 			block?.type === "video" && previews ? object(block.preview) : block;

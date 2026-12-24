@@ -4,12 +4,10 @@ import {
 	type LkgInputSnapshot,
 	lkgContentFields,
 } from "@magic-context/core/hooks/magic-context/lkg-slot";
-import { piEncodeChainTail } from "./pi-dispatch-chain-tail";
+import { piEncodeChainTail, piTailHoldsImage } from "./pi-dispatch-chain-tail";
 import type { PiChatHistoryModel } from "./pi-dispatch-chat-history";
-import {
-	piWithoutCodexDateReminder,
-	piWithoutCodexUserDateReminder,
-} from "./pi-dispatch-date-reminder";
+import { piChainDateReminders } from "./pi-dispatch-date-reminder";
+import { piOmpVideoReferences } from "./pi-dispatch-omp-video";
 import { piOmpVoiceRows } from "./pi-dispatch-omp-voice";
 import {
 	piChainDeltaMismatch,
@@ -48,6 +46,8 @@ export interface PiPreparedHistory {
 		index: number;
 		responseItems: readonly unknown[];
 		delta: readonly unknown[];
+		/** The same tail with a date reminder the host adds to it. */
+		withReminder: (reminder: string) => readonly unknown[] | undefined;
 	};
 	/** Why the tail could not be encoded, when a rich-text user row is the cause. */
 	continuationRefusal?: string;
@@ -172,7 +172,10 @@ export function piPreparedHistory(
 		// Voice rows depend on the whole history before the tail; the pass
 		// keeps assistant messages as they are, so the continued one marks
 		// where the tail starts.
-		const voiced = piOmpVoiceRows(renamed, ompHostVersion);
+		const voiced = piOmpVoiceRows(
+			piOmpVideoReferences(renamed, model, ompHostVersion),
+			ompHostVersion,
+		);
 		const start = voiced === renamed ? index : voiced.indexOf(renamed[index]);
 		const tail = voiced.slice(start + 1);
 		if (
@@ -180,13 +183,7 @@ export function piPreparedHistory(
 			ompHostVersion !== undefined &&
 			!ompVersionBefore(ompHostVersion, [19, 2, 0]) &&
 			!model.input?.includes("image") &&
-			tail.some((row) => {
-				const parts = object(row)?.content;
-				return (
-					Array.isArray(parts) &&
-					parts.some((part) => object(part)?.type === "image")
-				);
-			})
+			tail.some((row) => piTailHoldsImage(row, ompHostVersion))
 		) {
 			prepared.sendImageTailFull = true;
 			return prepared;
@@ -197,16 +194,23 @@ export function piPreparedHistory(
 			ompHostVersion,
 		);
 		if (richRefusal) prepared.continuationRefusal = richRefusal;
-		const delta = richRefusal
-			? undefined
-			: piEncodeChainTail(
-					tail,
-					object(renamed[index]) ?? assistant,
-					response.responseItems,
-					model,
-					ompHostVersion,
-				);
-		if (delta) prepared.continuation = { index, ...response, delta };
+		const encode = (reminder?: string) =>
+			piEncodeChainTail(
+				tail,
+				object(renamed[index]) ?? assistant,
+				response.responseItems,
+				model,
+				ompHostVersion,
+				reminder,
+			);
+		const delta = richRefusal ? undefined : encode();
+		if (delta)
+			prepared.continuation = {
+				index,
+				...response,
+				delta,
+				withReminder: encode,
+			};
 	}
 	return prepared;
 }
@@ -371,18 +375,20 @@ export function piExpandChainedRequest(
 			refusal:
 				"prepared response or tail encoding cannot continue the recorded response",
 		};
-	// The date reminder is judged on its own and everything before it exactly.
-	// It stays in `input` below: the provider holds it from now on, so the next
-	// continuation must be expanded with it.
-	const mismatch = piChainDeltaMismatch(
-		continuation.delta,
-		piWithoutCodexDateReminder(chained.delta, continuation.delta, pass.cwd),
-	);
-	if (mismatch) {
-		const prompt = piWithoutCodexUserDateReminder(chained.delta, pass.cwd);
-		if (!prompt || piChainDeltaMismatch(continuation.delta, prompt))
-			return { refusal: mismatch };
-	}
+	// When the date or the folder changes, the host adds a reminder after the
+	// context hook, so the prepared tail cannot hold it. The whole tail is then
+	// predicted again with that reminder at the host's place for it, and compared
+	// exactly. The reminder stays in `input` below: the provider holds it from now
+	// on, so the next continuation must be expanded with it.
+	const mismatch = piChainDeltaMismatch(continuation.delta, chained.delta);
+	if (
+		mismatch &&
+		!piChainDateReminders(chained.delta, pass.cwd).some((reminder) => {
+			const reminded = continuation.withReminder(reminder);
+			return reminded && !piChainDeltaMismatch(reminded, chained.delta);
+		})
+	)
+		return { refusal: mismatch };
 	const input = [...anchor.input, ...anchor.responseItems, ...chained.delta];
 	const { previous_response_id: _previous, ...rest } = payload;
 	return { payload: { ...rest, input }, input };

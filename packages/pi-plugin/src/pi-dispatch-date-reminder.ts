@@ -86,65 +86,36 @@ function singleText(value: unknown, type?: string): unknown {
 		: undefined;
 }
 
-/**
- * The items a continued Codex request sends, without the one Oh My Pi appends
- * itself when the date changes while a tool runs. Its DateCwdReminderInjector
- * works after the context hook, so the prepared tail cannot hold that item. The
- * host sends it last, as
- * `{ role: "developer", content: [{ type: "input_text", text }] }`; the
- * template, the injector's call and the Codex converter's row are the same in
- * every published release checked from 18.1.11 to 19.8.9.
- *
- * At most the last item is left out, and only behind a prepared tail that ends
- * in a tool output: when the tail holds a new user turn, the host writes the
- * reminder into that turn instead. The caller compares what remains exactly, so
- * any other extra or changed item still differs.
- *
- * `cwd` is the session folder the extension context reports. The host renders
- * the same value with `\` turned into `/`, resolving no links and shortening
- * no home folder, so the two strings are compared as they are.
- */
-export function piWithoutCodexDateReminder(
-	sent: readonly unknown[],
-	prepared: readonly unknown[],
-	cwd: string | undefined,
-): readonly unknown[] {
-	const type = object(prepared.at(-1))?.type;
-	if (type !== "function_call_output" && type !== "custom_tool_call_output")
-		return sent;
-	const item = object(sent.at(-1));
-	return cwd &&
-		item?.role === "developer" &&
-		Object.keys(item).length === 2 &&
-		piDateReminderText(singleText(item.content, "input_text"), cwd)
-		? sent.slice(0, -1)
-		: sent;
-}
+/** Each date costs one prediction of the tail, inside the synchronous request hook. */
+const MAX_REMINDER_DATES = 32;
 
 /**
- * The same reminder in the other place Oh My Pi puts it: when the request
- * carries a new user turn, the injector makes the reminder the first text part
- * of the newest one instead of appending an item. Returns the sent items with
- * that part taken out of the last user row, or undefined when it is not there.
+ * The date reminders a continued request may carry: one text for each date it
+ * names, always with the session folder `cwd`, which the extension context
+ * reports. The host renders the same value with `\` turned into `/`, resolving
+ * no links and shortening no home folder. None without a folder or a real date.
  *
- * A person's own message can begin with the same text, so the caller compares
- * the items as sent first, and uses this result only when it equals the
- * prepared tail exactly.
+ * The date is the one thing the prepared messages cannot tell, so it is read
+ * from the request. The caller compares the whole request with each text at the
+ * host's place for it; a date that only a message mentions finds no such place.
  */
-export function piWithoutCodexUserDateReminder(
+export function piChainDateReminders(
 	sent: readonly unknown[],
 	cwd: string | undefined,
-): readonly unknown[] | undefined {
-	let index = sent.length - 1;
-	while (index >= 0 && object(sent[index])?.role !== "user") index--;
-	const row = object(sent[index]);
-	if (!cwd || !row || !Array.isArray(row.content)) return undefined;
-	const [first, ...content] = row.content;
-	if (!piDateReminderText(singleText([first], "input_text"), cwd))
-		return undefined;
-	const items = [...sent];
-	items[index] = { ...row, content };
-	return items;
+): string[] {
+	if (!cwd) return [];
+	const dates = new Set<string>();
+	for (const [, date] of JSON.stringify(sent).matchAll(
+		/Today: (\d{4}-\d{2}-\d{2}); current working directory: /g,
+	))
+		dates.add(date);
+	return [...dates]
+		.slice(0, MAX_REMINDER_DATES)
+		.map(
+			(date) =>
+				`<system-reminder>\nToday: ${date}; current working directory: '${cwd.replace(/\\/gu, "/")}'. Do not repeat this information in your reply.\n</system-reminder>`,
+		)
+		.filter((text) => piDateReminderText(text, cwd));
 }
 
 /**

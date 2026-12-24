@@ -1,8 +1,10 @@
 import {
+	PI_HISTORY_ORIGIN,
 	piAgentHistory,
 	piIsDeveloperHistory,
 	piOmpExcludedCustom,
 	piOmpIncomingAgentMessage,
+	piOmpMentionedMedia,
 } from "./pi-dispatch-agent-history";
 import { piOmitsTruncatedAssistant } from "./pi-dispatch-assistant-history";
 import type { PiChatHistoryModel } from "./pi-dispatch-chat-history";
@@ -10,7 +12,11 @@ import {
 	piOmpFoldedHistory,
 	piOmpFoldsUserMessages,
 } from "./pi-dispatch-omp-fold";
-import { piOmpUserCustomRow, piOmpUserHistory } from "./pi-dispatch-omp-user";
+import {
+	piOmpSteeringCustom,
+	piOmpUserCustomRow,
+	piOmpUserHistory,
+} from "./pi-dispatch-omp-user";
 import { piResponsesReplayedCalls } from "./pi-dispatch-responses-replay";
 import {
 	PI_OMP_RICH_TEXT_SINCE,
@@ -18,6 +24,13 @@ import {
 	piRichTextRowPattern,
 } from "./pi-dispatch-rich-text-row";
 import { piToolCallWireId } from "./pi-dispatch-tool-ids";
+import {
+	piReadsVideo,
+	piResponsesAudio,
+	piResponsesToolMedia,
+	piResponsesVideo,
+} from "./pi-dispatch-tool-media";
+import { piOmpWrittenText } from "./pi-foreign-native-text";
 import { ompVersionBefore } from "./pi-harness-kind";
 import { piUserRowFromRichText } from "./rich-text-parts-pi";
 
@@ -58,7 +71,10 @@ function joinText(texts: readonly TailText[]): TailText {
 	return new PiRichTextRowText(tokens);
 }
 
+// The notes of pi-ai providers/vision-guard.ts for a block the model cannot take.
 const OMITTED_IMAGE = "[image omitted: model does not support vision]";
+const OMITTED_AUDIO = "[audio omitted: model does not support audio]";
+const OMITTED_VIDEO = "[video omitted: model does not support video]";
 // The output Oh My Pi gives a call left without one (repairOrphanResponsesToolCalls,
 // openai-shared.ts:1701-1702 in 18.19.0 and 18.20.0, :1704-1705 in 18.20.3).
 const ORPHAN_TOOL_CALL_PLACEHOLDER =
@@ -157,6 +173,111 @@ function replayedTurnItems(
 }
 
 /**
+ * The rows of a message whose text Oh My Pi writes itself, or undefined when the
+ * message is of another kind. Throws when its fields cannot be read. A
+ * compaction summary is not among them: the host puts it first in the history,
+ * so the request that carries it never continues an earlier response.
+ */
+function writtenRows(
+	message: Record<string, unknown>,
+	model: PiChatHistoryModel,
+	ompHostVersion: string | undefined,
+): Record<string, unknown>[] | undefined {
+	const text = (source: Record<string, unknown>) => ({
+		type: "text",
+		text: piOmpWrittenText(source, ompHostVersion),
+	});
+	switch (message.role) {
+		case "bashExecution":
+		case "pythonExecution":
+			return message.excludeFromContext
+				? []
+				: [
+						{
+							role: "user",
+							content: [
+								text(message),
+								...(message.role === "bashExecution" &&
+								Array.isArray(message.images)
+									? message.images
+									: []),
+							],
+						},
+					];
+		case "branchSummary":
+			return [{ role: "user", content: [text(message)] }];
+		case "fileMention":
+			// Text files in a developer row, media files in a user row behind it.
+			return piAgentHistory([message], model.api, ompHostVersion).map(
+				(value) => {
+					const row = object(value);
+					const files = object(row && Reflect.get(row, PI_HISTORY_ORIGIN));
+					if (!row || !files || !Array.isArray(row.content))
+						throw new Error("unreadable file mention");
+					return {
+						role: piIsDeveloperHistory(row) ? "developer" : "user",
+						content: [text(files), ...row.content.slice(1)],
+					};
+				},
+			);
+		default:
+			return undefined;
+	}
+}
+
+/**
+ * Whether Oh My Pi may describe an image of this tail message in words for a
+ * model that cannot see it. The images of its own summaries are left alone.
+ */
+export function piTailHoldsImage(
+	value: unknown,
+	ompHostVersion?: string,
+): boolean {
+	const message = object(value);
+	const blocks =
+		message?.role === "bashExecution"
+			? message.images
+			: message?.role === "fileMention" && Array.isArray(message.files)
+				? message.files.flatMap((file) =>
+						piOmpMentionedMedia(object(file), ompHostVersion),
+					)
+				: message?.content;
+	return (
+		Array.isArray(blocks) &&
+		blocks.some((block) => object(block)?.type === "image")
+	);
+}
+
+/**
+ * Put the date reminder where Oh My Pi's DateCwdReminderInjector puts a changed
+ * one: in front of the newest user row of the tail, or in a developer row
+ * behind its last row when there is none (pi-coding-agent
+ * session/date-cwd-reminder.ts, the same places from 18.12.0 to 19.8.12). The
+ * injector works on the converted messages, before a tool result takes any in.
+ */
+function withReminder(
+	rows: Record<string, unknown>[],
+	reminder: string,
+): Record<string, unknown>[] {
+	let index = rows.length - 1;
+	while (index >= 0 && rows[index].role !== "user") index--;
+	if (index < 0) return [...rows, { role: "developer", content: reminder }];
+	const { content } = rows[index];
+	const reminded = [...rows];
+	reminded[index] = {
+		...rows[index],
+		content:
+			typeof content === "string"
+				? `${reminder}\n\n${content}`
+				: [
+						{ type: "text", text: reminder },
+						...(Array.isArray(content) ? content : []),
+					],
+	};
+	return reminded;
+}
+
+/**
  * Encode only the appended user/developer messages and paired tool results.
  * Unlike the full-request structural fence, a stored-response continuation must
  * prove the complete delta content. If a host rewrite cannot be represented,
@@ -167,6 +288,8 @@ function replayedTurnItems(
  * `messages` and `assistant` carry the call and result ids transformMessages
  * gives them (piDeduplicatedToolCallIds). When the continued response reused a
  * call id, the delta starts with the items replayedTurnItems describes.
+ *
+ * `reminder` is the text of a date reminder the host adds to this tail.
  */
 export function piEncodeChainTail(
 	messages: readonly unknown[],
@@ -174,6 +297,7 @@ export function piEncodeChainTail(
 	responseItems: readonly unknown[],
 	model: PiChatHistoryModel & { identity?: unknown },
 	ompHostVersion?: string,
+	reminder?: string,
 ): unknown[] | undefined {
 	const harmony = object(model.identity)?.class === "gpt-oss";
 	const text = (value: string) => {
@@ -273,11 +397,20 @@ export function piEncodeChainTail(
 				content: [
 					{ type: "text", text: new PiRichTextRowText(pattern.tokens) },
 					...(Array.isArray(message.content)
-						? message.content.filter((part) => object(part)?.type === "image")
+						? message.content.filter((part) => object(part)?.type !== "text")
 						: []),
 				],
 			});
 			continue;
+		}
+		try {
+			const written = writtenRows(message, model, ompHostVersion);
+			if (written) {
+				rows.push(...written);
+				continue;
+			}
+		} catch {
+			return undefined;
 		}
 		message = piOmpUserHistory(message, ompHostVersion);
 		if (message.role === "custom" || message.role === "hookMessage") {
@@ -292,19 +425,25 @@ export function piEncodeChainTail(
 				);
 				if (!row) return undefined;
 				message = row;
-			} else if (message.attribution === "user") {
-				// Only the user-attributed kinds whose exact row is modelled; any
-				// other kind may wrap its text differently.
-				const row =
-					message.role === "custom"
-						? piOmpUserCustomRow(message, ompHostVersion)
-						: undefined;
+			} else if (
+				message.role === "custom" &&
+				message.attribution === "user" &&
+				(message.customType === "skill-prompt" ||
+					piOmpSteeringCustom(message, ompHostVersion))
+			) {
+				// The user's own prompts. Every other kind, such as the hidden notice
+				// that names an attached audio or video file, is a developer row with
+				// its own content whoever it is attributed to (convertToLlm case
+				// "custom").
+				const row = piOmpUserCustomRow(message, ompHostVersion);
 				if (!row) return undefined;
-				// The host sends a custom message's text as a block, blank or not.
+				// The host sends a skill prompt's text as a block, blank or not, and
+				// leaves the text of a guest's prompt as it is.
 				message = {
 					...row,
 					content:
-						typeof row.content === "string"
+						typeof row.content === "string" &&
+						message.customType === "skill-prompt"
 							? [{ type: "text", text: row.content }]
 							: row.content,
 				};
@@ -319,31 +458,37 @@ export function piEncodeChainTail(
 					!piIsDeveloperHistory(developer)
 				)
 					return undefined;
-				// Codex keeps the developer role of these rows; plain and Azure
-				// Responses send them as user.
-				message = {
-					...developer,
-					role: model.api === "openai-codex-responses" ? "developer" : "user",
-				};
+				message = { ...developer, role: "developer" };
 			}
 		}
-		// Any other message, such as a shell command, has a text only the host
-		// knows, so it may not reach the folding below either.
+		// Any other message has a text only the host knows, so it may not reach
+		// the folding below either.
 		if (!["user", "developer", "toolResult"].includes(String(message.role)))
 			return undefined;
 		rows.push(message);
 	}
 	const items: unknown[] = [...replayed.items];
+	const reminded = reminder === undefined ? rows : withReminder(rows, reminder);
 	// Only the custom API names of other extensions leave open whether the host
 	// folds, and a request of theirs never continues a stored response.
 	const history =
 		piOmpFoldsUserMessages(model, ompHostVersion) === "always"
-			? piOmpFoldedHistory(rows, ompHostVersion)
-			: rows;
+			? piOmpFoldedHistory(reminded, ompHostVersion)
+			: reminded;
+	const supportsAudio = model.input?.includes("audio") === true;
+	const readsVideo = piReadsVideo(model);
+	// Audio and video a tool result cannot hold follow the run of results in a
+	// user message of their own.
+	let toolMedia: unknown[] = [];
+	const flushToolMedia = () => {
+		if (toolMedia.length) items.push({ role: "user", content: toolMedia });
+		toolMedia = [];
+	};
 	for (const value of history) {
 		const message = object(value);
 		if (!message) return undefined;
 		const user = message.role !== "toolResult";
+		if (user) flushToolMedia();
 		const content =
 			typeof message.content === "string" && user
 				? [{ type: "text", text: message.content }]
@@ -352,14 +497,42 @@ export function piEncodeChainTail(
 		const texts: TailText[] = [];
 		const images: unknown[] = [];
 		const ordered: unknown[] = [];
+		const media: unknown[] = [];
+		const addText = (value: TailText) => {
+			texts.push(value);
+			ordered.push({ type: "input_text", text: toolOutput([value], message) });
+		};
 		for (const value of content) {
-			const block = object(value);
+			let block = object(value);
+			if (block?.type === "audio" || block?.type === "video") {
+				// No host before 19.6.0 has these blocks.
+				if (ompVersionBefore(ompHostVersion, [19, 6, 0])) return undefined;
+				const { type, videoId, preview } = block;
+				if (type === "audio" ? supportsAudio : readsVideo) {
+					if (user)
+						media.push(
+							type === "audio"
+								? piResponsesAudio(block)
+								: piResponsesVideo(block),
+						);
+					else
+						addText(
+							type === "audio"
+								? "(audio attached in following user message)"
+								: `(video attached in following user message; inspect via video_read with video_id="${videoId}")`,
+						);
+					continue;
+				}
+				block =
+					type === "video" && object(preview)
+						? object(preview)
+						: {
+								type: "text",
+								text: type === "audio" ? OMITTED_AUDIO : OMITTED_VIDEO,
+							};
+			}
 			if (block?.type === "text" && isTailText(block.text)) {
-				texts.push(block.text);
-				ordered.push({
-					type: "input_text",
-					text: toolOutput([block.text], message),
-				});
+				addText(block.text);
 			} else if (block?.type === "image") {
 				const encoded = image(block);
 				if (!encoded) return undefined;
@@ -368,14 +541,20 @@ export function piEncodeChainTail(
 			} else return undefined;
 		}
 		if (user) {
-			// User input groups text before images; tool output retains block order.
+			// User input groups text, then images, then audio and video; tool output
+			// retains block order.
 			const input: unknown[] = texts
 				.filter((value) => typeof value !== "string" || value.trim())
 				.map((value) => ({ type: "input_text", text: mapText(value, text) }));
 			if (supportsImages) input.push(...images);
-			else if (images.length)
+			input.push(...media);
+			if (images.length && !supportsImages)
 				input.push({ type: "input_text", text: OMITTED_IMAGE });
-			if (input.length) items.push({ role: message.role, content: input });
+			// Codex keeps the role of a developer message; plain and Azure Responses
+			// send it as user.
+			const role =
+				model.api === "openai-codex-responses" ? message.role : "user";
+			if (input.length) items.push({ role, content: input });
 			continue;
 		}
 		if (
@@ -409,6 +588,8 @@ export function piEncodeChainTail(
 			call_id: id,
 			output,
 		});
+		toolMedia.push(...piResponsesToolMedia(message, model, ompHostVersion));
 	}
+	flushToolMedia();
 	return items;
 }

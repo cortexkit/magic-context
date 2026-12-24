@@ -2,32 +2,16 @@ import type { PiChatHistoryModel } from "./pi-dispatch-chat-history";
 import { ompVersionBefore } from "./pi-harness-kind";
 
 /*
- * Audio in a tool result. The OpenAI formats allow no audio there, so Oh My Pi
- * sends it in a user message of its own behind the last result of the run. Audio
- * reaches a tool result when the host folds a message into it (see
- * pi-dispatch-omp-fold.ts) or when a tool returns it.
+ * Audio and video in a tool result. The OpenAI formats allow neither there, so
+ * Oh My Pi sends them in a user message of its own behind the last result of the
+ * run. They reach a tool result when the host folds a message into it (see
+ * pi-dispatch-omp-fold.ts) or when a tool returns them.
  */
 
 function object(value: unknown): Record<string, unknown> | undefined {
 	return value && typeof value === "object" && !Array.isArray(value)
 		? (value as Record<string, unknown>)
 		: undefined;
-}
-
-function audioBlocks(
-	message: Record<string, unknown> | undefined,
-	model: PiChatHistoryModel | undefined,
-): Record<string, unknown>[] {
-	if (
-		!model?.input?.includes("audio") ||
-		message?.role !== "toolResult" ||
-		!Array.isArray(message.content)
-	)
-		return [];
-	return message.content.flatMap((value) => {
-		const block = object(value);
-		return block?.type === "audio" ? [block] : [];
-	});
 }
 
 /** The content types whose audio Chat Completions can carry (convertCompletionsAudio). */
@@ -58,40 +42,78 @@ export function piChatToolAudio(
 		: undefined;
 }
 
+/** The Responses part for one audio block (openai-shared.ts convertResponsesInputAudio, 19.6.0 to 19.8.12). */
+export function piResponsesAudio(
+	block: Record<string, unknown>,
+): Record<string, unknown> {
+	const format = object(block.format);
+	return {
+		type: "input_audio",
+		audio_url: `data:${block.mimeType};base64,${block.data}`,
+		...(format
+			? {
+					format:
+						format.type === "audio/pcm"
+							? {
+									type: "audio/pcm",
+									sample_rate: format.sampleRate ?? 16_000,
+								}
+							: { type: format.type },
+				}
+			: {}),
+	};
+}
+
+/**
+ * Whether the model is sent a video itself instead of its preview image. The
+ * host's catalogue writes the switch only for the plain Responses API.
+ */
+export function piReadsVideo(model: PiChatHistoryModel | undefined): boolean {
+	return object(model?.compat)?.supportsVideoRead === true;
+}
+
+/** The Responses part for one video block (convertResponsesInputVideoReference). */
+export function piResponsesVideo(
+	block: Record<string, unknown>,
+): Record<string, unknown> {
+	return {
+		type: "input_video_reference",
+		execution: "client",
+		video_id: block.videoId,
+	};
+}
+
 /**
  * The content parts a Responses converter moves out of one tool result, in
- * order. From 19.6.0 (openai-shared.ts encodeResponsesToolResultOutput, 19.8.10
- * :3303); earlier hosts know no audio blocks.
+ * order: audio for a model that hears it, video for one that reads it. From
+ * 19.6.0 (openai-shared.ts encodeResponsesToolResultOutput, 19.8.10 :3303);
+ * earlier hosts know neither block.
  */
-export function piResponsesToolAudio(
+export function piResponsesToolMedia(
 	source: unknown,
 	model: PiChatHistoryModel | undefined,
 	ompHostVersion?: string,
 ): unknown[] {
 	if (ompVersionBefore(ompHostVersion, [19, 6, 0])) return [];
 	const message = object(source);
-	return audioBlocks(message, model).flatMap((block) => {
-		const format = object(block.format);
-		return [
-			{
-				type: "input_text",
-				text: `Attached audio from ${message?.toolName || "tool"}${block.sourcePath ? ` (${block.sourcePath})` : ""}:`,
-			},
-			{
-				type: "input_audio",
-				audio_url: `data:${block.mimeType};base64,${block.data}`,
-				...(format
-					? {
-							format:
-								format.type === "audio/pcm"
-									? {
-											type: "audio/pcm",
-											sample_rate: format.sampleRate ?? 16_000,
-										}
-									: { type: format.type },
-						}
-					: {}),
-			},
-		];
+	if (message?.role !== "toolResult" || !Array.isArray(message.content))
+		return [];
+	const from = message.toolName || "tool";
+	const caption = (text: string) => ({ type: "input_text", text });
+	return message.content.flatMap((value) => {
+		const block = object(value);
+		if (block?.type === "audio" && model?.input?.includes("audio"))
+			return [
+				caption(
+					`Attached audio from ${from}${block.sourcePath ? ` (${block.sourcePath})` : ""}:`,
+				),
+				piResponsesAudio(block),
+			];
+		if (block?.type === "video" && piReadsVideo(model))
+			return [
+				caption(`Attached video from ${from} (video_id: ${block.videoId}):`),
+				piResponsesVideo(block),
+			];
+		return [];
 	});
 }

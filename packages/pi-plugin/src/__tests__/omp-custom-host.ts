@@ -209,6 +209,7 @@ export const loadCustomHost = async (
 	// 19.x has no Gemini CLI provider; Kiro exists from 18.22.2 on.
 	const geminiCli = await optional("google-gemini-cli");
 	const kiro = await optional("kiro/stream");
+	const reminders = await import(`${agent}src/session/date-cwd-reminder.ts`);
 
 	/** What the host hands the provider for `prepared`, the context hook's result. */
 	const convert = (
@@ -291,6 +292,17 @@ export const loadCustomHost = async (
 			(api !== "kiro-api" || !!kiro),
 		convert,
 		encode,
+		/** The items a request has behind `previous` and its response, or null. */
+		delta: shared.buildResponsesDeltaInput as (
+			previous: Body,
+			responseItems: readonly unknown[],
+			current: Body,
+		) => unknown[] | null,
+		/** What puts the date reminder into a converted history. */
+		reminders: () =>
+			new reminders.DateCwdReminderInjector() as {
+				transform(context: Body, date: string, cwd: string): Body;
+			},
 		/** The provider request for `prepared`. */
 		send: (prepared: readonly Message[], model: CustomHostModel) =>
 			encode(convert(prepared, model), model),
