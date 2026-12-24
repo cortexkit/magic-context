@@ -1,5 +1,6 @@
 import { isRecord } from "../../shared/record-type-guard";
 import { stableStringify } from "../../shared/stable-json";
+import { ATTACHMENT_FALLBACK_TOKENS, estimateNativeMediaImageTokens } from "./image-token-estimate";
 import { providerVisiblePart } from "./provider-visible-parts";
 import { estimateTokens } from "./read-session-formatting";
 import type { RawMessage } from "./read-session-raw";
@@ -437,6 +438,13 @@ function estimateNonToolPart(
         addBreakdown(breakdown, "reasoning", estimateTokens(reasoningText));
         return true;
     }
+    // The encoded bytes of an attachment are not text. To count them as text gives a size
+    // that is far too large, and holds the serving thread for about 0.7 s for each MB.
+    if (type === "media") {
+        const image = estimateNativeMediaImageTokens(part);
+        addBreakdown(breakdown, image > 0 ? "image" : "other", image || ATTACHMENT_FALLBACK_TOKENS);
+        return true;
+    }
     if (looksImageLike(part)) {
         addBreakdown(
             breakdown,
@@ -449,7 +457,11 @@ function estimateNonToolPart(
     }
     if (type.includes("file") || type === "source") {
         const content = firstStringField(part, ["content", "text", "source"]);
+        const inline =
+            typeof part.data === "string" ||
+            (typeof part.url === "string" && part.url.startsWith("data:"));
         if (content) addBreakdown(breakdown, "text", estimateTokens(content));
+        else if (inline) addBreakdown(breakdown, "other", ATTACHMENT_FALLBACK_TOKENS);
         else addBreakdown(breakdown, "other", estimateStructured(part));
         return true;
     }

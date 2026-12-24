@@ -10,7 +10,9 @@
 import { isRecord } from "../../shared/record-type-guard";
 
 const IMAGE_TOKEN_DIVISOR = 750;
-const IMAGE_FALLBACK_TOKENS = 1200; // ~ 950×950 mid-size image
+/** About a 950×950 image. Also the flat size of an attachment that cannot be measured. */
+export const ATTACHMENT_FALLBACK_TOKENS = 1200;
+const IMAGE_FALLBACK_TOKENS = ATTACHMENT_FALLBACK_TOKENS;
 const IMAGE_TOKEN_CAP = 4500; // Anthropic's max for a single image
 
 /**
