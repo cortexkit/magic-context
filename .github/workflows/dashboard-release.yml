@@ -121,7 +121,7 @@ jobs:
       - uses: ./.github/actions/setup-bun
 
       - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: ${{ matrix.settings.target }}
 

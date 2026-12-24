@@ -47,7 +47,7 @@ const localActions = new Set([
     "./.github/actions/setup-bun",
     installWorkspace,
     "actions/setup-node@v4",
-    "dtolnay/rust-toolchain@stable",
+    "dtolnay/rust-toolchain@1.100.1",
     "taiki-e/install-action@v2",
     "actions/cache@v4",
     "actions/cache/restore@v4",

@@ -100,9 +100,9 @@ jobs:
         with:
           ref: ${{ needs.verify.outputs.revision }}
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
-          toolchain: stable-${{ matrix.host }}
+          toolchain: 1.100.1-${{ matrix.host }}
       - uses: actions/setup-python@v5
         if: runner.os == 'macOS'
         with:

@@ -337,7 +337,7 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
       - uses: ./.github/actions/setup-bun
       - name: Resolve Cargo.lock crate pins
         id: cargo-pins
@@ -425,7 +425,7 @@ jobs:
       actions: read
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
       - uses: ./.github/actions/setup-bun
       - name: Install workspace dependencies
         run: bash scripts/ci/install-workspace.sh --frozen-lockfile

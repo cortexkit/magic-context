@@ -30,6 +30,9 @@ env:
   RUSTUP_MAX_RETRIES: "10"
   CARGO_NET_RETRY: "10"
 
+# Every workflow names the Rust version it uses, so a new release with stricter
+# lints doesn't turn the checks red by itself. Raise it in all of them at once.
+#
 # Pipeline shape on every push to master/main:
 #
 #   Artifact consumers start only after their producers succeed, so they cannot
@@ -72,7 +75,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: rustfmt
       - name: Install dependencies
@@ -689,7 +692,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: clippy, rustfmt
 
@@ -734,7 +737,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: clippy
       - name: Clippy (including integration targets)
@@ -747,7 +750,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
       - uses: ./.github/actions/setup-bun
       - name: Install workspace dependencies for migration-oracle tests
         uses: ./.github/actions/install-workspace
@@ -763,7 +766,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/setup-bun
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
       - uses: actions/cache@v4
         with:
           path: |
@@ -815,7 +818,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest@0.9.152
@@ -841,7 +844,7 @@ jobs:
         shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest@0.9.152
@@ -905,7 +908,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
 
       - uses: ./.github/actions/setup-bun
 
@@ -1002,7 +1005,7 @@ jobs:
       actions: read
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
       - uses: ./.github/actions/setup-bun
       - name: Install workspace dependencies
         uses: ./.github/actions/install-workspace
@@ -1065,7 +1068,7 @@ jobs:
       actions: read
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
       - uses: ./.github/actions/setup-bun
       - name: Install workspace dependencies
         uses: ./.github/actions/install-workspace
