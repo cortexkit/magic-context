@@ -1100,9 +1100,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-tls"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "051ade93e0e86daa8024925aca726cf191cfc1b51889e5f94b7d2da3eea05828"
+checksum = "086701ef9d9603f858eaf49668b7a34c83025b6274795ed4159e8313f6ba31b7"
 dependencies = [
  "base64 0.22.1",
  "percent-encoding",

@@ -102,7 +102,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum"] }
 # Asks the computer's own certificate list when the built-in one doesn't know
 # an issuer, and finds the proxy in the computer's network settings (`tls.rs`).
-cortexkit-tls = "=0.1.1"
+cortexkit-tls = "=0.1.2"
 # The module publishes its bus events itself, as Plexus does (`bus.rs`): a
 # NATS credential from ck-bus, a JetStream publish, the fleet's subject names.
 cortexkit-bus-nats = "=0.5.10"
