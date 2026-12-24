@@ -68,23 +68,16 @@ import {
 	getProjectEmbeddingSnapshot,
 } from "@magic-context/core/features/magic-context/memory/embedding";
 import { invalidateMemory } from "@magic-context/core/features/magic-context/memory/embedding-cache";
+import { createMemoryVisibilityPolicy } from "@magic-context/core/features/magic-context/memory/memory-visibility";
 import { computeNormalizedHash } from "@magic-context/core/features/magic-context/memory/normalize-hash";
 import {
 	normalizeStoredProjectPath,
 	resolveProjectIdentityForSession,
-	storedPathBelongsToIdentity,
 } from "@magic-context/core/features/magic-context/memory/project-identity";
 import {
 	type ContextDatabase,
 	queueMemoryMutation,
 } from "@magic-context/core/features/magic-context/storage";
-import {
-	expandWorkspaceIdentitySetWithAliases,
-	resolveStoredPathWorkspaceIdentity,
-	resolveWorkspaceIdentitySet,
-	resolveWorkspaceShareCategories,
-	storedPathBelongsToWorkspace,
-} from "@magic-context/core/features/magic-context/workspaces";
 import { log } from "@magic-context/core/shared/logger";
 import {
 	CTX_MEMORY_DESCRIPTION,
@@ -490,64 +483,15 @@ export function createCtxMemoryTool(
 				});
 				if (scopeRefusal) return err(scopeRefusal);
 			}
-			const workspaceIdentitySet = resolveWorkspaceIdentitySet(
-				deps.db,
-				projectIdentity,
-			);
-			const expandedWorkspace = expandWorkspaceIdentitySetWithAliases(
-				deps.db,
-				workspaceIdentitySet.identities,
-			);
-			const workspaceVisibleIdentities =
-				workspaceIdentitySet.identities.length > 1
-					? expandedWorkspace.expandedIdentities
-					: workspaceIdentitySet.identities;
-			const targetIdentityForStoredPath = (rawProjectPath: string) =>
-				workspaceIdentitySet.identities.length > 1
-					? (resolveStoredPathWorkspaceIdentity(
-							rawProjectPath,
-							workspaceIdentitySet.identities,
-							expandedWorkspace.canonicalIdentityByStoredPath,
-						) ?? normalizeStoredProjectPath(rawProjectPath))
-					: normalizeStoredProjectPath(rawProjectPath);
-			// The workspace's share-category policy matches the render path.
-			// null means there is no workspace filter; a workspaced caller gets
-			// an explicit list where [] shares no foreign categories.
-			const toolShareCategories =
-				workspaceIdentitySet.identities.length > 1
-					? resolveWorkspaceShareCategories(deps.db, projectIdentity)
-					: null;
-			// Visibility is the READ contract: own memories are visible in every
-			// category, while foreign workspace memories are visible only in
-			// categories the workspace explicitly shares. Mutations by primary
-			// agents use memoryOwnedByTool below so shared visibility never
-			// grants write access to another project.
-			const memoryVisibleToTool = (memory: Memory): boolean => {
-				if (workspaceIdentitySet.identities.length <= 1) {
-					return storedPathBelongsToIdentity(
-						memory.projectPath,
-						projectIdentity,
-					);
-				}
-				if (
-					!storedPathBelongsToWorkspace(
-						memory.projectPath,
-						workspaceIdentitySet.identities,
-						workspaceVisibleIdentities,
-						expandedWorkspace.canonicalIdentityByStoredPath,
-					)
-				) {
-					return false;
-				}
-				const isOwn =
-					targetIdentityForStoredPath(memory.projectPath) === projectIdentity;
-				if (isOwn) return true;
-				return toolShareCategories?.includes(memory.category) ?? false;
-			};
-			const memoryOwnedByTool = (memory: Memory): boolean =>
-				workspaceIdentitySet.identities.length > 1
-					? targetIdentityForStoredPath(memory.projectPath) === projectIdentity
-					: storedPathBelongsToIdentity(memory.projectPath, projectIdentity);
+			// Who may read and who may change a memory comes from the policy every
+			// host shares. Own memories are visible in every category; another
+			// workspace project's only while they are current, marked shareable and
+			// in a category the workspace shares. Primary agents change only what
+			// they own, so being able to read a memory never lets them edit it.
+			const visibility = createMemoryVisibilityPolicy(deps.db, projectIdentity);
+			const targetIdentityForStoredPath = visibility.identityFor;
+			const memoryVisibleToTool = visibility.visible;
+			const memoryOwnedByTool = visibility.owned;
 			const snapshot = getProjectEmbeddingSnapshot(projectIdentity);
 			if (
 				snapshot
@@ -819,7 +763,7 @@ export function createCtxMemoryTool(
 					if (inactive) {
 						return err(inactiveMemoryError(inactive.id, "merging"));
 					}
-				} else if (workspaceIdentitySet.identities.length > 1) {
+				} else if (visibility.workspaced) {
 					// The dreamer keeps cross-PROJECT merge power (#5971) OUTSIDE a
 					// workspace, but INSIDE a workspace per-category sharing is the
 					// user's explicit privacy boundary the dreamer honors too: a

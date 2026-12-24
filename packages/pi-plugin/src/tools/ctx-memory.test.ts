@@ -1382,6 +1382,75 @@ describe("createCtxMemoryTool", () => {
 			}
 		});
 
+		it("shows another workspace project's memory only while it is shareable and current", async () => {
+			const db = createTestDb();
+			try {
+				const ctx = fakeContext("ses-get-shared") as never;
+				const ownIdentity = resolveProjectIdentity(
+					(ctx as { cwd: string }).cwd,
+				);
+				db.exec(`
+					INSERT INTO workspaces (id, name, created_at, updated_at, share_categories)
+					VALUES (1, 'ws', 1, 1, '["CONSTRAINTS"]');
+					INSERT INTO workspace_members (workspace_id, project_path, display_name, display_path, added_at)
+					VALUES (1, '${ownIdentity}', 'Own', '${ownIdentity}', 1),
+					       (1, 'git:foreign', 'Foreign', '/foreign', 1);
+				`);
+				const insert = (projectPath: string, content: string, set: string) => {
+					const memory = insertMemory(db, {
+						projectPath,
+						category: "CONSTRAINTS",
+						content,
+					});
+					db.prepare(`UPDATE memories SET ${set} WHERE id = ?`).run(memory.id);
+					return memory;
+				};
+				const shared = "shareable = 1, scope = 'project'";
+				const visible = [
+					insert("git:foreign", "shared foreign memory", shared),
+					insert(ownIdentity, "private own memory", "shareable = 0"),
+				];
+				const hidden = [
+					insert("git:foreign", "private foreign memory", "shareable = 0"),
+					insert(
+						"git:foreign",
+						"archived foreign memory",
+						`${shared}, status = 'archived'`,
+					),
+					insert(
+						"git:foreign",
+						"expired foreign memory",
+						`${shared}, expires_at = 0`,
+					),
+				];
+				const primary = createCtxMemoryTool({
+					db,
+					memoryEnabled: true,
+					embeddingEnabled: false,
+					allowDreamerActions: false,
+				});
+
+				const result = await primary.execute(
+					"call-get-shared",
+					{ action: "get", ids: [...visible, ...hidden].map(({ id }) => id) },
+					new AbortController().signal,
+					undefined,
+					ctx,
+				);
+
+				const text = result.content[0]?.text ?? "";
+				for (const memory of visible) expect(text).toContain(memory.content);
+				for (const memory of hidden) {
+					expect(text).toContain(
+						`id ${memory.id}: not found or not visible from this project`,
+					);
+					expect(text).not.toContain(memory.content);
+				}
+			} finally {
+				closeQuietly(db);
+			}
+		});
+
 		it("rejects >20 ids with a clear error", async () => {
 			const db = createTestDb();
 			try {
