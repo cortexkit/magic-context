@@ -23,6 +23,28 @@ fn nats_address(ports: &std::path::Path) -> Option<std::net::SocketAddr> {
         .ok()
 }
 
+/// Written to stderr itself: the test harness hides what a passing test
+/// prints, and a test skipped this way counts as passed.
+fn skipped(test: &str) {
+    use std::io::Write;
+    let _ = writeln!(
+        std::io::stderr(),
+        "skipped: {test}: nats-server is not on PATH"
+    );
+}
+
+/// The harness names a test's thread after it. With one test thread it uses
+/// the main thread instead, where a runner that starts one process per test
+/// gives the name after `--exact`.
+fn running_test() -> String {
+    std::thread::current()
+        .name()
+        .filter(|name| *name != "main")
+        .map(str::to_owned)
+        .or_else(|| std::env::args().skip_while(|arg| arg != "--exact").nth(1))
+        .unwrap_or_else(|| "a bus renewal test".into())
+}
+
 struct LocalNats {
     child: std::process::Child,
     _dir: tempfile::TempDir,
@@ -58,7 +80,7 @@ impl LocalNats {
                     std::env::var_os("MC_REQUIRE_NATS_SERVER").is_none(),
                     "nats-server is required by MC_REQUIRE_NATS_SERVER; install NATS Server v2.15.0 from https://github.com/nats-io/nats-server/releases/tag/v2.15.0 and add it to PATH"
                 );
-                eprintln!("skipped: nats-server is not on PATH");
+                skipped(&running_test());
                 return None;
             }
             Err(error) => panic!("could not start nats-server: {error}"),
@@ -2256,14 +2278,17 @@ async fn bus_health_degrades_at_sixty_seconds_and_recovers_at_sixty_one() {
     let (bus, source) = counted_local_bus(server.addr, server.addr, None, false);
     let (_dir, handler) = health_fixture(&bus);
     let generation = stop_bus(server, &bus).await;
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(59)).await;
+    let start = bus.reachability.outage_since().expect("the socket is down");
+    let elapsed = |seconds| {
+        bus.reachability
+            .set_clock(start, Duration::from_secs(seconds));
+    };
+    elapsed(59);
     // An installed session still exists, even though its socket is down.
     assert_bus_health(&handler, true, false).await;
-    tokio::time::advance(Duration::from_secs(1)).await;
+    elapsed(60);
     assert_bus_health(&handler, true, true).await;
-    tokio::time::advance(Duration::from_secs(1)).await;
-    tokio::time::resume();
+    elapsed(61);
     let _server = LocalNats::start_on(port.into()).await.unwrap();
     let (_session, current) = bus.session_with_generation().await.unwrap();
     assert_eq!(current, generation + 1);
@@ -2407,17 +2432,19 @@ async fn bus_health_keeps_the_outage_start_when_renewal_fails_during_it() {
     let bus = local_bus(addr);
     let (_dir, handler) = health_fixture(&bus);
     stop_bus(server, &bus).await;
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(40)).await;
+    let start = bus.reachability.outage_since().expect("the socket is down");
+    let elapsed = |seconds| {
+        bus.reachability
+            .set_clock(start, Duration::from_secs(seconds));
+    };
+    elapsed(40);
     assert_bus_health(&handler, true, false).await;
     enter_renewal_window(&bus, ([127, 0, 0, 1], 0).into()).await;
-    tokio::time::resume();
     assert!(bus.session().await.is_err());
     assert!(bus.session().await.is_err());
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(19)).await;
+    elapsed(59);
     assert_bus_health(&handler, false, false).await;
-    tokio::time::advance(Duration::from_secs(1)).await;
+    elapsed(60);
     assert_bus_health(&handler, false, true).await;
 }
 

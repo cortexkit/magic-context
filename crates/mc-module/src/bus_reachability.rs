@@ -21,6 +21,9 @@ struct State {
     observed: Option<Observed>,
     published: bool,
     since: Option<Instant>,
+    /// Set by a test, so real socket work can't lengthen the outage it measures.
+    #[cfg(test)]
+    clock: Option<Instant>,
 }
 
 struct Observed {
@@ -38,6 +41,14 @@ impl Drop for Observed {
 }
 
 impl State {
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(now) = self.clock {
+            return now;
+        }
+        Instant::now()
+    }
+
     fn sample(&mut self) -> bool {
         let reachable = self.observed.as_ref().is_some_and(|installed| {
             // A test session can use an in-memory publisher instead of NATS.
@@ -60,7 +71,8 @@ impl State {
             // even if the state receiver missed a brief reconnect.
             self.since = Some(disconnected);
         } else {
-            self.since.get_or_insert_with(Instant::now);
+            let now = self.now();
+            self.since.get_or_insert(now);
         }
         reachable
     }
@@ -73,6 +85,8 @@ impl Reachability {
                 observed: None,
                 published: false,
                 since: Some(started),
+                #[cfg(test)]
+                clock: None,
             })),
             #[cfg(test)]
             observer_gate: Arc::default(),
@@ -147,11 +161,12 @@ impl Reachability {
     pub(super) fn health(&self) -> (bool, bool) {
         let mut state = self.state.lock().unwrap();
         let reachable = state.sample();
+        let now = state.now();
         (
             state.published || reachable,
             state
                 .since
-                .is_some_and(|since| since.elapsed() >= DEGRADE_AFTER),
+                .is_some_and(|since| now.saturating_duration_since(since) >= DEGRADE_AFTER),
         )
     }
 
@@ -159,6 +174,12 @@ impl Reachability {
         let mut state = self.state.lock().unwrap();
         state.sample();
         state.since
+    }
+
+    /// Stop this clock `elapsed` after the outage's recorded start.
+    #[cfg(test)]
+    pub(super) fn set_clock(&self, start: Instant, elapsed: Duration) {
+        self.state.lock().unwrap().clock = Some(start + elapsed);
     }
 
     #[cfg(test)]

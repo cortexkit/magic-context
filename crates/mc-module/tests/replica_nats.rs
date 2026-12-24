@@ -42,6 +42,16 @@ fn nats_server() -> Option<PathBuf> {
     binary
 }
 
+/// Written to stderr itself: the test harness hides what a passing test
+/// prints, and a test skipped this way counts as passed.
+fn skipped(test: &str) {
+    use std::io::Write;
+    let _ = writeln!(
+        std::io::stderr(),
+        "skipped: {test}: nats-server is not on PATH"
+    );
+}
+
 /// A `nats-server` with JetStream in the `hub` domain, its store in a
 /// folder of its own, on a port of its own.
 struct Server {
@@ -310,7 +320,7 @@ async fn exchange(source: &Computer, destination: &Computer, seq: u64, contents:
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_stores_share_a_create_an_edit_and_a_delete_and_go_on_after_a_restart() {
     let Some(binary) = nats_server() else {
-        println!("skipped: no nats-server on PATH");
+        skipped("two_stores_share_a_create_an_edit_and_a_delete_and_go_on_after_a_restart");
         return;
     };
     let mut server = Server::start(binary);
@@ -350,7 +360,7 @@ async fn two_stores_share_a_create_an_edit_and_a_delete_and_go_on_after_a_restar
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_full_stream_is_read_as_full_and_a_message_it_holds_is_still_acknowledged() {
     let Some(binary) = nats_server() else {
-        println!("skipped: no nats-server on PATH");
+        skipped("a_full_stream_is_read_as_full_and_a_message_it_holds_is_still_acknowledged");
         return;
     };
     let server = Server::start(binary);
