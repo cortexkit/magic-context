@@ -8,10 +8,10 @@ use cortexkit_role_llm_runner::{read::ReadPage as RunnerPage, wire::read_reply};
 use mc_module::index::{Extend, Index};
 use serde_json::{json, Value};
 
-const KEPT: &[u8] = include_bytes!("../testdata/notice-keep-1122/entry-kept-notice.json");
-const UNKEPT: &[u8] = include_bytes!("../testdata/notice-keep-1122/entry-notice.json");
-const DISPLAY_READ: &[u8] = include_bytes!("../testdata/notice-keep-1122/keep-read.json");
-const DEFAULT_READ: &[u8] = include_bytes!("../testdata/notice-keep-1122/keep-default-read.json");
+const KEPT: &[u8] = include_bytes!("../testdata/notice-keep-1201/entry-kept-notice.json");
+const UNKEPT: &[u8] = include_bytes!("../testdata/notice-keep-1201/entry-notice.json");
+const DISPLAY_READ: &[u8] = include_bytes!("../testdata/notice-keep-1201/keep-read.json");
+const DEFAULT_READ: &[u8] = include_bytes!("../testdata/notice-keep-1201/keep-default-read.json");
 
 #[test]
 fn compaction_entries_and_notices_decode_and_match_their_wire_digests() {
