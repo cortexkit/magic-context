@@ -17,7 +17,6 @@ use super::consumer::{self, HoldError, Package, Trim, KIND};
 use super::{EntorhinalPacks, Loader, READ_DEADLINE};
 use crate::bus::Bus;
 use crate::client::{EntorhinalRefusal, RunnerClient};
-use crate::config::review;
 use crate::context_db::ContextDb;
 use crate::entorhinal_changes::{spawn_marker, MarkerTask, WatchState};
 
@@ -307,7 +306,7 @@ impl State {
             if outcome == AckOutcome::Accepted {
                 if let Some(db) = db {
                     record_task_kinds(db, &id, &consumer::task_kinds(&held));
-                    self.restart_due = review::names_other_tasks(&super::installed_task_kinds(db));
+                    self.restart_due = settings_name_other_tasks(db);
                 }
             }
             progress.done = outcome != AckOutcome::Retry;
@@ -352,6 +351,19 @@ enum AckOutcome {
     Done,
     ReplacedByReady,
     Retry,
+}
+
+/// Whether Settings names other nightly tasks than the installed packs declare
+/// now. A build that reads its settings from files declares no settings to the
+/// service, so a restart would change nothing there.
+fn settings_name_other_tasks(db: &ContextDb) -> bool {
+    #[cfg(any(test, feature = "managed-settings"))]
+    return crate::config::review::names_other_tasks(&super::installed_task_kinds(db));
+    #[cfg(not(any(test, feature = "managed-settings")))]
+    {
+        let _ = db;
+        false
+    }
 }
 
 /// Record the task kinds of the install Entorhinal just accepted, which the
