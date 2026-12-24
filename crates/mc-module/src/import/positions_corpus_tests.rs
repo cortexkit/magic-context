@@ -56,7 +56,7 @@ fn the_corpus_chat_maps_every_summary_and_ordinal() {
     };
 
     // The 0.49 store.
-    let mut store = Connection::open_in_memory().unwrap();
+    let store = Connection::open_in_memory().unwrap();
     store
         .execute_batch(
             "CREATE TABLE compartments (id INTEGER, session_id TEXT, harness TEXT, sequence INTEGER,
@@ -151,7 +151,7 @@ fn the_corpus_chat_maps_every_summary_and_ordinal() {
         harness: "opencode2".into(),
         session: SESSION.into(),
     };
-    let positions = build(&mut store, &source, &list, Some(&opencode)).unwrap();
+    let positions = build(&store, &source, &list, Some(&opencode)).unwrap();
     assert!(matches!(positions.mappings["opencode"], Mapping::History));
     assert!(matches!(positions.mappings["opencode2"], Mapping::History));
 

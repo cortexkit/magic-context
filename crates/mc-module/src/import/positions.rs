@@ -1264,7 +1264,7 @@ mod tests {
 
     #[test]
     fn pi_import_counts_other_warnings_and_refuses_a_fallback_in_its_prefix() {
-        let mut db = Connection::open_in_memory().unwrap();
+        let db = Connection::open_in_memory().unwrap();
         db.execute_batch("CREATE TABLE schema_migrations_meta (key TEXT, value TEXT);
             CREATE TABLE compartments (id INTEGER, session_id TEXT, harness TEXT, sequence INTEGER,
               start_message INTEGER, end_message INTEGER, start_message_id TEXT, end_message_id TEXT);
@@ -1294,9 +1294,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            build(&mut db, &source, &list, None)
-                .unwrap()
-                .alignment_warnings,
+            build(&db, &source, &list, None).unwrap().alignment_warnings,
             2
         );
         db.execute(
@@ -1307,7 +1305,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            build(&mut db, &source, &list, None),
+            build(&db, &source, &list, None),
             Err(Refusal::ListMismatch {
                 detail: Cause {
                     cause: ListMismatchCause::PiAlignmentFallback

@@ -84,7 +84,7 @@ fn native(list: &ImportList, summaries: &[Stored<'_>]) -> Result<Mapped, Refusal
         harness: "opencode2".into(),
         session: SESSION.into(),
     };
-    let positions = build(&mut snapshot(summaries), &source, list, None)?;
+    let positions = build(&snapshot(summaries), &source, list, None)?;
     Ok(mapped(&positions.summaries))
 }
 

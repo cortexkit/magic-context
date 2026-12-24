@@ -116,8 +116,8 @@ fn converted(
 ) -> Result<Mapped, Refusal> {
     let dir = tempfile::tempdir().unwrap();
     let database = opencode1(&dir, v1);
-    let mut db = snapshot("opencode", summaries, recorded);
-    let positions = build(&mut db, &source(), list, Some(&database))?;
+    let db = snapshot("opencode", summaries, recorded);
+    let positions = build(&db, &source(), list, Some(&database))?;
     Ok(mapped(&positions))
 }
 
@@ -306,8 +306,8 @@ const OC2_RECORDED: [(&str, i64); 4] = [("m1", 1), ("m2", 2), ("m3", 3), ("m4", 
 #[test]
 fn an_opencode2_ordinal_after_an_unnumbered_row_lands_on_its_recorded_message() {
     let list = list(&OC2_LISTED);
-    let mut db = snapshot("opencode2", &[(1, 1, 2, "m1", "m2")], &OC2_RECORDED);
-    let positions = build(&mut db, &source(), &list, None).unwrap();
+    let db = snapshot("opencode2", &[(1, 1, 2, "m1", "m2")], &OC2_RECORDED);
+    let positions = build(&db, &source(), &list, None).unwrap();
     assert_eq!(mapped(&positions), [row(1, 2, "m1", "m2")]);
     // An event range over 0.49's m3..m4 and a note anchored on its m3.
     assert_eq!(positions.range("opencode2", 3, 4), Some((4, 5)));
@@ -322,8 +322,8 @@ fn an_opencode2_ordinal_after_an_unnumbered_row_lands_on_its_recorded_message() 
 #[test]
 fn an_opencode2_chat_with_only_notes_still_translates_its_ordinals() {
     let list = list(&OC2_LISTED);
-    let mut db = snapshot("opencode2", &[], &OC2_RECORDED);
-    let positions = build(&mut db, &source(), &list, None).unwrap();
+    let db = snapshot("opencode2", &[], &OC2_RECORDED);
+    let positions = build(&db, &source(), &list, None).unwrap();
     assert_eq!(positions.ordinal("opencode2", 3), Some(4));
     assert_eq!(positions.ordinal("opencode2", 5), None);
 }
@@ -338,8 +338,8 @@ fn an_opencode2_chat_whose_history_matches_the_list_keeps_identity() {
     ];
     let list = list(&listed);
     let recorded = [("m1", 1), ("m2", 2), ("m3", 3)];
-    let mut db = snapshot("opencode2", &[(1, 1, 2, "m1", "m2")], &recorded);
-    let positions = build(&mut db, &source(), &list, None).unwrap();
+    let db = snapshot("opencode2", &[(1, 1, 2, "m1", "m2")], &recorded);
+    let positions = build(&db, &source(), &list, None).unwrap();
     assert_eq!(positions.range("opencode2", 3, 4), Some((3, 4)));
     assert_eq!(positions.ordinal("opencode2", 4), Some(4));
 }
