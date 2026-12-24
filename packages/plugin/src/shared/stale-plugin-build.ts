@@ -89,7 +89,10 @@ export interface StalePluginBuild {
 export function classifyStalePluginBuild(error: unknown): StalePluginBuild | null {
     if (error instanceof StalePluginBuildError) return error.build;
     const message = error instanceof Error ? error.message : String(error);
-    const missing = message.match(/(?:Cannot find module|ENOENT reading)\s+(['"])(.*?)\1/);
+    // Bun 1.4 writes "ENOENT reading", Bun 1.5 writes "Could not read" with the cause at the end.
+    const missing =
+        message.match(/(?:Cannot find module|ENOENT reading)\s+(['"])(.*?)\1/) ??
+        message.match(/Could not read\s+(['"])(.*?)\1: .*\(ENOENT\)/);
     if (!missing) return null;
     let chunk = absolutePath(missing[2]);
     if (!chunk && /^\.\.?[/\\]/.test(missing[2])) {
