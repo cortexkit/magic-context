@@ -2880,7 +2880,7 @@ describe("mustMaterializePi — SOFT/HARD taxonomy (parity with OpenCode)", () =
 		);
 		try {
 			const state = {
-				...piState("019de471-4fdc-762d-9286-624dfad0b5fe", cwd),
+				...piState("00000000-0000-7000-8000-000000000001", cwd),
 				projectIdentity: "git:f78f6db52b23c81d58dae3879c9383f550ec180e",
 				injectionBudgetTokens: 15_000,
 				historyBudgetTokens: 27_540,

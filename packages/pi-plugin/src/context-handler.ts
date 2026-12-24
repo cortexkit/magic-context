@@ -2272,7 +2272,7 @@ function readCurrentBranch(
  * Algorithm — mirrors @earendil-works/pi-coding-agent's
  * `buildSessionContext` implementation (see node_modules/.../core/
  * session-manager.js:108 and our copy of the algorithm in this repo's
- * earlier debug session for `ses_21cba3abaffenqSinaCFbAFF3E`):
+ * earlier debug session for `ses_example0000000000000000011`):
  *
  *   1. Find the LATEST compaction entry on the branch (if any).
  *   2. If a compaction exists:

@@ -19,8 +19,8 @@ import {
 import { referenceParsePiSessionFile } from "./analyze-pi-cache-busts-reference.test-support";
 
 const temporaryDirectories: string[] = [];
-const targetId = "019de471-4fdc-762d-9286-624dfad0b5fe";
-const otherId = "019de471-4fdc-762d-9286-624dfad0b5ff";
+const targetId = "00000000-0000-7000-8000-000000000001";
+const otherId = "00000000-0000-7000-8000-0000000000ff";
 
 function temporaryDirectory(): string {
 	const directory = createTestTempDirFromPath(
@@ -113,7 +113,7 @@ describe("Pi cache-bust targeted discovery", () => {
 			actual.sort((left, right) => left.path.localeCompare(right.path)),
 		).toEqual(expected);
 		const prefix = await __test.discoverPiSessionFiles([root], (id) =>
-			id.startsWith("019de471"),
+			id.startsWith("00000000"),
 		);
 		expect(prefix).toHaveLength(files.length);
 	});
@@ -178,7 +178,7 @@ describe("Pi cache-bust targeted discovery", () => {
 			expect(line.length).toBe(256);
 			const block = Buffer.concat(Array.from({ length: 1024 }, () => line));
 			for (let index = 0; index < fileCount; index += 1) {
-				const id = `019de471-4fdc-762d-9286-${String(index).padStart(12, "0")}`;
+				const id = `00000000-0000-7000-8000-${String(index).padStart(12, "0")}`;
 				const fd = openSync(
 					join(root, `2026-09-04T10-00-00-000Z_${id}.jsonl`),
 					"w",

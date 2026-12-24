@@ -27,7 +27,7 @@ interface SessionUsageFixture {
 
 const sessionFixture = JSON.parse(
 	readFileSync(
-		new URL("./__fixtures__/session-019de471-usage.json", import.meta.url),
+		new URL("./__fixtures__/session-00000000-usage.json", import.meta.url),
 		"utf8",
 	),
 ) as SessionUsageFixture;

@@ -40,7 +40,7 @@ import { backfillPiSessionActivity } from "./session-activity-pi";
 const originalLoaders = [...defaultLoaders];
 const envKeys = ["PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR"] as const;
 const originalEnv = envKeys.map((key) => [key, process.env[key]] as const);
-const id = "01a1e194-eb86-77aa-89d4-f56d078d4701";
+const id = "00000000-0000-7000-8000-000000000011";
 const createdAt = 1_700_000_000_000;
 let home: string;
 let project: string;
@@ -148,7 +148,7 @@ function createDatabase(): Database {
 test("Pi retrospective scans matching nested sessions and advances its scan without the SDK", async () => {
 	const agentDir = join(home, ".pi", "agent");
 	writeSession(agentDir);
-	const other = "01a1e194-eb86-77aa-89d4-f56d078d4702";
+	const other = "00000000-0000-7000-8000-000000000012";
 	writeSession(agentDir, join(home, "another-project"), other, createdAt + 100);
 	const db = createDatabase();
 	try {
@@ -479,7 +479,7 @@ test("Pi file and SDK listings have the same order, paths and parsed entries", a
 	const second = writeSession(
 		agentDir,
 		join(home, "another-project"),
-		"01a1e194-eb86-77aa-89d4-f56d078d4702",
+		"00000000-0000-7000-8000-000000000012",
 	);
 	appendFileSync(second.path, "not JSON\n\n");
 	utimesSync(first.path, 1, 1);

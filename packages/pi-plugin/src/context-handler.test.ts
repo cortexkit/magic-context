@@ -3819,7 +3819,7 @@ describe("registerPiContextHandler", () => {
 
 	it("self-heals a persisted proof above an observed absolute wall", async () => {
 		const db = createTestDb();
-		const sessionId = "019de471-4fdc-762d-9286-624dfad0b5fe";
+		const sessionId = "00000000-0000-7000-8000-000000000001";
 		try {
 			const { persistPiPressureFromMessageEnd } = await import("./index");
 			updateSessionMeta(db, sessionId, {
@@ -9066,9 +9066,9 @@ describe("Pi transform_decisions dropped_tokens telemetry", () => {
 	});
 });
 
-it("019de471 decision rows hold execute batches until the publication opportunity", async () => {
+it("00000000 decision rows hold execute batches until the publication opportunity", async () => {
 	const db = createTestDb();
-	const sessionId = "019de471-ride-observer";
+	const sessionId = "00000000-ride-observer";
 	const decisions: boolean[] = [];
 	const restoreObserver =
 		contextHandlerInternals.setMutationGateObserverForTests((snapshot) =>

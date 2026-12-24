@@ -22,7 +22,7 @@
  * snapshots the list for replay when Magic Context next rebuilds the request.
  *
  * Wire-shape parity verified against:
- *   - OpenCode source: `~/Work/OSS/opencode/packages/opencode/src/tool/todo.ts`
+ *   - OpenCode source: `~/code/opencode/packages/opencode/src/tool/todo.ts`
  *   - Synthetic part shape: `packages/plugin/src/hooks/magic-context/todo-view.ts`
  */
 

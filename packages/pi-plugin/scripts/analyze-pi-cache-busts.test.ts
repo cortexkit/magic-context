@@ -537,7 +537,7 @@ describe("Pi cache-bust analyzer: uncached input never counts as reuse", () => {
 	}
 
 	test("flags the 2026-10-17 requests that read only the 47k head and wrote nothing", () => {
-		// Session 019de471-4fdc-762d-9286-624dfad0b5fe, exact usage numbers. The old
+		// Session 00000000-0000-7000-8000-000000000001, exact usage numbers. The old
 		// "read + input" meter labelled 14:05:06, 14:09:55 and 14:10:11 STABLE.
 		const rows = __test.analyzeJoinedPasses(
 			passes(
