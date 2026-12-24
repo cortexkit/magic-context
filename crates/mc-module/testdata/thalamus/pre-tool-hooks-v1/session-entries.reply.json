@@ -1,0 +1,161 @@
+{
+  "entries": [
+    {
+      "digest": "884e3bf8a26edc3e6e30ef2bfeb32808e748b862b15eb1b7efd69fe3f2cba11b",
+      "mid": "msg_2a6a582350016qMiaf3YpvVyW9",
+      "ordinal": 1,
+      "parts": [
+        {
+          "digest": "43f4e445b0ec350b4903c59928b5d4aee001840891cacb5bb5538f29ea886b2d",
+          "id": "text",
+          "kind": "text",
+          "tag": 1,
+          "text": "EACH_TOOL Please run the sample command.",
+          "tokens": {
+            "count": 11
+          }
+        }
+      ],
+      "role": "user",
+      "written_at": 1798092194448
+    },
+    {
+      "digest": "d5b9c29f3948391211ea65378ea48cd294f97a082c42ce91b6b8d944c12864aa",
+      "mid": "msg_2a6a582b8001s72EF0Fwcc63lM",
+      "ordinal": 2,
+      "parts": [
+        {
+          "call_id": "call_each",
+          "digest": "92a4ab093898ce33521bdd70ea2c8617ce8449abde877fe89b38e98eaa25a704",
+          "id": "0",
+          "input": {
+            "command": "printf EACH_TOOL",
+            "description": "Print a probe marker"
+          },
+          "kind": "tool",
+          "name": "bash",
+          "output": "This project keeps its files. Ask the person first.",
+          "output_bytes": 51,
+          "status": "error",
+          "tag": 2,
+          "tokens": {
+            "input": 15,
+            "output": 14
+          }
+        }
+      ],
+      "role": "assistant",
+      "usage": {
+        "output_tokens": 1,
+        "prompt_tokens": 1
+      },
+      "written_at": 1798092194735
+    },
+    {
+      "digest": "509fea6d53c6cb98a3b8b0672c7bc148f8211211aae6a987c08f977dfd572fd5",
+      "mid": "msg_2a6a5844f001jkKMva489rgFBD",
+      "ordinal": 3,
+      "parts": [
+        {
+          "digest": "357b7874619cd3b6913d5effdbe1ad4d1100d02edd4844d33bc027a6c69f449b",
+          "id": "0",
+          "kind": "text",
+          "tag": 3,
+          "text": "PROBE_DONE",
+          "tokens": {
+            "count": 6
+          }
+        }
+      ],
+      "role": "assistant",
+      "usage": {
+        "output_tokens": 1,
+        "prompt_tokens": 1
+      },
+      "written_at": 1798092194911
+    },
+    {
+      "digest": "53bb4f04095d4967fff683b3cdfda1410866c423216ed97121d299c3e0f70930",
+      "mid": "msg_2a6a585f5001T17NFB447xSYYg",
+      "ordinal": 4,
+      "parts": [
+        {
+          "digest": "43f4e445b0ec350b4903c59928b5d4aee001840891cacb5bb5538f29ea886b2d",
+          "id": "text",
+          "kind": "text",
+          "tag": 4,
+          "text": "EACH_TOOL Please run the sample command.",
+          "tokens": {
+            "count": 11
+          }
+        }
+      ],
+      "role": "user",
+      "written_at": 1798092195370
+    },
+    {
+      "digest": "07ceb4235bea9c577e39cf983bff8f1d48e87f683f2b830f3aa738898686fa04",
+      "mid": "msg_2a6a5864300182PMsZqdssGKsb",
+      "ordinal": 5,
+      "parts": [
+        {
+          "call_id": "call_each",
+          "digest": "88b9f677cf0ab24f442b46879553aca96ca970e30bf755dd20aa14342267e2d3",
+          "id": "0",
+          "input": {
+            "command": "printf EACH_TOOL",
+            "description": "Print a probe marker"
+          },
+          "kind": "tool",
+          "name": "bash",
+          "output": "PROBE_RESULT",
+          "output_bytes": 12,
+          "status": "completed",
+          "tag": 5,
+          "tokens": {
+            "input": 15,
+            "output": 6
+          }
+        }
+      ],
+      "role": "assistant",
+      "usage": {
+        "output_tokens": 1,
+        "prompt_tokens": 1
+      },
+      "written_at": 1798092195407
+    },
+    {
+      "digest": "41987452ed913ff8ef76d820d9d77841c201256e906222ec85adbc719505fa36",
+      "mid": "msg_2a6a586b3001JnhZzzbQMuCLVz",
+      "ordinal": 6,
+      "parts": [
+        {
+          "digest": "357b7874619cd3b6913d5effdbe1ad4d1100d02edd4844d33bc027a6c69f449b",
+          "id": "0",
+          "kind": "text",
+          "tag": 6,
+          "text": "PROBE_DONE",
+          "tokens": {
+            "count": 6
+          }
+        }
+      ],
+      "role": "assistant",
+      "usage": {
+        "output_tokens": 1,
+        "prompt_tokens": 1
+      },
+      "written_at": 1798092195518
+    }
+  ],
+  "head": {
+    "newest": {
+      "digest": "41987452ed913ff8ef76d820d9d77841c201256e906222ec85adbc719505fa36",
+      "mid": "msg_2a6a586b3001JnhZzzbQMuCLVz",
+      "ordinal": 6
+    }
+  },
+  "token_family": "o200k/1",
+  "token_family_exact": false
+}

@@ -201,6 +201,8 @@ pub mod engram_catalog;
 mod log_manifest_tests;
 pub mod private_permissions;
 #[cfg(test)]
+mod pre_tool_hook_tests;
+#[cfg(test)]
 mod sealed_pairs_tests;
 pub mod storage_name;
 pub mod storage_paths;

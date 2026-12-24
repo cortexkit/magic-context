@@ -1,0 +1,20 @@
+{
+  "calls": [
+    {
+      "args": {
+        "command": "CHECKED_ARGUMENT",
+        "description": "Print a probe marker"
+      },
+      "call_key": "msg_2a6a5864300182PMsZqdssGKsb/call_each",
+      "dispatched_to": "aft",
+      "name": "bash",
+      "ordinal": 5,
+      "outcome": "succeeded",
+      "position": 0,
+      "result_bytes": 39,
+      "result_ordinal": 5,
+      "tool_call_id": "call_each"
+    }
+  ],
+  "run_id": "run_c906943587be3464d26fdf28"
+}

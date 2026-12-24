@@ -1,0 +1,20 @@
+{
+  "calls": [
+    {
+      "args": {
+        "command": "printf EACH_TOOL",
+        "description": "Print a probe marker"
+      },
+      "call_key": "msg_2a6a582b8001s72EF0Fwcc63lM/call_each",
+      "name": "bash",
+      "ordinal": 2,
+      "outcome": "refused",
+      "position": 0,
+      "reason": "pre_tool_denied",
+      "result_bytes": 82,
+      "result_ordinal": 2,
+      "tool_call_id": "call_each"
+    }
+  ],
+  "run_id": "run_12dd913bffd07c463f5bdbf3"
+}

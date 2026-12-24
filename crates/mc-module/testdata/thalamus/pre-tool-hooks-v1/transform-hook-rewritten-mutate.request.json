@@ -1,0 +1,18 @@
+{
+  "method": "transform.hook",
+  "params": {
+    "call_key": "msg_2a6a5864300182PMsZqdssGKsb/call_each",
+    "hook": "pre_tool",
+    "input": {
+      "command": "printf EACH_TOOL",
+      "description": "Print a probe marker"
+    },
+    "params": {
+      "level": "strict"
+    },
+    "phase": "mutate",
+    "step_id": "msg_2a6a5864300182PMsZqdssGKsb",
+    "tool": "bash",
+    "tool_call_id": "call_each"
+  }
+}

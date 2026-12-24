@@ -1,0 +1,302 @@
+{
+  "history_version": 0,
+  "incarnation": "inc_daca0406f8bc4319877a882d2d490cec",
+  "messages": [
+    {
+      "delivered_as": {
+        "mode": "idle_start"
+      },
+      "message": {
+        "id": "msg_2a6a582350016qMiaf3YpvVyW9",
+        "metadata": {
+          "cortexkit_delivery": {
+            "delivery_id": "llmr:74e18bbc9b41d971bd33a15770ec8758:1:242a2509e9d4d75da33c5837:start",
+            "mode": "idle_start"
+          }
+        },
+        "text": "EACH_TOOL Please run the sample command.",
+        "time": {
+          "created": 1798092194448
+        },
+        "type": "user"
+      },
+      "mid": "msg_2a6a582350016qMiaf3YpvVyW9",
+      "ordinal": 1,
+      "role": "user",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_12dd913bffd07c463f5bdbf3"
+      },
+      "send_id": "denied",
+      "sender": "prefrontal-core",
+      "written_at": 1798092194448
+    },
+    {
+      "message": {
+        "agent": "build",
+        "content": [
+          {
+            "executed": false,
+            "id": "call_each",
+            "name": "bash",
+            "state": {
+              "error": {
+                "message": "This project keeps its files. Ask the person first.",
+                "type": "unknown"
+              },
+              "input": {
+                "command": "printf EACH_TOOL",
+                "description": "Print a probe marker"
+              },
+              "status": "error"
+            },
+            "time": {
+              "completed": 1798092194856,
+              "created": 1798092194765,
+              "ran": 1798092194776
+            },
+            "type": "tool"
+          }
+        ],
+        "cost": 0,
+        "finish": "tool-calls",
+        "id": "msg_2a6a582b8001s72EF0Fwcc63lM",
+        "model": {
+          "id": "probe",
+          "providerID": "probe",
+          "variant": "default"
+        },
+        "rawFinish": "tool_calls",
+        "time": {
+          "completed": 1798092194865,
+          "created": 1798092194735,
+          "firstToken": 1798092194761,
+          "streamed": 1798092194780
+        },
+        "tokens": {
+          "cache": {
+            "read": 0,
+            "write": 0
+          },
+          "input": 1,
+          "output": 1,
+          "reasoning": 0
+        },
+        "type": "assistant"
+      },
+      "mid": "msg_2a6a582b8001s72EF0Fwcc63lM",
+      "ordinal": 2,
+      "role": "assistant",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_12dd913bffd07c463f5bdbf3"
+      },
+      "tool_calls": [
+        {
+          "call_key": "msg_2a6a582b8001s72EF0Fwcc63lM/call_each",
+          "indeterminate": false,
+          "tool_call_id": "call_each"
+        }
+      ],
+      "written_at": 1798092194735
+    },
+    {
+      "message": {
+        "agent": "build",
+        "content": [
+          {
+            "text": "PROBE_DONE",
+            "type": "text"
+          }
+        ],
+        "cost": 0,
+        "finish": "stop",
+        "id": "msg_2a6a5844f001jkKMva489rgFBD",
+        "model": {
+          "id": "probe",
+          "providerID": "probe",
+          "variant": "default"
+        },
+        "rawFinish": "stop",
+        "time": {
+          "completed": 1798092194959,
+          "created": 1798092194911,
+          "firstToken": 1798092194936,
+          "streamed": 1798092194954
+        },
+        "tokens": {
+          "cache": {
+            "read": 0,
+            "write": 0
+          },
+          "input": 1,
+          "output": 1,
+          "reasoning": 0
+        },
+        "type": "assistant"
+      },
+      "mid": "msg_2a6a5844f001jkKMva489rgFBD",
+      "ordinal": 3,
+      "role": "assistant",
+      "run": {
+        "episode": "1",
+        "final": true,
+        "run_id": "run_12dd913bffd07c463f5bdbf3"
+      },
+      "written_at": 1798092194911
+    },
+    {
+      "delivered_as": {
+        "mode": "idle_start"
+      },
+      "message": {
+        "id": "msg_2a6a585f5001T17NFB447xSYYg",
+        "metadata": {
+          "cortexkit_delivery": {
+            "delivery_id": "llmr:74e18bbc9b41d971bd33a15770ec8758:1:eac6a8a80535b295976c6309:start",
+            "mode": "idle_start"
+          }
+        },
+        "text": "EACH_TOOL Please run the sample command.",
+        "time": {
+          "created": 1798092195370
+        },
+        "type": "user"
+      },
+      "mid": "msg_2a6a585f5001T17NFB447xSYYg",
+      "ordinal": 4,
+      "role": "user",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_c906943587be3464d26fdf28"
+      },
+      "send_id": "rewritten",
+      "sender": "prefrontal-core",
+      "written_at": 1798092195370
+    },
+    {
+      "message": {
+        "agent": "build",
+        "content": [
+          {
+            "executed": false,
+            "id": "call_each",
+            "name": "bash",
+            "state": {
+              "content": [
+                {
+                  "text": "PROBE_RESULT",
+                  "type": "text"
+                }
+              ],
+              "input": {
+                "command": "printf EACH_TOOL",
+                "description": "Print a probe marker"
+              },
+              "metadata": {
+                "truncated": false
+              },
+              "status": "completed"
+            },
+            "time": {
+              "completed": 1798092195477,
+              "created": 1798092195427,
+              "ran": 1798092195434
+            },
+            "type": "tool"
+          }
+        ],
+        "cost": 0,
+        "finish": "tool-calls",
+        "id": "msg_2a6a5864300182PMsZqdssGKsb",
+        "model": {
+          "id": "probe",
+          "providerID": "probe",
+          "variant": "default"
+        },
+        "rawFinish": "tool_calls",
+        "time": {
+          "completed": 1798092195484,
+          "created": 1798092195407,
+          "firstToken": 1798092195423,
+          "streamed": 1798092195437
+        },
+        "tokens": {
+          "cache": {
+            "read": 0,
+            "write": 0
+          },
+          "input": 1,
+          "output": 1,
+          "reasoning": 0
+        },
+        "type": "assistant"
+      },
+      "mid": "msg_2a6a5864300182PMsZqdssGKsb",
+      "ordinal": 5,
+      "role": "assistant",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_c906943587be3464d26fdf28"
+      },
+      "tool_calls": [
+        {
+          "call_key": "msg_2a6a5864300182PMsZqdssGKsb/call_each",
+          "dispatched_to": "aft",
+          "indeterminate": false,
+          "tool_call_id": "call_each"
+        }
+      ],
+      "written_at": 1798092195407
+    },
+    {
+      "message": {
+        "agent": "build",
+        "content": [
+          {
+            "text": "PROBE_DONE",
+            "type": "text"
+          }
+        ],
+        "cost": 0,
+        "finish": "stop",
+        "id": "msg_2a6a586b3001JnhZzzbQMuCLVz",
+        "model": {
+          "id": "probe",
+          "providerID": "probe",
+          "variant": "default"
+        },
+        "rawFinish": "stop",
+        "time": {
+          "completed": 1798092195549,
+          "created": 1798092195518,
+          "firstToken": 1798092195534,
+          "streamed": 1798092195546
+        },
+        "tokens": {
+          "cache": {
+            "read": 0,
+            "write": 0
+          },
+          "input": 1,
+          "output": 1,
+          "reasoning": 0
+        },
+        "type": "assistant"
+      },
+      "mid": "msg_2a6a586b3001JnhZzzbQMuCLVz",
+      "ordinal": 6,
+      "role": "assistant",
+      "run": {
+        "episode": "1",
+        "final": true,
+        "run_id": "run_c906943587be3464d26fdf28"
+      },
+      "written_at": 1798092195518
+    }
+  ]
+}

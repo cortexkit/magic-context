@@ -18,7 +18,7 @@ mod spoken_samples_tests;
 
 use std::sync::OnceLock;
 
-use cortexkit_role_compaction::part::{Part, PartBody};
+use cortexkit_role_compaction::part::{Part, PartBody, ToolPart, ToolStatus};
 use cortexkit_role_compaction::read::{Entry, Role};
 use regex::Regex;
 use serde_json::Value;
@@ -1021,7 +1021,7 @@ fn render_ordinary_entry(
                 let calls: Vec<String> = crate::neutral::carried_authored_parts(entry)
                     .filter(|part| !crate::neutral::is_reduce_call(part))
                     .filter_map(|part| match &part.body {
-                        PartBody::Tool(tool) => Some(tool_summary(&tool.name, &tool.input.parse())),
+                        PartBody::Tool(tool) => Some(call_line(tool)),
                         _ => None,
                     })
                     .collect();
@@ -1108,6 +1108,17 @@ fn render_user<'a>(
     };
     parts.extend(raw_texts.iter().flat_map(|text| ask_answer_lines(text)));
     (!parts.is_empty()).then_some(('U', parts))
+}
+
+/// The line of one call. The reader sees no tool output, so a call that failed
+/// or was never run says so; without that it reads as work that was done.
+fn call_line(tool: &ToolPart) -> String {
+    let line = tool_summary(&tool.name, &tool.input.parse());
+    match tool.status {
+        ToolStatus::Error => format!("{line} (failed)"),
+        ToolStatus::Denied => format!("{line} (refused)"),
+        _ => line,
+    }
 }
 
 /// `TC: name(key arg)`, or `TC: <description>` when the call states one. A
@@ -1309,7 +1320,6 @@ fn commit_verb_regex() -> &'static Regex {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cortexkit_role_compaction::part::{Part, ToolPart, ToolStatus};
     use cortexkit_role_compaction::read::NoticeOrigin;
     use serde_json::json;
 
@@ -1361,6 +1371,24 @@ mod tests {
             assert_eq!(chunk.input, "Messages 1-1:\n\n[1] A: I'll check.");
             assert!(render_entry(&assistant, false).unwrap().3);
         }
+    }
+
+    #[test]
+    fn a_call_that_did_not_succeed_says_so() {
+        let calls = [
+            ("done", ToolStatus::Completed),
+            ("broken", ToolStatus::Error),
+            ("denied", ToolStatus::Denied),
+            ("open", ToolStatus::Running),
+        ]
+        .map(|(id, status)| {
+            PartBody::Tool(ToolPart::new(id, "bash", json!({"command": id}), status))
+        });
+        let assistant = entry(1, Role::Assistant, false, calls.into());
+        assert_eq!(
+            render_entry(&assistant, false).unwrap().1,
+            ["TC: bash(done) / TC: bash(broken) (failed) / TC: bash(denied) (refused) / TC: bash(open)"]
+        );
     }
 
     #[test]

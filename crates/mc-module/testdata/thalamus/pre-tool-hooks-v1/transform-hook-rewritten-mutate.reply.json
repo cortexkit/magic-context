@@ -1,0 +1,8 @@
+{
+  "answer": "mutate",
+  "input": {
+    "command": "CHECKED_ARGUMENT",
+    "description": "Print a probe marker"
+  },
+  "note": "checked by the rules"
+}

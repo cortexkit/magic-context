@@ -1,0 +1,6 @@
+{
+  "method": "session.subscribe",
+  "params": {
+    "from": "start"
+  }
+}
