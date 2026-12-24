@@ -16,7 +16,7 @@ export type FuzzOp =
     | { op: "native"; manual: boolean; recent: boolean }
     | { op: "restart" }
     | { op: "system" }
-    /** `hot`: the provider reported usage in the force band. */
+    /** `hot`: the provider reported usage so high that the next pass must reduce the request. */
     | { op: "pass"; hot: boolean };
 
 export type FuzzSession = { seed: number; signed: boolean; ops: FuzzOp[] };

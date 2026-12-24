@@ -3218,9 +3218,10 @@ async function setupContext(
         }
     };
     /**
-     * The next request starts with another history head than the provider has:
-     * it is the rebuild every queued reduction rides, and signed thinking bound
-     * to the old bytes leaves with it (see host-checkpoint-ride.ts).
+     * The next request starts with another history head than the provider has
+     * cached, so the whole prefix is written anew. Queued drops are applied in
+     * that same request, and signed thinking bound to the old bytes leaves with
+     * it (see host-checkpoint-ride.ts).
      */
     const rideChangedHead = (sessionID: string, previousCoverage: number | null) => {
         historyRefreshSessions.add(sessionID);

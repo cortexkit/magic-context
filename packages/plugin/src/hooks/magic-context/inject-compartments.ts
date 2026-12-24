@@ -844,8 +844,9 @@ export function prepareCompartmentInjection(
     } else {
         // The adapter can prove that this boundary was deliberately left out of
         // the restored window, which starts right after it. Nothing is left to
-        // cut then: re-anchoring would remove rows of a newer summary that the
-        // replayed m[0]/m[1] does not carry when this pass may not refresh it.
+        // cut then: re-anchoring would remove rows that only a newer summary
+        // covers, and a pass that may not refresh the served summaries
+        // (m[0] and m[1]) could not show that newer summary in their place.
         const quiet = restoredBoundaryDiagnostic?.restoredAfterId === trimEndMessageId;
         if (restoredBoundaryDiagnostic) restoredBoundaryDiagnostic.expectedAbsence = quiet;
         const degradedCount = noteDegradedRebuild(sessionId);

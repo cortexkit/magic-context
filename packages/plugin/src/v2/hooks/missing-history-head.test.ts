@@ -127,7 +127,7 @@ for (const next of ["the running turn", "a new prompt"]) {
             const kept = f.rows.at(-1)!;
             answer(f);
             if (next === "a new prompt") f.user("Go on after the update.", 1000);
-            // Rows no release tagged cannot be queued; the oldest one left can.
+            // A drop needs a tag, and the older release tagged no row it sent without the head.
             const { tag, id } = f.db
                 .prepare(
                     "SELECT tag_number AS tag, message_id AS id FROM tags WHERE session_id = ? AND type = 'message' ORDER BY tag_number DESC LIMIT 1",
