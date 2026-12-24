@@ -1,6 +1,7 @@
 /// <reference types="bun-types" />
 // With Magic Context's compaction off, OpenCode 2 owns the context window. After
-// the host compacts, its checkpoint and the tail it kept are the request, and
+// the host compacts, its checkpoint and the rows after it are the request (the
+// newest older rows are text inside the checkpoint), and
 // Magic Context only adds its compaction-off head (project docs, memories, user
 // profile) in front. Rows from before the checkpoint must not come back: a
 // request that never shrinks makes the host compact again on every step. Nothing
@@ -38,7 +39,7 @@ function failNextAdaptation() {
     });
 }
 
-test("compaction off: the host's checkpoint and the tail it kept are served unchanged, with no row from before the checkpoint", async () => {
+test("compaction off: the host's checkpoint and the rows after it are served unchanged, with no row from before the checkpoint", async () => {
     const f = await oc2ContextFixture(9440, {
         area: "compaction-off-checkpoint",
         temporal: false,
@@ -47,13 +48,16 @@ test("compaction off: the host's checkpoint and the tail it kept are served unch
     writeDocs();
     try {
         await f.pass();
+        const beforeCheckpoint = new Set(f.rows.map((row) => row.id));
+        const kept = f.rows.at(-1)!.text;
         await f.hostFold(HOST_SUMMARY, 3);
+        f.user("Continue after the checkpoint.", 1000);
         const served = await f.pass();
 
-        const tail = f.rows.slice(-3).map((row) => row.id);
-        const beforeCheckpoint = new Set(f.rows.slice(0, -3).map((row) => row.id));
-        // The host sends its checkpoint followed by the rows it kept.
-        expect(served.inputIds).toEqual([f.checkpoint?.id as string, ...tail]);
+        // The host sends its checkpoint, with the text of the rows it kept,
+        // followed by the rows written after it.
+        expect(served.inputIds).toEqual([f.checkpoint?.id as string, f.rows.at(-1)!.id]);
+        expect(f.checkpoint?.content[0]?.text).toContain(kept);
         expect(
             served.draft.messages.filter(
                 (message) => typeof message.id === "string" && beforeCheckpoint.has(message.id),
@@ -126,6 +130,7 @@ test("compaction off: a draft without the host's checkpoint row still gets the h
         await f.hostFold(HOST_SUMMARY, 3);
         const checkpointID = f.checkpoint?.id;
         expect(checkpointID).toBeDefined();
+        f.user("Continue after the checkpoint.", 1000);
         // Nothing is restored in this mode, so the pass has no checkpoint to
         // check the draft against and goes on to add the head.
         const served = await f.pass((draft) => {

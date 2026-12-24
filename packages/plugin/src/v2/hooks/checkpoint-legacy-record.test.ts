@@ -303,12 +303,21 @@ test("kept signed thinking stays through the next checkpoint after an old-releas
         await legacyCheckpoint(f, [notice]);
         await f.restart();
         await f.pass();
-        const pass = addThinking(f, 211_000);
+        const pass = () => f.pass();
+        // Stored signed, so that the row comes back whole from behind the checkpoint.
+        f.respondStored({
+            content: [
+                { type: "reasoning", text: thinking, native: { signature: "signed-prefix" } },
+                { type: "text", text: "The answer behind the thinking." },
+            ],
+            model: { providerID: boundModel.provider, id: boundModel.model },
+            finish: "stop",
+            tokens: { input: 211_000, output: 50, reasoning: 0, cache: { read: 0, write: 0 } },
+        });
         const before = await pass();
         expect(before.bytes).toContain(thinking);
         expect(before.bytes).not.toContain(notice);
-        // The host keeps the reply that carries the thinking after its checkpoint.
-        await f.nativeFold(3, 1, "");
+        await f.nativeFold(3, 0, "");
         for (const restart of [false, true]) {
             if (restart) await f.restart();
             const held = await pass();
