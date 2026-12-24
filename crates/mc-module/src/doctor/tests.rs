@@ -100,10 +100,7 @@ fn expect(findings: &[Finding], id: &str, severity: Severity) -> serde_json::Val
 #[test]
 fn doctor_reports_last_fleet_join_divergence_with_sequence_form_and_time() {
     let f = Fixture::healthy();
-    for (form, description) in [
-        ("missing", "an applied sequence is missing"),
-        ("different_stamp", "the applied hub or finish time differs"),
-    ] {
+    for form in ["missing", "different_stamp"] {
         f.context().execute(
             "INSERT OR REPLACE INTO context_store_meta VALUES ('hub_join_history_divergence', ?1)",
             [serde_json::json!({"seq": 17, "form": form, "observed_at_ms": 1000}).to_string()],
@@ -118,13 +115,14 @@ fn doctor_reports_last_fleet_join_divergence_with_sequence_form_and_time() {
             .iter()
             .find(|f| f.id().as_str() == "sharing.join_history_diverged")
             .unwrap();
-        assert!(finding
-            .summary()
-            .contains("sequence 17, last observed at 1970-01-01T00:00:01+00:00"));
-        assert!(finding.summary().contains(description));
-        assert!(finding
-            .summary()
-            .contains("Entorhinal's store was probably restored to an earlier point"));
+        assert_eq!(
+            finding.summary(),
+            "When last seen, memory sharing was paused: the joined computers recorded here don't match those in Fonsos and Projects, whose data was probably restored from an older backup."
+        );
+        let evidence = evidence_values(finding);
+        assert_eq!(evidence["seq"], 17);
+        assert_eq!(evidence["difference"], form);
+        assert!(evidence.contains_key("last_observed_at"));
     }
 }
 
@@ -426,7 +424,7 @@ fn doctor_reports_the_last_recorded_unreadable_join_history_with_waiting_changes
         .unwrap();
     assert_eq!(
         finding.summary(),
-        "The module's last recorded observation, since 1970-01-01T00:00:01+00:00: sharing held, Entorhinal's fleet join history unreadable (needs 0.1.105 or later). 2 changes waiting."
+        "When last seen, memory sharing was paused: Magic Context can't read which computers have joined from Fonsos and Projects (it needs 0.1.105 or later). 2 changes waiting."
     );
     f.context()
         .execute(

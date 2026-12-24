@@ -579,12 +579,10 @@ fn an_unknown_list_member_the_module_recorded_is_reported_with_its_place_and_tim
     let text = format!("{:?}", findings[0]);
     assert!(text.contains("retire.list_member_unknown"), "{text}");
     assert!(text.contains("Warning"), "{text}");
-    assert!(text.contains("last recorded observation"), "{text}");
     assert!(
-        text.contains("has a member this build does not know"),
+        text.contains("When last seen, chats of retired Fonsos were not being cleaned up"),
         "{text}"
     );
-    assert!(text.contains("retired Fonsos'"), "{text}");
     assert!(text.contains("result.chats-3-.new_member"), "{text}");
     assert!(text.contains("1700000000000"), "{text}");
 }

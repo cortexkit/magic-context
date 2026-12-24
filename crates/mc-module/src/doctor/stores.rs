@@ -641,7 +641,7 @@ fn retire_list_member(conn: &Connection, findings: &mut Vec<Finding>) -> rusqlit
     findings.push(finding(
         "retire.list_member_unknown",
         Severity::Warning,
-        "The module's last recorded observation: Entorhinal's list of retired Fonsos' chats has a member this build does not know, so retire is paused until the module is updated.",
+        "When last seen, chats of retired Fonsos were not being cleaned up: Fonsos and Projects lists them in a form this version of Magic Context doesn't know. A newer version resumes it.",
         vec![
             code("member_path_code", &path),
             evidence(
@@ -926,32 +926,25 @@ fn read_journal(
 
 fn sharing(conn: &Connection, unix_ms: i64, findings: &mut Vec<Finding>) -> rusqlite::Result<()> {
     if let Some(report) = crate::replica::join_history::last_observed(conn)? {
-        let at = chrono::DateTime::from_timestamp_millis(report.observed_at_ms).map_or_else(
-            || format!("{} ms since the Unix epoch", report.observed_at_ms),
-            |at| at.to_rfc3339(),
-        );
         findings.push(finding(
             "sharing.join_history_diverged",
             Severity::Warning,
-            &format!("Fleet join sequence {}, last observed at {at}: {}. Entorhinal's store was probably restored to an earlier point.", report.conflict.seq, report.conflict.form.description()),
+            "When last seen, memory sharing was paused: the joined computers recorded here don't match those in Fonsos and Projects, whose data was probably restored from an older backup.",
             vec![
                 count("seq", report.conflict.seq.max(0) as u64),
+                code("difference", report.conflict.form.code()),
                 evidence("last_observed_at", EvidenceValue::TimestampMs(u64::try_from(report.observed_at_ms).unwrap_or_default().min(WIRE_MAX_INTEGER))),
             ],
         ));
     }
     if let Some(since) = crate::replica::sharing::join_history_unreadable_since(conn)? {
-        let at = chrono::DateTime::from_timestamp_millis(since).map_or_else(
-            || format!("{since} ms since the Unix epoch"),
-            |at| at.to_rfc3339(),
-        );
         let (waiting, _) = crate::replica::sharing::backlog(conn)?;
         let changes = if waiting == 1 { "change" } else { "changes" };
         // A finding's summary holds at most 200 characters.
         findings.push(finding(
             "sharing.join_history_unreadable",
             Severity::Warning,
-            &format!("The module's last recorded observation, since {at}: sharing held, Entorhinal's fleet join history unreadable (needs 0.1.105 or later). {waiting} {changes} waiting."),
+            &format!("When last seen, memory sharing was paused: Magic Context can't read which computers have joined from Fonsos and Projects (it needs 0.1.105 or later). {waiting} {changes} waiting."),
             vec![
                 count("waiting_changes", waiting),
                 evidence("observed_since", EvidenceValue::TimestampMs(u64::try_from(since).unwrap_or_default().min(WIRE_MAX_INTEGER))),

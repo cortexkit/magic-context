@@ -60,10 +60,10 @@ pub(crate) async fn read<C: RunnerClient>(client: &C) -> Result<RegisteredRoots,
     {
         ContextAnswer::Answer(roots) => Ok(roots),
         ContextAnswer::Refused { code, .. } => Err(format!(
-            "Agents and Projects refused to list registered folders ({code:?})"
+            "Fonsos and Projects refused to list registered folders ({code:?})"
         )),
         ContextAnswer::NotAnswering => {
-            Err("Agents and Projects did not answer for registered folders".into())
+            Err("Fonsos and Projects did not answer for registered folders".into())
         }
     }
 }

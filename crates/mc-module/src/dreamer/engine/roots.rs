@@ -69,7 +69,7 @@ impl Registry {
             None if self.fixture => Ok(TaskRoots::One(runner_folder.to_owned())),
             None => Err(SkipReason::new(
                 SkipKind::FolderListUnavailable,
-                "Agents and Projects has not listed registered folders yet",
+                "Fonsos and Projects has not listed registered folders yet",
             )),
         }
     }

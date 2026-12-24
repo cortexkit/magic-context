@@ -1,10 +1,12 @@
 # Context and Memory Manager
 
-The Context and Memory Manager, Magic Context, keeps a long-running agent session inside the model's context window without losing its history, and gives agents a memory of your project that lasts across sessions and across your computers. It does this while keeping the provider's prompt cache stable, because on a long session the cached part of the prompt is most of the cost.
+Your agents can work with you in one chat for days or months without it filling up, and they remember your project the next time and on your other computers. The Context and Memory Manager does this by itself, in the background, for every chat in CortexKit. Its short name is Magic Context.
+
+A model can read only so much at once: its context window. Magic Context keeps each chat inside that window, keeps what was said before within reach, and does it in a way that costs as little as possible.
 
 ## What it does
 
-**It keeps a session inside its window.** A session that runs for days produces far more text than a model can read at once. Magic Context decides what the model sees on each request:
+**It keeps a chat inside its window.** A chat that runs for days produces far more text than a model can read at once. Magic Context decides what the model sees on each request:
 
 - The agent marks tool output and messages it no longer needs. Marked items leave the prompt at the next moment the prompt is being rebuilt anyway.
 - A background model summarizes older history into short summaries, each covering one stretch of work. Old summaries are themselves condensed as they age, so months of work stay readable in a few thousand tokens.
@@ -14,12 +16,12 @@ Nothing is lost by any of this. The original text of a dropped or summarized mes
 
 **It protects the prompt cache.** The prompt is everything the model reads for one answer. Providers keep the prompt of the last request and charge only a fraction of the price for the part that is still byte for byte the same from the beginning. When something near the beginning changes, everything after it is charged in full again; this page calls that a rebuild. Magic Context therefore changes the prompt rarely and in batches: what can go waits for a rebuild that happens for another reason, and several changes share one.
 
-**It remembers.** Agents save durable facts about a project (rules, architecture, constraints, configuration values, naming) as memories. Memories exist at four levels: for you on every project, for a workspace, for one project, and for one agent. They are shown to agents at the start of every session, and the ones that do not fit are searchable. Agents also keep notes: work they intend to return to, including notes that wait for a condition, such as a pull request being merged.
+**It remembers.** Agents save durable facts about a project (rules, architecture, constraints, configuration values, naming) as memories. Memories exist at four levels: for you on every project, for a workspace, for one project, and for one agent. Agents see them at the start of every chat, and can search for the ones that do not fit. Agents also keep notes: work they intend to return to, including notes that wait for a condition, such as a pull request being merged.
 
-In the apps' Memories list, type all the words you want to find in a personal, workspace or project memory, in any order. Parts of words work too: `subscri` finds `subscription`, regardless of case. Workspace and project memories also match related word forms, such as `running` for `run`.
+In the Memories list of the Alfonso app, type all the words you want to find in a personal, workspace or project memory, in any order. Parts of words work too: `subscri` finds `subscription`, regardless of case. Workspace and project memories also match related word forms, such as `running` for `run`.
 When matching parts of words, the filter treats dotted and dotless `i` as the same letter, so `istanbul` matches `İstanbul`, without ignoring other accents.
 
-**It searches everything.** One search covers memories, the full history of every session of the project, notes, stored answers to recurring questions, and, when switched on, the project's git commits. Search works by words and, with an embedding model, by meaning.
+**It searches everything.** One search covers memories, the full history of every chat of the project, notes, stored answers to recurring questions, and, when switched on, the project's git commits. Search works by words and, with an embedding model, by meaning.
 
 **It maintains itself.** A set of scheduled background tasks, called the dreamer, keeps the memory true: it checks memories against the code, merges duplicates, retires what is no longer true, learns from moments where you corrected an agent, and proposes updates to the project's architecture documents.
 
@@ -40,19 +42,19 @@ Times are in the computer's time zone. These are the tasks of a software project
 
 **It shares memory between your computers.** When you have joined your computers into one group (your fleet), memories written on one appear on the others. They travel encrypted, and only your own computers hold the keys.
 
-**Who uses it.** The modules that run agent sessions ask Magic Context what each request should contain: the Model Runner for CortexKit's own agents, and the Third-Party Harnesses module for sessions in OpenCode, Pi and Claude Code. The desktop and phone apps read from it to show a session's context, your memories, notes and the dreamer's work, and send it your commands. Magic Context in turn uses the Local AI Engine for search by meaning, the Credential Vault for API keys, and the runners for its own model calls (summaries and background tasks), with the model chosen by AI Model Routing.
+**Which chats it covers.** Every chat you hold in CortexKit, whether it runs on CortexKit's own Model Runner or in OpenCode, Pi, Claude Code or Antigravity. Summaries and background work use models from your own accounts; AI Model Routing picks them.
 
 ## How to use it
 
-Magic Context starts with CortexKit and needs no setup. Every session a runner hosts is managed from its first message.
+Magic Context starts with CortexKit and needs no setup. It looks after every chat from its first message.
 
-**In a chat.** Three commands are available in any session that Magic Context manages:
+**In a chat.** Type one of these commands in the message box:
 
 - `/ctx-status` shows context usage, what is waiting to be dropped, and how far summaries have progressed.
 - `/ctx-flush` applies everything that is waiting (drops, routine cleanup, new summaries) at the next request, in one rebuild.
 - `/ctx-wrapup` summarizes older history now and keeps the newest messages as they are: the newest 20, or the number you give.
 
-The apps offer Flush context and Summarize history on a session. For status, open the session's context pane.
+The Alfonso app offers the last two as **Flush context** and **Summarize history** in the list that opens when you type `/`. What `/ctx-status` says is always in view in the chat's Context pane.
 
 **What agents do with it.** Agents get these tools and use them without being asked:
 
@@ -60,29 +62,30 @@ The apps offer Flush context and Summarize history on a session. For status, ope
 | --- | --- |
 | `ctx_reduce` | Mark an item as no longer needed for the work ahead. |
 | `ctx_expand` | Bring back original content that is no longer in the prompt. |
-| `ctx_search` | Search everything that ever happened in the project. |
+| `ctx_search` | Search memories, notes and everything that was said in the project's chats. |
 | `ctx_memory` | Save, update, merge or retire a durable fact about the project. |
 | `ctx_note` | Keep a note for work it intends to return to. |
 
 You can tell an agent to "remember that" or "take a note"; it uses the same tools.
 
-**In the apps.** The Magic Context place shows, for each project:
+**In the Alfonso app.** Open **Memories** in the sidebar and pick yourself (**You**) or a project:
 
-- A session's context: what the next request contains, what was dropped or summarized, why the cache was last rewritten, and whether the summarizer is working or waiting.
-- Memories at every level. You can edit a memory, archive it (agents no longer see it), restore it, delete it for good, and undo one change from its history.
-- Observations about how you work, which you can save as a memory or dismiss.
-- Notes, which you can edit, dismiss or delete.
-- The dreamer: each task's schedule, its last runs and what each run did to each memory. You can run a task now, undo everything one run changed, and set a proposed document update aside.
+- *You:* your own memories, and what was noticed about how you work. You can save such an observation as a memory or dismiss it.
+- *Memories* of a project: edit a memory, archive it (agents no longer see it), restore it, delete it for good, or undo one change from its history.
+- *Simulator:* which memories an agent gets with the present memory limit, and with another one.
+- *Dreamer:* each background task's schedule, its last runs and what each run did to each memory. You can run a task now, undo everything one run changed, and set a proposed document update aside.
+
+Beside a chat, the **Context** pane shows what the next request contains and what was dropped or summarized, **Cache** shows when and why the prompt was charged in full, and **Notes** shows the notes agents keep, which you can edit, dismiss or delete.
 
 **Common tasks.**
 
-- *Stop a memory from being used:* archive it in the apps, or tell the agent it is wrong and it will correct or retire it.
-- *Undo a night's maintenance:* open the dreamer's runs for the project and undo the run. A memory that was changed again since the run is left as it is.
-- *Choose which projects are maintained:* switch [`/dreamer/project_settings/maintenance`](#/dreamer/project_settings/maintenance) on or off on the project's page, or set [`/dreamer/maintenance_default`](#/dreamer/maintenance_default) for the projects that follow it. While maintenance is off for a project, its page shows no dreamer tasks.
+- *Stop a memory from being used:* archive it under Memories, or tell the agent it is wrong and it will correct or retire it.
+- *Undo a night's maintenance:* open Memories, the project, Dreamer, and undo the run. A memory that was changed again since the run is left as it is.
+- *Choose which projects are maintained:* switch [`/dreamer/project_settings/maintenance`](#/dreamer/project_settings/maintenance) on or off for a project, or set [`/dreamer/maintenance_default`](#/dreamer/maintenance_default) for the projects that follow it. While maintenance is off for a project, its Dreamer tab shows no tasks.
 - *Search by meaning:* by default this uses the Local AI Engine when it is available. After the engine changes its search model, older text is prepared again in the background, and search by meaning finds it again as that goes on. To use a hosted embedding service instead, set [`/embedding/provider`](#/embedding/provider), the endpoint and a Credential Vault entry for its key.
 - *Summaries in your language:* set [`/language`](#/language).
 
-**Coming from the Magic Context plugin (0.49).** The module keeps a store of its own and never changes the plugin's. While you set up CortexKit, it can import your chats, summaries, notes and memories from the plugin; the originals stay where they are, and the plugin goes on working with them.
+**Coming from the Magic Context plugin (0.49).** Magic Context in CortexKit keeps its own store and never changes the plugin's. While you set up CortexKit, it can import your chats, summaries, notes and memories from the plugin; the originals stay where they are, and the plugin goes on working with them.
 
 ## Features
 
@@ -93,11 +96,10 @@ You can tell an agent to "remember that" or "take a note"; it uses the same tool
 | Memory sharing between computers | yes | yes | yes |
 | `ck doctor` checks of the stores and of memory sharing | yes | yes | yes |
 | `ck doctor` check of file permissions, and `ck doctor --fix` for them | yes | yes | no |
-| Reads by the desktop app on the same computer | yes | not yet | not yet |
 
-Some features depend on the session, not the platform:
+Some features depend on the chat, not the platform:
 
-- **Kind of session.** A main agent gets everything above. A worker or reader that another agent started gets context management and search, but cannot write memories or notes.
+- **Kind of agent.** A main agent gets everything above. A worker or reader that another agent started gets context management and search, but cannot write memories or notes.
 - **Model.** The memory mural is sent only to models that read images. Some models refuse their own recent reasoning when anything before it has changed; there, Magic Context holds such a change back for a while, so that the reasoning stays usable, but never so long that the chat runs out of room.
 - **Provider limits on attachments.** When a provider states a limit on the number or size of images and documents in one request, Magic Context removes the oldest answered ones in one planned step before the limit is reached.
 
@@ -105,9 +107,9 @@ Some features depend on the session, not the platform:
 
 **What it can reach.**
 
-- *Your sessions.* The runner that hosts a session tells Magic Context about each new message, and Magic Context reads the messages it has not seen. It reads them to count, index, summarize and search them.
+- *Your chats.* It reads every message of the chats it looks after, to count, index, summarize and search them.
 - *Your project's files.* Background tasks read the project's code and git history, read-only, to check memories against it.
-- *Models.* Summaries and background tasks are model calls made through the runners, with the model chosen by AI Model Routing. Older chat text, memories and excerpts of code are sent to that model.
+- *Models.* Summaries and background tasks are model calls on your own accounts, with the model that AI Model Routing picks. Older chat text, memories and excerpts of code are sent to that model.
 - *The network.* Magic Context contacts no server by itself. Two settings can make it do so: an OpenAI-compatible embedding endpoint ([`/embedding/provider`](#/embedding/provider)) and a hosted reranker ([`/rerank_backend/provider`](#/rerank_backend/provider)). Search text and chat text go to those endpoints when you configure them. Only you can set them; a workspace or project setting cannot point them elsewhere or supply a key.
 
 **What it stores, and where.** Everything is on your computer, in Magic Context's data folder: `~/.local/share/cortexkit/magic-context/` on macOS and Linux (or under `$XDG_DATA_HOME`), `%LOCALAPPDATA%\cortexkit\magic-context\` on Windows.
@@ -115,14 +117,14 @@ Some features depend on the session, not the platform:
 | File | Holds |
 | --- | --- |
 | `mc.db` | Memories and their history, summaries, notes, the search index of chat messages, git commit index, dreamer runs. |
-| `sessions.db` | The state of each session Magic Context manages: what was marked, dropped and counted, and what the next request will contain. |
+| `sessions.db` | The state of each chat Magic Context looks after: what was marked, dropped and counted, and what the next request will contain. |
 | `agent-data/` | A journal and temporary files while a chat moves between computers or is archived. |
-| `logs/magic-context.<date>.log` | The module's log. |
+| `logs/magic-context.<date>.log` | Magic Context's log. |
 | `settings-view.json` | The settings currently applied. |
 
 The stores are ordinary files, not encrypted on disk. The search index contains the text of your chats. On macOS and Linux, `ck doctor` reports files that others can read, and `ck doctor --fix` tightens them after asking.
 
-A newer version upgrades the stores when it starts. An older one refuses a store that a newer one has upgraded, so nothing is lost by a mix-up; see "Going back to an older build" below.
+A newer version upgrades the stores when it starts. An older one refuses a store that a newer one has upgraded, so nothing is lost by a mix-up; see "Going back to an older version" below.
 
 **Secrets.** An API key is not a setting. The setting names a credential in the Credential Vault, and Magic Context asks the vault for the key when it needs it.
 
@@ -130,27 +132,27 @@ A newer version upgrades the stores when it starts. An older one refuses a store
 
 - *Settings.* Settings saved for Magic Context are used only once approved. Until then it runs on defaults and says so in its health.
 - *Memory packs.* A project's memory pack decides its memory categories and which maintenance tasks it can have. It is used only when it is trusted. `ck doctor` reports a refused pack; until it is trusted or replaced, no memories are saved for that project and no nightly tasks run. Two packs come with Magic Context: one for software projects and one for everything else.
-- *Local apps.* A local app can read from Magic Context only when the CortexKit service confirms that it is the CortexKit desktop app. Today that is possible only on macOS. Other apps are refused. The phone reads through its paired relay.
+- *Apps.* On your computer, only the Alfonso app can read from Magic Context: the CortexKit service checks who asks, and other programs are refused. Your phone reads through its paired connection.
 - *Deleting for good.* Before memories or notes are deleted for good, CortexKit asks you to confirm.
 
 A project's or a workspace's settings cover only part of the keys, and cannot widen what Magic Context may do. Either can switch search reranking off for its projects, for example, but neither can change where search text is sent.
 
 **Known limits.**
 
-- Summaries are written by a model and can be wrong or incomplete. The original messages stay with the runner that hosts the session, and the agent can read them again.
+- Summaries are written by a model and can be wrong or incomplete. The original messages are kept, and the agent can read them again.
 - With memory sharing on, every memory is shared with your other computers, including one marked sensitive.
-- Deleting a memory in the apps is permanent: its history, embeddings and search entries go with it.
+- Deleting a memory in the Alfonso app is permanent: its history, embeddings and search entries go with it.
 - A hosted embedding or reranking service you configure receives the text it is asked to embed or rank.
 
 ## Settings
 
-In desktop Settings, Simple shows the basics, Advanced adds more controls, and Expert shows every setting.
+In the Alfonso app, open Settings, then **Context and Memory Manager**. Simple shows the basics, Advanced adds more controls, and Expert shows every setting. The defaults suit most people; you can use Magic Context without changing any of them.
 
-Settings apply as soon as they are saved; no restart is needed. Each setting below says who can set it: you alone, or also a workspace and a project. Your own settings are in `~/.config/cortexkit/magic-context.jsonc` (`%APPDATA%\cortexkit\magic-context.jsonc` on Windows); a project's are in `.cortexkit/magic-context.jsonc` in the project. The desktop app's Settings screen edits the same keys.
+Settings apply as soon as they are saved; no restart is needed. Each setting below says who can set it: you alone, or also a workspace and a project. Your own settings are in `~/.config/cortexkit/magic-context.jsonc` (`%APPDATA%\cortexkit\magic-context.jsonc` on Windows); a project's are in `.cortexkit/magic-context.jsonc` in the project. The Settings screen edits the same keys.
 
-A key that names models, such as the execute threshold, takes `default` for every model plus entries for a provider and model (`anthropic/claude-opus-5-6`) or a model alone.
+Some settings, such as the execute threshold, can differ from model to model: `default` applies to every model, and an entry for a provider and model (`anthropic/claude-opus-5-6`) or a model alone takes its place there.
 
-Several settings mention the *history head*: the block at the very start of the conversation in which Magic Context places the summaries of older history, the project's memories and its architecture documents.
+Several settings mention the *history head*: the block at the very start of every request in which Magic Context places the summaries of older history, the project's memories and its architecture documents.
 
 ### `/execute_threshold_percentage`
 
@@ -206,7 +208,7 @@ Default: on. Set by: you, a workspace or a project. Level: Simple.
 
 ### `/memory/injection_budget_tokens`
 
-**Memory injection budget.** Tokens for memories in the history head, at least 500. A fixed 4,000 for the user profile is added, and project memories, workspace memories and the user profile share the total. The total never exceeds the history budget's share of the window.
+**Memory injection budget.** How much room memories get at the start of a chat, in tokens, at least 500. More room means that agents know more from the start, and that every request costs a little more; memories left out are still found by search. What was learned about you gets another 4,000 on top, and the whole never takes more than the history budget. The Simulator tab under Memories shows what fits.
 
 Default: `4000`. Set by: you, a workspace or a project. Level: Advanced.
 
@@ -542,11 +544,9 @@ Default: `"all"`. Set by: you. Level: Advanced.
 
 ### `/dreamer/project_settings`
 
-**Project settings.** Each project's maintenance settings, by project id (`pj-` and 16 lowercase hex digits). Alfonso Desktop shows them on the project's page. Only your own settings file can hold them: a project's settings file can't switch maintenance on or off for any project.
+**Project settings.** Each project's maintenance settings, by project id (`pj-` and 16 lowercase hex digits). The Alfonso app shows them with the project. Only your own settings file can hold them: a project's settings file can't switch maintenance on or off for any project.
 
 Default: none. Set by: you. Level: Advanced.
-
-A settings file from before these settings may still say `dreamer.projects` and `dreamer.branches`. Magic Context reads them while neither `/dreamer/maintenance_default` nor `/dreamer/project_settings` is set, and the one-time rewrite of your settings file at startup converts them: a list of projects becomes `listed` with maintenance `on` for each project in it, and each project's branches move into its own `branches`. A file that sets both kinds is read by the new settings alone, and the log says so once.
 
 ### `/dreamer/project_settings/maintenance`
 
@@ -564,9 +564,10 @@ Default: none. Set by: you. Level: Advanced.
 
 **Maintenance task schedules.** The schedule of each nightly task the installed memory packs declare.
 
-Settings list the tasks of the memory packs installed on this computer: the bundled packs, and those of the last install Magic Context acknowledged. A pack installed or removed shows in Settings after Magic Context restarts. The headings below cover every task a pack may declare; memory-swe 1.3 and later declares the keeper in place of `map-memories`, `verify` and `verify-broad`.
+Settings list the tasks of the memory packs installed on this computer: the bundled packs, and those of the last install Magic Context acknowledged. A pack installed or removed shows in Settings after Magic Context restarts. The headings below cover every task a pack can have, so you may see fewer in Settings.
 
 When Magic Context starts, it removes from your settings file the settings of any task no installed memory pack runs, such as the schedule of `map-memories` left from an older pack, or the tasks of a pack you removed. It notes each one it removes in its log and saves the old file first. Those tasks do not run.
+
 ### `/dreamer/tasks/classify-memories`
 
 **Memory classification.** The classify-memories task.
@@ -623,7 +624,7 @@ Set by: you. Level: Expert.
 
 **Memory keeper applies changes.** Whether the keeper applies the memory changes it is very sure of on its own, or proposes every change for review.
 
-Choices: "Propose every change" (`propose`): nothing is applied on its own. "Apply when very sure (90 or above), propose the rest" (`when_sure`). A file that still sets the older `apply_min_confidence` number, and not `apply`, keeps that number's meaning; when both are set, `apply` wins.
+Choices: "Propose every change" (`propose`): nothing is applied on its own. "Apply when very sure (90 or above), propose the rest" (`when_sure`).
 
 Default: `when_sure`. Set by: you. Level: Advanced.
 
@@ -715,9 +716,9 @@ Default: `"0 4 * * 0"`. Set by: you. Level: Advanced.
 
 ## Commands
 
-Magic Context adds no `ck` commands of its own. Its commands are run in a chat or from the apps.
+Magic Context's commands are run in a chat or in the Alfonso app; it adds none to `ck` in the terminal.
 
-**On a session** (in the chat as `/ctx-…`; the apps offer Flush context and Summarize history):
+**On a chat** (typed as `/ctx-…`; the Alfonso app offers the last two by name):
 
 | Command | What it does |
 | --- | --- |
@@ -725,7 +726,7 @@ Magic Context adds no `ck` commands of its own. Its commands are run in a chat o
 | Flush context (`/ctx-flush`) | Lands queued drops, routine cleanup and new context in one rebuild at the next request. |
 | Summarize history (`/ctx-wrapup`) | Summarizes older history with a model, keeping the newest N messages as they are (default 20). The original text stays recoverable; summaries appear on the next rebuild. |
 
-**On memories** (in the apps; the same five at each level: yours, a workspace's, a project's, an agent's):
+**On memories** (in the Alfonso app; the same five at each level: yours, a workspace's, a project's, an agent's):
 
 | Command | What it does |
 | --- | --- |
@@ -735,7 +736,7 @@ Magic Context adds no `ck` commands of its own. Its commands are run in a chat o
 | Delete memories | Deletes memories for good, with their history, embeddings and search entries. There is no undo. |
 | Undo a memory change | Restores a memory as it was before one revision in its history. |
 
-**On observations, the dreamer and notes** (in the apps):
+**On observations, the dreamer and notes** (in the Alfonso app):
 
 | Command | What it does |
 | --- | --- |
@@ -748,16 +749,16 @@ Magic Context adds no `ck` commands of its own. Its commands are run in a chat o
 | Dismiss notes | Dismisses the project's notes, so agents stop seeing them. |
 | Delete notes | Deletes the project's notes for good. |
 
-**Going back to an older build.** When a new build upgrades the memory store, it ships a command that takes the store back one version, for the case that you must return to the build before it: `ck-mc rollback-context-<version> --db PATH [--check]`. `--check` verifies that the rollback is possible without changing the store's content. Stop every program that uses the store before you run it.
+**Going back to an older version.** A newer version upgrades the store of memories and chats when it first starts, and an older one then refuses to open it. A version that does this brings a command that takes the store back; its release notes give the exact line to run. Nothing is lost while you wait: the older version only refuses, it changes nothing.
 
 ## Troubleshooting
 
-**Start with `ck doctor`.** It inspects Magic Context's files without changing them. Most of its store checks need Magic Context to be stopped; while it runs, doctor says the stores are in use and reports what it can read from disk.
+**Start with `ck doctor`.** Run it, and every other `ck` command on this page, in a terminal on the computer where CortexKit runs. It inspects Magic Context's files without changing them. Most of its store checks need Magic Context to be stopped; while it runs, doctor says the stores are in use and reports what it can read from disk.
 
 | `ck doctor` says | What it means | What to do |
 | --- | --- | --- |
-| The context store is newer than this version of Magic Context can read. Run `ck upgrade` to install the newest release. (Also for the session-state store.) | An older build was put back after a newer one upgraded the store. | Run `ck upgrade` to install the newest release, or roll the store back with the newer build's rollback command. |
-| The context store must be opened by Magic Context 0.49 before it can be upgraded. | The store comes from a plugin version older than the last 0.49 release. | Start the newest 0.49 plugin once, then start the module. |
+| The context store is newer than this version of Magic Context can read. Run `ck upgrade` to install the newest release. (Also for the session-state store.) | An older build was put back after a newer one upgraded the store. | Run `ck upgrade` to install the newest release, or take the store back as the newer version's release notes say. |
+| The context store must be opened by Magic Context 0.49 before it can be upgraded. | The store comes from a plugin version older than the last 0.49 release. | Start the newest 0.49 plugin once, then start CortexKit again. |
 | Magic Context will upgrade the context store the next time it starts. | Nothing is wrong. | Nothing. |
 | Magic Context could not read a store as SQLite. | A store file is damaged or is not a database. | Restore the data folder from a backup. |
 | Magic Context's stores are in use or were left open by its last run. | Magic Context is running, or it stopped without closing its stores. | Nothing to do. |
@@ -765,20 +766,22 @@ Magic Context adds no `ck` commands of its own. Its commands are run in a chat o
 | Some Magic Context files or folders are readable by group or other users. | File permissions are wider than they should be (macOS and Linux). | Run `ck doctor --fix`, which asks before each change. Where it says a change by hand is needed, remove group and other permissions yourself. |
 | Magic Context's backups and specimens take up more than 2 GB. | Backups, and copies of the stores kept for diagnosis ("specimens"), have piled up in the data folder. | Delete the ones you no longer need. |
 | Magic Context could not finish checking some of its files. | A file could not be read, or the check ran out of time. | Run it again; if it repeats, check the files' permissions. |
-| A memory pack state and reason, then "memories are not saved and nightly tasks do not run for this project". | The project's memory pack was refused. | See the session's state in the apps for the reason, and trust or correct the pack. |
+| A memory pack state and reason, then "memories are not saved and nightly tasks do not run for this project". | The project's memory pack was refused. | The chat's Context pane names the reason. Trust the pack or choose another one. |
 | The last hub check found no hub on this computer. | Memory sharing is on, but this computer has no hub. | Run `ck hub status`. If it shows no hub, run `ck upgrade` to set one up. |
 | Shared records skipped here because this computer's keys could not open them. | Another computer wrote records with keys this one does not have. | Nothing is lost: the records stay on the hub. |
 | Memory sharing has been held for more than an hour because a key is missing. | This computer is waiting for the fleet's current key. | Check that the other computers are reachable and the join has finished. |
-| Fleet join sequence … Entorhinal's store was probably restored to an earlier point. | This computer's record of fleet joins disagrees with the registry of your agents and projects. Entorhinal is the program that keeps that registry. Memory sharing is paused. | Do not delete anything. The registry's state has to be repaired first. |
+| When last seen, memory sharing was paused: the joined computers recorded here don't match those in Fonsos and Projects … | Fonsos and Projects, the part of CortexKit that knows your agents, projects and computers, was probably restored from an older backup. Memories stay on each computer and are not shared until both agree again. | Do not delete anything. Report it with the output of `ck doctor`. |
+| When last seen, memory sharing was paused: Magic Context can't read which computers have joined … | Fonsos and Projects is older than Magic Context needs. | Run `ck upgrade`. |
+| When last seen, chats of retired Fonsos were not being cleaned up … | Magic Context is older than Fonsos and Projects. | Run `ck upgrade`. |
 | Magic Context has changes queued for the other computers. | Changes wait to be sent. | Nothing, unless it stays for hours while the other computers are online. |
 
-**When Magic Context is unhealthy,** `ck` and the apps show one sentence:
+**When something is wrong with Magic Context,** `ck` and the Alfonso app show one sentence:
 
 | Sentence | What to do |
 | --- | --- |
 | The memory store could not be opened, so agents work without memory and history. | Run `ck doctor`. |
 | The session store could not be opened, so chats are not kept inside their context window. | Run `ck doctor`. |
-| Memory sharing is paused: this computer's record of fleet joins disagrees with the registry. | Run `ck doctor`. |
+| Memory sharing is paused: the joined computers recorded here don't match those in Fonsos and Projects. | Run `ck doctor`. |
 | The memory-sharing state could not be read from the memory store. | Run `ck doctor`. |
 | The message bus has been unreachable for over a minute, so memory sharing and background work wait. | Check that the CortexKit service is running. Work resumes by itself when the bus is back. |
 | Memory sharing has waited over an hour for this computer to catch up with the fleet's keys. | Check that your other computers are online. |
@@ -788,12 +791,12 @@ Magic Context adds no `ck` commands of its own. Its commands are run in a chat o
 
 **Common problems.**
 
-- *An agent does not seem to know something it was told.* Search for it in the apps' memory list. If it is archived, restore it. If it was never saved, tell the agent to remember it. If no memory is saved for the project at all, run `ck doctor`: a refused memory pack stops saving.
+- *An agent does not seem to know something it was told.* Search for it under Memories. If it is archived, restore it. If it was never saved, tell the agent to remember it. If no memory is saved for the project at all, run `ck doctor`: a refused memory pack stops saving.
 - *No dreamer tasks run for a project.* Check that [`/dreamer/enabled`](#/dreamer/enabled) is on, and that maintenance is on for the project: its own setting is [`/dreamer/project_settings/maintenance`](#/dreamer/project_settings/maintenance), and a project without one follows [`/dreamer/maintenance_default`](#/dreamer/maintenance_default).
 - *A dreamer task changed a memory wrongly.* Undo the run, or undo the one change in the memory's history.
 - *Search finds exact words but not related ones.* Search by meaning needs an embedding model: the Local AI Engine, or a hosted endpoint in [`/embedding/provider`](#/embedding/provider). With `off`, search is by words only.
-- *The session was compacted and the agent lost a detail.* Ask the agent to look it up: it can search the history and expand the original messages.
+- *Older history was summarized and the agent lost a detail.* Ask the agent to look it up: it can search the history and expand the original messages.
 - *A request was refused as too large.* Magic Context refuses a request that is proven not to fit instead of sending it. Run `/ctx-flush`, or `/ctx-wrapup` to summarize older history, and send the message again.
-- *The cost of a session jumped once.* A rebuild rewrote the cached prompt. The session's context view in the apps says when and why.
+- *The cost of a chat jumped once.* A rebuild rewrote the cached prompt. The chat's Cache pane says when and why.
 
 **The log** is in the data folder under `logs/`, one file per day. Include the lines around the time of the problem when you report it.

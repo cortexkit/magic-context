@@ -45,7 +45,7 @@ pub(super) fn with_desktop_stamp(request: RouteBindRequest) -> RouteBindRequest 
 
 const REFUSAL_CODE: &str = "operator_carrier_required";
 const REFUSAL_MESSAGE: &str =
-    "Magic Context serves a local app only when the daemon confirms it is the CortexKit desktop app. On macOS, trust a development build with `ck app trust`.";
+    "Magic Context serves a local app only when the CortexKit service confirms that it is the Alfonso app. On macOS, trust a development build with `ck app trust`.";
 
 fn targets() -> [RouteTarget; 2] {
     [

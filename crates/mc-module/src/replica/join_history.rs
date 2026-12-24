@@ -120,6 +120,14 @@ pub(crate) enum Form {
 }
 
 impl Form {
+    /// The form as the doctor's evidence names it.
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::DifferentStamp => "different_stamp",
+        }
+    }
+
     pub(crate) fn description(self) -> &'static str {
         match self {
             Self::Missing => "an applied sequence is missing",

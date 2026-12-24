@@ -120,7 +120,7 @@ fn degraded_health_reports_pick_the_highest_priority_reason() {
         report.detail.as_deref(),
         Some("bus_unreachable; fleet join history disagrees at sequence 17")
     );
-    assert_eq!(report.summary.as_deref(), Some("Memory sharing is paused: this computer's record of fleet joins disagrees with the registry. `ck doctor`"));
+    assert_eq!(report.summary.as_deref(), Some("Memory sharing is paused: the joined computers recorded here don't match those in Fonsos and Projects. `ck doctor`"));
 }
 
 #[test]
