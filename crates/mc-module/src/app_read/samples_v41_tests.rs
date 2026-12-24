@@ -41,6 +41,10 @@ async fn samples_v41_workspace_memories() {
     drop(conn);
 
     let mut replica = fixture.replica();
+    // The samples are the same whether memory sharing is compiled in or not.
+    replica
+        .sharing
+        .set(crate::replica::sharing::State::Disabled);
     let testdata = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
     let mut samples = super::tests::tagged_json_samples(&testdata.join("mc-app-read-samples-v40"));
     let mut record = |name: &str, method: &str, params: &Value, mut result: Value| {

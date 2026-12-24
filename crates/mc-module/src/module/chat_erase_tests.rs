@@ -527,7 +527,7 @@ fn chat_erase_index_only_evidence_uses_rowids() {
 /// `chat.erase` for the session a harness switch left answers as for a chat
 /// this computer never held, and for the chat that went on it erases the
 /// rows stored under that earlier name.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn chat_erase_follows_a_chat_through_its_harness_switch() {
     use crate::storage_name::chat_tests::{rows_of, Twins, LEFT, NOW};
     let twins = Twins::new();
@@ -549,11 +549,15 @@ async fn chat_erase_follows_a_chat_through_its_harness_switch() {
         Some(ContextDb::open(&db.path).unwrap()),
         None,
     );
+    // The clock stands still: a slow disk must not use up the caller's wait.
     let erase = |name: (&str, &str)| {
-        module.erase_chat(Request {
-            harness: name.0.into(),
-            session: name.1.into(),
-        })
+        crate::embedding::circuit_tests::without_auto_advance(
+            "chat erase",
+            module.erase_chat(Request {
+                harness: name.0.into(),
+                session: name.1.into(),
+            }),
+        )
     };
     let rows = db.with_connection(|conn| rows_of(conn, LEFT.1));
     assert!(rows > 0);
@@ -647,7 +651,7 @@ async fn project_removal_follows_a_chat_through_its_harness_switch() {
 
 /// Two harnesses have a chat under one session id, and neither could be given
 /// a storage name. An erase of either is refused, and both keep their words.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn chat_erase_leaves_two_chats_that_share_an_id_alone() {
     use crate::storage_name::chat_tests::{entries, rows_of};
     use crate::storage_name::{set, StorageName};
@@ -673,13 +677,15 @@ async fn chat_erase_leaves_two_chats_that_share_an_id_alone() {
     );
     let rows = db.with_connection(|conn| rows_of(conn, "a"));
     for harness in ["pi", "codex"] {
-        let refused = module
-            .erase_chat(Request {
+        let refused = crate::embedding::circuit_tests::without_auto_advance(
+            "chat erase",
+            module.erase_chat(Request {
                 harness: harness.into(),
                 session: "a".into(),
-            })
-            .await
-            .unwrap_err();
+            }),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(refused.code, "not_a_session", "{harness}");
         assert_eq!(
             db.with_connection(|conn| rows_of(conn, "a")),
