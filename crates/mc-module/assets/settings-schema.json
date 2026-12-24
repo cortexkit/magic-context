@@ -2679,7 +2679,9 @@
                   "description": "Whether the keeper applies the memory changes it is very sure of on its own, or proposes every change for review.",
                   "x-ck-level": "advanced",
                   "x-ck-apply": "live",
-                  "x-ck-layers": ["user"]
+                  "x-ck-layers": ["user"],
+                  "x-ck-bound": "raise_only",
+                  "x-ck-ordering": ["when_sure", "propose"]
                 }
               },
               "title": "Memory keeper",

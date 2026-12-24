@@ -697,7 +697,20 @@ fn every_node_carries_its_metadata_and_keeps_the_daemons_rules() {
             },
             "{path}"
         );
-        assert!(!map.contains_key("x-ck-bound"), "{path}");
+        // Only the switch that lets the keeper change memories by itself has a
+        // stricter side: turning it on is marked as loosening a protection.
+        assert_eq!(
+            (map.get("x-ck-bound"), map.get("x-ck-ordering")),
+            if path == "/dreamer/tasks/keeper/apply" {
+                (
+                    Some(&json!("raise_only")),
+                    Some(&json!(["when_sure", "propose"])),
+                )
+            } else {
+                (None, None)
+            },
+            "{path}"
+        );
         if path.is_empty() {
             continue;
         }
