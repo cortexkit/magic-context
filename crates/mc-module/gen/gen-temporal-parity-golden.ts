@@ -71,12 +71,12 @@ const golden = {
 		sources: [
 			{
 				lane: "ts",
-				file: "2026-08-24T08-33-57-109Z-003521-ses_331acff95fferWZOYF1pG0cjOn-direct-sticky-ufuk2.body.json",
+				file: "2026-08-24T08-33-57-109Z-003521-ses_example0000000000000000014-direct-sticky-user2.body.json",
 				observed_markers: ["+13h 29m", "+31m"],
 			},
 			{
 				lane: "rust",
-				file: "2026-08-24T15-02-25-580Z-004729-ses_0ad83017cffexe0g5N8UG0y3LZ-direct-sticky-main.body.json",
+				file: "2026-08-24T15-02-25-580Z-004729-ses_example0000000000000000004-direct-sticky-main.body.json",
 				observed_temporal_carriers: 2,
 			},
 		],

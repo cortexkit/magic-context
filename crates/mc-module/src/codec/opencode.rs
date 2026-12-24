@@ -2679,7 +2679,7 @@ mod tests {
         let served = encode_opencode_with_transition_state_and_reasoning_exemption(
             &output,
             &decoded.sidecar,
-            Some("ses_08df2045bffeBcWcqw60elghER"),
+            Some("ses_example0000000000000000003"),
             &[],
             fixture["target_mid"].as_str(),
             true,
@@ -2815,7 +2815,7 @@ mod tests {
         let served = encode_opencode_with_transition_state_and_reasoning_exemption(
             &output,
             &decoded.sidecar,
-            Some("ses_08df2045bffeBcWcqw60elghER"),
+            Some("ses_example0000000000000000003"),
             &[],
             fixture["target_mid"].as_str(),
             true,
@@ -2928,7 +2928,7 @@ mod tests {
         let served = encode_opencode_with_session(
             &output,
             &decoded.sidecar,
-            Some("ses_0ad83017cffexe0g5N8UG0y3LZ"),
+            Some("ses_example0000000000000000004"),
             None,
         );
         let parts = served[0]["parts"].as_array().expect("served parts");
@@ -2994,7 +2994,7 @@ mod tests {
         let served = encode_opencode_with_session(
             &output,
             &decoded.sidecar,
-            Some("ses_0ad83017cffexe0g5N8UG0y3LZ"),
+            Some("ses_example0000000000000000004"),
             None,
         );
         let parts = served[0]["parts"].as_array().expect("served parts");

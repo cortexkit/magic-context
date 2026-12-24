@@ -5,8 +5,8 @@
   },
   "generated_from": {
     "session_files": [
-      "/Users/ufukaltinok/.pi/agent/sessions/--Users-ufukaltinok-Work-Projects-CortexKit-anthropic-auth--/2026-05-01T16-48-44-508Z_019de471-4fdc-762d-9286-624dfad0b5fe.jsonl",
-      "/Users/ufukaltinok/.pi/agent/sessions/--Users-ufukaltinok-Work-Projects-CortexKit-antigravity-auth--/2026-06-13T18-34-17-664Z_019ec243-66c0-7021-9633-f26944d30e88.jsonl"
+      "/Users/example/.pi/agent/sessions/--Users-example-projects-auth-plugin--/2026-05-01T16-48-44-508Z_00000000-0000-7000-8000-000000000001.jsonl",
+      "/Users/example/.pi/agent/sessions/--Users-example-projects-auth-addon--/2026-06-13T18-34-17-664Z_00000000-0000-7000-8000-000000000002.jsonl"
     ],
     "selection": "JSONL session-entry feature scan over captured Pi session files"
   },
@@ -91,7 +91,7 @@
                 "name": "bash",
                 "arguments": {
                   "command": "git status --short",
-                  "workdir": "/Users/ufukaltinok/Work/Projects/CortexKit/anthropic-auth",
+                  "workdir": "/Users/example/projects/auth-plugin",
                   "timeout": 120000,
                   "description": "Check working tree before audit"
                 }
@@ -239,7 +239,7 @@
             "text": "[redacted:text][redacted:text][redacted:text][redacted:text][redacted:text][redacted:text][redacted:text][redacted:text][redacted:te",
             "level": "success",
             "details": {
-              "sessionId": "019de471-4fdc-762d-9286-624dfad0b5fe",
+              "sessionId": "00000000-0000-7000-8000-000000000001",
               "pendingBefore": 2,
               "result": "Flushed: 2 dropped. Changes take effect on next message."
             }

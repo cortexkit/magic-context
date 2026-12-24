@@ -4,7 +4,7 @@
     "reason": "The OpenCode SDK serializer is not vendored in the Rust workspace test closure; these goldens assert raw-part identity for wire-reachable parts plus sidecar re-attach, with compaction parts excluded because the codec emits them as a boundary signal. TODO: replace this fallback with toModelMessagesEffect byte projection when the SDK is available to the generator."
   },
   "generated_from": {
-    "db_path": "/Users/ufukaltinok/.local/share/opencode/opencode.db",
+    "db_path": "/Users/example/.local/share/opencode/opencode.db",
     "selection": "part-table feature queries over read-only captured OpenCode rows"
   },
   "coverage": [
@@ -42,7 +42,7 @@
         {
           "info": {
             "id": "msg_cb4be065c001NLvWwUK0k0wqlH",
-            "sessionID": "ses_34b41f9e5ffeRfk5oEGgRT1pIP",
+            "sessionID": "ses_example0000000000000000016",
             "role": "assistant",
             "time": {
               "created": 1772558878300,
@@ -54,8 +54,8 @@
             "mode": "Sisyphus (Ultraworker)",
             "agent": "Sisyphus (Ultraworker)",
             "path": {
-              "cwd": "/Users/ufukaltinok/Work/Projects/Tema/website",
-              "root": "/Users/ufukaltinok/Work/Projects/Tema/website"
+              "cwd": "/Users/example/projects/website",
+              "root": "/Users/example/projects/website"
             },
             "cost": 0,
             "tokens": {
@@ -118,7 +118,7 @@
                   "load_skills": [],
                   "description": "Website quality audit council - find issues, improvements, and fixes",
                   "run_in_background": true,
-                  "sessionId": "ses_34b417f44ffefoc2PbfJpy96lR"
+                  "sessionId": "ses_example0000000000000000015"
                 },
                 "time": {
                   "start": 1772558909603,
@@ -165,7 +165,7 @@
         {
           "info": {
             "id": "msg_cceef5b3f001Z9K4fI2N8wSmAR",
-            "sessionID": "ses_331acff95fferWZOYF1pG0cjOn",
+            "sessionID": "ses_example0000000000000000014",
             "role": "assistant",
             "time": {
               "created": 1772998318911,
@@ -183,8 +183,8 @@
             "mode": "Sisyphus (Ultraworker)",
             "agent": "Sisyphus (Ultraworker)",
             "path": {
-              "cwd": "/Users/ufukaltinok/Work/OSS/oh-my-opencode",
-              "root": "/Users/ufukaltinok/Work/OSS/oh-my-opencode"
+              "cwd": "/Users/example/projects/sample-plugin",
+              "root": "/Users/example/projects/sample-plugin"
             },
             "cost": 0,
             "tokens": {
@@ -213,7 +213,7 @@
         {
           "info": {
             "id": "msg_cf1ae1f89001C9G96n1WMG52Qc",
-            "sessionID": "ses_313660571ffeZTsf4koSJwk50Q",
+            "sessionID": "ses_example0000000000000000013",
             "role": "assistant",
             "time": {
               "created": 1773581246345,
@@ -225,8 +225,8 @@
             "mode": "Sisyphus (Ultraworker)",
             "agent": "Sisyphus (Ultraworker)",
             "path": {
-              "cwd": "/Users/ufukaltinok/Work/OSS/opencode-aft",
-              "root": "/Users/ufukaltinok/Work/OSS/opencode-aft"
+              "cwd": "/Users/example/projects/agent-tools",
+              "root": "/Users/example/projects/agent-tools"
             },
             "cost": 0,
             "tokens": {
@@ -263,7 +263,7 @@
                 "input": {
                   "command": "[redacted:comman",
                   "description": "Install bun workspace deps",
-                  "workdir": "/Users/ufukaltinok/Work/OSS/opencode-aft"
+                  "workdir": "/Users/example/projects/agent-tools"
                 },
                 "output": "[redacted:output][redacted:output][redacted:output][redacted:output][redacted:output][redacted:output][redacted:output][redacted:output][redacted:output][redacted:output][redacted:output][redacted:output][redacted:output][redacted:output][redacted:output][redacted:output][redacted:output][redacted:output][redacted:output][redacted:output][redacted:output][redacted:output][redacted:output][redacted:output][redacted:output][redacted:output][redacted:o",
                 "title": "Install bun workspace deps",
@@ -299,7 +299,7 @@
               "type": "patch",
               "hash": "c07fc83755a1ce0bc9e19556d0a7df0b93f99a30",
               "files": [
-                "/Users/ufukaltinok/Work/OSS/opencode-aft/bun.lock"
+                "/Users/example/projects/agent-tools/bun.lock"
               ]
             }
           ]
@@ -307,7 +307,7 @@
         {
           "info": {
             "id": "msg_d2edee0e8001fVM2396vZpjpRh",
-            "sessionID": "ses_331acff95fferWZOYF1pG0cjOn",
+            "sessionID": "ses_example0000000000000000014",
             "role": "user",
             "time": {
               "created": 1774607851752
@@ -330,7 +330,7 @@
         {
           "info": {
             "id": "msg_dbb7a4f5b001QCcRB698OiK1yf",
-            "sessionID": "ses_331acff95fferWZOYF1pG0cjOn",
+            "sessionID": "ses_example0000000000000000014",
             "role": "user",
             "time": {
               "created": 1776966848466
@@ -358,14 +358,14 @@
         {
           "info": {
             "id": "msg_f24918f330016OhIzdDc0LlGKs",
-            "sessionID": "ses_0db6ed92bffeWh2Rj8dbsLZ6hy",
+            "sessionID": "ses_example0000000000000000007",
             "parentID": "msg_f249127e1001q49eS3UmpbY24P",
             "role": "assistant",
             "mode": "historian",
             "agent": "historian",
             "path": {
-              "cwd": "/Users/ufukaltinok/Work/Projects/CortexKit/llm-runner",
-              "root": "/Users/ufukaltinok/Work/Projects/CortexKit/llm-runner"
+              "cwd": "/Users/example/projects/runner-app",
+              "root": "/Users/example/projects/runner-app"
             },
             "cost": 0,
             "tokens": {
@@ -426,7 +426,7 @@
         {
           "info": {
             "id": "msg_f27880373001Ld9VdyP17mB31Z",
-            "sessionID": "ses_227ce5788ffeRPA9THoPLOQreO",
+            "sessionID": "ses_example0000000000000000012",
             "role": "user",
             "time": {
               "created": 1783074653043
@@ -451,15 +451,15 @@
         {
           "info": {
             "id": "msg_f28318597001r2ek5K7SR4KhC2",
-            "sessionID": "ses_0d7cf3fe5ffe0eNYC2587jW5oB",
+            "sessionID": "ses_example0000000000000000005",
             "parentID": "msg_f2831858a001Gli29Dk02dGsY4",
             "role": "assistant",
             "mode": "mason",
             "agent": "mason",
             "variant": "xhigh",
             "path": {
-              "cwd": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/cf5703c6121743b1/bg_15fcd2ac",
-              "root": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/cf5703c6121743b1/bg_15fcd2ac"
+              "cwd": "/Users/example/.local/share/cortexkit/alfonso/worktrees/00000000000000a2/bg_00000001",
+              "root": "/Users/example/.local/share/cortexkit/alfonso/worktrees/00000000000000a2/bg_00000001"
             },
             "cost": 0,
             "tokens": {
@@ -586,15 +586,15 @@
         {
           "info": {
             "id": "msg_f2831fdc5001B3hJA3B5L2Wo3i",
-            "sessionID": "ses_0d7cf3fe5ffe0eNYC2587jW5oB",
+            "sessionID": "ses_example0000000000000000005",
             "parentID": "msg_f2831858a001Gli29Dk02dGsY4",
             "role": "assistant",
             "mode": "mason",
             "agent": "mason",
             "variant": "xhigh",
             "path": {
-              "cwd": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/cf5703c6121743b1/bg_15fcd2ac",
-              "root": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/cf5703c6121743b1/bg_15fcd2ac"
+              "cwd": "/Users/example/.local/share/cortexkit/alfonso/worktrees/00000000000000a2/bg_00000001",
+              "root": "/Users/example/.local/share/cortexkit/alfonso/worktrees/00000000000000a2/bg_00000001"
             },
             "cost": 0,
             "tokens": {
@@ -672,7 +672,7 @@
                   "startLine": 1,
                   "endLine": 360
                 },
-                "error": "read: file not found: /Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/cf5703c6121743b1/bg_15fcd2ac/src/features/peer-messages/consumer.test.ts",
+                "error": "read: file not found: /Users/example/.local/share/cortexkit/alfonso/worktrees/00000000000000a2/bg_00000001/src/features/peer-messages/consumer.test.ts",
                 "time": {
                   "start": 1783085798479,
                   "end": 1783085798481
@@ -788,15 +788,15 @@
         {
           "info": {
             "id": "msg_f2835f8a50016Cn71x67FOKXJ1",
-            "sessionID": "ses_0d7cf3fe5ffe0eNYC2587jW5oB",
+            "sessionID": "ses_example0000000000000000005",
             "parentID": "msg_f2831858a001Gli29Dk02dGsY4",
             "role": "assistant",
             "mode": "mason",
             "agent": "mason",
             "variant": "xhigh",
             "path": {
-              "cwd": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/cf5703c6121743b1/bg_15fcd2ac",
-              "root": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/cf5703c6121743b1/bg_15fcd2ac"
+              "cwd": "/Users/example/.local/share/cortexkit/alfonso/worktrees/00000000000000a2/bg_00000001",
+              "root": "/Users/example/.local/share/cortexkit/alfonso/worktrees/00000000000000a2/bg_00000001"
             },
             "cost": 0,
             "tokens": {
@@ -843,7 +843,7 @@
                 "status": "completed",
                 "input": {
                   "command": "[redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][redacted:command][red",
-                  "workdir": "/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/cf5703c6121743b1/bg_15fcd2ac",
+                  "workdir": "/Users/example/.local/share/cortexkit/alfonso/worktrees/00000000000000a2/bg_00000001",
                   "description": "Patch Rust dispatch caller directory handling",
                   "wait": true
                 },
@@ -853,7 +853,7 @@
                   "output": "",
                   "exit": 0,
                   "truncated": false,
-                  "outputPath": "/Users/ufukaltinok/.local/share/cortexkit/aft/opencode/bash-tasks/66f0dfb24eda8796/bash-9d09f7123d1effe5.stdout"
+                  "outputPath": "/Users/example/.local/share/cortexkit/aft/opencode/bash-tasks/00000000000000b1/bash-00000000000000b2.stdout"
                 },
                 "title": "Patch Rust dispatch caller directory handling",
                 "time": {

@@ -621,8 +621,8 @@ mod tests {
             root.display()
         );
         for session in [
-            "ses_227ce5788ffeRPA9THoPLOQreO",
-            "ses_313660571ffeZTsf4koSJwk50Q",
+            "ses_example0000000000000000012",
+            "ses_example0000000000000000013",
         ] {
             let mut samples = Vec::new();
             for pass in 0..13 {

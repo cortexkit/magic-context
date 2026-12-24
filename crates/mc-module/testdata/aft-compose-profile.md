@@ -2,7 +2,7 @@
 
 ## Fixture and scope
 
-Read-only snapshot of module-store session `ses_313660571ffeZTsf4koSJwk50Q`:
+Read-only snapshot of module-store session `ses_example0000000000000000013`:
 1,627 compartments, 635 active/permanent project memories, active user profile,
 and the stored mural artifact. History budget: 60,000 tokens; memory budget:
 15,000; profile budget: 4,000; temporal headings enabled. Filesystem project docs
@@ -109,7 +109,7 @@ From the repository root (the output directory must not contain an older store):
 ```sh
 python3 crates/mc-module/gen/copy-compose-fixture.py \
   "$HOME/.local/share/cortexkit/magic-context/store.db" tmp/aft-compose \
-  ses_313660571ffeZTsf4koSJwk50Q git:3fba0e3dcc1cb26da9af7a0ccbd98b749e46219b
+  ses_example0000000000000000013 git:3fba0e3dcc1cb26da9af7a0ccbd98b749e46219b
 AFT_COMPOSE_STORE="$PWD/tmp/aft-compose" cargo test -p mc-module --release --lib \
   aft_store_compose_replay_parity -- --ignored --nocapture
 AFT_COMPOSE_FIXTURE="$PWD/tmp/aft-compose/compartments.json" cargo test -p mc-module \
