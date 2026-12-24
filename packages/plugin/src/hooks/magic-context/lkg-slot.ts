@@ -885,49 +885,75 @@ export function noteEntry(sessionId: string, input: MessageLike[]): LkgEntryNote
 
 const LITERAL_ENTRY_FIELD_UNITS = 256;
 const ENTRY_PROOF_BYTES = 144;
-const entryHash = typeof Bun === "undefined" ? undefined : Bun.hash;
-const entryIsWellFormed = (String.prototype as { isWellFormed?: () => boolean }).isWellFormed;
+const isWellFormed = (String.prototype as { isWellFormed?: () => boolean }).isWellFormed;
 
+type LkgEntryHash = Pick<typeof Bun.hash, "xxHash3" | "wyhash">;
+
+/** What the cache keeps of a long string: enough to tell the same text again. */
 interface LkgStringProof {
     length: number;
-    first: bigint | string;
-    second?: bigint;
+    first: bigint;
+    second: bigint;
 }
 
 type LkgEntryField = LkgContentField | LkgStringProof;
 
-function entryUtf16Hash(text: string): string {
-    return createHash("sha256").update(text, "utf16le").digest("base64url");
-}
-
-function retainEntryFields(fields: readonly LkgContentField[]): LkgEntryField[] {
+/**
+ * The fields as the cache keeps them: a proof in place of each long string.
+ *
+ * Checking a proof hashes the string on every pass. Bun's hashes read many
+ * gigabytes a second; without them, comparing with the kept text is quicker, so
+ * the text stays. It stays too when it holds a lone surrogate, because the
+ * hashes read UTF-8, where different lone surrogates become one character.
+ */
+function retainEntryFields(
+    fields: readonly LkgContentField[],
+    hash: LkgEntryHash | null,
+): LkgEntryField[] {
+    if (!hash) return [...fields];
     return fields.map((field) => {
         if (typeof field !== "string" || field.length <= LITERAL_ENTRY_FIELD_UNITS) return field;
-        // UTF-8 can replace different lone surrogates with the same character.
-        if (entryHash && entryIsWellFormed?.call(field)) {
-            return {
-                length: field.length,
-                first: entryHash.xxHash3(field),
-                second: entryHash.wyhash(field),
-            };
-        }
-        return { length: field.length, first: entryUtf16Hash(field) };
+        if (!isWellFormed?.call(field)) return field;
+        return { length: field.length, first: hash.xxHash3(field), second: hash.wyhash(field) };
     });
 }
 
-function matchesEntryProof(prior: LkgEntryField | undefined, text: string): boolean {
-    if (typeof prior !== "object" || prior.length !== text.length) return false;
-    if (typeof prior.first === "string") return prior.first === entryUtf16Hash(text);
+function matchesEntryProof(
+    prior: LkgEntryField | undefined,
+    text: string,
+    hash: LkgEntryHash | null,
+): boolean {
     return (
-        entryHash !== undefined &&
-        entryIsWellFormed?.call(text) === true &&
-        prior.first === entryHash.xxHash3(text) &&
-        prior.second === entryHash.wyhash(text)
+        typeof prior === "object" &&
+        prior.length === text.length &&
+        hash !== null &&
+        isWellFormed?.call(text) === true &&
+        prior.first === hash.xxHash3(text) &&
+        prior.second === hash.wyhash(text)
     );
 }
 
-/** A cycle runs past the end of the token list and falls back to flattening. */
-function contentMatchesFields(value: unknown, fields: LkgEntryField[]): boolean {
+/**
+ * Whether `value` flattens to `fields`, what {@link retainEntryFields} kept of
+ * the tokens {@link lkgContentFields} produced for it earlier, so the earlier
+ * digest is the one a recompute would give. Two different long texts could
+ * only pass for the same with an equal length and equal 128 hash bits.
+ *
+ * Walks the value the way {@link lkgContentFields} does but builds nothing. A
+ * cyclic value never matches, because the walk runs past the end of the finite
+ * token list; that and any other failure fall back to flattening, which reports
+ * the cycle.
+ *
+ * Kept strings that compare equal are written back into `fields`, so the cache
+ * holds the newest pass's string objects: the previous pass's copies can be
+ * freed, and a second walk over the same messages in the same pass compares
+ * them by identity.
+ */
+function contentMatchesFields(
+    value: unknown,
+    fields: LkgEntryField[],
+    hash: LkgEntryHash | null,
+): boolean {
     let cursor = 0;
     const visit = (child: unknown): boolean => {
         if (child === null) return fields[cursor++] === LKG_SNAPSHOT_NULL;
@@ -936,7 +962,7 @@ function contentMatchesFields(value: unknown, fields: LkgEntryField[]): boolean 
                 if (fields[cursor] !== LKG_SNAPSHOT_STRING) return false;
                 const prior = fields[cursor + 1];
                 if (prior === child) fields[cursor + 1] = child;
-                else if (!matchesEntryProof(prior, child)) return false;
+                else if (!matchesEntryProof(prior, child, hash)) return false;
                 lkgEntryWork.comparedChars += child.length;
                 cursor += 2;
                 return true;
@@ -979,7 +1005,7 @@ function contentMatchesFields(value: unknown, fields: LkgEntryField[]): boolean 
                     if (!isSnapshotObjectChild(entry)) continue;
                     if (fields[cursor] !== LKG_SNAPSHOT_KEY) return false;
                     const prior = fields[cursor + 1];
-                    if (prior !== key && !matchesEntryProof(prior, key)) return false;
+                    if (prior !== key && !matchesEntryProof(prior, key, hash)) return false;
                     cursor += 2;
                     if (!visit(entry)) return false;
                 }
@@ -1029,6 +1055,7 @@ export function getLkgEntryWorkForTest(): LkgEntryWork {
 }
 
 interface LkgEntryCacheEntry {
+    /** What is kept of the pristine message's tokens; never handed out. */
     fields: LkgEntryField[];
     digest: string;
     bytes: number;
@@ -1045,15 +1072,13 @@ export interface LkgEntryDigestStats {
     retainedBytes: number;
 }
 
-/** Estimated heap bytes, including the object and hashes for a long field. */
-function lkgEntryBytes(id: string, fields: readonly LkgContentField[]): number {
+/** Estimated heap bytes one retained entry holds, counting strings at two bytes per character. */
+function lkgEntryBytes(id: string, fields: readonly LkgEntryField[]): number {
     let bytes = id.length * 2 + 166;
     for (const field of fields) {
         bytes += 16;
-        if (typeof field === "string") {
-            bytes +=
-                field.length > LITERAL_ENTRY_FIELD_UNITS ? ENTRY_PROOF_BYTES : field.length * 2;
-        }
+        if (typeof field === "string") bytes += field.length * 2;
+        else if (typeof field === "object") bytes += ENTRY_PROOF_BYTES;
     }
     return bytes;
 }
@@ -1063,10 +1088,13 @@ function lkgEntryBytes(id: string, fields: readonly LkgContentField[]): number {
  * next.
  *
  * Tokens cover only what the provider sees of a message (see
- * provider-visible-parts.ts). A retained message keeps typed tokens, with a
- * length and at least 128 hash bits in place of each long string. The id alone
- * cannot prove a match. {@link contentMatchesFields} also checks the tokens.
- * A miss flattens the message and calculates its replay digest.
+ * provider-visible-parts.ts). Each retained message keeps its typed tokens, on
+ * Bun with a proof in place of a long string ({@link retainEntryFields}). A
+ * message reuses its digest only when it has the same id as a retained entry
+ * and its visible content still flattens to that entry's tokens, checked by
+ * {@link contentMatchesFields} without building anything; neither the id nor
+ * the object alone is trusted. Anything else is flattened and hashed. So an
+ * ordinary pass flattens and hashes only new or changed messages.
  *
  * Retention is per session. A session keeps entries in message order up to
  * its share of the total budget (the total divided by the number of sessions
@@ -1086,6 +1114,7 @@ export class LkgEntryDigestCache {
             totalMaxBytes: number;
             maxSessions: number;
         },
+        private readonly hash: LkgEntryHash | null = typeof Bun === "undefined" ? null : Bun.hash,
     ) {}
 
     digests(
@@ -1108,7 +1137,7 @@ export class LkgEntryDigestCache {
             // Both paths cover only what the provider sees (contentSnapshotValue).
             let entry = prior?.entries.get(id);
             if (entry) lkgEntryWork.comparedMessages += 1;
-            if (entry && contentMatchesFields(message, entry.fields)) {
+            if (entry && contentMatchesFields(message, entry.fields, this.hash)) {
                 reused += 1;
             } else {
                 entry = undefined;
@@ -1119,10 +1148,11 @@ export class LkgEntryDigestCache {
                         if (typeof field === "string") lkgEntryWork.flattenedChars += field.length;
                     }
                     lkgEntryWork.hashedMessages += 1;
+                    const kept = retainEntryFields(fields, this.hash);
                     entry = {
-                        fields: retainEntryFields(fields),
+                        fields: kept,
                         digest: lkgContentDigestFromFields(fields),
-                        bytes: lkgEntryBytes(id, fields),
+                        bytes: lkgEntryBytes(id, kept),
                     };
                 }
             }
@@ -1200,7 +1230,10 @@ export class LkgEntryDigestCache {
  */
 export const LKG_ENTRY_CACHE_TOTAL_BYTES = 256 * 1024 * 1024;
 export const LKG_ENTRY_CACHE_SESSION_BYTES = 128 * 1024 * 1024;
-const LKG_ENTRY_CACHE_MAX_SESSIONS = 16;
+// A server with many people or agents has more than a dozen sessions with a
+// request every few minutes. One that loses its entries between two of its own
+// requests hashes its whole history each time.
+const LKG_ENTRY_CACHE_MAX_SESSIONS = 64;
 
 export const sharedLkgEntryDigests = new LkgEntryDigestCache({
     sessionMaxBytes: LKG_ENTRY_CACHE_SESSION_BYTES,

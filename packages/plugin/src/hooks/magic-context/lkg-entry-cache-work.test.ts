@@ -18,6 +18,7 @@ import {
     lkgContentFields,
     noteEntry,
     resetLkgSlotsForTest,
+    sharedLkgEntryDigests,
 } from "./lkg-slot";
 import type { MessageLike } from "./transform-operations";
 
@@ -312,6 +313,37 @@ describe("entry digest cache work per pass", () => {
             expect(changed.digests).not.toEqual(old);
             expect(changed.digests).toEqual(messages.map(lkgContentDigest));
         }
+    });
+
+    it("keeps the entries of sixty sessions that take turns", () => {
+        const sessions = Array.from({ length: 60 }, (_, index) => history(`s${index}`, 3, 400));
+        const pass = () =>
+            sessions.map((messages, index) =>
+                sharedLkgEntryDigests.digests(`turns-${index}`, reloaded(messages)),
+            );
+        pass();
+        expect(pass().map(({ stats }) => stats.reused)).toEqual(sessions.map(() => 3));
+    });
+
+    it("keeps the text itself on a runtime without Bun's hashes", () => {
+        const limits = { sessionMaxBytes: 200_000, totalMaxBytes: 200_000, maxSessions: 1 };
+        const compact = new LkgEntryDigestCache(limits);
+        const cache = new LkgEntryDigestCache(limits, null);
+        const messages = history("a", 2, 4_000);
+        const state = (messages[0]?.parts[1] as { state: { output: string } }).state;
+        const expected = messages.map(lkgContentDigest);
+        expect(cache.digests("a", reloaded(messages)).digests).toEqual(expected);
+        const again = cache.digests("a", reloaded(messages));
+        expect(again.digests).toEqual(expected);
+        expect(again.stats.reused).toBe(messages.length);
+        // Two bytes per character of at least the two long outputs.
+        expect(again.stats.retainedBytes).toBeGreaterThan(2 * 2 * 4_000);
+        expect(compact.digests("a", messages).stats.retainedBytes).toBeLessThan(2 * 4_000);
+
+        state.output = `${state.output.slice(0, -1)}#`;
+        const changed = cache.digests("a", reloaded(messages));
+        expect(changed.stats.reused).toBe(messages.length - 1);
+        expect(changed.digests).toEqual(messages.map(lkgContentDigest));
     });
 
     it("trims sessions to a fair share when another joins, and never exceeds the ceiling", () => {
