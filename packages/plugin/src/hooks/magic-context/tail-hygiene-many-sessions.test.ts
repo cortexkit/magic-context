@@ -11,7 +11,10 @@ import type { TagEntry } from "../../features/magic-context/types";
 import type { MessageLike } from "./tag-messages";
 import { refreshTailHygieneBaseline, type TailHygieneBaseline } from "./tail-hygiene-walk";
 
-function session(name: string): { messages: MessageLike[]; tags: TagEntry[] } {
+function session(
+    name: string,
+    output = `${name} line`,
+): { messages: MessageLike[]; tags: TagEntry[] } {
     const messages: MessageLike[] = [
         { info: { id: `${name}-user`, role: "user" }, parts: [{ type: "text", text: "go" }] },
         {
@@ -21,7 +24,7 @@ function session(name: string): { messages: MessageLike[]; tags: TagEntry[] } {
                     type: "tool",
                     callID: `${name}-call`,
                     tool: "read",
-                    state: { status: "completed", input: { path: name }, output: `${name} line` },
+                    state: { status: "completed", input: { path: name }, output },
                 },
             ],
         },
@@ -94,6 +97,16 @@ describe("tail hygiene snapshots of many sessions", () => {
         let baseline = pass(busy, undefined, true);
         // More new baselines than the store has places.
         for (let turn = 0; turn < 150; turn += 1) baseline = pass(busy, baseline, true);
+        expect(measuredAgain(() => pass(quiet, quietBaseline, false))).toBe(0);
+    });
+
+    it("does not count a snapshot that is gone against the size of the store", () => {
+        const quiet = session("quiet");
+        const quietBaseline = pass(quiet, undefined, true);
+        // Together these snapshots would be well over the 128 MiB of the store.
+        const large = session("large", "one line of output\n".repeat(60_000));
+        let baseline = pass(large, undefined, true);
+        for (let turn = 0; turn < 150; turn += 1) baseline = pass(large, baseline, true);
         expect(measuredAgain(() => pass(quiet, quietBaseline, false))).toBe(0);
     });
 });

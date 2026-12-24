@@ -346,6 +346,37 @@ describe("entry digest cache work per pass", () => {
         expect(changed.digests).toEqual(messages.map(lkgContentDigest));
     });
 
+    it("knows a long argument name again and counts what it keeps for each long text", () => {
+        const cache = new LkgEntryDigestCache({
+            sessionMaxBytes: 48_000,
+            totalMaxBytes: 48_000,
+            maxSessions: 1,
+        });
+        const withArgument = (name: string): MessageLike[] => {
+            const messages = history("a", 1, 400);
+            const part = messages[0]?.parts[1] as { state: { input: Record<string, string> } };
+            part.state.input[name] = "value";
+            return messages;
+        };
+        const messages = withArgument("n".repeat(300));
+        cache.digests("a", messages);
+        const again = cache.digests("a", reloaded(messages));
+        expect(again.stats.reused).toBe(1);
+        const other = cache.digests("a", withArgument("m".repeat(300)));
+        expect(other.stats.reused).toBe(0);
+
+        // One long text more is one proof more, not its text and not nothing.
+        const bytesFor = (output: string): number => {
+            const [first] = history("b", 1, 400);
+            const part = first?.parts[1] as { state: { input: Record<string, string> } };
+            part.state.input.path = output;
+            return cache.digests("a", [first as MessageLike]).stats.retainedBytes;
+        };
+        const proof = bytesFor("x".repeat(3_000)) - bytesFor("");
+        expect(proof).toBeGreaterThan(100);
+        expect(proof).toBeLessThan(1_000);
+    });
+
     it("trims sessions to a fair share when another joins, and never exceeds the ceiling", () => {
         const cache = new LkgEntryDigestCache({
             sessionMaxBytes: 120_000,
