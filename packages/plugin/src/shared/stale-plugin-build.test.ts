@@ -28,6 +28,7 @@ describe("stale plugin build classification", () => {
             missing(`file://${dist}/index-old.js`),
             new Error(`Cannot find module './index-old.js' from '${dist}/index.js'`),
             `BuildMessage: ENOENT reading "${dist}/index-old.js"`,
+            `BuildMessage: Could not read "${dist}/index-old.js": No such file or directory (ENOENT)`,
         ]) {
             expect(classifyStalePluginBuild(error)?.chunk).toBe(`${dist}/index-old.js`);
         }
@@ -37,6 +38,8 @@ describe("stale plugin build classification", () => {
             missing(`${dist}/../src/index-old.js`),
             missing("/another/package/dist/index-old.js"),
             new Error(`ENOENT: no such file or directory, open '${dist}/note.txt'`),
+            `BuildMessage: Could not read "${dist}/index-old.js": Permission denied (EACCES)`,
+            `BuildMessage: Could not read "${dist}-other/index-old.js": No such file or directory (ENOENT)`,
             new Error(`network error mentioning ${dist}/index-old.js`),
             new Error(`Cannot find module '../src/missing.js' from '${dist}/index.js'`),
         ])
