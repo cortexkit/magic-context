@@ -1207,6 +1207,70 @@ async fn a_store_that_only_opencode1_used_has_no_opencode2_chats() {
     assert_eq!(statuses(&reply), [Unavailable, Ok, Unavailable, Ok, Ok]);
 }
 
+/// Third-Party Harnesses can bring over chats that only OpenCode 1 has. The
+/// ones it lists are chats to pick, and only the others are counted beside them.
+#[tokio::test]
+async fn listed_opencode_1_chats_are_not_counted_as_left_out() {
+    let reply = include_str!("../testdata/thalamus-import-opencode1-v1/list-sources.reply.json");
+    let mut answer = serde_json::from_str::<Value>(reply).unwrap()["result"].take();
+    let listed: Vec<String> = answer["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|chat| chat["session"].as_str().unwrap().to_owned())
+        .collect();
+    let stores = Stores::new();
+    let legacy = stores.legacy(105);
+    let path = stores.old.with_file_name("opencode.db");
+    let host = Connection::open(&path).unwrap();
+    host.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, time_updated INTEGER);",
+    )
+    .unwrap();
+    for session in listed.iter().map(String::as_str).chain(["not-listed"]) {
+        host.execute(
+            "INSERT INTO session VALUES (?1, NULL, '/work', 1)",
+            [session],
+        )
+        .unwrap();
+        legacy
+            .execute(
+                "INSERT INTO tags (session_id, harness, tag_number) VALUES (?1, 'opencode', 7)",
+                [session],
+            )
+            .unwrap();
+    }
+    answer["source"]["location"] = json!(path);
+    let listing = drill_listing(&path, Vec::new());
+    listing.set(Feed::Opencode2, None, answer);
+
+    let reply = stores.page(&listing, None, None).await;
+    assert_eq!(statuses(&reply), [ListingStatus::Ok; 5]);
+    assert_eq!(sessions(&reply), listed);
+    assert_eq!(reply.opencode1_chats, Some(1));
+    let shown: Vec<_> = reply
+        .chats
+        .iter()
+        .map(|chat| {
+            (
+                chat.importable,
+                chat.writer_version.as_deref().unwrap(),
+                chat.code.as_deref(),
+                chat.history.as_ref().map(|history| history.highest_tag),
+            )
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            (true, "1.19.6", None, Some(7)),
+            (true, "1.2.21", None, Some(7)),
+            (false, "0.15.31", Some("unproven_version"), Some(7)),
+        ]
+    );
+}
+
 #[tokio::test]
 async fn malformed_keyset_is_refused_before_any_listing_call() {
     struct Uncalled;

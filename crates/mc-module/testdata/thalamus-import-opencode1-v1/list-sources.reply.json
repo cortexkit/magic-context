@@ -1,0 +1,54 @@
+{
+  "result": {
+    "next": null,
+    "sessions": [
+      {
+        "created_at_ms": 1796723940000,
+        "folder": "/home/example/work/sample",
+        "installed": null,
+        "message_count": 4,
+        "session": "ses_0a11b22c3ffeExample000001",
+        "subagent": "no",
+        "supported": true,
+        "title": "Review the example",
+        "unsupported": null,
+        "updated_at_ms": 1796724000000,
+        "writer_version": "1.19.6"
+      },
+      {
+        "created_at_ms": 1796722940000,
+        "folder": "/home/example/work/sample",
+        "installed": null,
+        "message_count": 4,
+        "session": "ses_0a11b22c3ffeExample000002",
+        "subagent": "no",
+        "supported": true,
+        "title": "user 0 of ses_0a11b22c3ffeExample000002",
+        "unsupported": null,
+        "updated_at_ms": 1796723000000,
+        "writer_version": "1.2.21"
+      },
+      {
+        "created_at_ms": 1759999940000,
+        "folder": "/home/example/work/sample",
+        "installed": null,
+        "message_count": 4,
+        "session": "ses_0a11b22c3ffeExample000003",
+        "subagent": "no",
+        "supported": false,
+        "title": "Before the first release",
+        "unsupported": {
+          "code": "unproven_version",
+          "entry": null
+        },
+        "updated_at_ms": 1760000000000,
+        "writer_version": "0.15.31"
+      }
+    ],
+    "source": {
+      "location": "/home/example/.local/share/opencode/opencode.db",
+      "skipped": 0,
+      "state": "ok"
+    }
+  }
+}

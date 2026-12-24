@@ -1,0 +1,6 @@
+{
+  "method": "import.discard",
+  "params": {
+    "request_key": "prepare-second"
+  }
+}

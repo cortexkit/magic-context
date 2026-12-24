@@ -1,0 +1,13 @@
+{
+  "method": "import.install",
+  "params": {
+    "import_id": "import-example",
+    "prepare_id": "prep_6332501dab705a8cb7a756fb3e1573078a547a3979e8db2521f8bed1abb15d96",
+    "request_key": "install-example",
+    "source": {
+      "harness": "opencode2",
+      "session": "ses_0a11b22c3ffeExample000001"
+    },
+    "tag_floor": 4821
+  }
+}

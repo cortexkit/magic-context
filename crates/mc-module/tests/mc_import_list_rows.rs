@@ -27,6 +27,12 @@ macro_rules! thalamus_v2 {
     };
 }
 
+macro_rules! thalamus_opencode1 {
+    ($name:literal) => {
+        include_bytes!(concat!("../testdata/thalamus-import-opencode1-v1/", $name))
+    };
+}
+
 const SEALED: &[u8] = recording!("sealed-list.json");
 const RECORDED: [(u64, &[u8]); 3] = [
     (0, recording!("harness_move.list_page.first.reply.json")),
@@ -201,6 +207,27 @@ async fn recorded_thalamus_v2_pi_list_matches_its_page_and_install_digest() {
             mid: "demo-result".into(),
             digest: None
         })
+    );
+}
+
+/// A chat that only OpenCode 1 had is converted on the way in. Its list looks
+/// like that of any other chat.
+#[tokio::test]
+async fn a_chat_converted_from_opencode_1_has_an_ordinary_list() {
+    let list = thalamus_ref(thalamus_opencode1!("install.reply.json"));
+    let read = thalamus_page(&list, thalamus_opencode1!("list-page.reply.json"))
+        .await
+        .unwrap();
+    assert_eq!(read.messages.len(), 4);
+    assert_eq!(read.tag_floor, Some(4821));
+    for (at, message) in (1u64..).zip(&read.messages) {
+        assert_eq!(message.entry, Some(at));
+        assert_eq!(message.source_mid.as_deref(), Some(message.mid.as_str()));
+        assert_eq!(message.parts.len(), 1);
+    }
+    assert_eq!(
+        read.newest.map(|newest| (newest.ordinal, newest.mid)),
+        Some((4, read.messages[3].mid.clone()))
     );
 }
 

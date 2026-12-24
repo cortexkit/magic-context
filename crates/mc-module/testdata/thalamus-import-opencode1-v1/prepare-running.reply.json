@@ -1,0 +1,10 @@
+{
+  "result": {
+    "progress": {
+      "done": 4,
+      "total": 4
+    },
+    "retry_after_ms": 2000,
+    "state": "running"
+  }
+}
