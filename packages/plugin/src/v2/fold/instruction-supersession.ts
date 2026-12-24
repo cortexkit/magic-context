@@ -1,11 +1,12 @@
 import {
+    type ReplayDocument,
     readReplayEnvelope,
     updateReplayDocument,
 } from "../../features/magic-context/storage-replay-document";
 import {
-    coveredInstructionRowSource,
     type HostRowReclaim,
     hostInstructionRow,
+    instructionRowSource,
     markRetiredInstructionRow,
 } from "../../hooks/magic-context/host-served-rows";
 import type { MessageLike } from "../../hooks/magic-context/tag-messages";
@@ -22,6 +23,9 @@ const namespace = "instructionSupersession";
 // may rewrite the whole prefix, and every later pass reads it. Its own
 // namespace in the per-session replay document, so no schema change is needed.
 const coveredNamespace = "coveredInstructionSupersession";
+// Whether rows the context hook restored from the host's store follow the
+// decisions by the stored row they came from (see markInstructionRowSource).
+// Turned on like the switch above, and for the same reason.
 const coveredSourceNamespace = "coveredInstructionSource";
 
 function decode(value: unknown): Set<string> {
@@ -325,29 +329,29 @@ export function reclaimInstructionRows(
     localCheckpointSequence?: number,
 ): HostRowReclaim {
     const builtAfterReverts = revertCount(db, sessionID);
-    const instructionRows = (list: readonly MessageLike[], preferSource = false) =>
-        list.flatMap((message) => {
-            const inferred = hostInstructionRow(message.info) as SupersessionRow | undefined;
-            const source = preferSource
-                ? (coveredInstructionRowSource(message.info) as SupersessionRow | undefined)
-                : undefined;
-            const row = source ?? inferred;
-            return row ? [{ message, row, inferred }] : [];
-        });
-    const liveRows = instructionRows(messages);
+    const inferredRow = (message: MessageLike) =>
+        hostInstructionRow(message.info) as SupersessionRow | undefined;
+    const sourceRow = (message: MessageLike) =>
+        instructionRowSource(message.info) as SupersessionRow | undefined;
     const hasCovered = coveredSupersessionEnabled && covered.length > 0;
-    const inferredCoveredRows = hasCovered ? instructionRows(covered) : [];
-    const readRequired = liveRows.length > 0 || inferredCoveredRows.length > 0;
-    let envelope = readRequired ? readReplayEnvelope(db, sessionID) : undefined;
-    if (!readRequired && (hasCovered || checkpointSequence !== undefined)) {
+    let envelope: ReplayDocument | undefined;
+    if (hasCovered || messages.some((message) => inferredRow(message) ?? sourceRow(message)))
+        // An error here refuses the pass: without the document it cannot be known which
+        // rows, and by which rule, the last request left out.
+        envelope = readReplayEnvelope(db, sessionID);
+    else if (checkpointSequence !== undefined) {
         try {
             envelope = readReplayEnvelope(db, sessionID);
         } catch {
-            // No row with an inferred ID needs this decision on this pass.
+            // Without an instruction row, no byte of this pass depends on the document.
         }
     }
-    // Older passes may have sent a row with no inferred ID. Keep those bytes
-    // until a pass can rebuild the prefix and record the new rule.
+    // Releases before this switch knew a restored row only by the row found again by
+    // text and order. That fails when several rows have the same text, and then a
+    // retired row was sent. Keep those bytes until a pass that may rewrite the whole
+    // prefix turns the switch on. That pass already uses the exact row for every
+    // restored row, covered or not: the summary may come to cover a row on this pass,
+    // and the next pass then restores it as covered.
     const useSource = coveredOn(envelope?.[coveredSourceNamespace]);
     const switchSource =
         permitted &&
@@ -355,8 +359,15 @@ export function reclaimInstructionRows(
         envelope !== undefined &&
         !useSource &&
         (hasCovered || localCheckpointSequence !== undefined);
-    const coveredRows =
-        hasCovered && (useSource || switchSource) ? instructionRows(covered, true) : inferredCoveredRows;
+    const instructionRows = (list: readonly MessageLike[]) =>
+        list.flatMap((message) => {
+            const inferred = inferredRow(message);
+            const source = useSource || switchSource ? sourceRow(message) : undefined;
+            const row = source ?? inferred;
+            return row ? [{ message, row, inferred }] : [];
+        });
+    const coveredRows = hasCovered ? instructionRows(covered) : [];
+    const liveRows = instructionRows(messages);
     const rows = [...coveredRows, ...liveRows];
     const coveredMessages = new Set(coveredRows.map(({ message }) => message));
     // A copy: the rows the stored `seq` covers are added to it below.
@@ -426,13 +437,14 @@ export function reclaimInstructionRows(
             : undefined;
     const edits: MessageLike[] = [];
     for (const { message, row, inferred } of rows) {
+        // The exact row can differ from the one found by text and order. Then turning
+        // the switch on takes the message out of the request or puts it back.
         const omissionChanged =
             switchSource &&
-            coveredMessages.has(message) &&
             row.id !== inferred?.id &&
             omits(message, row.id) !==
                 (inferred !== undefined &&
-                    coveredFollowed &&
+                    (!coveredMessages.has(message) || coveredFollowed) &&
                     (retired.has(inferred.id) || isRetiredThrough(inferred, through)));
         if (omissionChanged && message.parts.length > 0) edits.push(message);
         if (!omits(message, row.id)) continue;

@@ -134,6 +134,7 @@ export function isHostRenderedSystemMessage(message: {
 }
 
 const COVERED_INSTRUCTION_ROW = "coveredInstructionRow";
+const INSTRUCTION_ROW_SOURCE = "instructionRowSource";
 const HOST_INSTRUCTION_ROW = "hostInstructionRow";
 const RETIRED_INSTRUCTION_ROW = "retiredInstructionRow";
 
@@ -179,9 +180,9 @@ export function isRetiredInstructionRow(target: object): boolean {
  * this session serves them (see storage-host-instruction-retention.ts).
  * Non-enumerable, like `markHostUnservedRow`, so the request bytes are unchanged.
  */
-export function markCoveredInstructionRow<T extends object>(target: T, source?: object): T {
+export function markCoveredInstructionRow<T extends object>(target: T): T {
     Object.defineProperty(target, COVERED_INSTRUCTION_ROW, {
-        value: source ?? true,
+        value: true,
         enumerable: false,
         configurable: true,
     });
@@ -192,14 +193,27 @@ export function isCoveredInstructionRow(value: unknown): boolean {
     return (
         typeof value === "object" &&
         value !== null &&
-        ((value as Record<string, unknown>)[COVERED_INSTRUCTION_ROW] === true ||
-            coveredInstructionRowSource(value) !== undefined)
+        (value as Record<string, unknown>)[COVERED_INSTRUCTION_ROW] === true
     );
 }
 
-export function coveredInstructionRowSource(target: object): object | undefined {
-    const source = (target as Record<string, unknown>)[COVERED_INSTRUCTION_ROW];
-    return typeof source === "object" && source !== null ? source : undefined;
+/**
+ * Attach the stored row that OpenCode 2's context hook restored a message from.
+ * The row in `markHostInstructionRow` is found again by text and order and can be
+ * missing or wrong when several rows have the same text; this one is exact.
+ * Non-enumerable, like the marks above, so the request bytes are unchanged.
+ */
+export function markInstructionRowSource<T extends object>(target: T, row: object): T {
+    Object.defineProperty(target, INSTRUCTION_ROW_SOURCE, {
+        value: row,
+        enumerable: false,
+        configurable: true,
+    });
+    return target;
+}
+
+export function instructionRowSource(target: object): object | undefined {
+    return (target as Record<string, unknown>)[INSTRUCTION_ROW_SOURCE] as object | undefined;
 }
 
 /**

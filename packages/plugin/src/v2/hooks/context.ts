@@ -123,6 +123,7 @@ import {
     hostInstructionRowID,
     isCoveredInstructionRow,
     markCoveredInstructionRow,
+    markInstructionRowSource,
 } from "../../hooks/magic-context/host-served-rows";
 import { materializeM0 } from "../../hooks/magic-context/inject-compartments";
 import {
@@ -1241,7 +1242,9 @@ function coveredInstructionRows(
         .instructionRowsThrough(sessionID, throughSeq)
         .filter((row) => !retired(row))
         .flatMap((row) =>
-            restoreRow(row, model).map((message) => markCoveredInstructionRow(message, row)),
+            restoreRow(row, model).map((message) =>
+                markCoveredInstructionRow(markInstructionRowSource(message, row)),
+            ),
         );
 }
 
@@ -3665,6 +3668,8 @@ async function setupContext(
                         ),
                     ),
                     cutOff(row),
+                ).map((message) =>
+                    row.type === "system" ? markInstructionRowSource(message, row) : message,
                 ),
             );
         // The cutoff must be the actual covered store row, not a fallback or a
@@ -5818,8 +5823,8 @@ import {
 } from "../../hooks/magic-context/pending-materialization";
 import {
     bindSystemDateOutput,
-    endSystemDateRequest,
     bindSystemDateRequestIdentity,
+    endSystemDateRequest,
     registerSystemDateRefresh,
 } from "../../hooks/magic-context/system-date-refresh";
 import { inRootAsyncContext } from "../../shared/sqlite";
