@@ -190,19 +190,21 @@ const SERVED_BOUNDARY_PAGE = 50;
  * row itself when the host serves it by id, otherwise the nearest earlier row
  * that it does serve. Returns null when the id is not a conversational row in
  * the store or no earlier served row exists; callers then keep the stored id.
+ * Checkpoint restoration uses whole rows to keep covered content out of the tail.
  */
 export function servedBoundaryRow(
     reader: Pick<V2StoreReader, "messageById" | "rawRowsThrough">,
     sessionID: string,
     messageID: string,
+    cutOff: "host" | "whole" = "whole",
 ): StoreRow | null {
     const boundary = reader.messageById(sessionID, messageID);
     if (!boundary) return null;
-    if (hostServesRowById(boundary, "whole")) return boundary;
+    if (hostServesRowById(boundary, cutOff)) return boundary;
     let through = boundary.seq - 1;
     for (;;) {
         const rows = reader.rawRowsThrough(sessionID, through, SERVED_BOUNDARY_PAGE);
-        const served = rows.find((row) => hostServesRowById(row, "whole"));
+        const served = rows.find((row) => hostServesRowById(row, cutOff));
         if (served) return served;
         const oldest = rows.at(-1);
         if (rows.length < SERVED_BOUNDARY_PAGE || !oldest) return null;
@@ -442,7 +444,7 @@ export function createV2RawMessageReader(
             if (servedBoundaryCache.has(key)) return servedBoundaryCache.get(key) ?? null;
             const reader = openReader();
             try {
-                const served = servedBoundaryRow(reader, sessionID, messageID)?.id ?? null;
+                const served = servedBoundaryRow(reader, sessionID, messageID, "host")?.id ?? null;
                 if (servedBoundaryCache.size >= 1000) servedBoundaryCache.clear();
                 if (served !== null) servedBoundaryCache.set(key, served);
                 return served;
