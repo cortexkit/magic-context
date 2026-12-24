@@ -556,6 +556,10 @@ fn ranked_refill_loads_each_stored_match_once() {
     let loads = row_loads_during(&mut conn, |conn| {
         assert!(query_raw(conn, within, &fts, (10, 0)).is_empty());
     });
+    // Trying a query again that FTS5 can't take is no use, so it is no error.
+    assert!(query_raw_after(&conn, within, "(", (10, 0), None)
+        .unwrap()
+        .is_empty());
     assert_eq!(loads, 100, "ranked refill reread stored FTS rows");
 }
 
