@@ -295,17 +295,15 @@ class TimingRatchet(unittest.TestCase):
             "crates/demo/src/fixtures.rs": "fn helper() { std::thread::sleep(delay); assert!(ready()); }",
             "crates/demo/src/writer_tests.rs": "fn helper() { std::thread::sleep(delay); assert!(ready()); }",
             "crates/demo/tests/scenario.rs": "#[test] fn test() { std::thread::sleep(delay); assert!(ready()); }",
-            "crates_old/demo/tests/old.rs": "#[test] fn test() { std::thread::sleep(delay); assert!(ready()); }",
         }
         for path, source in cases.items():
             self.write(path, source)
         result = self.check({})
         self.assertEqual(result.returncode, 1, result.stderr)
-        for path in list(cases)[1:-1]:
+        for path in list(cases)[1:]:
             self.assertIn(f"{path}:1:", result.stderr)
         self.assertIn("crates/demo/src/lib.rs:3:", result.stderr)
         self.assertNotIn("crates/demo/src/lib.rs:1:", result.stderr)
-        self.assertNotIn("old.rs", result.stderr)
 
 
 if __name__ == "__main__":

@@ -4,10 +4,8 @@
 # context); the dashboard's Tauri crate is its own standalone build, excluded here.
 [workspace]
 resolver = "2"
-# The mode-3 rewrite starts from an empty crates/ directory. The previous crates
-# live in crates_old/ as a reference only and are not built.
 members = ["crates/mc-mock-runner", "crates/mc-module", "crates/mc-tokenizer"]
-exclude = ["packages/dashboard/src-tauri", "crates_old"]
+exclude = ["packages/dashboard/src-tauri"]
 
 # Commands the shared ck-motor build runner runs on the default branch to fill its
 # dependency cache. Jobs hit the cache only when their dependency build shape
@@ -21,9 +19,6 @@ warm-commands = [
 
 [workspace.dependencies]
 # Published commons crates use their current lockfile versions from crates.io.
-# The retired crates in crates_old/ used cortexkit-cache-core from a commons
-# commit (85c105dfc10dfcd02360ef31b07b4bc67dea41f8); no member uses it, so it
-# is not listed here.
 cortexkit-store = "=0.2.4"
 cortexkit-store-types = "=0.2.4"
 cortexkit-lease = "=0.1.2"

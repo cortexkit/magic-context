@@ -376,7 +376,7 @@ mod tests { const S: &str = "} \\" {"; }
             with self.subTest(path=path):
                 self.assertTrue(in_scope(path))
         for path in (
-            "crates/a/gen/x.ts", "crates_old/a/src/lib.rs", "packages/a/src-tauri/src/db.rs",
+            "crates/a/gen/x.ts", "packages/a/src-tauri/src/db.rs",
             "packages/a/tests/x.ts", "packages/a/x.ts", "packages/a/src/x.js",
             "packages/a/src/x.json", "Cargo.lock", "bun.lock", "scripts/gate.ts",
         ):

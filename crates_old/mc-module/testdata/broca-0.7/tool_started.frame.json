@@ -1,1 +1,0 @@
-{"kind":"control","cursor":{"wal_seq":5,"sub_index":0},"unit":{"type":"message_boundary","mid":"m1"},"seq":9,"event":{"type":"tool_started","mid":"m1","tool_call_id":"sample-call","name":"work","arguments":"{}","started_at":1793026857960,"call_key":"c8c23877-e802-48af-866c-5fed9060ab6e:5","schema_pin":"tp1:work:a2c799262a3ce3c19ef5cdd983bf3d12b43ab3c426227091b909dcb7054738c0:7"}}
