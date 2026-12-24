@@ -9,7 +9,12 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use super::records::{db_error, internal, target_exists, Record};
 use super::service::WriteFailure;
 use super::wire::{Destination, RunDone, RunParams, WorkReply};
-use super::{chat_copy, list::ImportList, positions, records, service, snapshot, tags};
+use super::{
+    chat_copy,
+    copies::{Copies, PreparedCopy},
+    list::ImportList,
+    positions, records, service, tags,
+};
 use crate::{
     agent_data::{
         gate::import_holds::{chat_held, ImportClaim, ImportGuard},
@@ -29,6 +34,8 @@ pub struct RunEngine {
     pub module: Arc<ContextDb>,
     pub session_store: PathBuf,
     pub journal: Arc<Journal>,
+    /// Shared with every other operation of the running module.
+    pub copies: Copies,
 }
 
 pub struct RunList {
@@ -370,28 +377,26 @@ impl RunEngine {
         let store = Store::open_for_move(&self.session_store)
             .map_err(internal)
             .map_err(WriteFailure::at("records"))?;
-        let mut snapshot = snapshot::take(&self.old_store_path, &self.module)
+        let prepared = self
+            .copies
+            .take(&request.import_id, &self.old_store_path, &self.module)
             .map_err(wire_refusal)
             .map_err(WriteFailure::at("snapshot"))?;
-        let snapshot = snapshot.as_mut().map(snapshot::Snapshot::connection);
-        let (positions, snapshot) = match snapshot {
-            Some(snapshot) => (
-                positions::plan(
-                    Some(snapshot),
-                    &request.source,
-                    &list.list,
-                    list.opencode_db.as_deref(),
-                ),
-                Some(&*snapshot),
-            ),
-            None => (
-                positions::plan(None, &request.source, &list.list, None),
-                None,
-            ),
-        };
-        let positions = positions
+        let snapshot = prepared
+            .as_ref()
+            .map(PreparedCopy::open)
+            .transpose()
             .map_err(wire_refusal)
-            .map_err(WriteFailure::at("positions"))?;
+            .map_err(WriteFailure::at("snapshot"))?;
+        let snapshot = snapshot.as_ref();
+        let positions = positions::plan(
+            snapshot,
+            &request.source,
+            &list.list,
+            list.opencode_db.as_deref(),
+        )
+        .map_err(wire_refusal)
+        .map_err(WriteFailure::at("positions"))?;
         let mut tags = tags::build(snapshot, &request.source, &positions, request.floor)
             .map_err(wire_refusal)
             .map_err(WriteFailure::at("tags"))?;

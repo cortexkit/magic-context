@@ -33,6 +33,7 @@ async fn closed_destination_cannot_replay_a_stored_run_reply() {
         module: Arc::new(ContextDb::create_for_tests(&dir.path().join("mc.db")).unwrap()),
         session_store: dir.path().join("sessions.db"),
         journal: Arc::new(Journal::in_memory()),
+        copies: Default::default(),
     });
     let Request::Run(request) =
         Request::decode(include_bytes!("../testdata/mc-import-v1/run.request.json")).unwrap()

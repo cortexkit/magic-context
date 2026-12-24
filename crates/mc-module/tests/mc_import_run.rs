@@ -90,6 +90,7 @@ fn engine(root: &Path) -> Arc<RunEngine> {
         module: Arc::new(ContextDb::open(&root.join("mc.db")).unwrap()),
         session_store: root.join("sessions.db"),
         journal: Arc::new(Journal::in_memory()),
+        copies: Default::default(),
     })
 }
 

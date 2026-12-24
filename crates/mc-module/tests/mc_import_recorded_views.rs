@@ -135,6 +135,7 @@ async fn first_view(
         module: db.clone(),
         session_store,
         journal: Arc::new(Journal::in_memory()),
+        copies: Default::default(),
     });
     let route = Route {
         session: SessionRef::new(

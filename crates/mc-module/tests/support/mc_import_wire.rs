@@ -267,6 +267,7 @@ async fn first_setup_serves_the_imported_view_on_the_real_module_with_a_mock_run
         module: db.clone(),
         session_store: stores.old.with_file_name("sessions.db"),
         journal: Arc::new(Journal::in_memory()),
+        copies: Default::default(),
     });
     drop(Store::open(&engine.session_store).unwrap());
     let mut config = super::super::config("head");

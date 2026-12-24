@@ -2395,7 +2395,10 @@ struct AnswerRoute {
 
 /// Log an answer that took 500 ms or more, so a runner's "late reply" can be
 /// checked against ck-mc's side. From 1,500 ms, the deadline runners give a
-/// step hook, it is a warning. The time runs from the request's arrival to
+/// step hook, it is a warning. The two import operations that write answer
+/// "still running" after [`WAIT`](crate::import::service::WAIT) by design,
+/// hundreds of times in a long import, so they warn only when they are more
+/// than a second later than that. The time runs from the request's arrival to
 /// the handler's return: a Setup or notice is answered when it is queued,
 /// so this is the wait the runner saw, not the session's later work. `slots`
 /// are the connection's handler slots as the answer leaves
@@ -2426,7 +2429,15 @@ fn log_slow_answer(
         .unwrap_or("");
     let reader_wait_ms = keeper_read.map(|(wait, _)| wait.as_millis());
     let query_ms = keeper_read.map(|(_, query)| query.as_millis());
-    if elapsed_ms >= 1500 {
+    let late = if matches!(
+        op,
+        crate::import::IMPORT_PROJECT | crate::import::IMPORT_RUN
+    ) {
+        elapsed > crate::import::service::WAIT + Duration::from_secs(1)
+    } else {
+        elapsed_ms >= 1500
+    };
+    if late {
         tracing::warn!(
             op,
             elapsed_ms,

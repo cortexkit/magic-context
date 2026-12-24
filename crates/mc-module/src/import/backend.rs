@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 
 use super::{
     check,
+    copies::Copies,
     list::{self, ListFormat},
     project, projects, records,
     records::{db_error, internal},
@@ -36,11 +37,15 @@ use crate::{
 
 pub(crate) struct Production {
     module: Module<SubcRunnerClient>,
+    copies: Copies,
 }
 
 impl Production {
     pub(crate) fn new(module: Module<SubcRunnerClient>) -> Self {
-        Self { module }
+        Self {
+            module,
+            copies: Copies::default(),
+        }
     }
 
     fn paths(&self) -> Result<(PathBuf, Arc<ContextDb>), Refusal> {
@@ -63,6 +68,7 @@ impl Production {
             module,
             session_store,
             journal: self.module.journal().clone(),
+            copies: self.copies.clone(),
         }))
     }
 }
@@ -119,7 +125,7 @@ impl Backend for Production {
             .await
             .map_err(internal)?
             .map_err(unavailable)?;
-        project::project(params.clone(), &old, Arc::new(module)).await
+        project::project(params.clone(), &old, Arc::new(module), &self.copies).await
     }
 
     async fn store_project_reply(

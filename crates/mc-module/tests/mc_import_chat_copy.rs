@@ -88,7 +88,7 @@ fn number(db: &Connection, sql: &str) -> i64 {
 
 fn copy(
     db: &mut Connection,
-    snapshot: &mut Connection,
+    snapshot: &Connection,
     request: &RunParams,
     list: &ImportList,
 ) -> Result<(), Refusal> {
@@ -100,7 +100,7 @@ fn copy(
 
 #[test]
 fn import_maps_retained_legacy_text_without_inventing_a_timestamp() {
-    let mut snapshot = legacy();
+    let snapshot = legacy();
     snapshot
         .execute_batch(
             "INSERT INTO message_history_fts(session_id,message_ordinal,message_id,role,content)
@@ -111,7 +111,7 @@ fn import_maps_retained_legacy_text_without_inventing_a_timestamp() {
         {"mid":"a", "source_mid":"old-a", "entry":1, "pi":{"type":"message","role":"user"}}
     ]));
     let run = run("oh-my-pi", "oh-my-pi");
-    let positions = positions::build(&mut snapshot, &run.source, &list, None).unwrap();
+    let positions = positions::build(&snapshot, &run.source, &list, None).unwrap();
     let tags = tags::build(Some(&snapshot), &run.source, &positions, run.floor).unwrap();
     with_destination(|db| {
         chat_copy::copy(db, Some(&snapshot), &run, &positions, &tags, 42).unwrap();
@@ -130,7 +130,7 @@ fn import_maps_retained_legacy_text_without_inventing_a_timestamp() {
 
 #[test]
 fn copies_omp_payload_using_destination_part_keys_and_fresh_ids() {
-    let mut snapshot = legacy();
+    let snapshot = legacy();
     snapshot.execute_batch("INSERT INTO compartments(id,session_id,harness,sequence,start_message,end_message,
               start_message_id,end_message_id,start_block_index,end_block_index,title,content,rebase_status,created_at)
           VALUES (600,'old','omp',8,20,20,'old-a','old-a',2,1,'Title','Summary','stale',3);
@@ -182,7 +182,7 @@ fn copies_omp_payload_using_destination_part_keys_and_fresh_ids() {
          "source_parts":[0,2,3,4], "numbers":[{"part":0,"number":115},{"part":1,"number":111},{"part":2,"number":112}]}
     ]));
     let run = run("oh-my-pi", "oh-my-pi");
-    let positions = positions::build(&mut snapshot, &run.source, &list, None).unwrap();
+    let positions = positions::build(&snapshot, &run.source, &list, None).unwrap();
     let tags = tags::build(Some(&snapshot), &run.source, &positions, run.floor).unwrap();
     assert_eq!(tags.tags_unresolved, 2);
     assert_eq!(
@@ -245,7 +245,7 @@ fn copies_omp_payload_using_destination_part_keys_and_fresh_ids() {
 
 #[test]
 fn never_copies_a_trailing_summary_or_its_event() {
-    let mut snapshot = legacy();
+    let snapshot = legacy();
     oc_summary(&snapshot, 4, (1, "old-a"), (2, "old-b"));
     let omitted = oc_summary(&snapshot, 9, (3, "old-c"), (4, "not-installed"));
     snapshot
@@ -256,13 +256,7 @@ fn never_copies_a_trailing_summary_or_its_event() {
         )
         .unwrap();
     with_destination(|db| {
-        copy(
-            db,
-            &mut snapshot,
-            &run("opencode2", "opencode2"),
-            &oc_list(),
-        )
-        .unwrap();
+        copy(db, &snapshot, &run("opencode2", "opencode2"), &oc_list()).unwrap();
         assert_eq!(number(db, "SELECT count(*) FROM compartments"), 1);
         assert_eq!(number(db, "SELECT max(end_message) FROM compartments"), 2);
         assert_eq!(number(db, "SELECT count(*) FROM compartment_events"), 0);
@@ -273,9 +267,52 @@ fn never_copies_a_trailing_summary_or_its_event() {
     });
 }
 
+/// Import a chat with one summary the list covers and, if asked, one past its
+/// end. Returns the version row the new store then has.
+fn copied_version(left_out: bool, prepare: &str) -> String {
+    let snapshot = legacy();
+    oc_summary(&snapshot, 4, (1, "old-a"), (2, "old-b"));
+    if left_out {
+        oc_summary(&snapshot, 9, (3, "old-c"), (4, "not-installed"));
+    }
+    snapshot.execute_batch(prepare).unwrap();
+    let mut version = String::new();
+    with_destination(|db| {
+        let run = run("opencode2", "opencode2");
+        copy(db, &snapshot, &run, &oc_list()).unwrap();
+        version = string(
+            db,
+            "SELECT version||':'||rewrite_version||':'||seeded FROM compartment_history_versions",
+        );
+    });
+    version
+}
+
+const COUNTED: &str =
+    "UPDATE compartment_history_versions SET version=28,rewrite_version=17,seeded=1";
+const UNCOUNTED: &str = "DELETE FROM compartment_history_versions";
+
+#[test]
+fn history_version_is_the_sources_with_a_summary_left_out() {
+    assert_eq!(copied_version(true, COUNTED), "28:17:1");
+}
+
+#[test]
+fn history_version_is_the_sources_with_no_summary_left_out() {
+    assert_eq!(copied_version(false, COUNTED), "28:17:1");
+}
+
+#[test]
+fn history_version_without_a_source_row() {
+    // The new store counts the one summary it receives, unless another was
+    // left out: that chat starts over.
+    assert_eq!(copied_version(false, UNCOUNTED), "1:0:0");
+    assert_eq!(copied_version(true, UNCOUNTED), "0:0:0");
+}
+
 #[test]
 fn refuses_a_misnumbered_summary_before_copying_any_summary_or_project_link() {
-    let mut snapshot = legacy();
+    let snapshot = legacy();
     oc_summary(&snapshot, 2, (1, "a"), (1, "a"));
     oc_summary(&snapshot, 7, (2, "b"), (4, "d"));
     // The list numbers another row at the summary's end, and "d" one place
@@ -285,7 +322,7 @@ fn refuses_a_misnumbered_summary_before_copying_any_summary_or_project_link() {
         json!([{"mid":"a","entry":1}, {"mid":"b","entry":2}, {"mid":"x","entry":4}, {"mid":"d","entry":5}]),
     );
     with_destination(|db| {
-        let result = copy(db, &mut snapshot, &run("opencode2", "opencode2"), &list);
+        let result = copy(db, &snapshot, &run("opencode2", "opencode2"), &list);
         assert!(
             matches!(result, Err(Refusal::ListMismatch { ref detail, .. }) if detail.cause == ListMismatchCause::OrdinalUnanchored),
             "{result:?}"
@@ -297,14 +334,14 @@ fn refuses_a_misnumbered_summary_before_copying_any_summary_or_project_link() {
 
 #[test]
 fn copies_a_summary_over_a_message_the_list_leaves_out() {
-    let mut snapshot = legacy();
+    let snapshot = legacy();
     oc_summary(&snapshot, 2, (1, "a"), (1, "a"));
     oc_summary(&snapshot, 7, (2, "b"), (4, "d"));
     // "c" (ordinal 3) is a message the runner's list doesn't carry, such as an
     // empty user message; both summaries still copy.
     let list = list(json!([{"mid":"a","entry":1}, {"mid":"b","entry":2}, {"mid":"d","entry":4}]));
     with_destination(|db| {
-        let result = copy(db, &mut snapshot, &run("opencode2", "opencode2"), &list);
+        let result = copy(db, &snapshot, &run("opencode2", "opencode2"), &list);
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(number(db, "SELECT count(*) FROM compartments"), 2);
     });
@@ -345,7 +382,7 @@ fn interrupted_copy_clears_only_its_payload_and_retries_without_duplicates() {
     let (run, list) = (run("opencode2", "opencode2"), oc_list());
     let mut expected = Vec::new();
     with_destination(|db| {
-        copy(db, &mut event_fixture(), &run, &list).unwrap();
+        copy(db, &event_fixture(), &run, &list).unwrap();
         expected = canonical(db);
     });
 
@@ -356,8 +393,8 @@ fn interrupted_copy_clears_only_its_payload_and_retries_without_duplicates() {
                 VALUES ('smart','new','opencode2','project','project note',12,13);
             CREATE TRIGGER stop_copy BEFORE INSERT ON compartment_events WHEN NEW.kind='event-151'
                 BEGIN SELECT RAISE(ABORT,'interrupted'); END;").unwrap();
-        let mut snapshot = event_fixture();
-        let positions = positions::build(&mut snapshot, &run.source, &list, None).unwrap();
+        let snapshot = event_fixture();
+        let positions = positions::build(&snapshot, &run.source, &list, None).unwrap();
         let tags = tags::build(Some(&snapshot), &run.source, &positions, run.floor).unwrap();
         let stopped =
             chat_copy::copy(db, Some(&snapshot), &run, &positions, &tags, 42).unwrap_err();
@@ -413,7 +450,7 @@ fn commits_at_most_one_hundred_source_rows_at_a_time() {
         .unwrap();
         copy(
             db,
-            &mut event_fixture(),
+            &event_fixture(),
             &run("opencode2", "opencode2"),
             &oc_list(),
         )
@@ -468,7 +505,7 @@ fn latest_fixture_scores(db: &Connection, session: &str) -> Vec<i64> {
 
 #[test]
 fn score_selection_keeps_current_scores_and_never_activates_stale_revisions() {
-    let mut snapshot = legacy();
+    let snapshot = legacy();
     let first = oc_summary(&snapshot, 3, (1, "old-a"), (1, "old-a"));
     let second = oc_summary(&snapshot, 7, (2, "old-b"), (2, "old-b"));
     let stale = add_revision(&snapshot, first, "formerly current", 40);
@@ -497,13 +534,7 @@ fn score_selection_keeps_current_scores_and_never_activates_stale_revisions() {
     }
     assert_eq!(latest_fixture_scores(&snapshot, "old"), [88, 50]);
     with_destination(|db| {
-        copy(
-            db,
-            &mut snapshot,
-            &run("opencode2", "opencode2"),
-            &oc_list(),
-        )
-        .unwrap();
+        copy(db, &snapshot, &run("opencode2", "opencode2"), &oc_list()).unwrap();
         assert_eq!(latest_fixture_scores(db, "new"), [88, 50]);
         assert_eq!(
             number(db, "SELECT count(*) FROM compartment_score_revisions"),
@@ -519,7 +550,7 @@ fn score_selection_keeps_current_scores_and_never_activates_stale_revisions() {
 
 #[test]
 fn omp_search_only_chat_is_indexed_again_and_keeps_its_note() {
-    let mut snapshot = legacy();
+    let snapshot = legacy();
     snapshot.execute_batch("INSERT INTO message_history_fts(rowid,session_id,message_ordinal,message_id,role,content)
             VALUES (900,'old',90,'source-id','user','legacy zirconium');
         INSERT INTO message_fts_rowid_map VALUES ('old',90,900,20);
@@ -532,7 +563,7 @@ fn omp_search_only_chat_is_indexed_again_and_keeps_its_note() {
          "parts":[{"part":"body", "kind":"text"}],"source_parts":[1], "numbers":[{"part":0,"number":101}]}
     ]));
     with_destination(|db| {
-        copy(db, &mut snapshot, &run("oh-my-pi", "oh-my-pi"), &list).unwrap();
+        copy(db, &snapshot, &run("oh-my-pi", "oh-my-pi"), &list).unwrap();
         assert_eq!(number(db, "SELECT count(*) FROM message_history_fts"), 1);
         assert_eq!(
             string(
@@ -583,7 +614,7 @@ fn omp_search_only_chat_is_indexed_again_and_keeps_its_note() {
 
 #[test]
 fn merged_search_text_replaces_stale_source_hash_and_version() {
-    let mut snapshot = legacy();
+    let snapshot = legacy();
     oc_summary(&snapshot, 1, (1, "old-a"), (1, "old-a"));
     snapshot.execute_batch("INSERT INTO message_history_fts(rowid,session_id,message_ordinal,message_id,role,content) VALUES
           (810,'old',1,'old-a','user','original text'),(811,'old',2,'old-fragment','assistant','extra text');
@@ -598,7 +629,7 @@ fn merged_search_text_replaces_stale_source_hash_and_version() {
         {"mid":"b", "entry":2}
     ]));
     with_destination(|db| {
-        copy(db, &mut snapshot, &run("opencode2", "opencode2"), &list).unwrap();
+        copy(db, &snapshot, &run("opencode2", "opencode2"), &list).unwrap();
         let content = "original text\nextra text";
         assert_eq!(
             string(db, "SELECT content FROM message_history_fts"),
@@ -624,7 +655,7 @@ fn merged_search_text_replaces_stale_source_hash_and_version() {
 
 #[test]
 fn converted_open_code_queue_can_name_an_inherited_tag() {
-    let mut snapshot = legacy();
+    let snapshot = legacy();
     snapshot.execute_batch("INSERT INTO tags(id,session_id,harness,tag_number,type,message_id)
         VALUES (700,'old','opencode',9,'message','old-a:p0');
         INSERT INTO pending_ops(session_id,harness,tag_id,operation) VALUES ('old','opencode2',9,'drop');").unwrap();
@@ -642,7 +673,7 @@ fn converted_open_code_queue_can_name_an_inherited_tag() {
          "numbers":[{"part":0,"number":101}]}
     ]));
     let run = run("opencode2", "opencode2");
-    let positions = positions::build(&mut snapshot, &run.source, &list, Some(&path)).unwrap();
+    let positions = positions::build(&snapshot, &run.source, &list, Some(&path)).unwrap();
     let tags = tags::build(Some(&snapshot), &run.source, &positions, run.floor).unwrap();
     with_destination(|db| {
         chat_copy::copy(db, Some(&snapshot), &run, &positions, &tags, 42).unwrap();

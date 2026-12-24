@@ -34,6 +34,7 @@ async fn import_refuses_a_live_worker_then_claims_after_it_ends() {
         module: module.import_context().unwrap(),
         session_store,
         journal: module.journal().clone(),
+        copies: Default::default(),
     });
     let Request::Run(mut request) = Request::decode(include_bytes!(
         "../../testdata/mc-import-v1/run.request.json"

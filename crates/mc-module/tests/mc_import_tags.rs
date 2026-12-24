@@ -58,7 +58,7 @@ fn list(rows: Value) -> list::ImportList {
 }
 
 fn build(
-    db: &mut Connection,
+    db: &Connection,
     harness: &str,
     list: &list::ImportList,
     floor: u64,
@@ -94,7 +94,7 @@ fn assert_numbers_mismatch(result: Result<tags::TagPlan, Refusal>, floor: u64) {
 
 #[test]
 fn tag_resolution_uses_owner_call_and_whole_part_positions() {
-    let mut db = snapshot();
+    let db = snapshot();
     let text = tag(&db, "opencode2", 7, "message", "old:a:p3", None);
     let file = tag(&db, "opencode2", 8, "file", "old:a:file4", None);
     let first_call = tag(&db, "opencode2", 9, "tool", "shared", Some("old:a"));
@@ -117,7 +117,7 @@ fn tag_resolution_uses_owner_call_and_whole_part_positions() {
          "numbers":[{"part":1,"number":50}]}
     ]));
 
-    let plan = build(&mut db, "opencode2", &list, 20, None).unwrap();
+    let plan = build(&db, "opencode2", &list, 20, None).unwrap();
     assert_eq!((plan.floor, plan.tag_checkpoint), (20, 50));
     assert_eq!((plan.tags_left_out, plan.tags_unresolved), (1, 3));
     assert_eq!(
@@ -133,7 +133,7 @@ fn tag_resolution_uses_owner_call_and_whole_part_positions() {
 
 #[test]
 fn mixed_open_code_prefers_v2_payload_but_floor_spans_all_harnesses() {
-    let mut db = snapshot();
+    let db = snapshot();
     tag(&db, "opencode", 1, "message", "m:p0", None);
     tag(&db, "opencode", 2, "file", "m:file1", None);
     let unique = tag(&db, "opencode", 3, "message", "m:p2", None);
@@ -158,7 +158,7 @@ fn mixed_open_code_prefers_v2_payload_but_floor_spans_all_harnesses() {
              {"part":"b","kind":"file"}, {"part":"c","kind":"text"}],
          "numbers":[{"part":0,"number":101},{"part":2,"number":102}]}
     ]));
-    let plan = build(&mut db, "opencode2", &list, 10, Some(&path)).unwrap();
+    let plan = build(&db, "opencode2", &list, 10, Some(&path)).unwrap();
     assert_eq!((plan.floor, plan.tag_checkpoint), (100, 102));
     assert_eq!((plan.tags_left_out, plan.tags_unresolved), (2, 1));
     assert_eq!(
@@ -173,26 +173,26 @@ fn mixed_open_code_prefers_v2_payload_but_floor_spans_all_harnesses() {
 
 #[test]
 fn refuses_number_at_effective_floor_and_reports_it() {
-    let mut db = snapshot();
+    let db = snapshot();
     let list = list(json!([
         {"mid":"u", "entry":1, "parts":[{"part":"a","kind":"text"}],
          "numbers":[{"part":0,"number":41}]}
     ]));
     // The request floor alone permits 41 until a tag arrives after check.
     assert_eq!(
-        build(&mut db, "opencode2", &list, 40, None)
+        build(&db, "opencode2", &list, 40, None)
             .unwrap()
             .tag_checkpoint,
         41
     );
     tag(&db, "pi", 41, "message", "elsewhere:p0", None);
-    assert_numbers_mismatch(build(&mut db, "opencode2", &list, 40, None), 41);
-    assert_numbers_mismatch(build(&mut db, "opencode2", &list, 45, None), 45);
+    assert_numbers_mismatch(build(&db, "opencode2", &list, 40, None), 41);
+    assert_numbers_mismatch(build(&db, "opencode2", &list, 45, None), 45);
 }
 
 #[test]
 fn refuses_duplicate_or_ambiguous_numbers_and_part_addresses() {
-    let mut db = snapshot();
+    let db = snapshot();
     let valid = json!([
         {"mid":"a", "entry":1, "parts":[{"part":"text", "kind":"text"},
              {"part":"tool", "kind":"tool_call", "call_id":"run"}],
@@ -222,19 +222,19 @@ fn refuses_duplicate_or_ambiguous_numbers_and_part_addresses() {
     ] {
         let mut malformed = valid.clone();
         malformed[row][field] = replacement;
-        assert_numbers_mismatch(build(&mut db, "opencode2", &list(malformed), 40, None), 40);
+        assert_numbers_mismatch(build(&db, "opencode2", &list(malformed), 40, None), 40);
     }
     let mut incomplete = valid;
     incomplete[0]["source_parts"] = json!([1]);
     assert!(matches!(
-        build(&mut db, "opencode2", &list(incomplete), 40, None).unwrap_err(),
+        build(&db, "opencode2", &list(incomplete), 40, None).unwrap_err(),
         Refusal::ListMismatch { detail, .. } if detail.cause == ListMismatchCause::InvalidMessages
     ));
 }
 
 #[test]
 fn null_source_positions_use_only_assigned_numbers_without_claiming_old_tags() {
-    let mut db = snapshot();
+    let db = snapshot();
     tag(&db, "opencode2", 7, "reasoning", "m:p0", None);
     let kept = tag(&db, "opencode2", 8, "message", "m:p2", None);
     let call = tag(&db, "opencode2", 9, "tool", "m\0rerun", None);
@@ -246,7 +246,7 @@ fn null_source_positions_use_only_assigned_numbers_without_claiming_old_tags() {
         {"mid":"other", "entry":2, "parts":[{"part":"file","kind":"file"}]}
     ]);
     let listed = list(rows.clone());
-    let plan = build(&mut db, "opencode2", &listed, 50, None).unwrap();
+    let plan = build(&db, "opencode2", &listed, 50, None).unwrap();
     assert_eq!((plan.floor, plan.tag_checkpoint), (50, 53));
     assert_eq!(plan.tags_unresolved, 2);
     assert_eq!(
@@ -258,18 +258,15 @@ fn null_source_positions_use_only_assigned_numbers_without_claiming_old_tags() {
     );
 
     rows[0]["numbers"][0]["number"] = 50.into();
-    assert_numbers_mismatch(
-        build(&mut db, "opencode2", &list(rows.clone()), 50, None),
-        50,
-    );
+    assert_numbers_mismatch(build(&db, "opencode2", &list(rows.clone()), 50, None), 50);
     rows[0]["numbers"].as_array_mut().unwrap().remove(0);
-    let plan = build(&mut db, "opencode2", &list(rows), 50, None).unwrap();
+    let plan = build(&db, "opencode2", &list(rows), 50, None).unwrap();
     assert_eq!((plan.tag_checkpoint, plan.tags_unresolved), (53, 2));
 }
 
 #[test]
 fn omitted_numbers_are_valid_in_history_and_raw_tail() {
-    let mut db = snapshot();
+    let db = snapshot();
     db.execute(
         "INSERT INTO compartments (session_id, harness, sequence, start_message, end_message,
            start_message_id, end_message_id, title, content, created_at)
@@ -283,19 +280,19 @@ fn omitted_numbers_are_valid_in_history_and_raw_tail() {
              {"part":"picture", "kind":"file"}, {"part":"thought", "kind":"reasoning", "signed":true},
              {"part":"call", "kind":"tool_call", "call_id":"omitted-call"}]}
     ]);
-    let plan = build(&mut db, "opencode2", &list(rows.clone()), 40, None).unwrap();
+    let plan = build(&db, "opencode2", &list(rows.clone()), 40, None).unwrap();
     assert_eq!(plan.tag_checkpoint, 40);
     rows[0]["numbers"] = json!([{"part":0,"number":39}]);
-    assert_numbers_mismatch(build(&mut db, "opencode2", &list(rows), 40, None), 40);
+    assert_numbers_mismatch(build(&db, "opencode2", &list(rows), 40, None), 40);
 }
 
 #[test]
 fn empty_list_uses_floor_and_leaves_tags_out() {
-    let mut db = snapshot();
+    let db = snapshot();
     tag(&db, "opencode2", 45, "message", "old:p0", None);
     let list = list(json!([]));
     let source = source("opencode2");
-    let positions = positions::build(&mut db, &source, &list, None).unwrap();
+    let positions = positions::build(&db, &source, &list, None).unwrap();
     let plan = tags::build(Some(&db), &source, &positions, 40).unwrap();
     assert_eq!((plan.floor, plan.tag_checkpoint), (45, 45));
     assert_eq!((plan.tags_left_out, plan.tags_unresolved), (1, 0));
@@ -342,7 +339,7 @@ async fn decode_recording(import_reply: &[u8], pages: &[&[u8]]) -> list::ImportL
 
 #[tokio::test]
 async fn recorded_lists_before_and_after_the_number_writer() {
-    let mut db = snapshot();
+    let db = snapshot();
     let text = tag(&db, "opencode2", 7, "message", "old_a1:p1", None);
     let before = decode_recording(
         recording!("before.import.reply.json"),
@@ -352,7 +349,7 @@ async fn recorded_lists_before_and_after_the_number_writer() {
         ],
     )
     .await;
-    let before_plan = build(&mut db, "opencode2", &before, 40, None).unwrap();
+    let before_plan = build(&db, "opencode2", &before, 40, None).unwrap();
     assert_eq!((before_plan.floor, before_plan.tag_checkpoint), (40, 40));
     assert_eq!(
         (before_plan.tags_left_out, before_plan.tags_unresolved),
@@ -368,7 +365,7 @@ async fn recorded_lists_before_and_after_the_number_writer() {
         ],
     )
     .await;
-    let after_plan = build(&mut db, "opencode2", &after, 40, None).unwrap();
+    let after_plan = build(&db, "opencode2", &after, 40, None).unwrap();
     assert_eq!((after_plan.floor, after_plan.tag_checkpoint), (40, 43));
     assert_eq!(
         (after_plan.tags_left_out, after_plan.tags_unresolved),
@@ -399,7 +396,7 @@ fn assert_recorded_pi_rows(list: &list::ImportList, kinds: &[(&str, Option<&str>
 
 #[tokio::test]
 async fn recorded_omp_list_resolves_an_unnumbered_file_after_compaction() {
-    let mut db = snapshot();
+    let db = snapshot();
     let file = tag(&db, "omp", 13, "file", "00000003:file1", None);
     let list = decode_recording(
         recording!("omp.import.reply.json"),
@@ -419,7 +416,7 @@ async fn recorded_omp_list_resolves_an_unnumbered_file_after_compaction() {
             ("message", Some("user"), false),
         ],
     );
-    let plan = build(&mut db, "oh-my-pi", &list, 40, None).unwrap();
+    let plan = build(&db, "oh-my-pi", &list, 40, None).unwrap();
     assert_eq!((plan.floor, plan.tag_checkpoint), (40, 44));
     assert_eq!((plan.tags_left_out, plan.tags_unresolved), (0, 1));
     assert_eq!(
@@ -430,7 +427,7 @@ async fn recorded_omp_list_resolves_an_unnumbered_file_after_compaction() {
 
 #[tokio::test]
 async fn recorded_omp_parts_keep_source_positions_and_skip_removed_thinking() {
-    let mut db = snapshot();
+    let db = snapshot();
     tag(&db, "omp", 7, "message", "00000002:p0", None);
     tag(&db, "omp", 8, "message", "00000002:p1", None);
     let tool = tag(&db, "omp", 9, "tool", "answered", Some("00000002"));
@@ -453,7 +450,7 @@ async fn recorded_omp_parts_keep_source_positions_and_skip_removed_thinking() {
             ("message", Some("assistant"), false),
         ],
     );
-    let plan = build(&mut db, "oh-my-pi", &list, 40, None).unwrap();
+    let plan = build(&db, "oh-my-pi", &list, 40, None).unwrap();
     assert_eq!((plan.floor, plan.tag_checkpoint), (40, 43));
     assert_eq!((plan.tags_left_out, plan.tags_unresolved), (0, 3));
     assert_eq!(
@@ -464,7 +461,7 @@ async fn recorded_omp_parts_keep_source_positions_and_skip_removed_thinking() {
 
 #[test]
 fn derived_pi_parts_keep_text_ordinal_gaps_and_ignore_opaque_text() {
-    let mut db = snapshot();
+    let db = snapshot();
     tag(&db, "pi", 1, "message", "a:p0", None);
     let text = tag(&db, "pi", 2, "message", "a:p1", None);
     tag(&db, "pi", 3, "message", "b:p0", None);
@@ -475,7 +472,7 @@ fn derived_pi_parts_keep_text_ordinal_gaps_and_ignore_opaque_text() {
         {"mid":"b", "entry":2, "pi":{"type":"message","role":"bashExecution"},
          "parts":[{"part":"execution", "kind":"text"}]}
     ]));
-    let plan = build(&mut db, "pi", &list, 40, None).unwrap();
+    let plan = build(&db, "pi", &list, 40, None).unwrap();
     assert_eq!(plan.tags_unresolved, 2);
     assert_eq!(
         resolved(&list, &plan),

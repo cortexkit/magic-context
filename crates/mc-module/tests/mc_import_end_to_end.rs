@@ -87,6 +87,7 @@ impl Fixture {
             module: Arc::new(ContextDb::create_for_tests(&root.join("mc.db")).unwrap()),
             session_store: root.join("sessions.db"),
             journal: Arc::new(Journal::in_memory()),
+            copies: Default::default(),
         });
         drop(Store::open(&engine.session_store).unwrap());
         let backend = Arc::new(FixtureBackend {
@@ -423,6 +424,7 @@ impl Backend for FixtureBackend {
             params.clone(),
             &self.engine.old_store_path,
             self.engine.module.clone(),
+            &self.engine.copies,
         )
         .await
     }

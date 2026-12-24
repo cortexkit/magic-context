@@ -1,11 +1,11 @@
 //! Read legacy SQLite stores without migrating them or writing their WALs.
 
 use std::fmt;
-use std::fs::File;
+use std::fs::{File, Metadata};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 
@@ -97,19 +97,30 @@ pub fn read<T>(
     )
 }
 
+/// How an import's read of the old store went, for its log line.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct ReadCost {
+    /// The store had a `-wal`, so SQLite's locks kept the read stable and no
+    /// whole-store check was made.
+    pub had_wal: bool,
+    pub check: Duration,
+}
+
 /// A snapshot must not be copied twice just because a writer raced the
 /// immutable open. Discard its result and return `Busy` in that case.
 pub(super) fn read_once<T>(
     old_store_path: &Path,
     module_store: &ContextDb,
+    cost: &mut ReadCost,
     read: impl FnOnce(&Connection, &Path) -> T,
 ) -> Result<OldStoreRead<T>, Busy> {
     let mut read = Some(read);
-    read_with(
+    read_with_cost(
         old_store_path,
         module_store,
         1,
         ReadPurpose::Import,
+        cost,
         |conn, path| read.take().expect("only one read attempt")(conn, path),
     )
 }
@@ -119,6 +130,24 @@ fn read_with<T>(
     module_store: &ContextDb,
     attempts: usize,
     purpose: ReadPurpose,
+    read: impl FnMut(&Connection, &Path) -> T,
+) -> Result<OldStoreRead<T>, Busy> {
+    read_with_cost(
+        old_store_path,
+        module_store,
+        attempts,
+        purpose,
+        &mut ReadCost::default(),
+        read,
+    )
+}
+
+fn read_with_cost<T>(
+    old_store_path: &Path,
+    module_store: &ContextDb,
+    attempts: usize,
+    purpose: ReadPurpose,
+    cost: &mut ReadCost,
     mut read: impl FnMut(&Connection, &Path) -> T,
 ) -> Result<OldStoreRead<T>, Busy> {
     let module_path = match module_store.with_connection(|conn| module_path(conn)) {
@@ -132,9 +161,10 @@ fn read_with<T>(
         Err(_) => return Ok(unreadable(None)),
     }
 
-    match read_database(
+    match read_database_with_cost(
         old_store_path,
         attempts,
+        cost,
         |conn| read_plugin(conn, &mut |conn| read(conn, &module_path)),
         |result| {
             matches!(purpose, ReadPurpose::Import) && matches!(result, OldStoreRead::Plugin { .. })
@@ -174,6 +204,22 @@ impl fmt::Display for ReadError {
 pub(super) fn read_database<T>(
     database: &Path,
     attempts: usize,
+    read: impl FnMut(&Connection) -> rusqlite::Result<T>,
+    check_integrity: impl Fn(&T) -> bool,
+) -> Result<T, ReadError> {
+    read_database_with_cost(
+        database,
+        attempts,
+        &mut ReadCost::default(),
+        read,
+        check_integrity,
+    )
+}
+
+fn read_database_with_cost<T>(
+    database: &Path,
+    attempts: usize,
+    cost: &mut ReadCost,
     mut read: impl FnMut(&Connection) -> rusqlite::Result<T>,
     check_integrity: impl Fn(&T) -> bool,
 ) -> Result<T, ReadError> {
@@ -187,11 +233,10 @@ pub(super) fn read_database<T>(
         return Err(ReadError::NotAFile);
     }
 
-    let mut wal = path.as_os_str().to_owned();
-    wal.push("-wal");
-    let wal = PathBuf::from(wal);
+    let wal = wal_path(&path);
     for _ in 0..attempts {
         if wal_exists(&wal).map_err(ReadError::File)? {
+            cost.had_wal = true;
             return read_locked(&path, read).map_err(ReadError::Sqlite);
         }
         let guard = NO_WAL_READ
@@ -199,13 +244,14 @@ pub(super) fn read_database<T>(
             .unwrap_or_else(|error| error.into_inner());
         if wal_exists(&wal).map_err(ReadError::File)? {
             drop(guard);
+            cost.had_wal = true;
             return read_locked(&path, read).map_err(ReadError::Sqlite);
         }
         let Some(before) = wal_main_fingerprint(&path).map_err(ReadError::File)? else {
             return read_locked(&path, read).map_err(ReadError::Sqlite);
         };
 
-        let result = read_immutable(&path, &mut read, &check_integrity);
+        let result = read_immutable(&path, cost, &mut read, &check_integrity);
         match &result {
             Err(ReadError::Unstable) => continue,
             Err(ReadError::Sqlite(error))
@@ -240,17 +286,19 @@ fn read_locked<T>(
 
 fn read_immutable<T>(
     path: &Path,
+    cost: &mut ReadCost,
     read: impl FnOnce(&Connection) -> rusqlite::Result<T>,
     check_integrity: impl FnOnce(&T) -> bool,
 ) -> Result<T, ReadError> {
     let conn = crate::sqlite_checkpoint::immutable(path).map_err(ReadError::Sqlite)?;
     let result = read(&conn).map_err(ReadError::Sqlite)?;
-    if check_integrity(&result)
-        && !conn
-            .query_row("PRAGMA quick_check", [], |row| row.get::<_, String>(0))
-            .is_ok_and(|integrity| integrity == "ok")
-    {
-        return Err(ReadError::Unstable);
+    if check_integrity(&result) {
+        let started = Instant::now();
+        let integrity = conn.query_row("PRAGMA quick_check", [], |row| row.get::<_, String>(0));
+        cost.check = started.elapsed();
+        if !integrity.is_ok_and(|integrity| integrity == "ok") {
+            return Err(ReadError::Unstable);
+        }
     }
     Ok(result)
 }
@@ -322,51 +370,128 @@ fn split_missing<T>() -> OldStoreRead<T> {
     }
 }
 
-fn wal_exists(wal: &Path) -> io::Result<bool> {
+fn wal_path(path: &Path) -> PathBuf {
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    wal.into()
+}
+
+fn wal_metadata(wal: &Path) -> io::Result<Option<Metadata>> {
     match wal.symlink_metadata() {
-        Ok(_) => Ok(true),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
 }
 
-#[derive(PartialEq, Eq)]
+fn wal_exists(wal: &Path) -> io::Result<bool> {
+    wal_metadata(wal).map(|metadata| metadata.is_some())
+}
+
+#[derive(Debug, PartialEq, Eq)]
 struct MainFingerprint {
     size: u64,
-    change_counter: [u8; 4],
+    /// `None` when the header was not read: the file is too short for one, or
+    /// reading it could release SQLite's locks ([`Self::beside_readers`]).
+    change_counter: Option<[u8; 4]>,
     modified: SystemTime,
     identity: (u64, u64),
 }
 
-fn wal_main_fingerprint(path: &Path) -> io::Result<Option<MainFingerprint>> {
-    let mut file = File::open(path)?;
-    let metadata = file.metadata()?;
-    let mut header = [0; 28];
-    match file.read_exact(&mut header) {
-        Ok(()) => (),
-        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(error) => return Err(error),
+impl MainFingerprint {
+    fn of_open_file(file: &File, change_counter: Option<[u8; 4]>) -> io::Result<Self> {
+        let metadata = file.metadata()?;
+        #[cfg(unix)]
+        let identity = unix_identity(&metadata);
+        #[cfg(windows)]
+        let identity = {
+            let (volume, index) = crate::windows_file::information(file)?.identity;
+            (u64::from(volume), index)
+        };
+        Ok(Self {
+            size: metadata.len(),
+            change_counter,
+            modified: metadata.modified()?,
+            identity,
+        })
     }
+
+    /// The fingerprint without the header. Another thread may be reading the
+    /// file under SQLite's locks, and on POSIX closing any descriptor of it
+    /// releases them, so there the file is not even opened.
+    fn beside_readers(path: &Path) -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            let metadata = path.metadata()?;
+            Ok(Self {
+                size: metadata.len(),
+                change_counter: None,
+                modified: metadata.modified()?,
+                identity: unix_identity(&metadata),
+            })
+        }
+        #[cfg(windows)]
+        Self::of_open_file(&File::open(path)?, None)
+    }
+}
+
+#[cfg(unix)]
+fn unix_identity(metadata: &Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (metadata.dev(), metadata.ino())
+}
+
+/// What tells whether anything was written to an old store since a copy of it
+/// was made: a write changes the main file or its `-wal`.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct OldStoreState {
+    main: MainFingerprint,
+    /// Size and modification time of the `-wal`; `None` when there is none.
+    wal: Option<(u64, SystemTime)>,
+}
+
+/// The store's state now; `None` when there is no store. Take it before the
+/// copy it is kept with, so a write during the copy counts as a change.
+pub(super) fn store_state(database: &Path) -> io::Result<Option<OldStoreState>> {
+    let path = match database.canonicalize() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        other => other?,
+    };
+    let wal = wal_path(&path);
+    let _guard = NO_WAL_READ
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let main = if wal_exists(&wal)? {
+        MainFingerprint::beside_readers(&path)?
+    } else {
+        main_fingerprint(&path)?.0
+    };
+    let wal = wal_metadata(&wal)?
+        .map(|metadata| Ok::<_, io::Error>((metadata.len(), metadata.modified()?)))
+        .transpose()?;
+    Ok(Some(OldStoreState { main, wal }))
+}
+
+/// The fingerprint of a database in WAL mode; `None` for any other file.
+fn wal_main_fingerprint(path: &Path) -> io::Result<Option<MainFingerprint>> {
+    main_fingerprint(path).map(|(main, wal_mode)| wal_mode.then_some(main))
+}
+
+/// The file's fingerprint, and whether it is a database in WAL mode. The
+/// caller holds [`NO_WAL_READ`].
+fn main_fingerprint(path: &Path) -> io::Result<(MainFingerprint, bool)> {
+    let mut file = File::open(path)?;
+    let mut header = [0; 28];
+    let complete = match file.read_exact(&mut header) {
+        Ok(()) => true,
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => false,
+        Err(error) => return Err(error),
+    };
     // The SQLite header stores its write/read versions at 18/19 (2 for WAL)
     // and its file change counter at 24–27. Some checkpoints change the main
     // file without advancing the counter, so compare metadata as well.
-    if &header[..16] != b"SQLite format 3\0" || header[18..20] != [2, 2] {
-        return Ok(None);
-    }
-    #[cfg(unix)]
-    let identity = {
-        use std::os::unix::fs::MetadataExt;
-        (metadata.dev(), metadata.ino())
-    };
-    #[cfg(windows)]
-    let identity = {
-        let (volume, index) = crate::windows_file::information(&file)?.identity;
-        (u64::from(volume), index)
-    };
-    Ok(Some(MainFingerprint {
-        size: metadata.len(),
-        change_counter: header[24..28].try_into().unwrap(),
-        modified: metadata.modified()?,
-        identity,
-    }))
+    let wal_mode = complete && &header[..16] == b"SQLite format 3\0" && header[18..20] == [2, 2];
+    let change_counter = complete.then(|| header[24..28].try_into().unwrap());
+    let main = MainFingerprint::of_open_file(&file, change_counter)?;
+    Ok((main, wal_mode))
 }

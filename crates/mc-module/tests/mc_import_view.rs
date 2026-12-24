@@ -63,6 +63,7 @@ impl Fixture {
             module: Arc::new(ContextDb::create_for_tests(&root.join("mc.db")).unwrap()),
             session_store: root.join("sessions.db"),
             journal: Arc::new(Journal::in_memory()),
+            copies: Default::default(),
         });
         Store::open(&engine.session_store).unwrap();
         let route = Route {

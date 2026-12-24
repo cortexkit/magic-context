@@ -816,11 +816,40 @@ impl Numbering {
     /// internal loss exactly; other source ordinals may be stale. Without
     /// that evidence, the slots go just before the summary's end, with a
     /// warning. Unplaceable or decreasing anchors refuse (`ordinal_unanchored`).
-    pub fn align_pi(
+    pub fn align_pi(self, conn: &Connection, harness: &str, session: &str) -> Result<Self, String> {
+        self.align_pi_summaries(conn, harness, session, || {
+            conn.prepare(
+                "SELECT sequence, start_message, end_message, start_message_id, end_message_id
+                 FROM compartments WHERE session_id = ?1 AND harness = ?2
+                 ORDER BY sequence",
+            )
+            .and_then(|mut statement| {
+                statement
+                    .query_map(params![session, harness], |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                            row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                        ))
+                    })?
+                    .collect()
+            })
+            .map_err(|error| format!("ordinal_unanchored: summaries of {session}: {error}"))
+        })
+    }
+
+    /// [`Self::align_pi`] for the summaries the caller names, in sequence
+    /// order. An import leaves some stored summaries out, and those must not
+    /// anchor the numbering of the ones it keeps. `summaries` runs only when
+    /// the session's numbers were not converted already.
+    pub(crate) fn align_pi_summaries(
         mut self,
         conn: &Connection,
         harness: &str,
         session: &str,
+        summaries: impl FnOnce() -> Result<Vec<PiSummaryRange>, String>,
     ) -> Result<Self, String> {
         // A failed later move step may leave already-renumbered summaries.
         // They are runner coordinates, not anchors for the plugin numbering.
@@ -845,26 +874,7 @@ impl Numbering {
                 serde_json::from_value(record["alignment_warnings"].clone()).unwrap_or_default();
             return Ok(self);
         }
-        let rows: Vec<PiSummaryRange> = conn
-            .prepare(
-                "SELECT sequence, start_message, end_message, start_message_id, end_message_id
-                 FROM compartments WHERE session_id = ?1 AND harness = ?2
-                 ORDER BY sequence",
-            )
-            .and_then(|mut statement| {
-                statement
-                    .query_map(params![session, harness], |row| {
-                        Ok((
-                            row.get(0)?,
-                            row.get(1)?,
-                            row.get(2)?,
-                            row.get::<_, Option<String>>(3)?.unwrap_or_default(),
-                            row.get::<_, Option<String>>(4)?.unwrap_or_default(),
-                        ))
-                    })?
-                    .collect()
-            })
-            .map_err(|error| format!("ordinal_unanchored: summaries of {session}: {error}"))?;
+        let rows = summaries()?;
         self.align_pi_ranges(&rows, session, |after, before| {
             conn.prepare(
                 "SELECT message_ordinal, message_id FROM message_history_source

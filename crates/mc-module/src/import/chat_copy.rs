@@ -407,22 +407,27 @@ impl Chat<'_, '_> {
     }
 
     fn history_version(&self, db: &mut Connection) -> rusqlite::Result<()> {
-        self.table(db,
-            "SELECT version,rewrite_version,seeded FROM compartment_history_versions WHERE session_id=?1",
-            [self.source()],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)),
-            |tx, (version, rewrite, seeded)| {
-                // The snapshot's DELETE trigger counted the trailing summaries
-                // discarded during alignment. The insert trigger in the new
-                // store counted the retained ones. Neither is source history.
-                let version = (version - self.positions.summaries_left_out as i64).max(0);
-                tx.execute("INSERT INTO compartment_history_versions(session_id,version,rewrite_version,seeded)
+        let stored = self
+            .snapshot
+            .query_row(
+                "SELECT version,rewrite_version,seeded FROM compartment_history_versions WHERE session_id=?1",
+                [self.source()],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)),
+            )
+            .optional()?;
+        // A chat that lost summaries to a shorter list starts at version 0
+        // when the source never counted its history; a chat copied whole keeps
+        // the count the new store's insert trigger made.
+        let version = stored.or((self.positions.summaries_left_out > 0).then_some((0, 0, 0)));
+        batches(db, version.map(Ok), |tx, (version, rewrite, seeded)| {
+            // The insert trigger in the new store counted the retained
+            // summaries, which is not the source's history.
+            tx.execute("INSERT INTO compartment_history_versions(session_id,version,rewrite_version,seeded)
                             VALUES (?1,?2,?3,?4) ON CONFLICT(session_id) DO UPDATE SET
                             version=excluded.version,rewrite_version=excluded.rewrite_version,seeded=excluded.seeded",
                     params![self.target().session, version, rewrite, seeded])?;
-                Ok(())
-            },
-        )
+            Ok(())
+        })
     }
 
     fn tags(

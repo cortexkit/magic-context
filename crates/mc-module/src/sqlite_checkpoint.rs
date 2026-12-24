@@ -32,6 +32,17 @@ pub(crate) fn open_sessions(path: &Path, flags: OpenFlags) -> rusqlite::Result<C
 /// Open a closed database without creating SQLite sidecars. The caller must
 /// account for writers: immutable mode does not take SQLite's read locks.
 pub(crate) fn immutable(path: &Path) -> rusqlite::Result<Connection> {
+    Connection::open_with_flags(
+        immutable_uri(path)?,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+}
+
+/// The name [`immutable`] opens `path` under, for a statement that attaches
+/// the database to an open connection.
+pub(crate) fn immutable_uri(path: &Path) -> rusqlite::Result<String> {
     let mut uri = String::from("file:");
     #[cfg(unix)]
     let path_bytes = std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str());
@@ -48,12 +59,7 @@ pub(crate) fn immutable(path: &Path) -> rusqlite::Result<Connection> {
         }
     }
     uri.push_str("?immutable=1");
-    Connection::open_with_flags(
-        uri,
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_URI
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
+    Ok(uri)
 }
 
 /// Open an on-disk database with the platform's checkpoint policy before SQLite

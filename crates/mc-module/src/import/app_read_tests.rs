@@ -47,6 +47,7 @@ async fn imported(dir: &Path, module: &Module<SubcRunnerClient>) -> Value {
         module: module.import_context().unwrap(),
         session_store: dir.join("sessions.db"),
         journal: module.journal().clone(),
+        copies: Default::default(),
     });
     let Request::Run(mut request) = Request::decode(include_bytes!(
         "../../testdata/mc-import-v1/run.request.json"
