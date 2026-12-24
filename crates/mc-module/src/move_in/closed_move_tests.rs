@@ -397,6 +397,26 @@ fn closed_move_reads_the_contracts_samples() {
     assert_eq!((good, bad), (13, 22));
 }
 
+/// Give the fixture's messages, by their numbers, the ids of a recorded chat.
+fn name_source_messages(fixture: &ClosedFixture, ids: &BTreeMap<u64, String>) {
+    let conn = fixture.context();
+    for (ordinal, mid) in ids {
+        for (table, column) in [
+            ("message_history_fts", "message_id"),
+            ("message_history_source", "message_id"),
+            ("tags", "message_id"),
+            ("compartments", "start_message_id"),
+            ("compartments", "end_message_id"),
+        ] {
+            conn.execute(
+                &format!("UPDATE {table} SET {column}=?1 WHERE {column}=?2"),
+                params![mid, format!("m{ordinal}")],
+            )
+            .unwrap();
+        }
+    }
+}
+
 /// The source chat of a recorded list, made from what the list says about it.
 /// The list then names this chat as its source.
 fn source_of_recorded_list(value: &mut Value) -> ClosedFixture {
@@ -426,22 +446,8 @@ fn source_of_recorded_list(value: &mut Value) -> ClosedFixture {
     let border = border["ordinal"].as_u64().unwrap();
     let total = *sources.keys().next_back().unwrap();
     let fixture = ClosedFixture::new(total, border, applied, applied);
+    name_source_messages(&fixture, &sources);
     let conn = fixture.context();
-    for (ordinal, mid) in &sources {
-        for (table, column) in [
-            ("message_history_fts", "message_id"),
-            ("message_history_source", "message_id"),
-            ("tags", "message_id"),
-            ("compartments", "start_message_id"),
-            ("compartments", "end_message_id"),
-        ] {
-            conn.execute(
-                &format!("UPDATE {table} SET {column}=?1 WHERE {column}=?2"),
-                params![mid, format!("m{ordinal}")],
-            )
-            .unwrap();
-        }
-    }
     // The fixture numbers every message, but a real chat has some without a
     // number, so its highest number is below that of its newest message.
     conn.execute(

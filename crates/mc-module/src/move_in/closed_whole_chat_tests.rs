@@ -124,6 +124,121 @@ fn a_chat_never_summarized_keeps_its_dropped_results() {
     assert_eq!(notes, 2);
 }
 
+/// Lists as Thalamus writes them for a chat that was never summarized: once
+/// between two of its harnesses, once from another runner's package, whose
+/// harness and chat names are that runner's own words. The two results the
+/// source's view leaves out are left out under their new names, and nothing
+/// is cut.
+#[test]
+fn closed_move_runs_thalamus_recorded_lists_of_a_whole_chat() {
+    let folder =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/thalamus-move-list-v2.3");
+    for (name, harness, chat) in [
+        ("young-opencode2-to-claude-code", "opencode2", "s1"),
+        (
+            "young-broca-to-claude-code",
+            "broca",
+            "ses_Their own-name:7",
+        ),
+    ] {
+        let bytes = std::fs::read(folder.join(format!("{name}.json"))).unwrap();
+        let mut value: Value = serde_json::from_slice(&bytes).unwrap();
+        // The list is read under the names it states.
+        let word = |member: &Value| member.as_str().unwrap().to_owned();
+        assert_eq!(word(&value["source_harness"]), harness, "{name}");
+        assert_eq!(word(&value["source_session"]), chat, "{name}");
+        let named = |runner: &str, harness: &Value, session: &Value| crate::harness_switch::Chat {
+            runner: runner.into(),
+            harness: word(harness),
+            session: word(session),
+        };
+        crate::harness_switch::list::parse(
+            &bytes,
+            &named(RUNNER, &value["source_harness"], &value["source_session"]),
+            &named(
+                "thalamus-harness",
+                &value["session"]["harness"],
+                &value["session"]["session"],
+            ),
+        )
+        .unwrap_or_else(|refusal| panic!("{name}: {refusal:?}"));
+
+        let mut ids = BTreeMap::new();
+        for row in value["messages"].as_array().unwrap() {
+            for source in row["source"].as_array().into_iter().flatten() {
+                ids.insert(source["ordinal"].as_u64().unwrap(), word(&source["mid"]));
+            }
+        }
+        assert_eq!(
+            ids.keys().copied().collect::<Vec<_>>(),
+            (1..=12).collect::<Vec<_>>()
+        );
+        let view: View = serde_json::from_value(value["view"].clone()).unwrap();
+        let (fixture, _) = young(12, Some(&view), None);
+        name_source_messages(&fixture, &ids);
+        value["source_harness"] = json!(FROM);
+        value["source_session"] = json!(SOURCE);
+
+        let list = parse(&value);
+        let checked = fixture.check(&list, RUNNER);
+        assert!(checked.details.is_empty(), "{name}: {:?}", checked.details);
+        let moved = fixture
+            .run(&list, RUNNER)
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert_eq!(moved.closed, checked.closed, "{name}");
+        assert_eq!(moved.view.version, 1, "{name}");
+        assert_eq!(moved.tag_checkpoint, 18, "{name}");
+        assert_eq!(cuts(&moved.view), 0, "{name}");
+        // Where the list says the two dropped results went.
+        let mut expected: Vec<(String, String)> =
+            view.edits
+                .iter()
+                .map(|edit| {
+                    let EditOp::Drop {
+                        mid,
+                        part: Some(part),
+                    } = &edit.op
+                    else {
+                        panic!("{name}: {edit:?}");
+                    };
+                    value["messages"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find_map(|row| {
+                            let to = row["source"].as_array().into_iter().flatten().find_map(
+                                |source| {
+                                    (source["mid"] == json!(mid))
+                                        .then(|| source["parts"].as_array().unwrap())?
+                                        .iter()
+                                        .find(|named| named["id"] == json!(part))?["to"][0]
+                                        .as_str()
+                                },
+                            )?;
+                            Some((word(&row["entry"]["mid"]), to.to_owned()))
+                        })
+                        .unwrap()
+                })
+                .collect();
+        expected.sort_unstable();
+        let mut got: Vec<(String, String)> = moved
+            .view
+            .edits
+            .iter()
+            .map(|edit| match &edit.op {
+                EditOp::Drop {
+                    mid,
+                    part: Some(part),
+                } => (mid.to_string(), part.to_string()),
+                other => panic!("{name}: {other:?}"),
+            })
+            .collect();
+        got.sort_unstable();
+        assert_eq!(got.len(), 2, "{name}");
+        assert_eq!(got, expected, "{name}");
+    }
+}
+
 /// The destination can write the messages under other numbers, from the
 /// first one on.
 #[test]
