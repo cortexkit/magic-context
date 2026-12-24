@@ -20,6 +20,21 @@ import { Value } from "typebox/value";
 import { createTestDb, fakeContext } from "../test-utils.test";
 import { createCtxMemoryListTool, createCtxMemoryTool } from "./ctx-memory";
 
+/**
+ * A memory its project shares with the workspace, so that a refusal in a test
+ * comes from the rule under test and not from the memory being private.
+ */
+function insertShareable(
+	db: ReturnType<typeof createTestDb>,
+	memory: Parameters<typeof insertMemory>[1],
+): ReturnType<typeof insertMemory> {
+	const inserted = insertMemory(db, memory);
+	db.prepare(
+		"UPDATE memories SET shareable = 1, scope = 'project' WHERE id = ?",
+	).run(inserted.id);
+	return inserted;
+}
+
 describe("createCtxMemoryTool", () => {
 	it("names the invalid embedding field when an untrusted first load disables memory", async () => {
 		const db = createTestDb();
@@ -400,7 +415,7 @@ describe("createCtxMemoryTool", () => {
 				VALUES (1, '${ownIdentity}', 'Own', '${ownIdentity}', 1),
 				       (1, 'git:foreign', 'Foreign', '/foreign', 1);
 			`);
-			const foreign = insertMemory(db, {
+			const foreign = insertShareable(db, {
 				projectPath: "git:foreign",
 				category: "CONSTRAINTS",
 				content: "Old foreign shared constraint.",
@@ -450,7 +465,7 @@ describe("createCtxMemoryTool", () => {
 				VALUES (1, '${ownIdentity}', 'Own', '${ownIdentity}', 1),
 				       (1, 'git:foreign', 'Foreign', '/foreign', 1);
 			`);
-			const foreign = insertMemory(db, {
+			const foreign = insertShareable(db, {
 				projectPath: "git:foreign",
 				category: "CONSTRAINTS",
 				content: "Foreign shared constraint.",
@@ -496,7 +511,7 @@ describe("createCtxMemoryTool", () => {
 				VALUES (1, '${ownIdentity}', 'Own', '${ownIdentity}', 1),
 				       (1, 'git:foreign', 'Foreign', '/foreign', 1);
 			`);
-			const foreignHidden = insertMemory(db, {
+			const foreignHidden = insertShareable(db, {
 				projectPath: "git:foreign",
 				category: "ARCHITECTURE",
 				content: "Foreign architecture detail not shared.",
@@ -534,7 +549,7 @@ describe("createCtxMemoryTool", () => {
 				VALUES (1, '${ownIdentity}', 'Own', '${ownIdentity}', 1),
 				       (1, 'git:foreign', 'Foreign', '/foreign', 1);
 			`);
-			const foreignShared = insertMemory(db, {
+			const foreignShared = insertShareable(db, {
 				projectPath: "git:foreign",
 				category: "CONSTRAINTS",
 				content: "Foreign constraint shared with this project.",
@@ -642,7 +657,7 @@ describe("createCtxMemoryTool", () => {
 				category: "ARCHITECTURE",
 				content: "Own architecture detail A.",
 			});
-			const foreignHidden = insertMemory(db, {
+			const foreignHidden = insertShareable(db, {
 				projectPath: "git:foreign",
 				category: "ARCHITECTURE", // foreign, NON-shared category
 				content: "Foreign architecture not shared with this project.",
@@ -695,7 +710,7 @@ describe("createCtxMemoryTool", () => {
 				category: "CONSTRAINTS",
 				content: "Own constraint A.",
 			});
-			const foreignShared = insertMemory(db, {
+			const foreignShared = insertShareable(db, {
 				projectPath: "git:foreign",
 				category: "CONSTRAINTS", // shared
 				content: "Foreign constraint shared with this project.",
@@ -750,7 +765,7 @@ describe("createCtxMemoryTool", () => {
 				category: "ARCHITECTURE",
 				content: "Own architecture detail D1.",
 			});
-			const foreignHidden = insertMemory(db, {
+			const foreignHidden = insertShareable(db, {
 				projectPath: "git:foreign",
 				category: "ARCHITECTURE", // foreign, NON-shared
 				content: "Foreign architecture not shared with this workspace member.",
@@ -846,7 +861,7 @@ describe("createCtxMemoryTool", () => {
 				category: "CONSTRAINTS",
 				content: "Own constraint malformed policy.",
 			});
-			const foreign = insertMemory(db, {
+			const foreign = insertShareable(db, {
 				projectPath: "git:foreign",
 				category: "CONSTRAINTS",
 				content: "Foreign constraint hidden by malformed policy.",
@@ -876,7 +891,10 @@ describe("createCtxMemoryTool", () => {
 		}
 	});
 
-	it("ALLOWS a DREAMER merge of a foreign SHARED-category memory INSIDE a workspace (D1 parity)", async () => {
+	it.each([
+		["ALLOWS", 1],
+		["REFUSES", 0],
+	])("%s a DREAMER merge of a foreign shared-category memory INSIDE a workspace when shareable is %d (D1 parity)", async (_, shareable) => {
 		const db = createTestDb();
 		try {
 			const dreamer = createCtxMemoryTool({
@@ -898,11 +916,14 @@ describe("createCtxMemoryTool", () => {
 				category: "CONSTRAINTS",
 				content: "Own constraint D1.",
 			});
-			const foreignShared = insertMemory(db, {
+			const foreignShared = insertShareable(db, {
 				projectPath: "git:foreign",
 				category: "CONSTRAINTS", // shared
 				content: "Foreign constraint shared with the workspace.",
 			});
+			db.prepare(
+				"UPDATE memories SET shareable = ?, scope = 'project' WHERE id = ?",
+			).run(shareable, foreignShared.id);
 
 			const result = await dreamer.execute(
 				"call-d1-ok",
@@ -917,10 +938,11 @@ describe("createCtxMemoryTool", () => {
 				ctx,
 			);
 
-			// Fresh canonical inserted; both sources superseded → archived.
-			expect(result.isError).toBeUndefined();
-			expect(getMemoryById(db, own.id)?.status).toBe("archived");
-			expect(getMemoryById(db, foreignShared.id)?.status).toBe("archived");
+			// A merge inserts a fresh canonical and archives both sources.
+			expect(result.isError).toBe(shareable ? undefined : true);
+			const status = shareable ? "archived" : "active";
+			expect(getMemoryById(db, own.id)?.status).toBe(status);
+			expect(getMemoryById(db, foreignShared.id)?.status).toBe(status);
 		} finally {
 			closeQuietly(db);
 		}
@@ -1350,7 +1372,7 @@ describe("createCtxMemoryTool", () => {
 					VALUES (1, '${ownIdentity}', 'Own', '${ownIdentity}', 1),
 					       (1, 'git:foreign', 'Foreign', '/foreign', 1);
 				`);
-				const foreign = insertMemory(db, {
+				const foreign = insertShareable(db, {
 					projectPath: "git:foreign",
 					category: "ARCHITECTURE",
 					content: "Foreign architecture hidden by the share policy.",
