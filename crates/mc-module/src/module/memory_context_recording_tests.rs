@@ -220,7 +220,7 @@ async fn workspace_head_memory_calls_work_after_a_restart_before_the_next_setup(
         .with_connection(|conn| {
             conn.prepare("SELECT level, owner_id FROM memories ORDER BY id")?
                 .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-                .collect()
+                .collect::<rusqlite::Result<Vec<_>>>()
         })
         .unwrap();
     assert_eq!(owners, vec![("agent".to_owned(), AGENT.to_owned()); 2]);
