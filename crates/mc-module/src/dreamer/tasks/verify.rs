@@ -1,10 +1,6 @@
 //! The `verify` and `verify-broad` tasks: check project memories against the
 //! project's code, and keep, correct or archive each.
 //!
-//! Ported from the 0.49.x Rust module kept for reference in `crates_old/`
-//! (`mc-module/src/dream_tasks/verify.rs`, its host
-//! `dream_dispatch/verify_host.rs`, and `mc-store/src/dream_verify.rs`).
-//!
 //! - `verify` checks the memories mapped to files (`memory_verifications`)
 //!   that were never confirmed with cited lines, and those whose files, or
 //!   the files of the lines their confirmation cited, changed since the

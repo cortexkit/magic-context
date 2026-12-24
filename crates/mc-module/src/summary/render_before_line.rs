@@ -276,7 +276,8 @@ mod tests {
     #[test]
     fn decay_golden_matches_reference() {
         // The curve's tiers and pressure against the TypeScript reference grid
-        // (`crates_old/mc-core/testdata/gen-golden.ts`).
+        // (`crates/mc-core/testdata/gen-golden.ts` in the 0.49 module at tag
+        // v0.49.163).
         let raw = include_str!("../../testdata/decay-golden.json");
         let golden: Golden = serde_json::from_str(raw).expect("parse decay-golden.json");
         assert!(!golden.tier_cases.is_empty(), "empty tier grid");

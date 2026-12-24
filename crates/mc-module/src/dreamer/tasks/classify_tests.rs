@@ -295,11 +295,10 @@ fn ids(batch: &ClassifyBatch) -> Vec<i64> {
     batch.read.iter().map(|(id, _)| *id).collect()
 }
 
-/// The prompt the 0.49.x module in `crates_old/mc-module` pinned for two
-/// memories, the second also a reference (`TS_VECTORS` in
-/// `src/dream_tasks/classify.rs`, recorded from the TypeScript dreamer),
-/// with one deliberate difference: pool entries no longer show the
-/// memory's "current" values (see `classify::input`).
+/// The prompt the 0.49 dreamer pinned for two memories, the second also a
+/// reference (recorded from the TypeScript dreamer), with one deliberate
+/// difference: pool entries no longer show the memory's "current" values
+/// (see `classify::input`).
 const ARCHIVED_PROMPT: &str = "## Task: Classify Project Memories\n\n**Project:** /repo\n\nScore EVERY memory in the pool below. Emit one <classify> manifest covering every id.\n\n### Already-classified reference memories (calibrate against these — do NOT re-score them, they are NOT in your output)\n[2] PROJECT_RULES importance=91\nNever push without approval.\n\n### Memory pool to classify\n[1] PROJECT_FACTS\nUse <tags> & Unicode 日本語.\n\n[2] PROJECT_RULES\nNever push without approval.";
 
 /// The pool of the planning vectors in that same file: memory `i + 1` has

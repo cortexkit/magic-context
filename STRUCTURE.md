@@ -9,7 +9,6 @@ crates/
   mc-module/      the subc module (ck-mc): compaction provider for llm-runners, summarizer, tools, app reads, move-in
   mc-mock-runner/ a scriptable llm-runner stand-in for ck-mc's scenario and wire tests
   mc-tokenizer/   fallback token estimator for models the shared tokenizer crate doesn't know
-crates_old/       the 0.49.x Rust module (mc-core, mc-store, mc-module, mc-tokenizer); kept for reference, not built
 packages/
   plugin/         OpenCode plugin and the shared TypeScript core (@cortexkit/opencode-magic-context)
   pi-plugin/      Pi and OMP plugin (@cortexkit/pi-magic-context)

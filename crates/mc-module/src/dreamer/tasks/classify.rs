@@ -2,16 +2,13 @@
 //! importance and mark the operating rules that are safety-critical, so the
 //! memory block keeps what matters when it is over budget.
 //!
-//! Ported from the 0.49.x Rust module kept for reference in `crates_old/`
-//! (`mc-module/src/dream_tasks/classify.rs`, and the commit in
-//! `mc-store/src/dream_memory.rs`). A project with fewer than ten live
-//! memories is not classified: there is too little to rank. Up to a hundred
-//! live memories, a batch holds only the memories to classify. Above that,
-//! every batch also carries up to thirty memories classified earlier, picked
-//! across the range of their importance, so a model that sees one slice of a
-//! large pool scores on the same scale as the slices before it. A memory is
-//! sent until it has been classified once; a text change clears that and
-//! sends it again.
+//! A project with fewer than ten live memories is not classified: there is too
+//! little to rank. Up to a hundred live memories, a batch holds only the
+//! memories to classify. Above that, every batch also carries up to thirty
+//! memories classified earlier, picked across the range of their importance,
+//! so a model that sees one slice of a large pool scores on the same scale as
+//! the slices before it. A memory is sent until it has been classified once; a
+//! text change clears that and sends it again.
 //!
 //! The model proposes and the batch decides. A memory that changed after the
 //! batch read it, or stopped being live, keeps what it has.

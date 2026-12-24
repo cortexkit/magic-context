@@ -9,10 +9,10 @@
 //!   resolved as Node's `path.resolve` does (absolute and normalized, with
 //!   symlinks left as they are).
 //!
-//! The functions here are ported from the 0.49 Rust module's copy of the same
-//! rules (`crates_old/mc-module/src/project_identity.rs`), which tested them
-//! against values the plugin printed. Pins, remembered identities and the
-//! plugin's caches are left out: a pinned folder already had a `pj-` id.
+//! The functions here are ported from the 0.49 module (`crates/mc-module/src/project_identity.rs`
+//! at tag v0.49.163), which tested the same rules against values the plugin
+//! printed. Pins, remembered identities and the plugin's caches are left out:
+//! a pinned folder already had a `pj-` id.
 
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};

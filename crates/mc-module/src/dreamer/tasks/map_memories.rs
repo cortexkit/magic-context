@@ -2,10 +2,9 @@
 //! project memory, so that when a commit changes a file, verify knows which
 //! memories to check again.
 //!
-//! Ported from the 0.49.x Rust module kept for reference in `crates_old/`
-//! (`mc-module/src/dream_tasks/classify.rs`, `dream_dispatch/classify_host.rs`
-//! and `mc-store/src/dream_memory.rs`), with the identifier search the 0.49
-//! plugin added (`seedIdentifierCandidates` in `map-memories-prompt.ts`).
+//! Uses the identifier search (`seedIdentifierCandidates` in
+//! `packages/plugin/src/features/magic-context/dreamer/map-memories-prompt.ts`)
+//! that the 0.49 plugin added.
 //!
 //! A run sends live memories that still need mapping, one memory per message.
 //! It puts untried or edited memories first and waits seven days before

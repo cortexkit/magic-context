@@ -35,7 +35,8 @@ DATA_FOLDERS = {"fixtures", "__fixtures__", "testdata"}
 # ending in "/" covers every file under that folder.
 GENERATED: dict[str, str] = {
     "crates/mc-module/src/content_language.rs": (
-        "Written by gen-content-language-directive.ts (crates_old/mc-module/gen/)."
+        "Written by gen-content-language-directive.ts in the 0.49 module "
+        "(crates/mc-module/gen/gen-content-language-directive.ts at tag v0.49.163)."
     ),
     "packages/cli/src/lib/issue-log-templates.generated.ts": (
         "Written by packages/cli/scripts/generate-issue-log-templates.ts."

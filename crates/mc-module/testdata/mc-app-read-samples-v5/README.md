@@ -22,9 +22,9 @@ tool-definition parts carry the runner's counts when it sends them; and
 setting (`model_tokens`, `model_percentage`, `user_percentage`,
 `project_percentage` or `default`). No other field changed.
 
-This set replaces `crates_old/mc-module/testdata/app-read-samples/`
-(`mc-app-read-samples-v3`) for these six methods only; the role version and
-field spellings are unchanged.
+This set replaces `mc-app-read-samples-v3`
+(`crates/mc-module/testdata/app-read-samples/` at tag `mc-app-read-samples-v3`)
+for these six methods only; the role version and field spellings are unchanged.
 Changes from that collection:
 
 - `session_data.read` supports only `meta` and `token_breakdown`. Both now

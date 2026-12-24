@@ -1,7 +1,6 @@
 //! The `<verify>` manifest a verify batch's reply ends with: one verdict per
-//! memory, read the way the 0.49.x Rust module kept in `crates_old/` read it
-//! (`mc-module/src/dream_tasks/verify.rs`), plus the `missing` attribute an
-//! archive may carry and the `cites` and `derive` a confirmation carries.
+//! memory, plus the `missing` attribute an archive may carry and the `cites`
+//! and `derive` a confirmation carries.
 //! Their content is checked when the verdict is written, not here: a
 //! confirmation without usable cites counts as a skip, never refuses the
 //! reply.

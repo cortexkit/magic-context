@@ -38,10 +38,8 @@
 //! ([`super::curate_workspace`]): a [`Scope`] names whose memories a batch
 //! reads and changes, and everything else is shared.
 //!
-//! Ported from the 0.49.x Rust module kept for reference in `crates_old/`
-//! (`mc-module/src/dream_tasks/curate.rs` and the merge in
-//! `mc-module/src/memory_actions.rs`), where curate changed memories through
-//! the memory tool instead of one checked list.
+//! The 0.49 curate changed memories through the memory tool instead of one
+//! checked list.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
