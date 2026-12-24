@@ -1,4 +1,5 @@
 import { expect, spyOn, test } from "bun:test";
+import * as crypto from "node:crypto";
 import * as logger from "../../shared/logger";
 import { generateReplayAnchor, V2GenerateReplay } from "./generate";
 import type { SessionContext } from "./types";
@@ -11,6 +12,23 @@ const draft = (): SessionContext => ({
     messages: [{ id: "u", role: "user", content: [{ type: "text", text: "question" }] }],
     tools: {},
     options: {},
+});
+
+test("the main turn records its replay anchor without hashing it", async () => {
+    const hash = spyOn(crypto, "createHash");
+    try {
+        const replay = new V2GenerateReplay();
+        const served = draft();
+        replay.capture(served, generateReplayAnchor(served.messages));
+        expect(hash).not.toHaveBeenCalled();
+
+        const side = draft();
+        side.messages.push({ role: "user", content: [{ type: "text", text: "btw" }] });
+        expect(await replay.apply(side)).toBe(true);
+        expect(hash).toHaveBeenCalledWith("sha256");
+    } finally {
+        hash.mockRestore();
+    }
 });
 
 test("generate reuses exact served bytes and pristine live tail without changing replay state", () => {
