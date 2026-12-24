@@ -16,7 +16,7 @@ use std::sync::Mutex;
 
 fn sample(name: &str) -> Value {
     let path = format!(
-        "{}/testdata/account-wait-0.8.41/{name}",
+        "{}/testdata/account-wait-1201/{name}",
         env!("CARGO_MANIFEST_DIR")
     );
     serde_json::from_str(&std::fs::read_to_string(&path).expect(&path)).expect(&path)
@@ -48,7 +48,7 @@ pub(crate) fn refused_run(name: &str) -> RunResult {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Answer {
     /// Refuses the send itself: an account wait of 120 s (sample 1 of
-    /// `testdata/account-wait-0.8.41/`).
+    /// `testdata/account-wait-1201/`).
     RefuseSend,
     LongAccountLimit,
     Completed,

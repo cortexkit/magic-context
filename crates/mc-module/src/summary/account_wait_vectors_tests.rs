@@ -1,5 +1,5 @@
 //! The account-selection refusals Broca's serve path answers with under
-//! llm-runner 0.8.41 (`testdata/account-wait-0.8.41/`), read the way ck-mc
+//! llm-runner 0.8.41 (`testdata/account-wait-1201/`), read the way ck-mc
 //! reads a refused send and a run that ended `error`.
 
 use super::*;
@@ -9,7 +9,7 @@ const NOW: i64 = 1_800_000_000_000;
 
 fn body(name: &str) -> Value {
     let path = format!(
-        "{}/testdata/account-wait-0.8.41/{name}",
+        "{}/testdata/account-wait-1201/{name}",
         env!("CARGO_MANIFEST_DIR")
     );
     serde_json::from_str(&std::fs::read_to_string(&path).expect(&path)).expect(&path)
