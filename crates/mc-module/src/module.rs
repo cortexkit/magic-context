@@ -1660,11 +1660,18 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         project_id: Option<&str>,
         arguments: &Value,
     ) -> Result<Vec<u8>, crate::catalog::CatalogError> {
-        let config = self
-            .inner
-            .config
-            .catalog_for_project(project_root, project_id);
+        let config = self.catalog_config_for_project(project_root, project_id);
         crate::catalog::catalog_answer_bytes(arguments, &config)
+    }
+
+    pub(crate) fn catalog_config_for_project(
+        &self,
+        project_root: Option<&str>,
+        project_id: Option<&str>,
+    ) -> crate::catalog::CatalogConfig {
+        self.inner
+            .config
+            .catalog_for_project(project_root, project_id)
     }
 
     /// The preset and compacting state a tool call on the chat's own route is

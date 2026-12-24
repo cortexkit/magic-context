@@ -28,6 +28,7 @@ use std::sync::OnceLock;
 
 use cortexkit_persona::{FactsShape, GuidanceSet, RenderLimits};
 use cortexkit_role_compaction::wire::Refusal;
+use cortexkit_role_tool_provider::call::ToolMajorPin;
 use cortexkit_role_tool_provider::catalog::{
     self, CapabilityGuide, CatalogRequest, SystemTextItem,
 };
@@ -971,6 +972,40 @@ const HONOURED_EARLIER: &[(&str, &str)] = &[
     ),
 ];
 
+// Accept the first versioned catalog's pins before publishing that catalog,
+// so sessions can still call their frozen tools after a rollback.
+pub(crate) const INITIAL_TOOL_MAJOR: u64 = 1;
+
+pub(crate) fn current_major_pin(
+    tool: &ToolDefinition,
+    config: &CatalogConfig,
+) -> Result<String, CatalogError> {
+    // Surface and preset change wording only. The structural variant comes
+    // from the route's project configuration, not from the rejected pin.
+    let schema = schema_variant(tool, config.surface_default, config.smart_notes_enabled)?;
+    let digest = catalog::schema_digest(&schema)
+        .map_err(|error| CatalogError::Internal(error.to_string()))?;
+    ToolMajorPin::new(&tool.name, digest, INITIAL_TOOL_MAJOR)
+        .encode()
+        .map_err(|error| CatalogError::Internal(error.to_string()))
+}
+
+pub(crate) fn unknown_major_argument(tool: &ToolDefinition, arguments: &Value) -> Option<String> {
+    // The full structure includes even the smart-note fields. The variants
+    // and earlier schemas only narrow it, and null extras carry no intent.
+    let properties = tool.structure["properties"].as_object()?;
+    let (unknown, _) = arguments
+        .as_object()?
+        .iter()
+        .find(|(name, value)| !value.is_null() && !properties.contains_key(*name))?;
+    let allowed = properties.keys().map(String::as_str).collect::<Vec<_>>();
+    Some(format!(
+        "{} does not take {unknown:?}; its arguments are {}.",
+        tool.name,
+        allowed.join(", ")
+    ))
+}
+
 /// The schema digests this build renders for `tool`: on either surface, and
 /// for `ctx_note` with or without the smart-note fields.
 fn current_digests(tool: &ToolDefinition) -> Vec<String> {
@@ -997,15 +1032,18 @@ fn current_digests(tool: &ToolDefinition) -> Vec<String> {
     current
 }
 
-/// Every pin this build honours, one line each: `<tool> <semantics>
+/// Every legacy pin this build honours, one line each: `<tool> <semantics>
 /// <digest> current` for a schema it renders, `... earlier` for one in
-/// [`HONOURED_EARLIER`]. The placement script compares the deployed build's
+/// [`HONOURED_EARLIER`]. `<tool> major <major> accepted` records `tp2`
+/// admission without claiming the catalog advertises it. The placement
+/// script compares the deployed build's
 /// `current` lines with the staged build's lines: a running session keeps
 /// the schemas it started with, so a pin the staged build no longer honours
 /// would refuse that session's calls until its host restarts it.
 pub fn pin_report() -> Vec<String> {
     let mut lines = Vec::new();
     for tool in &definition().tools {
+        lines.push(format!("{} major {INITIAL_TOOL_MAJOR} accepted", tool.name));
         for digest in current_digests(tool) {
             lines.push(format!("{} {} {digest} current", tool.name, tool.semantics));
         }
@@ -1190,11 +1228,17 @@ mod pin_tests {
         for line in &report {
             let fields: Vec<&str> = line.split(' ').collect();
             assert_eq!(fields.len(), 4, "{line}");
+            if fields[1] == "major" {
+                assert!(definition().tool(fields[0]).is_some(), "{line}");
+                assert_eq!(&fields[2..], &["1", "accepted"], "{line}");
+                continue;
+            }
             assert!(matches!(fields[3], "current" | "earlier"), "{line}");
             let pin = SchemaPin::new(fields[0], fields[2].to_owned(), fields[1].parse().unwrap());
             assert!(check_pin(&pin).is_ok(), "{line}");
         }
         for tool in &definition().tools {
+            assert!(report.contains(&format!("{} major 1 accepted", tool.name)));
             for digest in current_digests(tool) {
                 assert!(report.contains(&format!(
                     "{} {} {digest} current",
@@ -1256,6 +1300,18 @@ pub(crate) fn serves_codemode(name: &str) -> bool {
     )
 }
 
+fn schema_variant(
+    tool: &ToolDefinition,
+    surface: Surface,
+    smart_notes: bool,
+) -> Result<Value, CatalogError> {
+    let mut schema = input_schema(tool, surface)?;
+    if tool.name == "ctx_note" && !smart_notes {
+        disable_smart_note_schema(&mut schema);
+    }
+    Ok(schema)
+}
+
 fn catalog_tool(
     tool: &ToolDefinition,
     surface: Surface,
@@ -1263,10 +1319,7 @@ fn catalog_tool(
     config: &CatalogConfig,
     preset: Preset,
 ) -> Result<Value, CatalogError> {
-    let mut schema = input_schema(tool, surface)?;
-    if tool.name == "ctx_note" && !config.smart_notes_enabled {
-        disable_smart_note_schema(&mut schema);
-    }
+    let mut schema = schema_variant(tool, surface, config.smart_notes_enabled)?;
     let schema_digest = catalog::schema_digest(&schema)
         .map_err(|error| CatalogError::Internal(error.to_string()))?;
     if tool.name == "ctx_reduce" && schema_digest != FROZEN_CTX_REDUCE_SCHEMA_DIGEST {

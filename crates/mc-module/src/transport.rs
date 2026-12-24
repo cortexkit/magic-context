@@ -53,6 +53,8 @@ mod catalog;
 mod codemode;
 #[path = "transport_project_removal.rs"]
 mod project_removal;
+#[path = "transport_session_tool.rs"]
+mod session_tool;
 
 /// A `harness_move.list_page` reply as it travels on the chat's
 /// `compaction-runner` route: the page itself, bare. The compaction
@@ -3775,64 +3777,6 @@ impl Handler {
         self.session_tool(route, call, body, arrived).await
     }
 
-    async fn session_tool(
-        &self,
-        route: &Route,
-        call: ToolCallRequest,
-        body: &[u8],
-        arrived: Instant,
-    ) -> Result<Vec<u8>, Refusal> {
-        // A tool call acts on the session its route is bound to; a route
-        // bound to no session answers the catalog only.
-        if route.session.harness == MODULE_LEVEL_HARNESS {
-            return Err(Refusal::new(
-                codes::ROUTE_UNBOUND,
-                format!("`{}` needs a route bound to the session", call.name),
-                None,
-            ));
-        }
-        if !call.name.starts_with("ctx_") {
-            let error = cortexkit_role_tool_provider::errors::unknown_tool(&call.name);
-            return Err(Refusal::new(&error.code, error.message, None));
-        }
-        // A malformed call key or pin, or a pin naming another tool, is
-        // refused before anything runs; a pin ck-mc can no longer honour is
-        // refused by name, and the runner records it as the call's result.
-        let pin = cortexkit_role_tool_provider::call::check_call(&call)
-            .map_err(|error| Refusal::new(&error.code, error.message, error.detail))?;
-        if let Some(pin) = pin {
-            if let Err(refused) = crate::catalog::check_pin(&pin) {
-                return Err(Refusal::new(
-                    refused.code,
-                    format!("{} can no longer honour this call's schema pin", pin.tool),
-                    Some(refused.detail),
-                ));
-            }
-        }
-        // A quick question a runner forks off the head carries the role's
-        // `fork_id`. Only a tool the catalog marks read-only runs on a fork,
-        // and it then changes nothing the person, the head or another session
-        // can observe; a malformed marker, or a marker on any other tool, is
-        // refused before anything runs. No ck-mc tool ever asks the person,
-        // so no fork call is refused for needing approval.
-        let fork = fork_call(body, &call.name)?;
-        let (text, is_error) = match self
-            .module
-            .tool_at(route, &call.name, call.arguments, fork, arrived)
-            .await
-        {
-            Ok(output) => (output, false),
-            Err(ModuleError::Tool(output)) => (output, true),
-            Err(other) => return Err(refusal(other)),
-        };
-        let mut result =
-            ToolResult::new(vec![ContentPart::text(crate::tool_output::bounded(text))]);
-        if is_error {
-            result.is_error = Some(true);
-        }
-        Ok(serde_json::to_vec(&result).expect("answers serialize"))
-    }
-
     /// A hook op (`step-transform-provider/v2`). A hook concerns the session
     /// its route is bound to; a route bound to no session answers discovery
     /// only.
@@ -5298,6 +5242,10 @@ mod config_tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 }
+
+#[cfg(test)]
+#[path = "transport_tool_pin_tests.rs"]
+mod tool_pin_tests;
 
 #[cfg(test)]
 mod agent_surface_tests {
