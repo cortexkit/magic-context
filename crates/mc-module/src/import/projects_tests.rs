@@ -517,9 +517,19 @@ async fn after_import_project_only_what_it_did_not_copy_is_left() {
     );
 }
 
+/// The full path of a folder that isn't on this computer, though its drive is.
+fn gone_folder(name: &str) -> String {
+    if cfg!(windows) {
+        format!(r"C:\gone\{name}")
+    } else {
+        format!("/gone/{name}")
+    }
+}
+
 #[tokio::test]
 async fn opencode_1_chats_are_found_in_a_database_the_listing_cannot_read() {
     let (mut fixture, store) = Fixture::with_store();
+    let gone = gone_folder("maple");
     let folder = fixture.folder("maple");
     let key = path_key(&folder);
     memories(&store, &key, 4);
@@ -532,7 +542,7 @@ async fn opencode_1_chats_are_found_in_a_database_the_listing_cannot_read() {
     )
     .unwrap();
     for (id, parent, directory, used) in [
-        ("main", None, "/gone/maple", 40),
+        ("main", None, gone.as_str(), 40),
         ("subagent", Some("main"), folder.as_str(), 30),
     ] {
         host.execute(
@@ -553,8 +563,8 @@ async fn opencode_1_chats_are_found_in_a_database_the_listing_cannot_read() {
         [OldProject {
             id: key,
             folder: folder.clone(),
-            folders: vec!["/gone/maple".into(), folder],
-            missing_folders: vec!["/gone/maple".into()],
+            folders: vec![gone.clone(), folder],
+            missing_folders: vec![gone],
             unreachable_folders: Vec::new(),
             memories: 4,
             notes: 0,
@@ -899,7 +909,7 @@ async fn at_most_fifty_folders_are_named_and_the_offered_one_is_among_them() {
     let key = git_key(&repo);
     memories(&store, &key, 1);
     let mut chats = vec![];
-    let gone: Vec<_> = (0..60).map(|n| format!("/gone/{n:02}")).collect();
+    let gone: Vec<_> = (0..60).map(|n| gone_folder(&format!("{n:02}"))).collect();
     for (n, folder) in gone.iter().enumerate() {
         bind(&store, "pi", folder, &key);
         chats.push(chat(folder, folder, 1_000 - n as i64));
@@ -1565,6 +1575,7 @@ fn tree(entries: &[(&str, Entry)]) -> HashMap<String, Entry> {
         .collect()
 }
 
+#[cfg(unix)]
 #[test]
 fn macos_drive_rules_separate_missing_from_unreachable_and_unknown() {
     use Presence::{Missing, Neither, Unreachable};
@@ -1685,6 +1696,7 @@ fn macos_drive_rules_separate_missing_from_unreachable_and_unknown() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn linux_drive_rules_separate_missing_from_unreachable_mnt_and_unknown() {
     use Presence::{Missing, Neither, Unreachable};
