@@ -15,17 +15,15 @@ pub(super) async fn hand_over<C: RunnerClient + Router + Send + Sync + 'static>(
 ) {
     let key = session.key().clone();
     let gate = inner.journal.gate();
-    if !(session.switch_view_pending() || session.switch_view_due())
-        || gate.check(&key).is_err()
-        || {
-            #[cfg(test)]
-            AFTER_GATE_CHECK
-                .with_borrow_mut(Option::take)
-                .into_iter()
-                .for_each(|hook| hook());
-            gate.switch_runs(&key.harness, &key.session)
-        }
-    {
+    if !(session.switch_view_pending() || session.switch_view_due()) || gate.check(&key).is_err() {
+        return;
+    }
+    #[cfg(test)]
+    if let Some(hook) = AFTER_GATE_CHECK.with_borrow_mut(Option::take) {
+        hook();
+    }
+    // Asked on its own: a switch can take its hold right after the check.
+    if gate.switch_runs(&key.harness, &key.session) {
         return;
     }
     // A chat restored from its saved state had no Setup in this process, and
@@ -47,6 +45,7 @@ type AfterGateCheck = Box<dyn FnOnce()>;
 
 #[cfg(test)]
 thread_local! {
+    /// Runs once, between the two questions `hand_over` asks the gate.
     static AFTER_GATE_CHECK: std::cell::RefCell<Option<AfterGateCheck>> = const { std::cell::RefCell::new(None) };
 }
 
