@@ -1,0 +1,116 @@
+{
+  "entries": [
+    {
+      "digest": "d06402bc4e6b88219a1829676563f57fe4a8353877f1abfcb8228920ea554958",
+      "mid": "msg_2aa0f65b8001skjIm0XFZkkmK0",
+      "ordinal": 1,
+      "parts": [
+        {
+          "digest": "fa08ba367ef9635dadbb6aad6944b707a64a4e6548c63f0c70d28f3f0be1c621",
+          "id": "text",
+          "kind": "text",
+          "tag": 1,
+          "text": "Get ready.",
+          "tokens": {
+            "count": 6
+          }
+        }
+      ],
+      "role": "user",
+      "written_at": 1798149465626
+    },
+    {
+      "digest": "b86c90c9d9e52d5255092516a5684b2dc68c80926328d637a6bba4845b69bb27",
+      "mid": "msg_2aa0f6635001mr7DD4ZhZoBWe9",
+      "ordinal": 2,
+      "parts": [
+        {
+          "digest": "357b7874619cd3b6913d5effdbe1ad4d1100d02edd4844d33bc027a6c69f449b",
+          "id": "0",
+          "kind": "text",
+          "tag": 2,
+          "text": "PROBE_DONE",
+          "tokens": {
+            "count": 6
+          }
+        }
+      ],
+      "role": "assistant",
+      "usage": {
+        "output_tokens": 1,
+        "prompt_tokens": 1
+      },
+      "written_at": 1798149465855
+    },
+    {
+      "digest": "6c38b7650f366498b1b757b2d90a6fbc3dcf567fcb6e4ba9c3bfa9b5eab76483",
+      "mid": "msg_2aa0f67f6001MJQmJVkBT2r49t",
+      "ordinal": 3,
+      "parts": [
+        {
+          "digest": "7475bb84d8cb7effa3c617ea314506a3230b6941624762688dcba48e6e7a0f34",
+          "id": "text",
+          "kind": "text",
+          "tag": 3,
+          "text": "STOP_HALF_WAY",
+          "tokens": {
+            "count": 7
+          }
+        }
+      ],
+      "role": "user",
+      "written_at": 1798149466154
+    },
+    {
+      "digest": "f89f5f95a1e58bf8d3ac2e42c22d46a921d1eeb552a1ebf09c54717f56395888",
+      "mid": "msg_2aa0f6abc001mBOd1o5vEMJ1ke",
+      "ordinal": 4,
+      "parts": [
+        {
+          "digest": "801cd77a08519e7fb74734e3d7017840c098a4821e57368173abd2034cf608f5",
+          "id": "text",
+          "kind": "text",
+          "tag": 4,
+          "text": "Say it another way.",
+          "tokens": {
+            "count": 8
+          }
+        }
+      ],
+      "role": "user",
+      "written_at": 1798149466856
+    },
+    {
+      "digest": "ed6b891d280656701896882208e1a1099092841814b28abc8a445fd2b0d944c9",
+      "mid": "msg_2aa0f6af7001JEVMr4CXWLOwJK",
+      "ordinal": 5,
+      "parts": [
+        {
+          "digest": "357b7874619cd3b6913d5effdbe1ad4d1100d02edd4844d33bc027a6c69f449b",
+          "id": "0",
+          "kind": "text",
+          "tag": 5,
+          "text": "PROBE_DONE",
+          "tokens": {
+            "count": 6
+          }
+        }
+      ],
+      "role": "assistant",
+      "usage": {
+        "output_tokens": 1,
+        "prompt_tokens": 1
+      },
+      "written_at": 1798149466958
+    }
+  ],
+  "head": {
+    "newest": {
+      "digest": "ed6b891d280656701896882208e1a1099092841814b28abc8a445fd2b0d944c9",
+      "mid": "msg_2aa0f6af7001JEVMr4CXWLOwJK",
+      "ordinal": 5
+    }
+  },
+  "token_family": "o200k/1",
+  "token_family_exact": false
+}

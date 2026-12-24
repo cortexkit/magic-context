@@ -1,0 +1,144 @@
+{
+  "entries": [
+    {
+      "digest": "0f6c9a0e52727a37b17a49ec6fd24e358e17fe4ed3f80c8d1c798c05fe90a6d3",
+      "mid": "step-0",
+      "ordinal": 1,
+      "parts": [
+        {
+          "digest": "5910fe6ce109519ed202ac0c952aa8fc7e90f25bf31f994074982e6ae3e5add0",
+          "id": "0",
+          "kind": "text",
+          "tag": 1,
+          "text": "Hello.",
+          "tokens": {
+            "count": 5
+          }
+        }
+      ],
+      "role": "user",
+      "written_at": 1798131333352
+    },
+    {
+      "digest": "b0315e3f905e4db9d30b672a9c639f086313f83aa19323e0ea134425148e8637",
+      "mid": "step-1",
+      "ordinal": 2,
+      "parts": [
+        {
+          "digest": "1386a88cd235f8a64695fb413d8fbc4b6507af5faf0635a07f7a060aa84c112d",
+          "id": "0",
+          "kind": "text",
+          "tag": 2,
+          "text": "Stand-in final response.",
+          "tokens": {
+            "count": 9
+          }
+        }
+      ],
+      "role": "assistant",
+      "written_at": 1798131333423
+    },
+    {
+      "digest": "07b7a51182f7a633dc881899362a58a60d903b296ed1ba0b4fa2d811fa4d0cca",
+      "mid": "step-2",
+      "ordinal": 3,
+      "parts": [
+        {
+          "digest": "8546d6bc4bd3b2c488e1d59f6bd978d54e934a3223ecabfae642b9016c98def2",
+          "height": 2,
+          "id": "0",
+          "kind": "file",
+          "mime": "image/png",
+          "size": 73,
+          "transport": "inline",
+          "width": 2
+        }
+      ],
+      "role": "user",
+      "written_at": 1798131334453
+    },
+    {
+      "digest": "e43f4047b9479f757848837e5f6245431ff7a2eae8ed0f9467c50a1a7856b656",
+      "mid": "step-3",
+      "ordinal": 4,
+      "parts": [
+        {
+          "call_id": "72d3925a-9086-4961-819b-af5a5d326e14",
+          "digest": "6da3206d0f987fc4ff2797b050a2724f34675dc6ed097ba6b4252f6437e51a4d",
+          "id": "72d3925a-9086-4961-819b-af5a5d326e14",
+          "input": {
+            "text": "a photo",
+            "toolSummary": "Echo text"
+          },
+          "kind": "tool",
+          "name": "mcp_thalamus_echo",
+          "output": "ECHO_RECOVERED",
+          "output_bytes": 14,
+          "status": "completed",
+          "tag": 3,
+          "tokens": {
+            "input": 20,
+            "output": 8
+          }
+        }
+      ],
+      "role": "assistant",
+      "written_at": 1798131334478
+    },
+    {
+      "digest": "4da7716e04117af964049e583e4fa86ae872c38bfb148feca1d39a2b5180a363",
+      "mid": "step-4",
+      "ordinal": 5,
+      "parts": [],
+      "role": "user",
+      "written_at": 1798131334547
+    },
+    {
+      "digest": "07b7a51182f7a633dc881899362a58a60d903b296ed1ba0b4fa2d811fa4d0cca",
+      "mid": "step-5",
+      "ordinal": 6,
+      "parts": [
+        {
+          "digest": "8546d6bc4bd3b2c488e1d59f6bd978d54e934a3223ecabfae642b9016c98def2",
+          "height": 2,
+          "id": "0",
+          "kind": "file",
+          "mime": "image/png",
+          "size": 73,
+          "transport": "inline",
+          "width": 2
+        }
+      ],
+      "role": "user",
+      "written_at": 1798131334882
+    },
+    {
+      "digest": "0475b6290aba7a38f7ccaf5a21e4ddb50bc59cc3f15ac149b5e8ca9907679b71",
+      "mid": "step-6",
+      "ordinal": 7,
+      "parts": [
+        {
+          "digest": "1386a88cd235f8a64695fb413d8fbc4b6507af5faf0635a07f7a060aa84c112d",
+          "id": "0",
+          "kind": "text",
+          "tag": 4,
+          "text": "Stand-in final response.",
+          "tokens": {
+            "count": 9
+          }
+        }
+      ],
+      "role": "assistant",
+      "written_at": 1798131334921
+    }
+  ],
+  "head": {
+    "newest": {
+      "digest": "0475b6290aba7a38f7ccaf5a21e4ddb50bc59cc3f15ac149b5e8ca9907679b71",
+      "mid": "step-6",
+      "ordinal": 7
+    }
+  },
+  "token_family": "gemini/1",
+  "token_family_exact": true
+}

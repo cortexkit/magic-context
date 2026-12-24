@@ -1,0 +1,78 @@
+{
+  "entries": [
+    {
+      "digest": "51e73e619f14ee3d642cd1e49aa2f4d3369a678939321f0063d6f5a5ac25c626",
+      "mid": "step-0",
+      "ordinal": 1,
+      "parts": [
+        {
+          "digest": "88f5b63279fff831d349ecc61418012558a2a714e2ee59291db2079329efd78b",
+          "id": "0",
+          "kind": "text",
+          "tag": 1,
+          "text": "ANTIGRAVITY_HOLD zero",
+          "tokens": {
+            "count": 10
+          }
+        }
+      ],
+      "role": "user",
+      "written_at": 1798149437954
+    },
+    {
+      "digest": "0fff3c944a382fd727fc9c102a02175b352f9523d324ee7bf68cf3ae8197e5a6",
+      "mid": "step-2",
+      "ordinal": 2,
+      "parts": [
+        {
+          "digest": "ef25bed161efe0900d1bdefb2ce26c58c36d6dbcf4dba48dce81c5c562d0756f",
+          "id": "0",
+          "kind": "text",
+          "tag": 2,
+          "text": "ANTIGRAVITY_another way 0",
+          "tokens": {
+            "count": 12
+          }
+        }
+      ],
+      "role": "user",
+      "written_at": 1798149439514
+    },
+    {
+      "digest": "d3c00b58cfd1a3327af1568dd608e1a261403d68a44ae19c98a94dbb0f1ebe9e",
+      "mid": "step-3",
+      "ordinal": 3,
+      "parts": [],
+      "role": "system",
+      "written_at": 1798149439539
+    },
+    {
+      "digest": "33f4be768cfc5ab506a61664db372ecf65e7fe48377ba80421e06cdf24d230cf",
+      "mid": "step-4",
+      "ordinal": 4,
+      "parts": [
+        {
+          "digest": "1386a88cd235f8a64695fb413d8fbc4b6507af5faf0635a07f7a060aa84c112d",
+          "id": "0",
+          "kind": "text",
+          "tag": 3,
+          "text": "Stand-in final response.",
+          "tokens": {
+            "count": 9
+          }
+        }
+      ],
+      "role": "assistant",
+      "written_at": 1798149439544
+    }
+  ],
+  "head": {
+    "newest": {
+      "digest": "33f4be768cfc5ab506a61664db372ecf65e7fe48377ba80421e06cdf24d230cf",
+      "mid": "step-4",
+      "ordinal": 4
+    }
+  },
+  "token_family": "gemini/1",
+  "token_family_exact": true
+}

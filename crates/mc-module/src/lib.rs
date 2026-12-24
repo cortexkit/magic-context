@@ -204,6 +204,8 @@ mod pre_tool_hook_tests;
 pub mod private_permissions;
 #[cfg(test)]
 mod sealed_pairs_tests;
+#[cfg(test)]
+mod stopped_reply_tests;
 pub mod storage_name;
 pub mod storage_paths;
 #[cfg(test)]

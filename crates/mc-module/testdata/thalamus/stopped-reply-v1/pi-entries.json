@@ -1,0 +1,132 @@
+{
+  "entries": [
+    {
+      "digest": "d3c00b58cfd1a3327af1568dd608e1a261403d68a44ae19c98a94dbb0f1ebe9e",
+      "mid": "b9ae0546",
+      "ordinal": 1,
+      "parts": [],
+      "role": "system",
+      "written_at": 1798149444494
+    },
+    {
+      "digest": "0abb5be35cdc7ae525e9b5782ff86ca99330cc7877f973c22465f747b83f8d22",
+      "mid": "8e260285",
+      "ordinal": 2,
+      "parts": [
+        {
+          "digest": "087f3fbfb33380358b9b2d2512990789559e5cd9ac035b36d4698d2a6b2adf02",
+          "id": "0",
+          "kind": "text",
+          "tag": 1,
+          "text": "FIRST_CONTACT",
+          "tokens": {
+            "count": 5
+          }
+        }
+      ],
+      "role": "user",
+      "written_at": 1798149444494
+    },
+    {
+      "digest": "b86c90c9d9e52d5255092516a5684b2dc68c80926328d637a6bba4845b69bb27",
+      "mid": "1ed911e8",
+      "ordinal": 3,
+      "parts": [
+        {
+          "digest": "357b7874619cd3b6913d5effdbe1ad4d1100d02edd4844d33bc027a6c69f449b",
+          "id": "0",
+          "kind": "text",
+          "tag": 2,
+          "text": "PROBE_DONE",
+          "tokens": {
+            "count": 6
+          }
+        }
+      ],
+      "role": "assistant",
+      "usage": {
+        "output_tokens": 2,
+        "prompt_tokens": 11
+      },
+      "written_at": 1798149444557
+    },
+    {
+      "digest": "d3c00b58cfd1a3327af1568dd608e1a261403d68a44ae19c98a94dbb0f1ebe9e",
+      "mid": "7198e5bc",
+      "ordinal": 4,
+      "parts": [],
+      "role": "system",
+      "written_at": 1798149448909
+    },
+    {
+      "digest": "3ddd80b494163955286f17a5a32c3220957ffdbfa8154f59c02cdfdaf01ee9ef",
+      "mid": "f4331f26",
+      "ordinal": 5,
+      "parts": [
+        {
+          "digest": "f99d089a3a4721aa20e2ba09237f9828457e4791563df6910ce9810febfde55b",
+          "id": "0",
+          "kind": "text",
+          "tag": 3,
+          "text": "STOP_HALF_WAY first",
+          "tokens": {
+            "count": 8
+          }
+        }
+      ],
+      "role": "user",
+      "written_at": 1798149448910
+    },
+    {
+      "digest": "5de7403a5316bc4608944dfb12e07e95c32251002d3e796831d6c0468799a805",
+      "mid": "722b40e8",
+      "ordinal": 6,
+      "parts": [
+        {
+          "digest": "388af8cce6c9749afc818959c696d5250a46a9e3097606901a15cae29e775f4c",
+          "id": "0",
+          "kind": "text",
+          "tag": 4,
+          "text": "Another way 0.",
+          "tokens": {
+            "count": 8
+          }
+        }
+      ],
+      "role": "user",
+      "written_at": 1798149449369
+    },
+    {
+      "digest": "ed6b891d280656701896882208e1a1099092841814b28abc8a445fd2b0d944c9",
+      "mid": "6d70771a",
+      "ordinal": 7,
+      "parts": [
+        {
+          "digest": "357b7874619cd3b6913d5effdbe1ad4d1100d02edd4844d33bc027a6c69f449b",
+          "id": "0",
+          "kind": "text",
+          "tag": 5,
+          "text": "PROBE_DONE",
+          "tokens": {
+            "count": 6
+          }
+        }
+      ],
+      "role": "assistant",
+      "usage": {
+        "output_tokens": 2,
+        "prompt_tokens": 11
+      },
+      "written_at": 1798149449449
+    }
+  ],
+  "head": {
+    "newest": {
+      "digest": "ed6b891d280656701896882208e1a1099092841814b28abc8a445fd2b0d944c9",
+      "mid": "6d70771a",
+      "ordinal": 7
+    }
+  },
+  "token_family": "o200k/1",
+  "token_family_exact": false
+}

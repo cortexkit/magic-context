@@ -757,6 +757,26 @@ fn pictures_of_an_antigravity_chat_are_counted_and_named_as_recorded() {
     );
 }
 
+/// Two pictures sent without a word, on Antigravity: each is the only part of
+/// its message. Against a limit of one, the older goes and its message stays.
+#[test]
+fn a_picture_without_words_goes_and_leaves_its_message() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("testdata/thalamus/antigravity-photo-alone-v1/session-entries.reply.json");
+    // The recorded pictures are so small that they never count.
+    let recorded = std::fs::read_to_string(path)
+        .unwrap()
+        .replace(r#""size": 73"#, r#""size": 7300"#);
+    let entries = crate::transport::decode_session_entries("sample", recorded.as_bytes())
+        .unwrap()
+        .entries;
+    let limit = MediaLimits::new().with_count(MediaCount::new(1, None));
+    let (mut session, _, settings) = session_with(Some(limit), entries.clone());
+    fill_outputs(&mut session, &entries);
+    let view = reclaim_one_item(&mut session, &settings);
+    assert_eq!(stripped(&view), [("step-2", "[image stripped]")]);
+}
+
 /// Screenshots a tool returned, each larger than the limit's long edge, with
 /// a reply after the last one.
 fn screenshots(count: u64) -> Vec<Entry> {
