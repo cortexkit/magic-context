@@ -69,10 +69,13 @@ fn a_sealed_copy_reads_the_same_in_summaries_and_search() {
         );
         let counter = crate::count::Counter::for_model(None);
         for lines in [Lines::Merged, Lines::PerMessage] {
+            // A call that never got its result is stored as a failed one when
+            // its message is sealed, so its line changes with it.
             let text = |entries: &[Entry]| {
                 build_with(entries, 100_000, lines, counter)
                     .unwrap_or_else(|| panic!("{harness}: no text"))
                     .input
+                    .replace(" (no result)", " (failed)")
             };
             assert_eq!(text(&held), text(&sealed), "{harness}");
         }

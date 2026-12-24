@@ -1110,13 +1110,15 @@ fn render_user<'a>(
     (!parts.is_empty()).then_some(('U', parts))
 }
 
-/// The line of one call. The reader sees no tool output, so a call that failed
-/// or was never run says so; without that it reads as work that was done.
+/// The line of one call. The reader sees no tool output, so a call that failed,
+/// was never run or never got its result says so; without that it reads as work
+/// that was done.
 fn call_line(tool: &ToolPart) -> String {
     let line = tool_summary(&tool.name, &tool.input.parse());
     match tool.status {
         ToolStatus::Error => format!("{line} (failed)"),
         ToolStatus::Denied => format!("{line} (refused)"),
+        ToolStatus::Running => format!("{line} (no result)"),
         _ => line,
     }
 }
@@ -1387,7 +1389,7 @@ mod tests {
         let assistant = entry(1, Role::Assistant, false, calls.into());
         assert_eq!(
             render_entry(&assistant, false).unwrap().1,
-            ["TC: bash(done) / TC: bash(broken) (failed) / TC: bash(denied) (refused) / TC: bash(open)"]
+            ["TC: bash(done) / TC: bash(broken) (failed) / TC: bash(denied) (refused) / TC: bash(open) (no result)"]
         );
     }
 

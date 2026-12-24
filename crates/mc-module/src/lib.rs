@@ -199,9 +199,9 @@ pub const MODULE_DISPLAY_NAME: &str = "Context and Memory Manager";
 pub mod engram_catalog;
 #[cfg(test)]
 mod log_manifest_tests;
-pub mod private_permissions;
 #[cfg(test)]
 mod pre_tool_hook_tests;
+pub mod private_permissions;
 #[cfg(test)]
 mod sealed_pairs_tests;
 pub mod storage_name;
