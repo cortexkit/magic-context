@@ -20,6 +20,7 @@ import {
     mergeInstructionsLeftOut,
     raisesInstructionsLeftOut,
     recordInstructionsLeftOut,
+    retiredByStoredSequence,
     retiredLiveInstructionIDs,
 } from "./instruction-supersession";
 import type { NativeFoldCache, NativeRowRecord } from "./memory-cache";
@@ -557,6 +558,12 @@ export class NativeFoldReplay {
         reader: V2StoreReader,
         boundaryID: string | null,
         summary: string,
+        /**
+         * Whether the fold serves another history head, which makes the next
+         * request a rebuild. Only then may it leave out a row the last request
+         * carried; otherwise the next pass that may rebuild retires those rows.
+         */
+        headChanged = true,
     ): Promise<ReplayStateV3> {
         const running = reader.latestRunningCompaction(sessionID);
         if (!running || this.options.protocol !== 3)
@@ -576,6 +583,8 @@ export class NativeFoldReplay {
         const retiredInstructionIDs: string[] = [];
         const superseded = supersededInstructionIDs(instructions);
         const liveRetired = retiredLiveInstructionIDs(this.storage.db, sessionID);
+        const alreadyLeftOut = instructionRetirement(previous);
+        const keptOut = retiredByStoredSequence(this.storage.db, sessionID);
         for (const instruction of [...instructions].reverse()) {
             const text = instruction.data.text ?? "";
             // Beyond summary coverage, retire only a same-identity replacement
@@ -583,8 +592,10 @@ export class NativeFoldReplay {
             if (
                 instruction.seq > floor.after &&
                 (liveRetired.has(instruction.id) ||
-                    superseded.has(instruction.id) ||
-                    (text.length > 0 && summary.includes(text)))
+                    (alreadyLeftOut(instruction) && !keptOut(instruction)) ||
+                    (headChanged &&
+                        (superseded.has(instruction.id) ||
+                            (text.length > 0 && summary.includes(text)))))
             )
                 retiredInstructionIDs.push(instruction.id);
         }

@@ -607,7 +607,7 @@ function writeCachedM0(db: Database, sessionId: string, payload: PersistCachedM0
  * host admits the compaction). Writes only while every column still holds
  * `expected`, so a head changed meanwhile is not overwritten; returns whether
  * it wrote. A changed head raises the saved-change counter in the same
- * transaction, like every other head write.
+ * transaction, like every other head write; `alsoCommit` then saves with it.
  */
 export function commitStagedHeadColumns(
     db: Database,
@@ -615,6 +615,7 @@ export function commitStagedHeadColumns(
     columns: readonly string[],
     staged: Readonly<Record<string, unknown>>,
     expected: Readonly<Record<string, unknown>>,
+    alsoCommit?: () => void,
 ): boolean {
     return db
         .transaction(() => {
@@ -630,6 +631,7 @@ export function commitStagedHeadColumns(
                 );
             if (result.changes !== 1) return false;
             raiseForHeadWrite(db, sessionId, before);
+            alsoCommit?.();
             return true;
         })
         .immediate();

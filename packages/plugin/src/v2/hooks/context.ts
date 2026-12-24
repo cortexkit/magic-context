@@ -69,6 +69,7 @@ import {
     withdrawSessionCleanup,
 } from "../../features/magic-context/storage-meta-session";
 import { clearCachedM0 } from "../../features/magic-context/storage-meta-shared";
+import { owedHostCheckpointHead } from "../../features/magic-context/storage-unserved-rewrite";
 import { rebaseSessionCoordinatesAsync } from "../../features/magic-context/store-generation-rebase";
 import { createTagger } from "../../features/magic-context/tagger";
 import {
@@ -2163,6 +2164,8 @@ async function setupContext(
     const agents = new Map<string, string>();
     const sessionDirectories = new Map<string, string>();
     const historyRefreshSessions = new Set<string>();
+    // Sessions this process has looked up in resumeHostCheckpointRide.
+    const hostCheckpointRidesResumed = new Set<string>();
     registerSystemDateRefresh(historyRefreshSessions);
     const pendingMaterializationSessions = new Set<string>();
     const lastHeuristicsTurnId = new Map<string, string>();
@@ -3006,6 +3009,7 @@ async function setupContext(
                                 lastHeuristicsTurnId.delete(sessionID);
                                 restoredRows.forget(sessionID);
                                 generateReplay.forget(sessionID);
+                                hostCheckpointRidesResumed.delete(sessionID);
                                 dropSlot(sessionID, "session_deleted");
                                 systemPromptRefreshSessions.delete(sessionID);
                                 systemPrompt?.clearSession(sessionID);
@@ -3209,6 +3213,31 @@ async function setupContext(
             sessionLog(sessionID, "v2 cut-off answers: covered rows not forgotten:", error);
         }
     };
+    /**
+     * A manual /compact replaced the history head and the process ended before
+     * a request carried it: ask again for the rebuild the compaction hook asked
+     * for, so queued work rides the prefix that is already lost.
+     */
+    const resumeHostCheckpointRide = (sessionID: string) => {
+        if (hostCheckpointRidesResumed.has(sessionID)) return;
+        hostCheckpointRidesResumed.add(sessionID);
+        if (
+            hasPendingMaterializationOrigin(
+                pendingMaterializationSessions,
+                sessionID,
+                "host_compaction",
+            )
+        )
+            return;
+        const owed = owedHostCheckpointHead(storage.require(), sessionID);
+        if (!owed) return;
+        historyRefreshSessions.add(sessionID);
+        noteHostCheckpointCommit(sessionID, {
+            changed: true,
+            previousCoverage: owed.previousCoverage,
+        });
+        requestPendingMaterialization(pendingMaterializationSessions, sessionID, "host_compaction");
+    };
     const runCompaction = async (draft: SessionContext, recovery?: RunningLegacyRecovery) => {
         if (nativeFoldReplay) rememberHostMedia(draft.messages);
         let openedReader: V2StoreReader | undefined;
@@ -3334,6 +3363,7 @@ async function setupContext(
                                                 .get(draft.sessionID) as { id: string | null }
                                         ).id,
                                   summary,
+                                  staged?.headChanged,
                               )
                             : undefined;
                     if (
@@ -4439,6 +4469,7 @@ async function setupContext(
             // A committed revert's lowering that could not be saved is tried
             // again before anything reads the stored value.
             retryRetiredInstructionLowering(db, draft.sessionID);
+            if (!rustModeModuleClient && !compactionOff) resumeHostCheckpointRide(draft.sessionID);
             const reader = openStoreReader();
             let checkpoint: SessionContext["messages"][number] | undefined;
             let submitted: string | undefined;
@@ -5829,6 +5860,7 @@ async function setupContext(
 
 import {
     clearPendingMaterialization,
+    hasPendingMaterializationOrigin,
     requestPendingMaterialization,
 } from "../../hooks/magic-context/pending-materialization";
 import {

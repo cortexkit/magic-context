@@ -311,6 +311,8 @@ test("manual fold retires a combined row after its boundary using the same per-s
         f.instruction(guidance("MANUAL_GUIDANCE"), mcp);
         const held = await f.pass();
         expect(instructionTexts(held)).toContain(combined("MANUAL_OLD"));
+        // Only a fold that serves another history head may retire a served row.
+        f.compartment(8);
         await f.nativeFold(3, 0, "", "manual");
         const replay = await prepare.mock.results.at(-1)!.value;
         expect(replay.retiredInstructionIDs).toContain(oldID);

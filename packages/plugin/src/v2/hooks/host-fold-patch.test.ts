@@ -345,6 +345,9 @@ test("manual compact payload accounting separates notices from the unsummarized 
         instructions: false,
         temporal: false,
         cacheTtl: "never",
+        // The checkpoint puts the current catalog into the system prompt, which
+        // is what lets the next request leave the notices out.
+        instructionEpochs: true,
     });
     try {
         f.compartment(12);
@@ -377,7 +380,7 @@ test("manual compact payload accounting separates notices from the unsummarized 
             .join("\n");
         expect(afterText).not.toContain(initial);
         for (const notice of notices.slice(0, -1)) expect(afterText).not.toContain(notice);
-        expect(afterText).toContain(notices.at(-1)!);
+        expect(after.draft.system.map((part) => part.text).join("\n")).toContain(notices.at(-1)!);
         const reclaimedBytes = Buffer.byteLength(notices.slice(0, -1).join(""));
         expect(Buffer.byteLength(before.bytes) - Buffer.byteLength(after.bytes)).toBeGreaterThan(
             reclaimedBytes * 0.9,

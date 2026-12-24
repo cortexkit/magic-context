@@ -1,5 +1,8 @@
 import { commitStagedHeadColumns } from "../../features/magic-context/storage-meta-shared";
-import { stagingHeadWrite } from "../../features/magic-context/storage-unserved-rewrite";
+import {
+    recordHostCheckpointHead,
+    stagingHeadWrite,
+} from "../../features/magic-context/storage-unserved-rewrite";
 import {
     type HostCheckpointCommit,
     type ServedHead,
@@ -56,12 +59,23 @@ export function stageManualBaseline(db: Database, sessionID: string, render: () 
         // so another callback cannot observe a baseline without an admitted fold.
         restore(before);
     }
+    /** Committing serves other head bytes than earlier requests carried. */
+    const headChanged = servedHeadChanged(headOf(before), headOf(staged));
+    const previousCoverage =
+        before.cached_m0_bytes == null
+            ? -1
+            : ((before.cached_m0_max_compartment_seq as number | null) ?? null);
     return {
         summary,
+        headChanged,
         boundaryID: staged.cached_m0_last_baseline_end_message_id as string | null,
         commit() {
             // Do not overwrite cache metadata changed while host storage yielded.
-            if (!commitStagedHeadColumns(db, sessionID, columns, staged, before))
+            if (
+                !commitStagedHeadColumns(db, sessionID, columns, staged, before, () => {
+                    if (headChanged) recordHostCheckpointHead(db, sessionID, previousCoverage);
+                })
+            )
                 throw new Error("Manual compaction baseline changed during admission");
             committed = true;
         },
@@ -71,13 +85,7 @@ export function stageManualBaseline(db: Database, sessionID: string, render: () 
          * Nothing changed when the commit never ran.
          */
         headCommit(): HostCheckpointCommit {
-            return {
-                changed: committed && servedHeadChanged(headOf(before), headOf(staged)),
-                previousCoverage:
-                    before.cached_m0_bytes == null
-                        ? -1
-                        : ((before.cached_m0_max_compartment_seq as number | null) ?? null),
-            };
+            return { changed: committed && headChanged, previousCoverage };
         },
     };
 }

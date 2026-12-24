@@ -333,3 +333,50 @@ export function recordServedRewriteEpoch(db: Database, sessionId: string, epoch:
         return true;
     });
 }
+
+/**
+ * The head a manual OpenCode 2 /compact committed in place of one requests had
+ * already carried: the `rewriteEpoch` of that commit and the newest summary the
+ * replaced head covered (see HostCheckpointCommit.previousCoverage).
+ */
+const HOST_CHECKPOINT_HEAD_KEY = "hostCheckpointHead";
+
+/**
+ * Save, in the transaction that commits the head, that the next served request
+ * starts with other bytes than the provider cached. The live record is memory
+ * only (noteHostCheckpointCommit), and a restart before the next request would
+ * lose it. Call after the commit raised the counter.
+ */
+export function recordHostCheckpointHead(
+    db: Database,
+    sessionId: string,
+    previousCoverage: number | null,
+): void {
+    updateReplayDocument(db, sessionId, (doc) => {
+        const state = unservedRewriteFromDocument(doc);
+        if (!state.owed) return false;
+        doc[HOST_CHECKPOINT_HEAD_KEY] = { epoch: state.rewriteEpoch, previousCoverage };
+        return true;
+    });
+}
+
+/** The saved record above while no served request has carried that head yet. */
+export function owedHostCheckpointHead(
+    db: Database,
+    sessionId: string,
+): { previousCoverage: number | null } | undefined {
+    let doc: ReplayDocument;
+    try {
+        doc = readReplayEnvelope(db, sessionId);
+    } catch (error) {
+        if (error instanceof ReplayDocumentError) return undefined;
+        throw error;
+    }
+    const saved = doc[HOST_CHECKPOINT_HEAD_KEY];
+    if (typeof saved !== "object" || saved === null) return undefined;
+    const { epoch, previousCoverage } = saved as { epoch?: unknown; previousCoverage?: unknown };
+    const state = unservedRewriteFromDocument(doc);
+    if (!state.readable || typeof epoch !== "number" || epoch <= state.servedEpoch)
+        return undefined;
+    return { previousCoverage: typeof previousCoverage === "number" ? previousCoverage : null };
+}
