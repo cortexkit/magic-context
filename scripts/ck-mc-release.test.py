@@ -7,12 +7,13 @@ import json
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
-from zipfile import ZipFile
+from zipfile import ZipFile, ZipInfo
 
 sys.dont_write_bytecode = True
 spec = importlib.util.spec_from_file_location("ck_mc_release", Path(__file__).with_name("ck-mc-release.py"))
@@ -231,6 +232,125 @@ esac
         for version in ("2.28.1", "2.29", "2.38", "ABI_DT_RELR"):
             with self.assertRaisesRegex(ValueError, "exceeds the GLIBC_2.28 floor"):
                 release.glibc_requirements(defined + needs.replace("2.28", version))
+
+
+class MacOSReleaseTests(unittest.TestCase):
+    app = "CortexKit.app"
+    program = "CortexKit.app/Contents/MacOS/ck-mc"
+    notices = "CortexKit.app/Contents/Resources/THIRD-PARTY-NOTICES.md"
+    files = {
+        program: b"arm64 executable",
+        notices: b"notices\n",
+        "CortexKit.app/Contents/Info.plist": b"info plist",
+        "CortexKit.app/Contents/Resources/CortexKit.icns": b"icon",
+        "CortexKit.app/Contents/_CodeSignature/CodeResources": b"signature",
+    }
+
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.archive = self.root / "ck-mc-darwin-arm64.zip"
+
+    def pack_fixture(self, files, *, link=None):
+        with ZipFile(self.archive, "w") as archive:
+            for name, data in files.items():
+                entry = ZipInfo(name)
+                entry.create_system = 3  # Unix file modes
+                if name == link:
+                    mode = stat.S_IFLNK | 0o777
+                elif name.endswith("/"):
+                    mode = stat.S_IFDIR | 0o755
+                else:
+                    mode = stat.S_IFREG | (0o755 if name.rsplit("/", 1)[-1] == "ck-mc" else 0o644)
+                entry.external_attr = mode << 16
+                archive.writestr(entry, data)
+
+    def verify(self, version=VERSION, revision=SHA):
+        release.verify_target(self.root, "darwin-arm64", version, revision)
+
+    def test_macos_probes_the_program_inside_the_unpacked_app(self):
+        for ticket in (False, True):
+            with self.subTest(ticket=ticket):
+                files = dict(self.files)
+                if ticket:
+                    files["CortexKit.app/"] = b""
+                    files["CortexKit.app/Contents/CodeResources"] = b"notarization ticket"
+                self.pack_fixture(files)
+                calls = []
+
+                def signcheck(command, *, check):
+                    app = Path(command[-1])
+                    self.assertEqual(command[:-1], ["codesign", "--verify", "--strict"])
+                    self.assertTrue(check)
+                    self.assertEqual(app.name, self.app)
+                    calls.append(("codesign", app))
+
+                def probe(command, **_kwargs):
+                    program = Path(command[0])
+                    self.assertEqual(program.parts[-4:], (self.app, "Contents", "MacOS", "ck-mc"))
+                    app = program.parents[2]
+                    for name, data in files.items():
+                        if not name.endswith("/"):
+                            self.assertEqual((app.parent / name).read_bytes(), data)
+                    self.assertEqual(stat.S_IMODE(program.stat().st_mode), 0o755)
+                    calls.append((command[1], app))
+                    return {"--version": REPORT + "\n", "--print-fences": FENCES + "\n"}[command[1]]
+
+                with patch.object(release.subprocess, "run", side_effect=signcheck), patch.object(
+                    release.subprocess, "check_output", side_effect=probe
+                ):
+                    self.verify()
+                self.assertEqual([command for command, _ in calls], ["codesign", "--version", "--print-fences"])
+                self.assertEqual(len({app for _, app in calls}), 1)
+                self.assertTrue(self.archive.with_suffix(".zip.sha256").is_file())
+                record = json.loads(self.archive.with_suffix(".probe.json").read_text(encoding="utf-8"))
+                self.assertEqual(record["reports"], REPORT)
+                self.assertEqual(record["fences"], FENCES)
+
+    def assert_zip_rejected(self, reason):
+        with patch.object(release.subprocess, "run") as signature, patch.object(
+            release.subprocess, "check_output", side_effect=[REPORT + "\n", FENCES + "\n"]
+        ) as probe:
+            with self.assertRaisesRegex(ValueError, reason):
+                self.verify()
+            signature.assert_not_called()
+            probe.assert_not_called()
+        self.assert_no_probe_records()
+
+    def assert_no_probe_records(self):
+        self.assertFalse(self.archive.with_suffix(".zip.sha256").exists())
+        self.assertFalse(self.archive.with_suffix(".probe.json").exists())
+
+    def test_macos_refuses_the_legacy_bare_program_zip(self):
+        self.pack_fixture({"ck-mc": self.files[self.program], "THIRD-PARTY-NOTICES.md": b"notices\n"})
+        self.assert_zip_rejected(r"unexpected \['THIRD-PARTY-NOTICES.md', 'ck-mc'\]")
+
+    def test_macos_refuses_missing_notices(self):
+        self.pack_fixture({name: data for name, data in self.files.items() if name != self.notices})
+        self.assert_zip_rejected(r"missing .*Contents/Resources/THIRD-PARTY-NOTICES\.md")
+
+    def test_macos_refuses_extra_files(self):
+        for name in ("README", "CortexKit.app/Contents/Resources/extra"):
+            with self.subTest(name=name):
+                self.pack_fixture({**self.files, name: b"extra file"})
+                self.assert_zip_rejected(rf"unexpected \['{re.escape(name)}'\]")
+
+    def test_macos_refuses_links_in_place_of_bundle_files(self):
+        self.pack_fixture({**self.files, self.notices: b"../Info.plist"}, link=self.notices)
+        self.assert_zip_rejected("not a link or special file")
+
+    def test_macos_refuses_wrong_version_or_revision(self):
+        self.pack_fixture(self.files)
+        for version, revision in (("1.0.0-alpha30", SHA), (VERSION, "b" * 40)):
+            with self.subTest(version=version, revision=revision), patch.object(
+                release.subprocess, "run"
+            ), patch.object(release.subprocess, "check_output", return_value=REPORT + "\n") as probe:
+                with self.assertRaisesRegex(ValueError, "--version reported"):
+                    self.verify(version, revision)
+                probe.assert_called_once()
+                self.assertEqual(probe.call_args.args[0][1], "--version")
+                self.assert_no_probe_records()
 
 
 class WindowsReleaseTests(unittest.TestCase):

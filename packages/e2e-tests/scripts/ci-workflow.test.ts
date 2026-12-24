@@ -232,6 +232,64 @@ test("same-run artifact downloads retry transient failures and guard consumers",
 
 });
 
+test("ck-mc signs and checks the macOS app ZIP on both tag pushes and rehearsals", () => {
+    const release = allWorkflowDocuments.find(({ file }) => file === "ck-mc-release.yml")!.workflow;
+    const build = release.jobs.build!;
+    expect(build.if).toBeUndefined();
+    expect(release.jobs.publish!.if).toBe("github.event_name == 'push' && github.ref_type == 'tag'");
+    const steps = build.steps;
+    const appAction = /^cortexkit\/commons\/\.github\/actions\/macos-module-app@[a-f0-9]{40}$/;
+    const macOnly = "runner.os == 'macOS'";
+    const appBuild = steps.find((step) => appAction.test(step.uses ?? "") && step.with?.mode === "build")!;
+    const appCheck = steps.find((step) => step.uses === appBuild?.uses && step.with?.mode === "check")!;
+    const expected = {
+        "module-id": "magic-context",
+        version: "${{ env.RELEASE_VERSION }}",
+        notices: "${{ env.RELEASE_DIR }}/THIRD-PARTY-NOTICES.md",
+    };
+    expect(appBuild?.if).toBe(macOnly);
+    expect(appBuild.with).toMatchObject({
+        ...expected,
+        program: "${{ env.RELEASE_DIR }}/ck-mc",
+        output: "target/macos-app",
+        identity: "${{ steps.signing.outputs.identity }}",
+        "api-key-path": "${{ runner.temp }}/ck-mc-release.p8",
+        "api-key-id": "${{ secrets.APPLE_API_KEY }}",
+        "api-issuer-id": "${{ secrets.APPLE_API_ISSUER }}",
+    });
+    expect(appCheck?.if).toBe(macOnly);
+    expect(appCheck.with).toMatchObject({
+        ...expected,
+        archive: "${{ steps.app.outputs.archive }}",
+        "team-id": "5R5846NBPW",
+        notarized: "true",
+    });
+
+    const key = steps.find((step) => step.name === "Write the App Store Connect key")!;
+    const cleanup = steps.find((step) => step.name === "Remove signing credentials")!;
+    expect(key?.if).toBe(macOnly);
+    expect(key.run).toMatch(/umask 077[\s\S]*> "\$RUNNER_TEMP\/ck-mc-release\.p8"/);
+    expect(cleanup?.if).toBe(`always() && ${macOnly}`);
+    expect(cleanup.run).toContain('"$RUNNER_TEMP/ck-mc-release.p8"');
+
+    const stage = steps.find((step) => step.name === "Stage only the checked macOS ZIP")!;
+    const notices = steps.find((step) => step.name === "Check the third-party notices in the final ZIP")!;
+    expect(stage?.if).toBe(macOnly);
+    expect(stage.env?.MACOS_ARCHIVE).toBe("${{ steps.app.outputs.archive }}");
+    expect(stage.run).toContain('mv "$MACOS_ARCHIVE" "target/release-assets/ck-mc-$RELEASE_TARGET.zip"');
+    expect(notices?.if).toBeUndefined();
+    expect(notices?.with?.mode).toBe("check");
+    const releaseOrder = [
+        steps.findIndex((step) => step.name === "Import Developer ID certificate"),
+        steps.indexOf(key), steps.indexOf(appBuild), steps.indexOf(appCheck), steps.indexOf(cleanup),
+        steps.indexOf(stage), steps.indexOf(notices),
+        steps.findIndex((step) => step.run?.startsWith("python scripts/ck-mc-release.py verify-target")),
+        steps.findIndex((step) => step.uses === "actions/upload-artifact@v4"),
+    ];
+    expect(releaseOrder.every((index, i) => index > (releaseOrder[i - 1] ?? -1))).toBe(true);
+    expect(steps[releaseOrder.at(-1)!]!.with?.path).toBe("target/release-assets/");
+});
+
 test("artifact waits allow runner queue time without extending the producer runtime", () => {
     expect(waitAction.inputs["max-wait-minutes"]).toEqual({
         description: "Optional total-wait override; must be at least the producer timeout",

@@ -170,6 +170,7 @@ jobs:
           output: ${{ env.RELEASE_DIR }}/THIRD-PARTY-NOTICES.md
 
       - name: Import Developer ID certificate
+        id: signing
         if: runner.os == 'macOS'
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
@@ -197,41 +198,53 @@ jobs:
           security list-keychains -d user -s "$keychain" "${existing[@]}"
           rm -f "$RUNNER_TEMP/ck-mc-release.p12"
 
-      - name: Sign, package and notarize the exact macOS ZIP
-        if: runner.os == 'macOS'
-        env:
-          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
-          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
-          APPLE_API_KEY_CONTENT: ${{ secrets.APPLE_API_KEY_CONTENT }}
-        run: |
-          : "${APPLE_API_ISSUER:?missing notary issuer}"
-          : "${APPLE_API_KEY:?missing notary key ID}"
-          : "${APPLE_API_KEY_CONTENT:?missing notary key}"
-          keychain="$RUNNER_TEMP/ck-mc-release.keychain-db"
+          # Pin the signer to the certificate we imported, not to other
+          # identities in the runner's keychain search list.
           identities=$(security find-identity -v -p codesigning "$keychain")
-          # Sign by the certificate's SHA-1 so codesign never has to match a name.
           identity=$(awk -F'"' '$2 ~ /^Developer ID Application:/ {split($1, field, " "); print field[2]}' <<< "$identities")
-          if [[ -z "$identity" || "$identity" == *$'\n'* ]]; then
+          if [[ ! "$identity" =~ ^[0-9A-F]{40}$ ]]; then
             echo '::error::expected exactly one Developer ID Application identity'
             exit 1
           fi
-          codesign --force --options runtime --timestamp --identifier ck-mc --keychain "$keychain" \
-            --sign "$identity" "$RELEASE_DIR/ck-mc"
-          codesign --verify --strict "$RELEASE_DIR/ck-mc"
-          python scripts/ck-mc-release.py pack "$RELEASE_DIR" target/release-assets "$RELEASE_TARGET"
+          printf 'identity=%s\n' "$identity" >> "$GITHUB_OUTPUT"
+
+      - name: Write the App Store Connect key
+        if: runner.os == 'macOS'
+        env:
+          APPLE_API_KEY_CONTENT: ${{ secrets.APPLE_API_KEY_CONTENT }}
+        run: |
+          : "${APPLE_API_KEY_CONTENT:?missing notary key}"
           umask 077
-          key="$RUNNER_TEMP/ck-mc-release.p8"
-          printf '%s\n' "$APPLE_API_KEY_CONTENT" > "$key"
-          unset APPLE_API_KEY_CONTENT
-          result=$(xcrun notarytool submit "target/release-assets/ck-mc-$RELEASE_TARGET.zip" \
-            --key "$key" --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER" \
-            --output-format json --wait --timeout 30m)
-          status=$(python -c 'import json,sys; print(json.load(sys.stdin)["status"])' <<< "$result")
-          if [[ "$status" != Accepted ]]; then
-            echo "::error::notarization did not accept the macOS ZIP: $status"
-            exit 1
-          fi
-          # A bare Mach-O cannot staple a ticket. Gatekeeper can look it up online.
+          set -o noclobber
+          printf '%s\n' "$APPLE_API_KEY_CONTENT" > "$RUNNER_TEMP/ck-mc-release.p8"
+
+      - name: Build, sign and notarize the macOS app
+        id: app
+        if: runner.os == 'macOS'
+        uses: &macos-module-app cortexkit/commons/.github/actions/macos-module-app@5db5f8b186f6927203b2654dcbf17cdd814d1a7e
+        with:
+          mode: build
+          module-id: magic-context
+          program: ${{ env.RELEASE_DIR }}/ck-mc
+          version: ${{ env.RELEASE_VERSION }}
+          notices: ${{ env.RELEASE_DIR }}/THIRD-PARTY-NOTICES.md
+          output: target/macos-app
+          identity: ${{ steps.signing.outputs.identity }}
+          api-key-path: ${{ runner.temp }}/ck-mc-release.p8
+          api-key-id: ${{ secrets.APPLE_API_KEY }}
+          api-issuer-id: ${{ secrets.APPLE_API_ISSUER }}
+
+      - name: Check the signed and notarized macOS ZIP
+        if: runner.os == 'macOS'
+        uses: *macos-module-app
+        with:
+          mode: check
+          module-id: magic-context
+          archive: ${{ steps.app.outputs.archive }}
+          version: ${{ env.RELEASE_VERSION }}
+          notices: ${{ env.RELEASE_DIR }}/THIRD-PARTY-NOTICES.md
+          team-id: 5R5846NBPW
+          notarized: 'true'
 
       - name: Remove signing credentials
         if: always() && runner.os == 'macOS'
@@ -239,6 +252,16 @@ jobs:
           rm -f "$RUNNER_TEMP/ck-mc-release.p12" "$RUNNER_TEMP/ck-mc-release.p8"
           keychain="$RUNNER_TEMP/ck-mc-release.keychain-db"
           if [[ -f "$keychain" ]]; then security delete-keychain "$keychain"; fi
+
+      - name: Stage only the checked macOS ZIP
+        if: runner.os == 'macOS'
+        env:
+          MACOS_ARCHIVE: ${{ steps.app.outputs.archive }}
+        run: |
+          # The action has checked its sidecar; upload the exact ZIP with a new
+          # checksum from the release probe, not the action's app or sidecar.
+          mkdir -p target/release-assets
+          mv "$MACOS_ARCHIVE" "target/release-assets/ck-mc-$RELEASE_TARGET.zip"
 
       - name: Package Linux and Windows ZIPs
         if: runner.os != 'macOS'

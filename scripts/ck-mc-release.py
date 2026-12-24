@@ -7,21 +7,37 @@ import filecmp
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
 
 from check_windows_imports import check_imports, msvc_dumpbin
 
 
-TARGETS = ("darwin-arm64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
+MACOS_TARGET = "darwin-arm64"
+TARGETS = (MACOS_TARGET, "linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
 WINDOWS_MACHINES = {"x64": 0x8664, "arm64": 0xAA64}
 BIN = "ck-mc"
 NOTICES = "THIRD-PARTY-NOTICES.md"
+MACOS_APP = "CortexKit.app"
+MACOS_PROGRAM = f"{MACOS_APP}/Contents/MacOS/{BIN}"
+# Match the bundle written by the macos-module-app action. Its workflow check
+# requires Apple's ticket attached to the app; the probe also runs on ad-hoc builds.
+MACOS_FILES = {
+    MACOS_PROGRAM,
+    f"{MACOS_APP}/Contents/Info.plist",
+    f"{MACOS_APP}/Contents/Resources/CortexKit.icns",
+    f"{MACOS_APP}/Contents/Resources/{NOTICES}",
+    f"{MACOS_APP}/Contents/_CodeSignature/CodeResources",
+}
+MACOS_TICKET = f"{MACOS_APP}/Contents/CodeResources"
+MACOS_DIRECTORIES = {f"{parent}/" for name in MACOS_FILES for parent in PurePosixPath(name).parents
+                     if parent != PurePosixPath(".")}
 MANIFEST = "release-manifest.json"
 MODULE_PAGE = "module-magic-context.md"
 MODULE_PAGE_CHECKSUM = f"{MODULE_PAGE}.sha256"
@@ -116,6 +132,8 @@ def require_names(actual, expected):
 
 
 def pack(source, directory, target):
+    if target == MACOS_TARGET:
+        raise ValueError("use macos-module-app to package the signed macOS app")
     directory.mkdir(parents=True, exist_ok=True)
     with ZipFile(directory / filename(target), "x", ZIP_DEFLATED) as archive:
         for member in (executable_name(target), NOTICES):
@@ -164,25 +182,62 @@ def check_windows_program(program, arch):
     check_imports(program, msvc_dumpbin(arch))
 
 
+def unpack_macos_app(archive, scratch):
+    entries = archive.infolist()
+    # ZIP writers may omit explicit directory entries for the allowed files.
+    names = [entry.orig_filename for entry in entries]
+    require_names(names, MACOS_FILES | (set(names) & (MACOS_DIRECTORIES | {MACOS_TICKET})))
+    for entry in entries:
+        name = entry.filename
+        mode = entry.external_attr >> 16
+        kind = stat.S_IFDIR if entry.is_dir() else stat.S_IFREG
+        if stat.S_IFMT(mode) not in (0, kind):
+            raise ValueError(f"{name}: expected an ordinary ZIP entry, not a link or special file")
+        if entry.is_dir():
+            continue
+        if not entry.file_size:
+            raise ValueError(f"{name}: expected a nonempty file")
+        if name == MACOS_PROGRAM and mode & 0o111 != 0o111:
+            raise ValueError(f"{name}: expected a regular executable for all users")
+        target = scratch / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with archive.open(entry) as source, target.open("xb") as destination:
+            shutil.copyfileobj(source, destination)
+        target.chmod(0o755 if name == MACOS_PROGRAM else 0o644)
+    app = scratch / MACOS_APP
+    subprocess.run(["codesign", "--verify", "--strict", str(app)], check=True)
+    # macOS rejects a copy of the binary outside the app because its signature
+    # refers to the bundle's Info.plist.
+    return scratch / MACOS_PROGRAM
+
+
+def unpack_program(archive, path, scratch, target):
+    name = executable_name(target)
+    entries = {entry.filename: entry for entry in archive.infolist()}
+    if (sorted(archive.namelist()) != sorted((name, NOTICES))
+            or not all(entry.file_size for entry in entries.values())):
+        raise ValueError(f"{path}: expected only nonempty {name} and {NOTICES} at the ZIP root")
+    mode = entries[name].external_attr >> 16
+    if not target.startswith("windows-") and (not stat.S_ISREG(mode) or not mode & stat.S_IXUSR):
+        raise ValueError(f"{path}: expected a regular executable")
+    program = scratch / name
+    with archive.open(entries[name]) as source, program.open("xb") as destination:
+        shutil.copyfileobj(source, destination)
+    program.chmod(0o755)
+    return program
+
+
 def verify_target(directory, target, version, revision):
     expected = version_line(version, revision)
     path = directory / filename(target)
-    with ZipFile(path) as archive, tempfile.TemporaryDirectory() as scratch:
-        name = executable_name(target)
-        entries = {entry.filename: entry for entry in archive.infolist()}
-        if (sorted(archive.namelist()) != sorted((name, NOTICES))
-                or not all(entry.file_size for entry in entries.values())):
-            raise ValueError(f"{path}: expected only nonempty {name} and {NOTICES} at the ZIP root")
-        mode = entries[name].external_attr >> 16
-        if not target.startswith("windows-") and (not stat.S_ISREG(mode) or not mode & stat.S_IXUSR):
-            raise ValueError(f"{path}: expected a regular executable")
-        program = Path(scratch) / name
-        with archive.open(entries[name]) as source, program.open("xb") as destination:
-            shutil.copyfileobj(source, destination)
-        program.chmod(0o755)
-        if target == "darwin-arm64":
-            subprocess.run(["codesign", "--verify", "--strict", str(program)], check=True)
-        elif target.startswith("windows-"):
+    # macOS can delay the first launch of a program in its default TMPDIR.
+    tmp = "/tmp" if target == MACOS_TARGET and sys.platform == "darwin" else None
+    with ZipFile(path) as archive, tempfile.TemporaryDirectory(prefix="ck-mc-probe-", dir=tmp) as scratch:
+        if target == MACOS_TARGET:
+            program = unpack_macos_app(archive, Path(scratch))
+        else:
+            program = unpack_program(archive, path, Path(scratch), target)
+        if target.startswith("windows-"):
             check_windows_program(program, target.removeprefix("windows-"))
         reports = probe_line(program, "--version")
         if reports != expected:
