@@ -6,7 +6,7 @@ use serde::de::DeserializeOwned;
 
 const SAMPLES: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/testdata/broca-plan-note-writer-1128"
+    "/testdata/plan-note-writer-1201"
 );
 const SIDES: [&str; 2] = ["before", "after"];
 const SESSIONS: [&str; 3] = ["no-call", "folded-counts", "tool-call"];

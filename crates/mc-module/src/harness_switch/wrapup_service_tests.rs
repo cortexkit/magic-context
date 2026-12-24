@@ -411,7 +411,7 @@ async fn a_transcript_refused_after_its_first_page_answers_not_ready_and_is_read
 /// touches its read handlers (both owners read this from their code). So
 /// the bring-up needs nothing but the ordinary answers, in each runner's
 /// recorded form: Model Runner's transcript and applied view
-/// (`testdata/broca-plan-note-writer-1128/before/no-call`), and Thalamus's
+/// (`testdata/plan-note-writer-1201/before/no-call`), and Thalamus's
 /// transcript (`testdata/thalamus/omitted-parts-v1`) with the view the
 /// worker offered. The
 /// cold chat comes from the fixture's own Setup; after the restart the
@@ -421,7 +421,7 @@ async fn the_bring_up_needs_only_each_runners_ordinary_answers() {
     let _serial = SERIAL.lock().await;
     let broca = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/testdata/broca-plan-note-writer-1128/before/no-call"
+        "/testdata/plan-note-writer-1201/before/no-call"
     );
     let read = |name: &str| std::fs::read(format!("{broca}/{name}.json")).unwrap();
     let broca_entries = crate::transport::decode_session_entries(
