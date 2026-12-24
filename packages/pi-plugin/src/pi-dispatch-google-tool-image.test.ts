@@ -2,6 +2,7 @@ import { afterAll, expect, test } from "bun:test";
 import {
 	customHostModel,
 	customHosts,
+	loadHostBeforeCallOrder,
 	restoreOmpCustomHostEnvironment,
 } from "./__tests__/omp-custom-host";
 import {
@@ -29,6 +30,34 @@ import {
 
 afterAll(restoreOmpCustomHostEnvironment);
 
+test("the images stand in the order of the calls from 18.12.3, before in the order of the results", async () => {
+	for (const [host, version, order] of [
+		[older, "18.12.2", ["VFdP", "T05F"]],
+		[customHosts[0], "18.12.3", ["T05F", "VFdP"]],
+	] as const) {
+		const model = customHostModel("google-generative-ai");
+		Object.assign(model.compat, { multimodalFunctionResponse: false });
+		const messages = new Map(toolImageHistories(model)).get(
+			"in results out of the calls' order",
+		) as FoldMessage[];
+		const body = await host.send(messages, model);
+		const images = contentsOf(body)
+			.flatMap((row) => row.parts)
+			.flatMap((part) => part.inlineData?.data ?? []);
+		expect(images).toEqual([...order]);
+		const on = (version: string) =>
+			piPreparedStructureMismatch(
+				body,
+				preparePiDispatch(messages, model as never, true, undefined, version)
+					.structure,
+			);
+		expect(on(version)).toBeUndefined();
+		expect(on(version === "18.12.2" ? "18.12.3" : "18.12.2")).toContain(
+			"comparison=content",
+		);
+	}
+});
+
 const APIS = [
 	"google-generative-ai",
 	"google-vertex",
@@ -43,7 +72,9 @@ const withContents = (body: Body, change: (rows: Body[]) => Body[]): Body => {
 	return copy;
 };
 
-for (const host of customHosts)
+const older = await loadHostBeforeCallOrder();
+
+for (const host of [older, ...customHosts])
 	for (const api of APIS) {
 		if (!host.supports(api)) continue;
 		const modelWith = (multimodalFunctionResponse: boolean) => {

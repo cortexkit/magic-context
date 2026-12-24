@@ -13,7 +13,9 @@ import {
 	FOLD_AUDIO,
 	FOLD_IMAGE,
 	FOLD_ROWS,
+	FOLD_VIDEO,
 	type FoldMessage,
+	foldAttached,
 	foldCustom,
 	foldModel,
 	foldResult,
@@ -317,4 +319,136 @@ test("a hidden notice of the user's attachment is a developer row, a prompt kind
 	});
 	expect(refusal).toBeUndefined();
 	expect(input.map((item) => item.role)).toEqual(["developer", "user"]);
+});
+
+test("media of several tool results stands in one message behind the last", async () => {
+	for (const api of APIS)
+		for (const [compat, media] of [
+			[separate, [FOLD_AUDIO]],
+			// An image stays inside the output it came with; only audio moves.
+			[separate, [FOLD_IMAGE, FOLD_AUDIO]],
+			...(api === "openai-responses"
+				? [[{ ...separate, supportsVideoRead: true }, [FOLD_VIDEO]] as const]
+				: []),
+		] as const)
+			for (const second of [[], [{ ...FOLD_AUDIO, data: "T1RIRVI=" }]]) {
+				const model = foldModel(
+					api,
+					{ input: ["text", "image", "audio"] },
+					compat,
+				);
+				const turn = {
+					calls: 2,
+					prepared: [
+						foldResult("call_1|fc_call_1", [foldText("one"), ...media]),
+						foldResult("call_2|fc_call_2", [foldText("two"), ...second]),
+					],
+				};
+				const { continued, input, refusal } = await chainTurn(
+					host,
+					model,
+					turn,
+				);
+				expect(continued).toBe(true);
+				expect(input.map((item) => item.type ?? item.role)).toEqual([
+					"function_call_output",
+					"function_call_output",
+					"user",
+				]);
+				expect(input[2].content).toHaveLength(second.length ? 4 : 2);
+				expect(refusal).toBeUndefined();
+				// The first result's media right behind it instead.
+				const apart = [
+					input[0],
+					{ ...input[2], content: input[2].content.slice(0, 2) },
+					input[1],
+					...(second.length
+						? [{ ...input[2], content: input[2].content.slice(2) }]
+						: []),
+				];
+				expect(
+					(await chainTurn(host, model, { ...turn, change: () => apart }))
+						.refusal,
+				).toContain("delta differs");
+			}
+});
+
+describe("the notices that name an attached video", () => {
+	const model = foldModel(
+		"openai-responses",
+		{},
+		{ ...separate, supportsVideoRead: true },
+	);
+	const notice = (ref: number) =>
+		foldAttached("video", { index: 1, ref, path: `/fixture/${ref}.mp4` });
+	const prompt = foldUser([foldText("see this"), FOLD_VIDEO.preview]);
+	/** The media the host sends for the prompt, and the verdict on it. */
+	const media = async (...rows: FoldMessage[]) => {
+		const { input, refusal } = await chainTurn(host, model, {
+			prepared: [...rows, prompt],
+		});
+		expect(refusal).toBeUndefined();
+		return input
+			.at(-1)
+			.content.slice(1)
+			.map((part: Body) => part.video_id ?? part.type);
+	};
+
+	test("count up to a visible message in front of the prompt", async () => {
+		const visible = foldCustom("notice", "a job has ended");
+		expect(await media(notice(5))).toEqual(["vid_5"]);
+		expect(await media(visible, notice(5))).toEqual(["vid_5"]);
+		expect(await media({ ...visible, display: false }, notice(5))).toEqual([
+			"vid_5",
+		]);
+		expect(await media(notice(5), { ...visible, display: false })).toEqual([
+			"vid_5",
+		]);
+		expect(await media(notice(5), visible)).toEqual(["input_image"]);
+	});
+
+	test("the one farthest from the prompt names a video two of them claim", async () => {
+		expect(await media(notice(5), notice(6))).toEqual(["vid_5"]);
+		expect(await media(notice(6), notice(5))).toEqual(["vid_6"]);
+	});
+});
+
+test("a shell command of whose output nothing is left names no range of lines", async () => {
+	for (const old of customHosts) {
+		const tools = `${old.agent}src/tools/`;
+		const { OutputSink } = await import(
+			old.version.startsWith("18.")
+				? Bun.resolveSync("@oh-my-pi/pi-tui/tools/streaming-output", old.agent)
+				: `${tools}streaming-output.ts`
+		);
+		const { outputMeta } = await import(`${tools}output-meta.ts`);
+		// The host's own summary of an output whose last character alone is larger
+		// than what it may keep.
+		const sink = new OutputSink({ spillThreshold: 2 });
+		sink.push("first\n\u20ac");
+		const summary = await sink.dump();
+		const meta = outputMeta()
+			.truncationFromSummary(summary, { direction: "tail" })
+			.get();
+		expect(meta.truncation.shownRange).toEqual({ start: 3, end: 2 });
+		const { continued, input, refusal } = await chainTurn(
+			old,
+			foldModel("openai-codex-responses"),
+			{
+				prepared: [
+					{
+						role: "bashExecution",
+						command: "make",
+						output: summary.output,
+						exitCode: 0,
+						cancelled: false,
+						meta,
+					},
+				],
+			},
+		);
+		expect(continued).toBe(true);
+		expect(input[0].content[0].text).toContain("[Showing 0 of 2 lines");
+		expect(refusal).toBeUndefined();
+	}
 });

@@ -65,13 +65,14 @@ const definitions = [
 const require = createRequire(import.meta.url);
 const packageRoot = (alias: string) =>
 	require.resolve(`${alias}/package.json`).slice(0, -12);
-await pinOmpLoggerFiles(
-	root,
-	definitions.flatMap(({ alias }) => [
+await pinOmpLoggerFiles(root, [
+	...definitions.flatMap(({ alias }) => [
 		`omp-coding-agent-${alias}`,
 		`omp-pi-ai-${alias}`,
 	]),
-);
+	"omp-coding-agent-1812",
+	"omp-pi-ai-1811",
+]);
 
 type Message = Record<string, unknown>;
 // biome-ignore lint/suspicious/noExplicitAny: foreign wire shape
@@ -331,3 +332,17 @@ export const customHosts = await Promise.all(
 		),
 	),
 );
+
+/**
+ * The converters of 18.11.3, for the rules 18.12.3 changed. Its
+ * google-shared.ts is byte-identical in every release up to 18.12.2. No coding
+ * agent of that release is installed, so the one of 18.12.3 prepares the
+ * messages; use it only for prompts, answers and tool results, which that step
+ * hands on as they are.
+ */
+export const loadHostBeforeCallOrder = () =>
+	loadCustomHost(
+		"18.11.3",
+		packageRoot("omp-coding-agent-1812"),
+		packageRoot("omp-pi-ai-1811"),
+	);

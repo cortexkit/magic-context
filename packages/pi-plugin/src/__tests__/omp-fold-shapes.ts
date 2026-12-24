@@ -237,7 +237,7 @@ const MEDIA_ROWS = [
 ];
 
 /** The hidden notice a prompt with an attached file has in front of it. */
-const attached = (kind: string, details: FoldMessage): FoldMessage =>
+export const foldAttached = (kind: string, details: FoldMessage): FoldMessage =>
 	foldCustom(`${kind}-attachment`, `The user attached ${details.path}`, {
 		attribution: "user",
 		display: false,
@@ -282,7 +282,7 @@ export const CHAIN_TAILS: Record<
 	},
 	"typed audio": {
 		rows: [
-			attached("audio", { path: "/fixture/talk.mp3" }),
+			foldAttached("audio", { path: "/fixture/talk.mp3" }),
 			foldUser([foldText("hear this"), FOLD_AUDIO, foldText("twice")]),
 		],
 	},
@@ -291,17 +291,24 @@ export const CHAIN_TAILS: Record<
 		result: [foldText("file body")],
 		rows: [foldUser([foldText("hear"), FOLD_AUDIO], { steering: true })],
 	},
+	"rich text with audio": {
+		rows: [
+			foldUser([foldText("see image"), FOLD_AUDIO, FOLD_IMAGE], {
+				richText: ["see ", { type: "image", n: 1, ref: 1 }, " and hear"],
+			}),
+		],
+	},
 	"typed video": {
 		rows: [
-			attached("image", { index: 1, path: "/fixture/a.png" }),
-			attached("video", { index: 2, ref: 5, path: "/fixture/clip.mp4" }),
+			foldAttached("image", { index: 1, path: "/fixture/a.png" }),
+			foldAttached("video", { index: 2, ref: 5, path: "/fixture/clip.mp4" }),
 			foldUser([foldText("see these"), FOLD_IMAGE, FOLD_VIDEO.preview]),
 		],
 	},
 	"two typed videos": {
 		rows: [
-			attached("video", { index: 1, path: "/fixture/one.mp4" }),
-			attached("video", {
+			foldAttached("video", { index: 1, path: "/fixture/one.mp4" }),
+			foldAttached("video", {
 				index: 2,
 				path: "/fixture/two.mp4",
 				videoId: "vid_two",
@@ -592,6 +599,21 @@ export function* toolImageHistories(
 			...step(1, [
 				image("T05F", {
 					providerFile: { provider: "google", uri: "https://files.test/1" },
+				}),
+			]),
+			answer,
+		],
+		// Code the agent runs with the host's eval tool can return an image with a
+		// file reference of any provider.
+		"as a file of another provider": [
+			prompt,
+			...step(1, [
+				image("T05F", {
+					providerFile: {
+						provider: "openai",
+						id: "file_1",
+						uri: "https://files.test/1",
+					},
 				}),
 			]),
 			answer,
