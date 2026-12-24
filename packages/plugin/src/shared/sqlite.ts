@@ -784,8 +784,22 @@ function trackSqliteConnection(
     return db;
 }
 
+/**
+ * State the open mode for Bun. Older releases (1.4.2, for one) refuse options
+ * that name none ("bad parameter or other API misuse"), and no release knows
+ * better-sqlite3's `fileMustExist`: a missing store would be created.
+ */
+function withOpenMode(options: unknown): unknown {
+    if (!isBun || typeof options !== "object" || options === null) return options;
+    const given = options as { readonly?: boolean; fileMustExist?: boolean };
+    if (given.readonly || "readwrite" in given || "create" in given) return options;
+    return { ...given, readwrite: true, create: !given.fileMustExist };
+}
+
 const TrackedDatabase = new Proxy(DatabaseImpl, {
-    construct(target, args) {
+    construct(target, [filename, options, ...rest]) {
+        const args =
+            options === undefined ? [filename] : [filename, withOpenMode(options), ...rest];
         const db = inRootAsyncContext(
             () => Reflect.construct(target, args, target) as BetterSqlite3.Database,
         );
@@ -847,7 +861,8 @@ export function createSqliteTurnDatabase(
     filename?: string | Buffer,
     options?: BetterSqlite3.Options,
 ): Database {
-    return trackSqliteConnection(new DatabaseImpl(filename, options), filename, options, true);
+    const opened = new DatabaseImpl(filename, withOpenMode(options) as typeof options);
+    return trackSqliteConnection(opened, filename, options, true);
 }
 
 export function hasSqliteTurnDeadlineRouting(db: Database): boolean {

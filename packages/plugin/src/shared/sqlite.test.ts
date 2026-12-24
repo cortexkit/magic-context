@@ -13,6 +13,32 @@ import {
 } from "./sqlite";
 import { createTestTempDir } from "./test-temp-dir";
 
+describe("opening a store for writing", () => {
+    it("opens an existing file and never creates a missing one when the file must exist", () => {
+        const { dir, cleanup } = createTestTempDir("sqlite-open-mode-");
+        try {
+            const path = join(dir, "store.db");
+            expect(() => new Database(path, { fileMustExist: true })).toThrow();
+            expect(existsSync(path)).toBe(false);
+
+            // Without that wish a new file is made, whatever else is asked for.
+            const created = new Database(path, { readonly: false });
+            created.exec("CREATE TABLE a (b)");
+            created.close();
+
+            const existing = new Database(path, { fileMustExist: true });
+            existing.exec("INSERT INTO a VALUES (1)");
+            existing.close();
+            const reader = new Database(path, { readonly: true, fileMustExist: true });
+            expect(reader.prepare("SELECT b FROM a").get()).toEqual({ b: 1 });
+            expect(() => reader.exec("INSERT INTO a VALUES (2)")).toThrow();
+            reader.close();
+        } finally {
+            cleanup();
+        }
+    });
+});
+
 describe("SQLite runtime selector", () => {
     it("imports the shared SQLite module in Bun without node:sqlite available", () => {
         const sqliteUrl = new URL("./sqlite.ts", import.meta.url).href;
