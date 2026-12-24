@@ -171,8 +171,10 @@ pub struct ProjectParams {
 
 fn old_projects<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
     let ids = Vec::<String>::deserialize(d)?;
-    if ids.len() > 50 {
-        return Err(de::Error::custom("old_projects has more than 50 ids"));
+    // As many as Prefrontal's `import.start` takes for one project, so it never
+    // has to split them over several requests.
+    if ids.len() > 200 {
+        return Err(de::Error::custom("old_projects has more than 200 ids"));
     }
     if ids.iter().any(|id| id.is_empty() || id.len() > 512) {
         return Err(de::Error::custom(

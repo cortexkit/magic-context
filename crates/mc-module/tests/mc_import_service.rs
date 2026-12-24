@@ -712,7 +712,9 @@ async fn old_projects_bounds_are_checked_at_decode_before_backend_work() {
         change(
             PROJECT,
             "old_projects",
-            json!((0..50).map(|n| format!("dir:{n:012x}")).collect::<Vec<_>>()),
+            json!((0..200)
+                .map(|n| format!("dir:{n:012x}"))
+                .collect::<Vec<_>>()),
         ),
         change(PROJECT, "old_projects", json!(["a".repeat(512)])),
         change(PROJECT, "old_projects", json!(["é".repeat(256)])),
@@ -734,7 +736,9 @@ async fn old_projects_bounds_are_checked_at_decode_before_backend_work() {
         change(
             PROJECT,
             "old_projects",
-            json!((0..51).map(|n| format!("dir:{n:012x}")).collect::<Vec<_>>()),
+            json!((0..201)
+                .map(|n| format!("dir:{n:012x}"))
+                .collect::<Vec<_>>()),
         ),
         change(PROJECT, "old_projects", json!([""])),
         change(PROJECT, "old_projects", json!(["ok", ""])),

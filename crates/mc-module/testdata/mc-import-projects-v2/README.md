@@ -87,7 +87,7 @@ so the files are identical on both systems.
 ## Importing by id (`import.project`)
 
 - `old_projects` is an optional list of `id` strings from `import.projects`.
-  It may have at most 50 entries, and each must be 1 to 512 bytes long; anything
+  It may have at most 200 entries, and each must be 1 to 512 bytes long; anything
   outside that is refused with `invalid_params`. When `old_projects` is empty
   or left out it is not written in the JSON request, so a stored request digest
   from before it existed still matches.
