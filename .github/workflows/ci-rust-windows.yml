@@ -52,7 +52,7 @@ jobs:
             runner: windows-11-arm
     env:
       MC_WINDOWS_TARGET: ${{ matrix.target }}
-      RUSTUP_TOOLCHAIN: stable-${{ matrix.target }}
+      RUSTUP_TOOLCHAIN: 1.100.1-${{ matrix.target }}
     steps:
       - uses: actions/checkout@v5
       - &windows-bash-image
@@ -108,7 +108,7 @@ jobs:
         include: *windows-runners
     env:
       MC_WINDOWS_TARGET: ${{ matrix.target }}
-      RUSTUP_TOOLCHAIN: stable-${{ matrix.target }}
+      RUSTUP_TOOLCHAIN: 1.100.1-${{ matrix.target }}
     # Each matrix leg sets only its own output. Report failures in the tests
     # that need Cargo without skipping the jobs that run archive partitions.
     outputs:
@@ -282,7 +282,7 @@ jobs:
     timeout-minutes: 65
     env:
       MC_WINDOWS_TARGET: x86_64-pc-windows-msvc
-      RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-msvc
+      RUSTUP_TOOLCHAIN: 1.100.1-x86_64-pc-windows-msvc
     steps:
       - uses: actions/checkout@v5
       - *windows-bash-image
@@ -320,7 +320,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 40
     env:
-      RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-msvc
+      RUSTUP_TOOLCHAIN: 1.100.1-x86_64-pc-windows-msvc
     steps:
       - uses: actions/checkout@v5
       - *windows-bash-image

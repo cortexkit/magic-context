@@ -25,6 +25,6 @@ jobs:
     timeout-minutes: 300
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
       - name: Test release features natively
         run: bash scripts/ci/rust-mc-module-native-test.sh aarch64-apple-darwin

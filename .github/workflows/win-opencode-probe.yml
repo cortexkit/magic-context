@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@v5
 
       - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.100.1
 
       # --- Faithful probe: uses the dashboard crate's REAL tokio::process::Command
       #     path via run_bounded_binary, and prints raw outcomes. ---
