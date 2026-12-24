@@ -1,0 +1,205 @@
+//! The dreamer: scheduled rounds, project pack learning, and test accessors.
+
+use super::*;
+
+impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
+    /// Run the dreamer once a minute, the first time after upkeep's quiet
+    /// period. Each round reads the pack and workspace of the projects this
+    /// process already knows about, then starts the tasks that are due. The
+    /// person's `dreamer.disable` stops new runs from the next round.
+    pub async fn spawn_dreamer(
+        &self,
+        runtime: &tokio::runtime::Handle,
+    ) -> Result<(), tokio::task::JoinError> {
+        let (Some(db), Some(engine)) = (self.inner.db.clone(), self.inner.dreamer.clone()) else {
+            return Ok(());
+        };
+        engine.bind_runtime(runtime);
+        let (start_engine, start_db) = (engine.clone(), db.clone());
+        // Recover interrupted runs before any request can start another one.
+        engine
+            .spawn(async move { start_engine.start(&start_db, now_ms()) })
+            .await?;
+        let module = self.clone();
+        let round_engine = engine.clone();
+        engine.spawn(async move {
+            let engine = round_engine;
+            tokio::time::sleep(crate::upkeep::BOOT_QUIET).await;
+            loop {
+                let settings = module.inner.config.dreamer();
+                module
+                    .inner
+                    .dreamer_enabled
+                    .store(settings.is_some(), Ordering::Relaxed);
+                let now = now_ms();
+                let recovered = engine.start(&db, now);
+                if let Some(settings) = settings.filter(|_| recovered) {
+                    let checked = module
+                        .learn_dreamer_projects(&db, &engine, &settings, now)
+                        .await;
+                    engine.tick_checked(&db, &module.inner.client, &settings, now, Some(&checked));
+                }
+                // Unsent proposal notices are retried every round, also
+                // after the person switched the dreamer off.
+                if let Some(notices) = module.inner.docs_notices.get() {
+                    notices.publish(&db, module.inner.client.as_ref()).await;
+                }
+                // So are unsent attribution facts' events: the wake after a
+                // fact's commit finds the bus down, or a fact was stored
+                // before a restart.
+                if let Some(events) = module.inner.attribution_events.get() {
+                    events.publish(&db).await;
+                }
+                tokio::time::sleep(crate::dreamer::engine::TICK).await;
+            }
+        });
+        Ok(())
+    }
+
+    pub(super) async fn learn_dreamer_projects(
+        &self,
+        db: &ContextDb,
+        engine: &crate::dreamer::engine::Engine,
+        settings: &crate::dreamer::engine::Settings,
+        now: i64,
+    ) -> std::collections::BTreeSet<String> {
+        engine
+            .refresh_registry_roots(self.inner.client.as_ref())
+            .await;
+        engine.retain_projects(settings);
+        let due = match engine.due_packs(db, settings, now) {
+            Ok(due) => due,
+            Err(error) => {
+                tracing::warn!(%error, "ck-mc: dreamer: reading due tasks failed");
+                return Default::default();
+            }
+        };
+        // Finding the pack lookup folder can run git, so keep it off the async threads.
+        let module = self.clone();
+        let projects = tokio::task::spawn_blocking(move || module.pack_folders_for_sessions())
+            .await
+            .expect("finding the dreamer's pack lookup folders");
+        let projects: Vec<_> = {
+            let mut folders = self.inner.dreamer_folders.lock().expect("dreamer folders");
+            folders
+                .learned
+                .retain(|project, _| settings.runs_for(project));
+            for (project, root) in projects
+                .into_iter()
+                .filter(|(project, _)| settings.runs_for(project))
+            {
+                if folders.forgotten.get(&project) == Some(&root) {
+                    continue;
+                }
+                if folders
+                    .learned
+                    .get(&project)
+                    .is_none_or(|old| old.root != root)
+                {
+                    folders.learned.insert(
+                        project,
+                        DreamerFolder {
+                            root,
+                            tried: false,
+                            usable: false,
+                            mismatches: 0,
+                        },
+                    );
+                }
+            }
+            folders
+                .learned
+                .iter()
+                .filter(|(project, folder)| {
+                    !folder.tried
+                        || (!folder.usable && !due.scheduled.contains(*project))
+                        || due.projects.contains(*project)
+                })
+                .map(|(project, folder)| (project.clone(), folder.root.clone()))
+                .collect()
+        };
+        let mut checked = std::collections::BTreeSet::new();
+        for (project, root) in projects {
+            let answer = project_packs::nightly(&self.inner, &project, &root).await;
+            let wrong = matches!(&answer, project_packs::Nightly::WrongProject);
+            let usable = match answer {
+                project_packs::Nightly::Answer(context) => {
+                    engine.see_project_context(db, &project, &root, Some(&context), settings, now);
+                    engine.see_workspace(&project, context.workspace_id.as_deref());
+                    checked.insert(project.clone());
+                    crate::memory_categories::pack_state(Some(&context))
+                        .reason
+                        .is_none()
+                }
+                project_packs::Nightly::WrongProject | project_packs::Nightly::Unanswered => {
+                    engine.see_workspace(&project, None);
+                    engine.see_refused_project(
+                        &project,
+                        "Entorhinal did not answer for the project's memory pack",
+                    );
+                    false
+                }
+            };
+            let mut folders = self.inner.dreamer_folders.lock().expect("dreamer folders");
+            let Some(folder) = folders
+                .learned
+                .get_mut(&project)
+                .filter(|folder| folder.root == root)
+            else {
+                continue;
+            };
+            folder.tried = true;
+            folder.usable = usable;
+            folder.mismatches = if wrong { folder.mismatches + 1 } else { 0 };
+            if folder.mismatches == 3 {
+                folders.learned.remove(&project);
+                folders.forgotten.insert(project.clone(), root);
+                drop(folders);
+                engine.forget_pack_folder(&project);
+            }
+        }
+        checked
+    }
+
+    /// Each project with a session set up in this process, with a folder to
+    /// look up its memory pack and workspace and host tasks that read no code.
+    /// Prefer a main checkout to a chat's temporary worktree. This folder does
+    /// not authorize any task to read a checkout.
+    pub(super) fn pack_folders_for_sessions(&self) -> Vec<(String, String)> {
+        let mut projects: std::collections::BTreeMap<String, Vec<(SessionRef, String)>> =
+            std::collections::BTreeMap::new();
+        for (session, project) in self
+            .inner
+            .session_projects
+            .lock()
+            .expect("session projects")
+            .iter()
+        {
+            projects
+                .entry(project.id.clone())
+                .or_default()
+                .push((session.clone(), project.root.clone()));
+        }
+        projects
+            .into_iter()
+            .filter_map(|(id, mut sessions)| {
+                sessions.sort_by(|(a, _), (b, _)| {
+                    (&a.runner, &a.harness, &a.session).cmp(&(&b.runner, &b.harness, &b.session))
+                });
+                let mut roots: Vec<String> = Vec::new();
+                for (_, root) in &sessions {
+                    if !roots.contains(root) {
+                        roots.push(root.clone());
+                    }
+                }
+                crate::dreamer::branches::project_folder(&roots).map(|folder| (id, folder))
+            })
+            .collect()
+    }
+
+    /// The module's dreamer, for tests that show it a project.
+    #[cfg(test)]
+    pub(crate) fn dreamer_engine(&self) -> Option<&Arc<crate::dreamer::engine::Engine>> {
+        self.inner.dreamer.as_ref()
+    }
+}

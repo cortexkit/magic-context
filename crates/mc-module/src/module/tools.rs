@@ -1,0 +1,149 @@
+//! The `tool.catalog` answers and `ctx_*` tool calls on a chat's route.
+
+use super::*;
+
+impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
+    /// The `tool.catalog` answer for a plan item, as RFC 8785 canonical
+    /// JSON: the tools a preset gets and their guidance text, from the
+    /// project's configuration when the route's scope names a project, else
+    /// the user's alone. It depends on no session, so it never waits on one.
+    pub fn catalog(
+        &self,
+        project_root: Option<&str>,
+        arguments: &Value,
+    ) -> Result<Vec<u8>, crate::catalog::CatalogError> {
+        self.catalog_for_project(project_root, None, arguments)
+    }
+
+    pub(crate) fn catalog_for_project(
+        &self,
+        project_root: Option<&str>,
+        project_id: Option<&str>,
+        arguments: &Value,
+    ) -> Result<Vec<u8>, crate::catalog::CatalogError> {
+        let config = self.catalog_config_for_project(project_root, project_id);
+        crate::catalog::catalog_answer_bytes(arguments, &config)
+    }
+
+    pub(crate) fn catalog_config_for_project(
+        &self,
+        project_root: Option<&str>,
+        project_id: Option<&str>,
+    ) -> crate::catalog::CatalogConfig {
+        self.inner
+            .config
+            .catalog_for_project(project_root, project_id)
+    }
+
+    /// The preset and compacting state a tool call on the chat's own route is
+    /// served with, read without starting or waking the chat's worker. A
+    /// Setup in this process names the preset, and a set-up chat compacts.
+    /// Otherwise the saved row decides, as it does when a tool call restores
+    /// the chat before its next Setup: a saved chat compacts with its saved
+    /// preset (`head` when the row names none), and a chat with no row only
+    /// uses tools, under the `head` preset a tools-only session gets.
+    pub(crate) fn chat_tool_selection(
+        &self,
+        session: &SessionRef,
+    ) -> (crate::catalog::Preset, bool) {
+        if let Some(held) = self
+            .inner
+            .set_up
+            .lock()
+            .expect("setup sessions")
+            .get(session)
+        {
+            return (held.preset, true);
+        }
+        match self
+            .inner
+            .store
+            .as_ref()
+            .and_then(|store| store.load(session))
+        {
+            Some(durable) => (
+                durable
+                    .preset
+                    .as_deref()
+                    .and_then(crate::catalog::Preset::parse)
+                    .unwrap_or(crate::catalog::Preset::Head),
+                true,
+            ),
+            None => (crate::catalog::Preset::Head, false),
+        }
+    }
+
+    /// A `ctx_*` tool call from a session's model, on the session's tool
+    /// route. A session that never had a Setup is one Magic Context only
+    /// serves tools to ([`Session::tools_only`]); its first call starts its
+    /// worker.
+    pub async fn tool(
+        &self,
+        route: &Route,
+        name: &str,
+        input: Value,
+    ) -> Result<String, ModuleError> {
+        self.tool_at(route, name, input, false, std::time::Instant::now())
+            .await
+    }
+
+    /// [`Module::tool`] for a call the transport received at `arrived`. A
+    /// `ctx_search` or `ctx_memory` call that took
+    /// [`crate::tool_timing::SLOW`] or longer from then is logged with the
+    /// time each of its steps took, the wait for the session's worker
+    /// included ([`crate::tool_timing`]). `fork` marks a call carrying the
+    /// tool-provider role's `fork_id`, which the transport admits only for
+    /// the tools the catalog marks read-only.
+    pub async fn tool_at(
+        &self,
+        route: &Route,
+        name: &str,
+        input: Value,
+        fork: bool,
+        arrived: std::time::Instant,
+    ) -> Result<String, ModuleError> {
+        self.admit(&route.session)?;
+        // Tests stop an admitted call here, before the worker-map lock, to
+        // force a move's hold in between.
+        #[cfg(test)]
+        {
+            let hook = {
+                let mut hook = AFTER_TOOL_ADMIT.lock().unwrap();
+                if hook.as_ref().is_some_and(|(key, ..)| key == &route.session) {
+                    hook.take()
+                } else {
+                    None
+                }
+            };
+            if let Some((_, reached, release)) = hook {
+                let _ = reached.send(());
+                let _ = release.await;
+            }
+        }
+        let (reply, answer) = oneshot::channel();
+        if name == "ctx_memory" {
+            project_packs::remember_folder(&self.inner, route, false);
+        }
+        {
+            let key = &route.session;
+            let mut workers = self.inner.workers.lock().expect("worker map");
+            let slot = self
+                .worker_slot(&mut workers, key)
+                .map_err(ModuleError::Gated)?;
+            let worker = self.running(slot, key).map_err(ModuleError::Gated)?;
+            let mut timing = Box::new(crate::tool_timing::ToolTiming::new(arrived));
+            timing.mark("route");
+            worker
+                .send(Job::Tool {
+                    route: route.clone(),
+                    name: name.to_owned(),
+                    input,
+                    fork,
+                    reply,
+                    timing,
+                })
+                .map_err(|_| ModuleError::Stopped)?;
+        }
+        answer.await.map_err(|_| ModuleError::Stopped)?
+    }
+}

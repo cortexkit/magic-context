@@ -1,0 +1,306 @@
+//! User commands (preview, run, describe) and the local dreamer and summary labs.
+
+use super::*;
+
+impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
+    pub(crate) fn lab_child(
+        &self,
+        route: &Route,
+    ) -> Result<Arc<crate::dreamer::lab::Lab>, crate::dreamer::ChildRouteMiss> {
+        self.inner.labs.get(route)
+    }
+
+    pub(crate) async fn lab_command(&self, body: &[u8]) -> Result<Value, subc_protocol::ErrorBody> {
+        let path = crate::user_commands::dreamer::lab_path(body)?;
+        let (Some(live), Some(engine)) = (&self.inner.db, &self.inner.dreamer) else {
+            return Err(subc_protocol::ErrorBody::new(
+                "unavailable",
+                "the dreamer runtime is unavailable",
+            ));
+        };
+        let start =
+            crate::dreamer::lab::CommandStart::load(&path, &live.path, self.inner.labs.clone())
+                .await
+                .map_err(|error| subc_protocol::ErrorBody::new("invalid_params", error))?;
+        let config = self.inner.config.clone();
+        let reply = serde_json::json!({"outcome": "started", "out_dir": start.out_dir()});
+        engine.spawn(start.execute_with(
+            self.inner.client.clone(),
+            self.inner.labs.clone(),
+            live.clone(),
+            move |root, project| {
+                let settings = config.resolve_for_project(root.to_str(), Some(project), "", 0);
+                (settings.embedding, settings.rerank)
+            },
+        ));
+        Ok(reply)
+    }
+
+    pub(crate) async fn summary_lab_command(
+        &self,
+        body: &[u8],
+    ) -> Result<Value, subc_protocol::ErrorBody> {
+        let path = crate::user_commands::dreamer::lab_path(body)?;
+        let source = self
+            .inner
+            .db
+            .as_ref()
+            .map(|db| db.path.clone())
+            .ok_or_else(|| subc_protocol::ErrorBody::new("unavailable", "mc.db is unavailable"))?;
+        let spec = tokio::task::spawn_blocking(move || run::lab::Spec::load(&path))
+            .await
+            .map_err(|error| subc_protocol::ErrorBody::new("unavailable", error.to_string()))?
+            .map_err(|error| subc_protocol::ErrorBody::new("invalid_params", error))?;
+        let reply = serde_json::json!({"outcome":"started", "out_dir":spec.out_dir});
+        let module = self.clone();
+        tokio::spawn(async move {
+            run::lab::execute(module.inner.client.as_ref(), &module, &source, spec).await;
+        });
+        Ok(reply)
+    }
+
+    pub(crate) async fn summary_lab_session(
+        &self,
+        case: &run::lab::Case,
+    ) -> Result<run::lab::SessionInput, String> {
+        let key = {
+            let workers = self.inner.workers.lock().expect("worker map");
+            let mut matching = workers.iter().filter(|(key, slot)| {
+                key.session == case.session
+                    && key.harness == case.harness
+                    && matches!(slot, Slot::Running(_))
+            });
+            let (key, _) = matching
+                .next()
+                .ok_or("the module does not hold a running worker for this session")?;
+            if matching.next().is_some() {
+                return Err("the session matches more than one runner".into());
+            }
+            key.clone()
+        };
+        let (reply, answer) = oneshot::channel();
+        self.send_running(
+            &key,
+            Job::SummaryLab {
+                from: case.from,
+                until: case.until,
+                reply,
+            },
+        )
+        .map_err(|error| format!("{error:?}"))?;
+        tokio::time::timeout(Duration::from_secs(30), answer)
+            .await
+            .map_err(|_| "worker did not answer")?
+            .map_err(|_| "worker stopped")?
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn command_request(
+        &self,
+        principal: &subc_protocol::Principal,
+        body: &[u8],
+    ) -> Result<Value, subc_protocol::ErrorBody> {
+        self.command_request_with_check(
+            principal,
+            body,
+            crate::user_commands::delete_approval::Check::NoRoute,
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stop_delete_at(&self, point: crate::user_commands::owner::DeleteCrash) {
+        *self.inner.pending_delete.crash.lock().unwrap() = Some(point);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn observe_delete_joins(&self) -> mpsc::UnboundedReceiver<()> {
+        let (joined, receiver) = mpsc::unbounded_channel();
+        *self.inner.pending_delete.joins.lock().unwrap() = Some(joined);
+        receiver
+    }
+
+    pub(crate) async fn command_request_with_check(
+        &self,
+        principal: &subc_protocol::Principal,
+        body: &[u8],
+        check: crate::user_commands::delete_approval::Check<'_>,
+    ) -> Result<Value, subc_protocol::ErrorBody> {
+        let result = self.command_request_inner(principal, body, check).await;
+        crate::user_commands::audit(body, &result);
+        result
+    }
+
+    async fn command_request_inner(
+        &self,
+        principal: &subc_protocol::Principal,
+        body: &[u8],
+        check: crate::user_commands::delete_approval::Check<'_>,
+    ) -> Result<Value, subc_protocol::ErrorBody> {
+        use crate::user_commands as commands;
+        cortexkit_role_user_commands::check_admission(principal, false, false)?;
+        let Some(request) = commands::decode(body)? else {
+            return serde_json::to_value(commands::describe())
+                .map_err(|_| commands::invalid("reply"));
+        };
+        let Some(key) = request.key() else {
+            return self.owner_command(request, check).await;
+        };
+        // "Summarize history" previewed for a chat that is not in memory:
+        // answered from its saved state, with no worker and no read of the
+        // chat's transcript from its runner,
+        // because a preview is a local, bounded read.
+        if let commands::Request::Preview(preview) = &request {
+            if preview.id == "wrapup" {
+                if let Some(answer) = self.cold_wrapup_preview(&key, preview) {
+                    return answer;
+                }
+            }
+        }
+        // A Run restores, from its saved state, a session no worker holds;
+        // other commands answer such a session as one ck-mc doesn't hold.
+        // A session a move holds is never restored: its worker would only
+        // refuse the command, and would then keep the session counted as
+        // running in this process until the move ends.
+        let restores = matches!(&request, commands::Request::Run(_))
+            && !self
+                .inner
+                .workers
+                .lock()
+                .expect("worker map")
+                .contains_key(&key)
+            && self
+                .inner
+                .store
+                .as_ref()
+                .and_then(|store| store.load(&key))
+                .is_some();
+        if restores && self.admit(&key).is_err() {
+            return Err(session_moving_command());
+        }
+        let (reply, answer) = oneshot::channel();
+        let unsent = {
+            let mut workers = self.inner.workers.lock().expect("worker map");
+            if restores && self.worker_slot(&mut workers, &key).is_err() {
+                return Err(session_moving_command());
+            }
+            match workers.get_mut(&key) {
+                Some(slot) => {
+                    self.running(slot, &key)
+                        .map_err(|_| session_moving_command())?
+                        .send(Job::Command { request, reply })
+                        .map_err(|_| commands::invalid("subject"))?;
+                    None
+                }
+                None => Some(request),
+            }
+        };
+        if let Some(request) = unsent {
+            return commands::execute(
+                None,
+                self.inner.client.as_ref(),
+                &Settings::default(),
+                request,
+            )
+            .await;
+        }
+        answer.await.map_err(|_| commands::invalid("subject"))?
+    }
+
+    /// The `wrapup` preview of `key` when no worker holds it and the store
+    /// has its saved state: one keyed read of that row and one indexed read
+    /// of how many summaries it has and its newest one. `None` (the ordinary
+    /// preview answers) for a chat with a worker or without saved state, or
+    /// when the summaries could not be read.
+    fn cold_wrapup_preview(
+        &self,
+        key: &SessionRef,
+        request: &cortexkit_role_user_commands::ModulePreviewRequest,
+    ) -> Option<Result<Value, subc_protocol::ErrorBody>> {
+        if self
+            .inner
+            .workers
+            .lock()
+            .expect("worker map")
+            .contains_key(key)
+        {
+            return None;
+        }
+        let keep = match crate::user_commands::messages_to_keep(&request.args) {
+            Ok(keep) => keep,
+            Err(error) => return Some(Err(error)),
+        };
+        #[cfg(test)]
+        COLD_PREVIEW_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let saved = self.inner.store.as_ref()?.load(key)?;
+        // A chat that a move holds closed gets the same refusal as when it
+        // is in memory.
+        if self.admit(key).is_err() {
+            return Some(Err(session_moving_command()));
+        }
+        #[cfg(test)]
+        COLD_PREVIEW_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let summaries = match self
+            .inner
+            .db
+            .as_ref()?
+            .newest_compartment(&key.harness, &key.session)
+        {
+            Ok(summaries) => summaries,
+            Err(error) => {
+                tracing::warn!(
+                    session = %key.session,
+                    %error,
+                    "ck-mc: session: reading the summary count for a cold wrap-up preview failed"
+                );
+                return None;
+            }
+        };
+        Some(crate::user_commands::preview_value(
+            crate::session::wrapup_cold::cold_wrapup_preview(&saved, summaries, keep),
+        ))
+    }
+
+    /// A command on memories, observations, the dreamer or notes. It runs on
+    /// the calling task: each is a few short transactions on `mc.db`,
+    /// and its answer is kept in `sessions.db`, not in a session.
+    async fn owner_command(
+        &self,
+        request: crate::user_commands::Request,
+        check: crate::user_commands::delete_approval::Check<'_>,
+    ) -> Result<Value, subc_protocol::ErrorBody> {
+        use crate::user_commands::{self as commands, owner, Request};
+        let subject = match &request {
+            Request::Preview(request) => &request.subject,
+            Request::Run(request) => &request.subject,
+        };
+        let project_known = match subject {
+            cortexkit_role_user_commands::Subject::Project { project_id } => {
+                self.inner.app_read.knows_project(project_id).await
+            }
+            _ => true,
+        };
+        let context = owner::Context {
+            db: self.inner.db.as_ref(),
+            store: self.inner.store.as_deref(),
+            dreamer: self.inner.dreamer.as_ref(),
+            dreamer_settings: self.inner.config.dreamer(),
+            client: &self.inner.client,
+            project_known,
+            gate: Some(self.inner.journal.gate().as_ref()),
+        };
+        match request {
+            Request::Preview(request) => {
+                let preview = owner::preview(&context, &request)?;
+                preview.check().map_err(|e| e.refusal())?;
+                serde_json::to_value(preview).map_err(|_| commands::invalid("reply"))
+            }
+            Request::Run(request) => {
+                let reply =
+                    owner::run(&context, &request, &self.inner.pending_delete, check).await?;
+                reply.check().map_err(|e| e.refusal())?;
+                serde_json::to_value(reply).map_err(|_| commands::invalid("reply"))
+            }
+        }
+    }
+}
