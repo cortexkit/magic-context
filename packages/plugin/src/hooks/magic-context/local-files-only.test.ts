@@ -36,6 +36,7 @@ const REMOTE = [
     "  \n https://example.com",
     "ht\ntps://example.com",
     "issue://12",
+    "ISSUE://12",
     "pr://12",
     "skill://name",
     "ftp://host/a",
@@ -353,6 +354,15 @@ describe("OpenCode 1 tool.execute.before", () => {
     test("an ordinary session opens addresses as before", async () => {
         expect(await call("ses-user", "aft_outline", { target: "https://x.dev" })).toBeUndefined();
         expect(await call("ses-user", "read", { filePath: "issue://12" })).toBeUndefined();
+    });
+
+    test("only the newest sessions are remembered", () => {
+        const ids = Array.from({ length: 4097 }, (_, index) => `many-${index}`);
+        for (const id of ids) rememberHiddenSession(id);
+        expect(isHiddenSession("many-0")).toBe(false);
+        expect(isHiddenSession("many-1")).toBe(true);
+        expect(isHiddenSession("many-4096")).toBe(true);
+        for (const id of ids) forgetHiddenSession(id);
     });
 
     test("a stopped run stays held to local files until its session is deleted", async () => {
