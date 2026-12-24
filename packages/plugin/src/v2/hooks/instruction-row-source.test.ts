@@ -129,6 +129,18 @@ test("a row left out because it was taken for a retired one comes back as an edi
     db.close();
 });
 
+test("an uncovered row that comes back is an edit, also in a session that followed no covered rows before", () => {
+    const db = database({
+        instructionSupersession: ["old"],
+        coveredInstructionSupersession: undefined,
+    });
+    const back = served(storeRow("kept", 12), storeRow("old", 1));
+    const permitted = reclaim(db, true, { live: [back], checkpoint: 10 });
+    expect(back.parts).toHaveLength(1);
+    expect(permitted.edits).toEqual([back]);
+    db.close();
+});
+
 test("the pass that turns the switch on already uses the source of a restored row the summary does not cover yet", () => {
     const db = database({ instructionSupersession: ["old"] });
     const uncovered = served(storeRow("old", 1));
