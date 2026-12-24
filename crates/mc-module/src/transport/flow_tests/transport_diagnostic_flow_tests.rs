@@ -1,4 +1,12 @@
 use super::*;
+use cortexkit_role_compaction::{
+    notice::{Conditions, Event},
+    read::{Cursor, Head},
+    ride::{RideAnswer, RideCause, RideRequest},
+    rules::{EditCost, ProviderRules, SignedParts},
+    setup::{ModelRef, SetupRequest},
+    view::ViewRefusal,
+};
 
 const NOW: i64 = 1_800_000_000_000;
 
@@ -31,22 +39,14 @@ async fn findings(handler: &Handler) -> Value {
     response["result"]["findings"].clone()
 }
 
-#[tokio::test]
-async fn diagnostics_flow_returns_a_refusal_published_by_its_own_module_session() {
-    use cortexkit_role_compaction::{
-        notice::{Conditions, Event},
-        read::Cursor,
-        read::Head,
-        ride::{RideAnswer, RideCause, RideRequest},
-        rules::{EditCost, ProviderRules, SignedParts},
-        setup::{ModelRef, SetupRequest},
-        view::ViewRefusal,
-    };
-
-    let dir = tempfile::tempdir().unwrap();
+/// A module that holds one chat with one message, set up by its runner.
+fn module_with_a_chat(
+    dir: &std::path::Path,
+    db: crate::context_db::ContextDb,
+) -> (Handler, SessionRef, Cursor, Conditions) {
     let session = SessionRef::new("diagnostic-runner", "pi", "diagnostic-chat");
     let mut client = SubcRunnerClient::new(
-        dir.path().join("no-daemon"),
+        dir.join("no-daemon"),
         Arc::new(ChildScopes::new("diagnostic-flow")),
     );
     let entry = Entry::new(
@@ -63,7 +63,7 @@ async fn diagnostics_flow_returns_a_refusal_published_by_its_own_module_session(
     let handler = Handler::new(Module::new(
         client,
         crate::pass::Settings::default(),
-        Some(database(dir.path())),
+        Some(db),
         None,
     ));
     let route = Route {
@@ -86,6 +86,14 @@ async fn diagnostics_flow_returns_a_refusal_published_by_its_own_module_session(
     request.newest = Some(newest.clone());
     handler.module.setup(route, request).unwrap();
     let conditions = Conditions::new(model, 100_000, 1_000, rules);
+    (handler, session, newest, conditions)
+}
+
+#[tokio::test]
+async fn diagnostics_flow_returns_a_refusal_published_by_its_own_module_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let (handler, session, newest, conditions) =
+        module_with_a_chat(dir.path(), database(dir.path()));
     let ride = RideRequest::new(vec![RideCause::ModelChange], 30_000, conditions.clone());
     let RideAnswer::View { view } = handler.module.ride(&session, ride).await.unwrap() else {
         panic!("the session needs to hand a view to the runner");
@@ -107,6 +115,33 @@ async fn diagnostics_flow_returns_a_refusal_published_by_its_own_module_session(
     );
     assert_eq!(findings[0]["samples"][0]["chat_id"], session.session);
     assert_eq!(findings[0]["samples"][0]["view_version"], view.version);
+}
+
+#[tokio::test]
+async fn diagnostics_flow_returns_the_index_failures_of_its_own_module() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = database(dir.path());
+    db.with_connection(|conn| {
+        conn.execute_batch(
+            "CREATE TRIGGER no_index BEFORE INSERT ON message_history_index
+             BEGIN SELECT RAISE(ABORT, 'injected write failure'); END",
+        )
+    })
+    .unwrap();
+    let (handler, session, newest, conditions) = module_with_a_chat(dir.path(), db);
+    for seq in 1..=3 {
+        let mut notice = NoticeRequest::new(seq, conditions.clone());
+        notice.newest = Some(newest.clone());
+        handler.module.notice(&session, notice).unwrap();
+        handler.module.idle_foreground(&session).await.unwrap();
+        let error = handler.module.search_idle(&session).await.unwrap_err();
+        assert!(error.contains("injected write failure"), "{error}");
+    }
+    let findings = findings(&handler).await;
+    assert_eq!(findings.as_array().unwrap().len(), 1, "{findings}");
+    assert_eq!(findings[0]["check"], "index_write_failures");
+    assert!(findings[0]["count"].as_u64().unwrap() >= 3, "{findings}");
+    assert_eq!(findings[0]["samples"][0]["chat_id"], session.session);
 }
 
 #[tokio::test]

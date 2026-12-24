@@ -323,3 +323,27 @@ async fn diagnostics_render_failure_in_an_applied_view_notice_does_not_end_the_s
     f.assert_streak("error");
     assert_refusals(&f.evidence, "render_failed", "warn", &[pending.version]);
 }
+
+#[tokio::test]
+async fn diagnostics_a_render_failure_of_an_older_view_does_not_hide_a_recovery() {
+    let mut f = Streak::new().await;
+    let older = f.offer_without_answer("queued-a").await;
+    let newer = f.offer_without_answer("queued-b").await;
+    report(
+        &mut f.session,
+        &f.client,
+        &f.settings,
+        5,
+        Some(&newer),
+        vec![refusal(
+            &older,
+            ViewRefusal::RenderFailed {
+                mid: Some("old".into()),
+                part: Some("queued-a".into()),
+                field: None,
+            },
+        )],
+    )
+    .await;
+    f.assert_streak("warn");
+}
