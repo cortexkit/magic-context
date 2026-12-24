@@ -3,6 +3,7 @@
 pub(crate) mod backend;
 pub mod chat_copy;
 pub mod check;
+pub mod copies;
 pub mod harness_map;
 pub mod list;
 pub mod old_store;
@@ -84,6 +85,7 @@ mod retire_tests {
             module: Arc::new(ContextDb::create_for_tests(&path).unwrap()),
             session_store: dir.path().join("sessions.db"),
             journal: Arc::new(Journal::in_memory()),
+            copies: Default::default(),
         });
         let host = Arc::new(TestHost::new(
             rusqlite::Connection::open(&path).unwrap(),

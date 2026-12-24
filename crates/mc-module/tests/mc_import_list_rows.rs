@@ -248,7 +248,7 @@ async fn thalamus_v2_nullable_stored_parts_keep_call_identity_but_not_positions(
     let bytes = serde_json::to_vec(&body).unwrap();
     let list = synthetic(&bytes, 3, ListFormat::Thalamus).await.unwrap();
 
-    let mut db = rusqlite::Connection::open_in_memory().unwrap();
+    let db = rusqlite::Connection::open_in_memory().unwrap();
     db.execute_batch(&include_str!("../testdata/context-schema.sql").replace(":applied_at", "0"))
         .unwrap();
     db.execute_batch(
@@ -262,7 +262,7 @@ async fn thalamus_v2_nullable_stored_parts_keep_call_identity_but_not_positions(
         harness: "pi".into(),
         session: "old".into(),
     };
-    let positions = positions::build(&mut db, &source, &list, None).unwrap();
+    let positions = positions::build(&db, &source, &list, None).unwrap();
     let plan = tags::build(Some(&db), &source, &positions, 100).unwrap();
     assert_eq!(plan.tag_checkpoint, 102);
     assert_eq!(plan.tags_unresolved, 2);

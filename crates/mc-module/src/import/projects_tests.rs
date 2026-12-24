@@ -500,9 +500,14 @@ async fn after_import_project_only_what_it_did_not_copy_is_left() {
         folders: vec![first.folder.clone()],
         old_projects: Vec::new(),
     };
-    let done = super::super::project::project(request, &fixture.old, fixture.module.clone())
-        .await
-        .unwrap();
+    let done = super::super::project::project(
+        request,
+        &fixture.old,
+        fixture.module.clone(),
+        &Default::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!((done.memories, done.notes), (3, 1));
     let reply = fixture.find().await;
     assert!(reply.projects.is_empty(), "all were copied: {reply:?}");

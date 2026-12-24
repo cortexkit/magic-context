@@ -10,7 +10,7 @@ use rusqlite::{
 };
 use serde_json::json;
 
-use super::snapshot::{self, Snapshot};
+use super::copies::{Copies, PreparedCopy};
 use super::wire::{ProjectCounts, ProjectDone, ProjectParams};
 use super::{origins::SourceKey, project_tables};
 use crate::context_db::ContextDb;
@@ -19,15 +19,18 @@ use crate::legacy_projects::{key, memories, IMPORT_BATCH};
 pub(super) const BATCH_LIMIT: i64 = IMPORT_BATCH as i64;
 
 /// Copy the knowledge for `import.project`. Pass the operation's own
-/// module store handle; its connection hosts the attached private snapshot.
+/// module store handle; its connection hosts the attached private snapshot,
+/// which `copies` shares between the operations of an import.
 pub async fn project(
     params: ProjectParams,
     old_store_path: &Path,
     module: Arc<ContextDb>,
+    copies: &Copies,
 ) -> Result<ProjectDone, Refusal> {
     let old_store_path = old_store_path.to_owned();
+    let copies = copies.clone();
     tokio::task::spawn_blocking(move || {
-        project_blocking(&params, &old_store_path, &module, |folder| {
+        project_blocking(&params, &old_store_path, &module, &copies, |folder| {
             key::with_git(folder, key::GIT_TIMEOUT)
         })
     })
@@ -39,6 +42,7 @@ fn project_blocking(
     params: &ProjectParams,
     old_store_path: &Path,
     module: &ContextDb,
+    copies: &Copies,
     git_key: impl Fn(&Path) -> Result<String, String>,
 ) -> Result<ProjectDone, Refusal> {
     let mut done = ProjectDone {
@@ -49,7 +53,10 @@ fn project_blocking(
         user_memories: 0,
         already_present: ProjectCounts::default(),
     };
-    let Some(snapshot) = snapshot::take(old_store_path, module).map_err(wire_refusal)? else {
+    let Some(snapshot) = copies
+        .take(&params.import_id, old_store_path, module)
+        .map_err(wire_refusal)?
+    else {
         return Ok(done);
     };
     // Folder keys and `old_projects` ids are both keys of the 0.49 store, so
@@ -99,12 +106,12 @@ fn resolve_keys(
 
 fn with_snapshot<T>(
     conn: &mut Connection,
-    snapshot: &Snapshot,
+    snapshot: &PreparedCopy,
     apply: impl FnOnce(&mut Connection) -> rusqlite::Result<T>,
 ) -> rusqlite::Result<T> {
     conn.execute(
-        "ATTACH DATABASE CAST(?1 AS TEXT) AS import_source",
-        [snapshot.path().as_os_str().as_encoded_bytes()],
+        "ATTACH DATABASE ?1 AS import_source",
+        [snapshot.read_only_uri()?],
     )?;
     let result = apply(conn);
     let clean = conn.execute_batch("DROP TABLE IF EXISTS temp.import_memory_sources;");
@@ -596,7 +603,7 @@ mod tests {
         let params = request(&repo);
         // Inject a timeout at the git boundary so the test isn't at the mercy
         // of a host command's speed or the process-wide PATH.
-        let failed = project_blocking(&params, &old_path, &db, |folder| {
+        let failed = project_blocking(&params, &old_path, &db, &Copies::default(), |folder| {
             assert_eq!(folder, repo);
             Err("git did not finish within 5000 ms".into())
         })
@@ -616,7 +623,7 @@ mod tests {
             ],
             ..params
         };
-        let done = project_blocking(&params, &old_path, &db, |folder| {
+        let done = project_blocking(&params, &old_path, &db, &Copies::default(), |folder| {
             key::with_git(folder, key::GIT_TIMEOUT)
         })
         .unwrap();
@@ -646,7 +653,10 @@ mod tests {
         .unwrap();
         let db = ContextDb::create(&dir.path().join("mc.db")).unwrap();
         let mut params = request(&folder);
-        project_blocking(&params, &old_path, &db, |_| unreachable!("outside git")).unwrap();
+        project_blocking(&params, &old_path, &db, &Copies::default(), |_| {
+            unreachable!("outside git")
+        })
+        .unwrap();
         db.with_connection(|conn| {
             delete_session(
                 conn,
@@ -658,8 +668,10 @@ mod tests {
         })
         .unwrap();
         params.import_id = "after-retirement".into();
-        let retired =
-            project_blocking(&params, &old_path, &db, |_| unreachable!("outside git")).unwrap();
+        let retired = project_blocking(&params, &old_path, &db, &Copies::default(), |_| {
+            unreachable!("outside git")
+        })
+        .unwrap();
         assert_eq!(
             (
                 retired.memories,
@@ -673,8 +685,10 @@ mod tests {
         db.with_connection(|conn| conn.execute("DELETE FROM memories WHERE level = 'project'", []))
             .unwrap();
         params.import_id = "after-user-deletion".into();
-        let deleted =
-            project_blocking(&params, &old_path, &db, |_| unreachable!("outside git")).unwrap();
+        let deleted = project_blocking(&params, &old_path, &db, &Copies::default(), |_| {
+            unreachable!("outside git")
+        })
+        .unwrap();
         assert_eq!((deleted.memories, deleted.already_present.memories), (0, 1));
     }
 
@@ -706,15 +720,20 @@ mod tests {
             [content],
         ).unwrap();
         let mut params = request(dir.path());
-        let first = project(params.clone(), &old_path, receiver.db.clone())
-            .await
-            .unwrap();
+        let first = project(
+            params.clone(),
+            &old_path,
+            receiver.db.clone(),
+            &Copies::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(first.user_memories, 1);
         assert_eq!(receiver.live(), [content]);
         assert_eq!(receiver.value::<i64>("SELECT superseded_by_memory_id FROM memories WHERE status = 'archived' AND global_id IS NULL"), survivor);
         assert_eq!(receiver.value::<i64>("SELECT count(*) FROM replica_outbox AS o JOIN memories AS m ON m.id = o.local_id WHERE o.kind = 'memory' AND o.change = 'create' AND m.status = 'archived'"), 1);
         params.import_id = "repeat".into();
-        let repeat = project(params, &old_path, receiver.db.clone())
+        let repeat = project(params, &old_path, receiver.db.clone(), &Copies::default())
             .await
             .unwrap();
         assert_eq!(

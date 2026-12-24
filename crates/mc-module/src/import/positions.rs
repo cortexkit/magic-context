@@ -298,9 +298,11 @@ struct StoredSummary {
 
 /// Build positions from a private import snapshot. `opencode_db` must come
 /// from the listing source, not from an import request or a default path.
-/// Only trailing compartments are deleted, and only on successful mapping.
+/// Summaries past the last listed message are only counted. Their rows stay
+/// in the snapshot: other imports read the same file, and a longer list of
+/// this chat can still use them.
 pub fn build<'a>(
-    snapshot: &mut Connection,
+    snapshot: &Connection,
     source: &Source,
     list: &'a ImportList,
     opencode_db: Option<&Path>,
@@ -309,7 +311,7 @@ pub fn build<'a>(
 }
 
 pub(super) fn plan<'a>(
-    snapshot: Option<&mut Connection>,
+    snapshot: Option<&Connection>,
     source: &Source,
     list: &'a ImportList,
     opencode_db: Option<&Path>,
@@ -325,11 +327,10 @@ pub(super) fn plan<'a>(
         validate_unmapped(list)?;
         return Ok(positions);
     };
-    let transaction = snapshot.transaction().map_err(snapshot_error)?;
     for &harness in harnesses {
-        let summaries = load_summaries(&transaction, &source.session, harness)?;
+        let summaries = load_summaries(snapshot, &source.session, harness)?;
         if list.messages.is_empty() {
-            positions.summaries_left_out += delete_trailing(&transaction, &summaries)?;
+            positions.summaries_left_out += summaries.len() as u64;
             continue;
         }
         // An OpenCode 2 chat with no summaries or tags can still hold bare
@@ -337,16 +338,16 @@ pub(super) fn plan<'a>(
         // Where 0.49's recorded numbering differs from the list's, the raw
         // ordinal names another row, so its recorded history is mapped too.
         if summaries.is_empty()
-            && !has_tags(&transaction, &source.session, harness)?
+            && !has_tags(snapshot, &source.session, harness)?
             && !(harness == "opencode2"
                 && list.newest.is_some()
-                && has_history(&transaction, &source.session, harness)?)
+                && has_history(snapshot, &source.session, harness)?)
         {
             continue;
         }
         let newest = validate_list(list, &mut positions)?;
         map_history(
-            &transaction,
+            snapshot,
             &mut positions,
             (harness, harnesses),
             &source.session,
@@ -387,7 +388,6 @@ pub(super) fn plan<'a>(
             return Err(mismatch(cause, "Retained summary ranges overlap."));
         }
     }
-    transaction.commit().map_err(snapshot_error)?;
     Ok(positions)
 }
 
@@ -505,19 +505,6 @@ fn has_history(snapshot: &Connection, session: &str, harness: &str) -> Result<bo
         .map_err(snapshot_error)
 }
 
-fn delete_trailing(snapshot: &Connection, summaries: &[StoredSummary]) -> Result<u64, Refusal> {
-    if summaries.is_empty() {
-        return Ok(0);
-    }
-    let mut delete = snapshot
-        .prepare("DELETE FROM compartments WHERE id = ?1")
-        .map_err(snapshot_error)?;
-    for summary in summaries {
-        delete.execute([summary.id]).map_err(snapshot_error)?;
-    }
-    Ok(summaries.len() as u64)
-}
-
 fn pi_numbering(out: &mut Positions<'_>, newest: &Cursor) -> Result<Numbering, Refusal> {
     let rows: Vec<_> = out
         .rows
@@ -615,7 +602,7 @@ fn map_history(
     let keep = last_listed
         .max(last_historical)
         .map_or(0, |index| index + 1);
-    out.summaries_left_out += delete_trailing(snapshot, &summaries[keep..])?;
+    out.summaries_left_out += (summaries.len() - keep) as u64;
     summaries.truncate(keep);
 
     // Rows the OpenCode 2 conversion added to a converted OpenCode 1 chat.
@@ -637,7 +624,12 @@ fn map_history(
         }
         (Some(numbering), None) => Mapping::Plugin(
             numbering
-                .align_pi(snapshot, harness, session)
+                .align_pi_summaries(snapshot, harness, session, || {
+                    Ok(summaries
+                        .iter()
+                        .map(|summary| summary.range.clone())
+                        .collect())
+                })
                 .map_err(numbering_error)?,
         ),
         (None, _) if harness == "opencode" => {

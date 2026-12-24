@@ -57,3 +57,35 @@ async fn import_refuses_federated_and_flow_scoped_routes_at_bind() {
     assert!(format!("{decision:?}").contains("Accept"), "{decision:?}");
     assert!(handler.import_bound.lock().unwrap().contains_key(&13));
 }
+
+/// Log a slow answer to `body` that took `elapsed_ms`, and return the lines.
+fn slow_answer(elapsed_ms: u64, body: &str) -> String {
+    crate::test_log::logged(|| {
+        log_slow_answer(
+            Duration::from_millis(elapsed_ms),
+            body.as_bytes(),
+            None,
+            "",
+            None,
+        );
+    })
+    .1
+}
+
+#[test]
+fn an_import_that_answers_still_running_on_time_is_not_a_slow_answer() {
+    for op in ["import.project", "import.run"] {
+        let body = format!(r#"{{"method":"{op}","params":{{}}}}"#);
+        for on_time in [1500, 5000, 6000] {
+            let logs = slow_answer(on_time, &body);
+            assert!(!logs.contains("WARN"), "{op} after {on_time} ms: {logs}");
+        }
+        let logs = slow_answer(6001, &body);
+        assert!(logs.contains("WARN"), "{logs}");
+        assert!(logs.contains("ck-mc slow answer"), "{logs}");
+        assert!(logs.contains(op), "{logs}");
+    }
+    // The other import operations read one page and have no such wait.
+    let logs = slow_answer(1500, r#"{"method":"import.check","params":{}}"#);
+    assert!(logs.contains("WARN"), "{logs}");
+}

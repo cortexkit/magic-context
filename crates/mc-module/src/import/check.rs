@@ -26,7 +26,10 @@ pub async fn check(
     })?;
     let old_store_path = old_store_path.to_owned();
     tokio::task::spawn_blocking(move || {
-        let old = old_store::read(&old_store_path, &module, |conn| {
+        // These numbers only prepare the import, which reads from a checked
+        // copy. Walking every page of the old store for one chat's numbers
+        // would take minutes on a large one, so read them as the listing does.
+        let old = old_store::read_listing(&old_store_path, &module, |conn| {
             read_history(conn, &source.session, mapped)
         })
         .map_err(|old_store::Busy| busy())?;

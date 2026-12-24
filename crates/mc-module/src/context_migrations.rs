@@ -588,18 +588,44 @@ pub(crate) fn upgrade(connection: &mut Connection, found: i64) -> Result<i64, St
 
 /// The legacy catch-up is allowed only on the import op's private backup.
 /// Normal module opens still go straight to `upgrade` and refuse these versions.
+/// The migrations' log lines are about mc.db, so the whole upgrade of a backup
+/// gets one line of its own instead.
 pub(crate) fn upgrade_snapshot(connection: &mut Connection, found: i64) -> Result<i64, String> {
+    let mut from = found;
     if (OLDEST_PLUGIN_SCHEMA..i64::from(PLUGIN_SCHEMA_VERSION)).contains(&found) {
         catch_up::catch_up(connection, found, now_ms())?;
-        return upgrade(connection, i64::from(PLUGIN_SCHEMA_VERSION));
+        from = i64::from(PLUGIN_SCHEMA_VERSION);
     }
-    upgrade(connection, found)
+    let version = migrate(connection, from, SCHEMA_VERSION, |_| ())?;
+    tracing::info!(
+        from = found,
+        to = version,
+        "ck-mc: upgraded the import copy of the old store"
+    );
+    Ok(version)
 }
 
 /// [`upgrade`], stopping after migration `last`. A test brings a store to an
 /// earlier version this way, fills it through that version's writers, and
 /// then applies the next migration to rows as they really were.
 fn upgrade_through(connection: &mut Connection, found: i64, last: u32) -> Result<i64, String> {
+    migrate(connection, found, last, |migration| {
+        tracing::info!(
+            version = %migration.version,
+            migration = %migration.description,
+            "ck-mc: mc.db migrated to a new schema version"
+        );
+    })
+}
+
+/// Apply the migrations after `found` through `last`, telling `applied` about
+/// each one.
+fn migrate(
+    connection: &mut Connection,
+    found: i64,
+    last: u32,
+    applied: impl Fn(&Migration),
+) -> Result<i64, String> {
     if found == i64::from(SCHEMA_VERSION) {
         return Ok(found);
     }
@@ -620,11 +646,7 @@ fn upgrade_through(connection: &mut Connection, found: i64, last: u32) -> Result
     {
         apply(connection, migration)
             .map_err(|error| format!("migration {}: {error}", migration.version))?;
-        tracing::info!(
-            version = %migration.version,
-            migration = %migration.description,
-            "ck-mc: mc.db migrated to a new schema version"
-        );
+        applied(migration);
         at = i64::from(migration.version);
     }
     Ok(at)
@@ -1030,10 +1052,12 @@ fn drop_write_guards(tx: &Transaction) -> rusqlite::Result<()> {
             |row| row.get(0),
         )?
     };
-    tracing::info!(
-        guarded_count = %guarded,
-        "ck-mc: mc.db migration 106 removed the old Rust transform mode's write guards"
-    );
+    if !crate::import::snapshot::is_copy(tx) {
+        tracing::info!(
+            guarded_count = %guarded,
+            "ck-mc: mc.db migration 106 removed the old Rust transform mode's write guards"
+        );
+    }
     tx.execute_batch(
         "DROP TRIGGER IF EXISTS memories_authority_guard_insert;
          DROP TRIGGER IF EXISTS memories_authority_guard_update;
@@ -1441,7 +1465,7 @@ fn git_commits_per_project_108(tx: &Transaction) -> rusqlite::Result<()> {
         [],
         |row| row.get(0),
     )?;
-    if orphaned > 0 {
+    if orphaned > 0 && !crate::import::snapshot::is_copy(tx) {
         tracing::info!(
             orphaned_count = %orphaned,
             "ck-mc: mc.db migration 108 dropped orphaned commit vectors"

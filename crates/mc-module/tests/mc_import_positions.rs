@@ -92,7 +92,7 @@ fn list(messages: Vec<HostMessage>) -> ImportList {
 }
 
 fn positions<'a>(
-    db: &mut Connection,
+    db: &Connection,
     harness: &str,
     list: &'a ImportList,
     database: Option<&Path>,
@@ -123,14 +123,24 @@ fn bounds(positions: &Positions<'_>) -> Vec<(i64, i64, &'static str)> {
         .collect()
 }
 
+/// The last ordinals of the summaries the copy holds, in sequence order.
+fn stored_ends(db: &Connection) -> Vec<i64> {
+    db.prepare("SELECT end_message FROM compartments ORDER BY sequence")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
 #[test]
 fn omp_history_before_reset_is_detached_and_has_no_cut() {
-    let mut db = snapshot();
+    let db = snapshot();
     // No alignment input should reserve a slot for each pre-reset ordinal.
     let end = 1_i64 << 40;
     summary(&db, "omp", 1, (end - 2, "old-u"), (end, "old-a"));
     let list = list(vec![message("u", 1, "user"), message("a", 2, "assistant")]);
-    let mapped = positions(&mut db, "oh-my-pi", &list, None).unwrap();
+    let mapped = positions(&db, "oh-my-pi", &list, None).unwrap();
     assert_eq!(mapped.omp_offset, Some(end));
     assert_eq!(bounds(&mapped), [(0, 0, "omp")]);
     assert!(mapped.summaries[0].start_message_id.is_empty());
@@ -152,7 +162,7 @@ fn omp_history_before_reset_is_detached_and_has_no_cut() {
 
 #[test]
 fn omp_keeps_both_sides_of_reset_in_destination_coordinates() {
-    let mut db = snapshot();
+    let db = snapshot();
     summary(&db, "omp", 1, (1, "old-u"), (9, "old-a"));
     summary(&db, "omp", 2, (11, "u"), (13, "synth-user-r1"));
     summary(&db, "omp", 3, (87, "a2"), (90, "not-listed"));
@@ -168,7 +178,7 @@ fn omp_keeps_both_sides_of_reset_in_destination_coordinates() {
         },
         message("a2", 6, "assistant"),
     ]);
-    let mapped = positions(&mut db, "oh-my-pi", &list, None).unwrap();
+    let mapped = positions(&db, "oh-my-pi", &list, None).unwrap();
     assert_eq!(mapped.omp_offset, Some(10));
     assert_eq!(bounds(&mapped), [(0, 0, "omp"), (1, 5, "omp")]);
     assert_eq!(mapped.range("omp", 11, 13), Some((1, 5)));
@@ -185,23 +195,18 @@ fn omp_keeps_both_sides_of_reset_in_destination_coordinates() {
     assert_eq!(mapped.row_for("r2"), Some(4));
     assert_eq!(mapped.summaries_left_out, 1);
     assert_eq!(mapped.alignment_warnings, 0);
-    assert_eq!(
-        db.query_row("SELECT max(end_message) FROM compartments", [], |row| row
-            .get::<_, i64>(
-            0
-        ))
-        .unwrap(),
-        13
-    );
+    // The plan leaves the summary past the list out; the copy still holds it
+    // for another import of this chat.
+    assert_eq!(stored_ends(&db), [9, 13, 90]);
 }
 
 #[test]
 fn omp_uses_provenance_without_a_listed_summary_boundary() {
-    let mut db = snapshot();
+    let db = snapshot();
     summary(&db, "omp", 1, (1, "old-u"), (9, "old-a"));
     source_ordinal(&db, "omp", 21, "u");
     let list = list(vec![message("u", 1, "user"), message("a", 2, "assistant")]);
-    let mapped = positions(&mut db, "oh-my-pi", &list, None).unwrap();
+    let mapped = positions(&db, "oh-my-pi", &list, None).unwrap();
     assert_eq!(mapped.omp_offset, Some(20));
     assert_eq!(mapped.cut(), None);
     assert_eq!(mapped.ordinal_at_row(1), Some(22));
@@ -209,14 +214,14 @@ fn omp_uses_provenance_without_a_listed_summary_boundary() {
 
 #[test]
 fn omp_summary_crossing_the_reset_starts_at_the_first_listed_row() {
-    let mut db = snapshot();
+    let db = snapshot();
     summary(&db, "omp", 1, (8, "old-u"), (12, "a"));
     let list = list(vec![
         message("u", 1, "user"),
         message("a", 2, "assistant"),
         message("tail", 3, "user"),
     ]);
-    let mapped = positions(&mut db, "oh-my-pi", &list, None).unwrap();
+    let mapped = positions(&db, "oh-my-pi", &list, None).unwrap();
     assert_eq!(mapped.omp_offset, Some(10));
     assert_eq!(bounds(&mapped), [(1, 2, "omp")]);
     assert_eq!(mapped.summaries[0].start_message_id, "u");
@@ -227,24 +232,24 @@ fn omp_summary_crossing_the_reset_starts_at_the_first_listed_row() {
 #[test]
 fn omp_refuses_conflicting_offsets_from_boundaries_or_provenance() {
     let list = list(vec![message("u", 1, "user"), message("a", 2, "assistant")]);
-    let mut db = snapshot();
+    let db = snapshot();
     summary(&db, "omp", 1, (11, "u"), (12, "a"));
     source_ordinal(&db, "omp", 13, "a");
     assert_cause(
-        positions(&mut db, "oh-my-pi", &list, None),
+        positions(&db, "oh-my-pi", &list, None),
         ListMismatchCause::OmpOffsetConflict,
     );
-    let mut db = snapshot();
+    let db = snapshot();
     summary(&db, "omp", 1, (11, "u"), (13, "a"));
     assert_cause(
-        positions(&mut db, "oh-my-pi", &list, None),
+        positions(&db, "oh-my-pi", &list, None),
         ListMismatchCause::OmpOffsetConflict,
     );
 }
 
 #[test]
-fn pi_keeps_synthetic_end_and_skipped_entries_but_deletes_trailing_before_alignment() {
-    let mut db = snapshot();
+fn pi_keeps_synthetic_end_and_skipped_entries_but_leaves_trailing_out_of_alignment() {
+    let db = snapshot();
     summary(&db, "pi", 1, (1, "u"), (3, "synth-user-r"));
     // This would make align_pi reject: its range starts at a listed id with
     // an inconsistent ordinal and ends at an unplaceable id.
@@ -257,7 +262,7 @@ fn pi_keeps_synthetic_end_and_skipped_entries_but_deletes_trailing_before_alignm
         pi("r2", Some(5), "message", Some("toolResult"), true),
         message("a2", 6, "assistant"),
     ]);
-    let mapped = positions(&mut db, "pi", &list, None).unwrap();
+    let mapped = positions(&db, "pi", &list, None).unwrap();
     assert_eq!(bounds(&mapped), [(1, 5, "pi")]);
     assert_eq!(mapped.range("pi", 1, 1), Some((1, 2)));
     assert_eq!(mapped.range("pi", 3, 3), Some((4, 5)));
@@ -265,36 +270,29 @@ fn pi_keeps_synthetic_end_and_skipped_entries_but_deletes_trailing_before_alignm
     assert_eq!(mapped.row_for("synth-user-r"), Some(3));
     assert_eq!(mapped.cut(), Some((5, "r2")));
     assert_eq!(mapped.summaries_left_out, 1);
-    let stored: (i64, String, i64) = db
-        .query_row(
-            "SELECT end_message, end_message_id, count(*) FROM compartments",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .unwrap();
     assert_eq!(
-        stored,
-        (3, "synth-user-r".into(), 1),
-        "snapshot coordinates must not be rewritten"
+        stored_ends(&db),
+        [3, 9],
+        "the plan must neither rewrite nor remove a stored summary"
     );
 }
 
 #[test]
 fn pi_refuses_fallback_but_accepts_an_exactly_located_missing_message() {
-    let mut db = snapshot();
+    let db = snapshot();
     summary(&db, "pi", 1, (1, "u"), (3, "a"));
     let list = list(vec![message("u", 1, "user"), message("a", 2, "assistant")]);
     assert_cause(
-        positions(&mut db, "pi", &list, None),
+        positions(&db, "pi", &list, None),
         ListMismatchCause::PiAlignmentFallback,
     );
     source_ordinal(&db, "pi", 2, "");
     assert_cause(
-        positions(&mut db, "pi", &list, None),
+        positions(&db, "pi", &list, None),
         ListMismatchCause::PiAlignmentFallback,
     );
     source_ordinal(&db, "pi", 2, "lost");
-    let mapped = positions(&mut db, "pi", &list, None).unwrap();
+    let mapped = positions(&db, "pi", &list, None).unwrap();
     assert_eq!(bounds(&mapped), [(1, 2, "pi")]);
     assert_eq!(mapped.range("pi", 2, 2), None);
     assert_eq!(mapped.alignment_warnings, 0);
@@ -302,7 +300,7 @@ fn pi_refuses_fallback_but_accepts_an_exactly_located_missing_message() {
 
 #[test]
 fn pi_refuses_an_interior_marker_even_with_a_provenance_row_for_its_id() {
-    let mut db = snapshot();
+    let db = snapshot();
     summary(&db, "pi", 1, (1, "u"), (3, "a"));
     source_ordinal(&db, "pi", 2, "marker");
     let list = list(vec![
@@ -311,7 +309,7 @@ fn pi_refuses_an_interior_marker_even_with_a_provenance_row_for_its_id() {
         message("a", 2, "assistant"),
     ]);
     assert_cause(
-        positions(&mut db, "pi", &list, None),
+        positions(&db, "pi", &list, None),
         ListMismatchCause::InteriorGap,
     );
 }
@@ -351,12 +349,12 @@ fn converted_opencode_reads_v1_order_and_merges_with_native_opencode2_ranges() {
         row("m3", Some(4)),
         row("tail", Some(5)),
     ]);
-    let mut db = snapshot();
+    let db = snapshot();
     // Deliberately put the OC2 sequence first: merge order is by translated
     // ordinal, not by stored sequence or the order of the harness map.
     summary(&db, "opencode2", 1, (3, "m2"), (4, "m3"));
     summary(&db, "opencode", 2, (1, "m1"), (1, "m1"));
-    let mapped = positions(&mut db, "opencode2", &list, Some(&database)).unwrap();
+    let mapped = positions(&db, "opencode2", &list, Some(&database)).unwrap();
     assert_eq!(bounds(&mapped), [(1, 2, "opencode"), (3, 4, "opencode2")]);
     assert_eq!(mapped.range("opencode", 1, 1), Some((1, 2)));
     assert_eq!(mapped.range("opencode2", 3, 3), Some((3, 3)));
@@ -364,11 +362,11 @@ fn converted_opencode_reads_v1_order_and_merges_with_native_opencode2_ranges() {
     assert_eq!(mapped.cut(), Some((4, "m3")));
     assert_eq!(fs::read(&database).unwrap(), before);
 
-    let mut db = snapshot();
+    let db = snapshot();
     summary(&db, "opencode", 1, (1, "m1"), (1, "m1"));
     summary(&db, "opencode2", 2, (2, "added"), (4, "m3"));
     assert_cause(
-        positions(&mut db, "opencode2", &list, Some(&database)),
+        positions(&db, "opencode2", &list, Some(&database)),
         ListMismatchCause::MixedHistoryOverlap,
     );
 }
@@ -388,14 +386,14 @@ fn reading_the_opencode_database_creates_no_sidecar() {
     let sidecars = ["opencode.db-wal", "opencode.db-shm"].map(|name| dir.path().join(name));
     assert!(sidecars.iter().all(|path| !path.exists()));
     let before = fs::read(&database).unwrap();
-    let mut db = snapshot();
+    let db = snapshot();
     summary(&db, "opencode", 1, (1, "m1"), (2, "m2"));
     let list = list(vec![
         row("m1", Some(1)),
         row("m2", Some(2)),
         row("m3", Some(3)),
     ]);
-    let mapped = positions(&mut db, "opencode2", &list, Some(&database)).unwrap();
+    let mapped = positions(&db, "opencode2", &list, Some(&database)).unwrap();
     assert_eq!(bounds(&mapped), [(1, 2, "opencode")]);
     assert_eq!(fs::read(&database).unwrap(), before);
     for path in sidecars {
@@ -411,17 +409,17 @@ fn opencode1_requires_the_v1_table_and_a_convertible_order() {
     conn.execute_batch("CREATE TABLE session_message (id TEXT);")
         .unwrap();
     drop(conn);
-    let mut db = snapshot();
+    let db = snapshot();
     summary(&db, "opencode", 1, (1, "m1"), (2, "m2"));
     let normal = list(vec![row("m1", Some(1)), row("m2", Some(2))]);
     assert_cause(
-        positions(&mut db, "opencode2", &normal, Some(&database)),
+        positions(&db, "opencode2", &normal, Some(&database)),
         ListMismatchCause::Opencode1OrderUnavailable,
     );
     v1_table(&database);
     let swapped = list(vec![row("m2", Some(1)), row("m1", Some(2))]);
     assert_cause(
-        positions(&mut db, "opencode2", &swapped, Some(&database)),
+        positions(&db, "opencode2", &swapped, Some(&database)),
         ListMismatchCause::OrderDiffers,
     );
     let added_first = list(vec![
@@ -430,7 +428,7 @@ fn opencode1_requires_the_v1_table_and_a_convertible_order() {
         row("m2", Some(3)),
     ]);
     assert_cause(
-        positions(&mut db, "opencode2", &added_first, Some(&database)),
+        positions(&db, "opencode2", &added_first, Some(&database)),
         ListMismatchCause::AddedRowFirst,
     );
     // A message the runner's list leaves out (an empty one, for example) is
@@ -441,13 +439,13 @@ fn opencode1_requires_the_v1_table_and_a_convertible_order() {
         [],
     )
     .unwrap();
-    let mapped = positions(&mut db, "opencode2", &omitted, Some(&database)).unwrap();
+    let mapped = positions(&db, "opencode2", &omitted, Some(&database)).unwrap();
     assert_eq!(bounds(&mapped), [(1, 2, "opencode")]);
 }
 
 #[test]
 fn opencode2_does_not_collapse_native_finished_summary_rows() {
-    let mut db = snapshot();
+    let db = snapshot();
     summary(&db, "opencode2", 1, (2, "finished"), (3, "a"));
     let rows = vec![
         row("u", Some(1)),
@@ -458,7 +456,7 @@ fn opencode2_does_not_collapse_native_finished_summary_rows() {
         row("a", Some(3)),
     ];
     let list = list(rows);
-    let mapped = positions(&mut db, "opencode2", &list, None).unwrap();
+    let mapped = positions(&db, "opencode2", &list, None).unwrap();
     assert_eq!(bounds(&mapped), [(2, 3, "opencode2")]);
     assert_eq!(mapped.ordinal_at_row(1), Some(2));
     assert_eq!(mapped.cut(), Some((3, "a")));
@@ -466,16 +464,18 @@ fn opencode2_does_not_collapse_native_finished_summary_rows() {
 
 #[test]
 fn empty_list_or_empty_history_needs_no_numbering() {
-    let mut db = snapshot();
+    let db = snapshot();
     summary(&db, "opencode", 1, (1, "m1"), (1, "m1"));
     let empty = list(Vec::new());
-    let mapped = positions(&mut db, "opencode2", &empty, None).unwrap();
+    let mapped = positions(&db, "opencode2", &empty, None).unwrap();
     assert_eq!(mapped.summaries_left_out, 1);
+    assert!(mapped.summaries.is_empty());
+    assert_eq!(stored_ends(&db), [1]);
     assert_eq!(mapped.cut(), None);
 
     // A row without Pi metadata would not build valid Pi numbering.
     let raw = list(vec![row("x", Some(1))]);
-    let mapped = positions(&mut db, "pi", &raw, None).unwrap();
+    let mapped = positions(&db, "pi", &raw, None).unwrap();
     assert!(mapped.summaries.is_empty());
     assert_eq!(mapped.alignment_warnings, 0);
     assert_eq!(mapped.cut(), None);

@@ -756,7 +756,9 @@ async fn recorded_pages_merge_history_at_both_schemas_without_writes() {
 #[tokio::test]
 async fn listing_skips_unrelated_pages_but_import_still_checks_the_whole_store() {
     use mc_module::import::{
-        check, snapshot,
+        check,
+        copies::Copies,
+        snapshot,
         wire::{CheckParams, Refusal as ImportRefusal, Source},
     };
     use std::io::{Seek, SeekFrom, Write};
@@ -808,10 +810,16 @@ async fn listing_skips_unrelated_pages_but_import_still_checks_the_whole_store()
         project_id: None,
         agent_id: None,
     };
-    let refused = check::check(params, &stores.old, stores.module.clone())
+    // The numbers for one chat only prepare its import, so they are read like
+    // the listing. The copy the import reads from is checked whole.
+    let checked = check::check(params, &stores.old, stores.module.clone())
         .await
-        .unwrap_err();
-    assert_eq!(refused.code, "busy");
+        .unwrap();
+    assert_eq!((checked.floor, checked.summaries), (50, 2));
+    assert!(matches!(
+        Copies::default().take("test-import", &stores.old, &stores.module),
+        Err(ImportRefusal::Busy { .. })
+    ));
     assert!(matches!(
         snapshot::take(&stores.old, &stores.module),
         Err(ImportRefusal::Busy { .. })

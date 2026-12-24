@@ -1,13 +1,23 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use cortexkit_role_compaction::wire::Refusal;
 use mc_module::context_db::ContextDb;
-use mc_module::import::project::project;
+use mc_module::import::copies::Copies;
 use mc_module::import::wire::{ProjectDone, ProjectParams};
 use rusqlite::{params, types::FromSql, Connection};
 
 const SCHEMA_95: &str = include_str!("../testdata/context-schema-95.sql");
 const SCHEMA_105: &str = include_str!("../testdata/context-schema.sql");
+
+/// One operation with a copy of the old store to itself.
+async fn project(
+    params: ProjectParams,
+    old: &Path,
+    module: Arc<ContextDb>,
+) -> Result<ProjectDone, Refusal> {
+    mc_module::import::project::project(params, old, module, &Copies::default()).await
+}
 
 struct Fixture {
     dir: tempfile::TempDir,

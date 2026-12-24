@@ -1,15 +1,17 @@
-//! The private, writable backup used by a project or chat import.
+//! Make the private backup of the old store that project and chat imports
+//! read. [`super::copies`] keeps one and shares it between operations.
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
-use super::old_store::{self, OldStoreRead};
+use super::old_store::{self, OldStoreRead, ReadCost};
 use super::wire::{BusyDetail, Cause, Refusal, StoreUnavailableCause};
 use crate::context_db::ContextDb;
 
@@ -19,8 +21,7 @@ const RANDOM_LEN: usize = 16;
 const SIDECARS: [&str; 4] = ["", "-journal", "-wal", "-shm"];
 
 /// Owns the upgraded connection and its backing file. Close the connection
-/// before removing the file. An op that attaches this file to another
-/// connection must detach it before dropping the snapshot.
+/// before removing the file.
 #[derive(Debug)]
 pub struct Snapshot {
     connection: Connection,
@@ -35,12 +36,33 @@ impl Snapshot {
     pub fn connection(&mut self) -> &mut Connection {
         &mut self.connection
     }
+
+    /// Close the only writable connection. The file is complete afterwards:
+    /// it keeps no journal beside it, so it can be opened as immutable.
+    pub(super) fn into_file(self) -> Result<NamedTempFile, Refusal> {
+        self.connection
+            .close()
+            .map_err(|(_, error)| backup_error(error))?;
+        Ok(self.file)
+    }
 }
 
-/// Prepare the one snapshot for an import, before its first module-store
-/// write. Nothing to import is not an error and does not create a file.
+/// Prepare a snapshot, before an operation's first module-store write.
+/// Nothing to import is not an error and does not create a file.
 pub fn take(old_store_path: &Path, module_store: &ContextDb) -> Result<Option<Snapshot>, Refusal> {
-    let read = old_store::read_once(old_store_path, module_store, copy);
+    let mut cost = ReadCost::default();
+    let mut copied = Duration::ZERO;
+    let read = old_store::read_once(
+        old_store_path,
+        module_store,
+        &mut cost,
+        |source, module_path| {
+            let started = Instant::now();
+            let snapshot = copy(source, module_path);
+            copied = started.elapsed();
+            snapshot
+        },
+    );
     let (schema, mut snapshot) = match read.map_err(|_| busy())? {
         OldStoreRead::None => return Ok(None),
         OldStoreRead::Unreadable { cause, .. } => {
@@ -48,8 +70,18 @@ pub fn take(old_store_path: &Path, module_store: &ContextDb) -> Result<Option<Sn
         }
         OldStoreRead::Plugin { schema, value } => (schema, value?),
     };
+    let started = Instant::now();
     crate::context_migrations::upgrade_snapshot(&mut snapshot.connection, schema)
         .map_err(|error| unavailable(StoreUnavailableCause::MigrationFailed, error))?;
+    // `check_ms` is 0 for a store with a WAL, which is not checked.
+    tracing::info!(
+        bytes = fs::metadata(snapshot.path()).map_or(0, |file| file.len()),
+        copy_ms = copied.as_millis(),
+        check_ms = cost.check.as_millis(),
+        upgrade_ms = started.elapsed().as_millis(),
+        had_wal = cost.had_wal,
+        "ck-mc: prepared a copy of the old store for imports"
+    );
     Ok(Some(snapshot))
 }
 
@@ -112,7 +144,7 @@ fn backup_error(error: rusqlite::Error) -> Refusal {
     snapshot_failed(error)
 }
 
-fn snapshot_failed(error: impl std::fmt::Display) -> Refusal {
+pub(super) fn snapshot_failed(error: impl std::fmt::Display) -> Refusal {
     unavailable(StoreUnavailableCause::SnapshotFailed, error.to_string())
 }
 
@@ -149,6 +181,15 @@ fn location(module_path: &Path) -> io::Result<(PathBuf, String)> {
     // startups must not remove one another's active snapshots.
     let prefix = format!("{PREFIX}{:x}-", Sha256::digest(name.as_encoded_bytes()));
     Ok((dir.to_owned(), prefix))
+}
+
+/// Whether this connection is open on a copy of an old store rather than on
+/// `mc.db`. The migrations run on both, and only `mc.db`'s are logged.
+pub(crate) fn is_copy(db: &Connection) -> bool {
+    db.path()
+        .and_then(|path| Path::new(path).file_name())
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with(PREFIX))
 }
 
 /// Called once under the serving lock, before any import task can run.
