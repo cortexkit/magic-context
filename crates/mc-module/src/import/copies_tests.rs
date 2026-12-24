@@ -43,6 +43,14 @@ impl Copies {
         self.0.probe.preparations.load(Ordering::SeqCst)
     }
 
+    /// A timer that is due gives up the kept copy before it waits for
+    /// anything, so a few turns of the runtime show whether one was.
+    async fn let_the_timer_run(&self) {
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+    }
+
     /// Hold every preparation until another operation waits for it. The wait
     /// ends after a while, so a rule that broke fails the count below it
     /// instead of hanging the test.
@@ -511,8 +519,9 @@ async fn the_copy_goes_five_minutes_after_its_last_use_and_never_during_one() {
     let second = machine.take(&copies, "import");
     drop(first);
     tokio::time::advance(60 * MINUTE).await;
-    tokio::task::yield_now().await;
-    assert_eq!(machine.copies_on_disk(), 1, "somebody still uses it");
+    copies.let_the_timer_run().await;
+    assert!(copies.0.lock().kept.is_some(), "somebody still uses it");
+    assert_eq!(machine.copies_on_disk(), 1);
     drop(second);
 
     // Another use restarts the wait.
@@ -520,10 +529,8 @@ async fn the_copy_goes_five_minutes_after_its_last_use_and_never_during_one() {
     drop(machine.take(&copies, "another"));
     assert_eq!(copies.preparations(), 1);
     tokio::time::advance(4 * MINUTE).await;
-    for _ in 0..10 {
-        tokio::task::yield_now().await;
-    }
-    std::thread::sleep(Duration::from_millis(50));
+    copies.let_the_timer_run().await;
+    assert!(copies.0.lock().kept.is_some(), "four minutes are not five");
     assert_eq!(machine.copies_on_disk(), 1);
     tokio::time::advance(MINUTE).await;
     machine.wait_for_copies_on_disk(0).await;
