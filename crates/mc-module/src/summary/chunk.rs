@@ -1241,26 +1241,38 @@ fn parse_ask_answer(body: &str) -> Option<(String, String)> {
     Some((question.to_owned(), answer.to_owned()))
 }
 
-/// Pull commit hashes out of assistant text. When the text talks about
-/// committing, merging or rebasing, the hashes move to the line's `commits:`
-/// list and leave the text.
+/// Pull commit hashes out of assistant text that talks about committing,
+/// merging or rebasing: they move to the line's `commits:` list and leave the
+/// text.
 fn compact_text_for_summary(text: &str) -> (String, Vec<String>) {
+    let found: Vec<_> = if commit_verb_regex().is_match(text) {
+        commit_hash_regex()
+            .captures_iter(text)
+            .map(|capture| (capture.get(0).unwrap(), capture.get(1).unwrap()))
+            .filter(|(whole, hash)| {
+                names_a_commit(hash.as_str(), &text[..whole.start()], &text[whole.end()..])
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mut hashes = Vec::new();
-    for capture in commit_hash_regex().captures_iter(text) {
-        let Some(hash) = capture.get(1).map(|value| value.as_str().to_lowercase()) else {
-            continue;
-        };
-        if !hashes.contains(&hash) {
+    for (_, hash) in &found {
+        let hash = hash.as_str().to_lowercase();
+        if hashes.len() < MAX_COMMITS_PER_BLOCK && !hashes.contains(&hash) {
             hashes.push(hash);
         }
-        if hashes.len() >= MAX_COMMITS_PER_BLOCK {
-            break;
-        }
     }
-    if hashes.is_empty() || !commit_verb_regex().is_match(text) {
+    if hashes.is_empty() {
         return (text.to_owned(), hashes);
     }
-    let mut stripped = commit_hash_regex().replace_all(text, "").into_owned();
+    let mut stripped = String::with_capacity(text.len());
+    let mut rest = 0;
+    for (whole, _) in &found {
+        stripped.push_str(&text[rest..whole.start()]);
+        rest = whole.end();
+    }
+    stripped.push_str(&text[rest..]);
     for (pattern, replacement) in [
         (r"\(\s*\)", ""),
         (r"\s+,", ","),
@@ -1280,6 +1292,28 @@ fn compact_text_for_summary(text: &str) -> (String, Vec<String>) {
         stripped.to_owned()
     };
     (text, hashes)
+}
+
+/// Whether a hash-like word is a commit, going by the text around it. Hex in
+/// the name of a file, a branch or an id is part of that name, and a word
+/// without a letter is a number. Only ASCII letters join: Chinese and Japanese
+/// put no space between a word and the hash after it.
+fn names_a_commit(hash: &str, before: &str, after: &str) -> bool {
+    let joins = |next: char| next.is_ascii_alphanumeric() || "_-/\\@#".contains(next);
+    let mut following = after.chars();
+    let joined_after = match following.next() {
+        // A full stop ends a sentence unless a name or a range goes on.
+        Some('.') => following
+            .next()
+            .is_some_and(|next| next == '.' || joins(next)),
+        Some(next) => joins(next),
+        None => false,
+    };
+    let joined_before = before
+        .chars()
+        .next_back()
+        .is_some_and(|last| last == '.' || joins(last));
+    !joined_before && !joined_after && hash.bytes().any(|byte| byte.is_ascii_alphabetic())
 }
 
 fn envelope_regex() -> &'static Regex {
@@ -1436,6 +1470,48 @@ mod tests {
             ),
             Some(('A', vec!["sent / The parcel arrived.".into()], vec![], true))
         );
+    }
+
+    #[test]
+    fn only_a_hash_that_stands_alone_beside_a_commit_word_is_a_commit() {
+        let compact = |text: &str| {
+            let (text, hashes) = compact_text_for_summary(text);
+            (text, hashes.join(" "))
+        };
+        for (text, expected, hashes) in [
+            (
+                "Opened scratch/run-1a2b3c4/report.txt and committed 7654abc.",
+                "Opened scratch/run-1a2b3c4/report.txt and committed.",
+                "7654abc",
+            ),
+            (
+                "Merged (7654abc), `8765BCD` and 7654abc: done",
+                "Merged, and: done",
+                "7654abc 8765bcd",
+            ),
+            ("已 commit 为7654abc。", "已 commit 为。", "7654abc"),
+            (
+                "Moved 1234567 rows on 20261224, committed abc1234",
+                "Moved 1234567 rows on 20261224, committed",
+                "abc1234",
+            ),
+        ] {
+            assert_eq!(compact(text), (expected.to_owned(), hashes.to_owned()));
+        }
+        for unchanged in [
+            // Without a commit word a bare hash is just a word.
+            "The value is abc1234.",
+            "Committed 7654abc..8765bcd to master",
+            "Committed logs/1a2b3c4 and 1a2b3c4/logs",
+            "Committed 1a2b3c4.log and run.1a2b3c4",
+            "Committed as fix-1a2b3c4 and 1a2b3c4-fix",
+            "Committed ses_1a2b3c4 and 1a2b3c4_ses",
+            "Committed repo@1a2b3c4 and 1a2b3c4@home",
+            "Committed the color #1a2b3c4d",
+            "Committed C:\\1a2b3c4 and 1a2b3c4\\logs",
+        ] {
+            assert_eq!(compact(unchanged), (unchanged.to_owned(), String::new()));
+        }
     }
 
     #[test]
