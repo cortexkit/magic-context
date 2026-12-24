@@ -21,6 +21,14 @@ import {
     isCtxReduceTool,
     rememberCurrentToolOutputCount,
 } from "./tail-hygiene-output-count";
+import {
+    matchesTextProof,
+    retainText,
+    TEXT_PROOF_BYTES,
+    TextProof,
+    type TextProofHash,
+    textProofHash,
+} from "./text-proof";
 import { isSyntheticTodoPart } from "./todo-view";
 
 export interface TailHygieneDeltas {
@@ -732,7 +740,7 @@ type MeasurementInput = {
 
 interface ReplayMeasurement extends TailHygieneMeasurement {
     messagePartStarts: number[];
-    toolOutputs: Array<Array<string | null>>;
+    toolOutputDrops: boolean[][];
     toolOwners: Map<unknown, ToolPartIdentity>;
     droppedToolOwners: Set<string>;
 }
@@ -744,6 +752,7 @@ export function measureTailHygiene(input: MeasurementInput): TailHygieneMeasurem
 function measureWithReplay(
     input: MeasurementInput,
     replay?: BaselineMeasurementMemo,
+    hash: TextProofHash | null = textProofHash,
 ): ReplayMeasurement {
     partJsonMemo.beginPass();
     const projectPart = input.opencode2 ? providerVisiblePartForOpenCode2 : providerVisiblePart;
@@ -759,7 +768,7 @@ function measureWithReplay(
     const pendingDropTagNumbers = input.pendingDropTagNumbers ?? new Set<number>();
     const unchanged = input.messages.map((message, index) => {
         const previous = replay?.messages[index];
-        return previous !== undefined && sameReplayMessage(previous, message, projectPart);
+        return previous !== undefined && sameReplayMessage(previous, message, projectPart, hash);
     });
     const toolIdentities = collectToolPartIdentities(input.messages);
     const attribution = buildTagAttribution({
@@ -769,29 +778,33 @@ function measureWithReplay(
         protectedTagNumbers: input.protectedTagNumbers,
         protectedToolTags: input.protectedToolTags,
     });
-    const toolOutputs = input.messages.map((message, index) =>
-        message.parts.map((part, partIndex) =>
-            unchanged[index]
-                ? (replay?.measured.toolOutputs[index][partIndex] ?? null)
-                : isRecord(part)
-                  ? toolOutputText(part, `${messageIdentity(message, index)}\0${partIndex}\0output`)
-                  : null,
-        ),
-    );
-    const outputByPart = new Map<unknown, string | null>();
-    input.messages.forEach((message, index) => {
-        message.parts.forEach((part, partIndex) => {
-            outputByPart.set(part, toolOutputs[index][partIndex]);
+    // Replay needs to know which results hide their paired calls. It does not
+    // need the serialized results unless it must measure the part again.
+    const outputs = new Map<unknown, string | null>();
+    const outputText = (part: unknown, key: string): string | null => {
+        const prior = outputs.get(part);
+        if (prior !== undefined) return prior;
+        const text = isRecord(part) ? toolOutputText(part, `${key}\0output`) : null;
+        outputs.set(part, text);
+        return text;
+    };
+    const droppedToolOwners = new Set<string>();
+    const toolOutputDrops = input.messages.map((message, index) => {
+        const key = messageIdentity(message, index);
+        return message.parts.map((part, partIndex) => {
+            const identity = toolIdentities.get(part);
+            if (!identity) return false;
+            let dropped = unchanged[index]
+                ? replay?.measured.toolOutputDrops[index][partIndex]
+                : undefined;
+            if (dropped === undefined) {
+                const output = outputText(part, `${key}\0${partIndex}`);
+                dropped = output !== null && isDropSentinel(output);
+            }
+            if (dropped) droppedToolOwners.add(`${identity.ownerMessageId}\0${identity.callId}`);
+            return dropped;
         });
     });
-    const droppedToolOwners = new Set<string>();
-    for (const [part, identity] of toolIdentities) {
-        if (!isRecord(part)) continue;
-        const output = outputByPart.get(part) ?? null;
-        if (output !== null && isDropSentinel(output)) {
-            droppedToolOwners.add(`${identity.ownerMessageId}\0${identity.callId}`);
-        }
-    }
 
     const parts: TailHygienePartMeasurement[] = [];
     let t = 0;
@@ -804,7 +817,7 @@ function measureWithReplay(
         if (messageIndex === input.messages.length - 1) newestMessagePartStart = parts.length;
         const messageKey = messageIdentity(message, messageIndex);
         const priorMessage = replay?.messages[messageIndex];
-        // Content equality is exact, including historical edits through reused host
+        // The snapshot comparison checks for historical edits through reused host
         // objects. Tool ownership and paired sentinels are contextual, so validate
         // them separately before borrowing this message's hashes and token counts.
         const reusable =
@@ -959,7 +972,7 @@ function measureWithReplay(
                     t += measured.tokens;
                     u += measured.uTokens;
                 }
-                const rawOutput = outputByPart.get(part) ?? null;
+                const rawOutput = outputText(part, key);
                 if (rawOutput !== null) {
                     const output = stripChannel1ReminderSpans(rawOutput);
                     if (isDropSentinel(output)) {
@@ -1002,7 +1015,7 @@ function measureWithReplay(
         parts,
         newestMessagePartStart,
         messagePartStarts,
-        toolOutputs,
+        toolOutputDrops,
         toolOwners: toolIdentities,
         droppedToolOwners,
     };
@@ -1114,15 +1127,16 @@ export function formatTailHygienePrefixMismatch(
     ].join(" ");
 }
 
-function sameReplayValue(before: unknown, after: unknown): boolean {
+function sameReplayValue(before: unknown, after: unknown, hash: TextProofHash | null): boolean {
     if (before === after) return true;
-    if (!before || !after || typeof before !== "object" || typeof after !== "object") {
-        return false;
-    }
+    if (!before || typeof before !== "object") return false;
+    if (before instanceof TextProof)
+        return typeof after === "string" && matchesTextProof(before, after, hash);
+    if (!after || typeof after !== "object") return false;
     if (Array.isArray(before)) {
         if (!Array.isArray(after) || before.length !== after.length) return false;
         for (let index = 0; index < before.length; index += 1) {
-            if (!sameReplayValue(before[index], after[index])) return false;
+            if (!sameReplayValue(before[index], after[index], hash)) return false;
         }
         return true;
     }
@@ -1138,21 +1152,27 @@ function sameReplayValue(before: unknown, after: unknown): boolean {
     const keys = Object.keys(left);
     if (keys.length !== Object.keys(right).length) return false;
     for (const key of keys) {
-        if (!Object.hasOwn(right, key) || !sameReplayValue(left[key], right[key])) return false;
+        if (!Object.hasOwn(right, key) || !sameReplayValue(left[key], right[key], hash))
+            return false;
     }
     return true;
 }
 
-// Strings are immutable: retain their values instead of copying large text/tool
-// bodies. Copy every mutable container so an in-place edit cannot poison replay.
-function copyReplayValue(value: unknown): unknown {
-    if (Array.isArray(value)) return value.map(copyReplayValue);
+// Copy mutable containers so an in-place edit cannot change the snapshot.
+function copyReplayValue(value: unknown, hash: TextProofHash | null): unknown {
+    if (typeof value === "string") return retainText(value, hash);
+    if (Array.isArray(value)) return value.map((child) => copyReplayValue(child, hash));
     if (value !== null && typeof value === "object") {
         const prototype = Object.getPrototypeOf(value);
         if (prototype !== Object.prototype && prototype !== null) return structuredClone(value);
         const copy: Record<string, unknown> = Object.create(prototype);
-        for (const key of Object.keys(value))
-            copy[key] = copyReplayValue((value as Record<string, unknown>)[key]);
+        for (const key of Object.keys(value)) {
+            const child = copyReplayValue((value as Record<string, unknown>)[key], hash);
+            // JSON can have an own property with this name; assignment can change the prototype.
+            if (key === "__proto__")
+                Object.defineProperty(copy, key, { value: child, enumerable: true });
+            else copy[key] = child;
+        }
         return copy;
     }
     return value;
@@ -1171,13 +1191,14 @@ function sameNumbers(before: ReadonlySet<number>, after: ReadonlySet<number>): b
 function sameReplayMessage(
     left: MessageLike,
     right: MessageLike,
-    projectPart = providerVisiblePart,
+    projectPart: typeof providerVisiblePart,
+    hash: TextProofHash | null,
 ): boolean {
     return (
         left.info.id === right.info.id &&
         left.info.role === right.info.role &&
         left.info.summary === right.info.summary &&
-        sameReplayValue(left.parts, right.parts.map(projectPart))
+        sameReplayValue(left.parts, right.parts.map(projectPart), hash)
     );
 }
 
@@ -1188,33 +1209,62 @@ function sameReplayMessage(
  */
 function replaySnapshotParts(
     parts: readonly unknown[],
-    projectPart = providerVisiblePart,
+    projectPart: typeof providerVisiblePart,
+    hash: TextProofHash | null,
 ): unknown[] {
-    return copyReplayValue(parts.map(projectPart)) as unknown[];
+    return copyReplayValue(parts.map(projectPart), hash) as unknown[];
 }
 
 function sameReplayMessages(
     before: readonly MessageLike[],
     after: readonly MessageLike[],
-    projectPart = providerVisiblePart,
+    projectPart: typeof providerVisiblePart,
+    hash: TextProofHash | null,
 ): boolean {
     if (before.length !== after.length) return false;
     for (let index = 0; index < before.length; index += 1) {
         const left = before[index];
         const right = after[index];
-        if (!sameReplayMessage(left, right, projectPart)) return false;
+        if (!sameReplayMessage(left, right, projectPart, hash)) return false;
     }
     return true;
 }
 
 interface BaselineMeasurementMemo {
+    sessionId?: string;
     opencode2: boolean;
+    hash: TextProofHash | null;
     messages: readonly MessageLike[];
     tags: readonly TagEntry[];
     protectedTagNumbers: ReadonlySet<number>;
     pendingDropTagNumbers: ReadonlySet<number>;
     measured: ReplayMeasurement;
     size: number;
+}
+
+/** Estimate retained heap bytes, counting literal strings and property names as UTF-16. */
+function snapshotValueBytes(value: unknown): number {
+    if (typeof value === "string") return 2 * value.length;
+    if (value === null || typeof value !== "object") return 0;
+    if (value instanceof TextProof) return TEXT_PROOF_BYTES;
+    if (Array.isArray(value)) {
+        let bytes = 32 + 8 * value.length;
+        for (const child of value) bytes += snapshotValueBytes(child);
+        return bytes;
+    }
+    if (value instanceof Set) {
+        let bytes = 64 + 24 * value.size;
+        for (const child of value) bytes += snapshotValueBytes(child);
+        return bytes;
+    }
+    const prototype = Object.getPrototypeOf(value);
+    // Opaque objects are not replayable and may carry data outside their own properties.
+    if (prototype !== Object.prototype && prototype !== null) return Infinity;
+    let bytes = 32;
+    for (const key of Object.keys(value)) {
+        bytes += 16 + 2 * key.length + snapshotValueBytes((value as Record<string, unknown>)[key]);
+    }
+    return bytes;
 }
 
 // Keep one immutable message/tag snapshot for each session, bounded by an estimated 128 MiB.
@@ -1224,7 +1274,10 @@ interface BaselineMeasurementMemo {
 // tag numbers, or queued drops change. Comparing copied values catches historical
 // edits through reused host objects. Only id/role/summary and parts affect token
 // accounting; unrelated host metadata is not part of this cache key.
-const baselineMeasurementMemo = new Map<TailHygienePartMeasurement[], BaselineMeasurementMemo>();
+const baselineMeasurementMemo = new Map<
+    TailHygienePartMeasurement[],
+    { memo: BaselineMeasurementMemo; size: number }
+>();
 const MAX_BASELINE_MEMO_SIZE = 128 * 1024 * 1024;
 const MAX_BASELINE_MEMO_ENTRIES = 128;
 let baselineMemoSize = 0;
@@ -1238,10 +1291,12 @@ function retainBaselineMeasurement(
     key: TailHygienePartMeasurement[],
     memo: BaselineMeasurementMemo,
 ): void {
+    const prior = baselineMeasurementMemo.get(key);
+    const size = prior?.memo === memo ? prior.size : memo.size + snapshotValueBytes(key);
     removeBaselineMeasurement(key);
-    if (memo.size > MAX_BASELINE_MEMO_SIZE) return;
-    baselineMeasurementMemo.set(key, memo);
-    baselineMemoSize += memo.size;
+    if (size > MAX_BASELINE_MEMO_SIZE) return;
+    baselineMeasurementMemo.set(key, { memo, size });
+    baselineMemoSize += size;
     while (
         baselineMemoSize > MAX_BASELINE_MEMO_SIZE ||
         baselineMeasurementMemo.size > MAX_BASELINE_MEMO_ENTRIES
@@ -1250,6 +1305,23 @@ function retainBaselineMeasurement(
         if (!oldest) break;
         removeBaselineMeasurement(oldest);
     }
+}
+
+export function clearTailHygieneSnapshot(sessionId: string): void {
+    // The bounded memo already holds the keys. Do not keep a second reference to them.
+    for (const [key, { memo }] of baselineMeasurementMemo) {
+        if (memo.sessionId === sessionId) removeBaselineMeasurement(key);
+    }
+}
+
+/** @internal Estimated bytes of retained snapshots, for tests and diagnostics. */
+export function getTailHygieneSnapshotBytesForTest(sessionId?: string): number {
+    if (sessionId === undefined) return baselineMemoSize;
+    let bytes = 0;
+    for (const { memo, size } of baselineMeasurementMemo.values()) {
+        if (memo.sessionId === sessionId) bytes += size;
+    }
+    return bytes;
 }
 
 /**
@@ -1293,22 +1365,26 @@ export function freezeTailHygieneMeasurement(measured: TailHygieneMeasurement): 
     };
 }
 
-export function refreshTailHygieneBaseline(input: {
-    messages: readonly MessageLike[];
-    tags: readonly TagEntry[];
-    /** Canonical tag-number membership from persisted row mass and the floor snapshot. */
-    protectedTagNumbers: ReadonlySet<number>;
-    protectedToolTags?: ReadonlySet<number>;
-    pendingDropTagNumbers?: ReadonlySet<number>;
-    cacheBusting: boolean;
-    protectedTools?: Readonly<Record<string, number>>;
-    previous?: TailHygieneBaseline;
-    /** Frozen decision ratios. They change only on an authorized bust. */
-    calibration?: { toolsRatio: number; proseRatio: number };
-    hygieneUnitsVersion?: number;
-    now?: number;
-    opencode2?: boolean;
-}): TailHygieneBaseline {
+export function refreshTailHygieneBaseline(
+    input: {
+        sessionId?: string;
+        messages: readonly MessageLike[];
+        tags: readonly TagEntry[];
+        /** Canonical set of protected tag numbers. */
+        protectedTagNumbers: ReadonlySet<number>;
+        protectedToolTags?: ReadonlySet<number>;
+        pendingDropTagNumbers?: ReadonlySet<number>;
+        cacheBusting: boolean;
+        protectedTools?: Readonly<Record<string, number>>;
+        previous?: TailHygieneBaseline;
+        /** Frozen decision ratios. They change only when cacheBusting is true. */
+        calibration?: { toolsRatio: number; proseRatio: number };
+        hygieneUnitsVersion?: number;
+        now?: number;
+        opencode2?: boolean;
+    },
+    hash: TextProofHash | null = textProofHash,
+): TailHygieneBaseline {
     const protectedToolsPolicy = adoptedProtectedToolsPolicy(
         input.protectedTools,
         input.previous?.protectedToolsPolicy,
@@ -1323,18 +1399,23 @@ export function refreshTailHygieneBaseline(input: {
     };
     const pendingDropTagNumbers = input.pendingDropTagNumbers ?? new Set<number>();
     const priorMemo = input.previous
-        ? baselineMeasurementMemo.get(input.previous.baselineParts)
+        ? baselineMeasurementMemo.get(input.previous.baselineParts)?.memo
         : undefined;
-    const cached = priorMemo?.opencode2 === !!input.opencode2 ? priorMemo : undefined;
+    const cached =
+        priorMemo?.opencode2 === !!input.opencode2 &&
+        priorMemo.sessionId === input.sessionId &&
+        priorMemo.hash === hash
+            ? priorMemo
+            : undefined;
     const projectPart = input.opencode2 ? providerVisiblePartForOpenCode2 : providerVisiblePart;
     const hit =
         !input.cacheBusting &&
         cached &&
-        sameReplayMessages(cached.messages, input.messages, projectPart) &&
-        sameReplayValue(cached.tags, input.tags) &&
+        sameReplayMessages(cached.messages, input.messages, projectPart, hash) &&
+        sameReplayValue(cached.tags, input.tags, hash) &&
         sameNumbers(cached.protectedTagNumbers, input.protectedTagNumbers) &&
         sameNumbers(cached.pendingDropTagNumbers, pendingDropTagNumbers);
-    const rawMeasured = hit ? cached.measured : measureWithReplay(input, cached);
+    const rawMeasured = hit ? cached.measured : measureWithReplay(input, cached, hash);
     const frozenCalibration =
         !input.cacheBusting && input.previous
             ? {
@@ -1364,10 +1445,12 @@ export function refreshTailHygieneBaseline(input: {
     const memo = hit
         ? cached
         : {
+              sessionId: input.sessionId,
               opencode2: !!input.opencode2,
+              hash,
               messages: input.messages.map((message, index) =>
                   cached?.messages[index] &&
-                  sameReplayMessage(cached.messages[index], message, projectPart)
+                  sameReplayMessage(cached.messages[index], message, projectPart, hash)
                       ? cached.messages[index]
                       : {
                             info: {
@@ -1375,23 +1458,14 @@ export function refreshTailHygieneBaseline(input: {
                                 role: message.info.role,
                                 summary: message.info.summary,
                             },
-                            parts: replaySnapshotParts(message.parts, projectPart),
+                            parts: replaySnapshotParts(message.parts, projectPart, hash),
                         },
               ),
               tags: structuredClone(input.tags),
               protectedTagNumbers: new Set(input.protectedTagNumbers),
               pendingDropTagNumbers: new Set(pendingDropTagNumbers),
               measured: rawMeasured,
-              size:
-                  2 *
-                      structuralSize(
-                          input.messages.map(
-                              input.opencode2
-                                  ? providerVisibleMessageForOpenCode2
-                                  : providerVisibleMessage,
-                          ),
-                      ) +
-                  512 * input.tags.length,
+              size: 0,
           };
     // The replay snapshot owns separate wrappers; associate contextual identities
     // with those wrappers, not mutable host parts from the pass just served.
@@ -1404,6 +1478,21 @@ export function refreshTailHygieneBaseline(input: {
             });
         });
         rawMeasured.toolOwners = owners;
+        const { toolOwners, ...measurement } = rawMeasured;
+        memo.size =
+            128 +
+            2 * (input.sessionId?.length ?? 0) +
+            snapshotValueBytes(memo.messages) +
+            snapshotValueBytes(memo.tags) +
+            snapshotValueBytes(memo.protectedTagNumbers) +
+            snapshotValueBytes(memo.pendingDropTagNumbers) +
+            snapshotValueBytes(measurement) +
+            64 +
+            48 * toolOwners.size;
+        // The owner keys are references into the message snapshots already counted above.
+        for (const identity of toolOwners.values()) memo.size += snapshotValueBytes(identity);
+        if (!input.previous && input.sessionId !== undefined)
+            clearTailHygieneSnapshot(input.sessionId);
     }
     const now = input.now ?? Date.now();
     const refrozen = (mismatch?: TailHygienePrefixMismatch): TailHygieneBaseline => {

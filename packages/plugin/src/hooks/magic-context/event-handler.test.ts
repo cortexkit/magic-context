@@ -77,6 +77,11 @@ import { describeContextLimitChange } from "./context-limit-resolution";
 import { createEventHandler } from "./event-handler";
 import { resolveContextLimit as resolveLimitForTest } from "./event-resolvers";
 import { __ignoredNotificationTest } from "./send-session-notification";
+import {
+    clearSeededSessionCaches,
+    seedSessionCaches,
+    sessionCacheBytes,
+} from "./tail-hygiene-session-caches.fixture";
 import { loadContextUsage } from "./transform-context-state";
 
 // These alert-content units supply idle authorization independently of the harness event hook.
@@ -1489,6 +1494,31 @@ describe("createEventHandler", () => {
 
         for (const [table, rows] of Object.entries(snapshotSessionRows(deps.db, sessionId))) {
             expect(rows, `${table} retained deleted session data`).toEqual([]);
+        }
+    });
+
+    it("session.deleted clears both measurement caches only for the deleted session", async () => {
+        useTempDataHome("context-event-delete-measurement-caches-");
+        const deps = createDeps(new Map());
+        const id = "ses-delete-measurement-caches";
+        const other = `${id}-other`;
+        try {
+            seedSessionCaches(id);
+            seedSessionCaches(other);
+            const before = sessionCacheBytes(id);
+            expect(before.tail).toBeGreaterThan(0);
+            expect(before.digests).toBeGreaterThan(0);
+            expect(sessionCacheBytes(other).tail).toBeGreaterThan(0);
+            expect(sessionCacheBytes(other).digests).toBeGreaterThan(0);
+            const otherBefore = sessionCacheBytes(other);
+            await createEventHandler(deps)({
+                event: { type: "session.deleted", properties: { info: { id } } },
+            });
+            expect(sessionCacheBytes(id)).toEqual({ tail: 0, digests: 0 });
+            expect(sessionCacheBytes(other)).toEqual(otherBefore);
+        } finally {
+            clearSeededSessionCaches(id);
+            clearSeededSessionCaches(other);
         }
     });
 

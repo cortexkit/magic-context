@@ -83,7 +83,7 @@ import {
     lkgProviderInputTotal,
     noteLkgProviderResponse,
 } from "./lkg-measured-request";
-import { dropSlot } from "./lkg-slot";
+import { dropSlot, sharedLkgEntryDigests } from "./lkg-slot";
 import { clearNoteNudgeTriggerOnly } from "./note-nudger";
 import {
     recordOpenCodeProvenInputFloor,
@@ -106,6 +106,7 @@ import { invalidateTrueRawTokenCache } from "./read-session-true-raw-tokens";
 import { type NotificationParams, sendStatusNotification } from "./send-session-notification";
 import { isAnthropicFamilyRoute } from "./sentinel";
 import { dropServedRecord } from "./served-check";
+import { clearTailHygieneSnapshot } from "./tail-hygiene-walk";
 import { clearMessageTokensCache } from "./transform";
 import { resetDegradedCacheCount } from "./transform-postprocess-phase";
 
@@ -1337,6 +1338,8 @@ export function createEventHandler(deps: EventHandlerDeps) {
             }
 
             dropSlot(sessionId, "session.deleted");
+            clearTailHygieneSnapshot(sessionId);
+            sharedLkgEntryDigests.forget(sessionId);
             dropServedRecord(sessionId, "session_deleted");
             clearLkgMeasuredRequest(sessionId);
             notifiedStepBySession.delete(sessionId);

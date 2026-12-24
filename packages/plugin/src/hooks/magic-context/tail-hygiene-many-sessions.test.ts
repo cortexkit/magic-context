@@ -8,6 +8,7 @@
 
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import type { TagEntry } from "../../features/magic-context/types";
+import * as formatting from "./read-session-formatting";
 import type { MessageLike } from "./tag-messages";
 import { refreshTailHygieneBaseline, type TailHygieneBaseline } from "./tail-hygiene-walk";
 
@@ -88,6 +89,28 @@ describe("tail hygiene snapshots of many sessions", () => {
                 });
             }),
         ).toBe(0);
+    });
+
+    it("replays 40 snapshots of 2.4 million characters on the second round", () => {
+        const tokenize = spyOn(formatting, "estimateTokens").mockImplementation((text: string) =>
+            Math.ceil(text.length / 4),
+        );
+        restores.push(() => tokenize.mockRestore());
+        const names = Array.from({ length: 40 }, (_, index) => `long-${index}`);
+        const outputs = names.map((name) => name.padEnd(2_400_000, " source line\n"));
+        function round(previous: TailHygieneBaseline[] = []) {
+            return names.map((name, index) =>
+                refreshTailHygieneBaseline({
+                    // Rebuild the containers without serializing 96 MB of immutable strings.
+                    ...session(name, outputs[index]),
+                    protectedTagNumbers: new Set(),
+                    cacheBusting: false,
+                    previous: previous[index],
+                }),
+            );
+        }
+        const baselines = round();
+        expect(measuredAgain(() => round(baselines))).toBe(0);
     });
 
     it("does not lose a session's snapshot to old snapshots of another session", () => {

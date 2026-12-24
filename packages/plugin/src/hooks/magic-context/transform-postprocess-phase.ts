@@ -5953,6 +5953,7 @@ export async function runPostTransformPhase(
                     hygieneCalibration,
                 );
                 const baseline = refreshTailHygieneBaseline({
+                    sessionId: args.sessionId,
                     opencode2: args.opencode2,
                     messages: args.messages,
                     tags,

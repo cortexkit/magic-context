@@ -10,6 +10,14 @@ import {
 } from "./lkg-recovery-prefix";
 import { providerVisibleMessage } from "./provider-visible-parts";
 import { resetServedCheckForTest } from "./served-check";
+import {
+    matchesTextProof,
+    retainText,
+    TEXT_PROOF_BYTES,
+    TextProof,
+    type TextProofHash,
+    textProofHash,
+} from "./text-proof";
 import type { MessageLike } from "./transform-operations";
 
 export interface LkgSlot {
@@ -883,54 +891,17 @@ export function noteEntry(sessionId: string, input: MessageLike[]): LkgEntryNote
     };
 }
 
-const LITERAL_ENTRY_FIELD_UNITS = 256;
-const ENTRY_PROOF_BYTES = 144;
-const isWellFormed = (String.prototype as { isWellFormed?: () => boolean }).isWellFormed;
+export type LkgEntryHash = TextProofHash;
 
-export type LkgEntryHash = Pick<typeof Bun.hash, "xxHash3" | "wyhash">;
+type LkgEntryField = LkgContentField | TextProof;
 
-/** What the cache keeps of a long string: enough to tell the same text again. */
-interface LkgStringProof {
-    length: number;
-    first: bigint;
-    second: bigint;
-}
-
-type LkgEntryField = LkgContentField | LkgStringProof;
-
-/**
- * The fields as the cache keeps them: a proof in place of each long string.
- *
- * Checking a proof hashes the string on every pass. Bun's hashes read many
- * gigabytes a second; without them, comparing with the kept text is quicker, so
- * the text stays. It stays too when it holds a lone surrogate, because the
- * hashes read UTF-8, where different lone surrogates become one character.
- */
+/** The flattened fields as the cache keeps them: a proof in place of each long string. */
 function retainEntryFields(
     fields: readonly LkgContentField[],
     hash: LkgEntryHash | null,
 ): LkgEntryField[] {
     if (!hash) return [...fields];
-    return fields.map((field) => {
-        if (typeof field !== "string" || field.length <= LITERAL_ENTRY_FIELD_UNITS) return field;
-        if (!isWellFormed?.call(field)) return field;
-        return { length: field.length, first: hash.xxHash3(field), second: hash.wyhash(field) };
-    });
-}
-
-function matchesEntryProof(
-    prior: LkgEntryField | undefined,
-    text: string,
-    hash: LkgEntryHash | null,
-): boolean {
-    return (
-        typeof prior === "object" &&
-        prior.length === text.length &&
-        hash !== null &&
-        isWellFormed?.call(text) === true &&
-        prior.first === hash.xxHash3(text) &&
-        prior.second === hash.wyhash(text)
-    );
+    return fields.map((field) => (typeof field === "string" ? retainText(field, hash) : field));
 }
 
 /**
@@ -962,7 +933,8 @@ function contentMatchesFields(
                 if (fields[cursor] !== LKG_SNAPSHOT_STRING) return false;
                 const prior = fields[cursor + 1];
                 if (prior === child) fields[cursor + 1] = child;
-                else if (!matchesEntryProof(prior, child, hash)) return false;
+                else if (!(prior instanceof TextProof) || !matchesTextProof(prior, child, hash))
+                    return false;
                 lkgEntryWork.comparedChars += child.length;
                 cursor += 2;
                 return true;
@@ -1005,7 +977,11 @@ function contentMatchesFields(
                     if (!isSnapshotObjectChild(entry)) continue;
                     if (fields[cursor] !== LKG_SNAPSHOT_KEY) return false;
                     const prior = fields[cursor + 1];
-                    if (prior !== key && !matchesEntryProof(prior, key, hash)) return false;
+                    if (
+                        prior !== key &&
+                        (!(prior instanceof TextProof) || !matchesTextProof(prior, key, hash))
+                    )
+                        return false;
                     cursor += 2;
                     if (!visit(entry)) return false;
                 }
@@ -1078,7 +1054,7 @@ function lkgEntryBytes(id: string, fields: readonly LkgEntryField[]): number {
     for (const field of fields) {
         bytes += 16;
         if (typeof field === "string") bytes += field.length * 2;
-        else if (typeof field === "object") bytes += ENTRY_PROOF_BYTES;
+        else if (field instanceof TextProof) bytes += TEXT_PROOF_BYTES;
     }
     return bytes;
 }
@@ -1114,7 +1090,7 @@ export class LkgEntryDigestCache {
             totalMaxBytes: number;
             maxSessions: number;
         },
-        private readonly hash: LkgEntryHash | null = typeof Bun === "undefined" ? null : Bun.hash,
+        private readonly hash: LkgEntryHash | null = textProofHash,
     ) {}
 
     digests(
@@ -1171,11 +1147,7 @@ export class LkgEntryDigestCache {
         bytes: number,
         share: number,
     ): void {
-        const prior = this.sessions.get(sessionId);
-        if (prior) {
-            this.totalBytes -= prior.bytes;
-            this.sessions.delete(sessionId);
-        }
+        this.forget(sessionId);
         if (entries.size === 0) return;
         while (this.sessions.size >= this.limits.maxSessions) {
             const oldest = this.sessions.entries().next().value;
@@ -1216,6 +1188,13 @@ export class LkgEntryDigestCache {
         };
     }
 
+    forget(sessionId: string): void {
+        const prior = this.sessions.get(sessionId);
+        if (!prior) return;
+        this.totalBytes -= prior.bytes;
+        this.sessions.delete(sessionId);
+    }
+
     clear(): void {
         this.sessions.clear();
         this.totalBytes = 0;
@@ -1244,7 +1223,7 @@ export function lkgEntryCacheMaxSessions(hash: LkgEntryHash | null): number {
 export const sharedLkgEntryDigests = new LkgEntryDigestCache({
     sessionMaxBytes: LKG_ENTRY_CACHE_SESSION_BYTES,
     totalMaxBytes: LKG_ENTRY_CACHE_TOTAL_BYTES,
-    maxSessions: lkgEntryCacheMaxSessions(typeof Bun === "undefined" ? null : Bun.hash),
+    maxSessions: lkgEntryCacheMaxSessions(textProofHash),
 });
 
 let lkgDigestsComputed = 0;

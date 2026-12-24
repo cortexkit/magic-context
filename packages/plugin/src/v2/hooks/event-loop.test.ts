@@ -27,6 +27,11 @@ import { autoSearchTestSnapshot } from "../../hooks/magic-context/auto-search-sn
 import { queueAutoSearchBackfill } from "../../hooks/magic-context/auto-search-worker-client";
 import { resetCtxReduceRegisteredGloballyForTest } from "../../hooks/magic-context/ctx-reduce-availability";
 import { captureSlot, dropSlot, getInMemorySlot } from "../../hooks/magic-context/lkg-slot";
+import {
+    clearSeededSessionCaches,
+    seedSessionCaches,
+    sessionCacheBytes,
+} from "../../hooks/magic-context/tail-hygiene-session-caches.fixture";
 import * as transformModule from "../../hooks/magic-context/transform";
 import * as postprocess from "../../hooks/magic-context/transform-postprocess-phase";
 import { _resetDreamTimerForTests } from "../../plugin/dream-timer";
@@ -441,6 +446,39 @@ test("v2 session.deleted drops the in-memory LKG slot", async () => {
     }
 });
 
+test("v2 session.deleted clears both measurement caches only for the deleted session", async () => {
+    const ready = Promise.withResolvers<void>();
+    const handled = Promise.withResolvers<void>();
+    const f = await fixture(async function* (signal) {
+        await ready.promise;
+        yield deleted;
+        handled.resolve();
+        await aborted(signal);
+    });
+    const id = deleted.data.sessionID;
+    const other = `${id}-other`;
+    try {
+        await f.start();
+        seedSessionCaches(id, true);
+        seedSessionCaches(other, true);
+        const before = sessionCacheBytes(id);
+        const otherBefore = sessionCacheBytes(other);
+        for (const bytes of [before, otherBefore]) {
+            expect(bytes.tail).toBeGreaterThan(0);
+            expect(bytes.digests).toBeGreaterThan(0);
+        }
+        ready.resolve();
+        await handled.promise;
+        expect(sessionCacheBytes(id)).toEqual({ tail: 0, digests: 0 });
+        expect(sessionCacheBytes(other)).toEqual(otherBefore);
+    } finally {
+        ready.resolve();
+        clearSeededSessionCaches(id);
+        clearSeededSessionCaches(other);
+        await f.cleanup();
+    }
+});
+
 for (const [when, refused] of [
     ["before the transform saves the messages", false],
     ["before the transform saves the messages, in a request that is then refused", true],
@@ -473,6 +511,7 @@ for (const [when, refused] of [
         const deliver = spyOn(channel2, "deliverPendingChannel2").mockImplementation(async () => {
             // The transform saved the messages, also when the deletion came first.
             expect(getInMemorySlot(sessionID)).toBeDefined();
+            seedSessionCaches(sessionID, true);
             if (refused) throw new Error("injected failure after the save");
         });
         const capture = spyOn(V2LkgSystemReplay.prototype, "capture");
@@ -488,6 +527,7 @@ for (const [when, refused] of [
             // Let the save the transform queued for after the request run.
             await new Promise<void>((resolve) => setImmediate(resolve));
             expect(getInMemorySlot(sessionID)).toBeUndefined();
+            expect(sessionCacheBytes(sessionID)).toEqual({ tail: 0, digests: 0 });
             expect(snapshotSessionRows(f.db, sessionID).lkg_slots).toEqual([]);
             for (const replay of [
                 ...capture.mock.contexts,
@@ -502,6 +542,7 @@ for (const [when, refused] of [
             deliver.mockRestore();
             post.mockRestore();
             dropSlot(sessionID, "test_cleanup");
+            clearSeededSessionCaches(sessionID);
             await f.cleanup();
         }
     });

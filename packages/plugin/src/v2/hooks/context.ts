@@ -137,7 +137,12 @@ import {
     noteLkgProviderResponse,
 } from "../../hooks/magic-context/lkg-measured-request";
 import { lkgReplayLimit, measureLkgReplay } from "../../hooks/magic-context/lkg-replay-fit";
-import { dropSlot, getSlot, onSlotDrop } from "../../hooks/magic-context/lkg-slot";
+import {
+    dropSlot,
+    getSlot,
+    onSlotDrop,
+    sharedLkgEntryDigests,
+} from "../../hooks/magic-context/lkg-slot";
 import { createModuleToolBackends } from "../../hooks/magic-context/module-tool-backends";
 import { resolveOpenCodeProtectedTailBoundary } from "../../hooks/magic-context/protected-tail-boundary";
 import {
@@ -170,6 +175,7 @@ import {
 import { retirePendingSystemPromptDelivery } from "../../hooks/magic-context/system-prompt-delivery";
 import { createSystemPromptHashHandler } from "../../hooks/magic-context/system-prompt-hash";
 import type { MessageLike } from "../../hooks/magic-context/tag-messages";
+import { clearTailHygieneSnapshot } from "../../hooks/magic-context/tail-hygiene-walk";
 import {
     createTransform,
     rendersCompartmentHistory,
@@ -2955,6 +2961,8 @@ async function setupContext(
                             continue;
                         }
                         if (event.type === "session.deleted") {
+                            clearTailHygieneSnapshot(sessionID);
+                            sharedLkgEntryDigests.forget(sessionID);
                             indexReconciler?.forget(sessionID);
                             forgetDeletedSessionIndex(sessionID);
                             recoveredInstructions.delete(sessionID);
@@ -5513,6 +5521,8 @@ async function setupContext(
                 // them again since, and no later event frees them.
                 if (deletedSessions.has(draft.sessionID)) {
                     dropSlot(draft.sessionID, "session_deleted");
+                    clearTailHygieneSnapshot(draft.sessionID);
+                    sharedLkgEntryDigests.forget(draft.sessionID);
                     // The rows this request wrote after the deletion would stay for
                     // good. A chat already deleted when its request began has come
                     // back, and the event that says so was missed: keep its rows.
