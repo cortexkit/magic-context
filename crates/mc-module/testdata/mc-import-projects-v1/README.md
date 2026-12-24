@@ -31,6 +31,8 @@ temporary folder.
   has copied. `import.project` also copies archived and expired memories and
   dismissed notes, so its own counts can be higher.
 - `without_folder` adds up the projects for which no folder was found.
+  That doesn't mean that the folders are gone: while a listing is missing, its
+  projects count here, too. Say "some projects may be missing" then.
 - `truncated: true` appears only when there are more than 500 projects with a
   folder. The 500 most recently used are listed. The others are neither listed
   nor counted in `without_folder`.
