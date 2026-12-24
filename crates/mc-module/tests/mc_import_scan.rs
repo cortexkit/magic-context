@@ -486,7 +486,8 @@ async fn one_table_with_a_chats_rows_is_enough_to_count_it() {
         .execute_batch(
             "INSERT INTO source_contents (session_id, harness, tag_id) VALUES
                ('by-source', 'opencode', 1), ('by-source', 'opencode', 2),
-               ('source-moved', 'opencode', 1), ('source-moved', 'opencode2', 2);
+               ('source-moved', 'opencode', 1), ('source-moved', 'opencode2', 2),
+               ('source-from', 'omp', 1), ('source-from', 'opencode', 2);
              INSERT INTO tags (session_id, harness, tag_number) VALUES
                ('by-tags', 'opencode', 1), ('tags-moved', 'opencode', 1), ('tags-moved', 'pi', 2),
                ('two-tables', 'opencode', 1), ('tags-from', 'omp', 1), ('tags-from', 'opencode', 2);
