@@ -20,7 +20,12 @@ async function withTempDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
 test("gitTag gives the tag name also when the checkout has local changes", async () => {
     await withTempDir(async (dir) => {
         const git = (...args: string[]) =>
-            execFileSync("git", args, { cwd: dir, env: isolatedTestGitEnv(), stdio: "pipe" });
+            execFileSync("git", args, {
+                cwd: dir,
+                env: isolatedTestGitEnv(),
+                stdio: "pipe",
+                windowsHide: true,
+            });
         git("init", "-q");
         await writeFile(path.join(dir, "file.txt"), "committed", "utf8");
         git("add", "file.txt");
