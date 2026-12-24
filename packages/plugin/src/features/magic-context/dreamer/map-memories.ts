@@ -2,9 +2,10 @@ import { createHash } from "node:crypto";
 
 import { DREAMER_MEMORY_MAPPER_AGENT } from "../../../agents/dreamer";
 import { createChildSessionWithFence } from "../../../hooks/magic-context/child-session-spawn";
-import type {
-    HiddenCompletion,
-    HiddenCompletionExecutor,
+import {
+    type HiddenCompletion,
+    type HiddenCompletionExecutor,
+    HiddenCompletionRefusal,
 } from "../../../hooks/magic-context/compartment-runner-types";
 import type { PluginContext } from "../../../plugin/types";
 import * as shared from "../../../shared";
@@ -652,6 +653,10 @@ async function mapOneBatch(
         // A token-budget stop still terminates the task, but does not erase decisions
         // already emitted by the child. The next run observes their durable mappings.
         if (error instanceof DreamTokenBudgetExceeded) throw error;
+        // A disposed plugin instance refuses each later batch too. Stop, and let a
+        // later run continue with the remainder. Other refusals end only one child.
+        if (error instanceof HiddenCompletionRefusal && error.code === "hidden_instance_disposed")
+            throw error;
         return {
             ...outcome,
             failure: {
