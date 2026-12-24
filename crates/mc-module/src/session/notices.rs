@@ -134,11 +134,13 @@ impl Session {
         // What the runner says about the views it took comes first: a
         // rollback restores the state before the events below change it.
         let mut refused = Vec::new();
+        let mut latest_render_refusal = None;
         for event in &notice.events {
             let Event::ViewRefused { version, refusal } = event else {
                 continue;
             };
             if matches!(refusal, ViewRefusal::RenderFailed { .. }) {
+                latest_render_refusal = latest_render_refusal.max(Some(*version));
                 continue;
             }
             // A runner can take a view and refuse it later, at the step it
@@ -157,7 +159,7 @@ impl Session {
         // ck-mc's newest view, which the runner holds or was handed before
         // this notice.
         let held = self.latest.as_ref().map(|view| view.version);
-        self.settle_stated(stated, &refused);
+        self.settle_stated(stated, &refused, latest_render_refusal);
         // A notice can repeat an older applied view while refusing a newer
         // one. Record its refusals after judging the applied view and before
         // any reoffer can return a new acceptance.

@@ -6420,6 +6420,9 @@ mod flow_tests {
     const OTHER: &str = "other-alfonso";
     const DATE: &str = "2026-12-10";
 
+    #[path = "transport_diagnostic_flow_tests.rs"]
+    mod diagnostic_flow_tests;
+
     fn fleet(agents: Value) -> Value {
         json!({"result": {"agents": agents}})
     }

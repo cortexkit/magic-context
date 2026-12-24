@@ -478,6 +478,68 @@ impl Fixture {
     }
 }
 
+#[tokio::test]
+async fn diagnostics_background_abandoned_lock_and_non_wal_writes_are_counted_but_read_failures_are_not(
+) {
+    for (mode, error_fragment, code) in [
+        ("locked", "locked", Some("sqlite_lock")),
+        ("not_wal", "context_wal_required:", Some("store_open_error")),
+        ("read", "injected read failure", None),
+    ] {
+        let f = Fixture::new(1);
+        let evidence = Arc::new(crate::diagnostics_findings::Events::at_test_time(
+            1_800_000_000_000,
+        ));
+        let worker = Background::new_observed(
+            f.client.clone(),
+            f.path.clone(),
+            Arc::default(),
+            evidence.clone(),
+        );
+        let conn = Connection::open(&f.path).unwrap();
+        match mode {
+            "locked" => {
+                // Open the worker's own connection before taking the lock to
+                // exercise the batch write, not connection setup.
+                let warm = SessionRef::new(&f.key.runner, &f.key.harness, "warm-up");
+                worker.mark(&warm, f.client.mark(None));
+                worker.idle(&warm).await.unwrap();
+                conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+            }
+            "not_wal" => conn.execute_batch("PRAGMA journal_mode=DELETE").unwrap(),
+            _ => {}
+        }
+        for attempt in 1..=3 {
+            if mode == "read" {
+                f.client.fail_read.store(attempt, Ordering::SeqCst);
+            }
+            worker.mark(&f.key, f.client.mark(None));
+            let error = worker.idle(&f.key).await.unwrap_err();
+            assert!(error.contains(error_fragment), "{mode}, {attempt}: {error}");
+            let findings = evidence.test_findings();
+            if let Some(code) = code.filter(|_| attempt == 3) {
+                assert_eq!(findings.as_array().unwrap().len(), 1, "{findings}");
+                let finding = &findings[0];
+                assert_eq!(finding["check"], "index_write_failures");
+                assert_eq!(finding["count"], 3);
+                let samples = finding["samples"].as_array().unwrap();
+                assert_eq!(samples.len(), 3);
+                assert!(
+                    samples
+                        .iter()
+                        .all(|s| s["code"] == code && s["chat_id"] == f.key.session),
+                    "{mode}: {findings}"
+                );
+            } else {
+                assert_eq!(findings, serde_json::json!([]), "{mode}, {attempt}");
+            }
+        }
+        if mode == "locked" {
+            conn.execute_batch("ROLLBACK").unwrap();
+        }
+    }
+}
+
 fn last_active(conn: &Connection, key: &SessionRef) -> Option<i64> {
     conn.query_row(
         "SELECT last_response_time FROM session_meta WHERE harness=?1 AND session_id=?2",

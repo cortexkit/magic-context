@@ -180,6 +180,8 @@ pub(crate) async fn handle(
         }
     };
     let now = now_ms();
+    #[cfg(test)]
+    let now = db.and_then(|db| db.diagnostics.test_now).unwrap_or(now);
     let sources = db.map(|db| (db.path.clone(), db.diagnostics.clone()));
     // Keep SQLite and reply assembly off the runner's async executor.
     match tokio::task::spawn_blocking(move || answer(sources.as_ref(), now, window)).await {

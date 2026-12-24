@@ -65,6 +65,240 @@ fn store_result(db: &Connection, window: i64) -> Value {
 }
 
 #[test]
+fn diagnostics_historian_requires_the_newest_of_the_three_to_end_in_the_window() {
+    let db = ContextDb::fresh_in_memory();
+    consecutive(&db, "old", NOW - 101);
+    // An earlier-started run ended in the window, so this chat is a candidate
+    // even though all three of its newest starts ended before the window.
+    summary_run(
+        &db,
+        "old",
+        "turn_one",
+        NOW - 1_000,
+        NOW - 10,
+        "failed",
+        Some("timeout"),
+    );
+    consecutive(&db, "at-boundary", NOW - 100);
+    let result = store_result(&db, 100);
+    let findings = result["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1, "{result}");
+    assert_eq!(findings[0]["key"], r#"["turn_one","pi","at-boundary"]"#);
+    assert_eq!(findings[0]["last_seen_ms"], NOW - 100);
+}
+
+#[test]
+fn diagnostics_historian_counts_timeouts_but_not_failed_rows_marked_stopped() {
+    let db = ContextDb::fresh_in_memory();
+    for ended in [NOW - 30, NOW - 20, NOW - 10] {
+        summary_run(
+            &db,
+            "stopped",
+            "turn_one",
+            ended - 1,
+            ended,
+            "failed",
+            Some("stopped"),
+        );
+        summary_run(
+            &db,
+            "timeout",
+            "turn_one",
+            ended - 1,
+            ended,
+            "timed_out",
+            None,
+        );
+    }
+    let result = store_result(&db, 100);
+    let findings = result["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1, "{result}");
+    assert_eq!(findings[0]["key"], r#"["turn_one","pi","timeout"]"#);
+    assert_eq!(findings[0]["severity"], "error");
+    assert!(findings[0]["samples"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|s| s["code"] == "timeout"));
+}
+
+#[test]
+fn diagnostics_historian_streaks_do_not_cross_harnesses_with_the_same_chat_id() {
+    let db = ContextDb::fresh_in_memory();
+    consecutive(&db, "shared-id", NOW - 8);
+    db.execute("UPDATE subagent_invocations SET harness='opencode'", [])
+        .unwrap();
+    consecutive(&db, "shared-id", NOW - 10);
+    let before = store_result(&db, 100);
+    let before = before["findings"].as_array().unwrap();
+    assert_eq!(
+        before
+            .iter()
+            .map(|f| f["key"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            r#"["turn_one","opencode","shared-id"]"#,
+            r#"["turn_one","pi","shared-id"]"#
+        ]
+    );
+    summary_run(
+        &db,
+        "shared-id",
+        "turn_one",
+        NOW - 4,
+        NOW - 3,
+        "completed",
+        None,
+    );
+    let result = store_result(&db, 100);
+    let findings = result["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1, "{result}");
+    assert_eq!(findings[0]["key"], r#"["turn_one","opencode","shared-id"]"#);
+    assert!(findings[0]["samples"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|s| s["harness"] == "opencode"));
+}
+
+#[test]
+fn diagnostics_historian_warning_has_an_eight_run_floor_and_an_exact_quarter() {
+    for (total, failed, warn) in [(7, 2, false), (8, 2, true), (9, 2, false), (9, 3, true)] {
+        let db = ContextDb::fresh_in_memory();
+        for i in 0..total {
+            let error = (i < failed).then_some("invalid_turn_one_reply");
+            let status = if error.is_some() {
+                "failed"
+            } else {
+                "completed"
+            };
+            summary_run(
+                &db,
+                &format!("chat-{i}"),
+                "turn_one",
+                NOW - i - 2,
+                NOW - i - 1,
+                status,
+                error,
+            );
+        }
+        let result = store_result(&db, 100);
+        let findings = result["findings"].as_array().unwrap();
+        assert_eq!(
+            findings.len(),
+            usize::from(warn),
+            "{failed} of {total}: {result}"
+        );
+        if warn {
+            assert_eq!(findings[0]["severity"], "warn");
+            assert_eq!(findings[0]["count"], failed);
+        }
+    }
+}
+
+#[test]
+fn diagnostics_historian_reports_a_streak_without_a_task_name() {
+    let db = ContextDb::fresh_in_memory();
+    consecutive(&db, "unnamed", NOW - 10);
+    db.execute("UPDATE subagent_invocations SET task=NULL", [])
+        .unwrap();
+    let result = store_result(&db, 100);
+    let findings = result["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1, "{result}");
+    assert_eq!(findings[0]["key"], r#"["unattributed","pi","unnamed"]"#);
+    assert_eq!(findings[0]["count"], 3);
+    assert_eq!(findings[0]["severity"], "error");
+}
+
+#[test]
+fn diagnostics_nightly_only_checks_project_schedules_and_requires_a_recent_end() {
+    let db = ContextDb::fresh_in_memory();
+    nightly_run(&db, "old", NOW - 110, "failed");
+    nightly_run(&db, "old", NOW - 101, "failed");
+    nightly_run(&db, "workspace", NOW - 10, "failed");
+    db.execute(
+        "UPDATE dream_schedules SET level='workspace' WHERE owner_id='workspace'",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE dream_task_runs SET level='workspace' WHERE owner_id='workspace'",
+        [],
+    )
+    .unwrap();
+    nightly_run(&db, "workspace", NOW - 8, "failed");
+    db.execute(
+        "DELETE FROM dream_schedules WHERE level='project' AND owner_id='workspace'",
+        [],
+    )
+    .unwrap();
+    nightly_run(&db, "unscheduled", NOW - 10, "failed");
+    db.execute(
+        "DELETE FROM dream_schedules WHERE owner_id='unscheduled'",
+        [],
+    )
+    .unwrap();
+    nightly_run(&db, "project", NOW - 100, "failed");
+    nightly_run(&db, "project", NOW - 1, "failed");
+    db.execute(
+        "UPDATE dream_task_runs SET level='workspace' WHERE owner_id='project' AND ended_at=?1",
+        [NOW - 1],
+    )
+    .unwrap();
+    let result = store_result(&db, 100);
+    let findings = result["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1, "{result}");
+    assert_eq!(findings[0]["key"], r#"["project","swe:verify"]"#);
+    assert_eq!(findings[0]["severity"], "warn");
+    assert_eq!(findings[0]["last_seen_ms"], NOW - 100);
+}
+
+#[test]
+fn diagnostics_ring_thresholds_change_at_the_third_refusal_or_index_failure() {
+    let db = ContextDb::fresh_in_memory();
+    let evidence = Events::new(NOW - 100);
+    let chat = SessionRef::new("broca", "pi", "chat");
+    for i in 1..=3 {
+        evidence.record_refusal(NOW - 10 + i, &chat, i as u64, &ViewRefusal::BadChecksum);
+        evidence.record_index_failure(NOW - 10 + i, &chat, "sqlite_lock");
+        let result = decoded(collect(&db, &evidence, 100).into_bytes());
+        let findings = result["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), if i < 3 { 1 } else { 2 }, "{result}");
+        assert_eq!(findings[0]["check"], VIEW_REFUSED);
+        assert_eq!(findings[0]["count"], i);
+        assert_eq!(
+            findings[0]["severity"],
+            if i < 3 { "warn" } else { "error" }
+        );
+        if i == 3 {
+            assert_eq!(findings[1]["check"], INDEX_FAILURES);
+            assert_eq!(findings[1]["severity"], "warn");
+            assert_eq!(findings[1]["count"], 3);
+        }
+    }
+}
+
+#[test]
+fn diagnostics_acceptance_ends_only_the_accepting_chats_streak() {
+    let evidence = Events::at_test_time(NOW);
+    let a = SessionRef::new("broca", "pi", "chat-a");
+    let b = SessionRef::new("broca", "pi", "chat-b");
+    for version in 1..=3 {
+        evidence.view_refused(&a, version, &ViewRefusal::BadChecksum);
+        evidence.view_refused(&b, version, &ViewRefusal::BadChecksum);
+    }
+    assert_eq!(evidence.test_findings()[0]["severity"], "error");
+    evidence.view_accepted(&a);
+    let one = evidence.test_findings();
+    assert_eq!(one[0]["severity"], "error");
+    assert_eq!(one[0]["count"], 6);
+    assert!(one[0]["summary"].as_str().unwrap().contains("1 chats had"));
+    evidence.view_accepted(&b);
+    assert_eq!(evidence.test_findings()[0]["severity"], "warn");
+    assert_eq!(evidence.test_findings()[0]["count"], 6);
+}
+
+#[test]
 fn window_rejects_non_objects_unknown_members_and_non_integer_windows() {
     for input in [Value::Null, json!({}), json!({"window_ms": null})] {
         assert_eq!(window(input).unwrap(), DEFAULT_WINDOW_MS);

@@ -501,7 +501,7 @@ impl Session {
         };
         self.release_transcript_hold();
         self.note_check_answered();
-        self.settle_stated(applied, &[]);
+        self.settle_stated(applied, &[], None);
         self.load_move_floor(client).await;
         self.judge_acceptance_afresh();
         self.offer_unconfirmed_again(client, applied).await;

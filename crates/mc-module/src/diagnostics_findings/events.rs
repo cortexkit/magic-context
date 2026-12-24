@@ -17,6 +17,8 @@ const INDEX_HINT: &str = "Look for ‘updating the background search index faile
 pub(crate) struct Events {
     views: Mutex<Views>,
     index: Mutex<Ring<Subject>>,
+    #[cfg(test)]
+    pub(super) test_now: Option<i64>,
 }
 
 impl Default for Events {
@@ -130,11 +132,39 @@ impl Events {
                 ongoing: HashMap::new(),
             }),
             index: Mutex::new(Ring::new(started)),
+            #[cfg(test)]
+            test_now: None,
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn at_test_time(now: i64) -> Self {
+        Self {
+            test_now: Some(now),
+            ..Self::new(now)
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_findings(&self) -> Value {
+        let mut reply = Reply::new(
+            self.test_now.expect("fixed diagnostics clock"),
+            DEFAULT_WINDOW_MS,
+        );
+        collect(Some(self), &mut reply);
+        serde_json::from_slice::<Value>(&reply.into_bytes()).unwrap()["result"]["findings"].clone()
+    }
+
+    fn observed_at(&self) -> i64 {
+        #[cfg(test)]
+        if let Some(now) = self.test_now {
+            return now;
+        }
+        now_ms()
+    }
+
     pub(crate) fn view_refused(&self, chat: &SessionRef, version: u64, refusal: &ViewRefusal) {
-        self.record_refusal(now_ms(), chat, version, refusal);
+        self.record_refusal(self.observed_at(), chat, version, refusal);
     }
 
     pub(super) fn record_refusal(
@@ -211,7 +241,7 @@ impl Events {
     }
 
     pub(crate) fn index_write_failed(&self, chat: &SessionRef, code: &'static str) {
-        self.record_index_failure(now_ms(), chat, code);
+        self.record_index_failure(self.observed_at(), chat, code);
     }
 
     pub(super) fn record_index_failure(&self, at: i64, chat: &SessionRef, code: &'static str) {

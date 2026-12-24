@@ -540,6 +540,15 @@ impl Session {
         applied: Option<&AppliedView>,
         refused: &[(u64, ViewRefusal)],
     ) {
+        self.settle_unconfirmed_with_render_refusal(applied, refused, None);
+    }
+
+    pub(super) fn settle_unconfirmed_with_render_refusal(
+        &mut self,
+        applied: Option<&AppliedView>,
+        refused: &[(u64, ViewRefusal)],
+        latest_render_refusal: Option<u64>,
+    ) {
         // The runner reports the view it applies now, and none when the field
         // is absent. Taken as it stands, not as a maximum: a runner whose
         // state went back, or that stopped applying any view, measures its
@@ -560,7 +569,10 @@ impl Session {
         if let Some(cuts) = own {
             // Repeating the last applied view is not an acceptance after a
             // refusal. A later notice can confirm a newly delivered view.
+            // A render failure does not roll back a view, but still prevents
+            // the same notice from proving recovery from a refusal streak.
             if self.newest_applied > previous_applied
+                && latest_render_refusal.is_none_or(|version| version < self.newest_applied)
                 && refused
                     .iter()
                     .all(|(version, _)| *version < self.newest_applied)

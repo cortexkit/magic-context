@@ -214,9 +214,16 @@ impl Session {
         &mut self,
         applied: StatedView<'_>,
         refused: &[(u64, ViewRefusal)],
+        latest_render_refusal: Option<u64>,
     ) {
         match applied {
-            StatedView::Now(applied) => self.settle_unconfirmed(applied, refused),
+            StatedView::Now(applied) => {
+                self.settle_unconfirmed_with_render_refusal(
+                    applied,
+                    refused,
+                    latest_render_refusal,
+                );
+            }
             StatedView::Older => self.settle_refused(refused),
         }
     }

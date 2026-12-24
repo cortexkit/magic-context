@@ -87,7 +87,7 @@ impl Session {
             applied_view = ?ride.applied_view.as_ref().map(|view| view.version),
             "ck-mc: session: the runner requested a ride"
         );
-        self.settle_stated(stated, &[]);
+        self.settle_stated(stated, &[], None);
         // A provider refusal still permits reclaim when the last reading is
         // stale: the refused request did not fit under the current view.
         let judged = self.judged_view(stated);

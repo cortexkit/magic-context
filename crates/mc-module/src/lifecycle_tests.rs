@@ -1730,6 +1730,9 @@ fn refusal_fixture() -> (Session, Client, Settings) {
     (session, client, settings)
 }
 
+#[path = "diagnostic_session_tests.rs"]
+mod diagnostic_session_tests;
+
 fn queued_refusal_parts() -> BTreeSet<lanes::PartKey> {
     [
         ("old".into(), "queued-a".into()),
