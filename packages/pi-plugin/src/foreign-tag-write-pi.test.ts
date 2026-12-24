@@ -731,7 +731,9 @@ it("a refusal logs which condition failed, with its numbers", async () => {
 	const lines: string[] = [];
 	const log = spyOn(logger, "sessionLog").mockImplementation(
 		(_id, ...parts) => {
-			lines.push(parts.join(" "));
+			// Background work of the session writes lines of its own meanwhile.
+			const line = parts.join(" ");
+			if (line.startsWith("tag snapshot refused")) lines.push(line);
 		},
 	);
 	cleanups.push(() => log.mockRestore());
