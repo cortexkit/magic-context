@@ -125,7 +125,10 @@ test("dashboard Rust backend runs locked tests with Linux dependencies and sibli
     expect(job.if).toBeUndefined();
     expect(job.steps[0]!.uses).toBe("actions/checkout@v5");
     expect(job.steps.some((step) => step.uses === "./.github/actions/setup-bun")).toBe(true);
-    expect(job.steps.some((step) => step.uses === "dtolnay/rust-toolchain@stable")).toBe(true);
+    // One fixed Rust, so a new release can't break CI by itself.
+    expect(job.steps.some((step) => /^dtolnay\/rust-toolchain@\d+\.\d+\.\d+$/.test(step.uses ?? ""))).toBe(
+        true,
+    );
     const invocation = (step: Step) => step.run?.split("\n", 1)[0];
     const aptSetup = "scripts/ci/rust-dashboard-install-linux-dependencies.sh";
     const install = job.steps.findIndex((step) => step.uses === "./.github/actions/install-workspace");
