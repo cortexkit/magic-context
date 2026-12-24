@@ -445,6 +445,30 @@ describe("a run that ends before the host's end", () => {
     });
 });
 
+it("the run after a source that was not ready takes the newest source", async () => {
+    const closed = hostOf(history(2));
+    const open = hostOf(history(4));
+    const later = holdTimers(60_000);
+    try {
+        const source = {
+            ...closed,
+            prepare: async () => {
+                // The folder is opened again while its old reader still warms up.
+                scheduleReconciliation(db, SESSION, open);
+                return false;
+            },
+        };
+        scheduleReconciliation(db, SESSION, source);
+        await settled();
+        expect(indexedIds()).toEqual([]);
+        await later.fire();
+    } finally {
+        later.restore();
+    }
+    expect(indexedIds()).toEqual(["m-1", "m-2", "m-3", "m-4"]);
+    expect(closed.runs).toBe(0);
+});
+
 it("a finished message that the host cannot place yet is left to a run", async () => {
     const host = hostOf(history(2));
     scheduleReconciliation(db, SESSION, host);
