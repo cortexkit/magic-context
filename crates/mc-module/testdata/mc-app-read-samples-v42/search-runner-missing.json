@@ -1,0 +1,27 @@
+{
+  "name": "search-runner-missing",
+  "request": {
+    "method": "context.search",
+    "params": {
+      "query": "compass",
+      "scope": {
+        "session": {
+          "harness": "opencode2",
+          "session": "s-hits"
+        }
+      },
+      "sources": [
+        "message"
+      ]
+    }
+  },
+  "response": {
+    "error": {
+      "code": "invalid_params",
+      "detail": {
+        "field": "runner"
+      },
+      "message": "Invalid runner."
+    }
+  }
+}

@@ -1,0 +1,126 @@
+{
+  "name": "fed-phone-search-hits",
+  "request": {
+    "method": "context.search",
+    "params": {
+      "query": "compass",
+      "scope": {
+        "session": {
+          "harness": "opencode2",
+          "runner": "thalamus-harness",
+          "session": "s-hits"
+        }
+      },
+      "sources": [
+        "message"
+      ]
+    }
+  },
+  "response": {
+    "result": {
+      "agent_resolution": "client",
+      "as_of_ms": 1700000000000,
+      "complete": true,
+      "diagnostics": {
+        "omitted_sessions": 0,
+        "project_resolution": {
+          "status": "ok"
+        }
+      },
+      "hits": [
+        {
+          "agent_id": null,
+          "agent_resolution": "client",
+          "at_ms": 1700000000100,
+          "compartment_id": null,
+          "match_ranges": [
+            [
+              6,
+              13
+            ]
+          ],
+          "message_id": "hit-user-1",
+          "ordinal": 1,
+          "project": null,
+          "project_source": null,
+          "ref": null,
+          "role": "user",
+          "score": 1.0,
+          "session": {
+            "harness": "opencode2",
+            "runner": "thalamus-harness",
+            "session": "s-hits"
+          },
+          "snippet": "Amber compass sits on the quiet desk.",
+          "source": "message"
+        },
+        {
+          "agent_id": null,
+          "agent_resolution": "client",
+          "at_ms": null,
+          "compartment_id": null,
+          "match_ranges": [
+            [
+              6,
+              13
+            ]
+          ],
+          "message_id": "hit-assistant-1",
+          "ordinal": 2,
+          "project": null,
+          "project_source": null,
+          "ref": null,
+          "role": "assistant",
+          "score": 0.5,
+          "session": {
+            "harness": "opencode2",
+            "runner": "thalamus-harness",
+            "session": "s-hits"
+          },
+          "snippet": "Amber compass rests on the wooden shelf.",
+          "source": "message"
+        },
+        {
+          "agent_id": null,
+          "agent_resolution": "client",
+          "at_ms": 1700000000300,
+          "compartment_id": null,
+          "match_ranges": [
+            [
+              6,
+              13
+            ]
+          ],
+          "message_id": "hit-user-2",
+          "ordinal": 3,
+          "project": null,
+          "project_source": null,
+          "ref": null,
+          "role": "user",
+          "score": 0.3333333333333333,
+          "session": {
+            "harness": "opencode2",
+            "runner": "thalamus-harness",
+            "session": "s-hits"
+          },
+          "snippet": "Amber compass lies beside the paper map.",
+          "source": "message"
+        }
+      ],
+      "next_cursor": null,
+      "op": "context.search",
+      "schema": 1,
+      "source_status": {
+        "message": "ok"
+      }
+    }
+  },
+  "route": {
+    "harness": "fed-phone:sample-device",
+    "principal": "reserved:callosum",
+    "target": {
+      "kind": "management_surface",
+      "module_id": "magic-context"
+    }
+  }
+}

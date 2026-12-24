@@ -1,0 +1,25 @@
+{
+  "name": "search-store-unavailable",
+  "request": {
+    "method": "context.search",
+    "params": {
+      "query": "compass",
+      "scope": {
+        "session": {
+          "harness": "opencode2",
+          "runner": "thalamus-harness",
+          "session": "s-hits"
+        }
+      },
+      "sources": [
+        "message"
+      ]
+    }
+  },
+  "response": {
+    "error": {
+      "code": "store_unavailable",
+      "message": "The message search index could not be read."
+    }
+  }
+}

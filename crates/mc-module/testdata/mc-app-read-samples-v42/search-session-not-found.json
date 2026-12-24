@@ -1,0 +1,25 @@
+{
+  "name": "search-session-not-found",
+  "request": {
+    "method": "context.search",
+    "params": {
+      "query": "compass",
+      "scope": {
+        "session": {
+          "harness": "opencode2",
+          "runner": "thalamus-harness",
+          "session": "s-absent"
+        }
+      },
+      "sources": [
+        "message"
+      ]
+    }
+  },
+  "response": {
+    "error": {
+      "code": "session_not_found",
+      "message": "No session matches the reference."
+    }
+  }
+}

@@ -1,0 +1,71 @@
+{
+  "name": "memories-page-workspace",
+  "request": {
+    "method": "memories.page",
+    "params": {
+      "level": "workspace",
+      "limit": 2,
+      "owner": "studio"
+    }
+  },
+  "response": {
+    "result": {
+      "as_of_ms": 1700000000000,
+      "level": "workspace",
+      "memories": [
+        {
+          "category": "swe:constraints",
+          "content": "The build server has no network access by default.",
+          "created_at": 1700000000902,
+          "first_seen_at": 1700000000902,
+          "id": 902,
+          "importance": 50,
+          "last_seen_at": 1700000000902,
+          "level": "workspace",
+          "owner": "studio",
+          "retrieval_count": 0,
+          "revision": 1,
+          "seen_count": 1,
+          "sensitive": false,
+          "shareable": false,
+          "source": {
+            "project": "pj-sample",
+            "session": "s",
+            "type": "historian"
+          },
+          "status": "active",
+          "text_changed_at": null,
+          "updated_at": 1700000000902
+        },
+        {
+          "category": "swe:project-rules",
+          "content": "Keep one changelog entry for each change a user can see.",
+          "created_at": 1700000000903,
+          "first_seen_at": 1700000000903,
+          "id": 903,
+          "importance": 50,
+          "last_seen_at": 1700000000903,
+          "level": "workspace",
+          "owner": "studio",
+          "retrieval_count": 0,
+          "revision": 1,
+          "seen_count": 1,
+          "sensitive": false,
+          "shareable": false,
+          "source": {
+            "project": "pj-sample",
+            "session": "s",
+            "type": "historian"
+          },
+          "status": "active",
+          "text_changed_at": null,
+          "updated_at": 1700000000903
+        }
+      ],
+      "next": "mcc1.WyJtZW1vcmllcy5wYWdlIiwiNmRlMTEyNmQwYTIxNTNkMyIsWyJzd2U6cHJvamVjdC1ydWxlcyIsNTAsMTcwMDAwMDAwMDkwMyw5MDNdXQ",
+      "op": "memories.page",
+      "owner": "studio",
+      "schema": 1
+    }
+  }
+}

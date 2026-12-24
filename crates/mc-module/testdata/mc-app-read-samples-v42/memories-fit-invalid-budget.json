@@ -1,0 +1,19 @@
+{
+  "name": "memories-fit-invalid-budget",
+  "request": {
+    "method": "memories.fit",
+    "params": {
+      "budget_tokens": 499,
+      "project": "pj-sample"
+    }
+  },
+  "response": {
+    "error": {
+      "code": "invalid_params",
+      "detail": {
+        "field": "budget_tokens"
+      },
+      "message": "Invalid budget_tokens."
+    }
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "name": "watch-workspace-memories",
+  "request": {
+    "method": "context.watch",
+    "params": {
+      "global": true,
+      "projects": [
+        "pj-sample"
+      ],
+      "workspaces": [
+        "studio"
+      ]
+    }
+  },
+  "response": {
+    "result": {
+      "cursor": "abc:1",
+      "kind": "memories",
+      "level": "workspace",
+      "op": "context.watch",
+      "owner": "studio",
+      "schema": 1
+    }
+  }
+}

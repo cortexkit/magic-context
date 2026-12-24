@@ -1,0 +1,42 @@
+{
+  "name": "memories-stats-workspace",
+  "request": {
+    "method": "memories.stats",
+    "params": {
+      "level": "workspace",
+      "owner": "studio"
+    }
+  },
+  "response": {
+    "result": {
+      "as_of_ms": 1700000000000,
+      "by_category": {
+        "swe:constraints": {
+          "active": 1,
+          "archived": 0,
+          "permanent": 0
+        },
+        "swe:naming": {
+          "active": 0,
+          "archived": 1,
+          "permanent": 0
+        },
+        "swe:project-rules": {
+          "active": 2,
+          "archived": 0,
+          "permanent": 0
+        }
+      },
+      "level": "workspace",
+      "memory_sharing": {
+        "reason": "disabled",
+        "state": "off",
+        "waiting_changes": 18
+      },
+      "op": "memories.stats",
+      "owner": "studio",
+      "schema": 1,
+      "total": 4
+    }
+  }
+}
