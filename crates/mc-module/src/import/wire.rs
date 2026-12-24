@@ -266,8 +266,24 @@ pub enum StoreState {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Listings {
+    /// `ok` when both OpenCode 2's and Pi's chats are listed.
     pub thalamus: ListingStatus,
     pub model_runner: ListingStatus,
+    /// Each program by itself, in the reply of `import.scan`. Replies of older
+    /// versions don't have it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harnesses: Option<HarnessListings>,
+}
+
+/// Named as a chat's `harness` is. A program that is `unavailable` leaves the
+/// chats of the others in the reply.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HarnessListings {
+    pub opencode2: ListingStatus,
+    pub pi: ListingStatus,
+    #[serde(rename = "oh-my-pi")]
+    pub oh_my_pi: ListingStatus,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -297,6 +313,10 @@ pub struct ScanChat {
     pub code: Option<String>,
     #[serde(deserialize_with = "Option::deserialize")]
     pub imported: Option<Imported>,
+    /// The release of its program that wrote the chat, where the listing knows
+    /// it. OpenCode 1's own begin with `1.`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer_version: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]

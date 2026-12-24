@@ -522,11 +522,12 @@ async fn opencode_1_chats_are_found_in_a_database_the_listing_cannot_read() {
         .unwrap();
     }
     // OpenCode 2 never opened this database, so the listing calls it
-    // unreadable, but it still says where it is.
+    // unreadable, but it still says where it is. That's no failure: the
+    // database holds no chats of OpenCode 2.
     fixture.opencode2("unreadable", vec![]);
 
     let reply = fixture.find().await;
-    assert_eq!(reply.listings.thalamus, ListingStatus::Unavailable);
+    assert_eq!(reply.listings.thalamus, ListingStatus::Ok);
     assert_eq!(
         reply.projects,
         [OldProject {

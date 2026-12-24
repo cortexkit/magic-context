@@ -1,0 +1,96 @@
+{
+  "result": {
+    "store": {
+      "state": "none",
+      "schema": null
+    },
+    "listings": {
+      "thalamus": "unavailable",
+      "model_runner": "ok",
+      "harnesses": {
+        "opencode2": "unavailable",
+        "pi": "ok",
+        "oh-my-pi": "ok"
+      }
+    },
+    "opencode1_chats": 0,
+    "chats": [
+      {
+        "harness": "pi",
+        "session": "pi-child",
+        "title": "Pi child",
+        "folder": "/pi",
+        "created_ms": 9,
+        "updated_ms": 120,
+        "messages": 1,
+        "subagent": "maybe",
+        "history": null,
+        "importable": true,
+        "reason": null,
+        "code": null,
+        "imported": null
+      },
+      {
+        "harness": "oh-my-pi",
+        "session": "omp-chat",
+        "title": "",
+        "folder": "/omp",
+        "created_ms": 3,
+        "updated_ms": 80,
+        "messages": 8,
+        "subagent": "no",
+        "history": null,
+        "importable": true,
+        "reason": null,
+        "code": null,
+        "imported": null
+      },
+      {
+        "harness": "pi",
+        "session": "pi-a",
+        "title": "Pi with a tag",
+        "folder": "/pi",
+        "created_ms": 8,
+        "updated_ms": 80,
+        "messages": 6,
+        "subagent": "no",
+        "history": null,
+        "importable": true,
+        "reason": null,
+        "code": null,
+        "imported": null
+      },
+      {
+        "harness": "pi",
+        "session": "pi-z",
+        "title": "Pi with a parent",
+        "folder": "/pi",
+        "created_ms": 7,
+        "updated_ms": 80,
+        "messages": 4,
+        "subagent": "maybe",
+        "history": null,
+        "importable": true,
+        "reason": null,
+        "code": null,
+        "imported": null
+      },
+      {
+        "harness": "oh-my-pi",
+        "session": "omp-bad",
+        "title": "",
+        "folder": "/omp",
+        "created_ms": 5,
+        "updated_ms": 70,
+        "messages": 3,
+        "subagent": "no",
+        "history": null,
+        "importable": false,
+        "reason": "unsupported",
+        "code": "blob_missing",
+        "imported": null
+      }
+    ],
+    "next": "mci1.eyJ0aGFsYW11cyI6eyJzdGF0ZSI6ImFmdGVyIiwiY3Vyc29yIjoie1wib3BlbmNvZGUyXCI6e1wic3RhdGVcIjpcInN0YXJ0XCJ9LFwicGlcIjp7XCJzdGF0ZVwiOlwiZXhoYXVzdGVkXCJ9fSJ9LCJtb2RlbF9ydW5uZXIiOnsic3RhdGUiOiJleGhhdXN0ZWQifX0"
+  }
+}

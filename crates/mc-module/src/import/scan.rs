@@ -1,7 +1,7 @@
 //! Fresh listings and local history facts for `import.scan`.
 
 use std::cmp::{Ordering, Reverse};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -13,13 +13,13 @@ use serde_json::{json, Value};
 use super::harness_map::stored_harnesses;
 use super::old_store::{self, OldStoreRead};
 use super::wire::{
-    History, Imported, ListingPosition, ListingStatus, Listings, ScanChat, ScanCursor, ScanParams,
-    ScanReason, ScanReply, StoreState, Subagent,
+    HarnessListings, History, Imported, ListingPosition, ListingStatus, Listings, ScanChat,
+    ScanCursor, ScanParams, ScanReason, ScanReply, StoreState, Subagent,
 };
 use crate::context_db::ContextDb;
 
 /// A feed on one of the two management surfaces. Thalamus lists OpenCode 2
-/// and Pi separately; those feeds succeed or fail together in the scan reply.
+/// and Pi separately, and one of them can fail while the other answers.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Feed {
     Opencode2,
@@ -51,8 +51,9 @@ pub trait ListingPages: Sync {
     async fn page(&self, feed: Feed, after: Option<&str>, limit: u16) -> Result<Value, Refusal>;
 }
 
+// Members a runner adds later are passed over: refusing them would hide every
+// chat of its listing.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ThalamusPage {
     source: ThalamusSource,
     sessions: Vec<ListedChat>,
@@ -61,12 +62,9 @@ struct ThalamusPage {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ThalamusSource {
     state: ThalamusState,
     location: PathBuf,
-    #[serde(rename = "skipped")]
-    _skipped: u64,
 }
 
 #[derive(Deserialize)]
@@ -78,14 +76,12 @@ enum ThalamusState {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ModelRunnerPage {
     chats: Vec<Value>,
     next_after: Option<String>,
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ListedChat {
     // The pinned providers imply the harness by the requested feed. Keep an
     // explicit harness if supplied so an unmapped one can be shown as such.
@@ -99,16 +95,7 @@ struct ListedChat {
     subagent: ListedSubagent,
     supported: bool,
     unsupported: Option<Unsupported>,
-    #[serde(rename = "writer_version")]
-    _writer_version: Option<String>,
-    #[serde(rename = "installed")]
-    _installed: Option<Value>,
-    #[serde(rename = "path")]
-    _path: Option<String>,
-    #[serde(rename = "sha256")]
-    _sha256: Option<String>,
-    #[serde(rename = "bytes")]
-    _bytes: Option<u64>,
+    writer_version: Option<String>,
 }
 
 #[derive(Deserialize, PartialEq, Eq)]
@@ -120,11 +107,8 @@ enum ListedSubagent {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Unsupported {
     code: String,
-    #[serde(rename = "entry")]
-    _entry: Option<String>,
 }
 
 struct Listed {
@@ -151,6 +135,26 @@ pub(super) struct Feeds {
     opencode_file: Option<PathBuf>,
 }
 
+/// The status of each listing, and of the two surfaces they come from.
+fn statuses(opencode: bool, pi: bool, runner: bool) -> Listings {
+    let status = |answered| {
+        if answered {
+            ListingStatus::Ok
+        } else {
+            ListingStatus::Unavailable
+        }
+    };
+    Listings {
+        thalamus: status(opencode && pi),
+        model_runner: status(runner),
+        harnesses: Some(HarnessListings {
+            opencode2: status(opencode),
+            pi: status(pi),
+            oh_my_pi: status(runner),
+        }),
+    }
+}
+
 /// What a listing says about where a chat ran and when.
 pub(super) struct ChatFolder<'a> {
     pub harness: &'a str,
@@ -163,7 +167,7 @@ impl Feeds {
     pub(super) async fn fetch(pages: &dyn ListingPages) -> Self {
         let mut opencode_store = None;
         let mut opencode_file = None;
-        let (opencode, pi, runner) = tokio::join!(
+        let (mut opencode, pi, runner) = tokio::join!(
             fetch(
                 pages,
                 Feed::Opencode2,
@@ -172,6 +176,22 @@ impl Feeds {
             fetch(pages, Feed::Pi, None),
             fetch(pages, Feed::OhMyPi, None),
         );
+        // OpenCode 1 keeps its database at the path where OpenCode 2 would
+        // have its own. Such a file has no OpenCode 2 chats, whichever way
+        // the listing says that it found none.
+        if let Some(file) = opencode_file
+            .clone()
+            .filter(|_| !matches!(opencode_store, Some(OpencodeStore::At(_))))
+        {
+            let probed = file.clone();
+            if tokio::task::spawn_blocking(move || never_opened_by_opencode2(&probed))
+                .await
+                .unwrap_or(false)
+            {
+                opencode = Some(Vec::new());
+                opencode_store = Some(OpencodeStore::At(file));
+            }
+        }
         Self {
             opencode,
             pi,
@@ -181,24 +201,20 @@ impl Feeds {
         }
     }
 
-    /// Thalamus answers for OpenCode 2 and Pi, and is available only when
-    /// both of its listings are.
+    /// Which listings answered, without the status of each program: only the
+    /// scan's reply has that.
     pub(super) fn status(&self) -> Listings {
-        let status = |answered| {
-            if answered {
-                ListingStatus::Ok
-            } else {
-                ListingStatus::Unavailable
-            }
-        };
         Listings {
-            thalamus: status(self.opencode.is_some() && self.pi.is_some()),
-            model_runner: status(self.runner.is_some()),
+            harnesses: None,
+            ..statuses(
+                self.opencode.is_some(),
+                self.pi.is_some(),
+                self.runner.is_some(),
+            )
         }
     }
 
-    /// The listed chats, subagents included. If only one of Thalamus's two
-    /// listings failed, the chats of the other are here.
+    /// The listed chats, subagents included.
     pub(super) fn chats(&self) -> impl Iterator<Item = ChatFolder<'_>> {
         [&self.opencode, &self.pi, &self.runner]
             .into_iter()
@@ -213,8 +229,7 @@ impl Feeds {
     }
 
     /// Where OpenCode's own database is, if the listing named a place this
-    /// computer can open. The listing can't read a database that OpenCode 2
-    /// never opened, so it calls one with only OpenCode 1 chats unreadable.
+    /// computer can open.
     pub(super) fn opencode_file(&self) -> Option<&Path> {
         self.opencode_file.as_deref()
     }
@@ -337,14 +352,66 @@ enum Position {
     Exhausted,
 }
 
+/// Thalamus's position in a scan cursor holds one for each of its listings,
+/// because they page independently when one of them fails for a while.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ThalamusPosition {
+    opencode2: ListingPosition,
+    pi: ListingPosition,
+}
+
+/// A place in each listing: OpenCode 2, Pi and Oh My Pi.
+type Positions = [Position; 3];
+
+fn decode_positions(cursor: Option<ScanCursor>) -> Result<Positions, Refusal> {
+    let Some(cursor) = cursor else {
+        return Ok([Position::Start, Position::Start, Position::Start]);
+    };
+    let [opencode, pi] = match cursor.thalamus {
+        ListingPosition::Start {} => [Position::Start, Position::Start],
+        ListingPosition::Exhausted {} => [Position::Exhausted, Position::Exhausted],
+        ListingPosition::After { cursor } => {
+            let both: ThalamusPosition =
+                serde_json::from_str(&cursor).map_err(|_| malformed_position())?;
+            [
+                Position::decode(both.opencode2)?,
+                Position::decode(both.pi)?,
+            ]
+        }
+    };
+    Ok([opencode, pi, Position::decode(cursor.model_runner)?])
+}
+
+fn encode_positions([opencode, pi, runner]: Positions) -> ScanCursor {
+    let thalamus = match (opencode.encode(), pi.encode()) {
+        (ListingPosition::Start {}, ListingPosition::Start {}) => ListingPosition::Start {},
+        (ListingPosition::Exhausted {}, ListingPosition::Exhausted {}) => {
+            ListingPosition::Exhausted {}
+        }
+        (opencode2, pi) => ListingPosition::After {
+            cursor: serde_json::to_string(&ThalamusPosition { opencode2, pi })
+                .expect("scan position serializes"),
+        },
+    };
+    ScanCursor {
+        thalamus,
+        model_runner: runner.encode(),
+    }
+}
+
+fn malformed_position() -> Refusal {
+    Refusal::invalid_params("cursor", "malformed import scan position")
+}
+
 impl Position {
-    fn decode(position: Option<ListingPosition>) -> Result<Self, Refusal> {
+    fn decode(position: ListingPosition) -> Result<Self, Refusal> {
         match position {
-            None | Some(ListingPosition::Start {}) => Ok(Self::Start),
-            Some(ListingPosition::Exhausted {}) => Ok(Self::Exhausted),
-            Some(ListingPosition::After { cursor }) => serde_json::from_str::<Keyset>(&cursor)
+            ListingPosition::Start {} => Ok(Self::Start),
+            ListingPosition::Exhausted {} => Ok(Self::Exhausted),
+            ListingPosition::After { cursor } => serde_json::from_str::<Keyset>(&cursor)
                 .map(Self::After)
-                .map_err(|_| Refusal::invalid_params("cursor", "malformed import scan position")),
+                .map_err(|_| malformed_position()),
         }
     }
 
@@ -374,7 +441,8 @@ impl Position {
     }
 }
 
-type Providers = [Option<Vec<Listed>>; 2];
+/// The three listings, in the order of [`Positions`].
+type Providers = [Option<Vec<Listed>>; 3];
 
 /// Merge freshly fetched listings with the two stores. A continuation is
 /// not a snapshot: an unreturned chat whose timestamp moves to the newer
@@ -388,10 +456,7 @@ pub async fn scan(
     module: Arc<ContextDb>,
 ) -> Result<ScanReply, Refusal> {
     let limit = usize::from(params.effective_limit());
-    let (thalamus, runner) = params.cursor.map_or((None, None), |cursor| {
-        (Some(cursor.thalamus), Some(cursor.model_runner))
-    });
-    let positions = [Position::decode(thalamus)?, Position::decode(runner)?];
+    let positions = decode_positions(params.cursor)?;
     let Feeds {
         opencode,
         pi,
@@ -399,20 +464,14 @@ pub async fn scan(
         opencode_store,
         ..
     } = Feeds::fetch(pages).await;
-    let opencode_listing_answered = opencode.is_some();
-    let thalamus = opencode.zip(pi).map(|(mut oc, pi)| {
-        oc.extend(pi);
-        oc
-    });
     let old_store_path = old_store_path.to_owned();
     tokio::task::spawn_blocking(move || {
         merge(
-            [thalamus, runner],
+            [opencode, pi, runner],
             positions,
             limit,
             &old_store_path,
             opencode_store.as_ref(),
-            opencode_listing_answered,
             &module,
         )
     })
@@ -422,14 +481,13 @@ pub async fn scan(
 
 fn merge(
     providers: Providers,
-    mut positions: [Position; 2],
+    mut positions: Positions,
     limit: usize,
     old_store_path: &Path,
     opencode_store: Option<&OpencodeStore>,
-    opencode_listing_answered: bool,
     module: &ContextDb,
 ) -> Result<ScanReply, Refusal> {
-    let opencode = if opencode_listing_answered {
+    let opencode = if providers[0].is_some() {
         match opencode_store {
             Some(OpencodeStore::At(path)) => {
                 // Use the WAL and fingerprint checks without scanning unrelated message pages.
@@ -518,21 +576,12 @@ fn merge(
             *position = Position::Exhausted;
         }
     }
-    let [thalamus, model_runner] = providers.each_ref().map(|rows| match rows {
-        Some(_) => ListingStatus::Ok,
-        None => ListingStatus::Unavailable,
-    });
-    let [thalamus_position, runner_position] = positions;
-    let next = (!page.remaining.iter().all(|count| *count == Some(0))).then(|| ScanCursor {
-        thalamus: thalamus_position.encode(),
-        model_runner: runner_position.encode(),
-    });
+    let [opencode, pi, runner] = providers.each_ref().map(Option::is_some);
+    let next = (!page.remaining.iter().all(|count| *count == Some(0)))
+        .then(|| encode_positions(positions));
     Ok(ScanReply {
         store,
-        listings: Listings {
-            thalamus,
-            model_runner,
-        },
+        listings: statuses(opencode, pi, runner),
         opencode1_chats,
         chats,
         next,
@@ -542,12 +591,12 @@ fn merge(
 struct Page<'a> {
     rows: Vec<(usize, &'a Listed)>,
     // None means the provider didn't answer, not that it has no more chats.
-    remaining: [Option<usize>; 2],
+    remaining: [Option<usize>; 3],
 }
 
 fn select<'a>(
     providers: &'a Providers,
-    positions: &[Position; 2],
+    positions: &Positions,
     limit: usize,
     subagents: &HashSet<String>,
     opencode: &OpencodeSessions,
@@ -597,6 +646,14 @@ struct OpencodeSessions {
 
 fn read_opencode_sessions(conn: &Connection) -> rusqlite::Result<OpencodeSessions> {
     let mut sessions = OpencodeSessions::default();
+    if !has_table(conn, "session_v2")? {
+        // Nothing is converted yet. A child session is a subagent's.
+        sessions.children = conn
+            .prepare("SELECT id FROM session WHERE parent_id != ''")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        return Ok(sessions);
+    }
     let mut v2 = conn.prepare("SELECT id, coalesce(parent_id != '', 0) FROM session_v2")?;
     let mut rows = v2.query([])?;
     while let Some(row) = rows.next()? {
@@ -607,15 +664,30 @@ fn read_opencode_sessions(conn: &Connection) -> rusqlite::Result<OpencodeSession
         sessions.converted.insert(id);
     }
 
-    let has_v1: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'session')",
-        [],
-        |row| row.get(0),
-    )?;
-    if has_v1 {
+    if has_table(conn, "session")? {
         read_opencode1_sessions(conn, &mut sessions)?;
     }
     Ok(sessions)
+}
+
+fn has_table(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)",
+        [name],
+        |row| row.get(0),
+    )
+}
+
+/// Whether the database holds OpenCode 1's chats and nothing of OpenCode 2.
+/// One that can't be read says nothing.
+fn never_opened_by_opencode2(path: &Path) -> bool {
+    old_store::read_database(
+        path,
+        2,
+        |conn| Ok(has_table(conn, "session")? && !has_table(conn, "session_v2")?),
+        |_| false,
+    )
+    .unwrap_or(false)
 }
 
 fn read_opencode1_sessions(
@@ -698,6 +770,8 @@ fn background_holder(session: &str) -> bool {
     })
 }
 
+const HIGHEST_TAG: &str = "SELECT coalesce(max(tag_number), 0) FROM tags WHERE session_id = ?1";
+
 fn read_history(conn: &Connection, listed: &Listed) -> rusqlite::Result<Option<History>> {
     let Some(mapped) = stored_harnesses(&listed.harness) else {
         return Ok(None);
@@ -713,17 +787,20 @@ fn read_history(conn: &Connection, listed: &Listed) -> rusqlite::Result<Option<H
             summaries += row.get::<_, i64>(1)? as u64;
         }
     }
-    let mut mapped_tags = false;
-    let mut highest_tag = 0;
-    let mut tags = conn.prepare_cached(
-        "SELECT harness, coalesce(max(tag_number), 0) FROM tags WHERE session_id = ?1 GROUP BY harness"
-    )?;
-    let mut rows = tags.query([session])?;
-    while let Some(row) = rows.next()? {
-        mapped_tags |= mapped.contains(&row.get::<_, String>(0)?.as_str());
-        highest_tag = highest_tag.max(row.get::<_, i64>(1)?);
+    // From the end of the index: a long chat has hundreds of thousands of tags.
+    let highest_tag: i64 = conn
+        .prepare_cached(HIGHEST_TAG)?
+        .query_row([session], |row| row.get(0))?;
+    let mut held = summaries != 0;
+    if !held && highest_tag != 0 {
+        let mut tagged = conn.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM tags WHERE session_id = ?1 AND harness = ?2)",
+        )?;
+        for harness in mapped {
+            held |= tagged.query_row([session.as_str(), harness], |row| row.get::<_, bool>(0))?;
+        }
     }
-    Ok((summaries != 0 || mapped_tags).then_some(History {
+    Ok(held.then_some(History {
         summaries,
         highest_tag: highest_tag as u64,
     }))
@@ -731,6 +808,49 @@ fn read_history(conn: &Connection, listed: &Listed) -> rusqlite::Result<Option<H
 
 // Only session-owned rows with a harness can establish which host held the
 // chat. Use columns present in schema 95 so the oldest store needs no upgrade.
+const SHORT_TABLES: [&str; 14] = [
+    "pending_ops",
+    "session_meta",
+    "session_projects",
+    "compression_depth",
+    "session_facts",
+    "recomp_compartments",
+    "recomp_facts",
+    "primer_candidates",
+    "compartment_events",
+    "subagent_invocations",
+    "historian_runs",
+    "transform_decisions",
+    "pending_session_cleanup",
+    "message_history_index",
+];
+
+/// The tables with a chat's text or a row for each of its messages, and the
+/// column that orders a chat's rows in an index. They hold gigabytes in an old
+/// store, so the scan only seeks in them. A chat goes from one host to another
+/// once, so its first and last row name every host it had.
+const LONG_TABLES: [(&str, &str); 5] = [
+    ("source_contents", "tag_id"),
+    ("tags", "tag_number"),
+    ("compartments", "sequence"),
+    ("compartment_chunk_embeddings", "rowid"),
+    ("message_history_source", "message_ordinal"),
+];
+
+/// The harness of a chat's first and of its last row.
+fn end_hosts(table: &str, order: &str) -> String {
+    let end = |direction: &str| {
+        format!(
+            "(SELECT harness FROM {table} WHERE session_id = ?1 ORDER BY {order} {direction} LIMIT 1)"
+        )
+    };
+    format!("SELECT {}, {}", end("ASC"), end("DESC"))
+}
+
+fn next_session(table: &str) -> String {
+    format!("SELECT min(session_id) FROM {table} WHERE session_id > ?1")
+}
+
 fn opencode1_count(
     conn: &Connection,
     providers: &Providers,
@@ -743,46 +863,47 @@ fn opencode1_count(
         .flatten()
         .map(|row| row.chat.session.as_str())
         .collect();
-    let mut statement = conn.prepare(
-        "SELECT session_id FROM (
-            SELECT session_id, harness FROM pending_ops
-            UNION SELECT session_id, harness FROM source_contents
-            UNION SELECT session_id, harness FROM tags
-            UNION SELECT session_id, harness FROM session_meta
-            UNION SELECT session_id, harness FROM session_projects
-            UNION SELECT session_id, harness FROM compartment_chunk_embeddings
-            UNION SELECT session_id, harness FROM compartments
-            UNION SELECT session_id, harness FROM compression_depth
-            UNION SELECT session_id, harness FROM session_facts
-            UNION SELECT session_id, harness FROM notes WHERE type = 'session'
-            UNION SELECT session_id, harness FROM recomp_compartments
-            UNION SELECT session_id, harness FROM recomp_facts
-            UNION SELECT session_id, harness FROM primer_candidates
-            UNION SELECT session_id, harness FROM compartment_events
-            UNION SELECT session_id, harness FROM subagent_invocations
-            UNION SELECT session_id, harness FROM historian_runs
-            UNION SELECT session_id, harness FROM transform_decisions
-            UNION SELECT session_id, harness FROM pending_session_cleanup
-            UNION SELECT session_id, harness FROM message_history_source
-            UNION SELECT session_id, harness FROM message_history_index
-        ) WHERE session_id IS NOT NULL GROUP BY session_id
-          HAVING count(*) = 1 AND min(harness) = 'opencode'",
-    )?;
+    let candidate = |session: &str| {
+        !named.contains(session)
+            && !subagents.contains(session)
+            && !opencode.converted.contains(session)
+            && !opencode.continued_on_v1.contains(session)
+            && !opencode.children.contains(session)
+            && !background_holder(session)
+    };
+
+    // Whether every row seen so far names OpenCode 1.
+    let mut sessions: HashMap<String, bool> = HashMap::new();
+    let mut short = SHORT_TABLES
+        .map(|table| format!("SELECT session_id, harness FROM {table}"))
+        .join(" UNION ");
+    short.push_str(" UNION SELECT session_id, harness FROM notes WHERE type = 'session'");
+    let mut statement = conn.prepare(&short)?;
     let mut rows = statement.query([])?;
-    let mut count = 0;
     while let Some(row) = rows.next()? {
-        let session: String = row.get(0)?;
-        if !named.contains(session.as_str())
-            && !subagents.contains(&session)
-            && !opencode.converted.contains(&session)
-            && !opencode.continued_on_v1.contains(&session)
-            && !opencode.children.contains(&session)
-            && !background_holder(&session)
-        {
-            count += 1;
+        let Some(session) = row.get::<_, Option<String>>(0)? else {
+            continue;
+        };
+        if candidate(&session) {
+            *sessions.entry(session).or_insert(true) &= row.get_ref(1)?.as_str()? == "opencode";
         }
     }
-    Ok(count)
+    for (table, order) in LONG_TABLES {
+        let mut ends = conn.prepare(&end_hosts(table, order))?;
+        let mut next = conn.prepare(&next_session(table))?;
+        let mut last = String::new();
+        while let Some(session) = next.query_row([&last], |row| row.get::<_, Option<String>>(0))? {
+            if candidate(&session) && sessions.get(&session) != Some(&false) {
+                let only = ends.query_row([&session], |row| {
+                    Ok(row.get_ref(0)?.as_str()? == "opencode"
+                        && row.get_ref(1)?.as_str()? == "opencode")
+                })?;
+                sessions.insert(session.clone(), only);
+            }
+            last = session;
+        }
+    }
+    Ok(sessions.values().filter(|only| **only).count() as u64)
 }
 
 fn scan_chat(
@@ -852,6 +973,7 @@ fn scan_chat(
         reason,
         code,
         imported,
+        writer_version: chat.writer_version.clone(),
     })
 }
 
@@ -876,4 +998,44 @@ pub(super) fn is_busy(error: &rusqlite::Error) -> bool {
 pub(super) fn internal(error: impl std::fmt::Display) -> Refusal {
     tracing::error!(%error, "could not read import status");
     Refusal::new("internal", "Could not read import status.", None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An old store holds gigabytes in these tables. Reading one of them, or
+    /// all rows of a long chat, made the import page wait for half a minute.
+    #[test]
+    fn long_tables_are_only_sought_in() {
+        for schema in [
+            include_str!("../../testdata/context-schema-95.sql"),
+            include_str!("../../testdata/context-schema.sql"),
+        ] {
+            let conn = Connection::open_in_memory().unwrap();
+            // Some of the file's own rows need a clock the tables don't have.
+            let _ = conn.execute_batch(schema);
+            let mut questions = vec![HIGHEST_TAG.to_owned()];
+            for (table, order) in LONG_TABLES {
+                questions.extend([end_hosts(table, order), next_session(table)]);
+            }
+            for question in questions {
+                let plan: Vec<String> = conn
+                    .prepare(&format!("EXPLAIN QUERY PLAN {question}"))
+                    .unwrap()
+                    .query_map([""], |row| row.get(3))
+                    .unwrap()
+                    .collect::<rusqlite::Result<_>>()
+                    .unwrap();
+                assert!(plan.iter().any(|step| step.starts_with("SEARCH")));
+                for step in plan {
+                    assert!(
+                        !step.contains("TEMP B-TREE")
+                            && (!step.starts_with("SCAN") || step == "SCAN CONSTANT ROW"),
+                        "{question}: {step}"
+                    );
+                }
+            }
+        }
+    }
 }

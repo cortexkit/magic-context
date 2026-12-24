@@ -232,8 +232,12 @@ async fn opencode_media_listing_regenerates_scan_sample() {
     );
     listing.set(Feed::OhMyPi, None, json!({"chats":[]}));
 
-    let result = Stores::new().page(&listing, None, None).await;
+    let mut result = Stores::new().page(&listing, None, None).await;
     assert_eq!(result.listings.thalamus, ListingStatus::Ok);
+    assert_eq!(result.chats[0].writer_version.as_deref(), Some("2.6.2"));
+    // This set was recorded before the replies had these members.
+    result.listings.harnesses = None;
+    result.chats[0].writer_version = None;
     let [chat] = result.chats.as_slice() else {
         panic!("expected one chat: {result:?}");
     };
@@ -310,14 +314,32 @@ async fn opencode2_listing_outage_regenerates_scan_sample() {
     );
     listing.set(Feed::OhMyPi, None, json!({"chats":[]}));
 
-    let result = stores.page(&listing, None, None).await;
+    let mut result = stores.page(&listing, None, None).await;
     assert_eq!(result.opencode1_chats, None);
+    let recorded = include_str!("../testdata/mc-import-v1/scan.listing_unavailable.reply.json");
+    let older: Reply<ScanReply> = serde_json::from_str(recorded).unwrap();
+    // A cursor an app holds from before an update leads to the same page.
+    listing.set(
+        Feed::Opencode2,
+        None,
+        serde_json::from_str(OC_PAGE).unwrap(),
+    );
+    listing.set(
+        Feed::Opencode2,
+        Some("oc-tail"),
+        serde_json::from_str(OC_TAIL).unwrap(),
+    );
+    let after_older = stores.page(&listing, older.result.next.clone(), None).await;
+    let after = stores.page(&listing, result.next.take(), None).await;
+    assert_eq!(sessions(&after), ["oc-new", "mixed", "oc-early"]);
+    assert_eq!(sessions(&after_older), sessions(&after));
+
+    // Everything else is as it was recorded, before the replies had `harnesses`.
+    result.next = older.result.next;
+    result.listings.harnesses = None;
     let mut bytes = serde_json::to_vec_pretty(&Reply { result }).unwrap();
     bytes.push(b'\n');
-    assert_eq!(
-        std::str::from_utf8(&bytes).unwrap(),
-        include_str!("../testdata/mc-import-v1/scan.listing_unavailable.reply.json")
-    );
+    assert_eq!(std::str::from_utf8(&bytes).unwrap(), recorded);
 }
 
 fn populate_legacy(conn: &Connection) {
@@ -439,6 +461,46 @@ async fn drill_counts_only_unconverted_main_chats() {
     let partial = stores.page(&listing, None, None).await;
     assert_eq!(partial.opencode1_chats, Some(1));
     assert_eq!(sessions(&partial), ["listed-main"]);
+}
+
+/// Each table with text or a row per message can be the only one that knows a
+/// chat, and a chat that another host went on with is not OpenCode 1's.
+#[tokio::test]
+async fn one_table_with_a_chats_rows_is_enough_to_count_it() {
+    let stores = Stores::new();
+    let legacy = stores.legacy(95);
+    let listing = Recorded::default();
+    for (feed, location) in [
+        (Feed::Opencode2, "/listing/opencode.db"),
+        (Feed::Pi, "/listing/pi/sessions"),
+    ] {
+        listing.set(
+            feed,
+            None,
+            json!({"source":{"state":"none","location":location,"skipped":0},"sessions":[],"next":null}),
+        );
+    }
+    listing.set(Feed::OhMyPi, None, json!({"chats":[]}));
+    let before = stores.page(&listing, None, None).await.opencode1_chats;
+    legacy
+        .execute_batch(
+            "INSERT INTO source_contents (session_id, harness, tag_id) VALUES
+               ('by-source', 'opencode', 1), ('by-source', 'opencode', 2),
+               ('source-moved', 'opencode', 1), ('source-moved', 'opencode2', 2);
+             INSERT INTO tags (session_id, harness, tag_number) VALUES
+               ('by-tags', 'opencode', 1), ('tags-moved', 'opencode', 1), ('tags-moved', 'pi', 2),
+               ('two-tables', 'opencode', 1), ('tags-from', 'omp', 1), ('tags-from', 'opencode', 2);
+             INSERT INTO compartments
+               (session_id, harness, sequence, start_message, end_message, title, content, created_at) VALUES
+               ('by-summary', 'opencode', 1, 1, 3, 'one', 'one', 5),
+               ('two-tables', 'opencode2', 1, 1, 3, 'one', 'one', 5);
+             INSERT INTO message_history_source
+               (session_id, harness, message_id, message_ordinal, source_version, normalized_content_hash, role, updated_at) VALUES
+               ('by-message', 'opencode', 'm1', 1, 'v', 'h', 'user', 1);",
+        )
+        .unwrap();
+    let after = stores.page(&listing, None, None).await.opencode1_chats;
+    assert_eq!(after.unwrap() - before.unwrap(), 4);
 }
 
 #[tokio::test]
@@ -949,19 +1011,200 @@ async fn newer_activity_can_skip_an_unseen_chat_but_does_not_repeat_a_returned_c
     assert_eq!(sessions(&fresh), ["oc-new", "mixed", "oc-early"]);
 }
 
+/// Compare `reply` with a recorded one, or record it with
+/// `MC_UPDATE_IMPORT_SCAN_SAMPLES=1`.
+fn recorded(name: &str, result: ScanReply) {
+    let folder =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/mc-import-scan-v2");
+    let mut text = serde_json::to_string_pretty(&Reply { result }).unwrap();
+    text.push('\n');
+    if std::env::var_os("MC_UPDATE_IMPORT_SCAN_SAMPLES").is_some() {
+        std::fs::write(folder.join(name), &text).unwrap();
+    }
+    assert_eq!(std::fs::read_to_string(folder.join(name)).unwrap(), text);
+}
+
+fn statuses(reply: &ScanReply) -> [ListingStatus; 5] {
+    let harnesses = reply.listings.harnesses.as_ref().unwrap();
+    [
+        reply.listings.thalamus,
+        reply.listings.model_runner,
+        harnesses.opencode2,
+        harnesses.pi,
+        harnesses.oh_my_pi,
+    ]
+}
+
+/// A listing that fails takes nothing of the others with it, and shows its own
+/// chats, once each, when it answers again on a later page.
 #[tokio::test]
-async fn unreadable_thalamus_feed_makes_the_provider_unavailable() {
+async fn one_failing_listing_leaves_the_chats_of_the_others() {
+    use ListingStatus::{Ok, Unavailable};
+
     let stores = Stores::new();
+    let complete = Recorded::listings();
+    let all = stores.page(&complete, None, None).await;
+    assert_eq!(statuses(&all), [Ok, Ok, Ok, Ok, Ok]);
+    assert!(all.next.is_none());
+    recorded("scan.reply.json", all.clone());
+    for (feed, failing, own) in [
+        (
+            Feed::Opencode2,
+            [Unavailable, Ok, Unavailable, Ok, Ok],
+            &["oc-new", "mixed", "oc-early"][..],
+        ),
+        (
+            Feed::Pi,
+            [Unavailable, Ok, Ok, Unavailable, Ok],
+            &["pi-child", "pi-a", "pi-z"],
+        ),
+        (
+            Feed::OhMyPi,
+            [Ok, Unavailable, Ok, Ok, Unavailable],
+            &["omp-chat", "omp-bad"],
+        ),
+    ] {
+        let listing = Recorded::listings();
+        let page = listing.remove(feed, None);
+        let without = stores.page(&listing, None, None).await;
+        assert_eq!(statuses(&without), failing);
+        let others: Vec<_> = sessions(&all)
+            .into_iter()
+            .filter(|session| !own.contains(session))
+            .collect();
+        assert_eq!(sessions(&without), others);
+        if feed == Feed::Opencode2 {
+            recorded("scan.opencode2_unavailable.reply.json", without.clone());
+        }
+
+        // The rest is only what's missing, wherever its times would put it.
+        listing.set(feed, None, page);
+        let rest = stores.page(&listing, without.next, None).await;
+        assert_eq!(statuses(&rest), [Ok, Ok, Ok, Ok, Ok]);
+        assert_eq!(sessions(&rest), own);
+        assert!(rest.next.is_none());
+    }
+
+    // Unreadable counts as failing, too, as long as there is no OpenCode 1 store.
     let listing = Recorded::listings();
     listing.set(
         Feed::Pi,
         None,
-        json!({"source":{"state":"unreadable","location":"/listing/opencode.db","skipped":0},"sessions":[],"next":null}),
+        json!({"source":{"state":"unreadable","location":"/listing/pi/sessions","skipped":0},"sessions":[],"next":null}),
     );
-    let outage = stores.page(&listing, None, None).await;
-    assert_eq!(outage.listings.thalamus, ListingStatus::Unavailable);
-    assert_eq!(sessions(&outage), ["omp-chat", "omp-bad"]);
-    assert_eq!(outage.next.unwrap().thalamus, ListingPosition::Start {});
+    assert_eq!(
+        statuses(&stores.page(&listing, None, None).await),
+        [Unavailable, Ok, Ok, Unavailable, Ok]
+    );
+}
+
+/// A runner may add members to its listing without its chats going missing.
+#[tokio::test]
+async fn members_a_listing_adds_later_are_passed_over() {
+    let stores = Stores::new();
+    let known = stores.page(&Recorded::listings(), None, None).await;
+    let listing = Recorded::default();
+    for (feed, after, page) in [
+        (Feed::Opencode2, None, OC_PAGE),
+        (Feed::Opencode2, Some("oc-tail"), OC_TAIL),
+        (Feed::Pi, None, PI_PAGE),
+        (Feed::OhMyPi, None, OMP_PAGE),
+        (Feed::OhMyPi, Some("/listing/omp/b.jsonl"), OMP_TAIL),
+    ] {
+        let mut page: Value = serde_json::from_str(page).unwrap();
+        page["later"] = json!(1);
+        if let Some(source) = page.get_mut("source") {
+            source["later"] = json!(1);
+        }
+        let rows = if feed == Feed::OhMyPi {
+            "chats"
+        } else {
+            "sessions"
+        };
+        for row in page[rows].as_array_mut().unwrap() {
+            row["later"] = json!({"nested": true});
+            if let Some(unsupported) = row.get_mut("unsupported").filter(|it| it.is_object()) {
+                unsupported["later"] = json!(1);
+            }
+        }
+        listing.set(feed, after, page);
+    }
+    let reply = stores.page(&listing, None, None).await;
+    assert_eq!(
+        serde_json::to_value(&reply).unwrap(),
+        serde_json::to_value(&known).unwrap()
+    );
+}
+
+/// Pages of one stay in order and complete across all listings.
+#[tokio::test]
+async fn single_pages_give_the_same_chats_as_one_page() {
+    let stores = Stores::new();
+    let listing = Recorded::listings();
+    let all = stores.page(&listing, None, None).await;
+    let mut cursor = None;
+    let mut seen = Vec::new();
+    loop {
+        let page = stores.page(&listing, cursor, Some(1)).await;
+        seen.extend(sessions(&page).into_iter().map(str::to_owned));
+        cursor = page.next;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(seen, sessions(&all));
+}
+
+/// OpenCode 1 keeps its database where OpenCode 2 would have its own. Its
+/// chats are counted, and nothing is called unavailable, whichever way the
+/// listing says that it found none of OpenCode 2.
+#[tokio::test]
+async fn a_store_that_only_opencode1_used_has_no_opencode2_chats() {
+    use ListingStatus::{Ok, Unavailable};
+
+    let stores = Stores::new();
+    let legacy = stores.legacy(105);
+    legacy
+        .execute_batch(
+            "INSERT INTO tags (session_id, harness, tag_number) VALUES
+               ('main', 'opencode', 1), ('other-main', 'opencode', 1), ('child', 'opencode', 1);",
+        )
+        .unwrap();
+    let path = stores.old.with_file_name("opencode.db");
+    let host = Connection::open(&path).unwrap();
+    host.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, time_updated INTEGER);
+         INSERT INTO session VALUES ('main', NULL, '/work', 1), ('other-main', NULL, '/work', 2),
+           ('child', 'main', '/work', 3);",
+    )
+    .unwrap();
+    let listing = drill_listing(&path, Vec::new());
+    let answer = |state: &str| json!({"source":{"state":state,"location":path,"skipped":0},"sessions":[],"next":null});
+    for state in ["unreadable", "none"] {
+        listing.set(Feed::Opencode2, None, answer(state));
+        let reply = stores.page(&listing, None, None).await;
+        assert_eq!(statuses(&reply), [Ok, Ok, Ok, Ok, Ok], "{state}");
+        assert_eq!(reply.opencode1_chats, Some(2), "{state}");
+        assert!(reply.chats.is_empty() && reply.next.is_none());
+        if state == "unreadable" {
+            recorded("scan.opencode1_only.reply.json", reply);
+        }
+    }
+
+    // OpenCode 2 opened it: what its listing can't read is not known.
+    host.execute_batch("CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT);")
+        .unwrap();
+    listing.set(Feed::Opencode2, None, answer("unreadable"));
+    let reply = stores.page(&listing, None, None).await;
+    assert_eq!(statuses(&reply), [Unavailable, Ok, Unavailable, Ok, Ok]);
+    assert_eq!(reply.opencode1_chats, None);
+
+    // Neither is it known for a database that is no OpenCode store.
+    host.execute_batch("DROP TABLE session; DROP TABLE session_v2; CREATE TABLE other (id);")
+        .unwrap();
+    let reply = stores.page(&listing, None, None).await;
+    assert_eq!(statuses(&reply), [Unavailable, Ok, Unavailable, Ok, Ok]);
 }
 
 #[tokio::test]
@@ -976,7 +1219,8 @@ async fn malformed_keyset_is_refused_before_any_listing_call() {
     let stores = Stores::new();
     let cursor = ScanCursor {
         thalamus: ListingPosition::After {
-            cursor: r#"{"last":[1,"pi"]}"#.into(),
+            cursor: r#"{"opencode2":{"state":"start"},"pi":{"state":"after","cursor":"{}"}}"#
+                .into(),
         },
         model_runner: ListingPosition::Start {},
     };

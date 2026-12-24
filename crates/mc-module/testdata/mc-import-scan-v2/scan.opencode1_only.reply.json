@@ -1,0 +1,20 @@
+{
+  "result": {
+    "store": {
+      "state": "plugin",
+      "schema": 105
+    },
+    "listings": {
+      "thalamus": "ok",
+      "model_runner": "ok",
+      "harnesses": {
+        "opencode2": "ok",
+        "pi": "ok",
+        "oh-my-pi": "ok"
+      }
+    },
+    "opencode1_chats": 2,
+    "chats": [],
+    "next": null
+  }
+}
