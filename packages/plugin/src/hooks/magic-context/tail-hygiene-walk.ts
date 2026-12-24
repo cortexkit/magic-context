@@ -1217,30 +1217,38 @@ interface BaselineMeasurementMemo {
     size: number;
 }
 
-// Keep at most eight immutable message/tag snapshots, bounded by an estimated 128 MiB.
+// Keep one immutable message/tag snapshot for each session, bounded by an estimated 128 MiB.
+// Sessions send their requests in turn, so a limit below the number of active sessions
+// removes each snapshot before its next use.
 // Recompute the measurement when message parts, tag ownership/status, protected
 // tag numbers, or queued drops change. Comparing copied values catches historical
 // edits through reused host objects. Only id/role/summary and parts affect token
 // accounting; unrelated host metadata is not part of this cache key.
 const baselineMeasurementMemo = new Map<TailHygienePartMeasurement[], BaselineMeasurementMemo>();
 const MAX_BASELINE_MEMO_SIZE = 128 * 1024 * 1024;
+const MAX_BASELINE_MEMO_ENTRIES = 128;
 let baselineMemoSize = 0;
+
+function removeBaselineMeasurement(key: TailHygienePartMeasurement[]): void {
+    baselineMemoSize -= baselineMeasurementMemo.get(key)?.size ?? 0;
+    baselineMeasurementMemo.delete(key);
+}
 
 function retainBaselineMeasurement(
     key: TailHygienePartMeasurement[],
     memo: BaselineMeasurementMemo,
 ): void {
-    const previous = baselineMeasurementMemo.get(key);
-    if (previous) baselineMemoSize -= previous.size;
-    baselineMeasurementMemo.delete(key);
+    removeBaselineMeasurement(key);
     if (memo.size > MAX_BASELINE_MEMO_SIZE) return;
     baselineMeasurementMemo.set(key, memo);
     baselineMemoSize += memo.size;
-    while (baselineMemoSize > MAX_BASELINE_MEMO_SIZE || baselineMeasurementMemo.size > 8) {
+    while (
+        baselineMemoSize > MAX_BASELINE_MEMO_SIZE ||
+        baselineMeasurementMemo.size > MAX_BASELINE_MEMO_ENTRIES
+    ) {
         const oldest = baselineMeasurementMemo.keys().next().value;
         if (!oldest) break;
-        baselineMemoSize -= baselineMeasurementMemo.get(oldest)?.size ?? 0;
-        baselineMeasurementMemo.delete(oldest);
+        removeBaselineMeasurement(oldest);
     }
 }
 
@@ -1400,6 +1408,8 @@ export function refreshTailHygieneBaseline(input: {
     const now = input.now ?? Date.now();
     const refrozen = (mismatch?: TailHygienePrefixMismatch): TailHygieneBaseline => {
         const frozen = freezeTailHygieneMeasurement(measured);
+        // The new baseline replaces the old one, whose snapshot nothing reads again.
+        if (input.previous) removeBaselineMeasurement(input.previous.baselineParts);
         retainBaselineMeasurement(frozen.baselineParts, memo);
         return rememberCurrentToolOutputCount(
             {
