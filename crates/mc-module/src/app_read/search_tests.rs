@@ -256,6 +256,7 @@ fn search_store_failures_answer_store_unavailable() {
         "CREATE TEMP TABLE message_history_source (session_id TEXT)",
         "CREATE TEMP TABLE compartments (session_id TEXT)",
         "CREATE TEMP TABLE message_fts_rowid_map AS SELECT session_id, fts_rowid FROM main.message_fts_rowid_map",
+        "CREATE TEMP TABLE message_history_fts (session_id TEXT)",
     ] {
         let mut replica = fixture.replica();
         replica
@@ -266,6 +267,50 @@ fn search_store_failures_answer_store_unavailable() {
             .unwrap();
         assert_store_unavailable(replica.read("context.search", &params));
     }
+}
+
+/// A chat that switched harness takes its rows only up to the indexer's mark.
+/// When the mark can't be read, the search refuses and doesn't find nothing.
+#[test]
+fn search_refuses_when_a_switched_chats_mark_cannot_be_read() {
+    let mut fixture = SearchFixture::new();
+    let went_on = SessionRef::new(RUNNER, HARNESS, "s-went-on");
+    let writer = Connection::open(fixture.context_path()).unwrap();
+    crate::storage_name::set(
+        &writer,
+        (HARNESS, "s-went-on"),
+        &crate::storage_name::StorageName::own(HARNESS, "s-hits"),
+    )
+    .unwrap();
+    // The switched chat has the same three messages under the earlier name.
+    fixture.snapshots = vec![Snapshot {
+        newest: 3,
+        ..snapshot_for(went_on.clone())
+    }];
+    let mut params = hits_request();
+    params["scope"]["session"] = json!(went_on);
+    let found = fixture.read(&params).unwrap();
+    assert_eq!(found["hits"].as_array().unwrap().len(), 3);
+
+    let mut replica = fixture.replica();
+    replica
+        .context
+        .as_ref()
+        .unwrap()
+        .execute_batch("CREATE TEMP TABLE message_history_index (session_id TEXT, harness TEXT)")
+        .unwrap();
+    assert_store_unavailable(replica.read("context.search", &params));
+}
+
+/// Trying again can't help a query of very many words, so it isn't refused
+/// as a failed read.
+#[test]
+fn search_for_very_many_words_is_not_a_failed_read() {
+    let fixture = SearchFixture::new();
+    let mut params = hits_request();
+    params["query"] = json!("zz ".repeat(1_300).trim());
+    let result = fixture.read(&params).unwrap();
+    assert_eq!(result["hits"], json!([]));
 }
 
 #[test]

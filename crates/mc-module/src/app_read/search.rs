@@ -123,18 +123,22 @@ impl Replica {
         // progress for this session. Narrow the search to the session's rows
         // through the rowid map only when the map is known to hold every row
         // of the session; otherwise search unscreened.
-        let hits = name.as_ref().map_or_else(Vec::new, |name| {
-            let reach = messages::screened_reach(conn, &mut coverage, name.id());
-            messages::app_page_with_reach(
-                conn,
-                name.id(),
-                query,
-                after,
-                seen,
-                PAGE_SIZE + 1,
-                &reach,
-            )
-        });
+        let hits = match &name {
+            Some(name) => {
+                let reach = messages::screened_reach(conn, &mut coverage, name.id());
+                messages::app_page_with_reach(
+                    conn,
+                    name.id(),
+                    query,
+                    after,
+                    seen,
+                    PAGE_SIZE + 1,
+                    &reach,
+                )
+                .map_err(|_| store_unavailable())?
+            }
+            None => Vec::new(),
+        };
         // A new match ahead of the cursor no longer shifts the next page.
         // The ranking score depends on the shared corpus, though: rescoring
         // may still move a hit across the boundary, making it repeat or disappear.

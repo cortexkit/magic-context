@@ -554,7 +554,7 @@ fn ranked_refill_loads_each_stored_match_once() {
     };
     let fts = sanitize_fts_query("privateaardvark");
     let loads = row_loads_during(&mut conn, |conn| {
-        assert!(query_raw_after(conn, within, &fts, (10, 0), None).is_empty());
+        assert!(query_raw(conn, within, &fts, (10, 0)).is_empty());
     });
     assert_eq!(loads, 100, "ranked refill reread stored FTS rows");
 }
@@ -773,6 +773,7 @@ fn paired_appends_keep_the_coverage_proof_and_match_a_fresh_search() {
                 51,
                 reach,
             )
+            .unwrap()
             .into_iter()
             .map(|(hit, _)| hit)
             .collect::<Vec<_>>()

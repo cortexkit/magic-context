@@ -1546,7 +1546,7 @@ fn current_rows(through: rusqlite::Result<i64>) -> i64 {
 /// and message number fall to the rowid, so a shorter page is always the
 /// start of a longer one.
 fn query_raw(conn: &Connection, within: Within, fts: &str, page: (usize, usize)) -> Vec<Row> {
-    query_raw_after(conn, within, fts, page, None)
+    query_raw_after(conn, within, fts, page, None).unwrap_or_default()
 }
 
 fn query_raw_after(
@@ -1555,9 +1555,9 @@ fn query_raw_after(
     fts: &str,
     page: (usize, usize),
     after: Option<AppPosition>,
-) -> Vec<Row> {
+) -> rusqlite::Result<Vec<Row>> {
     if fts.is_empty() || *within.reach == Reach::Nothing {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     // The table also indexes `role`, so restrict matching to the content.
     let matching = format!("content : ({fts})");
@@ -1648,8 +1648,13 @@ fn query_raw_after(
         }
         Ok(rows)
     };
-    // Malformed FTS syntax that survived quoting finds nothing.
-    read(conn).unwrap_or_default()
+    match read(conn) {
+        // A query that FTS5 can't take, malformed or too large, finds nothing.
+        Err(rusqlite::Error::SqliteFailure(_, Some(why))) if why.starts_with("fts5") => {
+            Ok(Vec::new())
+        }
+        read => read,
+    }
 }
 
 /// Only candidates with old hints need a second MATCH. Use the same FTS
@@ -1700,6 +1705,7 @@ pub fn app_page(
     limit: usize,
 ) -> Vec<MessageHit> {
     app_rows(conn, id, text, offset, None, limit, &Reach::Unmapped)
+        .unwrap_or_default()
         .iter()
         .enumerate()
         .map(|(index, row)| hit(row, text, 1.0 / (offset + index + 1) as f64))
@@ -1714,6 +1720,8 @@ pub(crate) struct AppPosition {
     pub rowid: i64,
 }
 
+/// A failed read is an error and not an empty page, so that an app doesn't
+/// tell the person that nothing was found.
 pub(crate) fn app_page_with_reach(
     conn: &Connection,
     id: &StorageId,
@@ -1722,8 +1730,8 @@ pub(crate) fn app_page_with_reach(
     seen: usize,
     limit: usize,
     reach: &Reach,
-) -> Vec<(MessageHit, AppPosition)> {
-    app_rows(conn, id, text, 0, after, limit, reach)
+) -> rusqlite::Result<Vec<(MessageHit, AppPosition)>> {
+    Ok(app_rows(conn, id, text, 0, after, limit, reach)?
         .into_iter()
         .enumerate()
         .map(|(index, row)| {
@@ -1734,7 +1742,7 @@ pub(crate) fn app_page_with_reach(
             };
             (hit(&row, text, 1.0 / (seen + index + 1) as f64), position)
         })
-        .collect()
+        .collect())
 }
 
 fn app_rows(
@@ -1745,32 +1753,31 @@ fn app_rows(
     after: Option<AppPosition>,
     limit: usize,
     reach: &Reach,
-) -> Vec<Row> {
+) -> rusqlite::Result<Vec<Row>> {
     let within = Within {
         id,
-        cutoff: current_rows(rows_through_id(conn, id)),
+        cutoff: rows_through_id(conn, id)?,
         dates: None,
         visible: None,
         reach,
         lab_role: None,
     };
     let base = sanitize_fts_query(text.trim());
-    let read = |fts: &str| {
-        query_raw_after(conn, within, fts, (limit, offset), after)
-            .into_iter()
-            .filter(|row| within.admits(row))
-            .collect::<Vec<_>>()
+    let read = |fts: &str| -> rusqlite::Result<Vec<_>> {
+        let mut rows = query_raw_after(conn, within, fts, (limit, offset), after)?;
+        rows.retain(|row| within.admits(row));
+        Ok(rows)
     };
-    let rows = read(&base);
+    let rows = read(&base)?;
     if rows.is_empty()
         && (offset == 0 && after.is_none()
-            || query_raw(conn, within, &base, (1, 0))
+            || query_raw_after(conn, within, &base, (1, 0), None)?
                 .iter()
                 .all(|row| !within.admits(row)))
     {
         read(&relaxed_fts_query(text))
     } else {
-        rows
+        Ok(rows)
     }
 }
 

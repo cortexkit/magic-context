@@ -79,6 +79,7 @@ fn found(conn: &Connection, session: &str, words: &str) -> usize {
         10,
         &reach,
     )
+    .unwrap()
     .len()
 }
 
