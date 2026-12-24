@@ -105,6 +105,10 @@ const nonBeginCoveredSites: Array<{ path: string; site: string }> = [
         site: "message_index_undo",
     },
     {
+        path: "packages/plugin/src/features/magic-context/message-index-sweep.ts",
+        site: "message_index_sweep",
+    },
+    {
         path: "packages/plugin/src/features/magic-context/message-fts-rowid-map.ts",
         site: "message_fts_rowid_backfill",
     },
@@ -128,6 +132,7 @@ const newlyCoveredSites = [
     "message_index_reconcile",
     "message_index_clear",
     "message_index_undo",
+    "message_index_sweep",
     "message_fts_rowid_backfill",
     "storage_meta_wrapup_expiry_cleanup",
     "storage_meta_wrapup_acquire",
