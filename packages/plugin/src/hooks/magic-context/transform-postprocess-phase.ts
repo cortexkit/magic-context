@@ -5867,9 +5867,8 @@ export async function runPostTransformPhase(
             if (unheldSignedTurnBust) rewritingSignedPrefix = true;
         } else if (outcome.persistenceFailed) {
             // The open turn's edits are already applied in front of its kept
-            // thinking; serving them without the strip would be rejected. A
-            // pass that only wanted to make room has changed nothing yet.
-            if (unheldSignedTurnBust && prefixEditBesidesReasoningTrim)
+            // thinking; serving them without the strip would be rejected.
+            if (unheldSignedTurnBust)
                 throw new Error("Cannot persist signed thinking omission after a mid-turn edit");
             failPass("proactive-thinking-strip-persistence-failure");
         }

@@ -135,7 +135,9 @@ export interface EmergencyDropPlan {
      * Nothing is selected although the request is above its target: what the
      * drops could remove does not reach it. Not set when the request is near
      * its target, when its size is unknown, or when this stay in the force band
-     * already had its one batch of drops.
+     * already had its one batch of drops. Don't rely on it once the
+     * provider has refused a request for its size: that refusal alone already
+     * tells the caller to make room.
      */
     targetOutOfReach?: true;
 }
@@ -286,11 +288,7 @@ export function planEmergencyDrop(
     if (extra.length === 0)
         return usual.shouldDrop
             ? usual
-            : {
-                  ...usual,
-                  ...(recovery.targetOutOfReach ? { targetOutOfReach: true } : {}),
-                  reason: `provider size refusal: ${recovery.reason}`,
-              };
+            : { ...usual, reason: `provider size refusal: ${recovery.reason}` };
 
     return {
         shouldDrop: true,
@@ -454,7 +452,7 @@ function planFromReading(input: EmergencyDropInput, refused = false): EmergencyD
     // too long for any drop to make the request fit.
     if (refused && input.wall?.primary && input.wall.usableWindowTokens > 0) {
         const everything = dropEverything(input, servedInputTokens);
-        if (!everything.fits) return { ...missed(everything.wouldNotFit), cannotFit: true };
+        if (!everything.fits) return { ...noop(everything.wouldNotFit), cannotFit: true };
     }
 
     // Already at/under target, or reclaim too small to justify a cache bust.

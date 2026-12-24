@@ -99,6 +99,7 @@ export function markProviderRunCalls(info: object, callIDs: readonly string[]): 
 
 /**
  * Whether the host sends a tool result message behind this assistant message.
+ * Only for a row the host sends at all (see `assistantSendsNothing`).
  *
  * Every tool part still in the message sends its call, whatever its state: a
  * dropped call that kept its arguments as well as one that has no result yet.
@@ -117,7 +118,6 @@ export function sendsToolResultMessage(message: {
     info: object;
     parts: readonly unknown[];
 }): boolean {
-    if (!isSentAssistantMessage(message)) return false;
     const providerRunCalls = (message.info as Record<string, unknown>)[PROVIDER_RUN_CALLS] as
         | readonly string[]
         | undefined;

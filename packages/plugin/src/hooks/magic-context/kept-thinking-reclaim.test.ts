@@ -5,16 +5,26 @@
 // and what is logged. OpenCode 1's message shape; the OpenCode 2 runs are in
 // v2/hooks/tool-loop-thinking.test.ts.
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import { getOrCreateSessionMeta, getTagsBySession } from "../../features/magic-context/storage";
+import { runMigrations } from "../../features/magic-context/migrations";
+import {
+    addNote,
+    getOrCreateSessionMeta,
+    getTagsBySession,
+} from "../../features/magic-context/storage";
 import { initializeDatabase } from "../../features/magic-context/storage-db";
 import {
     addMergedReasoningStrippedIds,
     getMergedReasoningStrippedIds,
+    thinkingBindingRecoveryFrozenId,
 } from "../../features/magic-context/storage-meta-persisted";
+import { addRemovedReasoningIds } from "../../features/magic-context/storage-reasoning-removal";
 import { recordServedRewriteEpoch } from "../../features/magic-context/storage-unserved-rewrite";
 import { createTagger } from "../../features/magic-context/tagger";
 import * as logger from "../../shared/logger";
 import { Database } from "../../shared/sqlite";
+import { keptThinkingReclaim, keptThinkingTokens } from "./kept-thinking-reclaim";
+import { onNoteTrigger } from "./note-nudger";
+import { markServedShapeRepair } from "./served-shape-repair";
 import { type MessageLike, tagMessages } from "./tag-messages";
 import { runPostTransformPhase } from "./transform-postprocess-phase";
 
@@ -63,6 +73,18 @@ function loop(options: { thinkingWords?: number; output?: string; droppedCall?: 
         })),
     ] as unknown as MessageLike[];
 }
+
+const userMessage = (id: string) =>
+    ({
+        info: { id, role: "user", sessionID: SESSION },
+        parts: [{ type: "text", text: "Go on with the next file." }],
+    }) as unknown as MessageLike;
+/** A sixth step with little thinking. */
+const shortStep = () =>
+    ({
+        ...loop({ thinkingWords: 200 })[5],
+        info: { id: "s6", role: "assistant", sessionID: SESSION },
+    }) as MessageLike;
 
 /** One pass of the shared postprocess, tagged as in the real transform. */
 async function serve(
@@ -205,11 +227,111 @@ describe("OpenCode 1 subagent with nothing to drop", () => {
         );
     });
 
+    test("a history refresh that waits for the project directory does not hold a subagent back", async () => {
+        const pass = await serve(openDb(), 87, loop(), {
+            freezeM0M1: true,
+            directoryPrefixHold: true,
+            historyRefreshSessions: new Set([SESSION]),
+        });
+        expect(pass.thinking).toBe(0);
+    });
+
     test("a local count alone takes it only from 95%", async () => {
         const local = { contextUsageFromEstimate: true };
         expect((await serve(openDb(), 87, loop(), local)).thinking).toBe(5);
         db?.close();
         expect((await serve(openDb(), 95, loop(), local)).thinking).toBe(0);
+    });
+});
+
+describe("how much kept thinking is worth removing", () => {
+    const reclaim = (usableWindow: number, tokens: number) =>
+        keptThinkingReclaim({
+            sizeRefused: false,
+            toolDropsMissTarget: true,
+            usagePercentage: 90,
+            summaryCanCome: false,
+            usableWindow,
+            keptThinkingTokens: () => tokens,
+        });
+
+    test("at least 2% of a large window, and at least 2,000 tokens in a small one", () => {
+        expect(reclaim(1_000_000, 19_999)).toBeNull();
+        expect(reclaim(1_000_000, 20_000)?.tokens).toBe(20_000);
+        expect(reclaim(50_000, 1_999)).toBeNull();
+        expect(reclaim(50_000, 2_000)?.tokens).toBe(2_000);
+    });
+
+    test("is counted in provider tokens, not in tokens of the local tokenizer", () => {
+        expect(keptThinkingTokens(loop(), 3)).toBe(3 * keptThinkingTokens(loop(), 1));
+    });
+
+    test("thinking an earlier pass took out is not counted again", async () => {
+        const database = openDb();
+        await serve(database, 87, loop());
+        const next = await serve(database, 87, [...loop(), shortStep()]);
+        expect(next.thinking).toBe(1);
+        expect(next.strips).toBe(0);
+    });
+
+    test("nor is thinking whose removal was saved by another lane", async () => {
+        const database = openDb();
+        getOrCreateSessionMeta(database, SESSION);
+        addRemovedReasoningIds(database, SESSION, ["s1", "s2", "s3", "s4", "s5"]);
+        const pass = await serve(database, 87, [...loop(), shortStep()]);
+        expect(pass.thinking).toBe(1);
+        expect(pass.strips).toBe(0);
+    });
+});
+
+describe("passes that must leave kept thinking alone", () => {
+    test("a held turn: the thinking of the turns before it stays, even in the force band", async () => {
+        const messages = [...loop(), userMessage("u2"), shortStep()];
+        const pass = await serve(openDb(), 87, messages, {
+            activeThinkingPrefixHold: true,
+            protectedThinkingMessages: new Set(messages.slice(-1)),
+        });
+        expect(pass.result.prefixMutationPermitted).toBe(true);
+        expect(pass.thinking).toBe(6);
+        expect(pass.strips).toBe(0);
+    });
+
+    test("a pass without rebuild permission that adds a note to the new user message", async () => {
+        const database = openDb();
+        runMigrations(database); // the notes table
+        const quiet: Partial<Args> = {
+            fullFeatureMode: true,
+            activeThinkingTurn: false,
+            protectedThinkingMessages: new Set(),
+        };
+        await serve(database, 30, loop(), quiet);
+        addNote(database, "session", { sessionId: SESSION, content: "Check the build." });
+        onNoteTrigger(database, SESSION, "historian_complete");
+        const pass = await serve(database, 30, [...loop(), userMessage("u2")], quiet);
+        expect(pass.served).toContain("deferred_notes");
+        expect(pass.result.prefixMutationPermitted).toBe(false);
+        expect(pass.thinking).toBe(5);
+        expect(pass.strips).toBe(0);
+    });
+
+    test("compaction off: a rebuild saves no removal, because that mode would not repeat it", async () => {
+        const database = openDb();
+        // An answer that was served as an empty text and now gets its text back.
+        const messages = [...loop(), userMessage("u2")];
+        const answer = messages[5];
+        answer.parts[1] = { type: "text", text: "" };
+        const previous = structuredClone(messages);
+        markServedShapeRepair(answer.info, [{ index: 1, text: "[dropped §9§]" }]);
+        const pass = await serve(database, 30, messages, {
+            compactionOff: true,
+            resolvedProviderID: "google-vertex-anthropic",
+            activeThinkingTurn: false,
+            protectedThinkingMessages: new Set(),
+            readLastServedMessages: () => previous,
+        });
+        expect(pass.served).toContain("[dropped §9§]");
+        expect(pass.thinking).toBe(5);
+        expect(getMergedReasoningStrippedIds(database, SESSION).size).toBe(0);
     });
 });
 
@@ -268,6 +390,22 @@ describe("thinking removed because assistant messages are neighbours", () => {
         const complete = await serve(openDb(), 75, loop(), unbound);
         expect(complete.neighbours).toEqual([]);
         expect(complete.served).toBe(complete.entry);
+    });
+
+    test("it says nothing about thinking an earlier pass already took out", async () => {
+        const recovered = openDb();
+        getOrCreateSessionMeta(recovered, SESSION);
+        addMergedReasoningStrippedIds(recovered, SESSION, [thinkingBindingRecoveryFrozenId("s3")]);
+        const pass = await serve(recovered, 75, loop({ droppedCall: 2 }), unbound);
+        expect(getMergedReasoningStrippedIds(recovered, SESSION).has("s3")).toBe(true);
+        expect(pass.neighbours).toEqual([]);
+        db?.close();
+        const removed = openDb();
+        getOrCreateSessionMeta(removed, SESSION);
+        addRemovedReasoningIds(removed, SESSION, ["s3"]);
+        const bound = await serve(removed, 75, loop({ droppedCall: 2 }));
+        expect(getMergedReasoningStrippedIds(removed, SESSION).has("s3")).toBe(true);
+        expect(bound.neighbours).toEqual([]);
     });
 
     test("a plain id an older version saved over a tool loop keeps its bytes on every pass", async () => {

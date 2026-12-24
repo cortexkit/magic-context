@@ -264,8 +264,7 @@ export function applyHeuristicCleanup(
         } else {
             sessionLog(sessionId, `emergency tiered drop skipped: ${plan.reason}`);
         }
-        emergencyDropMissedTarget =
-            emergencyDroppedTools === 0 && (plan.shouldDrop || plan.targetOutOfReach === true);
+        emergencyDropMissedTarget = plan.targetOutOfReach === true;
         // A no-op spent no cache rewrite and must not consume the episode's batch.
         if (emergencyDroppedTools > 0) {
             setEmergencyDropSample(db, sessionId, emergency.currentTotalInputTokens);

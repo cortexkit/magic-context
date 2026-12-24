@@ -76,6 +76,7 @@ async function assistantBlocks(messages: MessageLike[]): Promise<string[][]> {
             if (part.type === "text") return [part];
             if (part.type === "reasoning")
                 return [{ type: "reasoning", text: part.text, providerMetadata: part.metadata }];
+            if (part.type !== "tool") return [];
             const state = part.state as Part;
             const executed = (part.metadata as Part | undefined)?.providerExecuted;
             return [
@@ -194,7 +195,9 @@ describe("OpenCode 1: thinking in a tool loop", () => {
     });
 
     test("a step that sends nothing does not cost the next step its thinking", async () => {
-        const messages = loop({ 2: [blank(), blank()] });
+        // OpenCode 1 also keeps a record of the step's file changes in the message.
+        const patch = { type: "patch", hash: "abc", files: ["notes.md"] };
+        const messages = loop({ 2: [blank(), blank(), patch] });
         messages.splice(
             4,
             0,

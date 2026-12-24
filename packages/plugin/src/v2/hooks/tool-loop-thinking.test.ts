@@ -175,6 +175,14 @@ describe("OpenCode 2: thinking in a tool loop", () => {
             expect(served.accepted).toBe(true);
         });
 
+    test("a compaction block of the provider stands in front of the next step's thinking", () => {
+        const compaction = { type: "compaction", provider: "anthropic", text: "Summary so far." };
+        const served = serve(draftOf({ 2: [{ role: "assistant", content: [compaction] }] }));
+        expect(served.acceptedBefore).toBe(false);
+        expect(served.kept).toEqual(["thinking 1", "thinking 4"]);
+        expect(served.accepted).toBe(true);
+    });
+
     test("a call without a result separates the steps: the host adds the missing result", () => {
         const served = serve(draftOf({ 2: [step(2)[0]] }));
         expect(served.acceptedBefore).toBe(true);

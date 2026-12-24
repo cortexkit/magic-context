@@ -671,6 +671,7 @@ describe("planEmergencyDrop — token protection window cutoff & >=95% yield (#4
 
         expect(plan.shouldDrop).toBe(false);
         expect(plan.reason.startsWith("no-candidates")).toBe(true);
+        expect(plan.targetOutOfReach).toBe(true);
         // Episode latch remains unconsumed (plan returned shouldDrop: false)
     });
 });
@@ -717,6 +718,7 @@ describe("planEmergencyDrop — minimum achievable reclaim", () => {
         expect(plan.tagNumbers).toEqual([]);
         expect(plan.reason).toContain("achievable reclaim below minimum");
         expect(plan.reason).toContain("reclaim≈149 < 2000");
+        expect(plan.targetOutOfReach).toBe(true);
     });
 
     it("lets the same small selection ride a pass another mutation already prices", () => {
@@ -906,6 +908,7 @@ describe("planEmergencyDrop — a request at the window whose fixed part is abov
         });
         expect(plan).toMatchObject({ shouldDrop: false, tagNumbers: [] });
         expect(plan.reason).toContain("would not make it fit");
+        expect(plan.targetOutOfReach).toBe(true);
         expect(
             planEmergencyDrop({ ...base, currentTotalInputTokens: fixed - 1 + 8_078 * 2 + 40 })
                 .shouldDrop,

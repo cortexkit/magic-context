@@ -580,15 +580,10 @@ export function adaptPayload(
             });
         }
         if (cutOff) markCutOffParts(mapped.info, cutOffParts);
-        // The host puts no result message behind a call the provider ran itself
-        // (its result stays in this message), nor behind a result whose call is
-        // missing. A converted OpenCode 1 row always goes back as a call with its
-        // result in a message behind it.
+        // The host puts no result message behind a call the provider ran itself:
+        // its result stays in this message.
         const providerRunCalls = [...byCallID]
-            .filter(
-                ([, bridge]) =>
-                    !bridge.native && (!bridge.call || bridge.call.providerExecuted === true),
-            )
+            .filter(([, bridge]) => bridge.call?.providerExecuted === true)
             .map(([callID]) => callID);
         if (providerRunCalls.length > 0) markProviderRunCalls(mapped.info, providerRunCalls);
         originals.set(mapped, message);
