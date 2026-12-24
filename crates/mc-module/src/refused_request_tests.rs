@@ -167,6 +167,41 @@ fn refused_request_that_no_drop_makes_fit_starts_a_summary() {
     }
 }
 
+/// The summarizer may read only so much in ten minutes. Once that is spent,
+/// a chat over the threshold waits. A refused request can't wait: nothing but
+/// a summary makes it fit, and the last reading still says 40%.
+#[test]
+fn refused_request_starts_a_summary_although_the_budget_is_spent() {
+    let spent = |reading: u64, spend: bool| {
+        let (mut session, _, settings) = chat("head", long_message());
+        session.conditions.last_prompt_tokens = Some(reading);
+        if spend {
+            let usage = crate::summary::drain::Usage {
+                now: session.clock(),
+                percentage: 70.0,
+                threshold: settings.execute_threshold_percentage,
+                force: false,
+                usable: 10_000_000,
+                per_run_cap: 1_000_000,
+            };
+            session.drain.reserve(&usage, 1_000_000).unwrap();
+        }
+        (session, settings)
+    };
+    let over_threshold = 75_000;
+    let (mut session, settings) = spent(over_threshold, false);
+    assert!(session.summary_due(&settings).is_some());
+    let (mut session, settings) = spent(over_threshold, true);
+    assert!(session.summary_due(&settings).is_none(), "the budget holds");
+
+    let (mut session, settings) = spent(READING, true);
+    let run = refuse(&mut session, &settings, Some(REFUSED)).1;
+    assert!(
+        run.expect("the refusal gets one run past the budget")
+            .emergency
+    );
+}
+
 #[test]
 fn refused_request_at_exactly_the_usable_window_does_not_fit() {
     for (stated, starts) in [(USABLE, true), (USABLE - 1, false)] {
