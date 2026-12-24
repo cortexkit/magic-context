@@ -490,6 +490,8 @@ async fn one_table_with_a_chats_rows_is_enough_to_count_it() {
              INSERT INTO tags (session_id, harness, tag_number) VALUES
                ('by-tags', 'opencode', 1), ('tags-moved', 'opencode', 1), ('tags-moved', 'pi', 2),
                ('two-tables', 'opencode', 1), ('tags-from', 'omp', 1), ('tags-from', 'opencode', 2);
+             INSERT INTO session_projects (session_id, harness, project_path, updated_at) VALUES
+               ('project-from', 'omp', 'p', 1), ('project-from', 'opencode', 'p', 2);
              INSERT INTO compartments
                (session_id, harness, sequence, start_message, end_message, title, content, created_at) VALUES
                ('by-summary', 'opencode', 1, 1, 3, 'one', 'one', 5),
