@@ -35,14 +35,10 @@ import {
     restoreTrustedValuesOverInvalidProjectValues,
     stripUnsafeProjectConfigFields,
 } from "./project-security";
-import { pruneNestedConfigLeaf } from "./prune-config-leaf";
 import { loadRawConfigFile } from "./raw-loader";
+import { recoverSchemaConfig } from "./recover-schema-config";
 import { stripRemovedAgentConfig } from "./removed-agent-config";
-import {
-    type MagicContextConfig,
-    MagicContextConfigSchema,
-    PROTECTED_TOKENS_MIN,
-} from "./schema/magic-context";
+import { type MagicContextConfig, MagicContextConfigSchema } from "./schema/magic-context";
 import { resolveTransformMode } from "./transform-mode";
 import { substituteConfigVariables } from "./variable";
 
@@ -321,44 +317,9 @@ function deepMergeRawConfig(
     return result;
 }
 
-/**
- * Render a config value for a warning message in a way that never leaks resolved
- * secrets from `{env:API_KEY}` / `{file:...}` substitution.
- *
- * Strings, numbers, booleans, and nulls are shown as type-plus-length so the
- * user can still diagnose the problem ("string, 48 chars", "number 200001") but
- * never see the resolved content. Objects and arrays are shown as their
- * structural shape only. `undefined` / missing values are reported as
- * `<missing>`.
- */
-function redactConfigValue(value: unknown): string {
-    if (value === undefined) return "<missing>";
-    if (value === null) return "null";
-    if (typeof value === "string")
-        return `string, ${value.length} char${value.length === 1 ? "" : "s"}`;
-    if (typeof value === "number") return `number ${value}`;
-    if (typeof value === "boolean") return `boolean ${value}`;
-    if (Array.isArray(value)) return `array, ${value.length} item${value.length === 1 ? "" : "s"}`;
-    if (typeof value === "object") {
-        const keys = Object.keys(value as Record<string, unknown>);
-        return `object with keys [${keys.join(", ")}]`;
-    }
-    return typeof value;
-}
-
 let warnedProtectedTagsDeprecation = false;
 
-/**
- * Specific warning for a protected_tokens value that is a number below the
- * schema minimum. The generic "invalid value (number 20), using default
- * undefined" message is true but unhelpful: it does not say the value is in the
- * wrong unit (a leftover protected_tags tag count), and "using default
- * undefined" reads like a bug. This branch fires ONLY for `number < min`;
- * every other invalid value (wrong type, above max) keeps the generic message.
- */
-export function formatProtectedTokensBelowMinWarning(value: number): string {
-    return `protected_tokens is a token floor (minimum ${PROTECTED_TOKENS_MIN}, default derived from the context window); ${value} looks like the old protected_tags count. Remove the key to use the default, or set a token count such as 16000.`;
-}
+export { formatProtectedTokensBelowMinWarning } from "./recover-schema-config";
 
 /** The blocks `resolveHistorianModel` and `resolveDreamerTaskModel` actually read. */
 const MODEL_HARNESS_BLOCKS = ["opencode", "pi", "omp"] as const;
@@ -469,163 +430,15 @@ export function parsePluginConfig(
         };
     }
 
-    // Full parse failed — recover field-by-field using defaults for invalid fields.
-    // Invalid nested leaves are pruned from agent blocks; only root-level or
-    // unreachable agent errors drop the block, because guessing a model config
-    // could run an expensive unintended model or fail silently.
-    const defaults = MagicContextConfigSchema.parse({});
-    const warnings: string[] = [];
-
-    // Build a patched copy of rawConfig, replacing invalid fields with undefined
-    // so Zod fills in defaults on the second parse.
-    const errorPaths = new Set<string>();
-    // Collect any custom Zod messages per top-level key so a field with an
-    // explanatory `.max(..., "why")` / `.refine(..., "why")` message surfaces the
-    // reason to the user instead of a bare "invalid value" (e.g. issue #111's
-    // execute_threshold cache-safety explanation). Only non-default Zod messages
-    // are kept — the generic "Too big"/"Invalid input" boilerplate adds nothing.
-    const customMessagesByKey = new Map<string, string>();
-    // Per top-level key, the set of FULL error paths (e.g. ["memory","auto_search"]).
-    // Used to prune only the invalid nested leaf instead of the whole block.
-    const issuePathsByKey = new Map<string, PropertyKey[][]>();
-    const GENERIC_ZOD_PREFIXES = ["Too big", "Too small", "Invalid input", "Invalid", "Expected"];
-    for (const issue of parsed.error.issues) {
-        const topKey = issue.path[0];
-        if (topKey !== undefined) {
-            const key = String(topKey);
-            errorPaths.add(key);
-            const paths = issuePathsByKey.get(key) ?? [];
-            if (issue.code === "unrecognized_keys") {
-                for (const unrecognizedKey of issue.keys) {
-                    paths.push([...issue.path, unrecognizedKey]);
-                }
-            } else {
-                paths.push([...issue.path]);
-            }
-            issuePathsByKey.set(key, paths);
-            const msg = issue.message;
-            if (msg && !GENERIC_ZOD_PREFIXES.some((p) => msg.startsWith(p))) {
-                if (!customMessagesByKey.has(key)) {
-                    customMessagesByKey.set(key, msg);
-                }
-            }
-        }
-    }
-
-    const patched: Record<string, unknown> = { ...rawConfig };
-    for (const key of errorPaths) {
-        recoveredTopLevelKeys.push(key);
-        const isAgentConfig = key === "historian" || key === "dreamer";
-
-        // For object-valued keys (including agent harness blocks), prune only invalid
-        // nested leaves and keep valid siblings, so one bad field does not remove
-        // already-migrated keys such as memory.auto_search and
-        // memory.git_commit_indexing. Fall back to whole-key deletion when the issue
-        // is at the key itself or the value is not a prunable object.
-        const issuePaths = issuePathsByKey.get(key) ?? [];
-        const rawValue = rawConfig[key];
-        const allNested =
-            issuePaths.length > 0 &&
-            issuePaths.every((p) => p.length >= 2) &&
-            typeof rawValue === "object" &&
-            rawValue !== null &&
-            !Array.isArray(rawValue);
-        if (allNested) {
-            let prunedBlock: Record<string, unknown> = {
-                ...(rawValue as Record<string, unknown>),
-            };
-            const prunedLeaves: string[] = [];
-            for (const p of issuePaths) {
-                // p is the full Zod issue path ([key, ...nested]); prune the
-                // DEEPEST invalid leaf, not just the first child (p[1]), so a
-                // 3-level path like memory.git_commit_indexing.since_days drops
-                // only `since_days` and keeps a sibling `enabled: false`.
-                const relative = p.slice(1);
-                const result = pruneNestedConfigLeaf(prunedBlock, relative);
-                if (result) {
-                    prunedBlock = result.block;
-                    prunedLeaves.push(result.removed);
-                }
-            }
-            if (prunedLeaves.length === issuePaths.length) {
-                patched[key] = prunedBlock;
-                recoveredFieldPaths.push(...prunedLeaves.map((leaf) => `${key}.${leaf}`));
-                const reason = customMessagesByKey.get(key);
-                warnings.push(
-                    `"${key}": invalid nested field(s) ${prunedLeaves.map((leaf) => `"${key}.${leaf}"`).join(", ")}, using defaults for those.${reason ? ` ${reason}` : ""}`,
-                );
-                continue;
-            }
-        }
-
-        // Root-level or unreachable agent errors cannot be repaired safely because
-        // guessing a model configuration could select an expensive unintended model.
-        recoveredFieldPaths.push(key);
-        if (isAgentConfig) {
-            delete patched[key];
-            warnings.push(
-                `"${key}": invalid agent configuration, ignoring. Check your magic-context.jsonc.`,
-            );
-            continue;
-        }
-
-        // Use Zod default for this field.
-        // Intentional: redactConfigValue reports type+length, never the
-        // resolved value itself, because `{env:...}` / `{file:...}`
-        // substitution may have already expanded secrets into rawConfig.
-        delete patched[key];
-        const defaultVal = (defaults as unknown as Record<string, unknown>)[key];
-        const reason = customMessagesByKey.get(key);
-        // A numeric protected_tokens below the schema minimum is almost always a
-        // leftover protected_tags tag count (10–30) renamed by hand. Replace the
-        // generic invalid-leaf message with one that names the unit mismatch.
-        // Scoped precisely to `number < min` so wrong-type and above-max values
-        // still get the generic message.
-        const invalidRawValue = rawConfig[key];
-        if (
-            key === "protected_tokens" &&
-            typeof invalidRawValue === "number" &&
-            invalidRawValue < PROTECTED_TOKENS_MIN
-        ) {
-            warnings.push(formatProtectedTokensBelowMinWarning(invalidRawValue));
-            continue;
-        }
-        warnings.push(
-            `"${key}": invalid value (${redactConfigValue(rawConfig[key])}), using default ${JSON.stringify(defaultVal)}.${reason ? ` ${reason}` : ""}`,
-        );
-    }
-
-    // Re-run migration on the field-recovered patched config so legacy
-    // experimental + dreamer-v1 blocks still migrate on the recovery path.
-    const retryMigrated = migrateLegacyAgentEnabledInMemory(
-        migrateDreamerV2(
-            migrateLegacyExperimental(patched, preMigrationWarnings),
-            preMigrationWarnings,
-        ),
-        preMigrationWarnings,
-    );
-    const retryParsed = MagicContextConfigSchema.safeParse(retryMigrated);
-    if (retryParsed.success) {
-        return {
-            ...retryParsed.data,
-            disabled_hooks: disabledHooks,
-            command,
-            configWarnings: [...preMigrationWarnings, ...warnings],
-        };
-    }
-
-    // If even the patched version fails (shouldn't happen), fall back to full defaults
-    // but keep enabled:true — the user intended to use the plugin.
-    warnings.push("Config recovery failed, using all defaults.");
-    recoveredFieldPaths.push(
-        "embedding",
-        "memory",
-        "subc",
-        "shadow_embedding",
-        "allow_home_project",
+    const { config, warnings } = recoverSchemaConfig(
+        migrated,
+        parsed,
+        recoveredTopLevelKeys,
+        recoveredFieldPaths,
+        true,
     );
     return {
-        ...defaults,
+        ...config,
         disabled_hooks: disabledHooks,
         command,
         configWarnings: [...preMigrationWarnings, ...warnings],
@@ -873,7 +686,9 @@ export function loadPluginConfigDetailed(
     const recoveredFieldPaths: string[] = [];
     const cacheTtlConfigured = Object.hasOwn(mergedRaw, "cache_ttl");
     const config = parsePluginConfig(mergedRaw, recoveredTopLevelKeys, recoveredFieldPaths);
-    recoveredFieldPaths.push(...projectRestoredFieldPaths);
+    for (const path of projectRestoredFieldPaths) {
+        if (!recoveredFieldPaths.includes(path)) recoveredFieldPaths.push(path);
+    }
     // An ignored invalid project value is still a config the user must fix, so
     // keep reporting it as schema recovery (live reload keeps the last good
     // config on that outcome, as it did before the user's value was restored).

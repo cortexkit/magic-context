@@ -1,11 +1,3 @@
-import {
-	cortexKitProjectConfigBasePath,
-	cortexKitUserConfigBasePath,
-	type LegacyConfigSource,
-	resolveLegacyConfigSources,
-	resolveLegacyConfigSourcesForHarness,
-} from "@magic-context/core/config/migrate-config-location";
-import "@magic-context/core/config/prune-config-leaf";
 import { existsSync } from "node:fs";
 import { migrateLegacyAgentEnabledInMemory } from "@magic-context/core/config/agent-disable";
 import { applyCommitRetentionRecovery } from "@magic-context/core/config/commit-retention-recovery";
@@ -13,6 +5,13 @@ import {
 	warnDeprecatedMuralModel,
 	warnDeprecatedWindowOverlayPath,
 } from "@magic-context/core/config/deprecated-config";
+import {
+	cortexKitProjectConfigBasePath,
+	cortexKitUserConfigBasePath,
+	type LegacyConfigSource,
+	resolveLegacyConfigSources,
+	resolveLegacyConfigSourcesForHarness,
+} from "@magic-context/core/config/migrate-config-location";
 import {
 	migrateDreamerV2,
 	unknownDreamTaskWarnings,
@@ -26,13 +25,12 @@ import {
 	restoreTrustedValuesOverInvalidProjectValues,
 	stripUnsafeProjectConfigFields,
 } from "@magic-context/core/config/project-security";
-import { pruneNestedConfigLeaf } from "@magic-context/core/config/prune-config-leaf";
 import { loadRawConfigFile } from "@magic-context/core/config/raw-loader";
+import { recoverSchemaConfig } from "@magic-context/core/config/recover-schema-config";
 import { stripRemovedAgentConfig } from "@magic-context/core/config/removed-agent-config";
 import {
 	type MagicContextConfig,
 	MagicContextConfigSchema,
-	PROTECTED_TOKENS_MIN,
 } from "@magic-context/core/config/schema/magic-context";
 import { substituteConfigVariables } from "@magic-context/core/config/variable";
 import {
@@ -245,23 +243,6 @@ function loadConfigFile(
 	}
 }
 
-function redactConfigValue(value: unknown): string {
-	if (value === undefined) return "<missing>";
-	if (value === null) return "null";
-	if (typeof value === "string") {
-		return `string, ${value.length} char${value.length === 1 ? "" : "s"}`;
-	}
-	if (typeof value === "number") return `number ${value}`;
-	if (typeof value === "boolean") return `boolean ${value}`;
-	if (Array.isArray(value))
-		return `array, ${value.length} item${value.length === 1 ? "" : "s"}`;
-	if (typeof value === "object") {
-		const keys = Object.keys(value as Record<string, unknown>);
-		return `object with keys [${keys.join(", ")}]`;
-	}
-	return typeof value;
-}
-
 function isPlainObject(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -351,123 +332,13 @@ function parsePiConfig(
 		return { config: parsed.data, warnings: preMigrationWarnings };
 	}
 
-	const defaults = MagicContextConfigSchema.parse({});
-	const errorPaths = new Set<string>();
-	// Per top-level key, the FULL error paths — so we can prune only the invalid
-	// nested leaf instead of the whole block (mirrors OpenCode config recovery).
-	const issuePathsByKey = new Map<string, PropertyKey[][]>();
-	for (const issue of parsed.error.issues) {
-		const topKey = issue.path[0];
-		if (topKey !== undefined) {
-			const key = String(topKey);
-			errorPaths.add(key);
-			const paths = issuePathsByKey.get(key) ?? [];
-			if (issue.code === "unrecognized_keys") {
-				for (const unrecognizedKey of issue.keys) {
-					paths.push([...issue.path, unrecognizedKey]);
-				}
-			} else {
-				paths.push([...issue.path]);
-			}
-			issuePathsByKey.set(key, paths);
-		}
-	}
-
-	const patched: Record<string, unknown> = { ...migrated };
-	const warnings: string[] = [...preMigrationWarnings];
-
-	for (const key of errorPaths) {
-		recoveredTopLevelKeys.push(key);
-		const isAgentConfig = key === "historian" || key === "dreamer";
-
-		// Object-valued key: prune ONLY invalid nested leaves, keep valid siblings
-		// (e.g. don't wipe the whole `memory` block — incl. migrated auto_search /
-		// git_commit_indexing — for one bad nested field). Falls back to whole-key
-		// deletion when the issue is at the key itself or the value isn't an object.
-		const issuePaths = issuePathsByKey.get(key) ?? [];
-		const rawValue = migrated[key];
-		const allNested =
-			issuePaths.length > 0 &&
-			issuePaths.every((p) => p.length >= 2) &&
-			typeof rawValue === "object" &&
-			rawValue !== null &&
-			!Array.isArray(rawValue);
-		if (allNested) {
-			let prunedBlock: Record<string, unknown> = {
-				...(rawValue as Record<string, unknown>),
-			};
-			const prunedLeaves: string[] = [];
-			for (const p of issuePaths) {
-				// Prune the DEEPEST invalid leaf (parity with OpenCode), so a
-				// 3-level path like memory.git_commit_indexing.since_days drops
-				// only `since_days` and keeps a sibling `enabled: false`.
-				const relative = p.slice(1);
-				const result = pruneNestedConfigLeaf(prunedBlock, relative);
-				if (result) {
-					prunedBlock = result.block;
-					prunedLeaves.push(result.removed);
-				}
-			}
-			if (prunedLeaves.length === issuePaths.length) {
-				patched[key] = prunedBlock;
-				recoveredFieldPaths.push(
-					...prunedLeaves.map((leaf) => `${key}.${leaf}`),
-				);
-				warnings.push(
-					`"${key}": invalid nested field(s) ${prunedLeaves.map((leaf) => `"${key}.${leaf}"`).join(", ")}, using defaults for those.`,
-				);
-				continue;
-			}
-		}
-
-		// Root-level or unreachable agent errors cannot be repaired safely because
-		// guessing a model configuration could select an expensive unintended model.
-		recoveredFieldPaths.push(key);
-		if (isAgentConfig) {
-			delete patched[key];
-			warnings.push(
-				`"${key}": invalid agent configuration, ignoring. Check your magic-context.jsonc.`,
-			);
-			continue;
-		}
-
-		delete patched[key];
-		const defaultValue = (defaults as unknown as Record<string, unknown>)[key];
-		// A numeric protected_tokens below the schema minimum is almost always a
-		// leftover protected_tags tag count (10–30) renamed by hand. Replace the
-		// generic invalid-leaf message with one that names the unit mismatch.
-		// Scoped precisely to `number < min` so wrong-type and above-max values
-		// still get the generic message (parity with the OpenCode loader).
-		const invalidRawValue = rawConfig[key];
-		if (
-			key === "protected_tokens" &&
-			typeof invalidRawValue === "number" &&
-			invalidRawValue < PROTECTED_TOKENS_MIN
-		) {
-			warnings.push(
-				`protected_tokens is a token floor (minimum ${PROTECTED_TOKENS_MIN}, default derived from the context window); ${invalidRawValue} looks like the old protected_tags count. Remove the key to use the default, or set a token count such as 16000.`,
-			);
-			continue;
-		}
-		warnings.push(
-			`"${key}": invalid value (${redactConfigValue(rawConfig[key])}), using default ${JSON.stringify(defaultValue)}.`,
-		);
-	}
-
-	const retryParsed = MagicContextConfigSchema.safeParse(patched);
-	if (retryParsed.success) {
-		return { config: retryParsed.data, warnings };
-	}
-
-	warnings.push("Config recovery failed, using all defaults.");
-	recoveredFieldPaths.push(
-		"embedding",
-		"memory",
-		"subc",
-		"shadow_embedding",
-		"allow_home_project",
+	const { config, warnings } = recoverSchemaConfig(
+		migrated,
+		parsed,
+		recoveredTopLevelKeys,
+		recoveredFieldPaths,
 	);
-	return { config: defaults, warnings };
+	return { config, warnings: [...preMigrationWarnings, ...warnings] };
 }
 
 /**
@@ -710,7 +581,9 @@ export function loadPiConfigDetailed(
 		recoveredTopLevelKeys,
 		recoveredFieldPaths,
 	);
-	recoveredFieldPaths.push(...projectRestoredFieldPaths);
+	for (const path of projectRestoredFieldPaths) {
+		if (!recoveredFieldPaths.includes(path)) recoveredFieldPaths.push(path);
+	}
 	// This runtime-only flag records whether cache_ttl was present; do not expose it as a user setting.
 	Object.defineProperty(parsed.config, "cacheTtlConfigured", {
 		value: cacheTtlConfigured,

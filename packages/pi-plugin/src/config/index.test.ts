@@ -99,7 +99,10 @@ describe("loadPiConfig", () => {
 					model: " ",
 					dimensions: 0,
 				},
-				memory: { enabled: false, git_commit_indexing: { enabled: true, max_commits: 0 } },
+				memory: {
+					enabled: false,
+					git_commit_indexing: { enabled: true, max_commits: 0 },
+				},
 				compaction: { enabled: false },
 			}),
 		);
@@ -109,10 +112,16 @@ describe("loadPiConfig", () => {
 		expect(loaded.config.compaction.enabled).toBe(false);
 		expect(loaded.config.memory.git_commit_indexing.enabled).toBe(true);
 		expect(loaded.config.embedding.provider).toBe("local");
-		expect(isCommitRetentionPaused(loaded.config.memory.git_commit_indexing)).toBe(true);
+		expect(
+			isCommitRetentionPaused(loaded.config.memory.git_commit_indexing),
+		).toBe(true);
 		expect(isConfigLoadUntrusted(loaded)).toBe(true);
-		expect(loaded.recoveredTopLevelKeys.filter((key) => key === "embedding")).toHaveLength(1);
-		expect(loaded.recoveredFieldPaths.filter((path) => path === "embedding")).toHaveLength(1);
+		expect(
+			loaded.recoveredTopLevelKeys.filter((key) => key === "embedding"),
+		).toHaveLength(1);
+		expect(
+			loaded.recoveredFieldPaths.filter((path) => path === "embedding"),
+		).toHaveLength(1);
 	});
 
 	it("recovers a leading invalid symbol and returns a located file-parse warning", () => {
