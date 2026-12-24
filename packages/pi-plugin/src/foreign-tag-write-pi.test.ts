@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { initializeDatabase } from "@magic-context/core/features/magic-context/storage-db";
 import {
+	getDroppedTagsByNumbers,
+	getTagsByNumbers,
 	getTagsBySession,
 	insertTag,
 	updateTagStatus,
@@ -371,6 +373,100 @@ it("a number another connection stored for this pass's message is served and rec
 	expect(readPiCommittedServedNumbers(h.db, h.sessionId)).toContain(9);
 });
 
+it("a message another connection both tagged and dropped is sent dropped", async () => {
+	const h = harness();
+	await h.call(FIRST);
+	// With its token counts, as a running Pi stores a tag. Without them this
+	// pass would fill them in, and that write of its own would load the row.
+	const tokens = {
+		tokenCount: 4,
+		inputTokenCount: null,
+		reasoningTokenCount: null,
+	};
+	const wrote = atStage("tagSnapshotSync", () => {
+		insertTag(
+			h.foreign,
+			h.sessionId,
+			"entry-3:p0",
+			"message",
+			16,
+			9,
+			0,
+			null,
+			0,
+			null,
+			null,
+			tokens,
+		);
+		h.drop(9);
+	});
+	// Tagging takes number 9 from the store, so the pass needs that row too,
+	// although the held snapshot was loaded before it existed.
+	expect(texts(await h.call(NEXT))).toEqual([
+		"§1§ First question.",
+		"§2§ First answer.",
+		"[dropped §9§]",
+	]);
+	expect(wrote()).toBe(true);
+});
+
+/** Fail the next pass in its pipeline, after `write`, so it resends its saved request. */
+function failPipeline(write: () => void = () => {}) {
+	return atStage("tagMessages", () => {
+		write();
+		throw new Error("injected pipeline failure");
+	});
+}
+
+it("a second foreign drop right after the recovery's reload is in the resent request", async () => {
+	const h = harness();
+	await h.call(FIRST);
+	const loads = h.loads;
+	const failed = failPipeline(() => h.drop(1));
+	const ensure = snapshots.ensurePiTagSnapshotReady;
+	let secondDrop = false;
+	const spy = spyOn(snapshots, "ensurePiTagSnapshotReady").mockImplementation(
+		(...args) => {
+			const loading = ensure(...args);
+			if (!loading || !failed() || secondDrop) return loading;
+			return loading.then(() => {
+				secondDrop = true;
+				h.drop(2);
+			});
+		},
+	);
+	cleanups.push(() => spy.mockRestore());
+	expect(texts(await h.call(FIRST))).toEqual([
+		"[dropped §1§]",
+		"[dropped §2§]",
+	]);
+	expect(secondDrop).toBe(true);
+	expect(h.loads).toBe(loads + 2);
+});
+
+it("a foreign drop after the recovery's last check does not refuse the resent request", async () => {
+	const h = harness();
+	const saved = await h.call(FIRST);
+	const failed = failPipeline();
+	const view = snapshots.getPiPassTagSnapshotView;
+	let dropped = false;
+	const spy = spyOn(snapshots, "getPiPassTagSnapshotView").mockImplementation(
+		(...args) => {
+			if (failed() && !dropped) {
+				dropped = true;
+				h.drop(1);
+			}
+			return view(...args);
+		},
+	);
+	cleanups.push(() => spy.mockRestore());
+	expect(texts(await h.call(FIRST))).toEqual(texts(saved));
+	expect(dropped).toBe(true);
+	// The write is not lost: the snapshot counts as behind the store, so the
+	// next pass loads the tags again.
+	expect(snapshots.isPiTagSnapshotReady(h.db, h.sessionId)).toBe(false);
+});
+
 it("the hold ends when the pass throws", async () => {
 	const h = harness();
 	const saved = await h.call(FIRST);
@@ -445,6 +541,104 @@ it("two holds of one session are independent, and releasing twice is harmless", 
 	).toEqual(["active", "dropped"]);
 	newer();
 	expect(statusOfFirst).toThrow("tag snapshot is not ready");
+});
+
+it("rows read by status are replaced by the held rows of that status only", async () => {
+	const h = harness();
+	await h.call(FIRST);
+	updateTagStatus(h.db, h.sessionId, 2, "dropped");
+	cleanups.push(snapshots.holdPiTagSnapshot(h.db, h.sessionId));
+	h.drop(1);
+	const numbers = [1, 2];
+	const dropped = getDroppedTagsByNumbers(h.db, h.sessionId, numbers);
+	expect(dropped.map((tag) => tag.tagNumber)).toEqual([1, 2]);
+	const asHeld = (...args: [typeof dropped, "dropped"?]) =>
+		snapshots
+			.piTagsAsHeld(h.db, h.sessionId, numbers, ...args)
+			.map((tag) => [tag.tagNumber, tag.status]);
+	expect(asHeld(dropped, "dropped")).toEqual([[2, "dropped"]]);
+	expect(asHeld(getTagsByNumbers(h.db, h.sessionId, numbers))).toEqual([
+		[1, "active"],
+		[2, "dropped"],
+	]);
+});
+
+it("an own write during a hold rereads only the numbers it changed", async () => {
+	const h = harness();
+	await h.call(FIRST);
+	cleanups.push(snapshots.holdPiTagSnapshot(h.db, h.sessionId));
+	const held = () =>
+		snapshots
+			.getPiPassTagSnapshotView(h.db, h.sessionId)
+			.map((tag) => [tag.status, tag.byteSize]);
+	const resize = (tag: number, size: number) =>
+		h.db
+			.prepare(
+				"UPDATE tags SET byte_size = ? WHERE session_id = ? AND tag_number = ?",
+			)
+			.run(size, h.sessionId, tag);
+	resize(1, 100);
+	resize(2, 100);
+	expect(held()).toEqual([
+		["active", 100],
+		["active", 100],
+	]);
+	// The first foreign write starts the held-off state; from then on each own
+	// write must leave the list of changed numbers empty once it is applied.
+	h.foreign.exec("UPDATE tags SET byte_size = 1 WHERE tag_number = 1");
+	resize(2, 200);
+	expect(held()).toEqual([
+		["active", 100],
+		["active", 200],
+	]);
+	h.drop(2);
+	resize(1, 300);
+	expect(held()).toEqual([
+		["active", 300],
+		["active", 200],
+	]);
+});
+
+it("a session's snapshot stays in the full cache while a pass holds it", async () => {
+	const h = harness();
+	await h.call(FIRST);
+	const ready = () => snapshots.isPiTagSnapshotReady(h.db, h.sessionId);
+	const release = snapshots.holdPiTagSnapshot(h.db, h.sessionId);
+	cleanups.push(release);
+	// The cache keeps 100 sessions, and this one is its oldest.
+	for (let other = 0; other < 100; other++)
+		snapshots.getPiTagSnapshot(h.db, `other-${other}`);
+	expect(ready()).toBe(true);
+	release();
+	snapshots.getPiTagSnapshot(h.db, "other-100");
+	expect(ready()).toBe(false);
+});
+
+it("a foreign write between a load and its check is loaded before the wait ends", async () => {
+	const h = harness();
+	await h.call(FIRST);
+	const loads = h.loads;
+	h.drop(1);
+	const budget = new PiContextBudget();
+	const wait = budget.wait;
+	let wrote = false;
+	budget.wait = async (pending) => {
+		const result = await wait(pending);
+		if (!wrote) {
+			wrote = true;
+			h.drop(2);
+		}
+		return result;
+	};
+	await snapshots.ensurePiTagSnapshotReady(h.db, h.sessionId, budget, "pass");
+	expect(wrote).toBe(true);
+	expect(h.loads).toBe(loads + 2);
+	expect(snapshots.isPiTagSnapshotReady(h.db, h.sessionId)).toBe(true);
+	expect(
+		snapshots
+			.getPiPassTagSnapshotView(h.db, h.sessionId)
+			.map((tag) => tag.status),
+	).toEqual(["dropped", "dropped"]);
 });
 
 it("tags that cannot be loaded within the budget refuse the turn", async () => {

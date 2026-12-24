@@ -8734,9 +8734,6 @@ export function registerPiContextHandler(
 				messages: typeof event.messages;
 			};
 		} catch (err) {
-			// What recovery sends follows the store's current tags, not the ones
-			// the failed pipeline started with.
-			releaseTagSnapshot?.();
 			// Cancellation must not enter recovery or queue a failed-turn diagnostic,
 			// including on hosts that report AbortError without exposing a signal.
 			if (budget.isCancelled(err)) throw err;
@@ -8880,6 +8877,8 @@ export function registerPiContextHandler(
 						// The writer this pass failed on can have changed the session's
 						// tags. Load them again before their drops are applied; repeat
 						// until the snapshot is valid in this same synchronous turn.
+						// The pass still holds its snapshot here, which only means that a
+						// write committed after this check waits for the next pass.
 						for (;;) {
 							const hydration = tagSnapshotReload(
 								lkgOptions.db,

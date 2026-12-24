@@ -520,10 +520,11 @@ export function createPiTagSnapshotReader(db: Database) {
 			const external = revisionReaders.get(db)?.(sessionId)?.[1];
 			if (external === undefined) return undefined;
 			if (cache.get(sessionId)?.foreignRevision === external) return undefined;
-			// sync also settles this connection's own first counter allocation,
-			// which moves the counter without any foreign write.
+			// This connection's own first tag write also moves the counter without
+			// any foreign write. sync settles that, and the snapshot then has the
+			// same rows as the table.
 			const snapshot = sync(sessionId);
-			if (!snapshot || snapshot.foreignRevision === external) return undefined;
+			if (!snapshot) return undefined;
 			// When both connections tag the same message, tagging serves the number
 			// the other one stored for it. The request carries that number, so its
 			// row belongs to this pass too.
@@ -1353,10 +1354,12 @@ export function holdPiTagSnapshot(db: Database, sessionId: string): () => void {
 
 /**
  * `live` as the running pass holds it. Pass rows just read from the table for
- * `numbers`; they are returned as they are unless a foreign write is being held
- * off, and are then replaced by the held rows of those numbers. The counter is
- * compared after the rows were read, so no foreign write can be in them unseen.
- * Held rows that are not active carry only PiTagMetadata.
+ * `numbers`; they are returned as they are while the session's tag counter is
+ * the snapshot's, and otherwise (a foreign write is being held off, or this
+ * connection just wrote the session's first counted tag) replaced by the
+ * snapshot's rows of those numbers. The counter is compared after the rows were
+ * read, so no foreign write can be in them unseen. Snapshot rows that are not
+ * active carry only PiTagMetadata.
  */
 export function piTagsAsHeld(
 	db: Database,
