@@ -980,10 +980,7 @@ function buildPiPreparedStructure(
 	let projectedMessages = projectMissingToolResults(
 		model?.api && host === "omp"
 			? piAgentHistory(
-					piOmpVoiceRows(
-						piOmpVideoReferences(messages, model, ompHostVersion),
-						ompHostVersion,
-					),
+					piOmpVoiceRows(piOmpVideoReferences(messages, model), ompHostVersion),
 					model.api,
 					ompHostVersion,
 					model,

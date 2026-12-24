@@ -1,6 +1,5 @@
 import type { PiChatHistoryModel } from "./pi-dispatch-chat-history";
 import { piReadsVideo } from "./pi-dispatch-tool-media";
-import { ompVersionBefore } from "./pi-harness-kind";
 
 function object(value: unknown): Record<string, unknown> | undefined {
 	return value && typeof value === "object" && !Array.isArray(value)
@@ -53,10 +52,10 @@ function announcedVideos(
 export function piOmpVideoReferences(
 	messages: readonly unknown[],
 	model: PiChatHistoryModel | undefined,
-	ompHostVersion?: string,
 ): readonly unknown[] {
-	if (!piReadsVideo(model) || ompVersionBefore(ompHostVersion, [19, 6, 0]))
-		return messages;
+	// No version check is needed: hosts before 19.6.0 drop `supportsVideoRead`
+	// when they build the model, even if the user set it.
+	if (!piReadsVideo(model)) return messages;
 	let output = messages;
 	for (const [index, value] of messages.entries()) {
 		const message = object(value);

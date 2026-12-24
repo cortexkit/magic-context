@@ -173,7 +173,7 @@ export function piPreparedHistory(
 		// keeps assistant messages as they are, so the continued one marks
 		// where the tail starts.
 		const voiced = piOmpVoiceRows(
-			piOmpVideoReferences(renamed, model, ompHostVersion),
+			piOmpVideoReferences(renamed, model),
 			ompHostVersion,
 		);
 		const start = voiced === renamed ? index : voiced.indexOf(renamed[index]);
