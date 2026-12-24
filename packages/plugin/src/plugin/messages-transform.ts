@@ -55,6 +55,7 @@ import {
     noteServedReplay,
 } from "../hooks/magic-context/served-check";
 import { StorageBusyRefusalError } from "../hooks/magic-context/storage-busy-refusal";
+import { refuseSystemDateMessages } from "../hooks/magic-context/system-date-refresh";
 import { retirePendingSystemPromptDelivery } from "../hooks/magic-context/system-prompt-delivery";
 import type { MessageLike } from "../hooks/magic-context/transform-operations";
 import { replayRustModeBindingMismatchStrips } from "../hooks/magic-context/transform-postprocess-phase";
@@ -856,6 +857,7 @@ export function createMessagesTransformHandler(args: {
             }
             return served;
         } catch (error) {
+            refuseSystemDateMessages(output);
             // A pass that failed here prepared no count, so its snapshot can never
             // be used; do not keep the host's history alive until the next pass.
             if (pass && servedSessionId) refusalCounts?.discardPreparation(servedSessionId, pass);

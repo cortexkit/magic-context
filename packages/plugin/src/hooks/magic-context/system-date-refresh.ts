@@ -11,6 +11,8 @@ interface RequestState extends SystemDateRequest {
     systemSeen: boolean;
     systemDone: boolean;
     messagesSeen: boolean;
+    /** The messages pass exited. Without `permitted`, it exited undecided. */
+    messagesEnded: boolean;
     permitted: boolean | undefined;
     /** The messages pass left signed thinking on the wire. */
     signedThinkingKept: boolean | undefined;
@@ -27,6 +29,8 @@ const channels = new WeakMap<Set<string>, Channel>();
 const outputUpdates = new WeakMap<string[], () => void>();
 const outputIdentities = new WeakMap<object, SystemDateRequestIdentity>();
 const outputRequests = new WeakMap<object, SystemDateRequest>();
+/** Requests whose messages pass gave the host an error instead of messages. */
+const refusedRequests = new WeakSet<SystemDateRequest>();
 
 /** Use the last real-user message ID that anchors thinking recovery, including
  * its exclusions for synthetic messages and tool-result carriers. */
@@ -95,6 +99,10 @@ export function beginSystemDateRequest(
         requests = { paired: new Map(), drafts: new WeakMap(), draftCount: 0 };
         channel.set(sessionId, requests);
     }
+    // A refused request never reaches its system stage. Left here, it would make the
+    // pairing of every later request in the session ambiguous and freeze the date.
+    for (const candidate of requests.paired.values())
+        if (refusedRequests.has(candidate)) requests.paired.delete(candidate.identity);
     let request = identity === undefined ? undefined : lookup(requests, identity);
     if (identity === undefined) {
         const candidates = [...requests.paired.values()].filter(
@@ -131,6 +139,7 @@ export function beginSystemDateRequest(
             systemSeen: false,
             systemDone: false,
             messagesSeen: false,
+            messagesEnded: false,
             permitted: undefined,
             signedThinkingKept: undefined,
             ambiguous: identity === undefined && (turnId === undefined || sameTurn),
@@ -202,7 +211,8 @@ export function waitForSystemDateRefresh(
 }
 function retire(history: Set<string>, current: RequestState): void {
     const unpairable = !current.explicit && current.turnId === undefined;
-    if (!unpairable && (!current.systemDone || current.permitted === undefined)) return;
+    const messagesDone = current.permitted !== undefined || current.messagesEnded;
+    if (!unpairable && !(current.systemDone && messagesDone)) return;
     if (unpairable) {
         const apply = current.waiting;
         current.waiting = undefined;
@@ -244,6 +254,11 @@ export function clearSystemDateRefresh(history: Set<string>, sessionId: string):
     channels.get(history)?.delete(sessionId);
 }
 
+/**
+ * Forgets one request. A date update still waiting for it is dropped without an
+ * answer: the prompt already carries the frozen date, and the refresh that asked
+ * for the new one stays queued until an update is applied.
+ */
 export function endSystemDateRequest(
     history: Set<string>,
     sessionId: string,
@@ -257,8 +272,23 @@ export function endSystemDateRequest(
     if (requests.draftCount === 0 && requests.paired.size === 0) channel?.delete(sessionId);
 }
 
+/**
+ * The messages pass exited. If it exited without a decision, for example because the
+ * last good request is sent again, its request has to go. A host that prepares the
+ * messages first still asks for this request's system prompt, though, so the request
+ * then stays until that stage has run. Dropped earlier, that stage would open a new
+ * request, take the next messages pass for its own, and leave the system prompt of
+ * every later request in the turn without the permission of its own messages pass.
+ */
 export function abandonUnfinishedSystemDateMessages(history: Set<string>, output: object): void {
     const request = state(history, outputRequests.get(output));
-    if (request && request.permitted === undefined)
-        endSystemDateRequest(history, request.sessionId, request.identity);
+    if (!request || request.permitted !== undefined) return;
+    request.messagesEnded = true;
+    if (request.systemSeen) endSystemDateRequest(history, request.sessionId, request.identity);
+}
+
+/** The host got an error in place of these messages, so this request goes no further. */
+export function refuseSystemDateMessages(output: object): void {
+    const request = outputRequests.get(output);
+    if (request) refusedRequests.add(request);
 }
