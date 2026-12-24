@@ -60,20 +60,18 @@ async fn evidence_lookup_times_out_without_retrying() {
 const SAMPLES: &[(&str, &[u8], bool)] = &[
     (
         "run_tool_calls.reply.json",
-        include_bytes!("../../../testdata/broca-tool-routes-1128/run_tool_calls.reply.json"),
+        include_bytes!("../../../testdata/tool-routes-1201/run_tool_calls.reply.json"),
         true,
     ),
     (
         "interrupted_run_tool_calls.reply.json",
-        include_bytes!(
-            "../../../testdata/broca-tool-routes-1128/interrupted_run_tool_calls.reply.json"
-        ),
+        include_bytes!("../../../testdata/tool-routes-1201/interrupted_run_tool_calls.reply.json"),
         false,
     ),
     (
         "run_tool_calls_answered_error.reply.json",
         include_bytes!(
-            "../../../testdata/broca-tool-routes-1128/run_tool_calls_answered_error.reply.json"
+            "../../../testdata/tool-routes-1201/run_tool_calls_answered_error.reply.json"
         ),
         false,
     ),
@@ -81,7 +79,7 @@ const SAMPLES: &[(&str, &[u8], bool)] = &[
 
 #[test]
 fn runner_tool_call_fixture_hashes_match() {
-    let manifest = include_str!("../../../testdata/broca-tool-routes-1128/SHA256SUMS");
+    let manifest = include_str!("../../../testdata/tool-routes-1201/SHA256SUMS");
     assert_eq!(manifest.lines().count(), SAMPLES.len());
     for (name, bytes, _) in SAMPLES {
         assert!(
