@@ -17,6 +17,7 @@ import {
     measureTailHygiene,
     refreshTailHygieneBaseline,
     sameTailHygieneStructuralSignature,
+    type TailHygieneBaseline,
     tailHygieneStructuralSignature,
 } from "./tail-hygiene-walk";
 
@@ -1158,6 +1159,112 @@ describe("tail hygiene protectedTagNumbers set form (token window)", () => {
 });
 
 describe("tail baseline replay memo", () => {
+    it("checks the second proof when the first hash agrees", () => {
+        const hash = spyOn(Bun.hash, "xxHash3").mockReturnValue(1n);
+        try {
+            const part = { type: "text", text: "a".repeat(600) };
+            const messages = [message("edited", "user", [part]), textMessage("next", "next")];
+            const input = { messages, tags: [], protectedTagNumbers: new Set<number>(), now: 0 };
+            const previous = refreshTailHygieneBaseline({ ...input, cacheBusting: true });
+            part.text = `${part.text.slice(0, -1)}b`;
+            const replayed = refreshTailHygieneBaseline({
+                ...input,
+                previous,
+                cacheBusting: false,
+            });
+            expect(replayed.lastPrefixMismatch?.field).toBe("contentHash");
+        } finally {
+            hash.mockRestore();
+        }
+    });
+
+    it("checks a tag's owner even when the messages do not change", () => {
+        const input = {
+            messages: [
+                nativeTool("owner", "call", {}, "output".repeat(200)),
+                textMessage("next", "next"),
+            ],
+            tags: [tag(11, "call", "tool")],
+            protectedTagNumbers: new Set<number>(),
+            now: 0,
+        };
+        const previous = refreshTailHygieneBaseline({ ...input, cacheBusting: true });
+        expect(currentReclaimableToolOutputCount(previous)).toBe(1);
+        input.tags[0].toolOwnerMessageId = "other";
+        const replayed = refreshTailHygieneBaseline({ ...input, previous, cacheBusting: false });
+        expect(replayed.lastPrefixMismatch?.field).toBe("tagNumber");
+        expect(currentReclaimableToolOutputCount(replayed)).toBe(0);
+    });
+
+    it("agrees with a fresh walk after edits to the messages or tags", () => {
+        for (const opencode2 of [false, true]) {
+            for (let seed = 1; seed <= 12; seed++) {
+                let state = seed;
+                const text = { type: "text", text: "a".repeat(600) };
+                const reasoning = { type: "reasoning", text: `${"think ".repeat(60)}\ud800` };
+                const image = {
+                    type: "file",
+                    mime: "image/png",
+                    url: `data:image/png;base64,${"A".repeat(400)}`,
+                };
+                const output = {
+                    type: "tool_result",
+                    tool_use_id: "call",
+                    content: "output".repeat(110),
+                };
+                const owner = message("owner", "assistant", [
+                    { type: "tool_use", id: "call", input: {} },
+                ]);
+                const messages = [
+                    message("old", "user", [text]),
+                    owner,
+                    message("result", "user", [output]),
+                    message("image", "assistant", [reasoning, image]),
+                    textMessage("next", "next"),
+                ];
+                const tags = [tag(11, "call", "tool")];
+                const protectedTagNumbers = new Set<number>();
+                const pendingDropTagNumbers = new Set<number>();
+                let previous: TailHygieneBaseline | undefined;
+                for (let turn = 0; turn < 21; turn++) {
+                    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+                    const edit = (turn + (state >>> 24)) % 8;
+                    const odd = turn % 2 !== 0;
+                    if (edit === 0) text.text = `${text.text.slice(0, -1)}${odd ? "b" : "c"}`;
+                    if (edit === 1)
+                        reasoning.text = `${reasoning.text.slice(0, -1)}${odd ? "\ud801" : "\ud800"}`;
+                    if (edit === 2) tags[0].toolOwnerMessageId = odd ? "owner" : "other";
+                    if (edit === 3) output.content = odd ? "[dropped §11§]" : "output".repeat(100);
+                    if (edit === 4) protectedTagNumbers[odd ? "add" : "delete"](11);
+                    if (edit === 5) pendingDropTagNumbers[odd ? "add" : "delete"](11);
+                    if (edit === 6) image.url = `${image.url.slice(0, -1)}${odd ? "B" : "C"}`;
+                    if (edit === 7) owner.info.id = odd ? "owner" : "moved";
+                    const input = {
+                        messages,
+                        tags,
+                        protectedTagNumbers,
+                        pendingDropTagNumbers,
+                        opencode2,
+                        cacheBusting: turn % 9 === 0,
+                        now: turn,
+                    };
+                    // A different prefix array keeps the prior baseline but misses the memo.
+                    const uncached = previous && {
+                        ...previous,
+                        baselineParts: [...previous.baselineParts],
+                    };
+                    const fresh = refreshTailHygieneBaseline({ ...input, previous: uncached });
+                    const replayed = refreshTailHygieneBaseline({ ...input, previous });
+                    expect(replayed).toEqual(fresh);
+                    expect(currentReclaimableToolOutputCount(replayed)).toBe(
+                        currentReclaimableToolOutputCount(fresh),
+                    );
+                    previous = replayed;
+                }
+            }
+        }
+    });
+
     it("reuses unchanged message content on append while detecting historical in-place edits", () => {
         const messages = [
             nativeTool(
