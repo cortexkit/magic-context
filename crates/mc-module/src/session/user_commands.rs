@@ -1,5 +1,7 @@
 use super::wrapup_cold::{ends_by_itself, NOT_READY};
 use super::*;
+use cortexkit_role_compaction::part::Part;
+use cortexkit_role_compaction::read::Entry;
 use cortexkit_role_user_commands::{
     ErrorBody, Fact, FactValue, Figure, ModuleRunRequest, Preview, RunReply,
 };
@@ -438,104 +440,79 @@ impl Session {
         ops: impl IntoIterator<Item = &'a EditOp>,
         count_text: impl Fn(&str) -> u64,
     ) -> (BTreeMap<lanes::PartKey, u64>, u64) {
-        let mut drops = BTreeSet::new();
-        let mut messages = BTreeSet::new();
-        let mut replacements: BTreeMap<lanes::PartKey, Vec<(&str, &Value)>> = BTreeMap::new();
-        let mut cut = None;
+        let mut edits = ServedEdits::default();
         let mut head = 0;
         for op in ops {
             if !self.served_op(op) {
                 continue;
             }
-            match op {
-                EditOp::Drop {
-                    mid,
-                    part: Some(part),
-                } => {
-                    drops.insert((mid.clone(), part.clone()));
-                }
-                EditOp::Drop { mid, part: None } => {
-                    messages.insert(mid.as_str());
-                }
-                EditOp::Replace {
-                    mid,
-                    part,
-                    field,
-                    value,
-                    ..
-                } => {
-                    replacements
-                        .entry((mid.clone(), part.clone()))
-                        .or_default()
-                        .push((field, value));
-                }
-                EditOp::Cut { through } => {
-                    cut = self
-                        .index
-                        .entries()
-                        .iter()
-                        .find(|e| e.mid == *through)
-                        .map(|e| e.ordinal);
-                }
-                EditOp::Insert { message, .. } => {
-                    head += message.texts.iter().map(|t| count_text(t)).sum::<u64>();
-                    head += message.images.len() as u64 * tokens::IMAGE_TOKENS;
-                }
-                _ => {}
+            if let EditOp::Insert { message, .. } = op {
+                head += message.texts.iter().map(|t| count_text(t)).sum::<u64>();
+                head += message.images.len() as u64 * tokens::IMAGE_TOKENS;
+            } else {
+                edits.add(op, &self.index);
             }
         }
         let mut costs = BTreeMap::new();
         let signed_floor = self.signed_floor();
         for entry in self.index.entries() {
             for part in crate::neutral::carried_parts(entry) {
-                let key = (entry.mid.clone(), part.id.clone());
-                let mut cost = tokens::part(part);
-                if let Some(edits) = replacements.get(&key) {
-                    let replaces_output = edits.iter().any(|(field, _)| *field == "output");
-                    for (field, value) in edits {
-                        let text = value.as_str().unwrap_or("");
-                        match (*field, &part.body) {
-                            ("output", PartBody::Tool(tool)) => {
-                                cost = cost.saturating_sub(tokens::tool_result(part, tool))
-                                    + count_text(text);
-                            }
-                            ("text", _) => cost = count_text(text),
-                            _ => {}
-                        }
-                    }
-                    // Replacing the output already removes the entire result,
-                    // attachments included. An attachment-only replay instead
-                    // keeps the output, so subtract only media no longer sent.
-                    if let PartBody::Tool(tool) = &part.body {
-                        if let Some(kept) = edits
-                            .iter()
-                            .rev()
-                            .find(|(field, _)| *field == "attachments" && !replaces_output)
-                            .and_then(|(_, value)| value.as_array())
-                        {
-                            let removed: u64 = tool
-                                .attachments()
-                                .iter()
-                                .filter(|a| !kept.iter().any(|id| id.as_str() == Some(&a.id)))
-                                .map(|a| tokens::attachment(&a.item))
-                                .sum();
-                            cost =
-                                cost.saturating_sub(removed.min(tokens::tool_result(part, tool)));
-                        }
-                    }
-                }
-                if cut.is_some_and(|cut| entry.ordinal <= cut)
-                    || messages.contains(entry.mid.as_str())
-                    || drops.contains(&key)
-                    || (signed_floor.is_some_and(|floor| entry.ordinal <= floor)
-                        && matches!(part.body, PartBody::Reasoning { .. }))
-                {
-                    cost = 0;
-                }
-                costs.insert(key, cost);
+                let stripped = signed_floor.is_some_and(|floor| entry.ordinal <= floor)
+                    && matches!(part.body, PartBody::Reasoning { .. });
+                let cost = if stripped {
+                    0
+                } else {
+                    edits.cost(entry, part, &count_text)
+                };
+                costs.insert((entry.mid.clone(), part.id.clone()), cost);
             }
         }
         (costs, head)
+    }
+
+    /// How many tokens of the messages `from..until` the current view still
+    /// serves: what a cut through them takes out of the next request. Output
+    /// already dropped counts as its placeholder, output still sent in full.
+    ///
+    /// Counting stops at `enough`, so a larger answer only says that at least
+    /// that much is served. The work grows with the messages asked about and
+    /// the view's edits, never with the chat's other messages.
+    pub(super) fn served_tokens_in(&self, from: u64, until: u64, enough: u64) -> u64 {
+        let rendered = self.rendered_view(self.latest.as_ref());
+        let mut edits = ServedEdits::default();
+        for edit in rendered.iter().flat_map(|view| &view.edits) {
+            let in_range = match &edit.op {
+                EditOp::Drop { mid, .. } | EditOp::Replace { mid, .. } => self
+                    .index
+                    .ordinal_of(mid)
+                    .is_some_and(|ordinal| ordinal >= from && ordinal < until),
+                EditOp::Cut { .. } => true,
+                _ => false,
+            };
+            if in_range {
+                edits.add(&edit.op, &self.index);
+            }
+        }
+        let entries = self.index.entries();
+        let low = entries.partition_point(|entry| entry.ordinal < from);
+        let high = entries
+            .partition_point(|entry| entry.ordinal < until)
+            .max(low);
+        let signed_floor = self.signed_floor();
+        let count_text = self.count_served_text();
+        let mut served = 0;
+        for entry in &entries[low..high] {
+            if served >= enough {
+                break;
+            }
+            #[cfg(test)]
+            SERVED_ENTRIES_WEIGHED.with(|weighed| weighed.set(weighed.get() + 1));
+            served += crate::neutral::carried_parts(entry)
+                .filter(|part| !lanes::stripped_by_floor(signed_floor, entry, part))
+                .map(|part| edits.cost(entry, part, &count_text))
+                .sum::<u64>();
+        }
+        served
     }
 
     fn rewrite_tokens(
@@ -610,5 +587,98 @@ impl Session {
                 })
             })
             .sum()
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many messages [`Session::served_tokens_in`] weighed, for the tests
+    /// that hold its work to the messages it is asked about.
+    pub(crate) static SERVED_ENTRIES_WEIGHED: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// A view's edits that change what a message's parts cost, by part.
+#[derive(Default)]
+struct ServedEdits<'a> {
+    drops: BTreeSet<(&'a str, &'a str)>,
+    messages: BTreeSet<&'a str>,
+    replacements: BTreeMap<(&'a str, &'a str), Vec<(&'a str, &'a Value)>>,
+    cut: Option<u64>,
+}
+
+impl<'a> ServedEdits<'a> {
+    fn add(&mut self, op: &'a EditOp, index: &Index) {
+        match op {
+            EditOp::Drop {
+                mid,
+                part: Some(part),
+            } => {
+                self.drops.insert((mid, part));
+            }
+            EditOp::Drop { mid, part: None } => {
+                self.messages.insert(mid);
+            }
+            EditOp::Replace {
+                mid,
+                part,
+                field,
+                value,
+                ..
+            } => {
+                self.replacements
+                    .entry((mid, part))
+                    .or_default()
+                    .push((field, value));
+            }
+            EditOp::Cut { through } => self.cut = index.ordinal_of(through),
+            _ => {}
+        }
+    }
+
+    /// What `part` of `entry` costs once these edits are applied.
+    fn cost(&self, entry: &Entry, part: &Part, count_text: impl Fn(&str) -> u64) -> u64 {
+        let key = (entry.mid.as_str(), part.id.as_str());
+        if self.cut.is_some_and(|cut| entry.ordinal <= cut)
+            || self.messages.contains(key.0)
+            || self.drops.contains(&key)
+        {
+            return 0;
+        }
+        let mut cost = tokens::part(part);
+        let Some(edits) = self.replacements.get(&key) else {
+            return cost;
+        };
+        let replaces_output = edits.iter().any(|(field, _)| *field == "output");
+        for (field, value) in edits {
+            let text = value.as_str().unwrap_or("");
+            match (*field, &part.body) {
+                ("output", PartBody::Tool(tool)) => {
+                    cost = cost.saturating_sub(tokens::tool_result(part, tool)) + count_text(text);
+                }
+                ("text", _) => cost = count_text(text),
+                _ => {}
+            }
+        }
+        // Replacing the output already removes the entire result,
+        // attachments included. An attachment-only replay instead
+        // keeps the output, so subtract only media no longer sent.
+        if let PartBody::Tool(tool) = &part.body {
+            if let Some(kept) = edits
+                .iter()
+                .rev()
+                .find(|(field, _)| *field == "attachments" && !replaces_output)
+                .and_then(|(_, value)| value.as_array())
+            {
+                let removed: u64 = tool
+                    .attachments()
+                    .iter()
+                    .filter(|a| !kept.iter().any(|id| id.as_str() == Some(&a.id)))
+                    .map(|a| tokens::attachment(&a.item))
+                    .sum();
+                cost = cost.saturating_sub(removed.min(tokens::tool_result(part, tool)));
+            }
+        }
+        cost
     }
 }

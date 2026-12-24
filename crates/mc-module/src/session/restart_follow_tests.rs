@@ -746,7 +746,7 @@ fn changed_fields(before: &Session, after: &Session) -> Vec<&'static str> {
             agent_id, setup_scope, next_baseline, next_flush, caveman, next_caveman, next_covered,
             refused_once, transcript_retry, head_stale, marker_possible, lost_view_due,
             lost_view_offers, lost_view_offer, nudges, reduce_reminder_plan, clock_note, cut,
-            pruned_turns, tools_only, no_progress, floor_lifted_for, floor_pending_for, drain,
+            pruned_turns, tools_only, no_progress, floor_lifted_for, floor_pending_for, floor_lift_short, drain,
              reservation, image_outputs, media_texts, memory_context, memory_context_agent, fleet_placement, last_memory_context_read, app_memory_packs, setup_pack_state,
             workspace_write_pending, project_context_write_pending, last_project_read,
             authority, memory_categories, head_classes, unconfirmed,

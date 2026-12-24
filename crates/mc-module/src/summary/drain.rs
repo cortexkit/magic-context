@@ -135,6 +135,14 @@ impl Drain {
         })
     }
 
+    /// How much of `requested` the quota would let a run read, reserving
+    /// nothing.
+    pub fn would_grant(&self, usage: &Usage, requested: u64) -> u64 {
+        self.clone()
+            .reserve(usage, requested)
+            .map_or(0, |reservation| reservation.tokens)
+    }
+
     /// A person's anchored wrapup can drain past the automatic window quota,
     /// but keeps the per-run cap, failure backoff and reservation accounting.
     pub fn reserve_wrapup(&mut self, usage: &Usage, requested: u64) -> Option<Reservation> {

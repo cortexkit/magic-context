@@ -15,6 +15,9 @@ const PROACTIVE_OFFSET_PERCENTAGE: f64 = 2.0;
 /// An early run needs this much unsummarized history, or this many messages.
 const MIN_PROACTIVE_TAIL_TOKENS: u64 = 6_000;
 const MIN_PROACTIVE_TAIL_MESSAGES: usize = 12;
+/// One part in this many of the usable window (2%): what a summary started for
+/// pressure must give back.
+const WINDOW_SHARE_TO_GIVE_BACK: u64 = 50;
 /// Unsummarized history past this many trigger budgets starts a run at any
 /// usage.
 const TAIL_SIZE_MULTIPLIER: u64 = 3;
@@ -255,15 +258,32 @@ pub struct Pressure {
     pub after_drops: Option<f64>,
 }
 
+impl Pressure {
+    /// The least a summary started for pressure must take out of the prompt.
+    fn least_given_back(&self) -> u64 {
+        self.usable_window.div_ceil(WINDOW_SHARE_TO_GIVE_BACK)
+    }
+}
+
 /// Whether a summarizer run should start now, in the plugin's order
 /// (`compartment-trigger.ts`): the force band, then commit clusters, then
 /// the history's size, then usage near the threshold. `scan` is `None` when
 /// nothing may be read.
+///
+/// `gives_back` says whether the run would take at least the given tokens
+/// out of the next request; only a run near the threshold depends on it, and
+/// the plugin has no such test. A published summary frees its room only when
+/// the view is rebuilt, so usage stays at the threshold until then. Without
+/// the test, every few messages that leave the protected tail would pay for
+/// one more run and hold that rebuild back again. Finding the answer
+/// walks the history and the view's edits, so it is asked last, once every
+/// other test says the run would start.
 pub fn decide(
     pressure: &Pressure,
     scan: Option<&Scan>,
     trigger_budget: u64,
     commit_clusters: Option<u64>,
+    gives_back: impl FnOnce(&Scan, u64) -> bool,
 ) -> Option<Reason> {
     let drops_suffice = pressure
         .after_drops
@@ -275,8 +295,7 @@ pub fn decide(
         // Manual wrapup bypasses this automatic trigger. The 95% exemption
         // keeps automatic overflow recovery moving even when the scan finds
         // too little text and tool input to meet that 2% threshold.
-        let enough =
-            pressure.usage >= 95.0 || scan.removed_tokens >= pressure.usable_window.div_ceil(50);
+        let enough = pressure.usage >= 95.0 || scan.removed_tokens >= pressure.least_given_back();
         return (!drops_suffice && enough).then_some(Reason::Force);
     }
     let scan = scan?;
@@ -298,7 +317,7 @@ pub fn decide(
         || scan.raw_tokens >= MIN_PROACTIVE_TAIL_TOKENS
         || scan.tokens >= MIN_PROACTIVE_TAIL_TOKENS
         || scan.messages >= MIN_PROACTIVE_TAIL_MESSAGES;
-    meaningful.then_some(Reason::Proactive)
+    (meaningful && gives_back(scan, pressure.least_given_back())).then_some(Reason::Proactive)
 }
 
 /// The scan reads at most this many model tokens of lines: enough to tell
@@ -479,6 +498,16 @@ mod tests {
         assert_eq!(tail_start(&entries, |_: &Entry| 10, 0, 50, true), 0);
     }
 
+    /// The decision for a run that would give back enough.
+    fn decide(
+        pressure: &Pressure,
+        scan: Option<&Scan>,
+        trigger_budget: u64,
+        commit_clusters: Option<u64>,
+    ) -> Option<Reason> {
+        super::decide(pressure, scan, trigger_budget, commit_clusters, |_, _| true)
+    }
+
     fn pressure(usage: f64, force: bool, after_drops: Option<f64>) -> Pressure {
         Pressure {
             usage,
@@ -594,6 +623,70 @@ mod tests {
             decide(&pressure(90.0, true, none), None, budget, Some(3)),
             None
         );
+    }
+
+    /// What a run gives back decides only a run near the threshold, and is
+    /// looked up only when nothing cheaper has settled the decision.
+    #[test]
+    fn what_a_run_gives_back_is_asked_only_of_a_run_near_the_threshold() {
+        let budget = 6_500;
+        let readable = scan(7_000, 7_000, 0);
+        let clusters = scan(6_500, 6_500, 3);
+        let large = scan(19_500, 19_500, 0);
+        let small = scan(100, 100, 0);
+        for (pressure, scan, expected) in [
+            (
+                pressure(90.0, true, None),
+                Some(&readable),
+                Some(Reason::Force),
+            ),
+            (
+                pressure(96.0, true, None),
+                Some(&small),
+                Some(Reason::Force),
+            ),
+            (
+                pressure(66.0, false, None),
+                Some(&clusters),
+                Some(Reason::CommitClusters),
+            ),
+            (
+                pressure(66.0, false, None),
+                Some(&large),
+                Some(Reason::TailSize),
+            ),
+            (pressure(62.0, false, None), Some(&readable), None),
+            (pressure(66.0, false, Some(40.0)), Some(&readable), None),
+            (pressure(66.0, false, None), Some(&small), None),
+            (pressure(66.0, false, None), None, None),
+        ] {
+            let decision = super::decide(&pressure, scan, budget, Some(3), |_, _| {
+                panic!("asked what the run gives back for {scan:?}")
+            });
+            assert_eq!(decision, expected, "{scan:?}");
+        }
+        for enough in [false, true] {
+            let mut asked = None;
+            let decision = super::decide(
+                &pressure(66.0, false, None),
+                Some(&readable),
+                budget,
+                Some(3),
+                |_, least| {
+                    asked = Some(least);
+                    enough
+                },
+            );
+            assert_eq!(decision, enough.then_some(Reason::Proactive));
+            assert_eq!(asked, Some(4_000), "2% of a 200,000 token window");
+        }
+        // The share is rounded up, so a run never gives back less than 2%.
+        let mut odd = pressure(66.0, false, None);
+        odd.usable_window = 200_001;
+        super::decide(&odd, Some(&readable), budget, None, |_, least| {
+            assert_eq!(least, 4_001);
+            true
+        });
     }
 
     #[test]

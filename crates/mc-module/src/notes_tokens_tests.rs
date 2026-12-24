@@ -221,7 +221,7 @@ fn notes_tokens_growth_changes_the_post_drop_summary_trigger() {
         has_more: false,
         commit_clusters: 0,
     };
-    assert!(trigger::decide(&pressure, Some(&scan), 10_000, Some(3)).is_some());
+    assert!(trigger::decide(&pressure, Some(&scan), 10_000, Some(3), |_, _| true).is_some());
     session.notes = pair(70_000, 0);
     assert_eq!(session.usage_after_drops(&settings, 90.0), Some(10.0));
 }

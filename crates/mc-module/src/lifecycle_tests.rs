@@ -54,6 +54,9 @@ mod summary_due_differential_tests;
 #[path = "summary_due_review_tests.rs"]
 mod summary_due_review_tests;
 
+#[path = "session/summary_gives_back_tests.rs"]
+mod summary_gives_back_tests;
+
 #[path = "host_parts_tests.rs"]
 mod host_parts_tests;
 

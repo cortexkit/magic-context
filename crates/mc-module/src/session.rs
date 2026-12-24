@@ -387,8 +387,12 @@ pub struct Session {
     /// The newest prompt a run has already summarized past once at the
     /// execute threshold ([`Session::summary_due`]).
     floor_lifted_for: Option<String>,
-    /// A meaningful prompt whose floor may be lifted on the next notice only.
+    /// A meaningful prompt whose floor the next notice may lift once.
     floor_pending_for: Option<(u64, String)>,
+    /// The last pass found that lifting the floor for `floor_pending_for`
+    /// would give back too little, so the mark waits for more history and
+    /// holds no work meanwhile.
+    floor_lift_short: bool,
     /// How much history the summarizer may still read in the drain quota's
     /// current ten-minute window.
     drain: crate::summary::drain::Drain,

@@ -59,6 +59,7 @@ async fn stop_session_summary_deadline_fields_are_pinned_without_a_stop() {
         assert_eq!(session.floor_lifted_for.as_deref(), Some("previous-prompt"));
         assert_eq!(session.floor_pending_for, Some((1, "m1".into())));
         assert!(!session.summarizing);
+        expire_drain_window(&mut session);
         assert!(session.decide_notice(&settings).summary.is_some());
         let log = capture.text();
         assert!(log.contains("a child run no longer has a reader; cancelled it"));
@@ -617,9 +618,10 @@ async fn a_failing_summarizer_with_a_restored_lift_is_paced_by_the_drain() {
         due = session.decide_notice(&settings).summary;
     }
     let sends = *runner.sends.lock().unwrap();
-    // The full run and one partially funded run try three routes each.
-    assert_eq!(sends, 6, "model sends over eight passes");
-    assert_eq!(session.app.failures, 2);
+    // The run tries three routes. What it leaves of the quota covers too
+    // little for another one.
+    assert_eq!(sends, 3, "model sends over eight passes");
+    assert_eq!(session.app.failures, 1);
     assert!(due.is_none());
     assert_eq!(session.floor_pending_for, Some((1, "m1".into())));
 }
@@ -687,18 +689,16 @@ async fn a_pass_with_a_spent_drain_still_rebuilds_until_the_lift_can_run() {
     let (mut session, client, settings) = turn();
     start_lift(&mut session, &settings);
     fail_lift(&mut session, &client, &settings).await;
-    assert!(
-        session.decide_notice(&settings).summary.is_some(),
-        "one partially funded run remains"
-    );
-    fail_lift(&mut session, &client, &settings).await;
 
     for advance in [0, 0, 0, 0, 0, 9 * 60_000] {
         if advance > 0 {
             add_step(&mut session, advance);
         }
         let pass = session.decide_notice(&settings);
-        assert!(pass.summary.is_none(), "the drain window is still spent");
+        assert!(
+            pass.summary.is_none(),
+            "the drain window has too little left"
+        );
         assert!(
             pass.rebuild,
             "a lift that cannot run must not hold rebuilds"
@@ -754,7 +754,7 @@ async fn only_lifted_zero_summary_completions_are_paced_by_the_drain() {
                     .await;
             }
         }
-        assert_eq!(runs, if lifted { 2 } else { 9 }, "lifted: {lifted}");
+        assert_eq!(runs, if lifted { 1 } else { 9 }, "lifted: {lifted}");
         assert_eq!(session.drain.spent > 0, lifted);
         assert_eq!(session.app.failures, 0);
     }

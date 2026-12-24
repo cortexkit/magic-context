@@ -142,6 +142,7 @@ impl Session {
             no_progress: None,
             floor_lifted_for: None,
             floor_pending_for: None,
+            floor_lift_short: false,
             drain: Default::default(),
             reservation: None,
             image_outputs: std::collections::BTreeMap::new(),

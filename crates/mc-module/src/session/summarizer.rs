@@ -30,23 +30,51 @@ struct AutomaticPlan {
     taken_mark: Option<(u64, String)>,
 }
 
+/// Why a run near the threshold was held back: it would take fewer tokens
+/// out of the next request than such a run must.
+struct TooLittle {
+    /// What was weighed, as the log says it.
+    what: &'static str,
+    until: u64,
+    gives_back: u64,
+    least: u64,
+}
+
 fn automatic_range(
     protected_tail: u64,
     lift_floor: bool,
     pressure: &trigger::Pressure,
     bounded: impl Fn(u64, bool) -> u64,
-    decide: &mut impl FnMut(u64) -> Option<trigger::Reason>,
+    decide: &mut impl FnMut(u64, bool) -> Option<trigger::Reason>,
 ) -> (u64, Option<trigger::Reason>) {
-    let mut until = bounded(protected_tail, pressure.force || lift_floor);
-    let mut reason = decide(until);
+    let lift = pressure.force || lift_floor;
+    let mut until = bounded(protected_tail, lift);
+    let mut reason = decide(until, lift);
     if reason.is_none() && pressure.force {
         // Too little to read in the force band: keep only half the tail,
         // or a quarter from 95%, as the plugin does.
         let scale = if pressure.usage >= 95.0 { 0.25 } else { 0.5 };
         until = bounded((protected_tail as f64 * scale) as u64, true);
-        reason = decide(until);
+        reason = decide(until, true);
     }
     (until, reason)
+}
+
+/// The first ordinal past what a run from `from` on reads when the drain
+/// quota grants it fewer tokens than its range up to `until` holds. The run
+/// still keeps the first message that is present, even if that message alone
+/// is larger, and even when earlier ordinals are gone from the transcript.
+fn funded_until(
+    entries: &[cortexkit_role_compaction::read::Entry],
+    from: u64,
+    until: u64,
+    granted: u64,
+) -> u64 {
+    let entries = &entries[entries.partition_point(|entry| entry.ordinal < from)..];
+    let Some(first) = entries.first() else {
+        return until;
+    };
+    trigger::cap_run(entries, entry_removed_tokens, first.ordinal, until, granted)
 }
 
 impl Session {
@@ -129,19 +157,9 @@ impl Session {
             return None;
         };
         // A partially funded run may read only as much history as the drain
-        // granted. It still keeps the first message that is present, even if
-        // that message alone is larger, and even when earlier ordinals are
-        // gone from the transcript.
+        // granted.
         if reservation.tokens < requested {
-            let entries = self.index.entries();
-            let first = entries.partition_point(|entry| entry.ordinal < from);
-            until = trigger::cap_run(
-                &entries[first..],
-                entry_removed_tokens,
-                entries[first].ordinal,
-                until,
-                reservation.tokens,
-            );
+            until = funded_until(self.index.entries(), from, until, reservation.tokens);
         }
         self.reservation = Some(reservation);
         self.note_account_run(admitted, usage);
@@ -196,6 +214,7 @@ impl Session {
 
     pub(super) fn floor_lift_ready(&self, settings: &Settings) -> bool {
         if self.floor_pending_for.is_none()
+            || self.floor_lift_short
             || self.has_pending_publication()
             || self.summaries_wait_for_account()
         {
@@ -215,6 +234,25 @@ impl Session {
         probe: bool,
         refused: bool,
     ) -> Option<AutomaticPlan> {
+        // Planning fills these caches while it reads the rest of the session,
+        // so they leave the session until it ends.
+        let mut due_window = std::mem::take(&mut self.due_window);
+        let mut scan_counts = std::mem::take(&mut self.scan_counts);
+        let plan =
+            self.plan_with_caches(settings, probe, refused, &mut due_window, &mut scan_counts);
+        self.due_window = due_window;
+        self.scan_counts = scan_counts;
+        plan
+    }
+
+    fn plan_with_caches(
+        &mut self,
+        settings: &Settings,
+        probe: bool,
+        refused: bool,
+        due_window: &mut crate::summary::due::Window,
+        scan_counts: &mut crate::summary::chunk::CountCache,
+    ) -> Option<AutomaticPlan> {
         let (window, quota) = self.automatic_summary_quota(settings, refused);
         let threshold = quota.threshold;
         let usage = quota.percentage;
@@ -226,13 +264,13 @@ impl Session {
             crate::count::Counter::for_model(Some(&format!("{}/{}", model.provider, model.model)));
         if cached {
             let (identity, changed) = self.index.summary_changes();
-            self.due_window.sync(
+            due_window.sync(
                 self.index.entries(),
                 identity,
                 changed,
                 from,
                 counter,
-                &mut self.scan_counts,
+                scan_counts,
             );
         }
         let prompt = if !cached {
@@ -242,7 +280,7 @@ impl Session {
                 .rev()
                 .find(|entry| trigger::is_meaningful_user(entry))
         } else {
-            self.due_window.prompt(self.index.entries())
+            due_window.prompt(self.index.entries())
         }
         .map(|entry| (entry.ordinal, entry.mid.clone()));
         // A stale reading says nothing about usage, so it doesn't clear the
@@ -315,24 +353,40 @@ impl Session {
         let scaled_tail = (tail as f64 * if usage >= 95.0 { 0.25 } else { 0.5 }) as u64;
         let cached_bounds = (!legacy).then(|| {
             [(tail, false), (tail, true), (scaled_tail, true)].map(|(tokens, lift)| {
-                (
-                    tokens,
-                    lift,
-                    self.due_window.bounded(entries, from, tokens, lift, cap),
-                )
+                let bounded = |cap| due_window.bounded(entries, from, tokens, lift, cap);
+                (tokens, lift, bounded(cap), bounded(u64::MAX))
             })
         });
-        let bounded = |tail_tokens: u64, lift: bool| {
+        // Where one run's range ends, and where the history waiting for a
+        // summary does: the same place unless the per-run cap is in between.
+        let bounds = |tail_tokens: u64, lift: bool| {
             if let Some(bounds) = &cached_bounds {
-                return bounds
+                let (_, _, capped, waiting) = bounds
                     .iter()
-                    .find(|(tokens, lifted, _)| *tokens == tail_tokens && *lifted == lift)
-                    .expect("a protected-tail variant")
-                    .2;
+                    .find(|(tokens, lifted, ..)| *tokens == tail_tokens && *lifted == lift)
+                    .expect("a protected-tail variant");
+                return (*capped, *waiting);
             }
-            let until = trigger::tail_start(entries, entry_tokens, from, tail_tokens, lift);
-            trigger::cap_run(entries, entry_removed_tokens, from, until, cap)
+            let waiting = trigger::tail_start(entries, entry_tokens, from, tail_tokens, lift);
+            let capped = trigger::cap_run(entries, entry_removed_tokens, from, waiting, cap);
+            (capped, waiting)
         };
+        let bounded = |tail_tokens: u64, lift: bool| bounds(tail_tokens, lift).0;
+        // Consume the mark before inspecting the lifted head. A head that has
+        // shrunk cannot re-arm the same mark on this evaluation. A pass after
+        // a stale reading leaves the mark for the next current one, since
+        // lifting the floor is for a pass at the threshold.
+        let taken_mark = if reading_new && probe {
+            (!clear_floor)
+                .then(|| self.floor_pending_for.clone())
+                .flatten()
+        } else if reading_new {
+            self.floor_lift_short = false;
+            self.floor_pending_for.take()
+        } else {
+            None
+        };
+        let lift_floor = taken_mark.is_some();
         // After a refusal the ride has already dropped what it could, and the
         // last reading allows no other rebuild, so no drops are still to land.
         let after_drops = (force && !refused)
@@ -340,21 +394,15 @@ impl Session {
             .flatten();
         let mut scan_at = |until: u64| -> Option<trigger::Scan> {
             if !legacy {
-                let mut scan = self.due_window.scan(
-                    entries,
-                    from,
-                    until,
-                    scan_lines,
-                    counter,
-                    &mut self.scan_counts,
-                )?;
+                let mut scan =
+                    due_window.scan(entries, from, until, scan_lines, counter, scan_counts)?;
                 scan.tokens = (scan.tokens as f64 * ratio).ceil() as u64;
                 return Some(scan);
             }
             let low = entries.partition_point(|entry| entry.ordinal < from);
             let high = entries.partition_point(|entry| entry.ordinal < until);
             let readable = &entries[low..high.max(low)];
-            let chunk = self.scan_counts.build(readable, scan_lines, counter)?;
+            let chunk = scan_counts.build(readable, scan_lines, counter)?;
             Some(trigger::Scan {
                 tokens: (chunk.token_estimate as f64 * ratio).ceil() as u64,
                 has_more: chunk.has_more,
@@ -374,28 +422,56 @@ impl Session {
             // the usage after its drops counts there.
             after_drops,
         };
-        let mut decide = |until: u64| {
+        let views_need_summary = self.short_of_move_floor();
+        let too_little = std::cell::Cell::new(None);
+        let gives_back = |until: u64, lift: bool, scan: &trigger::Scan, least: u64| {
+            too_little.set(None);
+            // While the summaries of a moved or imported chat stop short of
+            // its move floor, the runner can take no view at all, so nothing
+            // but the next summary can relieve the chat, however little it
+            // gives back.
+            if views_need_summary {
+                return true;
+            }
+            let weigh = |what, until| {
+                let gives_back = self.served_tokens_in(from, until, least);
+                (gives_back < least).then_some(TooLittle {
+                    what,
+                    until,
+                    gives_back,
+                    least,
+                })
+            };
+            // All the waiting history counts, not only what one run's cap
+            // lets it read. New messages arrive behind a full cap, so a start
+            // that was mostly dropped would never grow to enough; the runs
+            // must pass it to reach the rest.
+            let mut short = weigh("the range", bounds(tail, lift).1);
+            if short.is_none() {
+                // What is left of the drain quota is different: the quota
+                // comes back by itself, so a run it would cut down to a few
+                // messages waits for that.
+                let granted = self.drain.would_grant(&quota, scan.removed_tokens);
+                if granted < scan.removed_tokens.min(cap) {
+                    short = weigh(
+                        "the part of the range the drain quota still covers",
+                        funded_until(entries, from, until, granted),
+                    );
+                }
+            }
+            let enough = short.is_none();
+            too_little.set(short);
+            enough
+        };
+        let mut decide = |until: u64, lift: bool| {
             trigger::decide(
                 &pressure,
                 scan_at(until).as_ref(),
                 budget,
                 settings.commit_clusters,
+                |scan, least| gives_back(until, lift, scan, least),
             )
         };
-        // Consume the mark before inspecting the lifted head. A head that has
-        // shrunk cannot re-arm the same mark on this evaluation. A pass after
-        // a stale reading leaves the mark for the next current one, since
-        // lifting the floor is for a pass at the threshold.
-        let taken_mark = if reading_new && probe {
-            (!clear_floor)
-                .then(|| self.floor_pending_for.clone())
-                .flatten()
-        } else if reading_new {
-            self.floor_pending_for.take()
-        } else {
-            None
-        };
-        let lift_floor = taken_mark.is_some();
         let (until, decision) = automatic_range(tail, lift_floor, &pressure, bounded, &mut decide);
         if decision.is_none() {
             let prompt_ordinal = prompt.as_ref().map(|(ordinal, _)| *ordinal);
@@ -411,9 +487,23 @@ impl Session {
                 && prompt.as_ref().map(|(_, mid)| mid) != self.floor_lifted_for.as_ref()
             {
                 let lifted = bounded(tail, true);
-                if lifted > until && decide(lifted).is_some() {
+                if lifted > until && decide(lifted, true).is_some() {
                     self.floor_pending_for = prompt;
+                    self.floor_lift_short = false;
                 }
+            }
+            if let Some(short) = too_little.take() {
+                // The lift still waits for the range to give back enough, but
+                // it is not on its way: queued work may land meanwhile.
+                if lift_floor && !probe {
+                    self.floor_pending_for = taken_mark;
+                    self.floor_lift_short = true;
+                }
+                held(format_args!(
+                    "{} gives back {} tokens, below {}: messages {from}..{}, protected tail {tail} tokens, prompt {prompt_ordinal:?}",
+                    short.what, short.gives_back, short.least, short.until
+                ));
+                return None;
             }
             let lifted = bounded(tail, true);
             let weights: Vec<(u64, u64)> = entries

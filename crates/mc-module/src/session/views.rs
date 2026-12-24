@@ -209,22 +209,7 @@ impl Session {
         ops: impl IntoIterator<Item = &'a EditOp>,
         surface_tokens: u64,
     ) -> lanes::SizedRequest {
-        use crate::calibration::LocalMass;
-
-        let counter = self.counter();
-        let calibration = counter.calibration();
-        let (parts, head) = self.served_costs_with(ops, |text| {
-            // Only module-authored text needs conversion. Runner counts
-            // already describe the model, and indexed fallback weights must
-            // match the weights the selector can reclaim.
-            calibration.provider_mass(
-                LocalMass {
-                    prose: counter.count(text) as f64,
-                    ..LocalMass::default()
-                },
-                false,
-            ) as u64
-        });
+        let (parts, head) = self.served_costs_with(ops, self.count_served_text());
         let fixed_tokens = head.saturating_add(surface_tokens);
         let prompt_tokens = parts
             .values()
@@ -233,6 +218,26 @@ impl Session {
         lanes::SizedRequest {
             prompt_tokens,
             fixed_tokens,
+        }
+    }
+
+    /// Counts text ck-mc wrote into the view, in the model's own tokens.
+    /// Only that text needs conversion. Runner counts already describe the
+    /// model, and indexed fallback weights must match the weights the
+    /// selector can reclaim.
+    pub(super) fn count_served_text(&self) -> impl Fn(&str) -> u64 {
+        use crate::calibration::LocalMass;
+
+        let counter = self.counter();
+        let calibration = counter.calibration();
+        move |text| {
+            calibration.provider_mass(
+                LocalMass {
+                    prose: counter.count(text) as f64,
+                    ..LocalMass::default()
+                },
+                false,
+            ) as u64
         }
     }
 
