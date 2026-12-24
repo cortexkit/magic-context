@@ -972,11 +972,12 @@ export function registerPiGuardedContext(
 						{
 							current: active.pass,
 							resend: active.chainDispatchFields !== undefined,
-							// The reminder's place and form are verified for Codex only.
-							cwd:
-								ctx.model?.api === "openai-codex-responses"
-									? ctx.cwd
-									: undefined,
+							// The two APIs the host continues a stored response on.
+							cwd: ["openai-codex-responses", "openai-responses"].includes(
+								String(ctx.model?.api),
+							)
+								? ctx.cwd
+								: undefined,
 						},
 					);
 					if ("refusal" in expanded) {

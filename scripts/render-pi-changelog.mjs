@@ -27,8 +27,10 @@ const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const DEFAULT_NOTES_DIR = join(REPO_ROOT, ".cortexkit", "release-notes");
 const DEFAULT_OUT = join(REPO_ROOT, "packages", "pi-plugin", "CHANGELOG.md");
 
-const NOTE_FILE_RE = /^v(\d+)\.(\d+)\.(\d+)\.md$/;
-const TITLE_RE = /^# v?(\d+)\.(\d+)\.(\d+)(?:\s+(.*))?$/;
+const SEMVER_PATTERN = "\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z_.-]+)?(?:\\+[0-9A-Za-z_.-]+)?";
+const NOTE_FILE_RE = new RegExp(`^v(${SEMVER_PATTERN})\\.md$`);
+const TITLE_RE = new RegExp(`^# v?(${SEMVER_PATTERN})(?:\\s+(.*))?$`);
+const SEMVER_PARTS_RE = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z_.-]+))?(?:\+([0-9A-Za-z_.-]+))?$/;
 const FENCE_RE = /^\s{0,3}(`{3,}|~{3,})(.*)$/;
 
 // Sections whose top-level bullets list what changed. Upgrading instructions,
@@ -51,21 +53,60 @@ const CHANGE_SECTIONS = new Set([
 export function releaseNoteVersion(fileName) {
     const match = NOTE_FILE_RE.exec(fileName);
     if (!match) return null;
-    return `${Number.parseInt(match[1], 10)}.${Number.parseInt(match[2], 10)}.${Number.parseInt(
-        match[3],
-        10,
-    )}`;
+    return match[1];
+}
+
+function parseSemver(version) {
+    const match = SEMVER_PARTS_RE.exec(version);
+    if (!match) {
+        throw new Error(`invalid version: ${String(version)}`);
+    }
+    return {
+        core: [
+            Number.parseInt(match[1], 10),
+            Number.parseInt(match[2], 10),
+            Number.parseInt(match[3], 10),
+        ],
+        prerelease: match[4] ?? null,
+        build: match[5] ?? null,
+    };
+}
+
+function compareSemver(a, b) {
+    const av = parseSemver(a);
+    const bv = parseSemver(b);
+    for (let index = 0; index < 3; index += 1) {
+        if (av.core[index] !== bv.core[index]) return av.core[index] - bv.core[index];
+    }
+    if (av.prerelease === null && bv.prerelease === null) return 0;
+    if (av.prerelease === null) return 1;
+    if (bv.prerelease === null) return -1;
+    const aParts = av.prerelease.split(".");
+    const bParts = bv.prerelease.split(".");
+    const length = Math.max(aParts.length, bParts.length);
+    for (let index = 0; index < length; index += 1) {
+        if (aParts[index] === undefined) return -1;
+        if (bParts[index] === undefined) return 1;
+        if (aParts[index] === bParts[index]) continue;
+        const aNumeric = /^\d+$/.test(aParts[index]);
+        const bNumeric = /^\d+$/.test(bParts[index]);
+        if (aNumeric && bNumeric) return Number(aParts[index]) - Number(bParts[index]);
+        if (aNumeric) return -1;
+        if (bNumeric) return 1;
+        return aParts[index] < bParts[index] ? -1 : 1;
+    }
+    return 0;
 }
 
 function compareVersionsDesc(a, b) {
-    const av = a.version.split(".").map(Number);
-    const bv = b.version.split(".").map(Number);
-    return bv[0] - av[0] || bv[1] - av[1] || bv[2] - av[2];
+    const cmp = compareSemver(a.version, b.version);
+    if (cmp !== 0) return -cmp;
+    return b.version.localeCompare(a.version);
 }
 
 function normalizeVersion(value) {
     const version = String(value).trim().replace(/^v/i, "");
-    if (!/^\d+\.\d+\.\d+$/.test(version)) {
+    if (!SEMVER_PARTS_RE.test(version)) {
         throw new Error(`invalid version: ${String(value)}`);
     }
     return version;
@@ -118,16 +159,13 @@ export function shortenReleaseNote(text, version) {
     if (!title) {
         throw new Error(`release note for v${version} has no "# v${version}" title line`);
     }
-    const titleVersion = `${Number.parseInt(title[1], 10)}.${Number.parseInt(
-        title[2],
-        10,
-    )}.${Number.parseInt(title[3], 10)}`;
+    const titleVersion = normalizeVersion(title[1]);
     if (titleVersion !== version) {
         throw new Error(
             `release note for v${version} has the title of v${titleVersion}: ${lines[0]}`,
         );
     }
-    const suffix = title[4] ? ` ${title[4]}` : "";
+    const suffix = title[2] ? ` ${title[2]}` : "";
 
     const groups = new Map();
     let section = null;
@@ -228,12 +266,12 @@ export function runCli(args, options = {}) {
         if (flag === "--notes-dir") notesDir = resolve(value);
         else if (flag === "--out") out = resolve(value);
         else if (flag === "--version") {
-            const normalized = value.replace(/^v/i, "");
-            if (!/^\d+\.\d+\.\d+$/.test(normalized)) {
-                console.error(`--version must look like x.y.z or vx.y.z, got ${value}`);
+            try {
+                version = normalizeVersion(value);
+            } catch {
+                console.error(`--version must look like semver, got ${value}`);
                 return 2;
             }
-            version = normalized;
         } else {
             if (!/^\d+$/.test(value) || Number(value) < 1) {
                 console.error(`--limit must be a positive integer, got ${value}`);

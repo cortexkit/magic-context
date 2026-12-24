@@ -1,10 +1,10 @@
-import { compareSemverCore } from "../../hooks/auto-update-checker/semver";
 import {
     estimateMessageTokens,
     estimatePartImageTokens,
 } from "../../hooks/magic-context/final-wire-token-estimate";
 import { estimateTokens } from "../../hooks/magic-context/read-session-formatting";
 import { isRecord } from "../../shared/record-type-guard";
+import { compareReleaseNumbers } from "../../shared/semver";
 import { projectRequestSizingMessages } from "./payload";
 import type { SessionContext, V2Message } from "./types";
 
@@ -23,7 +23,7 @@ export function hasPostHookImageBudget(version: string | undefined): boolean {
 
 function atLeastHostVersion(version: string | undefined, minimum: string): boolean {
     if (version === undefined) return false;
-    const order = compareSemverCore(version, minimum) ?? -1;
+    const order = compareReleaseNumbers(version, minimum) ?? -1;
     return order > 0 || (order === 0 && !version.split("+", 1)[0].includes("-"));
 }
 

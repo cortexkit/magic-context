@@ -2,6 +2,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getMagicContextStorageDir } from "@magic-context/core/shared/data-path";
+import { isOwnFile } from "./file-ownership";
 
 export type LogLevel = "TRACE" | "DEBUG" | "INFO" | "WARN" | "ERROR";
 /**
@@ -456,29 +457,36 @@ export interface LogPathOptions {
     tempDir?: string;
     storageDir?: string;
     override?: string | null;
+    uid?: number | null;
+}
+
+function chosenLogPath(options: LogPathOptions): string | undefined {
+    return options.override === undefined
+        ? process.env.MAGIC_CONTEXT_LOG_PATH?.trim()
+        : options.override?.trim();
 }
 
 export function getMagicContextLogPaths(
     harness: LogHarness,
     options: LogPathOptions = {},
 ): string[] {
-    const override =
-        options.override === undefined
-            ? process.env.MAGIC_CONTEXT_LOG_PATH?.trim()
-            : options.override?.trim();
+    const override = chosenLogPath(options);
     const storageLogs = join(options.storageDir ?? getMagicContextStorageDir(), "logs");
     return [
         ...(override ? [override] : []),
         join(options.tempDir ?? tmpdir(), harness, "magic-context", "magic-context.log"),
+        join(storageLogs, harness, "magic-context.log"),
         join(storageLogs, `magic-context.${harness}.log`),
         join(storageLogs, "magic-context.log"),
     ].filter((path, index, paths) => paths.indexOf(path) === index);
 }
 
+function missingLog(path: string): LogFileInspection {
+    return { path, exists: false, sizeKb: 0, lineCount: 0, grammar: "unknown" };
+}
+
 export function inspectLogFile(path: string): LogFileInspection {
-    if (!existsSync(path)) {
-        return { path, exists: false, sizeKb: 0, lineCount: 0, grammar: "unknown" };
-    }
+    if (!existsSync(path)) return missingLog(path);
     try {
         const content = readFileSync(path, "utf8");
         const stat = statSync(path);
@@ -508,7 +516,26 @@ export function inspectMagicContextLogs(
     harness: LogHarness,
     options: LogPathOptions = {},
 ): LogFileInspection[] {
-    return getMagicContextLogPaths(harness, options).map(inspectLogFile);
+    // The file the user chose is read whoever wrote it, for example a container.
+    const chosen = chosenLogPath(options);
+    return getMagicContextLogPaths(harness, options).map((path) =>
+        path === chosen || isOwnFile(path, options.uid) ? inspectLogFile(path) : missingLog(path),
+    );
+}
+
+/**
+ * The log that stands for a report: the one written last, so that a log from a
+ * host or a place no longer in use doesn't. Without any log, the first path.
+ */
+export function newestLog(files: readonly LogFileInspection[]): LogFileInspection {
+    const newest = files
+        .filter((file) => file.exists)
+        .reduce<LogFileInspection | undefined>(
+            (best, file) => (!best || (file.mtimeMs ?? 0) > (best.mtimeMs ?? 0) ? file : best),
+            undefined,
+        );
+    // getMagicContextLogPaths always returns at least the temp path, so the list is never empty.
+    return newest ?? (files[0] as LogFileInspection);
 }
 
 export function readLogLines(

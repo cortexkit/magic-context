@@ -1,10 +1,20 @@
 /// <reference types="bun-types" />
 
 import { describe, expect, spyOn, test } from "bun:test";
+import { join } from "node:path";
 import { Database } from "../../shared/sqlite";
+import { canCountFileReads, countPageReads } from "../../shared/sqlite-read-count-test-support";
+import { createTestTempDir } from "../../shared/test-temp-dir";
+import { runMigrations } from "./migrations";
+import { initializeDatabase } from "./storage-db";
 import { markTagsCompactedByMessageIds } from "./storage-tags";
 
-function fixture(): Database {
+const ACTIVE_INDEX = `CREATE INDEX idx_tags_active_session_tag_number
+    ON tags(session_id, tag_number) WHERE status = 'active';`;
+const DROPPED_INDEX = `CREATE INDEX idx_tags_dropped_session_tag_number
+    ON tags(session_id, tag_number) WHERE status = 'dropped';`;
+
+function fixture(liveIndexes = ""): Database {
     const db = new Database(":memory:");
     db.exec(`CREATE TABLE tags (
         id INTEGER PRIMARY KEY, session_id TEXT, message_id TEXT,
@@ -13,8 +23,37 @@ function fixture(): Database {
         UNIQUE(session_id, tag_number));
         CREATE INDEX idx_tags_session_message_id ON tags(session_id, message_id);
         CREATE TABLE pending_ops (session_id TEXT, tag_id INTEGER);
-        CREATE INDEX idx_pending_ops_session_tag ON pending_ops(session_id, tag_id);`);
+        CREATE INDEX idx_pending_ops_session_tag ON pending_ops(session_id, tag_id);
+        ${liveIndexes}`);
     return db;
+}
+
+/** Run `trim` and return its discovery query's plan steps on `tags` and the rows it found. */
+function observeDiscovery(db: Database, trim: () => void) {
+    const prepare = db.prepare.bind(db);
+    const plan: string[] = [];
+    const found: number[] = [];
+    const spy = spyOn(db, "prepare").mockImplementation((sql: string) => {
+        const statement = prepare(sql);
+        if (!sql.includes("WITH ids AS MATERIALIZED")) return statement;
+        const all = statement.all.bind(statement);
+        statement.all = (...args) => {
+            const steps = prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...args) as Array<{
+                detail: string;
+            }>;
+            plan.push(...steps.map((step) => step.detail));
+            const rows = all(...args) as Array<{ tag_number: number }>;
+            found.push(...rows.map((row) => row.tag_number));
+            return rows;
+        };
+        return statement;
+    });
+    try {
+        trim();
+    } finally {
+        spy.mockRestore();
+    }
+    return { reads: plan.filter((step) => /^(SEARCH|SCAN) tags\b/.test(step)), plan, found };
 }
 
 function legacy(db: Database, session: string, ids: string[]): number {
@@ -153,13 +192,114 @@ describe("trimmed-message tag retirement", () => {
         expect(run(100_000, 4_000)).toEqual({ scans: 1, candidates: 5_333, updateCalls: 5_333 });
     }, 600_000);
 
-    test("matches legacy LIKE, exact-id and owner semantics, including nested delimiters", () => {
+    test("a store opened by a host reads live tags through their two indexes, in tag order", () => {
+        const db = new Database(":memory:");
+        try {
+            initializeDatabase(db);
+            runMigrations(db);
+            const insert = db.prepare(
+                "INSERT INTO tags(session_id, tag_number, message_id, type, status) VALUES ('s', ?, ?, 'message', ?)",
+            );
+            const statuses = ["dropped", "active", "compacted", "active", "dropped", "dropped"];
+            for (let number = 60; number > 0; number--)
+                insert.run(number, `root:p${number}`, statuses[number % statuses.length]);
+            const live = Array.from({ length: 60 }, (_, index) => index + 1).filter(
+                (number) => statuses[number % statuses.length] !== "compacted",
+            );
+            for (const [eligible, expected, seek] of [
+                [undefined, live, "(session_id=?)"],
+                [new Set([31, 5, 8, 32]), [5, 31], "(session_id=? AND tag_number=?)"],
+            ] as const) {
+                db.exec("SAVEPOINT before_trim");
+                const { reads, plan, found } = observeDiscovery(db, () => {
+                    markTagsCompactedByMessageIds(db, "s", ["root"], eligible);
+                });
+                expect(reads).toEqual([
+                    `SEARCH tags USING INDEX idx_tags_active_session_tag_number ${seek}`,
+                    `SEARCH tags USING INDEX idx_tags_dropped_session_tag_number ${seek}`,
+                ]);
+                expect(found).toEqual([...expected]);
+                if (!eligible) expect(plan.join("\n")).not.toContain("TEMP B-TREE");
+                db.exec("ROLLBACK TO before_trim; RELEASE before_trim");
+            }
+        } finally {
+            db.close();
+        }
+    });
+
+    test("a store without one of the two indexes still finds every live tag", () => {
+        for (const indexes of ["", ACTIVE_INDEX, DROPPED_INDEX]) {
+            const db = fixture(indexes);
+            try {
+                db.exec(`INSERT INTO tags(id, session_id, message_id, status) VALUES
+                    (1, 's', 'root:p0', 'dropped'), (2, 's', 'root', 'active'),
+                    (3, 's', 'root:p1', 'compacted'), (4, 's', 'keep', 'active')`);
+                const { reads, found } = observeDiscovery(db, () => {
+                    expect(markTagsCompactedByMessageIds(db, "s", ["root"])).toBe(2);
+                });
+                expect(reads).toEqual([
+                    "SEARCH tags USING INDEX sqlite_autoindex_tags_1 (session_id=?)",
+                ]);
+                expect(found).toEqual([1, 2]);
+            } finally {
+                db.close();
+            }
+        }
+    });
+
+    test.skipIf(!canCountFileReads)(
+        "compacted tags don't add page reads",
+        () => {
+            const { dir, cleanup } = createTestTempDir("trim-tags-reads-");
+            const measure = (compacted: number) => {
+                const path = join(dir, `${compacted}.db`);
+                const db = new Database(path);
+                initializeDatabase(db);
+                runMigrations(db);
+                const insert = db.prepare(
+                    "INSERT INTO tags(session_id, tag_number, message_id, type, status) VALUES ('s', ?, ?, 'message', ?)",
+                );
+                db.transaction(() => {
+                    for (let number = 1; number <= compacted; number++)
+                        insert.run(
+                            number,
+                            `msg_${String(number).padStart(26, "0")}:p0`,
+                            "compacted",
+                        );
+                    for (let number = 1; number <= 200; number++)
+                        insert.run(
+                            compacted + number,
+                            `live${number}:p0`,
+                            number % 2 ? "active" : "dropped",
+                        );
+                })();
+                db.close();
+                return countPageReads(path, (store) =>
+                    // An id without tags: the count is the discovery read alone.
+                    markTagsCompactedByMessageIds(store, "s", ["absent"]),
+                ).reads;
+            };
+            try {
+                const few = measure(100);
+                const many = measure(50_000);
+                expect(many).toBeLessThan(few + 20);
+            } finally {
+                cleanup();
+            }
+        },
+        120_000,
+    );
+
+    test.each([
+        ["with the live-tag indexes", ACTIVE_INDEX + DROPPED_INDEX],
+        ["without them", ""],
+    ])("matches legacy LIKE, exact-id and owner semantics, including nested delimiters, %s", (_name, indexes) => {
         for (const ids of [
             ["root", "a%_\\b", "MiXeD", "Ä", "", "owner", "root"],
             ["root:p0", "root:p0"],
             ["nul\0id"],
         ]) {
-            const db = fixture();
+            const db = fixture(indexes);
             try {
                 const values = [
                     "root",

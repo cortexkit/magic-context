@@ -188,8 +188,11 @@ for (const mode of [
 	"foreign write interleaved with own allocation",
 	"incarnation ABA",
 ] as const) {
-	it(`${mode} after empty hydration refuses through the provider fence`, async () => {
+	it(`${mode} after empty hydration is held off and loaded by the next pass`, async () => {
 		const h = harness();
+		__setPiTagSnapshotWorkerForTests(h.db, (request, cached) =>
+			h.track(startPiTagSnapshotWorker(request, { cached })),
+		);
 		let injected = false;
 		setPiTransformTimingObserver((sample) => {
 			if (
@@ -220,9 +223,17 @@ for (const mode of [
 		});
 		await h.call();
 		expect(injected).toBe(true);
-		expect(h.dispatches).toBe(0);
-		expect(h.refusals.join("\n")).toContain("Pi tag hydration");
-		expect(getTagsBySession(h.foreign, h.sessionId).length).toBeGreaterThan(0);
+		expect(h.dispatches).toBe(1);
+		expect(h.starts).toBe(1);
+		// The hold ended with the pass, and the foreign write is still unread.
+		expect(() => getPiTagSnapshotView(h.db, h.sessionId)).toThrow("not ready");
+		await h.call();
+		expect(h.dispatches).toBe(2);
+		expect(h.starts).toBe(2);
+		expect(h.refusals).toEqual([]);
+		expect(getPiTagSnapshotView(h.db, h.sessionId)).toEqual(
+			getTagsBySession(h.foreign, h.sessionId),
+		);
 	});
 }
 

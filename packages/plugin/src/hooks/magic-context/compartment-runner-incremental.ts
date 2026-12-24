@@ -48,7 +48,7 @@ import { insertPrimerCandidates } from "../../features/magic-context/storage-pri
 import { getLatestHistorianInvocationId } from "../../features/magic-context/storage-subagent-invocations";
 import { recoverUnresolvedCompartments } from "../../features/magic-context/store-generation-rebase";
 import { insertUserMemoryCandidates } from "../../features/magic-context/user-memory/storage-user-memory";
-import { normalizeSDKResponse } from "../../shared";
+import { unwrapSdkAnswer } from "../../shared";
 import { describeError } from "../../shared/error-message";
 import { sessionLog } from "../../shared/logger";
 import {
@@ -1213,10 +1213,9 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
         const parentSessionResponse = await client?.session
             .get({ path: { id: sessionId } })
             .catch(() => null);
-        const parentSession = normalizeSDKResponse(
+        const parentSession = unwrapSdkAnswer(
             parentSessionResponse,
             null as { directory?: string } | null,
-            { preferResponseOnMissingData: true },
         );
         const sessionDirectory = parentSession?.directory ?? directory;
 

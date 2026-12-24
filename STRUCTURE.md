@@ -31,6 +31,7 @@ docs/             public documentation (internal references: ignored .cortexkit/
 - `features/magic-context/`: services, grouped by area: storage and migrations, `dreamer/`, `memory/`, `mural/`, `smart-notes/`, `user-memory/`, `git-commits/`, search and indexes.
 - `tools/`: one directory per agent tool.
 - `config/`: schema (`schema/magic-context.ts`), loader, profiles, project trust boundary.
+- `update-check/`: the OpenCode 1 self-update (installs a newer release with OpenCode's own command, then writes the exact version into the user's settings). OpenCode 2 only announces a newer release (`v2/hooks/update-check.ts`).
 - `shared/`: small utilities used by several subsystems, including the logger and the SQLite backend selector.
 - `tui/`: OpenCode sidebar and dialogs, shipped as source through the `./tui` export.
 - `agents/`: hidden agent names, prompt helpers and their host registrations.

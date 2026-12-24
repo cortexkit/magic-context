@@ -701,7 +701,13 @@ export async function scanRunnerFeed(args: {
             }));
             else await emit(alert);
         }
-        if (classified.class === "plan_changed" && fresh) {
+        // A runner holds a changed tool list back until a new view rewrites the
+        // cache anyway. Such a step cost nothing extra, so it doesn't count
+        // towards many chats losing their cache to one change.
+        const viewBefore = previous.facts?.view_version;
+        const viewAfter = step.facts?.view_version;
+        const withNewView = viewBefore !== undefined && viewAfter !== undefined && viewBefore !== viewAfter;
+        if (classified.class === "plan_changed" && fresh && !withNewView) {
             state.plans = state.plans.filter((plan) => plan.at >= step.at - 600_000);
             if (!state.plans.length) delete state.planEpisode;
             state.plans.push({

@@ -57,8 +57,8 @@ import {
     MAX_EXECUTE_THRESHOLD,
     resolveExecuteThresholdDetail,
 } from "./event-resolvers";
-import { formatBytes } from "./format-bytes";
 import { estimateTokens } from "./read-session-formatting";
+import { readableBytes } from "./readable-bytes";
 import { reasoningBudgetStatusLine } from "./reasoning-budget-status";
 
 function formatExecuteThreshold(detail: ExecuteThresholdDetail, contextLimit: number): string {
@@ -196,7 +196,7 @@ export function executeStatus(
             `**Tag counter:** ${meta.counter}`,
             "",
             "### Tags",
-            `- Active: ${activeTags.length} (~${formatBytes(totalBytes)})`,
+            `- Active: ${activeTags.length} (~${readableBytes(totalBytes)})`,
             `- Dropped: ${droppedTags.length}`,
             `- Total: ${tags.length}`,
             "",

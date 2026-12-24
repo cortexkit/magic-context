@@ -2,13 +2,12 @@ import { describe, expect, test } from "bun:test";
 import { createEventHandler } from "./event";
 
 /**
- * createEventHandler routes the OpenCode `event` hook to the auto-update checker,
- * the magic-context event handler, and (new) an orderly per-instance cleanup on
- * `server.instance.disposed`. These tests pin the dispose wiring:
+ * createEventHandler routes the OpenCode `event` hook to the magic-context event
+ * handler and to an orderly per-instance cleanup on `server.instance.disposed`. These tests pin the dispose wiring:
  *   1. cleanup fires only on server.instance.disposed, with the disposed directory
  *   2. cleanup does NOT fire on unrelated events
  *   3. a throwing cleanup is swallowed (never propagates into the event loop)
- *   4. magic-context + auto-update handlers still run for every event
+ *   4. the magic-context handler still runs for every event
  */
 describe("createEventHandler — instance dispose cleanup", () => {
     test("fires onInstanceDisposed with the directory on server.instance.disposed", async () => {
@@ -64,7 +63,7 @@ describe("createEventHandler — instance dispose cleanup", () => {
         ).resolves.toBeUndefined();
     });
 
-    test("still runs auto-update + magic-context handlers for every event", async () => {
+    test("still runs the magic-context handler for every event", async () => {
         const seen: string[] = [];
         const handler = createEventHandler({
             magicContext: {
@@ -72,13 +71,10 @@ describe("createEventHandler — instance dispose cleanup", () => {
                     seen.push(`mc:${input.event.type}`);
                 },
             },
-            autoUpdateChecker: async (input) => {
-                seen.push(`au:${input.event.type}`);
-            },
         });
 
         await handler({ event: { type: "message.updated", properties: {} } as any });
 
-        expect(seen).toEqual(["au:message.updated", "mc:message.updated"]);
+        expect(seen).toEqual(["mc:message.updated"]);
     });
 });

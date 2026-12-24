@@ -41,9 +41,7 @@ export async function readFailedChildMessages(
             }),
         ]);
         if (response === null) return undefined;
-        const messages = shared.normalizeSDKResponse(response, [] as unknown[], {
-            preferResponseOnMissingData: true,
-        });
+        const messages = shared.unwrapSdkAnswer(response, null as unknown[] | null);
         return Array.isArray(messages) ? messages : undefined;
     } catch (error) {
         log(`[dreamer] failed-child evidence read failed for ${sessionId}: ${String(error)}`);

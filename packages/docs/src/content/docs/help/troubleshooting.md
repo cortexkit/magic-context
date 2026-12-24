@@ -240,3 +240,5 @@ npx @cortexkit/magic-context@latest doctor --issue
 ```
 
 This auto-bundles redacted logs, config (with secrets stripped), and diagnostic output into a ready-to-file report. Paste the output into a GitHub issue at [github.com/cortexkit/magic-context](https://github.com/cortexkit/magic-context/issues).
+
+The log is `$TMPDIR/<harness>/magic-context/magic-context.log`, where `<harness>` is `opencode`, `opencode2`, `pi` or `omp`. If another account on the same Linux computer already owns that folder, your log is in `~/.local/share/cortexkit/magic-context/logs/<harness>/` instead. `doctor` finds both.

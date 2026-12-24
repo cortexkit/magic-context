@@ -6002,6 +6002,52 @@ describe("Rust mode authority adapter", () => {
         expect(JSON.stringify(output.messages)).not.toContain("captured module output");
     });
 
+    it("does not save a request after its session was deleted, and saves again when the session is back", async () => {
+        const sessionId = `rust-deferred-save-deleted-${Date.now()}`;
+        sessions.push(sessionId);
+        const db = makeDb();
+        installRawProvider(sessionId);
+        const input = makeMessages(sessionId);
+        const scheduled: Array<() => void> = [];
+        let pass = 0;
+        const moduleClient: RustModeModuleClient = {
+            call: async ({ method }) => {
+                if (method !== "transform") return { ok: true };
+                pass += 1;
+                return {
+                    decision: pass === 1 ? "HARD" : "SOFT+",
+                    prefix_bust_permitted: pass === 1,
+                    row_version: pass,
+                    native_messages: structuredClone(input),
+                };
+            },
+        };
+        const transform = createRustModeTransform(makeDeps(db, moduleClient), {
+            moduleClient,
+            scheduleLkgCapture: (capture) => scheduled.push(capture),
+        });
+        const serve = () =>
+            transform.run(sessionId, input, { messages: [...input] }, makeMeta(db, sessionId));
+        await serve();
+        await serve();
+        expect(scheduled).toHaveLength(1);
+        expect(getSlot(sessionId)).toBeDefined();
+
+        lkgSlot.dropSlot(sessionId, "session_deleted");
+        scheduled.shift()!();
+        expect(getSlot(sessionId)).toBeUndefined();
+
+        // The first request afterwards is saved at once, the next one again later.
+        await serve();
+        expect(getSlot(sessionId)?.jsonPrefix).toBe(JSON.stringify(input));
+        (input[0].parts[0] as { text: string }).text = "after the return";
+        await serve();
+        expect(scheduled).toHaveLength(1);
+        lkgSlot.dropSlot(`${sessionId}-other`, "session_deleted");
+        scheduled.shift()!();
+        expect(loadPersistedLkgSlot(db, sessionId, true)?.jsonPrefix).toContain("after the return");
+    });
+
     it("refreshes the LKG snapshot after an applied SOFT+ pass", async () => {
         const sessionId = `rust-lkg-soft-plus-${Date.now()}`;
         sessions.push(sessionId);

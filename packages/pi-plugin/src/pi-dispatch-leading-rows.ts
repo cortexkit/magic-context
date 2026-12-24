@@ -36,23 +36,17 @@ export function piKeepsDeveloperSessionRows(api: string | undefined): boolean {
 }
 
 /**
- * Whether every supported host version sends this prepared row as a leading
- * `developer` item. From 18.18.9 Oh My Pi sends an "irc:incoming" custom
- * message as `user` while older versions send it as a generic custom row
- * (pi-coding-agent session/messages.ts, convertToLlm case "custom"; 19.4.3
- * :1274-1297). The role depends on the host version, which is not read here,
- * so the leading count stops at such a row.
- *
- * A custom message marked excludeFromContext is no exception: from 19.0.0 the
- * host sends no row for it (19.4.3 :1267), and piAgentHistory has already
- * left it out of the prepared rows for such a host, so a row that reaches this
- * check comes from an older host, which sends it like any other custom row.
+ * Whether the host sends this prepared row as a leading `developer` item. The
+ * host version is not needed here, because piAgentHistory has already applied
+ * the two rules that depend on it. An "irc:incoming" custom message, which Oh
+ * My Pi sends as `user` from 18.18.9, has the developer-source flag only for an
+ * older host, which sends it as `developer`. A custom message marked
+ * excludeFromContext, for which the host sends no row from 19.0.0, is a
+ * prepared row only for an older host, which sends it like any other custom
+ * message.
  */
-function certainDeveloperRow(source: unknown): boolean {
-	const row = object(source);
-	return (
-		!!row && piIsDeveloperHistory(row) && row.customType !== "irc:incoming"
-	);
+function developerRow(source: unknown): boolean {
+	return piIsDeveloperHistory(object(source) ?? {});
 }
 
 /**
@@ -72,13 +66,9 @@ export function piLeadingSessionRows(
 ): number {
 	if (!piKeepsDeveloperSessionRows(api)) return 0;
 	let count = 0;
-	while (count < sources.length && certainDeveloperRow(sources[count])) count++;
-	if (!count) return 0;
-	return sources
-		.slice(count)
-		.some((source) => !piIsDeveloperHistory(object(source) ?? {}))
-		? count
-		: 0;
+	while (count < sources.length && developerRow(sources[count])) count++;
+	// The count stops at the first row the host sends otherwise, if there is one.
+	return count < sources.length ? count : 0;
 }
 
 /** Closed vocabulary, so a shared issue report keeps the value. */

@@ -1,4 +1,8 @@
-import type { Database, Statement as PreparedStatement } from "../../../shared/sqlite";
+import {
+    type Database,
+    isUniqueConstraintError,
+    type Statement as PreparedStatement,
+} from "../../../shared/sqlite";
 import { hasMuralCueColumns, hasMuralCueRejectionCountColumn } from "../mural/storage-mural-cues";
 import { MEMORY_CATEGORY_ORDER_SQL } from "./constants";
 import { invalidateMemory, invalidateProject } from "./embedding-cache";
@@ -241,14 +245,6 @@ function isMemorySourceType(value: unknown): value is MemorySourceType {
 
 function isVerificationStatus(value: unknown): value is VerificationStatus {
     return typeof value === "string" && value in VERIFICATION_STATUS_LOOKUP;
-}
-
-function isUniqueConstraintError(error: unknown): boolean {
-    return (
-        error instanceof Error &&
-        "code" in error &&
-        (error as { code?: unknown }).code === "SQLITE_CONSTRAINT_UNIQUE"
-    );
 }
 
 function isNullableString(value: unknown): value is string | null {

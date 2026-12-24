@@ -315,16 +315,18 @@ describe("a collaboration guest's prompt, in a chain tail", () => {
 	});
 });
 
-test("other user-attributed custom kinds keep no chain-tail plan", () => {
+test("other user-attributed custom kinds are developer rows with their own text", () => {
 	for (const message of [
 		custom("probe:user", "CHECK", { attribution: "user" }),
-		custom("live-delegation", "CHECK", { attribution: "user" }),
+		custom("audio-attachment", "CHECK", { attribution: "user" }),
 		{
 			...custom("skill-prompt", "CHECK", { attribution: "user" }),
 			role: "hookMessage",
 		},
 	])
-		expect(tail(message, "19.4.3")).toBeUndefined();
+		expect(tail(message, "19.4.3")).toEqual([
+			{ role: "developer", content: [{ type: "input_text", text: "CHECK" }] },
+		]);
 });
 
 test("a changed text or role is not the planned tail", () => {

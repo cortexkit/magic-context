@@ -157,10 +157,7 @@ import {
 import type { LiveModelBySession } from "./hook-handlers";
 import { forgetHostCheckpointPass, revertHostCheckpointPass } from "./host-checkpoint-ride";
 import type { HostRowReclaim } from "./host-served-rows";
-import {
-    cloneKeepingCoveredInstructionMarks,
-    takeCoveredInstructionRows,
-} from "./host-served-rows";
+import { cloneWithHiddenInfo, takeCoveredInstructionRows } from "./host-served-rows";
 import {
     capturePrefixTrimSourceOrder,
     findHostCompactionWindow,
@@ -2325,7 +2322,7 @@ export function createTransform(deps: TransformDeps) {
             contextUsageEarly.percentage >= BLOCK_UNTIL_DONE_PERCENTAGE
         ) {
             try {
-                joinRetryInput = cloneKeepingCoveredInstructionMarks(entryOrderForThinkingFit);
+                joinRetryInput = cloneWithHiddenInfo(entryOrderForThinkingFit);
             } catch (error) {
                 sessionLog(
                     sessionId,
@@ -2408,6 +2405,11 @@ export function createTransform(deps: TransformDeps) {
                 : undefined,
         );
         const { historyBudgetTokens, projectPath: projectIdentity } = renderOptions;
+        // Whether this request sends its history as the m[0]/m[1] pair. The
+        // postprocess phase applies the same rule to the same values. A session
+        // whose project directory is unknown gets the legacy text instead.
+        const servesHistoryPair =
+            (!!projectIdentity || !!sessionDirectory) && (fullFeatureMode || compactionOff);
         // Ceiling for the tiered emergency drop = contextLimit × executeThreshold%
         // (the usable working ceiling, NOT scaled by history_budget_percentage).
         // Resolve the limit the same way resolveHistoryBudgetTokens does: prefer
@@ -3079,6 +3081,7 @@ export function createTransform(deps: TransformDeps) {
                           partial: sessionMeta.cachedM0TrimBoundaryPartial ?? true,
                       },
                 restoredBoundaryDiagnostic,
+                servesHistoryPair,
             );
             if (messagesBeforeInitialPrepare) {
                 const skippedVisibleMessages =
@@ -3466,8 +3469,7 @@ export function createTransform(deps: TransformDeps) {
                 reasoning: PricedPassSizingInput["reasoning"];
             },
         ): PricedPassSizingInput => {
-            const servesHead =
-                (!!projectIdentity || !!sessionDirectory) && (fullFeatureMode || compactionOff);
+            const servesHead = servesHistoryPair;
             const prefixBoundModel = isPrefixBoundThinkingModel(
                 modelForBudget?.providerID,
                 modelForBudget?.modelID,
@@ -3598,6 +3600,7 @@ export function createTransform(deps: TransformDeps) {
             messages,
             coveredInstructions: coveredHostInstructions,
             pendingCompartmentInjection,
+            servesHistoryPair,
             restoredBoundaryDiagnostic,
             fallbackModelId,
             projectPath: projectIdentity,
@@ -3705,8 +3708,7 @@ export function createTransform(deps: TransformDeps) {
 
         const protectionFoldWillBust =
             !freezeM0M1 &&
-            (!!projectIdentity || !!sessionDirectory) &&
-            (fullFeatureMode || compactionOff) &&
+            servesHistoryPair &&
             mustMaterialize({
                 db,
                 sessionId,
@@ -3800,8 +3802,7 @@ export function createTransform(deps: TransformDeps) {
             // instruction rows, removes the reasoning earlier passes removed and
             // may clear old reasoning (see servedRequestForSizing). Should that
             // projection fail, the array as it stands is counted.
-            const servesHead =
-                (!!projectIdentity || !!sessionDirectory) && (fullFeatureMode || compactionOff);
+            const servesHead = servesHistoryPair;
             const prefixBoundModel = isPrefixBoundThinkingModel(
                 modelForBudget?.providerID,
                 modelForBudget?.modelID,
@@ -4236,6 +4237,7 @@ export function createTransform(deps: TransformDeps) {
             emergencyWall: {
                 usableWindowTokens: emergencyCeilingLimit,
                 provenBy: providerReadingAtWindow ? "reading" : null,
+                primary: fullFeatureMode,
             },
             projectEmergencyWire: output.projectEmergencyWire
                 ? (canEditWholePrefix) =>
@@ -4507,6 +4509,9 @@ export function createTransform(deps: TransformDeps) {
                         `transform: the emergency drop alone is not enough after the size refusal; waiting for the compartment agent (${measured})`,
                     );
                     messages.splice(0, messages.length, ...joinRetryInput);
+                    // This run's request is never sent, so the host checkpoint it
+                    // settled is pending again for the run that is.
+                    revertHostCheckpointPass(sessionId, deps.pendingMaterializationSessions);
                     // What the provider refused is no longer what this pass starts
                     // from: the drops above are saved. Without a complete count of
                     // the result, take them off the refused size.
@@ -4561,6 +4566,8 @@ export function createTransform(deps: TransformDeps) {
                         "fit_retry",
                     );
                     messages.splice(0, messages.length, ...originalForThinkingFit);
+                    // Not sent, as above: what this run settled is pending again.
+                    revertHostCheckpointPass(sessionId, deps.pendingMaterializationSessions);
                     try {
                         await transform({}, output);
                     } finally {

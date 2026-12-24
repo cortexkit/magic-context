@@ -4,7 +4,7 @@ import Tokenizer from "ai-tokenizer";
 import type { ToolDefinition } from "@opencode-ai/plugin";
 import * as claudeEncoding from "ai-tokenizer/encoding/claude";
 import { buildMagicContextSection } from "../src/agents/magic-context-prompt";
-import { normalizeToolArgSchemas } from "../src/plugin/normalize-tool-arg-schemas";
+import { attachArgumentJsonSchemas } from "../src/plugin/argument-json-schemas";
 import {
     ACTIVE_TOOL_IDS,
     LIGHT_TOOL_DESCRIPTIONS,
@@ -145,7 +145,7 @@ function buildToolDefinitions() {
                     : schema,
             ]),
         );
-        normalizeToolArgSchemas(definition);
+        attachArgumentJsonSchemas(definition);
     }
     return definitions;
 }

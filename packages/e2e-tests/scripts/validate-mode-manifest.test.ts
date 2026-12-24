@@ -20,7 +20,7 @@ function manifestWith(entries: ModeManifest["entries"]): ModeManifest {
 
 describe("mode manifest validator", () => {
     it("covers every live e2e test exactly once", () => {
-        expect(validation.files.length).toBe(294);
+        expect(validation.files.length).toBe(296);
         expect(validation.manifest.entries).toHaveLength(validation.files.length);
         expect(new Set(validation.manifest.entries.map((entry) => entry.path)).size).toBe(
             validation.files.length,
@@ -31,7 +31,7 @@ describe("mode manifest validator", () => {
     it("derives separate TS and Rust invocation lists", () => {
         const ts = filesForMode(validation, "ts");
         const rust = filesForMode(validation, "rust");
-        expect(ts).toHaveLength(169);
+        expect(ts).toHaveLength(171);
         expect(rust).toHaveLength(60);
         expect(rust).toContain("tests/rust-compaction-marker-catchup.test.ts");
         expect(rust).toContain("tests/rust-tool-attachments.test.ts");
@@ -65,7 +65,7 @@ describe("mode manifest validator", () => {
         expect(ts).toContain("tests/reasoning-token-budget.test.ts");
         expect(rust).not.toContain("tests/reasoning-token-budget.test.ts");
         expect(filesForMode(validation, "ts", "pi")).toHaveLength(37);
-        expect(filesForMode(validation, "ts", "opencode2")).toHaveLength(111);
+        expect(filesForMode(validation, "ts", "opencode2")).toHaveLength(113);
         // These OpenCode 2 files are ts-only with hosts ["opencode2"], so only the
         // OpenCode 2 host lane runs them; the other host lanes never select them.
         for (const path of [
@@ -75,6 +75,7 @@ describe("mode manifest validator", () => {
             "tests/opencode2/cold-request-overflow.test.ts",
             "tests/opencode2/message-index-continuity.test.ts",
             "tests/opencode2/error-result-compaction.test.ts",
+            "tests/opencode2/cut-off-answer-compaction.test.ts",
             "tests/opencode2/latest-turn-thinking-recovery.test.ts",
             "tests/opencode2/signed-drop-rebuild.test.ts",
             "tests/opencode2/adapters-s2-contracts.test.ts",
@@ -99,6 +100,7 @@ describe("mode manifest validator", () => {
             "tests/opencode2/legacy-fold-idle-recovery.test.ts",
             "tests/opencode2/image-attachment.test.ts",
             "tests/opencode2/image-budget-catalog-update.test.ts",
+            "tests/opencode2/image-budget-subagent-refusal.test.ts",
             "tests/opencode2/restored-image-system-first-draft.test.ts",
         ]) {
             expect(filesForMode(validation, "ts", "opencode2")).toContain(path);

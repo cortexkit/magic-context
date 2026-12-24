@@ -11,7 +11,13 @@ export function searchPoolFixture(
 ): {
     db: Database;
     path: string;
-    add: (id: number, session?: string, project?: string, vector?: Float32Array) => void;
+    add: (
+        id: number,
+        session?: string,
+        project?: string,
+        vector?: Float32Array,
+        model?: string,
+    ) => void;
     close: () => void;
 } {
     const root = join(tmpdir(), "magic-context/search-pool");
@@ -37,7 +43,13 @@ export function searchPoolFixture(
     const insert = db.prepare(
         "INSERT INTO compartment_chunk_embeddings VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'opencode')",
     );
-    const add = (id: number, session = "session", project = "/project", vector?: Float32Array) => {
+    const add = (
+        id: number,
+        session = "session",
+        project = "/project",
+        vector?: Float32Array,
+        model = "model",
+    ) => {
         compartment.run(id, session, `title-${id}`, id * 2, id * 2 + 1);
         timestamp.run(session, id * 2, id * 100);
         timestamp.run(session, id * 2 + 1, id * 100 + 100);
@@ -50,8 +62,8 @@ export function searchPoolFixture(
             id * 2,
             id * 2 + 1,
             `hash-${id}`,
-            "model",
-            dims,
+            model,
+            values.length,
             new Uint8Array(values.buffer, values.byteOffset, values.byteLength),
         );
     };

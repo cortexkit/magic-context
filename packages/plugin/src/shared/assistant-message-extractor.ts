@@ -1,106 +1,81 @@
-type MessageTime = { created?: number };
-
-type MessageInfo = {
-    role?: string;
-    time?: MessageTime;
-    error?: unknown;
-    finish?: string;
-};
-
-type MessagePart = {
-    type?: string;
-    text?: string;
-};
-
-type SessionMessage = {
-    info?: MessageInfo;
-    parts?: unknown;
-};
+import { isRecord } from "./record-type-guard";
 
 export interface AssistantFailure {
+    /** The error exactly as the host stored it. */
     error: unknown;
+    /** Why the answer ended, for example "stop" or "length". */
     finish: string | null;
 }
 
-import { isRecord } from "./record-type-guard";
-
-function asSessionMessage(value: unknown): SessionMessage | null {
-    if (!isRecord(value)) return null;
-    const info = value.info;
-    const parts = value.parts;
-    return {
-        info: isRecord(info)
-            ? {
-                  role: typeof info.role === "string" ? info.role : undefined,
-                  time: isRecord(info.time)
-                      ? {
-                            created:
-                                typeof info.time.created === "number"
-                                    ? info.time.created
-                                    : undefined,
-                        }
-                      : undefined,
-                  error: info.error,
-                  finish:
-                      typeof info.finish === "string"
-                          ? info.finish
-                          : typeof info.finish_reason === "string"
-                            ? info.finish_reason
-                            : typeof info.finishReason === "string"
-                              ? info.finishReason
-                              : undefined,
-              }
-            : undefined,
-        parts,
-    };
+interface AssistantMessage extends AssistantFailure {
+    parts: unknown;
 }
 
-function getCreatedTime(message: SessionMessage): number {
-    return message.info?.time?.created ?? 0;
-}
+/** Hosts and their versions name this field in different ways. */
+const FINISH_FIELDS = ["finish", "finish_reason", "finishReason"] as const;
 
-function getTextParts(message: SessionMessage): MessagePart[] {
-    if (!Array.isArray(message.parts)) return [];
-    return message.parts
-        .filter((part): part is Record<string, unknown> => isRecord(part))
-        .map((part) => ({
-            type: typeof part.type === "string" ? part.type : undefined,
-            text: typeof part.text === "string" ? part.text : undefined,
-        }))
-        .filter((part) => part.type === "text" && Boolean(part.text));
-}
+/**
+ * The one rule for which message is the assistant's newest: the latest creation
+ * time wins, and of equal times the later entry in the list, because hosts list
+ * messages from old to new. A message without a usable time counts as oldest.
+ *
+ * Every question about a child session's answer must go through this rule. A
+ * child is used again for a second model or step, so an older message may answer
+ * a request that is no longer the current one.
+ */
+function newestAssistantMessage(messages: unknown): AssistantMessage | null {
+    if (!Array.isArray(messages)) return null;
 
-function getLatestAssistantMessage(messages: unknown): SessionMessage | null {
-    if (!Array.isArray(messages) || messages.length === 0) return null;
+    let newest: { info: Record<string, unknown>; parts: unknown } | null = null;
+    let newestTime = Number.NEGATIVE_INFINITY;
+    for (const message of messages) {
+        if (!isRecord(message) || !isRecord(message.info)) continue;
+        if (message.info.role !== "assistant") continue;
+        const time = creationTime(message.info);
+        if (time < newestTime) continue;
+        newest = { info: message.info, parts: message.parts };
+        newestTime = time;
+    }
+    if (!newest) return null;
 
-    return (
-        messages
-            .map(asSessionMessage)
-            .filter((message): message is SessionMessage => message !== null)
-            .filter((message) => message.info?.role === "assistant")
-            .sort((a, b) => getCreatedTime(b) - getCreatedTime(a))[0] ?? null
+    const { info, parts } = newest;
+    const finish = FINISH_FIELDS.map((key) => info[key]).find(
+        (reason) => typeof reason === "string",
     );
+    return { error: info.error, finish: finish ?? null, parts };
 }
 
-export function extractLatestAssistantText(messages: unknown): string | null {
-    const latest = getLatestAssistantMessage(messages);
-    if (!latest) return null;
-
-    return (
-        getTextParts(latest)
-            .map((part) => part.text)
-            .join("\n") || null
-    );
+function creationTime(info: Record<string, unknown>): number {
+    const created = isRecord(info.time) ? info.time.created : undefined;
+    return typeof created === "number" && Number.isFinite(created) ? created : 0;
 }
 
-/** Return an error persisted on the newest assistant row, including its settlement reason. */
-export function extractLatestAssistantFailure(messages: unknown): AssistantFailure | null {
-    const latest = getLatestAssistantMessage(messages);
-    if (!latest || latest.info?.error === undefined || latest.info.error === null) return null;
-    return {
-        error: latest.info.error,
-        finish: latest.info.finish ?? null,
-    };
+/**
+ * The text of the newest assistant message, or null when that message has none.
+ * Text of an older message is never used in its place, and reasoning or tool
+ * data never counts as text.
+ */
+export function newestAssistantText(messages: unknown): string | null {
+    const parts = newestAssistantMessage(messages)?.parts;
+    if (!Array.isArray(parts)) return null;
+
+    const texts: string[] = [];
+    for (const part of parts) {
+        if (!isRecord(part) || part.type !== "text") continue;
+        if (typeof part.text === "string" && part.text !== "") texts.push(part.text);
+    }
+    return texts.length > 0 ? texts.join("\n") : null;
+}
+
+/**
+ * The error the host stored on the newest assistant message, or null when there
+ * is none. A message can hold both an error and some text; the caller decides
+ * which one counts.
+ */
+export function newestAssistantFailure(messages: unknown): AssistantFailure | null {
+    const newest = newestAssistantMessage(messages);
+    if (!newest || newest.error === undefined || newest.error === null) return null;
+    return { error: newest.error, finish: newest.finish };
 }
 
 export function hasLengthCappedOutput(value: unknown): boolean {
@@ -130,9 +105,9 @@ export function hasLengthCappedOutput(value: unknown): boolean {
 
 /** A reused child may still have a capped answer from an earlier turn or model. */
 export function isLatestAssistantLengthCapped(messages: unknown): boolean {
-    const latest = getLatestAssistantMessage(messages);
+    const latest = newestAssistantMessage(messages);
     return (
-        hasLengthCappedOutput(latest?.info?.finish ? { finish: latest.info.finish } : null) ||
+        hasLengthCappedOutput(latest?.finish ? { finish: latest.finish } : null) ||
         (Array.isArray(latest?.parts) &&
             latest.parts.some(
                 (part) =>
@@ -146,9 +121,9 @@ export function describeAssistantSettlement(output: unknown): string {
     if (isRecord(output) && isRecord(output.tokenLog)) {
         return `finish=${String(output.tokenLog.finish_reason ?? "unknown")}, reasoning=${typeof output.reasoning === "string" && output.reasoning.length > 0}`;
     }
-    const latest = getLatestAssistantMessage(output);
+    const latest = newestAssistantMessage(output);
     const parts = Array.isArray(latest?.parts) ? latest.parts.filter(isRecord) : [];
-    return `finish=${latest?.info?.finish ?? "unknown"}, reasoning=${parts.some((part) => part.type === "reasoning")}, tools=${parts.filter((part) => part.type === "tool").length}`;
+    return `finish=${latest?.finish ?? "unknown"}, reasoning=${parts.some((part) => part.type === "reasoning")}, tools=${parts.filter((part) => part.type === "tool").length}`;
 }
 
 /** Describe persisted host/provider errors without losing structured status or message fields. */

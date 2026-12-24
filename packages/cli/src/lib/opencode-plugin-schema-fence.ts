@@ -1,11 +1,9 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
-import {
-    type ConfigSurface,
-    findPluginEntry,
-} from "@magic-context/core/hooks/auto-update-checker/checker";
 import { resolveNpmRegistryUrl } from "@magic-context/core/shared/npm-registry";
+import type { OpenCodeSide } from "@magic-context/core/shared/opencode-config-files";
+import { findConfiguredPlugin } from "@magic-context/core/update-check/configured-plugin";
 
 import { OPENCODE_PLUGIN_NAME } from "./opencode-plugin-cache";
 import { getOpenCodePluginCacheDir } from "./paths";
@@ -20,7 +18,7 @@ export type PinnedPluginSchemaFenceStatus = "pass" | "fail" | "unknown";
 
 export interface PinnedPluginSchemaFenceFinding {
     status: PinnedPluginSchemaFenceStatus;
-    surface: ConfigSurface;
+    surface: OpenCodeSide;
     specifier: string;
     configPath: string;
     pinnedVersion: string;
@@ -36,7 +34,7 @@ export interface InspectPinnedPluginSchemaFencesOptions {
 
 export interface PinnedPluginSchemaFenceDeps {
     fetch?: typeof globalThis.fetch;
-    findPluginEntry?: typeof findPluginEntry;
+    findConfiguredPlugin?: typeof findConfiguredPlugin;
     getOpenCodePluginCacheDir?: () => string;
 }
 
@@ -290,7 +288,7 @@ export async function inspectPinnedOpenCodePluginSchemaFences(
     options: InspectPinnedPluginSchemaFencesOptions,
     deps: PinnedPluginSchemaFenceDeps = {},
 ): Promise<PinnedPluginSchemaFenceFinding[]> {
-    const findEntry = deps.findPluginEntry ?? findPluginEntry;
+    const findEntry = deps.findConfiguredPlugin ?? findConfiguredPlugin;
     const resolutionDeps = {
         fetch: deps.fetch ?? globalThis.fetch,
         getOpenCodePluginCacheDir: deps.getOpenCodePluginCacheDir ?? getOpenCodePluginCacheDir,

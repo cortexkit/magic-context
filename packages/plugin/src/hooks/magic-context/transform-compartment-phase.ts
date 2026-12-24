@@ -151,6 +151,8 @@ interface RunCompartmentPhaseArgs {
      */
     coveredInstructions: MessageLike[];
     pendingCompartmentInjection: PreparedCompartmentInjection | null;
+    /** Whether this request sends its history as the m[0]/m[1] pair (see prepareCompartmentInjection). */
+    servesHistoryPair?: boolean;
     fallbackModelId?: string;
     ensureProjectRegistered?: (directory: string, db: ContextDatabase) => Promise<void>;
     projectPath?: string;
@@ -484,6 +486,7 @@ async function runCompartmentPhaseImpl(args: RunCompartmentPhaseArgs): Promise<{
             args.experimentalTemporalAwareness,
             undefined,
             args.restoredBoundaryDiagnostic,
+            args.servesHistoryPair,
         );
         if (historyReprepareShouldBust) {
             rebuiltHistoryThisPass = true;

@@ -13,7 +13,7 @@ import { dirname, resolve } from "node:path";
 import Tokenizer from "ai-tokenizer";
 import * as claudeEncoding from "ai-tokenizer/encoding/claude";
 import { buildMagicContextSection } from "../src/agents/magic-context-prompt";
-import { normalizeToolArgSchemas } from "../src/plugin/normalize-tool-arg-schemas";
+import { attachArgumentJsonSchemas } from "../src/plugin/argument-json-schemas";
 import { LIGHT_TOOL_DESCRIPTIONS } from "../src/shared/prompt-surface-runtime";
 import { createCtxExpandTools } from "../src/tools/ctx-expand/tools";
 import { createCtxMemoryTools } from "../src/tools/ctx-memory/tools";
@@ -92,7 +92,7 @@ out.push("");
 let toolIndex = 0;
 for (const [name, definition] of Object.entries(definitions)) {
     toolIndex += 1;
-    normalizeToolArgSchemas(definition);
+    attachArgumentJsonSchemas(definition);
     const description =
         preset === "light"
             ? (LIGHT_TOOL_DESCRIPTIONS as Record<string, string>)[name] ?? definition.description ?? ""

@@ -2706,6 +2706,26 @@ export function adoptPiFallbackMessageTag(
     };
 }
 
+/** The two indexes that hold only a session's live tags, each in tag-number order. */
+const LIVE_TAG_INDEXES = {
+    active: "idx_tags_active_session_tag_number",
+    dropped: "idx_tags_dropped_session_tag_number",
+} as const;
+
+/**
+ * Whether both live-tag indexes exist. Migration 8 creates them, so every store
+ * a host opens has them; a bare table (a test, or a store someone repaired by
+ * hand) may not, and naming a missing index in a query is an error.
+ */
+function hasLiveTagIndexes(db: Database): boolean {
+    const row = db
+        .prepare(
+            "SELECT COUNT(*) AS n FROM pragma_index_list('tags') WHERE partial = 1 AND name IN (?, ?)",
+        )
+        .get(LIVE_TAG_INDEXES.active, LIVE_TAG_INDEXES.dropped) as { n: number };
+    return row.n === 2;
+}
+
 /**
  * Retire tags minted from rows removed by an in-memory compartment trim. The
  * rows never reach the served tail, so leaving them active would leak into
@@ -2755,21 +2775,24 @@ export function markTagsCompactedByMessageIds(
 
     // Discover candidates once, WITHOUT a writer transaction. The former OR /
     // LIKE update used only the session prefix of the index once per source id.
+    // In a long session nearly every tag is already compacted and can't match,
+    // so read the active and the dropped tags through the partial index of each
+    // instead of filtering every tag of the session. A tag has one status, so no
+    // row comes back twice, and one statement sees one snapshot of both. Without
+    // those indexes, fall back to the ordering constraint over all tags.
     // Scan in tag-number order: the message-id index visits the table in random
-    // source-id order, making even a single read expensive on a large store.
+    // source-id order, making even a single read expensive on a large store. The
+    // ORDER BY keeps that order across both halves by merging the two scans.
     // Materialize the id sets once inside SQLite so ordinary unmatched rows
     // never cross the JS boundary. Delimiter-bearing and NUL-bearing source ids
     // use the general matcher above rather than assuming a single base id.
     // All subsequent writes are primary-key lookups, not session scans.
     // Protected-tool retirement already supplies an eligibility set. Seek those
     // tag numbers before matching source ids; discarded history is not new work.
-    const rows = db
-        .prepare(`WITH ids AS MATERIALIZED (
-            SELECT value AS source_id, lower(value) AS folded_id FROM json_each(?)
-        )
-        SELECT id, tag_number, message_id, tool_owner_message_id FROM tags INDEXED BY ${tagOrderConstraintIndex(db)}
+    const readCandidates = (index: string, status: string) => `
+        SELECT id, tag_number, message_id, tool_owner_message_id FROM tags INDEXED BY ${index}
         WHERE session_id = ? ${eligibleTagNumbers ? "AND tag_number IN (SELECT value FROM json_each(?))" : ""}
-        AND status IN ('active', 'dropped') AND (
+        AND ${status} AND (
             message_id IN (SELECT source_id FROM ids)
             OR tool_owner_message_id IN (SELECT source_id FROM ids)
             OR (instr(lower(message_id), ':p') > 0 AND
@@ -2778,14 +2801,25 @@ export function markTagsCompactedByMessageIds(
                 lower(substr(message_id, 1, instr(lower(message_id), ':file') - 1)) IN (SELECT folded_id FROM ids))
             OR (? AND instr(message_id, ':') > 0)
             OR ?
-        )`)
-        .all(
-            JSON.stringify(Array.from(ids)),
-            sessionId,
-            ...(eligibleTagNumbers ? [JSON.stringify([...eligibleTagNumbers])] : []),
-            Array.from(ids).some((id) => id.includes(":")) ? 1 : 0,
-            nulPrefixes.size > 0 ? 1 : 0,
-        ) as {
+        )`;
+    const parameters = [
+        sessionId,
+        ...(eligibleTagNumbers ? [JSON.stringify([...eligibleTagNumbers])] : []),
+        Array.from(ids).some((id) => id.includes(":")) ? 1 : 0,
+        nulPrefixes.size > 0 ? 1 : 0,
+    ];
+    const reads = hasLiveTagIndexes(db)
+        ? [
+              readCandidates(LIVE_TAG_INDEXES.active, "status = 'active'"),
+              readCandidates(LIVE_TAG_INDEXES.dropped, "status = 'dropped'"),
+          ]
+        : [readCandidates(tagOrderConstraintIndex(db), "status IN ('active', 'dropped')")];
+    const rows = db
+        .prepare(`WITH ids AS MATERIALIZED (
+            SELECT value AS source_id, lower(value) AS folded_id FROM json_each(?)
+        )${reads.join(" UNION ALL ")}
+        ORDER BY tag_number`)
+        .all(JSON.stringify(Array.from(ids)), ...reads.flatMap(() => parameters)) as {
         id: number;
         tag_number: number;
         message_id: string | null;

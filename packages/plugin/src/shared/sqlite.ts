@@ -1246,6 +1246,21 @@ export function isTransientSqliteError(error: unknown): boolean {
     );
 }
 
+/** SQLITE_CONSTRAINT_UNIQUE as node:sqlite reports it: SQLITE_CONSTRAINT (19) with extension 8. */
+const UNIQUE_CONSTRAINT_ERRCODE = 2067;
+
+/**
+ * True when a write met an existing row through a UNIQUE index, so the caller
+ * can use that row or pick another value. Like isTransientSqliteError it reads
+ * Bun's named code and node:sqlite's numeric errcode. A PRIMARY KEY conflict
+ * has its own code (1555) and is not one of these.
+ */
+export function isUniqueConstraintError(error: unknown): boolean {
+    if (!error || typeof error !== "object") return false;
+    const value = error as { code?: unknown; errcode?: unknown };
+    return value.code === "SQLITE_CONSTRAINT_UNIQUE" || value.errcode === UNIQUE_CONSTRAINT_ERRCODE;
+}
+
 export class SqliteAcquisitionBusyError extends Error {
     readonly code = "SQLITE_BUSY";
     readonly stage: string;

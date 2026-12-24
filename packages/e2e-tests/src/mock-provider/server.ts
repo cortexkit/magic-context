@@ -93,6 +93,12 @@ export interface MockResponse {
      * split across deltas.
      */
     openaiTextDeltaCuts?: readonly number[];
+    /**
+     * Responses streams only: the last output item is a `function_call`. Send this
+     * many characters of its arguments, then close the connection without any
+     * final event, as a provider does when a stream breaks in the middle.
+     */
+    openaiCutLastCallAfter?: number;
     /** Stop reason reported to the caller. */
     stop_reason?: "end_turn" | "tool_use" | "max_tokens" | "stop_sequence";
     /**
@@ -804,6 +810,8 @@ export class MockProvider {
                     response: { ...completedResponse, status: "in_progress", output: [], usage: null },
                 });
                 let sequenceNumber = 1;
+                const isCut = (index: number) =>
+                    scripted.openaiCutLastCallAfter !== undefined && index === output.length - 1;
                 output.forEach((item, outputIndex) => {
                     send({
                         type: "response.output_item.added",
@@ -878,8 +886,11 @@ export class MockProvider {
                             sequence_number: sequenceNumber++,
                             item_id: item.id,
                             output_index: outputIndex,
-                            delta: item.arguments,
+                            delta: isCut(outputIndex)
+                                ? item.arguments.slice(0, scripted.openaiCutLastCallAfter)
+                                : item.arguments,
                         });
+                        if (isCut(outputIndex)) return;
                         send({
                             type: "response.function_call_arguments.done",
                             sequence_number: sequenceNumber++,
@@ -895,6 +906,10 @@ export class MockProvider {
                         item,
                     });
                 });
+                if (scripted.openaiCutLastCallAfter !== undefined) {
+                    controller.close();
+                    return;
+                }
                 send({
                     type: scripted.openaiIncomplete ? "response.incomplete" : "response.completed",
                     sequence_number: sequenceNumber,

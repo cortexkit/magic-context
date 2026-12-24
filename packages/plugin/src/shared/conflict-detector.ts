@@ -2,9 +2,10 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { MAGIC_CONTEXT_DOCTOR_COMMAND } from "./doctor-command";
-import { parseJsonc, readJsoncFile } from "./jsonc-parser";
+import { parseJsonc, readJsoncOrNull } from "./jsonc-parser";
 import { log } from "./logger";
 import { getOpenCodeConfigDirs, getOpenCodeGlobalConfigDir } from "./opencode-config-dir";
+import { listOpenCodeConfigFiles } from "./opencode-config-files";
 import type { OpenCodeHostGeneration } from "./opencode-db-path";
 
 interface OpenCodeConfig {
@@ -383,75 +384,15 @@ function checkCompaction(
 }
 
 /**
- * Every readable config file OpenCode merges for this project, ordered from
- * LOWEST to HIGHEST precedence.
- *
- * OpenCode 1.18.30 (`Config.loadInstanceState`) uses:
- *
- *   1. `$XDG_CONFIG_HOME/opencode/` — `config.json`, `opencode.json`, `opencode.jsonc`
- *   2. `$OPENCODE_CONFIG`          — the explicit single-file override
- *   3. the project's own `opencode.json` / `opencode.jsonc`
- *   4. the project's `.opencode/` directory
- *   5. `~/.opencode/` and `$OPENCODE_CONFIG_DIR` (see getOpenCodeConfigDirs)
- *
- * OpenCode 2.x orders the corresponding groups as well-known, global
- * supplementary, explicit, direct, then project supplementary. See
- * `packages/core/src/config.ts:220-236` at 7e70f7e1ab. Consequently project
- * `.opencode` files outrank global supplementary directories only on v2.
- *
- * Remote, org, managed-enterprise, and content layers are NOT readable from
- * here. That is why an empty result is inconclusive rather than the host
- * default.
+ * The config files whose compaction settings are read, lowest precedence first.
+ * Folders above the project folder are not included. A path that OpenCode
+ * merges twice keeps its first position.
  */
 function openCodeConfigFileChain(
     directory: string,
     hostGeneration: OpenCodeHostGeneration,
 ): string[] {
-    const globalDir = getOpenCodeGlobalConfigDir();
-    const wellKnown = [
-        join(globalDir, "config.json"),
-        join(globalDir, "opencode.json"),
-        join(globalDir, "opencode.jsonc"),
-    ];
-    const globalSupplementary = getOpenCodeConfigDirs()
-        .filter((dir) => dir !== globalDir)
-        .flatMap((dir) => [join(dir, "opencode.json"), join(dir, "opencode.jsonc")]);
-    const explicitConfig = process.env.OPENCODE_CONFIG?.trim();
-    const explicit = explicitConfig ? [explicitConfig] : [];
-    // OpenCode 1 can ignore project opencode.json/jsonc and .opencode configs.
-    // If config.get() times out during bootstrap, compaction detection falls
-    // back here and must not read settings from those host-disabled files.
-    const disableProjectConfig = process.env.OPENCODE_DISABLE_PROJECT_CONFIG?.toLowerCase();
-    const skipProject =
-        hostGeneration === "v1" &&
-        (disableProjectConfig === "true" || disableProjectConfig === "1");
-    const direct = skipProject
-        ? []
-        : [join(directory, "opencode.json"), join(directory, "opencode.jsonc")];
-    const projectSupplementary = skipProject
-        ? []
-        : [
-              join(directory, ".opencode", "opencode.json"),
-              join(directory, ".opencode", "opencode.jsonc"),
-          ];
-
-    const files =
-        hostGeneration === "v2"
-            ? [
-                  ...wellKnown,
-                  ...globalSupplementary,
-                  ...explicit,
-                  ...direct,
-                  ...projectSupplementary,
-              ]
-            : [
-                  ...wellKnown,
-                  ...explicit,
-                  ...direct,
-                  ...projectSupplementary,
-                  ...globalSupplementary,
-              ];
-    return [...new Set(files)];
+    return [...new Set(listOpenCodeConfigFiles({ directory, hostGeneration }))];
 }
 
 type CompactionBlock = NonNullable<OpenCodeConfig["compaction"]>;
@@ -465,7 +406,7 @@ type CompactionBlock = NonNullable<OpenCodeConfig["compaction"]>;
 function readCompactionFromConfigFiles(
     directory: string,
     hostGeneration: OpenCodeHostGeneration,
-    readConfig = readJsoncFile<OpenCodeConfig>,
+    readConfig = readJsoncOrNull<OpenCodeConfig>,
 ): CompactionBlock {
     const merged: CompactionBlock = {};
     for (const filePath of openCodeConfigFileChain(directory, hostGeneration)) {
@@ -630,7 +571,7 @@ function collectPluginEntries(directory: string, hostGeneration: OpenCodeHostGen
     };
 
     const readEntries = (configPath: string) => {
-        const config = readJsoncFile<OpenCodeConfig>(configPath);
+        const config = readJsoncOrNull<OpenCodeConfig>(configPath);
         pushFrom(config?.plugin);
         // OpenCode 2 loads both keys, even when they are present in the same file.
         if (hostGeneration === "v2" && Array.isArray(config?.plugins)) {
@@ -731,7 +672,7 @@ function readOmoDisabledHooks(directory: string): Set<string> {
     try {
         for (const dir of getOpenCodeConfigDirs()) {
             for (const name of configNames) {
-                const config = readJsoncFile<OmoConfig>(join(dir, name));
+                const config = readJsoncOrNull<OmoConfig>(join(dir, name));
                 if (config?.disabled_hooks) {
                     for (const hook of config.disabled_hooks) {
                         disabled.add(hook);
@@ -745,7 +686,7 @@ function readOmoDisabledHooks(directory: string): Set<string> {
 
     // Also check project-level OMO configs (old format)
     for (const name of configNames) {
-        const config = readJsoncFile<OmoConfig>(join(directory, name));
+        const config = readJsoncOrNull<OmoConfig>(join(directory, name));
         if (config?.disabled_hooks) {
             for (const hook of config.disabled_hooks) {
                 disabled.add(hook);
@@ -758,7 +699,7 @@ function readOmoDisabledHooks(directory: string): Set<string> {
     const homeDir = process.env.HOME || homedir();
     const omoHomeDir = join(homeDir, ".omo");
     for (const name of ["omo.jsonc", "omo.json"]) {
-        const config = readJsoncFile<OmoV2Config>(join(omoHomeDir, name));
+        const config = readJsoncOrNull<OmoV2Config>(join(omoHomeDir, name));
         if (config?.["[opencode]"]?.disabled_hooks) {
             for (const hook of config["[opencode]"].disabled_hooks) {
                 disabled.add(hook);
@@ -768,7 +709,7 @@ function readOmoDisabledHooks(directory: string): Set<string> {
 
     // Project-level: .omo/omo.jsonc (fallback .omo/omo.json)
     for (const name of ["omo.jsonc", "omo.json"]) {
-        const config = readJsoncFile<OmoV2Config>(join(directory, ".omo", name));
+        const config = readJsoncOrNull<OmoV2Config>(join(directory, ".omo", name));
         if (config?.["[opencode]"]?.disabled_hooks) {
             for (const hook of config["[opencode]"].disabled_hooks) {
                 disabled.add(hook);

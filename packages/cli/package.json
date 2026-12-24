@@ -1,6 +1,6 @@
 {
     "name": "@cortexkit/magic-context",
-    "version": "0.49.157",
+    "version": "0.49.162",
     "description": "Unified CLI for Magic Context — setup, doctor, and migration across OpenCode, Pi, and OMP",
     "keywords": [
         "opencode",
@@ -30,10 +30,11 @@
     },
     "files": [
         "dist",
-        "README.md"
+        "README.md",
+        "THIRD_PARTY_NOTICES.md"
     ],
     "scripts": {
-        "build": "bun ../../scripts/check-bun.mjs && bun build src/index.ts --outfile dist/index.js --target node --format esm --external node:sqlite",
+        "build": "bun ../../scripts/check-bun.mjs && bun build src/index.ts --outfile dist/index.js --target node --format esm --external node:sqlite && bun ../../scripts/generate-third-party-notices.ts",
         "typecheck": "tsc --noEmit",
         "test": "bun ../../scripts/check-bun.mjs && bun run src/test-runner.ts",
         "lint": "bun ../../scripts/check-bun.mjs && biome check src",

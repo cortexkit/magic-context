@@ -17,6 +17,11 @@ export class DeletedSessionTombstones {
         }
     }
 
+    /** Forget a deletion because the host created the session again. */
+    delete(sessionID: string): void {
+        this.#ids.delete(sessionID);
+    }
+
     has(sessionID: string): boolean {
         return this.#ids.has(sessionID);
     }

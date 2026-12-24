@@ -23,10 +23,7 @@ import {
 	piExpandChainedRequest,
 	piPreparedHistory,
 } from "./pi-dispatch-chain";
-import {
-	piWithoutCodexDateReminder,
-	piWithoutCodexUserDateReminder,
-} from "./pi-dispatch-date-reminder";
+import { piChainDateReminders } from "./pi-dispatch-date-reminder";
 import { __setPiHarnessKindForTesting } from "./pi-harness-kind";
 import { fakeContext, userMessage } from "./test-utils.test";
 
@@ -396,16 +393,12 @@ for (const host of hosts) {
 					},
 				],
 			};
-			for (const tail of [
-				[output("call_1", "body")],
-				[{ ...output("call_1", "body"), type: "custom_tool_call_output" }],
-			]) {
-				const frame = [...tail, item];
-				expect(piWithoutCodexDateReminder(frame, tail, folder)).toEqual(tail);
-				// Without this session's folder, or with another one, nothing is let out.
-				for (const other of ["/elsewhere", "", undefined])
-					expect(piWithoutCodexDateReminder(frame, tail, other)).toBe(frame);
-			}
+			const frame = [output("call_1", "body"), item];
+			const text = item.content[0].text;
+			expect(piChainDateReminders(frame, folder)).toEqual([text]);
+			// Without this session's folder, or with another one, the text differs.
+			for (const other of ["/elsewhere", "", undefined])
+				expect(piChainDateReminders(frame, other)).not.toContain(text);
 		}
 	});
 }
@@ -589,21 +582,23 @@ for (const [name, input] of Object.entries(refused)) {
 	});
 }
 
-test("a reminder behind anything but a tool result is refused", async () => {
+test("without a new prompt the reminder stands behind the last row, never behind a prompt", async () => {
 	const done = answer("resp_1", 3);
-	for (const [tail, row] of [
+	for (const [tail, row, accepted] of [
 		[
 			userMessage("§3§ next prompt", 4),
 			{
 				role: "user",
 				content: [{ type: "input_text", text: "§3§ next prompt" }],
 			},
+			false,
 		],
 		[
 			{ role: "developer", content: "Continue.", timestamp: 4 },
 			withText("Continue."),
+			true,
 		],
-	]) {
+	] as const) {
 		const omp = hostSide(newest);
 		const mc = guard();
 		await mc.pass(first);
@@ -611,13 +606,16 @@ test("a reminder behind anything but a tool result is refused", async () => {
 		mc.respond(done);
 		omp.responded(done);
 		await mc.pass([...first, done, tail]);
-		const frame = omp.request([...first, done, tail], "2026-01-01");
-		expect(frame.input).toEqual([row]);
-		mc.send({ ...frame, input: [...frame.input, day] });
-		expect(mc.stops).toBe(1);
-		expect(mc.refusals[0]).toContain(
-			"delta differs from the prepared provider input tail",
-		);
+		const frame = omp.request([...first, done, tail], "2026-01-02");
+		const behind = [row, day];
+		if (accepted) expect(frame.input).toEqual(behind);
+		else expect(frame.input).not.toEqual(behind);
+		mc.send({ ...frame, input: behind });
+		expect(mc.stops).toBe(accepted ? 0 : 1);
+		if (!accepted)
+			expect(mc.refusals[0]).toContain(
+				"delta differs from the prepared provider input tail",
+			);
 		clearPiContextReceipt(session);
 	}
 });
@@ -930,17 +928,28 @@ test("a tool result and a prompt together admit one reminder, in the newest prom
 	}
 });
 
-test("without a session folder no reminder is taken out of a prompt", () => {
+test("a request that names many dates is searched for a bounded number of them", () => {
+	const frame = Array.from({ length: 60 }, (_, day) =>
+		reminder(new Date(Date.UTC(2026, 0, day + 1)).toISOString().slice(0, 10)),
+	);
+	expect(piChainDateReminders(frame, cwd)).toHaveLength(32);
+});
+
+test("without a session folder no reminder is expected in a prompt", () => {
 	const row = [userRow(today, asked)];
-	expect(piWithoutCodexUserDateReminder(row, cwd)).toEqual([userRow(asked)]);
+	expect(piChainDateReminders(row, cwd)).toEqual([dayText]);
 	for (const folder of [undefined, "", "/elsewhere"])
-		expect(piWithoutCodexUserDateReminder(row, folder)).toBeUndefined();
+		expect(piChainDateReminders(row, folder)).not.toContain(dayText);
 	// The sent row itself keeps the reminder.
 	expect(row).toEqual([userRow(today, asked)]);
 });
 
-test("a reminder in a prompt is accepted on the Codex API only", async () => {
-	for (const api of ["openai-codex-responses", "openai-responses"]) {
+test("a reminder in a prompt is accepted on Codex and plain Responses, not on Azure", async () => {
+	for (const api of [
+		"openai-codex-responses",
+		"openai-responses",
+		"azure-openai-responses",
+	]) {
 		model.api = api;
 		try {
 			const reply = answer("resp_1", 3);
@@ -956,7 +965,7 @@ test("a reminder in a prompt is accepted on the Codex API only", async () => {
 					input: [userRow(...content)],
 					previous_response_id: "resp_1",
 				});
-				if (content.length === 1 || api === "openai-codex-responses")
+				if (content.length === 1 || api !== "azure-openai-responses")
 					expect(mc.refusals).toEqual([]);
 				else
 					expect(mc.refusals[0]).toContain(

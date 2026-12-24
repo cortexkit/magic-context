@@ -9,8 +9,8 @@ import type {
 import type { PluginContext } from "../../../plugin/types";
 import * as shared from "../../../shared";
 import {
-    extractLatestAssistantText,
     hasLengthCappedOutput,
+    newestAssistantText,
 } from "../../../shared/assistant-message-extractor";
 import { teardownChildSession } from "../../../shared/child-session-teardown";
 import { describeError } from "../../../shared/error-message";
@@ -167,7 +167,7 @@ function assistantText(messages: unknown[]): string | null {
         )
         .map(
             (message) =>
-                extractLatestAssistantText([message]) ??
+                newestAssistantText([message]) ??
                 (isRecord(message) && Array.isArray(message.content)
                     ? message.content
                           .filter(isRecord)
@@ -564,13 +564,7 @@ async function mapOneBatch(
             title: "magic-context-dream-map-memories",
             directory: args.sessionDirectory,
         });
-        const created = shared.normalizeSDKResponse(
-            createResponse,
-            null as { id?: string } | null,
-            {
-                preferResponseOnMissingData: true,
-            },
-        );
+        const created = shared.unwrapSdkAnswer(createResponse, null as { id?: string } | null);
         agentSessionId = typeof created?.id === "string" ? created.id : null;
         if (!agentSessionId) throw new Error("Could not create map-memories session.");
         stage = "prompt";
@@ -604,9 +598,7 @@ async function mapOneBatch(
                         path: { id: agentSessionId as string },
                         query: { directory: args.sessionDirectory, limit: 200 },
                     });
-                    return shared.normalizeSDKResponse(messagesResponse, [] as unknown[], {
-                        preferResponseOnMissingData: true,
-                    });
+                    return shared.unwrapSdkAnswer(messagesResponse, [] as unknown[]);
                 },
                 validateOutput: (messages) =>
                     validateClientMapMemories(messages, new Set(batch.map((memory) => memory.id))),

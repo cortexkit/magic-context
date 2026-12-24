@@ -4,8 +4,9 @@ set -euo pipefail
 set -uo pipefail
 source "$(dirname -- "${BASH_SOURCE[0]}")/../../tests/docker/opencode1-offline.sh"
 
-# Random unprivileged port
-PORT=$((30000 + RANDOM % 30000))
+# Random unprivileged port, below the range from which Linux gives ports to
+# outgoing connections (32768 and up): one of those can already be taken.
+PORT=$((20000 + RANDOM % 12000))
 echo "::group::Spawn opencode serve --hostname $HOSTNAME --port $PORT"
 
 # Isolated XDG dirs so the daemon does its first-run SQLite migration

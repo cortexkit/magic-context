@@ -337,15 +337,23 @@ async function scenario(arm: Arm) {
             // preparation off; with it off, 2.3.1+ records the automatic
             // checkpoint's running row before it calls the hooks, so Magic
             // Context answers a running checkpoint there. The stored row must
-            // not change either way.
+            // not change either way, except for the note about answers the
+            // provider cut off that a running checkpoint leaves.
             const hostRecordsRowFirst = arm === "auto" && backgroundHost;
             expect([before.checkpoints, after.checkpoints]).toEqual(
                 hostRecordsRowFirst ? [1, 1] : [0, 0],
             );
             expect(after.requests).toBe(before.requests);
             expect(after.summary).toBe(CHECKPOINT_NOTE);
-            // The stored session row is byte-identical across the call.
-            expect(after.row).toEqual(before.row);
+            // The rest of the stored session row is byte-identical across the call.
+            const note = /,"cutOffRows":\[\{"through":\d+,"rendering":"host"\}\]/;
+            const decisions = after.row?.trailing_blank_decisions ?? "";
+            expect(note.test(decisions)).toBe(hostRecordsRowFirst);
+            const rest: Record<string, string> = {
+                ...after.row,
+                trailing_blank_decisions: decisions.replace(note, ""),
+            };
+            expect(rest).toEqual(before.row ?? {});
             const paths = inspectOpenFiles(host.pid!, fixture.root, fixture.env);
             console.log(
                 `open database paths after the hook: ${JSON.stringify(paths.filter((path) => /\.db(-wal|-shm)?$/.test(path)).map((path) => path.replace(fixture.root, "<root>")))}`,

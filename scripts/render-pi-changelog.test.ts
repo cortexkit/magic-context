@@ -67,11 +67,13 @@ function withNotesDir(files: Record<string, string>, fn: (dir: string) => void):
 const note = (version: string, body: string) => `# v${version}\n\n${body}\n`;
 
 describe("releaseNoteVersion", () => {
-    it("accepts release tags only", () => {
+    it("accepts release and prerelease tags only", () => {
         expect(releaseNoteVersion("v0.49.157.md")).toBe("0.49.157");
+        expect(releaseNoteVersion("v0.50.0-rc.1.md")).toBe("0.50.0-rc.1");
+        expect(releaseNoteVersion("v0.50.0+build.5.md")).toBe("0.50.0+build.5");
+        expect(releaseNoteVersion("v0.34.0-output-reserve.md")).toBe("0.34.0-output-reserve");
         expect(releaseNoteVersion("dashboard-v0.11.1.md")).toBeNull();
         expect(releaseNoteVersion("README.md")).toBeNull();
-        expect(releaseNoteVersion("v0.34.0-output-reserve.md")).toBeNull();
     });
 });
 
@@ -111,6 +113,29 @@ describe("selectReleaseNotes", () => {
             expect(selected[0].version).toBe("0.49.39");
             expect(selected.at(-1)?.version).toBe("0.49.10");
         });
+    });
+    it("orders prereleases below their release and by semver precedence", () => {
+        withNotesDir(
+            {
+                "v0.50.0.md": note("0.50.0", "Stable"),
+                "v0.50.0-rc.2.md": note("0.50.0-rc.2", "Second candidate"),
+                "v0.50.0-rc.1.md": note("0.50.0-rc.1", "First candidate"),
+                "v0.50.0-beta.1.md": note("0.50.0-beta.1", "Beta"),
+                "v0.49.9.md": note("0.49.9", "Older stable"),
+            },
+            (dir) => {
+                expect(selectReleaseNotes(dir).map((entry) => entry.version)).toEqual([
+                    "0.50.0",
+                    "0.50.0-rc.2",
+                    "0.50.0-rc.1",
+                    "0.50.0-beta.1",
+                    "0.49.9",
+                ]);
+                expect(
+                    selectReleaseNotes(dir, 10, "v0.50.0-rc.1").map((entry) => entry.version),
+                ).toEqual(["0.50.0-rc.1", "0.50.0-beta.1", "0.49.9"]);
+            },
+        );
     });
 });
 
@@ -251,6 +276,17 @@ describe("shortenReleaseNote", () => {
         expect(parsePiChangelog(shortened)).toMatchObject([{ major: 0, minor: 23, patch: 0 }]);
     });
 
+    it("keeps a prerelease title and links to its tag", () => {
+        const shortened = shortenReleaseNote(
+            "# v0.50.0-rc.1\n\n## Fixed\n\n- **Change:** body.\n",
+            "0.50.0-rc.1",
+        );
+        expect(shortened.startsWith("## [0.50.0-rc.1]\n")).toBe(true);
+        expect(shortened).toContain(
+            "[Full release notes](https://github.com/cortexkit/magic-context/releases/tag/v0.50.0-rc.1)",
+        );
+    });
+
     it("rejects a note whose first line is not its version title", () => {
         expect(() => shortenReleaseNote("## v0.50.0\n\nBody.\n", "0.50.0")).toThrow(/v0\.50\.0/);
         expect(() => shortenReleaseNote("Body without a title\n", "0.50.0")).toThrow(/v0\.50\.0/);
@@ -345,6 +381,25 @@ describe("runCli", () => {
             const out = join(dir, "CHANGELOG.md");
             expect(runCli(["--notes-dir", dir, "--out", out])).toBe(1);
         });
+    });
+
+    it("accepts a prerelease version for the release being cut", () => {
+        withNotesDir(
+            {
+                "v0.50.0.md": note("0.50.0", "## Fixed\n\n- **Stable:** body."),
+                "v0.50.0-rc.1.md": note("0.50.0-rc.1", "## Fixed\n\n- **RC:** body."),
+                "v0.11.0.md": note("0.11.0", "## Fixed\n\n- **Eleven:** body."),
+            },
+            (dir) => {
+                const out = join(dir, "CHANGELOG.md");
+                expect(
+                    runCli(["--notes-dir", dir, "--out", out, "--version", "v0.50.0-rc.1"]),
+                ).toBe(0);
+                const markdown = readFileSync(out, "utf8");
+                expect(markdown).toContain("## [0.50.0-rc.1]");
+                expect(markdown).not.toContain("## [0.50.0]");
+            },
+        );
     });
 
     it("fails when the release being cut has no release note", () => {

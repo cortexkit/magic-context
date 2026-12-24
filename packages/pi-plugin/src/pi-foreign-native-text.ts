@@ -1,9 +1,20 @@
+import { piOmpMentionedMedia } from "./pi-dispatch-agent-history";
+import {
+	PI_OMP_STEERING_TEMPLATE,
+	piOmpRenderNotice,
+	piOmpSkillRow,
+} from "./pi-dispatch-omp-user";
 import {
 	piForeignKnownContentKind,
 	piForeignServerToolBlock,
 	piForeignServerToolStrings,
 } from "./pi-foreign-omp-kinds";
-import { piOmpOutputNotice } from "./pi-foreign-output-notice";
+import {
+	piOmpOutputNotice,
+	piOmpOutputWording,
+} from "./pi-foreign-output-notice";
+import { ompVersionBefore } from "./pi-harness-kind";
+import { piPlainRichTextRendering } from "./rich-text-parts-pi";
 
 const record = (value: unknown): Record<string, unknown> | undefined =>
 	value && typeof value === "object" && !Array.isArray(value)
@@ -147,7 +158,13 @@ function contentText(content: unknown): string[] {
 	return texts;
 }
 
-function executionText(message: Record<string, unknown>): string {
+/** The text of a shell or Python run, in the wording of 18.18.6 unless a later one is asked for. */
+function executionText(
+	message: Record<string, unknown>,
+	/** A shell exit code in brackets, from 19.3.0. */
+	bracketed = false,
+	wording?: ReturnType<typeof piOmpOutputWording>,
+): string {
 	const python = message.role === "pythonExecution";
 	const command = string(python ? message.code : message.command);
 	const output = string(message.output);
@@ -166,19 +183,75 @@ function executionText(message: Record<string, unknown>): string {
 	)
 		text += python
 			? `\n\nExecution failed with code ${message.exitCode}`
-			: `\n\nCommand exited with code ${message.exitCode}`;
-	return text + piOmpOutputNotice(message.meta);
+			: bracketed
+				? `\n\n[exit code ${message.exitCode}]`
+				: `\n\nCommand exited with code ${message.exitCode}`;
+	return text + piOmpOutputNotice(message.meta, wording);
+}
+
+/** agent-core src/compaction/prompts/branch-summary-context.md. */
+const BRANCH_SUMMARY_TEMPLATE =
+	"Branch-return summary:\n\n<summary>\n{{summary}}\n</summary>\n";
+
+function mentionText(files: unknown): string {
+	if (!Array.isArray(files)) throw new Error("unreadable file mention");
+	return files
+		.map((value) => {
+			const file = record(value);
+			if (!file) throw new Error("unreadable mentioned file");
+			const path = string(file.path);
+			const body = file.content === undefined ? "" : string(file.content);
+			return `<file path="${path}">${body ? `\n${body}\n` : "\n"}</file>`;
+		})
+		.join("\n");
 }
 
 function summaryText(message: Record<string, unknown>): string {
 	const summary = string(message.summary);
 	const template =
 		message.role === "branchSummary"
-			? `Branch-return summary:\n\n<summary>\n${summary}\n</summary>\n`
+			? BRANCH_SUMMARY_TEMPLATE.replace("{{summary}}", () => summary)
 			: message.method === "handoff"
 				? `Context replaced. The <handoff> below is a handoff document a prior instance of you wrote from the full conversation. It is your own working memory, not user input.\n- First person inside it refers to you (the prior instance).\n- "Next Steps" is your own resumed plan; re-check it against the latest user message before acting.\n- The handoff already exists and is complete: NEVER write another handoff document unless the user explicitly asks.\nMUST build on prior work; NEVER duplicate prior work.\n\n<handoff>\n${summary}\n</handoff>\n`
 				: `Prior model work/tool state available.\nMUST build on prior work; NEVER duplicate prior work.\n\n<summary>\n${summary}\n</summary>\n`;
 	return summaryFormat(template);
+}
+
+/**
+ * The exact text Oh My Pi `ompHostVersion` puts into the request for a message
+ * whose text it writes itself: a shell or Python run, a branch summary, or the
+ * mentioned files of one row. Throws for any other message and for fields it
+ * cannot read. pi-coding-agent session/messages.ts bashExecutionToText,
+ * pythonExecutionToText and convertToLlm case "fileMention"; pi-agent-core
+ * compaction/messages.ts renderBranchSummaryContext. Compared from 18.12.0 to
+ * 19.8.12: what changed is the exit code of a shell command (19.3.0), the
+ * notice for output that was cut (piOmpOutputWording) and the template engine
+ * of the summary (19.4.0).
+ */
+export function piOmpWrittenText(
+	message: Record<string, unknown>,
+	ompHostVersion?: string,
+): string {
+	switch (message.role) {
+		case "bashExecution":
+		case "pythonExecution":
+			return executionText(
+				message,
+				!ompVersionBefore(ompHostVersion, [19, 3, 0]),
+				piOmpOutputWording(ompHostVersion),
+			);
+		case "branchSummary":
+			return piOmpRenderNotice(
+				BRANCH_SUMMARY_TEMPLATE,
+				"{{summary}}",
+				string(message.summary),
+				ompHostVersion,
+			);
+		case "fileMention":
+			return mentionText(message.files);
+		default:
+			throw new Error("unreadable native role");
+	}
 }
 
 /** Full native row content, rather than individual strings protected as session identities. */
@@ -200,36 +273,25 @@ export function piOmpRenderedContent(value: unknown): unknown {
 		case "branchSummary":
 			return [{ type: "text", text: summaryText(message) }, ...images];
 		case "fileMention": {
-			if (!Array.isArray(message.files))
-				throw new Error("unreadable file mention");
-			const files = message.files.map((value) => {
-				const file = record(value);
-				if (!file) throw new Error("unreadable mentioned file");
-				return file;
-			});
-			const text = files
-				.map((file) => {
-					const path = string(file.path);
-					const body = file.content === undefined ? "" : string(file.content);
-					return `<file path="${path}">${body ? `\n${body}\n` : "\n"}</file>`;
-				})
-				.join("\n");
+			const text = mentionText(message.files);
 			return [
 				{ type: "text", text },
-				...files.flatMap((file) => (file.image ? [file.image] : [])),
+				...(message.files as unknown[]).flatMap((file) =>
+					piOmpMentionedMedia(record(file)),
+				),
 			];
 		}
 		case "custom":
 			if (
 				message.attribution === "user" &&
-				message.customType === "collab-prompt"
+				["collab-prompt", "btw-inject"].includes(String(message.customType))
 			) {
 				const content =
 					typeof message.content === "string"
 						? [{ type: "text", text: message.content }]
 						: message.content;
 				if (!Array.isArray(content))
-					throw new Error("unreadable collaboration prompt");
+					throw new Error("unreadable steering prompt");
 				const text = content
 					.flatMap((value) =>
 						typeof record(value)?.text === "string"
@@ -246,6 +308,31 @@ export function piOmpRenderedContent(value: unknown): unknown {
 					},
 					...content.filter((value) => record(value)?.type === "image"),
 				];
+			}
+			{
+				const skill = piOmpSkillRow(message);
+				// A list with an attachment has no exact text here; the request check
+				// reads such a row by the list's own strings instead.
+				const text = skill && piPlainRichTextRendering(skill.richText);
+				if (skill && text !== undefined)
+					return [
+						{
+							type: "text",
+							text:
+								skill.steering && text
+									? piOmpRenderNotice(
+											PI_OMP_STEERING_TEMPLATE,
+											"{{message}}",
+											text,
+										)
+									: text,
+						},
+						...(Array.isArray(message.content)
+							? message.content.filter(
+									(value) => record(value)?.type === "image",
+								)
+							: []),
+					];
 			}
 	}
 	return message.content;
@@ -329,7 +416,9 @@ export function piOmpSessionTexts(value: unknown): string[] {
 			const isUserPrompt =
 				message.role === "custom" &&
 				message.attribution === "user" &&
-				["collab-prompt", "skill-prompt"].includes(String(message.customType));
+				["collab-prompt", "btw-inject", "skill-prompt"].includes(
+					String(message.customType),
+				);
 			if (
 				!isUserPrompt &&
 				["custom", "hookMessage"].includes(String(message.role)) &&
@@ -379,7 +468,7 @@ export function piOmpSessionTexts(value: unknown): string[] {
 				const content = file.content === undefined ? "" : string(file.content);
 				const wrapped = `<file path="${path}">${content ? `\n${content}\n` : "\n"}</file>`;
 				texts.push(path, content, wrapped);
-				groups[file.image ? 1 : 0].push(wrapped);
+				groups[piOmpMentionedMedia(file).length ? 1 : 0].push(wrapped);
 			}
 			for (const [index, group] of groups.entries())
 				if (group.length) {

@@ -6,6 +6,7 @@ import {
 	piIsDeveloperHistory,
 } from "./pi-dispatch-agent-history";
 import { piDateReminderText } from "./pi-dispatch-date-reminder";
+import { piOmpSkillRow } from "./pi-dispatch-omp-user";
 import {
 	matchPiRichTextRow,
 	piRichTextRowPattern,
@@ -599,6 +600,28 @@ export function piForeignExpectedTexts(
 	const values = piOmpRenderedTexts(origin).map(piForeignWireIdentity);
 	evidence.index.expectedTexts.set(row, { rendering, texts: values });
 	return values;
+}
+
+/**
+ * Whether `text` is the row the host builds from a skill prompt's rich text
+ * with an attachment in it, whose rendering is known only in outline.
+ */
+export function piForeignSkillRowMatches(
+	source: unknown,
+	text: string,
+): boolean {
+	const row = piForeignRecord(source);
+	const skill =
+		row &&
+		piOmpSkillRow(
+			(Reflect.get(row, PI_HISTORY_ORIGIN) ?? row) as Record<string, unknown>,
+		);
+	if (!skill) return false;
+	const pattern = piRichTextRowPattern(skill);
+	return (
+		"tokens" in pattern &&
+		matchPiRichTextRow(pattern.tokens, text) === undefined
+	);
 }
 
 export function piForeignWireIdentity(text: string): string {

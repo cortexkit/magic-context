@@ -40,8 +40,8 @@ import { isTransientHiddenHistorianFailure } from "../shared/historian-transient
 import * as logger from "../shared/logger";
 import { resolveHistorianModel } from "../shared/model-resolution";
 import {
+    findModelSuggestion,
     getPromptFailureDetail,
-    parseModelSuggestion,
     promptSyncWithValidatedOutputRetry,
 } from "../shared/model-suggestion-retry";
 import { Database } from "../shared/sqlite";
@@ -743,7 +743,7 @@ async function failureDecision(error: unknown) {
     const retry = isTransientHiddenHistorianFailure(error);
     const overflow = detectOverflow(error).isOverflow;
     const failureReason = externalHistorianFailureReason(error, "exception");
-    const suggestion = parseModelSuggestion(error)?.suggestion ?? null;
+    const suggestion = findModelSuggestion(error)?.suggestion ?? null;
     // Let the model chain decide. Both models throw so the chain
     // reports a failure class whether it stops immediately or uses the fallback.
     const models: string[] = [];

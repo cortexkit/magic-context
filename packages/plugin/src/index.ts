@@ -39,10 +39,6 @@ import {
 import { recordToolDefinition } from "./features/magic-context/tool-definition-tokens";
 import { runDeferredV22Backfill } from "./features/magic-context/v22-deferred-backfill";
 import {
-    autoUpdateCheckerOptionsFromConfig,
-    createAutoUpdateCheckerHook,
-} from "./hooks/auto-update-checker";
-import {
     COMPARTMENT_AGENT_SYSTEM_PROMPT,
     COMPARTMENT_STRUCTURAL_SYSTEM_PROMPT,
     HISTORIAN_EDITOR_SYSTEM_PROMPT,
@@ -121,6 +117,7 @@ import { setStoragePrivatePermissionEnforcement } from "./shared/storage-permiss
 import { applyHiddenSubagentTemperature } from "./shared/subagent-temperature";
 import { registerStandalonePluginMarker } from "./standalone-plugin-marker";
 import { DREAMER_ONLY_MEMORY_TOOL_NAMES } from "./tools/ctx-memory/constants";
+import { startUpdateCheck } from "./update-check";
 import { setup } from "./v2/server";
 
 const BOOT_SERVER_DEADLINE_MS = 15_000;
@@ -881,11 +878,73 @@ const server: Plugin = async (ctx) => {
         }),
     );
 
+    const updateCheckEnded = startUpdateCheck(ctx, {
+        // auto_update: false skips the check entirely: no npm request.
+        enabled: pluginConfig.auto_update !== false,
+        signal: autoUpdateAbort.signal,
+        // Concurrent plugin instances coordinate through a time written to this
+        // folder, so that npm is asked at most once an hour on this machine.
+        storageDir,
+    });
+
+    let cleanedUp = false;
+    /**
+     * Orderly cleanup of THIS instance's process-resident resources when OpenCode
+     * disposes it. We deliberately do NOT dispose the native ONNX embedding
+     * session here: forcing onnxruntime-node's destructor on teardown makes the
+     * Bun N-API exit crash worse, not better (tracked upstream at
+     * oven-sh/bun#30291). The OS reclaims that memory on exit anyway.
+     */
+    const cleanUpInstance = (): void => {
+        if (cleanedUp) return;
+        cleanedUp = true;
+        try {
+            autoUpdateAbort.abort();
+            // Drop it from the exit-abort registry so disposed instances'
+            // controllers aren't retained there for the process lifetime.
+            unregisterExitAbort(autoUpdateAbort);
+        } catch {
+            // best-effort
+        }
+        try {
+            stopDreamTimerRegistration?.();
+        } catch {
+            // best-effort
+        }
+        try {
+            rpcServer?.stop();
+        } catch {
+            // best-effort
+        }
+        try {
+            // Stop offering this instance's Rust adapter to the last-known-good
+            // replay registry, which other instances in this process share.
+            (
+                magicContextRuntime.magicContext as {
+                    disposeRustAdapter?: () => void;
+                } | null
+            )?.disposeRustAdapter?.();
+        } catch {
+            // best-effort
+        }
+        log(
+            "[magic-context] instance disposed — stopped RPC server, dream timer, auto-update, Rust replay registration",
+        );
+    };
+
     const refusalCounts = isCompactionEnabled(pluginConfig)
         ? new OpenCode1RefusalCounts()
         : undefined;
     return {
         tool: tools,
+        // OpenCode sends `server.instance.disposed` only after it has taken the
+        // plugins down, so this hook is what tells us about the end. It exists only
+        // in newer versions; the others ignore it. OpenCode waits for the promise,
+        // which gives an ended install command the time to clean up.
+        dispose: async () => {
+            cleanUpInstance();
+            await updateCheckEnded;
+        },
         event: createEventHandler({
             magicContext: {
                 event: async (input) => {
@@ -900,59 +959,12 @@ const server: Plugin = async (ctx) => {
                     await magicContextRuntime.magicContext?.event?.(input);
                 },
             },
-            autoUpdateChecker: createAutoUpdateCheckerHook(ctx, {
-                // auto_update: false skips the checker entirely: no npm request.
-                ...autoUpdateCheckerOptionsFromConfig(pluginConfig.auto_update),
-                signal: autoUpdateAbort.signal,
-                // Multi-project plugin reloads coordinate via this on-disk
-                // timestamp so npm gets hit at most once per check window
-                // across every concurrent plugin instance on the machine.
-                storageDir,
-            }),
-            // Orderly cleanup of THIS instance's process-resident resources when
-            // OpenCode disposes it (server.instance.disposed). Desktop runs many
-            // instances in one process, each disposed independently, so we only
-            // act when the disposed directory matches OUR concrete instance
-            // directory — tearing down a sibling instance's RPC server / dream timer would
-            // break still-live sessions. We deliberately do NOT dispose the
-            // native ONNX embedding session here: forcing onnxruntime-node's
-            // destructor on teardown makes the Bun N-API exit crash worse, not
-            // better (tracked upstream at oven-sh/bun#30291). The OS reclaims
-            // that memory on exit anyway.
+            // OpenCode Desktop runs many instances in one process, each disposed on
+            // its own. Tearing down a sibling's RPC server / dream timer would break
+            // still-live sessions, so only our own instance directory counts.
             onInstanceDisposed: (disposedDirectory: string) => {
                 if (!isDisposedInstanceDirectory(ownInstanceDirectory, disposedDirectory)) return;
-                try {
-                    autoUpdateAbort.abort();
-                    // Drop it from the exit-abort registry so disposed instances'
-                    // controllers aren't retained there for the process lifetime.
-                    unregisterExitAbort(autoUpdateAbort);
-                } catch {
-                    // best-effort
-                }
-                try {
-                    stopDreamTimerRegistration?.();
-                } catch {
-                    // best-effort
-                }
-                try {
-                    rpcServer?.stop();
-                } catch {
-                    // best-effort
-                }
-                try {
-                    // Stop offering this instance's Rust adapter to the last-known-good
-                    // replay registry, which other instances in this process share.
-                    (
-                        magicContextRuntime.magicContext as {
-                            disposeRustAdapter?: () => void;
-                        } | null
-                    )?.disposeRustAdapter?.();
-                } catch {
-                    // best-effort
-                }
-                log(
-                    "[magic-context] instance disposed — stopped RPC server, dream timer, auto-update, Rust replay registration",
-                );
+                cleanUpInstance();
             },
         }),
         "chat.params": async (input, output) => {

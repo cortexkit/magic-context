@@ -7,6 +7,12 @@ export interface V2Message {
     id?: string;
     role: string;
     content: Array<Record<string, unknown>>;
+    /**
+     * Set only on a row restored whole although its answer was cut off: the row's
+     * `seq` and the positions in `content` of the parts the host would not send
+     * (see fold/cut-off-rows.ts). Never handed to the host.
+     */
+    cutOff?: { seq: number; parts: number[] };
     [key: string]: unknown;
 }
 export interface SessionContext {

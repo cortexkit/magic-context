@@ -164,7 +164,7 @@ describe("detectConflicts", () => {
             writeProjectConfig(["oh-my-opencode"]);
             // Use project-scoped OMO config to avoid relying on user
             // config-path resolution, which can be leaked across files
-            // by `spyOn(getOpenCodeConfigPaths)` mocks in sibling tests.
+            // by `spyOn(getOpenCodeConfigDir)` mocks in sibling tests.
             writeFileSync(
                 join(projectDir, "oh-my-opencode.json"),
                 JSON.stringify({

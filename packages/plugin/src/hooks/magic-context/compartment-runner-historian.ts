@@ -22,9 +22,9 @@ import {
 import type { PluginContext } from "../../plugin/types";
 import * as shared from "../../shared";
 import {
-    extractLatestAssistantFailure,
-    extractLatestAssistantText,
     hasLengthCappedOutput,
+    newestAssistantFailure,
+    newestAssistantText,
 } from "../../shared/assistant-message-extractor";
 import { teardownChildSession } from "../../shared/child-session-teardown";
 import { getMagicContextHistorianSessionDir } from "../../shared/data-path";
@@ -196,9 +196,7 @@ export function createV1HiddenCompletionExecutor(
                 title: run.title,
                 directory: run.directory,
             });
-            const created = shared.normalizeSDKResponse(response, null as { id?: string } | null, {
-                preferResponseOnMissingData: true,
-            });
+            const created = shared.unwrapSdkAnswer(response, null as { id?: string } | null);
             const id = typeof created?.id === "string" ? created.id : "";
             if (id) {
                 rememberV1HiddenRun(id, run);
@@ -277,10 +275,8 @@ export function createV1HiddenCompletionExecutor(
                 path: { id: handle.id },
                 query: { directory, limit },
             });
-            const messages = shared.normalizeSDKResponse(response, [] as unknown[], {
-                preferResponseOnMissingData: true,
-            });
-            const assistantFailure = extractLatestAssistantFailure(messages);
+            const messages = shared.unwrapSdkAnswer(response, [] as unknown[]);
+            const assistantFailure = newestAssistantFailure(messages);
             const hostError = assistantFailure?.error ?? hostErrors.get(handle.id);
             if (assistantFailure || hostError !== undefined) {
                 const finish = assistantFailure?.finish
@@ -297,7 +293,7 @@ export function createV1HiddenCompletionExecutor(
                 });
                 throw error;
             }
-            const text = extractLatestAssistantText(messages);
+            const text = newestAssistantText(messages);
             const latest = Array.isArray(messages)
                 ? messages
                       .filter(
@@ -1358,19 +1354,20 @@ function cleanupHistorianDump(sessionId: string, dumpPath?: string): void {
  * Save one historian response for debugging. The caller deletes the file again
  * when the response passes validation, so only failed passes leave a dump.
  *
- * Dumps go to the session's directory under the OS temp dir, next to the
- * plugin log, and never into the project: they belong to the session (which
- * can move between projects), and the model never reads them. A write failure
- * is logged and returns undefined; the historian pass carries on without a
- * dump.
+ * Dumps go to the session's directory next to the plugin log (in the per-account
+ * fallback when the temp folder is unusable) and never into the project: they
+ * belong to the session (which can move between projects), and the model never
+ * reads them. The directory is 0700 and dump files 0600 because dumps hold raw
+ * session text. A write failure is logged and returns undefined; the historian
+ * pass carries on without a dump.
  */
 function dumpHistorianResponse(sessionId: string, label: string, text: string): string | undefined {
     try {
         const dumpDir = getMagicContextHistorianSessionDir(sessionId);
-        mkdirSync(dumpDir, { recursive: true });
+        mkdirSync(dumpDir, { recursive: true, mode: 0o700 });
         const safeLabel = sanitizeDumpName(label);
         const dumpPath = join(dumpDir, `${safeLabel}-${Date.now()}.xml`);
-        writeFileSync(dumpPath, text, "utf8");
+        writeFileSync(dumpPath, text, { mode: 0o600 });
         shared.sessionLog(sessionId, "compartment agent: historian response dumped", {
             label,
             dumpPath,

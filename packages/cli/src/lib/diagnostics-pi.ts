@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 import { resolveCortexKitProjectConfigPath } from "@magic-context/core/config/migrate-config-location";
 import { parseCompartmentOutput } from "@magic-context/core/hooks/magic-context/compartment-parser";
@@ -15,9 +15,9 @@ import {
     scanHistorianDumpFiles,
     scanHistorianSessionDumpDirs,
 } from "./historian-dump-dirs";
-import { inspectMagicContextLogs, type LogFileInspection } from "./log-lines";
+import { inspectMagicContextLogs, type LogFileInspection, newestLog } from "./log-lines";
 import {
-    getMagicContextHistorianDir,
+    getMagicContextHistorianDirs,
     getPiAgentConfigDir,
     getPiSessionsRoot,
     getPiUserConfigPath,
@@ -74,7 +74,7 @@ export interface PiDiagnosticReport {
         knownConflicts: string[];
         otherPiExtensions: string[];
     };
-    /** Compatibility alias for the first existing candidate, or the legacy path. */
+    /** Compatibility alias for the newest existing candidate, or the first candidate path. */
     logFile: {
         path: string;
         exists: boolean;
@@ -388,9 +388,12 @@ const DUMPS_PER_BUCKET_LIMIT = 5;
  */
 export function collectPiHistorianDumps(
     recentSessions: PiRecentSessionSummary[],
-    historianRoot: string = getMagicContextHistorianDir("pi"),
+    historianRoot: string | readonly string[] = getMagicContextHistorianDirs("pi"),
 ): PiHistorianDumpsReport {
-    const sessionDirs = scanHistorianSessionDumpDirs(historianRoot);
+    const roots = [...new Set(typeof historianRoot === "string" ? [historianRoot] : historianRoot)];
+    const sessionDirs = roots
+        .flatMap((root) => scanHistorianSessionDumpDirs(root))
+        .sort((a, b) => (b.files[0]?.mtime ?? 0) - (a.files[0]?.mtime ?? 0));
 
     const buckets = new Map<string, PiProjectHistorianBucket>();
     for (const session of recentSessions) {
@@ -415,11 +418,13 @@ export function collectPiHistorianDumps(
         });
     }
 
-    const legacyListing = listDumpsInDir(historianRoot, DUMPS_PER_BUCKET_LIMIT);
+    const legacyFiles = roots
+        .flatMap((root) => scanHistorianDumpFiles(root).map((file) => ({ root, file })))
+        .sort((a, b) => b.file.mtime - a.file.mtime);
 
     return {
         sessionDumps: {
-            dir: historianRoot,
+            dir: sessionDirs[0] ? dirname(sessionDirs[0].dir) : (roots[0] ?? ""),
             count: sessionDirs.reduce((sum, session) => sum + session.files.length, 0),
             sessionCount: sessionDirs.length,
             sessions: sessionDirs.slice(0, SESSION_DUMP_BUCKET_LIMIT).map((session) => ({
@@ -430,9 +435,11 @@ export function collectPiHistorianDumps(
         },
         byProject: [...buckets.values()],
         legacyDumps: {
-            dir: historianRoot,
-            count: legacyListing.count,
-            recent: legacyListing.recent,
+            dir: legacyFiles[0]?.root ?? roots[0] ?? "",
+            count: legacyFiles.length,
+            recent: legacyFiles
+                .slice(0, DUMPS_PER_BUCKET_LIMIT)
+                .flatMap(({ root, file }) => summarizeDumps(root, [file], 1)),
         },
     };
 }
@@ -449,7 +456,7 @@ export async function collectDiagnostics(cwd = process.cwd()): Promise<PiDiagnos
     const storageDirPath = storageResolution.path;
     const dbPath = join(storageDirPath, "context.db");
     const logFiles = inspectMagicContextLogs("pi");
-    const primaryLog = logFiles.find((file) => file.exists) ?? logFiles[0];
+    const primaryLog = newestLog(logFiles);
     const otherPiExtensions = packages
         .filter((entry) => !isPiMagicContextPackageEntry(entry))
         .map(describePiPackageEntry);

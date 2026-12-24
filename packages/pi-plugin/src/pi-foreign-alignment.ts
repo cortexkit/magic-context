@@ -7,6 +7,7 @@ import {
 	piForeignExpectedTexts,
 	piForeignRecord,
 	piForeignSessionContent,
+	piForeignSkillRowMatches,
 	piForeignTag,
 	piForeignWireIdentity,
 } from "./pi-foreign-session-index";
@@ -81,6 +82,7 @@ export function piForeignAlignment(
 	}
 	const tags = new Map<string, Set<number>>();
 	const exact = new Map<string, Set<number>>();
+	const untagged: { source: unknown; slot: number }[] = [];
 	const add = (map: Map<string, Set<number>>, key: string, index: number) => {
 		let set = map.get(key);
 		if (!set) {
@@ -96,6 +98,7 @@ export function piForeignAlignment(
 			const tag = piForeignTag(piForeignRecord(pair.source)?.content);
 			if (tag) add(tags, tag, index);
 			else {
+				untagged.push({ source: pair.source, slot: index });
 				for (const text of pair.exactText !== undefined
 					? [pair.exactText]
 					: pair.systemText
@@ -105,10 +108,17 @@ export function piForeignAlignment(
 			}
 		}
 	const anchors: { wire: number; slot: number }[] = [{ wire: -1, slot: -1 }];
+	const skillRow = (text: string) => {
+		const found = untagged.filter(({ source }) =>
+			piForeignSkillRowMatches(source, text),
+		);
+		return found.length ? new Set(found.map(({ slot }) => slot)) : undefined;
+	};
 	for (const [index, info] of relevant.entries()) {
 		const target =
 			(info.tag && tags.get(info.tag)) ||
-			(info.text !== undefined && exact.get(piForeignWireIdentity(info.text)));
+			(info.text !== undefined &&
+				(exact.get(piForeignWireIdentity(info.text)) || skillRow(info.text)));
 		const slot = slotByIndex.get(info.index);
 		if (target && (slot === undefined || !target.has(slot)))
 			return fail("prepared-row");

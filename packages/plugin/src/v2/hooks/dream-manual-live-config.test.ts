@@ -10,11 +10,11 @@ import { closeDatabase, openDatabase } from "../../features/magic-context/storag
 import { resetCtxReduceRegisteredGloballyForTest } from "../../hooks/magic-context/ctx-reduce-availability";
 import { _resetDreamTimerForTests } from "../../plugin/dream-timer";
 import { _resetHarnessForTesting } from "../../shared/harness";
-import { detectConfigFile } from "../../shared/jsonc-parser";
+import { locateConfigFile } from "../../shared/jsonc-parser";
 import * as notifications from "../../shared/rpc-notifications";
 import { Database, type Statement } from "../../shared/sqlite";
 import { cleanupTestTempDir, createTestTempDir } from "../../shared/test-temp-dir";
-import { V2StoreReader } from "../store-reader";
+import { USER_ACTIVITY_TIME_SQL, V2StoreReader } from "../store-reader";
 import { registerContext } from "./context";
 import * as dreamManual from "./dream-manual";
 import * as storageGate from "./storage-gate";
@@ -145,7 +145,7 @@ async function bootThenReload(
     disposers.unshift(dispose);
 
     current = next;
-    const projectConfig = detectConfigFile(cortexKitProjectConfigBasePath(directory)).path;
+    const projectConfig = locateConfigFile(cortexKitProjectConfigBasePath(directory)).path;
     mkdirSync(dirname(projectConfig), { recursive: true });
     writeFileSync(projectConfig, "{}\n");
 
@@ -195,7 +195,7 @@ async function shutdownAfterPage(boundary: "root" | "oldest-message" | "message"
     const queuedShutdown = Promise.withResolvers<void>();
     let shutdown: Promise<void> | undefined;
     const query = {
-        root: "SELECT MAX(time_created) FROM session_message",
+        root: USER_ACTIVITY_TIME_SQL,
         "oldest-message": "MIN(time_created) AS time FROM session_message",
         message: "WITH users AS (",
     }[boundary];

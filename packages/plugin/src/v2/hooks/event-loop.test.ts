@@ -26,7 +26,9 @@ import {
 import { autoSearchTestSnapshot } from "../../hooks/magic-context/auto-search-snapshot.fixture";
 import { queueAutoSearchBackfill } from "../../hooks/magic-context/auto-search-worker-client";
 import { resetCtxReduceRegisteredGloballyForTest } from "../../hooks/magic-context/ctx-reduce-availability";
+import { captureSlot, dropSlot, getInMemorySlot } from "../../hooks/magic-context/lkg-slot";
 import * as transformModule from "../../hooks/magic-context/transform";
+import * as postprocess from "../../hooks/magic-context/transform-postprocess-phase";
 import { _resetDreamTimerForTests } from "../../plugin/dream-timer";
 import * as logger from "../../shared/logger";
 import { resetOpenCodeDbPathStateForTesting } from "../../shared/opencode-db-path";
@@ -39,7 +41,9 @@ import { NativeFoldReplay } from "../fold/native-replay";
 import * as forkInheritance from "../fork-inheritance";
 import { HiddenModelActivity } from "../hidden-model-activity";
 import { V2MessageTimesCache } from "../message-times";
+import * as channel2 from "./channel2";
 import { registerContext, USAGE_EVENT_TYPES } from "./context";
+import { V2LkgSystemReplay } from "./lkg-system";
 import * as storageGate from "./storage-gate";
 import type { SessionContext, V2Context } from "./types";
 
@@ -103,6 +107,7 @@ async function fixture(
         types: readonly string[] | undefined,
     ) => AsyncIterable<Event>,
     failDeletion = false,
+    realTransform = false,
 ) {
     const dir = createTestTempDir("mc-v2-event-loop-").dir;
     const oldEnv = {
@@ -141,9 +146,11 @@ async function fixture(
         disposeRust: () => {},
         clearSessionLogState,
     });
-    const transform = spyOn(transformModule, "createTransform").mockImplementation(
-        () => fake as unknown as ReturnType<typeof transformModule.createTransform>,
-    );
+    const transform = realTransform
+        ? undefined
+        : spyOn(transformModule, "createTransform").mockImplementation(
+              () => fake as unknown as ReturnType<typeof transformModule.createTransform>,
+          );
     const storageSet = mock(async (_key: string, _value: unknown) => {});
     const log = spyOn(logger, "log").mockImplementation(() => {});
     const sessionLog = spyOn(logger, "sessionLog");
@@ -229,7 +236,7 @@ async function fixture(
             await duties?.dispose();
             log.mockRestore();
             sessionLog.mockRestore();
-            transform.mockRestore();
+            transform?.mockRestore();
             gate.mockRestore();
             load.mockRestore();
             _resetDreamTimerForTests();
@@ -396,6 +403,190 @@ test("v2 session.deleted removes summaries, raw history, tag revisions and every
     }
 });
 
+test("v2 session.deleted drops the in-memory LKG slot", async () => {
+    const forget = spyOn(V2LkgSystemReplay.prototype, "forget");
+    const ready = Promise.withResolvers<void>();
+    const handled = Promise.withResolvers<void>();
+    const f = await fixture(async function* (signal) {
+        await ready.promise;
+        yield deleted;
+        handled.resolve();
+        await aborted(signal);
+    });
+    const id = deleted.data.sessionID;
+    try {
+        await f.start();
+        expect(
+            captureSlot(id, {
+                jsonPrefix: "[]",
+                inputIdSeq: [],
+                inputContentDigests: [],
+                lastInputMessageId: "u",
+                modelKey: "p/m",
+                providerKey: "p",
+                capturedAt: 1,
+            }),
+        ).toBe(true);
+        expect(getInMemorySlot(id)).toBeDefined();
+        ready.resolve();
+        await handled.promise;
+        await until(() => getInMemorySlot(id) === undefined);
+        expect(getInMemorySlot(id)).toBeUndefined();
+        expect(forget).toHaveBeenCalledWith(id);
+    } finally {
+        forget.mockRestore();
+        ready.resolve();
+        dropSlot(id, "test_cleanup");
+        await f.cleanup();
+    }
+});
+
+for (const [when, refused] of [
+    ["before the transform saves the messages", false],
+    ["before the transform saves the messages, in a request that is then refused", true],
+    ["after the request returned", false],
+] as const) {
+    test(`v2 session.deleted ${when} keeps neither saved copy`, async () => {
+        const remove = Promise.withResolvers<void>();
+        const handled = Promise.withResolvers<void>();
+        const f = await fixture(
+            async function* (signal) {
+                await remove.promise;
+                yield { type: "session.deleted", data: { sessionID } };
+                handled.resolve();
+                await aborted(signal);
+            },
+            false,
+            true,
+        );
+        const deleteNow = async () => {
+            remove.resolve();
+            await handled.promise;
+        };
+        const runPost = postprocess.runPostTransformPhase;
+        const post = spyOn(postprocess, "runPostTransformPhase").mockImplementation(
+            async (args) => {
+                if (when.startsWith("before")) await deleteNow();
+                return runPost(args);
+            },
+        );
+        const deliver = spyOn(channel2, "deliverPendingChannel2").mockImplementation(async () => {
+            // The transform saved the messages, also when the deletion came first.
+            expect(getInMemorySlot(sessionID)).toBeDefined();
+            if (refused) throw new Error("injected failure after the save");
+        });
+        const capture = spyOn(V2LkgSystemReplay.prototype, "capture");
+        const forget = spyOn(V2LkgSystemReplay.prototype, "forget");
+        try {
+            if (refused) await expect(f.start()).rejects.toThrow();
+            else await f.start();
+            expect(deliver).toHaveBeenCalledTimes(1);
+            if (when === "after the request returned") {
+                await until(() => snapshotSessionRows(f.db, sessionID).lkg_slots.length === 1);
+                await deleteNow();
+            }
+            // Let the save the transform queued for after the request run.
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            expect(getInMemorySlot(sessionID)).toBeUndefined();
+            expect(snapshotSessionRows(f.db, sessionID).lkg_slots).toEqual([]);
+            for (const replay of [
+                ...capture.mock.contexts,
+                ...forget.mock.contexts,
+            ] as V2LkgSystemReplay[])
+                expect(replay.stats().sessions).toEqual([]);
+            expect(forget).toHaveBeenCalledWith(sessionID);
+        } finally {
+            remove.resolve();
+            forget.mockRestore();
+            capture.mockRestore();
+            deliver.mockRestore();
+            post.mockRestore();
+            dropSlot(sessionID, "test_cleanup");
+            await f.cleanup();
+        }
+    });
+}
+
+test("v2 session.deleted drops the in-memory LKG slot when native fold forget fails", async () => {
+    const lkgForget = spyOn(V2LkgSystemReplay.prototype, "forget");
+    const forget = spyOn(NativeFoldReplay.prototype, "forget").mockRejectedValue(
+        new Error("injected native fold forget failure"),
+    );
+    const ready = Promise.withResolvers<void>();
+    const handled = Promise.withResolvers<void>();
+    const f = await fixture(async function* (signal) {
+        await ready.promise;
+        yield deleted;
+        handled.resolve();
+        await aborted(signal);
+    });
+    const id = deleted.data.sessionID;
+    try {
+        await f.start();
+        expect(
+            captureSlot(id, {
+                jsonPrefix: "[]",
+                inputIdSeq: [],
+                inputContentDigests: [],
+                lastInputMessageId: "u",
+                modelKey: "p/m",
+                providerKey: "p",
+                capturedAt: 1,
+            }),
+        ).toBe(true);
+        ready.resolve();
+        await handled.promise;
+        await until(() => getInMemorySlot(id) === undefined);
+        expect(getInMemorySlot(id)).toBeUndefined();
+        expect(forget).toHaveBeenCalledWith(id);
+        expect(lkgForget).toHaveBeenCalledWith(id);
+    } finally {
+        lkgForget.mockRestore();
+        forget.mockRestore();
+        ready.resolve();
+        dropSlot(id, "test_cleanup");
+        await f.cleanup();
+    }
+});
+
+test("v2 revert keeps the LKG system replay copy for an unchanged request", async () => {
+    const ready = Promise.withResolvers<void>();
+    const handled = Promise.withResolvers<void>();
+    const f = await fixture(
+        async function* (signal) {
+            await ready.promise;
+            yield { type: "session.revert.staged", data: { sessionID } };
+            yield { type: "session.revert.cleared", data: { sessionID } };
+            yield { type: "session.revert.committed", data: { sessionID } };
+            handled.resolve();
+            await aborted(signal);
+        },
+        false,
+        true,
+    );
+    const capture = spyOn(V2LkgSystemReplay.prototype, "capture");
+    try {
+        await f.start();
+        expect(capture).toHaveBeenCalledTimes(1);
+        const replay = capture.mock.contexts[0] as V2LkgSystemReplay;
+        const [id, , input, served] = capture.mock.calls[0];
+        expect(id).toBe(sessionID);
+        ready.resolve();
+        await handled.promise;
+        const slot = getInMemorySlot(sessionID);
+        const target: typeof served = [];
+        expect(replay.restore(id, slot, input, target)).toBeDefined();
+        expect(target).toEqual(served);
+        const changed = { ...input, system: [{ type: "text", text: "changed" }] };
+        expect(replay.restore(id, slot, changed, [])).toBeUndefined();
+    } finally {
+        capture.mockRestore();
+        ready.resolve();
+        dropSlot(sessionID, "test_cleanup");
+        await f.cleanup();
+    }
+});
+
 test("v2 session.deleted forgets the settled fork check of an ordinary session", async () => {
     const ready = Promise.withResolvers<void>();
     const handled = Promise.withResolvers<void>();
@@ -544,6 +735,36 @@ test("v2 dispose cancels reconnect backoff before a replacement subscribes", asy
     } finally {
         await f.cleanup();
         backoff.restore();
+    }
+});
+
+test("v2 dispose unregisters the LKG slot drop listener", async () => {
+    const f = await fixture(
+        async function* (signal) {
+            yield succeeded;
+            await aborted(signal);
+        },
+        false,
+        true,
+    );
+    const capture = spyOn(V2LkgSystemReplay.prototype, "capture");
+    const forget = spyOn(V2LkgSystemReplay.prototype, "forget");
+    try {
+        await f.start();
+        expect(capture).toHaveBeenCalledTimes(1);
+        const replay = capture.mock.contexts[0];
+        forget.mockClear();
+        dropSlot(sessionID, "test_before_dispose");
+        expect(forget.mock.contexts).toContain(replay);
+        await f.dispose();
+        forget.mockClear();
+        dropSlot(sessionID, "test_after_dispose");
+        expect(forget.mock.contexts).not.toContain(replay);
+    } finally {
+        forget.mockRestore();
+        capture.mockRestore();
+        dropSlot(sessionID, "test_cleanup");
+        await f.cleanup();
     }
 });
 

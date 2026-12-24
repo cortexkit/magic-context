@@ -392,6 +392,7 @@ export interface DebugSessionHolderCount {
     wireContentSnapshots: number;
     wireEstimatedBytes: number;
     generateReplayBytes: number;
+    lkgSystemReplayBytes: number;
 }
 
 export interface DebugMemoryHolders {
@@ -417,6 +418,12 @@ export interface DebugMemoryHolders {
      * questions replay. Zero on other hosts. */
     generateReplay: {
         sessionCount: number;
+        estimatedBytes: number;
+    };
+    /** OpenCode 2 only: kept LKG system replays, shared by content digest. */
+    lkgSystemReplay: {
+        sessionCount: number;
+        servedEntries: number;
         estimatedBytes: number;
     };
     messageIndexQueue: {

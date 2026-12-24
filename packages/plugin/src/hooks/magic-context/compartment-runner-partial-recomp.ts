@@ -20,7 +20,7 @@ import {
     getPendingCompactionMarkerState,
     updateSessionMeta,
 } from "../../features/magic-context/storage-meta";
-import { normalizeSDKResponse } from "../../shared";
+import { unwrapSdkAnswer } from "../../shared";
 import { getErrorMessage } from "../../shared/error-message";
 import { harnessOwnsOpenCodeStore } from "../../shared/harness";
 import { log } from "../../shared/logger";
@@ -227,10 +227,9 @@ async function runPartialRecomp(
         const parentSessionResponse = await client?.session
             .get({ path: { id: sessionId } })
             .catch(() => null);
-        const parentSession = normalizeSDKResponse(
+        const parentSession = unwrapSdkAnswer(
             parentSessionResponse,
             null as { directory?: string } | null,
-            { preferResponseOnMissingData: true },
         );
         const sessionDirectory = parentSession?.directory ?? directory;
 

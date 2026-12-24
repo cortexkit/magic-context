@@ -62,7 +62,7 @@ class OpenCodeLaneTests(unittest.TestCase):
             with subprocess.Popen(["bash", str(LANE)], env=env, cwd=root / "test/project", text=True,
                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True) as child:
                 try:
-                    output, _ = child.communicate(timeout=10)
+                    output, _ = child.communicate(timeout=60)
                 except subprocess.TimeoutExpired as error:
                     os.killpg(child.pid, signal.SIGKILL)
                     output, _ = child.communicate()

@@ -20,7 +20,7 @@ import {
 import { dirname, join } from "node:path";
 import { parse, stringify } from "comment-json";
 import { log } from "./logger";
-import { getOpenCodeConfigPaths } from "./opencode-config-dir";
+import { getOpenCodeConfigDir } from "./opencode-config-dir";
 
 const PLUGIN_NAME = "@cortexkit/opencode-magic-context";
 const PLUGIN_ENTRY = `${PLUGIN_NAME}@latest`;
@@ -63,7 +63,7 @@ function writeTuiConfigAtomic(configPath: string, config: Record<string, unknown
 }
 
 function resolveTuiConfigPath(configDirOverride?: string): string {
-    const configDir = configDirOverride ?? getOpenCodeConfigPaths({ binary: "opencode" }).configDir;
+    const configDir = configDirOverride ?? getOpenCodeConfigDir();
     const jsoncPath = join(configDir, "tui.jsonc");
     const jsonPath = join(configDir, "tui.json");
 

@@ -1,8 +1,9 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { queuePendingOp } from "../../features/magic-context/storage-ops";
 import { resetServedHeadsForTest } from "../../hooks/magic-context/host-checkpoint-ride";
 import { CHECKPOINT_NOTE } from "../fold/summary";
 import { oc2ContextFixture } from "./__tests__/oc2-context.fixture";
+import { V2LkgSystemReplay } from "./lkg-system";
 
 // A manual host compaction (the user's /compact) on a session with published
 // history makes the compaction hook stage and commit a new history head: the
@@ -118,6 +119,22 @@ test("the pass after a manual host fold that rebuilt the served head applies the
             true,
         );
     } finally {
+        await f.cleanup();
+    }
+}, 60000);
+
+test("a manual host fold forgets the LKG system replay", async () => {
+    const forget = spyOn(V2LkgSystemReplay.prototype, "forget");
+    const f = await oc2ContextFixture(44886, options);
+    try {
+        f.compartment(10);
+        await f.pass();
+        forget.mockClear();
+        await f.nativeFold(3, 0, "", "manual");
+        await f.pass();
+        expect(forget.mock.calls.some(([id]) => id === f.session)).toBe(true);
+    } finally {
+        forget.mockRestore();
         await f.cleanup();
     }
 }, 60000);

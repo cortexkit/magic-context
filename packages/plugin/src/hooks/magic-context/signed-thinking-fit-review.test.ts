@@ -16,6 +16,7 @@ import {
     clearCtxReduceAvailability,
     resolveCtxReduceAvailabilityFromMessages,
 } from "./ctx-reduce-availability";
+import * as checkpointRide from "./host-checkpoint-ride";
 import * as hostServedRows from "./host-served-rows";
 import * as injection from "./inject-compartments";
 import { resetLkgSlotsForTest } from "./lkg-slot";
@@ -32,7 +33,7 @@ import { createTransform } from "./transform";
 // every refusal must be identical, including on passes that ran the retry.
 
 const MODEL = { providerID: "anthropic", modelID: "claude-opus-5-5" };
-const realClone = hostServedRows.cloneKeepingCoveredInstructionMarks;
+const realClone = hostServedRows.cloneWithHiddenInfo;
 
 function rng(seed: number) {
     let state = (seed * 2654435761) >>> 0 || 1;
@@ -46,7 +47,7 @@ function rng(seed: number) {
     };
 }
 
-type PassRecord = { served: string; snapshots: number; retried: boolean };
+type PassRecord = { served: string; snapshots: number; retried: boolean; phases: string[] };
 
 async function runScript(
     mode: "shipped" | "copy-at-pass-start",
@@ -92,11 +93,25 @@ async function runScript(
 
     // The copy the "copy-at-pass-start" run hands the retry.
     let passStartCopy: MessageLike[] | null = null;
-    const clones = spyOn(hostServedRows, "cloneKeepingCoveredInstructionMarks");
+    const clones = spyOn(hostServedRows, "cloneWithHiddenInfo");
     if (mode === "copy-at-pass-start")
         clones.mockImplementation(((messages: MessageLike[]) =>
             passStartCopy ? realClone(passStartCopy) : realClone(messages)) as never);
     let snapshotsThisPass = 0;
+    let phases: string[] = [];
+    const { beginHostCheckpointPass: begin, revertHostCheckpointPass: revert } = checkpointRide;
+    const begins = spyOn(checkpointRide, "beginHostCheckpointPass").mockImplementation(
+        (...args) => {
+            phases.push("begin");
+            begin(...args);
+        },
+    );
+    const reverts = spyOn(checkpointRide, "revertHostCheckpointPass").mockImplementation(
+        (...args) => {
+            phases.push("revert");
+            revert(...args);
+        },
+    );
     observeSignedThinkingFitSnapshotForTests(() => {
         snapshotsThisPass++;
     });
@@ -193,6 +208,7 @@ async function runScript(
             }
             passStartCopy = realClone(messages);
             snapshotsThisPass = 0;
+            phases = [];
             const output = { messages: messages as unknown[] };
             let served: string;
             try {
@@ -206,11 +222,14 @@ async function runScript(
                 snapshots: snapshotsThisPass,
                 // A retry reruns the transform, which decides the hold a second time.
                 retried: snapshotsThisPass > 1,
+                phases,
             });
         }
         cloneCalls = clones.mock.calls.length;
     } finally {
         observeSignedThinkingFitSnapshotForTests(undefined);
+        begins.mockRestore();
+        reverts.mockRestore();
         clones.mockRestore();
         clock.mockRestore();
         injection.clearInjectionCache(sessionId);
@@ -247,6 +266,9 @@ it("serves the same bytes and refusals as a copy taken when the pass starts, inc
         true,
     );
     expect(shipped.some((record) => record.served.includes("<!-- +"))).toBe(true);
+    // The attempt that isn't sent takes back what it recorded as served.
+    for (const { phases } of shipped.filter((record) => record.retried))
+        expect(phases.slice(0, 3)).toEqual(["begin", "revert", "begin"]);
     expect(passStart.map((record) => record.retried)).toEqual(
         shipped.map((record) => record.retried),
     );

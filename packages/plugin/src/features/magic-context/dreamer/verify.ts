@@ -10,8 +10,8 @@ import type {
 import type { PluginContext } from "../../../plugin/types";
 import * as shared from "../../../shared";
 import {
-    extractLatestAssistantText,
     hasLengthCappedOutput,
+    newestAssistantText,
 } from "../../../shared/assistant-message-extractor";
 import { teardownChildSession } from "../../../shared/child-session-teardown";
 import { describeError } from "../../../shared/error-message";
@@ -117,7 +117,7 @@ function verifyAssistantText(messages: unknown[]): string | null {
         )
         .map(
             (m) =>
-                extractLatestAssistantText([m]) ||
+                newestAssistantText([m]) ||
                 (isRecord(m) && Array.isArray(m.content)
                     ? m.content
                           .filter(isRecord)
@@ -574,13 +574,7 @@ async function verifyOneBatch(
             }),
             batchSignal,
         );
-        const created = shared.normalizeSDKResponse(
-            createResponse,
-            null as { id?: string } | null,
-            {
-                preferResponseOnMissingData: true,
-            },
-        );
+        const created = shared.unwrapSdkAnswer(createResponse, null as { id?: string } | null);
         agentSessionId = typeof created?.id === "string" ? created.id : null;
         if (!agentSessionId) throw new Error("Could not create verify session.");
         onBudgetUpdate({ spent: 0, finalizeFired: false, sessionId: agentSessionId });
@@ -614,9 +608,7 @@ async function verifyOneBatch(
                         path: { id: agentSessionId as string },
                         query: { directory: args.sessionDirectory, limit: 100 },
                     });
-                    return shared.normalizeSDKResponse(messagesResponse, [] as unknown[], {
-                        preferResponseOnMissingData: true,
-                    });
+                    return shared.unwrapSdkAnswer(messagesResponse, [] as unknown[]);
                 },
                 validateOutput: (messages) => {
                     if (hasLengthCappedOutput(messages)) {

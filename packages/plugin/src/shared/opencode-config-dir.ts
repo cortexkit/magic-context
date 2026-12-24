@@ -1,14 +1,6 @@
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 
-import type { OpenCodeConfigDirOptions, OpenCodeConfigPaths } from "./opencode-config-dir-types";
-
-export type {
-    OpenCodeBinaryType,
-    OpenCodeConfigDirOptions,
-    OpenCodeConfigPaths,
-} from "./opencode-config-dir-types";
-
 /**
  * The user's home directory, preferring `$HOME` over the cached value.
  *
@@ -23,8 +15,9 @@ function resolveHomeDir(): string {
 
 /**
  * OpenCode's GLOBAL config directory: `$XDG_CONFIG_HOME/opencode`, falling
- * back to `~/.config/opencode` (on every platform, Windows included — OpenCode
- * does not use %APPDATA%).
+ * back to `~/.config/opencode`. Both hold on every platform, Windows included:
+ * OpenCode takes the folder from the `xdg-basedir` package, which reads the
+ * variable everywhere and never uses %APPDATA%.
  *
  * This helper names the loader's XDG layer, not every OpenCode surface called
  * "config". In 1.18.30, `Global.Path.config` is the pure-XDG path
@@ -41,20 +34,17 @@ function resolveHomeDir(): string {
  * service's value even though the loader still merges the XDG layer.
  */
 export function getOpenCodeGlobalConfigDir(): string {
-    if (process.platform === "win32") {
-        return join(resolveHomeDir(), ".config", "opencode");
-    }
-
     return join(process.env.XDG_CONFIG_HOME || join(resolveHomeDir(), ".config"), "opencode");
 }
 
-function getEnvConfigDir(): string | undefined {
+/** The folder in `OPENCODE_CONFIG_DIR`, or undefined when it is unset or blank. */
+export function getOpenCodeEnvConfigDir(): string | undefined {
     const envConfigDir = process.env.OPENCODE_CONFIG_DIR?.trim();
     return envConfigDir ? resolve(envConfigDir) : undefined;
 }
 
 function getCliConfigDir(): string {
-    return getEnvConfigDir() ?? getOpenCodeGlobalConfigDir();
+    return getOpenCodeEnvConfigDir() ?? getOpenCodeGlobalConfigDir();
 }
 
 /**
@@ -67,18 +57,19 @@ function getCliConfigDir(): string {
  * a value the user set in the global directory is still live when
  * `OPENCODE_CONFIG_DIR` points somewhere that does not override it.
  */
-export function getOpenCodeConfigDir(_options: OpenCodeConfigDirOptions): string {
+export function getOpenCodeConfigDir(): string {
     return getCliConfigDir();
 }
 
-export function getOpenCodeConfigPaths(options: OpenCodeConfigDirOptions): OpenCodeConfigPaths {
-    const configDir = getOpenCodeConfigDir(options);
+/**
+ * OpenCode's two possible settings files in the directory we write to, whether
+ * or not they exist. The caller chooses between them.
+ */
+export function getOpenCodeConfigFiles(): { json: string; jsonc: string } {
+    const directory = getOpenCodeConfigDir();
     return {
-        configDir,
-        configJson: join(configDir, "opencode.json"),
-        configJsonc: join(configDir, "opencode.jsonc"),
-        packageJson: join(configDir, "package.json"),
-        omoConfig: join(configDir, "magic-context.jsonc"),
+        json: join(directory, "opencode.json"),
+        jsonc: join(directory, "opencode.jsonc"),
     };
 }
 
@@ -105,7 +96,7 @@ export function getOpenCodeConfigPaths(options: OpenCodeConfigDirOptions): OpenC
  */
 export function getOpenCodeConfigDirs(): string[] {
     const dirs = [getOpenCodeGlobalConfigDir(), join(resolveHomeDir(), ".opencode")];
-    const envDir = getEnvConfigDir();
+    const envDir = getOpenCodeEnvConfigDir();
     if (envDir) dirs.push(envDir);
     return [...new Set(dirs)];
 }

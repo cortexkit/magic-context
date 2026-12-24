@@ -2,9 +2,6 @@ export function createEventHandler(args: {
     magicContext: {
         event?: (input: { event: import("@opencode-ai/sdk").Event }) => Promise<void>;
     } | null;
-    autoUpdateChecker?:
-        | ((input: { event: import("@opencode-ai/sdk").Event }) => Promise<void>)
-        | null;
     /**
      * Orderly cleanup for THIS plugin instance when OpenCode disposes it. Fires
      * on the SDK `server.instance.disposed` event; the callback receives the
@@ -17,7 +14,6 @@ export function createEventHandler(args: {
     onInstanceDisposed?: (directory: string) => void | Promise<void>;
 }): (input: { event: import("@opencode-ai/sdk").Event }) => Promise<void> {
     return async (input): Promise<void> => {
-        await args.autoUpdateChecker?.(input);
         await args.magicContext?.event?.(input);
         if (args.onInstanceDisposed && input.event?.type === "server.instance.disposed") {
             const directory = (input.event as { properties?: { directory?: string } }).properties

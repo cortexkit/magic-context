@@ -106,6 +106,21 @@ const cases: {
 	},
 ];
 
+test("a request from /btw is protected as the user turn the host makes of it", () => {
+	const texts = piOmpSessionTexts({
+		role: "custom",
+		customType: "btw-inject",
+		attribution: "user",
+		content: [{ type: "text", text: "also check the docs" }, image],
+	});
+	// The host sends one text with its interjection notice and keeps the image in
+	// the same row, so there is no caption of its own to protect.
+	expect(texts).toContain(
+		"<system-notice>\nUser interjection during work: priority; supersedes conflicting prior instructions. Re-read; ensure current work reflects user intent.\n</system-notice>\nalso check the docs\n",
+	);
+	expect(texts.join("\n")).not.toContain("Images attached to");
+});
+
 test("a persisted custom image entry protects its generated caption without an image placeholder", () => {
 	const source = {
 		getEntries: () => [

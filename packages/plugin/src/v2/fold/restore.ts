@@ -280,14 +280,75 @@ function attachmentParts(files: Attachment[], row: StoreRow, media: RestoreMedia
     });
 }
 
+// The next two functions follow `ranTool` and `assistant` in OpenCode's
+// packages/core/src/session/runner/to-llm-message.ts, unchanged there from 2.3.0
+// to 2.6.7, and keep its names so the two are easy to compare.
+
+// Sessions migrated from V1 never recorded `time.ran`, so a completed call also counts as run.
+const ranTool = (item: Part) =>
+    item.type === "tool" &&
+    ((item.time as Part | undefined)?.ran !== undefined ||
+        (item.state as Part).status === "completed");
+
+/**
+ * Whether the row is an answer that was cut off. The provider can end a stream early
+ * (the row gets an `error`), or Esc or a crash can (the error is `aborted`, or the row
+ * has no `finish`).
+ */
+export function isCutOffAnswer(row: Pick<StoreRow, "type" | "data">): boolean {
+    return (
+        row.type === "assistant" && (row.data.error !== undefined || row.data.finish === undefined)
+    );
+}
+
+/** The items of a cut-off answer the host still sends. */
+function cutOffItems(data: StoreRow<"assistant">["data"]): Set<Part> {
+    const message = data.content ?? [];
+    const error = data.error as { type?: string } | undefined;
+    // The host retries a failed stream from what had already happened: the local calls
+    // that ran and everything before them.
+    const kept =
+        error === undefined || error.type === "aborted"
+            ? message
+            : message.slice(
+                  0,
+                  message
+                      .map(
+                          (item) => item.type === "tool" && item.executed !== true && ranTool(item),
+                      )
+                      .lastIndexOf(true) + 1,
+              );
+    // Calls cut off before they ran are left out; input errors stay so the model can
+    // issue the call again.
+    const items = kept.filter((item) => {
+        if (item.type !== "tool" || ranTool(item)) return true;
+        const state = item.state as { status?: string; error?: { type?: string } };
+        return state.status === "error" && state.error?.type?.startsWith("tool.input") === true;
+    });
+    const isOutput = (item: Part) =>
+        item.type === "tool" || (item.type === "text" && String(item.text).trim() !== "");
+    return new Set(
+        items.filter((item, index) =>
+            // Reasoning is sent only once the model moved on to output.
+            item.type === "reasoning" ? items.slice(index + 1).some(isOutput) : isOutput(item),
+        ),
+    );
+}
+
 /** Render retained store rows using GA's to-llm-message representation, not the lossy
  * historian projection. Tool results stay paired, and attachments retain their payloads.
  * The store remains read-only; the host's bounded recent-context is not a preservation source.
+ *
+ * `cutOff` decides what becomes of an answer that was cut off. `host` renders what the host
+ * itself sends, from 2.3.0 on. `whole` keeps every part, as hosts before 2.3.0 and earlier
+ * releases of this plugin do, and notes on the message which parts the host would leave out
+ * (see cut-off-rows.ts for which rows get which).
  */
 export function restoreRow(
     row: StoreRow,
     model: { providerID: string; id: string },
     media: RestoreMedia = HOST_RESTORE_MEDIA,
+    cutOff: "host" | "whole" = "host",
 ): V2Message[] {
     const data = row.data;
     const make = (role: string, content: Part[], metadata: unknown = data.metadata): V2Message => ({
@@ -355,18 +416,28 @@ export function restoreRow(
     const previousModel = data.model as { providerID: string; id: string };
     const sameProvider = previousModel?.providerID === model.providerID;
     const sameModel = sameProvider && previousModel?.id === model.id;
-    const reuse = sameModel && data.error === undefined;
+    const sent = isCutOffAnswer(row) ? cutOffItems(data) : undefined;
+    const cut = sent !== undefined && cutOff === "host";
+    // The last block of a cut-off answer may end in the middle, so its provider state is
+    // not replayed.
+    const tail = cut ? data.content?.at(-1) : undefined;
+    const reuse = sameModel && (cut || data.error === undefined);
     const metadata = (state: unknown) =>
         state === undefined ? undefined : { [model.providerID]: state };
-    const reasoningInterrupted = data.content?.some(
-        (part) =>
-            part.type === "reasoning" &&
-            part.time !== undefined &&
-            (part.time as Part).completed === undefined,
-    );
+    const reasoningInterrupted =
+        !cut &&
+        data.content?.some(
+            (part) =>
+                part.type === "reasoning" &&
+                part.time !== undefined &&
+                (part.time as Part).completed === undefined,
+        );
     const content: Part[] = [];
     const results: V2Message[] = [];
+    const spans: Array<{ part: Part; start: number }> = [];
     for (const part of data.content ?? []) {
+        spans.push({ part, start: content.length });
+        if (cut && !sent.has(part)) continue;
         // Raw SQL rows bypass the host's legacy decoder. Current names win even
         // when explicitly undefined; legacy tool results then shallow-merge over
         // call data, just as OpenCode's SessionLegacy decoder does.
@@ -389,14 +460,17 @@ export function restoreRow(
                 content.push({
                     type: "text",
                     text: part.text,
-                    providerMetadata: reuse ? metadata(native) : undefined,
+                    providerMetadata: reuse && part !== tail ? metadata(native) : undefined,
                 });
             continue;
         }
         if (part.type === "reasoning") {
             if (part.text !== "" || (reuse && !reasoningInterrupted && native !== undefined))
                 content.push({
-                    type: data.error === undefined && !reasoningInterrupted ? "reasoning" : "text",
+                    type:
+                        cut || (data.error === undefined && !reasoningInterrupted)
+                            ? "reasoning"
+                            : "text",
                     text: part.text,
                     providerMetadata: reuse && !reasoningInterrupted ? metadata(native) : undefined,
                 });
@@ -446,5 +520,13 @@ export function restoreRow(
         if (part.executed === true) content.push(result);
         else results.push({ role: "tool", content: [result] });
     }
-    return [...(content.length ? [make("assistant", content)] : []), ...results];
+    if (content.length === 0) return results;
+    const message = make("assistant", content);
+    if (sent && !cut) {
+        const parts = spans.flatMap(({ part, start }, index) =>
+            sent.has(part) ? [] : content.map((_, at) => at).slice(start, spans[index + 1]?.start),
+        );
+        if (parts.length > 0) message.cutOff = { seq: row.seq, parts };
+    }
+    return [message, ...results];
 }

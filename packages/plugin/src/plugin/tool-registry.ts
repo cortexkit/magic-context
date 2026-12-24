@@ -32,8 +32,8 @@ import { createCtxReduceTools } from "../tools/ctx-reduce";
 import { createCtxSearchTools } from "../tools/ctx-search";
 import { CTX_NOTE_LIGHT_DESCRIPTION } from "../tools/light-descriptions";
 import { parameterDescriptionsFor } from "../tools/parameter-descriptions";
+import { attachArgumentJsonSchemas } from "./argument-json-schemas";
 import { ensureProjectRegisteredFromOpenCodeDirectory } from "./embedding-bootstrap";
-import { normalizeToolArgSchemas } from "./normalize-tool-arg-schemas";
 import type { RustToolBackends } from "./rust-tool-backends";
 import { guardSubagentTools } from "./subagent-tool-policy";
 import type { PluginContext } from "./types";
@@ -260,7 +260,7 @@ export function createToolRegistry(args: {
     // Patch arg schemas so property-level .describe() text survives JSON Schema serialization.
     // Without this, the LLM sees bare types with no description for each parameter.
     for (const toolDefinition of Object.values(surfacedTools)) {
-        normalizeToolArgSchemas(toolDefinition);
+        attachArgumentJsonSchemas(toolDefinition);
     }
 
     return guardSubagentTools(

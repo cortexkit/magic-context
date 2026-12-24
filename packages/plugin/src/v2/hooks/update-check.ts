@@ -1,10 +1,10 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { getLatestVersion } from "../../hooks/auto-update-checker/checker";
-import { compareSemverCore } from "../../hooks/auto-update-checker/semver";
 import { log } from "../../shared/logger";
 import { pushNotification } from "../../shared/rpc-notifications";
+import { compareReleaseNumbers } from "../../shared/semver";
+import { fetchPublishedVersion } from "../../update-check/published-version";
 import { startEventSubscriptionWorker } from "./event-subscription-worker";
 import type { V2Context } from "./types";
 
@@ -57,7 +57,7 @@ export function startUpdateChecks(
         // A source checkout is a local development installation, not a registry install.
         return packageInfo().development
             ? Promise.resolve(null)
-            : getLatestVersion("latest", { signal });
+            : fetchPublishedVersion("latest", { signal });
     },
 ) {
     let lastCheckAt: unknown;
@@ -88,7 +88,7 @@ export function startUpdateChecks(
             lastCheckAt = now;
             const latest = await check(signal);
             const current = packageInfo().version;
-            const comparison = latest ? compareSemverCore(latest, current) : null;
+            const comparison = latest ? compareReleaseNumbers(latest, current) : null;
             if (latest && !signal.aborted && comparison !== null && comparison > 0) {
                 pushNotification("toast", {
                     message: formatUpdateAvailableMessage(latest, current),

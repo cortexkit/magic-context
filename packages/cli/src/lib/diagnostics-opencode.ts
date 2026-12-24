@@ -30,7 +30,12 @@ import {
     scanHistorianDumpFiles,
     scanHistorianSessionDumpDirs,
 } from "./historian-dump-dirs";
-import { inspectMagicContextLogs, type LogFileInspection, type LogPathOptions } from "./log-lines";
+import {
+    inspectMagicContextLogs,
+    type LogFileInspection,
+    type LogPathOptions,
+    newestLog,
+} from "./log-lines";
 import {
     configsByPrecedence,
     openCodeConfigFilePaths,
@@ -58,7 +63,7 @@ import { type OpenCodePluginConfigs, readPluginEntries } from "./opencode-plugin
 import {
     type ConfigPaths,
     detectConfigPaths,
-    getMagicContextHistorianDir,
+    getMagicContextHistorianDirs,
     getProjectHistorianDumpDir,
 } from "./paths";
 import { sanitizeConfigValue, sanitizeDiagnosticText, sanitizePathString } from "./redaction";
@@ -550,8 +555,8 @@ const DUMPS_PER_BUCKET_LIMIT = 5;
 export function collectHistorianDumps(
     recentSessions: RecentSessionSummary[],
     historianRoots: string | readonly string[] = [
-        getMagicContextHistorianDir("opencode2"),
-        getMagicContextHistorianDir("opencode"),
+        ...getMagicContextHistorianDirs("opencode2"),
+        ...getMagicContextHistorianDirs("opencode"),
     ],
 ): DiagnosticReport["historianDumps"] {
     const roots = [
@@ -873,14 +878,7 @@ export function collectOpenCodeIssueLogs(options: LogPathOptions = {}): {
     const logFiles = openCodeIssueLogHarnesses()
         .flatMap((harness) => inspectMagicContextLogs(harness, options))
         .filter((file, index, all) => all.findIndex((other) => other.path === file.path) === index);
-    const newest = logFiles
-        .filter((file) => file.exists)
-        .reduce<LogFileInspection | undefined>(
-            (best, file) => (!best || (file.mtimeMs ?? 0) > (best.mtimeMs ?? 0) ? file : best),
-            undefined,
-        );
-    // getMagicContextLogPaths always returns at least the temp path, so the list is never empty.
-    return { logFiles, primaryLog: newest ?? (logFiles[0] as LogFileInspection) };
+    return { logFiles, primaryLog: newestLog(logFiles) };
 }
 
 /**

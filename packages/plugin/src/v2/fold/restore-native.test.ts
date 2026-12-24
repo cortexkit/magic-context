@@ -21,8 +21,8 @@ const tool = (extra: Record<string, unknown> = {}) => ({
     },
     ...extra,
 });
-const parts = (source: StoreRow, target = model) =>
-    restoreRow(source, target).flatMap((m) => m.content);
+const parts = (source: StoreRow, target = model, cutOff?: "host" | "whole") =>
+    restoreRow(source, target, undefined, cutOff).flatMap((m) => m.content);
 
 test("raw replay marks stored synthetic rows without marking ordinary user or skill rows", () => {
     const stored = { id: "u", session_id: "s", seq: 1, data: { text: "input" } };
@@ -87,6 +87,8 @@ test("raw replay normalizes native and legacy fields with upstream precedence", 
     expect(source.data.content?.[4]?.state).toEqual(tool().state);
 });
 
+// These answers were cut off (an error, or no finish), and hosts before 2.3.0 send
+// such an answer whole. cut-off-rows.test.ts covers what later hosts send.
 test("replay eligibility matches provider model error and hosted-result rules", () => {
     const native = { signature: "proof" };
     for (const target of [
@@ -114,6 +116,7 @@ test("replay eligibility matches provider model error and hosted-result rules", 
                     error,
                 ),
                 target,
+                "whole",
             );
             expect(result[0]?.providerMetadata).toEqual(reuse ? metadata : undefined);
             expect(result[1]?.providerMetadata).toEqual(reuse ? metadata : undefined);
@@ -130,12 +133,16 @@ test("replay eligibility matches provider model error and hosted-result rules", 
             { type: "reasoning", text: "partial", native, time: { created: 1 } },
             { type: "reasoning", text: "", native, time: { completed: 2 } },
         ]),
+        model,
+        "whole",
     );
     expect(interrupted).toEqual([{ type: "text", text: "partial", providerMetadata: undefined }]);
     const streaming = parts(
         row([tool({ executed: true, native, state: { status: "streaming", input: "{}" } })], {
             message: "error",
         }),
+        model,
+        "whole",
     );
     expect(streaming[0]?.providerMetadata).toBeUndefined();
 });

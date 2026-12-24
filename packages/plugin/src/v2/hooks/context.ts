@@ -63,7 +63,11 @@ import {
     loadPersistedUsage,
     recordOverflowDetected,
 } from "../../features/magic-context/storage-meta-persisted";
-import { clearSession, readSessionMeta } from "../../features/magic-context/storage-meta-session";
+import {
+    clearSession,
+    readSessionMeta,
+    withdrawSessionCleanup,
+} from "../../features/magic-context/storage-meta-session";
 import { clearCachedM0 } from "../../features/magic-context/storage-meta-shared";
 import { rebaseSessionCoordinatesAsync } from "../../features/magic-context/store-generation-rebase";
 import { createTagger } from "../../features/magic-context/tagger";
@@ -132,7 +136,7 @@ import {
     noteLkgProviderResponse,
 } from "../../hooks/magic-context/lkg-measured-request";
 import { lkgReplayLimit, measureLkgReplay } from "../../hooks/magic-context/lkg-replay-fit";
-import { dropSlot, getSlot } from "../../hooks/magic-context/lkg-slot";
+import { dropSlot, getSlot, onSlotDrop } from "../../hooks/magic-context/lkg-slot";
 import { createModuleToolBackends } from "../../hooks/magic-context/module-tool-backends";
 import { resolveOpenCodeProtectedTailBoundary } from "../../hooks/magic-context/protected-tail-boundary";
 import {
@@ -225,6 +229,16 @@ import { CTX_NOTE_DESCRIPTION, withoutSmartNoteText } from "../../tools/ctx-note
 import { CTX_NOTE_LIGHT_DESCRIPTION } from "../../tools/light-descriptions";
 import { applyJsonSchemaParameterDescriptions } from "../../tools/parameter-descriptions";
 import { createV2RustCompactionMarkerStrategy, trimToRecordedBoundary } from "../fold/boundary";
+import {
+    cutOffRenderer,
+    cutOffSpans,
+    forgetCoveredCutOffRows,
+    hostLeavesOutCutOffParts,
+    joinReclaims,
+    reclaimCutOffRows,
+    recordCutOffCheckpoint,
+    takeCutOffNotes,
+} from "../fold/cut-off-rows";
 import { rememberHostMedia } from "../fold/host-media";
 import { HostFoldIdle, publishedHistoryCanRide } from "../fold/idle";
 import {
@@ -1242,6 +1256,7 @@ const contextDisposalOrder = [
     "transform",
     "tools",
     "deletedSessions",
+    "slotDrop",
     "dream",
     "maintenance",
     "embeddings",
@@ -1409,6 +1424,7 @@ export async function registerContext(context: V2Context) {
 export const USAGE_EVENT_TYPES: readonly string[] = [
     "provider.updated",
     "model.updated",
+    "session.created",
     "session.execution.started",
     "session.execution.succeeded",
     "session.execution.failed",
@@ -1434,6 +1450,7 @@ async function setupContext(
 ) {
     const directory = context.location.directory;
     const applyImageBudget = hasPostHookImageBudget(context.app?.version);
+    const hostLeavesOut = hostLeavesOutCutOffParts(context.app?.version);
     const imageBudgetModels = new Map<string, ImageBudgetCatalogRow>();
     const checkedFitModels = new BoundedSessionMap<true>(1000);
     const loggedUnknownImageCapabilities = new BoundedSessionMap<true>(1000);
@@ -2253,6 +2270,8 @@ async function setupContext(
           })
         : undefined;
     const lkgSystems = new V2LkgSystemReplay();
+    const unregisterSlotDrop = onSlotDrop((sessionID) => lkgSystems.forget(sessionID));
+    cleanup.slotDrop = () => unregisterSlotDrop();
     let transform: ReturnType<typeof createTransform> | undefined;
     cleanup.lastGood = () => transform?.disposeLastGood();
     cleanup.transform = () => transform?.disposeRust();
@@ -2261,6 +2280,12 @@ async function setupContext(
     const tagger = createTagger();
     const deletedSessions = new DeletedSessionTombstones();
     cleanup.deletedSessions = () => deletedSessions.clear();
+    const clearDeletedRows = (sessionID: string) => {
+        if (!db) return;
+        // Recorded first: maintenance retries a clear that fails.
+        markSessionCleanupPending(db, sessionID);
+        clearSession(db, sessionID, false, true);
+    };
     // Sessions whose fork inheritance has been settled in this process (seeded,
     // declined, or not a fork), so the store is asked once per session.
     const forkSeedSettled = new Set<string>();
@@ -2736,6 +2761,21 @@ async function setupContext(
                         }
                         if (!event.data?.sessionID) continue;
                         const sessionID = event.data.sessionID;
+                        if (event.type === "session.created") {
+                            // An import, or a create call with a known id, brings a
+                            // deleted chat back. It is an ordinary chat again.
+                            deletedSessions.delete(sessionID);
+                            try {
+                                if (db) withdrawSessionCleanup(db, sessionID);
+                            } catch (error) {
+                                sessionLog(
+                                    sessionID,
+                                    "v2 withdrawing the clean-up of a chat that came back failed:",
+                                    error,
+                                );
+                            }
+                            continue;
+                        }
                         observeSyntheticAdmissionEvent(context, event);
                         const reverted =
                             event.type === "session.revert.staged" ||
@@ -2898,10 +2938,7 @@ async function setupContext(
                             const failures: unknown[] = [];
                             try {
                                 transform?.clearSessionLogState(sessionID);
-                                if (db) {
-                                    markSessionCleanupPending(db, sessionID);
-                                    clearSession(db, sessionID, false, true);
-                                }
+                                clearDeletedRows(sessionID);
                             } catch (error) {
                                 failures.push(error);
                             }
@@ -2926,13 +2963,14 @@ async function setupContext(
                                 );
                                 lastHeuristicsTurnId.delete(sessionID);
                                 restoredRows.forget(sessionID);
-                                if (nativeFoldReplay) await nativeFoldReplay.forget(sessionID);
-                                else await forgetNativeFoldProvenance(context.storage, sessionID);
-                                if (usageController.signal.aborted) break;
                                 generateReplay.forget(sessionID);
+                                dropSlot(sessionID, "session_deleted");
                                 systemPromptRefreshSessions.delete(sessionID);
                                 systemPrompt?.clearSession(sessionID);
                                 tagger.cleanup(sessionID);
+                                if (nativeFoldReplay) await nativeFoldReplay.forget(sessionID);
+                                else await forgetNativeFoldProvenance(context.storage, sessionID);
+                                if (usageController.signal.aborted) break;
                             } catch (error) {
                                 failures.push(error);
                             }
@@ -3079,6 +3117,56 @@ async function setupContext(
         const state = readSessionMeta(store, draft.sessionID);
         return materializeM0(m0RenderOptions(draft, store, state), { persist: false }).m0Text;
     };
+    /**
+     * Note, before the host's checkpoint hides them, how the host has rendered
+     * answers the provider cut off. Without the note those rows count as put
+     * back by an earlier release and stay whole until the next prefix rebuild,
+     * so a failed write costs no cached prefix and never stops the checkpoint.
+     */
+    const recordCheckpointStart = (sessionID: string, reader: V2StoreReader, running: number) => {
+        try {
+            const saved = recordCutOffCheckpoint(storage.require(), sessionID, {
+                previous: reader.latestCompaction(sessionID)?.seq,
+                running,
+                hostLeavesOut,
+            });
+            if (saved) return;
+            sessionLog(sessionID, "v2 cut-off answers: checkpoint note not saved");
+        } catch (error) {
+            sessionLog(sessionID, "v2 cut-off answers: checkpoint note not saved:", error);
+        }
+    };
+    /**
+     * After a sent request: forget the recorded removal for rows the history
+     * summary now stands for, as far as the summary covers them whole.
+     */
+    const forgetCoveredCutOffs = (sessionID: string) => {
+        if (!db || rustModeModuleClient) return;
+        try {
+            if (!cutOffSpans(db, sessionID).some((span) => span.rendering === "trimmed")) return;
+            const end = db
+                .prepare(
+                    "SELECT cached_m0_last_baseline_end_message_id AS id FROM session_meta WHERE session_id=? AND cached_m0_bytes IS NOT NULL",
+                )
+                .get(sessionID) as { id: string | null } | null | undefined;
+            if (!end?.id) return;
+            const reader = openStoreReader();
+            try {
+                const seq = reader.sequenceForId(sessionID, end.id);
+                if (seq === undefined) return;
+                forgetCoveredCutOffRows(
+                    db,
+                    sessionID,
+                    hasUnsummarizedBlocks(db, reader, sessionID, end.id) ? seq - 1 : seq,
+                );
+            } finally {
+                reader.close();
+            }
+        } catch (error) {
+            // Nothing depends on it; the next pass tries again.
+            sessionLog(sessionID, "v2 cut-off answers: covered rows not forgotten:", error);
+        }
+    };
     const runCompaction = async (draft: SessionContext, recovery?: RunningLegacyRecovery) => {
         if (nativeFoldReplay) rememberHostMedia(draft.messages);
         let openedReader: V2StoreReader | undefined;
@@ -3091,6 +3179,8 @@ async function setupContext(
             // The row may become visible while the storage probe yields.
             recovery ??= hostFolds?.runningRecovery(draft.sessionID, () => running?.id);
             checkPoolDrain();
+            // A request with no running row stores nothing.
+            if (running) recordCheckpointStart(draft.sessionID, reader, running.seq);
             const watermark = reader.latestSequenceForIds(
                 draft.sessionID,
                 draft.messages.flatMap((message) => (message.id ? [message.id] : [])),
@@ -3528,6 +3618,7 @@ async function setupContext(
                 `v2 restore: from the module boundary ${moduleBoundaryID} to the host checkpoint`,
             );
         const present = new Set(args.messages.map((message) => message.id));
+        const cutOff = cutOffRenderer(() => db, draft.sessionID);
         const restored = restoredRows
             .rows(reader, draft.sessionID, boundary, cut.seq)
             .filter((row) => !retiredInstructions(row))
@@ -3542,6 +3633,7 @@ async function setupContext(
                             `v2 restore: attachment replaced by a note row=${detail.rowID} name=${JSON.stringify(detail.name ?? null)} mediaType=${detail.mediaType} reason=${JSON.stringify(detail.reason)}`,
                         ),
                     ),
+                    cutOff(row),
                 ),
             );
         // The cutoff must be the actual covered store row, not a fallback or a
@@ -3645,16 +3737,19 @@ async function setupContext(
             reclaimHostRows: (sessionID, messages, permitted, covered) => {
                 const pass = contextPass.getStore();
                 if (pass) pass.legacyCoveredReclaimPermitted = permitted;
-                return reclaimInstructionRows(
-                    database,
-                    sessionID,
-                    messages,
-                    permitted,
-                    foldedInstructionIDs.get(sessionID),
-                    covered,
-                    pass?.checkpointSequence,
-                    pass?.checkpointCoveredThrough,
-                    pass?.localCheckpointSequence,
+                return joinReclaims(
+                    reclaimInstructionRows(
+                        database,
+                        sessionID,
+                        messages,
+                        permitted,
+                        foldedInstructionIDs.get(sessionID),
+                        covered,
+                        pass?.checkpointSequence,
+                        pass?.checkpointCoveredThrough,
+                        pass?.localCheckpointSequence,
+                    ),
+                    reclaimCutOffRows(database, sessionID, messages, permitted, hostLeavesOut),
                 );
             },
             compactionOff,
@@ -4094,9 +4189,17 @@ async function setupContext(
                 return undefined;
             }
             const replayDraft = { ...draft, messages };
+            const cutOffNotes = takeCutOffNotes(messages);
             return {
                 draft: replayDraft,
-                mapped: adaptPayload(replayDraft, syntheticIDs, times, anchorTimesOnly),
+                mapped: adaptPayload(
+                    replayDraft,
+                    syntheticIDs,
+                    times,
+                    anchorTimesOnly,
+                    undefined,
+                    cutOffNotes,
+                ),
             };
         };
         /** Serve a replay committed to a draft copy, with its saved checkpoint head. */
@@ -4625,12 +4728,14 @@ async function setupContext(
                 refusalPass.observeHistory(
                     snapshotRefusalHistory(draft.messages, readOpenCode2RefusalMessage),
                 );
+            const cutOffNotes = takeCutOffNotes(draft.messages);
             const mapped = adaptPayload(
                 draft,
                 syntheticIDs,
                 messageTimes,
                 anchorTimesOnly,
                 instructionRows,
+                cutOffNotes,
             );
             const checkpointCovered = () => {
                 if (upgradeCheckpointSequence === undefined) return true;
@@ -5272,6 +5377,7 @@ async function setupContext(
                 compactionOff || hiddenChild ? undefined : generateReplayAnchor(draft.messages);
             beginServedRequest(draft.sessionID);
             const fitGenerationAtStart = fitCatalogGeneration;
+            const deletedAtStart = deletedSessions.has(draft.sessionID);
             let returned = false;
             let outcome: Awaited<ReturnType<typeof runManagedContext>>;
             try {
@@ -5351,6 +5457,7 @@ async function setupContext(
                             "v2 host fold: instruction rows an older checkpoint record left out were not recorded; the next pass leaves them out again",
                         );
                 }
+                if (!deletedSessions.has(draft.sessionID)) forgetCoveredCutOffs(draft.sessionID);
                 // Set last: the admission commits above can still throw, and a
                 // throw here refuses the turn, so no request reaches the provider.
                 if (pass.legacyCarrier && !deletedSessions.has(draft.sessionID))
@@ -5364,6 +5471,26 @@ async function setupContext(
                 checkpointInputEstimates.delete(draft.sessionID);
                 checkpointPassPermissions.delete(draft.sessionID);
                 foldedInstructionIDs.delete(draft.sessionID);
+                // A deletion that arrived while this request ran has already freed the
+                // saved messages and their system prompt. The transform may have saved
+                // them again since, and no later event frees them.
+                if (deletedSessions.has(draft.sessionID)) {
+                    dropSlot(draft.sessionID, "session_deleted");
+                    // The rows this request wrote after the deletion would stay for
+                    // good. A chat already deleted when its request began has come
+                    // back, and the event that says so was missed: keep its rows.
+                    if (!deletedAtStart) {
+                        try {
+                            clearDeletedRows(draft.sessionID);
+                        } catch (error) {
+                            sessionLog(
+                                draft.sessionID,
+                                "v2 clean-up after a deletion during a request failed:",
+                                error,
+                            );
+                        }
+                    }
+                }
                 finishServedRequest(draft, returned);
                 finishTokenCountSidecar(
                     returned && !pass.refused && !deletedSessions.has(draft.sessionID),
@@ -5513,7 +5640,10 @@ async function setupContext(
             }
         },
         storageDir,
-        getDebugMemoryHolders: () => ({ generateReplay: generateReplay.stats() }),
+        getDebugMemoryHolders: () => ({
+            generateReplay: generateReplay.stats(),
+            lkgSystemReplay: lkgSystems.stats(),
+        }),
     });
     // The v2 TUI reaches manual dreaming through RPC because this host has no
     // command-template path. The run continues in the background and reports its

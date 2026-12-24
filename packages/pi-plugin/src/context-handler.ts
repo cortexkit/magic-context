@@ -692,12 +692,14 @@ import {
 } from "./system-entry-pi";
 import { clearPiSystemPromptSession } from "./system-prompt";
 import {
-	assertPiTagSnapshotReady,
 	cancelPiTagSnapshotSession,
 	ensurePiTagSnapshotReady,
 	getPiActiveTagSnapshotView,
 	getPiPassTagSnapshotView,
+	holdPiTagSnapshot,
+	isPiTagSnapshotReady,
 	type PiTagMetadata,
+	piTagsAsHeld,
 	prewarmPiTagSnapshot,
 	readPiFallbackTagRows,
 } from "./tag-snapshot-pi";
@@ -5065,6 +5067,20 @@ export function registerPiContextHandler(
 		let lkgCompactionOff = baseOptions.compactionOff === true;
 		let lkgOptions = baseOptions;
 		let lkgEmergencyRecoveryArmed = false;
+		let releaseTagSnapshot: (() => void) | undefined;
+		// The wait for tags another connection has changed since this pass loaded
+		// them, or undefined while they are current. Checked before the budget:
+		// starting the pipeline and resending a saved request are allowed past the
+		// work limit, up to the outcome deadline; only a load needs work time.
+		const tagSnapshotReload = (
+			db: ContextDatabase,
+			sessionId: string,
+		): Promise<void> | undefined => {
+			if (isPiTagSnapshotReady(db, sessionId)) return undefined;
+			return (
+				ensurePiTagSnapshotReady(db, sessionId, budget, "pass") ?? undefined
+			);
+		};
 		const captureServedEvidence = (
 			...args: Parameters<typeof capturePiServedArray>
 		) => {
@@ -5363,6 +5379,7 @@ export function registerPiContextHandler(
 						: [];
 				}),
 			);
+			let checkedState = false;
 			let checkedReplay = false;
 			budget.stage = "writer admission";
 			assertCurrentPass();
@@ -5463,18 +5480,30 @@ export function registerPiContextHandler(
 						beforeRetry: (error) => {
 							admissionBusy = error;
 							assertCurrentPass();
-							if (!lkgCompactionOff)
-								assertPiTagSnapshotReady(options.db, sessionId);
 							if (checkedReplay) return;
+							if (!checkedState) {
+								checkedState = true;
+								const state = loadPiHistorianStateSnapshot(
+									options.db,
+									sessionId,
+								);
+								lkgEmergencyRecoveryArmed = state.needsEmergencyRecovery;
+								if (state.detectedContextLimit > 0)
+									rawFallbackLimit = resolvePiWindowGeometry({
+										model: ctx.model,
+										rawContextWindow: piUsage?.contextWindow,
+										detectedContextLimit: state.detectedContextLimit,
+									})?.usableHard;
+							}
+							// The lock's holder can be writing this session's tags. Nothing
+							// is sent while the loaded tags are behind the store: keep
+							// waiting for the lock, and leave the replay for a later attempt.
+							if (
+								!lkgCompactionOff &&
+								!isPiTagSnapshotReady(options.db, sessionId)
+							)
+								return;
 							checkedReplay = true;
-							const state = loadPiHistorianStateSnapshot(options.db, sessionId);
-							lkgEmergencyRecoveryArmed = state.needsEmergencyRecovery;
-							if (state.detectedContextLimit > 0)
-								rawFallbackLimit = resolvePiWindowGeometry({
-									model: ctx.model,
-									rawContextWindow: piUsage?.contextWindow,
-									detectedContextLimit: state.detectedContextLimit,
-								})?.usableHard;
 							if (
 								lkgCompactionOff ||
 								recovery.rebuildReason ||
@@ -6713,6 +6742,7 @@ export function registerPiContextHandler(
 				emergencyWall: {
 					usableWindowTokens: usageContextLimit ?? 0,
 					provenBy: providerReadingAtWindow ? "reading" : null,
+					primary: !sessionMeta.isSubagent,
 				},
 				providerOverflowRecovery:
 					emergencyRecoveryArmed &&
@@ -6964,8 +6994,13 @@ export function registerPiContextHandler(
 					}
 				},
 			};
-			if (!options.compactionOff)
-				assertPiTagSnapshotReady(options.db, sessionId);
+			if (!options.compactionOff) {
+				// Another connection can have written this session's tags since the
+				// load above, typically the writer the admission waited for.
+				const hydration = tagSnapshotReload(options.db, sessionId);
+				if (hydration) await guardAwait(hydration);
+				releaseTagSnapshot = holdPiTagSnapshot(options.db, sessionId);
+			}
 			let historianEvaluatedThisPass = false;
 			const reportDrainSkip = pipelineArgs.providerOverflowRecovery
 				? reportProviderRecoveryDrainSkip(sessionId)
@@ -8699,6 +8734,9 @@ export function registerPiContextHandler(
 				messages: typeof event.messages;
 			};
 		} catch (err) {
+			// What recovery sends follows the store's current tags, not the ones
+			// the failed pipeline started with.
+			releaseTagSnapshot?.();
 			// Cancellation must not enter recovery or queue a failed-turn diagnostic,
 			// including on hosts that report AbortError without exposing a signal.
 			if (budget.isCancelled(err)) throw err;
@@ -8723,7 +8761,11 @@ export function registerPiContextHandler(
 			}
 			if (err instanceof PiLkgAdmissionReplay && sessionIdForError) {
 				budget.assertOutcome();
-				assertPiTagSnapshotReady(lkgOptions.db, sessionIdForError);
+				// A tag write since the replay was built does not change it: it is
+				// resent as it was saved. It still waits for the tags, because
+				// nothing is sent while they are unknown.
+				const hydration = tagSnapshotReload(lkgOptions.db, sessionIdForError);
+				if (hydration) await guardAwait(hydration);
 				// A queued tag-number repair uses its durable database row to keep
 				// replaying the saved request until a rebuild may change old bytes.
 				// It is not a failure to get SQLite's writer. Only replay caused by
@@ -8731,8 +8773,6 @@ export function registerPiContextHandler(
 				// path dirty would make an ordinary restart change a held prefix.
 				if (lkgPassSnapshot && err.trigger === "writer_busy")
 					lkgCoordinator.noteRecovery(lkgPassSnapshot, err.messages);
-				// The saved request was brought up to the store's drops where it was
-				// built (applyPiStoredStateToReplay).
 				if (!budget.sideTurn)
 					captureServedEvidence(sessionIdForError, err.messages, {
 						recoveryWithoutTagState: true,
@@ -8837,6 +8877,17 @@ export function registerPiContextHandler(
 							replay.messages,
 							JSON.stringify(replay.messages),
 						);
+						// The writer this pass failed on can have changed the session's
+						// tags. Load them again before their drops are applied; repeat
+						// until the snapshot is valid in this same synchronous turn.
+						for (;;) {
+							const hydration = tagSnapshotReload(
+								lkgOptions.db,
+								sessionIdForError,
+							);
+							if (!hydration) break;
+							await guardAwait(hydration);
+						}
 						// A store that cannot be read refuses this replay, as before.
 						const { changed, recoveryIds, thinkingReleased } =
 							applyPiStoredStateToReplay({
@@ -8975,6 +9026,8 @@ export function registerPiContextHandler(
 			// Fall through with no mutation — Pi proceeds with original
 			// messages, equivalent to a no-op transform pass.
 			return;
+		} finally {
+			releaseTagSnapshot?.();
 		}
 	};
 	const contextHandler: Parameters<typeof registerPiGuardedContext>[1] = (
@@ -13025,10 +13078,12 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 	// be discarded by applyFlushedStatuses.
 	const targetTagNumbers = [...targets.keys()];
 	const tGetTags = performance.now();
-	const flushedDroppedTags = getDroppedTagsByNumbers(
+	const flushedDroppedTags = piTagsAsHeld(
 		args.db,
 		args.sessionId,
 		targetTagNumbers,
+		getDroppedTagsByNumbers(args.db, args.sessionId, targetTagNumbers),
+		"dropped",
 	);
 	logTransformTiming(
 		args.sessionId,
@@ -13179,7 +13234,12 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 	if (args.heuristics?.caveman?.enabled && !args.isSubagent) {
 		const tCavemanReplay = performance.now();
 		try {
-			const tags = getTagsByNumbers(args.db, args.sessionId, targetTagNumbers);
+			const tags = piTagsAsHeld(
+				args.db,
+				args.sessionId,
+				targetTagNumbers,
+				getTagsByNumbers(args.db, args.sessionId, targetTagNumbers),
+			);
 			const replayed = replayCavemanCompression(
 				args.sessionId,
 				args.db,

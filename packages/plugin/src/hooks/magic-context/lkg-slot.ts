@@ -809,10 +809,28 @@ export function forgetInMemorySlot(sessionId: string): void {
     }
 }
 
-export function dropSlot(sessionId: string, _reason?: string): void {
+type SlotDropListener = (sessionId: string, reason?: string) => void;
+const slotDropListeners = new Set<SlotDropListener>();
+
+/** Observe explicit dropSlot calls, not memory-only eviction or budget pressure. */
+export function onSlotDrop(listener: SlotDropListener): () => void {
+    slotDropListeners.add(listener);
+    return () => {
+        slotDropListeners.delete(listener);
+    };
+}
+
+export function dropSlot(sessionId: string, reason?: string): void {
     advanceCaptureGeneration(sessionId);
     clearCapturedLkgMeasurement(sessionId);
     forgetInMemorySlot(sessionId);
+    for (const listener of slotDropListeners) {
+        try {
+            listener(sessionId, reason);
+        } catch (error) {
+            sessionLog(sessionId, "LKG slot drop listener failed:", error);
+        }
+    }
     // The durable row must follow the drop: a slot invalidated in memory
     // (model change, reshape, recovery arm, deletion) is equally invalid after
     // a restart. Clear best-effort; a missed clear still meets the replay fences.
@@ -1183,6 +1201,7 @@ export function resetLkgSlotsForTest(): void {
     }
     lkgDigestsComputed = 0;
     lkgHeapHolder.entries.clear();
+    slotDropListeners.clear();
     pendingCaptureGenerations.clear();
     totalBytes = 0;
     persistenceBackend = undefined;

@@ -79,7 +79,6 @@ const SEARCH_SCOPE_METADATA_FIELDS = [
     "chunkHash",
     "modelId",
     "dims",
-    "createdAt",
     "vectorBytes",
     "compartmentSessionId",
     "title",
@@ -89,16 +88,24 @@ const SEARCH_SCOPE_METADATA_FIELDS = [
     "endTime",
 ] as const;
 
-/**
- * Count, highest id and id sum of every chunk row of one session, across all
- * projects and models. `idx_cce_session` covers it, so reading it never visits
- * the table rows that hold the vectors. Inserts and deletes change it; an
- * in-place metadata edit (a window renumber, a title change) does not.
- */
-interface SessionChunkSignature {
+/** Count, highest id and id sum of a set of chunk rows. */
+interface ChunkRowSignature {
     rowCount: number;
     maxRowId: number;
     rowIdSum: number;
+}
+
+/**
+ * The signature of every chunk row of one session, across all projects and
+ * models. `idx_cce_session` covers it, so reading it never visits the table
+ * rows that hold the vectors. Inserts and deletes change it; an in-place
+ * metadata edit (a window renumber, a title change) does not.
+ */
+type SessionChunkSignature = ChunkRowSignature;
+
+/** The signature of one search scope's rows, plus their lowest id. */
+interface SearchScopeSignature extends ChunkRowSignature {
+    minRowId: number;
 }
 
 interface DecodedSearchPoolEntry {
@@ -194,6 +201,8 @@ const searchRowsByIdStatements = new WeakMap<Database, PreparedStatement>();
 const searchPoolProbeStatements = new WeakMap<Database, PreparedStatement>();
 const sessionSignatureStatements = new WeakMap<Database, PreparedStatement>();
 const sessionPrefixStatements = new WeakMap<Database, PreparedStatement>();
+const scopeSignatureStatements = new WeakMap<Database, PreparedStatement>();
+const rowVectorBytesStatements = new WeakMap<Database, PreparedStatement>();
 const revisionStatements = new WeakMap<
     Database,
     { version: PreparedStatement; changes: PreparedStatement }
@@ -203,6 +212,7 @@ const backfillCandidateStatements = new WeakMap<Database, PreparedStatement>();
 const shadowBackfillCandidateStatements = new WeakMap<Database, PreparedStatement>();
 
 const DECODED_SEARCH_POOL_CACHE_MAX_BYTES = 256 * 1024 * 1024;
+let decodedSearchPoolMaxBytes = DECODED_SEARCH_POOL_CACHE_MAX_BYTES;
 const decodedSearchPools = new WeakMap<Database, Map<string, DecodedSearchPoolEntry>>();
 const decodedSearchPoolLru = new Map<DecodedSearchPoolEntry, true>();
 let decodedSearchPoolBytes = 0;
@@ -222,6 +232,11 @@ export function _getCompartmentChunkSearchCacheStatsForTests(): typeof searchPoo
     bytes: number;
 } {
     return { ...searchPoolStats, bytes: decodedSearchPoolBytes };
+}
+
+/** A small budget lets a test build a pool over it from a few rows. The cache reset restores it. */
+export function _setDecodedSearchPoolMaxBytesForTests(bytes: number): void {
+    decodedSearchPoolMaxBytes = bytes;
 }
 
 function getLoadFtsRowsStatement(db: Database): PreparedStatement {
@@ -298,13 +313,17 @@ function getSearchPoolProbeStatement(db: Database): PreparedStatement {
     let stmt = searchPoolProbeStatements.get(db);
     if (!stmt) {
         // Existing session and project/model indexes bound the scan; neither
-        // covers all scope fields and metadata. length(BLOB) skips overflow payload.
+        // covers all scope fields and metadata, so the table rows are read.
+        // length(vector) comes from the row header, but SQLite reaches a column
+        // stored after `vector` only by walking every overflow page of the
+        // vector. So this must not select any column declared after `vector`
+        // (created_at): that reads all the vectors.
         stmt = db.prepare(
             `SELECT e.id AS rowId, e.compartment_id AS compartmentId,
                     e.session_id AS sessionId, e.project_path AS projectPath, e.harness AS harness,
                     e.window_index AS windowIndex, e.start_ordinal AS windowStart,
                     e.end_ordinal AS windowEnd, e.chunk_hash AS chunkHash,
-                    e.model_id AS modelId, e.dims AS dims, e.created_at AS createdAt,
+                    e.model_id AS modelId, e.dims AS dims,
                     length(e.vector) AS vectorBytes,
                     c.session_id AS compartmentSessionId, c.title AS title,
                     c.start_message AS compartmentStart, c.end_message AS compartmentEnd,
@@ -459,6 +478,141 @@ function sessionPrefixUnchanged(
         Number(row?.rowCount ?? 0) === signature.rowCount &&
         Number(row?.rowIdSum ?? 0) === signature.rowIdSum
     );
+}
+
+/**
+ * The signature of one scope's rows with ids up to `maxRowId`. Two indexes
+ * together cover the query, so no table row is visited and it stays cheap
+ * however large the vectors are. Without INDEXED BY, SQLite looks each id up in
+ * the table instead, one page read per row. The schema setup creates both
+ * indexes at every start, and SQLite refuses the statement if one is missing.
+ */
+function readSearchScopeSignature(
+    db: Database,
+    sessionId: string,
+    projectPath: string,
+    modelId: string,
+    maxRowId = Number.MAX_SAFE_INTEGER,
+): SearchScopeSignature {
+    let stmt = scopeSignatureStatements.get(db);
+    if (!stmt) {
+        stmt = db.prepare(
+            `SELECT COUNT(*) AS rowCount, COALESCE(MIN(e.id), 0) AS minRowId,
+                    COALESCE(MAX(e.id), 0) AS maxRowId, COALESCE(SUM(e.id), 0) AS rowIdSum
+             FROM compartment_chunk_embeddings e INDEXED BY idx_cce_session
+             WHERE e.session_id = ? AND e.id <= ? AND EXISTS (
+                 SELECT 1 FROM compartment_chunk_embeddings scoped INDEXED BY idx_cce_project_model
+                 WHERE scoped.project_path = ? AND scoped.model_id = ? AND scoped.id = e.id
+             )`,
+        );
+        scopeSignatureStatements.set(db, stmt);
+    }
+    const row = stmt.get(sessionId, maxRowId, projectPath, modelId) as SearchScopeSignature | null;
+    return {
+        rowCount: Number(row?.rowCount ?? 0),
+        minRowId: Number(row?.minRowId ?? 0),
+        maxRowId: Number(row?.maxRowId ?? 0),
+        rowIdSum: Number(row?.rowIdSum ?? 0),
+    };
+}
+
+/** Bytes of one row's vector, taken from the row header without reading the vector. */
+function readRowVectorBytes(db: Database, rowId: number): number {
+    let stmt = rowVectorBytesStatements.get(db);
+    if (!stmt) {
+        stmt = db.prepare(
+            "SELECT length(vector) AS vectorBytes FROM compartment_chunk_embeddings WHERE id = ?",
+        );
+        rowVectorBytesStatements.set(db, stmt);
+    }
+    const row = stmt.get(rowId) as { vectorBytes: number | null } | null;
+    return Number(row?.vectorBytes ?? 0);
+}
+
+/**
+ * The scope's signature if its vectors alone exceed the whole decoded-pool
+ * budget, otherwise null. The vectors are a lower bound of the pool's size, so
+ * no pool that could be kept is refused.
+ *
+ * The size of a vector comes from the oldest and the newest row, whichever is
+ * smaller. One model normally has one vector size, but a provider can change
+ * its default size under the same model name. Ids only grow, so the old size is
+ * then at one end and the new size at the other.
+ */
+function readScopeOverPoolBudget(
+    db: Database,
+    sessionId: string,
+    projectPath: string,
+    modelId: string,
+): ChunkRowSignature | null {
+    const scope = readSearchScopeSignature(db, sessionId, projectPath, modelId);
+    const vectorBytes = Math.min(
+        readRowVectorBytes(db, scope.minRowId),
+        readRowVectorBytes(db, scope.maxRowId),
+    );
+    return scope.rowCount * vectorBytes > decodedSearchPoolMaxBytes ? scope : null;
+}
+
+interface OversizedSearchPool {
+    /** The scope's rows whose decoded pool was larger than the budget. */
+    scope: ChunkRowSignature;
+    /** The session's rows when `scope` was last compared with the store. */
+    session: SessionChunkSignature;
+    /** When that comparison ran (performance.now()). */
+    judgedAt: number;
+}
+
+/**
+ * Scopes whose decoded pool is larger than the whole decoded-pool budget. More
+ * rows only make a pool larger, so a mark holds until one of the rows it was
+ * made from leaves the scope.
+ */
+const oversizedSearchPools = new WeakMap<Database, Map<string, OversizedSearchPool>>();
+
+function getOversizedSearchPools(db: Database): Map<string, OversizedSearchPool> {
+    let pools = oversizedSearchPools.get(db);
+    if (!pools) {
+        pools = new Map();
+        oversizedSearchPools.set(db, pools);
+    }
+    return pools;
+}
+
+/**
+ * True when the scope still holds every row the mark was made from.
+ *
+ * The cheap check looks at the session: if none of its older rows was inserted
+ * or deleted, the scope lost no row that way either. It cannot see a row that
+ * was moved to another project in place, because that row stays in the session.
+ * So the scope's own rows are compared when the cheap check fails, and at least
+ * every CHUNK_POOL_FULL_PROBE_INTERVAL_MS.
+ */
+function oversizedMarkHolds(
+    db: Database,
+    sessionId: string,
+    projectPath: string,
+    modelId: string,
+    mark: OversizedSearchPool,
+): boolean {
+    const now = performance.now();
+    if (
+        now - mark.judgedAt < CHUNK_POOL_FULL_PROBE_INTERVAL_MS &&
+        sessionPrefixUnchanged(db, sessionId, mark.session)
+    )
+        return true;
+    const session = readSessionChunkSignature(db, sessionId);
+    const prefix = readSearchScopeSignature(
+        db,
+        sessionId,
+        projectPath,
+        modelId,
+        mark.scope.maxRowId,
+    );
+    if (prefix.rowCount !== mark.scope.rowCount || prefix.rowIdSum !== mark.scope.rowIdSum)
+        return false;
+    mark.session = session;
+    mark.judgedAt = now;
+    return true;
 }
 
 /**
@@ -686,7 +840,7 @@ function cacheDecodedSearchPool(
     decodedSearchPoolLru.set(entry, true);
     decodedSearchPoolBytes += entry.byteSize;
 
-    while (decodedSearchPoolBytes > DECODED_SEARCH_POOL_CACHE_MAX_BYTES) {
+    while (decodedSearchPoolBytes > decodedSearchPoolMaxBytes) {
         const oldest = decodedSearchPoolLru.keys().next().value as
             | DecodedSearchPoolEntry
             | undefined;
@@ -702,6 +856,7 @@ export function _resetCompartmentChunkSearchCacheForTests(): void {
     }
     decodedSearchPoolLru.clear();
     decodedSearchPoolBytes = 0;
+    decodedSearchPoolMaxBytes = DECODED_SEARCH_POOL_CACHE_MAX_BYTES;
     lastChunkPoolWarm = null;
     for (const key of Object.keys(searchPoolStats) as (keyof typeof searchPoolStats)[])
         searchPoolStats[key] = 0;
@@ -1387,7 +1542,7 @@ async function refreshDecodedSearchPool(
         decoded.sort((a, b) => a.compartmentId - b.compartmentId || a.windowIndex - b.windowIndex);
         // A transaction-local snapshot must not become a reusable cache entry
         // after its transaction ends or rolls back.
-        if (!inTransaction)
+        if (!inTransaction) {
             cacheDecodedSearchPool(
                 pool,
                 key,
@@ -1397,6 +1552,20 @@ async function refreshDecodedSearchPool(
                 sessionSignature,
                 fullProbeAt,
             );
+            // The cache evicts every other pool before the newest one, so a
+            // pool missing right after it was added is larger than the budget.
+            if (pool.has(key)) getOversizedSearchPools(db).delete(key);
+            else
+                getOversizedSearchPools(db).set(key, {
+                    scope: {
+                        rowCount: probe.rowCount,
+                        maxRowId: probe.maxRowId,
+                        rowIdSum: probe.rowIdSum,
+                    },
+                    session: sessionSignature,
+                    judgedAt: probeStarted,
+                });
+        }
         return decoded;
     }
 }
@@ -1485,13 +1654,6 @@ export interface CompartmentChunkPoolWarmReport extends CompartmentChunkPoolRefr
 }
 
 let lastChunkPoolWarm: CompartmentChunkPoolWarmReport | null = null;
-/**
- * Scopes whose decoded pool was not retained after a background warm (it is
- * larger than DECODED_SEARCH_POOL_CACHE_MAX_BYTES), with the session signature
- * at that time. Until the session's rows change, a warm of such a scope does
- * nothing, so periodic maintenance never rebuilds a pool that cannot be kept.
- */
-const unretainedSearchPools = new WeakMap<Database, Map<string, SessionChunkSignature>>();
 
 /** The last background warm that refreshed (or failed to refresh) a pool on this thread. */
 export function getLastCompartmentChunkPoolWarm(): CompartmentChunkPoolWarmReport | null {
@@ -1537,7 +1699,9 @@ export function peekCompartmentChunkSearchPool(
  * changed rows and, while the session's older rows are unchanged, probes only
  * newer ones. Does nothing when the pool is current and had a full probe
  * within CHUNK_POOL_FULL_PROBE_INTERVAL_MS, or when a refresh of the scope is
- * already running. Never throws; a failure is reported in the result.
+ * already running. A scope whose pool cannot fit the memory budget is reported
+ * as too-large without reading its vectors. Never throws; a failure is reported
+ * in the result.
  */
 export async function warmCompartmentChunkSearchPool(
     db: Database,
@@ -1558,11 +1722,10 @@ export async function warmCompartmentChunkSearchPool(
     const key = searchPoolKey(sessionId, projectPath, modelId);
     try {
         if (pendingSearchPools.get(db)?.has(key)) return report("in-progress");
-        const unretained = unretainedSearchPools.get(db)?.get(key);
-        if (
-            unretained &&
-            sameSessionSignature(readSessionChunkSignature(db, sessionId), unretained)
-        )
+        const oversized = getOversizedSearchPools(db);
+        const mark = oversized.get(key);
+        // When some of the marked rows left the scope, what is left may fit.
+        if (mark && oversizedMarkHolds(db, sessionId, projectPath, modelId, mark))
             return report("too-large");
         const entry = getDecodedSearchPool(db).get(key);
         const fullProbeDue =
@@ -1575,26 +1738,21 @@ export async function warmCompartmentChunkSearchPool(
             sameSessionSignature(readSessionChunkSignature(db, sessionId), entry.sessionSignature)
         )
             return report("current");
-        const signature = readSessionChunkSignature(db, sessionId);
-        await refreshSearchPoolOnce(db, sessionId, projectPath, modelId, {
-            background: !fullProbeDue,
-            timings,
-        });
-        let unretainedPools = unretainedSearchPools.get(db);
-        if (!getDecodedSearchPool(db).has(key)) {
-            if (!unretainedPools) {
-                unretainedPools = new Map();
-                unretainedSearchPools.set(db, unretainedPools);
-            }
-            unretainedPools.set(key, signature);
-            const tooLarge = report("too-large");
-            lastChunkPoolWarm = tooLarge;
-            return tooLarge;
+        const session = readSessionChunkSignature(db, sessionId);
+        const overBudget = readScopeOverPoolBudget(db, sessionId, projectPath, modelId);
+        if (overBudget) {
+            oversized.set(key, { scope: overBudget, session, judgedAt: started });
+            // Searches no longer use a pool built before these rows were added.
+            if (entry) removeDecodedSearchPoolEntry(entry);
+        } else {
+            await refreshSearchPoolOnce(db, sessionId, projectPath, modelId, {
+                background: !fullProbeDue,
+                timings,
+            });
         }
-        unretainedPools?.delete(key);
-        const refreshed = report("refreshed");
-        lastChunkPoolWarm = refreshed;
-        return refreshed;
+        const finished = report(oversized.has(key) ? "too-large" : "refreshed");
+        lastChunkPoolWarm = finished;
+        return finished;
     } catch {
         const failed = report("failed");
         lastChunkPoolWarm = failed;

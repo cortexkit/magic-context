@@ -1,81 +1,70 @@
-name: Bug Report
-description: Report a bug or unexpected behavior in Magic Context
+name: Bug report
+description: Something in Magic Context doesn't work the way you expect.
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting! To make debugging faster, please run:
+        Thanks for telling us! One command collects most of what we need to find the cause:
 
-        ```
+        ```sh
         npx @cortexkit/magic-context@latest doctor --issue
         ```
 
-        That command collects environment info, your sanitized config, recent historian failure dumps, and the last 400 log lines into a local file. You can paste its contents into the Diagnostics field below, or let it submit the issue directly via `gh`.
+        On Pi, add `--harness pi`. On Oh My Pi, add `--harness omp`.
 
-        For Pi users, add `--harness pi`. For OpenCode users, the harness is auto-detected.
+        It gathers your environment, your settings with secrets removed, recent historian failures and the last 400 log lines. You get a file to attach below. If you use GitHub's `gh` program, the command can also open the issue for you.
 
-  - type: input
-    id: title
-    attributes:
-      label: Short description
-      placeholder: "ctx_reduce is not dropping tool outputs even after execute threshold"
-    validations:
-      required: true
-
+        If the command doesn't run, write to us anyway. Only two questions here are required.
   - type: textarea
-    id: description
+    id: what-happened
     attributes:
-      label: What happened?
-      description: Describe the problem, what you expected, and what you observed. Include repro steps if you have them.
+      label: What went wrong?
+      description: Tell us what you did, what you expected, and what happened instead. If you know how to make it happen again, list the steps.
+      placeholder: |
+        I did …
+        I expected …
+        Instead, …
     validations:
       required: true
-
+  - type: dropdown
+    id: program
+    attributes:
+      label: Where did it happen?
+      options:
+        - OpenCode 1 in the terminal
+        - OpenCode 2 in the terminal
+        - OpenCode Desktop
+        - OpenCode Web
+        - Pi
+        - Oh My Pi (OMP)
+        - Magic Context dashboard
+        - I don't know
+    validations:
+      required: true
   - type: textarea
     id: diagnostics
     attributes:
       label: Diagnostics
-      description: Paste the output of `npx @cortexkit/magic-context@latest doctor --issue` here, or fill in the sections below manually.
-      render: markdown
-
+      description: Drag the file from `doctor --issue` into this field, or paste its contents. Please look through it before you send it, because this page is public.
   - type: input
-    id: plugin_version
+    id: plugin-version
     attributes:
-      label: Plugin version
-      placeholder: "0.8.6"
-
+      label: Magic Context version
+      description: You can skip this and the next two questions if you attached the diagnostics.
+      placeholder: 0.49.0
   - type: input
-    id: opencode_version
+    id: program-version
     attributes:
-      label: OpenCode version
-      placeholder: "1.4.3"
-
+      label: Version of OpenCode, Pi or Oh My Pi
   - type: input
-    id: platform
+    id: system
     attributes:
-      label: Platform
-      placeholder: "macOS arm64 / linux x64 / windows x64"
-
-  - type: dropdown
-    id: client
-    attributes:
-      label: Client
-      options:
-        - OpenCode Desktop
-        - OpenCode TUI (CLI)
-        - OpenCode Web
-        - Pi
-        - Magic Context Dashboard
-        - Unknown
-    validations:
-      required: true
-
+      label: Operating system and processor
+      placeholder: macOS 15 on Apple silicon
   - type: textarea
-    id: logs
+    id: log
     attributes:
-      label: Log output (optional)
-      description: |
-        Contents of the magic-context log, trimmed to the relevant section and sanitized
-        (remove your username and home path). The log lives under the system temp directory —
-        on macOS/Linux it's typically `/tmp/magic-context.log` or under `$TMPDIR`.
+      label: Log lines
+      description: Only needed if something important is missing from the diagnostics. `doctor --issue` already includes the end of the log with private details removed, so please copy from its report and keep just the lines about this problem. Remove your user name and home folder if you still see them.
       render: shell

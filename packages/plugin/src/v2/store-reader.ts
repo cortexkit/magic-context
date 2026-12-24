@@ -537,6 +537,42 @@ export interface V2MessageTimeVersion {
 
 export const RETROSPECTIVE_SESSION_PAGE_SIZE = 500;
 
+/** How many rows each of the two reads in `USER_ACTIVITY_TIME_SQL` may look at per session. */
+export const USER_ACTIVITY_ROW_LIMIT = 16;
+
+/**
+ * When the user last wrote in the session of the surrounding `session_v2` row,
+ * reading at most two times `USER_ACTIVITY_ROW_LIMIT` message rows.
+ *
+ * No host index holds both type and time. Walking the time index back to the
+ * newest user row therefore looks up every assistant row since then in the
+ * table, tens of thousands in a session that works alone for a long time. So
+ * the walk by time stops after a few rows. When it meets a user row, that row is
+ * the newest one by time. Otherwise the answer is the latest time among the
+ * newest user rows by sequence, which the index on session, type and sequence
+ * finds directly.
+ *
+ * Sequence is the order in which the host stored the rows, and forks and
+ * converted OpenCode 1 sessions keep it equal to the order of time. The two
+ * differ after the system clock was set back, and in an imported session whose
+ * file lists its messages in another order. The answer is then too old only if
+ * the newest user row by time has at least 16 newer rows of other types and at
+ * least 16 user rows stored after it.
+ */
+export const USER_ACTIVITY_TIME_SQL = `COALESCE((
+                    SELECT time_created FROM (
+                        SELECT type, time_created FROM session_message
+                        WHERE session_id = session_v2.id
+                        ORDER BY time_created DESC LIMIT ${USER_ACTIVITY_ROW_LIMIT}
+                    ) WHERE type = 'user' ORDER BY time_created DESC LIMIT 1
+                ), (
+                    SELECT MAX(time_created) FROM (
+                        SELECT time_created FROM session_message
+                        WHERE session_id = session_v2.id AND type = 'user'
+                        ORDER BY seq DESC LIMIT ${USER_ACTIVITY_ROW_LIMIT}
+                    )
+                ))`;
+
 /** Opens an existing store read-only; missing/corrupt stores propagate errors, never an empty history. */
 export class V2StoreReader {
     private readonly db: Database;
@@ -1042,10 +1078,7 @@ export class V2StoreReader {
             offset += RETROSPECTIVE_SESSION_PAGE_SIZE
         ) {
             const chunk = sessionIDs.slice(offset, offset + RETROSPECTIVE_SESSION_PAGE_SIZE);
-            const rows = this.prepare(`SELECT id, (
-                    SELECT MAX(time_created) FROM session_message
-                    WHERE session_id = session_v2.id AND type = 'user'
-                ) AS time FROM session_v2
+            const rows = this.prepare(`SELECT id, ${USER_ACTIVITY_TIME_SQL} AS time FROM session_v2
                 WHERE parent_id IS NULL
                   AND COALESCE(json_extract(metadata, '$.magic_context'), '') NOT IN ('hidden-run', 'background-holder')
                   AND id IN (${chunk.map(() => "?").join(",")})`).all(...chunk) as Array<{

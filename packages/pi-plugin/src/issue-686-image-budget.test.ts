@@ -482,13 +482,20 @@ test("issue 686 image budget mirrors hoisted error images and older Gemini image
 		expect(
 			piMatchesPreparedStructure(
 				body,
-				piPreparedStructure(messages, {
-					...model(api),
-					compat: {
-						supportsFunctionPartId: true,
-						multimodalFunctionResponse: false,
+				// These rows are an 18.x host's: from 19.0.0 a result whose image was
+				// dropped holds a note about it.
+				piPreparedStructure(
+					messages,
+					{
+						...model(api),
+						compat: {
+							supportsFunctionPartId: true,
+							multimodalFunctionResponse: false,
+						},
 					},
-				}),
+					"omp",
+					"18.22.2",
+				),
 			),
 		).toBe(true);
 	}

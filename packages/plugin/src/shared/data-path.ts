@@ -1,4 +1,6 @@
 import {
+    accessSync,
+    constants,
     existsSync,
     lstatSync,
     mkdirSync,
@@ -16,6 +18,43 @@ import { createTestTempDir } from "./test-temp-dir";
 
 export function getDataDir(): string {
     return process.env.XDG_DATA_HOME ?? path.join(os.homedir(), ".local", "share");
+}
+
+const TEMP_DIR_UNUSABLE_CODES = ["EACCES", "EPERM", "EROFS", "ENOTDIR", "ELOOP", "EEXIST"];
+const usableTempDirs = new Map<string, boolean>();
+
+/**
+ * Whether `<tmp>/<harness>/magic-context` can hold this account's log and
+ * historian dumps. Creates it if it is missing.
+ *
+ * On Linux all accounts share one temp folder, so the folder may belong to
+ * whoever started the harness first. Then it is no place for private text, even
+ * when it is open to everyone. The owner is read without following links: a link
+ * of our own is a choice of this account, another account's link is not.
+ *
+ * A full disk or a read error says nothing about the folder and would hit any
+ * other place as well, so it doesn't move the log.
+ *
+ * `uid` is for tests; null means a system without user ids, such as Windows.
+ */
+export function canUseTempDir(
+    harness: HarnessId,
+    uid: number | null = process.getuid?.() ?? null,
+): boolean {
+    try {
+        for (const dir of [
+            path.join(os.tmpdir(), harness),
+            path.join(os.tmpdir(), harness, "magic-context"),
+        ]) {
+            mkdirSync(dir, { recursive: true, mode: 0o700 });
+            if (uid !== null && lstatSync(dir).uid !== uid) return false;
+            accessSync(dir, constants.W_OK);
+        }
+        return true;
+    } catch (error) {
+        const code = (error as NodeJS.ErrnoException | null)?.code ?? "";
+        return !TEMP_DIR_UNUSABLE_CODES.includes(code);
+    }
 }
 
 /**
@@ -38,6 +77,10 @@ export function getDataDir(): string {
  *   3. Pi has no permission sandbox, so the path choice is purely
  *      cosmetic for Pi — it just keeps the layout symmetric.
  *
+ * An account that cannot use this folder gets `logs/<harness>` in its own data
+ * folder instead. That is decided once per process, so a log never changes its
+ * place while the host runs.
+ *
  * Pass an explicit `harness` only when the caller already knows the
  * harness without relying on the global `setHarness()` state (e.g. the
  * CLI's doctor commands, which target a specific harness regardless of
@@ -45,7 +88,20 @@ export function getDataDir(): string {
  * the helper picks up the boot-time harness automatically.
  */
 export function getMagicContextTempDir(harness: HarnessId = getHarness()): string {
-    return path.join(os.tmpdir(), harness, "magic-context");
+    const defaultDir = path.join(os.tmpdir(), harness, "magic-context");
+    let usable = usableTempDirs.get(defaultDir);
+    if (usable === undefined) {
+        usable = canUseTempDir(harness);
+        usableTempDirs.set(defaultDir, usable);
+    }
+    if (usable) return defaultDir;
+    const fallbackDir = path.join(getMagicContextStorageDir(), "logs", harness);
+    try {
+        mkdirSync(fallbackDir, { recursive: true, mode: 0o700 });
+    } catch {
+        // The logger creates its folder again and counts a failure as a lost write.
+    }
+    return fallbackDir;
 }
 
 /**

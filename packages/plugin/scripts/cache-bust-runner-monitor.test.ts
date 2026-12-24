@@ -624,6 +624,30 @@ test("plan changes require three different heads within ten minutes and wake onc
     }
 });
 
+test("a tool change that came with a new view is not counted as a plan change of many heads", async () => {
+    const sessions = ["head-0", "head-1", "head-2"];
+    const step = (id: string, at: number, tools: string, view: number | undefined, read: number): RunnerFeedRow => ({
+        ...row(id, at, read, 100_000 - read), tools_digest: tools, system_digest: "system-v1",
+        ...(view === undefined ? {} : { view_version: view }),
+    });
+    for (const { before, after, alerts } of [
+        { before: 7, after: 8, alerts: 0 },
+        { before: 7, after: 7, alerts: 1 },
+        { before: undefined, after: 8, alerts: 1 },
+    ]) {
+        const s = scan(sessions.flatMap((id) => [
+            step(id, NOW - MINUTE, "tools-v1", before, 100_000),
+            { ...step(id, NOW - 1000, "tools-v2", after, 0), cause: "tools_or_system_changed" },
+        ]), facts(sessions));
+        await s.run();
+        await s.run();
+        await s.run();
+        const found = s.alerts.filter((alert) => alert.class === "plan_changed");
+        expect(found).toHaveLength(alerts);
+        expect(s.alerts).toHaveLength(alerts);
+    }
+});
+
 test("unexplained wakes show idle time and the other recently affected heads", async () => {
     const ids = ["head-0", "head-1", "head-2"];
     const s = scan(

@@ -241,7 +241,7 @@ it("a held Anthropic signed-thinking pass always has a snapshot equal to its inp
 it("a thinking session that is not held takes no copy of its input", async () => {
     // Claude Sonnet 4.5 is not prefix-bound, so its signed thinking is never held.
     const s = session("unheld", { providerID: "anthropic", modelID: "claude-sonnet-4-5" });
-    const clones = spyOn(hostServedRows, "cloneKeepingCoveredInstructionMarks");
+    const clones = spyOn(hostServedRows, "cloneWithHiddenInfo");
     try {
         const rows: MessageLike[] = [s.user()];
         resolveCtxReduceAvailabilityFromMessages(s.sessionId, rows as never);
@@ -264,7 +264,7 @@ it("compaction-off never retries, so it takes no copy even while every open sign
         { providerID: "anthropic", modelID: "claude-opus-5-5" },
         true,
     );
-    const clones = spyOn(hostServedRows, "cloneKeepingCoveredInstructionMarks");
+    const clones = spyOn(hostServedRows, "cloneWithHiddenInfo");
     const held: boolean[] = [];
     observeSignedThinkingFitSnapshotForTests((observation) => held.push(observation.held));
     try {
@@ -286,11 +286,9 @@ it("compaction-off never retries, so it takes no copy even while every open sign
 it("a held over-window pass with no copy of its input is refused, logged once, and never retried or sent", async () => {
     const s = session("no-snapshot", { providerID: "anthropic", modelID: "claude-opus-5-5" });
     const logs = spyOn(logger, "sessionLog");
-    const clones = spyOn(hostServedRows, "cloneKeepingCoveredInstructionMarks").mockImplementation(
-        () => {
-            throw new DOMException("could not be cloned", "DataCloneError");
-        },
-    );
+    const clones = spyOn(hostServedRows, "cloneWithHiddenInfo").mockImplementation(() => {
+        throw new DOMException("could not be cloned", "DataCloneError");
+    });
     try {
         const rows: MessageLike[] = [s.user()];
         resolveCtxReduceAvailabilityFromMessages(s.sessionId, rows as never);

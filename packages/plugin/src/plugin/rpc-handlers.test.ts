@@ -536,6 +536,25 @@ describe("debug RPC guard", () => {
         ]);
     });
 
+    test("reports OpenCode 2 LKG system replay holders in total and per session", () => {
+        const memory = buildDebugMemoryUsage({
+            lkgSystemReplay: {
+                totalBytes: 300,
+                servedEntries: 2,
+                sessions: [{ sessionId: "ses_a", bytes: 100 }],
+            },
+        });
+        expect(memory.holders.lkgSystemReplay).toEqual({
+            sessionCount: 1,
+            servedEntries: 2,
+            estimatedBytes: 300,
+        });
+        expect(
+            memory.holders.sessions.find(({ sessionId }) => sessionId === "ses_a")
+                ?.lkgSystemReplayBytes,
+        ).toBe(100);
+    });
+
     test("does not register heap diagnostics when the flag is off by default", () => {
         const previous = process.env.MAGIC_CONTEXT_DEBUG_RPC;
         delete process.env.MAGIC_CONTEXT_DEBUG_RPC;

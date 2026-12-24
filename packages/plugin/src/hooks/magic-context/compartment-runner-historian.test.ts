@@ -1,5 +1,6 @@
 import { afterEach, expect, mock, spyOn, test } from "bun:test";
-import { rmSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import * as os from "node:os";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { withContentLanguageDirective } from "../../agents/language-directive";
@@ -809,3 +810,108 @@ test("historian cache admission skips fresh prompts, writes transient retries an
     expect(repairText).not.toBe(originalText);
     expect(requests.every((request) => !("cacheTail" in request.body))).toBe(true);
 });
+
+async function runFailingDumpForPrivacy(sessionId: string, directory: string): Promise<boolean> {
+    const executor: HiddenCompletionExecutor = {
+        capabilities: { tools: false, harness: "opencode" },
+        open: async () => ({ id: `child-${sessionId}` }),
+        attempt: async () => {},
+        collect: async () => ({
+            text: "invalid XML kept for diagnosis",
+            usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+            lengthCapped: false,
+        }),
+        close: async () => {},
+    };
+    const result = await runValidatedHistorianPass({
+        client: undefined,
+        hiddenCompletionExecutor: executor,
+        db: openDatabase(),
+        parentSessionId: sessionId,
+        sessionDirectory: directory,
+        prompt: "Messages 1-1:\n1: U: preserve this",
+        chunk: { startIndex: 1, endIndex: 1, lines: [{ ordinal: 1, messageId: "message-1" }] },
+        priorCompartments: [],
+        sequenceOffset: 0,
+        dumpLabelBase: "privacy-check",
+    });
+    return result.ok;
+}
+
+test("historian dumps fall back to the per-account folder when temp is blocked", async () => {
+    const root = createTestTempDirFromPath(join(tmpdir(), "mc-historian-fallback-"));
+    const tempBase = join(root, "tmp");
+    mkdirSync(tempBase, { recursive: true });
+    writeFileSync(join(tempBase, "opencode"), "blocking file");
+    const saved = {
+        TMPDIR: process.env.TMPDIR,
+        XDG_DATA_HOME: process.env.XDG_DATA_HOME,
+        MAGIC_CONTEXT_TEST_DATA_DIR: process.env.MAGIC_CONTEXT_TEST_DATA_DIR,
+    };
+    const tmpSpy = spyOn(os, "tmpdir").mockImplementation(() => tempBase);
+    try {
+        process.env.TMPDIR = tempBase;
+        process.env.XDG_DATA_HOME = join(root, "data");
+        process.env.MAGIC_CONTEXT_TEST_DATA_DIR = join(root, "data");
+        const sessionId = "ses-dump-fallback";
+        expect(await runFailingDumpForPrivacy(sessionId, root)).toBe(false);
+        const dumpDir = join(
+            root,
+            "data",
+            "cortexkit",
+            "magic-context",
+            "logs",
+            "opencode",
+            "historian",
+            sessionId,
+        );
+        const files = readdirSync(dumpDir).filter((name) => name.endsWith(".xml"));
+        expect(files.length).toBeGreaterThanOrEqual(1);
+        expect(existsSync(join(tempBase, "opencode", "magic-context"))).toBe(false);
+    } finally {
+        closeDatabase();
+        tmpSpy.mockRestore();
+        for (const [key, value] of Object.entries(saved)) {
+            if (value === undefined) delete process.env[key];
+            else process.env[key] = value;
+        }
+        rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test.skipIf(process.platform === "win32")(
+    "historian dump session folders are 0700 and dump files are 0600",
+    async () => {
+        const root = createTestTempDirFromPath(join(tmpdir(), "mc-historian-modes-"));
+        const tempBase = join(root, "tmp");
+        mkdirSync(tempBase, { recursive: true });
+        const saved = {
+            TMPDIR: process.env.TMPDIR,
+            XDG_DATA_HOME: process.env.XDG_DATA_HOME,
+            MAGIC_CONTEXT_TEST_DATA_DIR: process.env.MAGIC_CONTEXT_TEST_DATA_DIR,
+        };
+        const tmpSpy = spyOn(os, "tmpdir").mockImplementation(() => tempBase);
+        try {
+            process.env.TMPDIR = tempBase;
+            process.env.XDG_DATA_HOME = join(root, "data");
+            process.env.MAGIC_CONTEXT_TEST_DATA_DIR = join(root, "data");
+            const sessionId = "ses-dump-modes";
+            expect(await runFailingDumpForPrivacy(sessionId, root)).toBe(false);
+            const dumpDir = join(tempBase, "opencode", "magic-context", "historian", sessionId);
+            const files = readdirSync(dumpDir).filter((name) => name.endsWith(".xml"));
+            expect(files.length).toBeGreaterThanOrEqual(1);
+            expect(statSync(dumpDir).mode & 0o777).toBe(0o700);
+            for (const name of files) {
+                expect(statSync(join(dumpDir, name)).mode & 0o777).toBe(0o600);
+            }
+        } finally {
+            closeDatabase();
+            tmpSpy.mockRestore();
+            for (const [key, value] of Object.entries(saved)) {
+                if (value === undefined) delete process.env[key];
+                else process.env[key] = value;
+            }
+            rmSync(root, { recursive: true, force: true });
+        }
+    },
+);

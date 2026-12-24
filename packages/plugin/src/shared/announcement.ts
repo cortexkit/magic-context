@@ -17,8 +17,8 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import * as path from "node:path";
-import { compareSemverCore } from "../hooks/auto-update-checker/semver";
 import { getMagicContextStorageDir } from "./data-path";
+import { compareReleaseNumbers } from "./semver";
 import { ensureStorageDirectorySync, writeStorageFileAtomicSync } from "./storage-permissions";
 
 /**
@@ -133,9 +133,9 @@ export function shouldShowAnnouncement(): boolean {
     }
     // Show ONLY on a forward version change (current > stored). A bare string
     // inequality re-announced on a DOWNGRADE (0.27.0 → 0.26.0) or when stored
-    // state held an unexpected value. compareSemverCore returns null for
+    // state held an unexpected value. compareReleaseNumbers returns null for
     // non-semver input → treat conservatively (don't announce).
-    const ordering = compareSemverCore(ANNOUNCEMENT_VERSION, state.version);
+    const ordering = compareReleaseNumbers(ANNOUNCEMENT_VERSION, state.version);
     if (ordering === null) {
         // Stored version isn't parseable as semver but differs from current: only
         // announce when it's genuinely not the current string (avoids re-showing on

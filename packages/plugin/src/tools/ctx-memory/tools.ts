@@ -51,6 +51,7 @@ import {
     renderSingleStoreMigrationRequiredRefusal,
 } from "../../hooks/magic-context/single-store-refusal";
 import { sessionLog } from "../../shared/logger";
+import { isUniqueConstraintError } from "../../shared/sqlite";
 import { unwrapImitatedReducedArgs } from "../unwrap-imitated-reduced-args";
 import {
     CTX_MEMORY_CURATE_TOOL_NAME,
@@ -372,17 +373,13 @@ function inactiveMemoryError(id: number, action: "updating" | "merging" | "archi
     return `Error: Memory with ID ${id} is archived or superseded; restore it before ${action}.`;
 }
 
-function isUniqueConstraintError(error: unknown): boolean {
-    if (!(error instanceof Error)) {
-        return false;
-    }
-    const code = "code" in error ? (error as { code?: unknown }).code : undefined;
-    if (code === "SQLITE_CONSTRAINT_UNIQUE") {
-        return true;
-    }
-    // bun:sqlite sets SQLITE_CONSTRAINT_UNIQUE; node:sqlite may omit or remap
-    // the code. sqlite3_errmsg text is stable across adapters.
-    return /UNIQUE constraint failed/i.test(error.message);
+function isDuplicateMemoryError(error: unknown): boolean {
+    // An error rethrown without its code still carries sqlite3_errmsg's text,
+    // which is the same on every adapter.
+    return (
+        isUniqueConstraintError(error) ||
+        (error instanceof Error && /UNIQUE constraint failed/i.test(error.message))
+    );
 }
 
 const DUPLICATE_MEMORY_ERROR = (id: number): string =>
@@ -727,7 +724,7 @@ function createCtxMemoryTool(
                         });
                     });
                 } catch (error) {
-                    if (!isUniqueConstraintError(error)) {
+                    if (!isDuplicateMemoryError(error)) {
                         throw error;
                     }
                     const raced = getMemoryByHash(

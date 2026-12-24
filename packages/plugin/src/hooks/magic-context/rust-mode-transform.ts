@@ -153,6 +153,7 @@ import {
     messageContentFields,
     messageContentSnapshot,
     noteEntry,
+    onSlotDrop,
     signatureForFields,
     visitMessageContentFields,
 } from "./lkg-slot";
@@ -5053,10 +5054,18 @@ export function createRustModeTransform(
                             throw error;
                     }
                 } else {
+                    let dropped = false;
+                    const stopWatching = onSlotDrop((id) => {
+                        if (id === sessionId) dropped = true;
+                    });
                     try {
                         scheduleLkgCapture(() => {
                             const asyncStartedAt = performance.now();
                             try {
+                                // The slot was dropped after this request was served, for
+                                // example because the session was deleted. Saving now would
+                                // bring back what the drop removed.
+                                if (dropped) return;
                                 const result = commitRustCapture(state, capturePlan);
                                 endRecoveryAfterResetCapture();
                                 logTransformTiming(
@@ -5067,9 +5076,12 @@ export function createRustModeTransform(
                                 );
                             } catch (error) {
                                 captureFailed("async", error);
+                            } finally {
+                                stopWatching();
                             }
                         });
                     } catch (error) {
+                        stopWatching();
                         captureMode = "schedule_failed";
                         captureFailed("async", error);
                     }

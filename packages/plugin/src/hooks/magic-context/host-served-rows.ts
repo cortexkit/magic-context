@@ -210,21 +210,23 @@ export function takeCoveredInstructionRows<T extends { info: object }>(messages:
 }
 
 /**
- * A deep copy of `messages` whose covered instruction rows keep their mark.
- * Cloning drops the non-enumerable mark, and a pass re-run from the copy (the
- * signed-thinking fit retry) would then serve those rows as ordinary host rows
- * instead of setting them aside.
+ * A deep copy of `messages` that a pass can start again from. `structuredClone`
+ * drops non-enumerable fields, and `info` carries some that decide how a pass
+ * treats a message: the instruction-row marks above, and on OpenCode 2 the time
+ * a message was created (hidden when time markers are off). The copy keeps every
+ * such field, still non-enumerable, so the request bytes don't change.
  */
-export function cloneKeepingCoveredInstructionMarks<T extends { info: object }>(
-    messages: T[],
-): T[] {
+export function cloneWithHiddenInfo<T extends { info: object }>(messages: T[]): T[] {
     const copy = structuredClone(messages);
     messages.forEach((message, index) => {
         const copied = copy[index];
-        if (copied && isCoveredInstructionRow(message.info)) markCoveredInstructionRow(copied.info);
-        const row = hostInstructionRow(message.info);
-        if (copied && row !== undefined) markHostInstructionRow(copied.info, row);
-        if (copied && isRetiredInstructionRow(message.info)) markRetiredInstructionRow(copied.info);
+        if (!copied) return;
+        for (const [key, field] of Object.entries(Object.getOwnPropertyDescriptors(message.info)))
+            if (!field.enumerable)
+                Object.defineProperty(copied.info, key, {
+                    ...field,
+                    value: structuredClone(field.value),
+                });
     });
     return copy;
 }

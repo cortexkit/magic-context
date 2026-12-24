@@ -15,7 +15,7 @@ import {
 } from "../tools/light-descriptions";
 import type { HarnessId } from "./harness";
 import { piModelRefToCanonical } from "./harness-provider-map";
-import { detectConfigFile } from "./jsonc-parser";
+import { locateConfigFile } from "./jsonc-parser";
 import {
     type PromptSurfaceConfig,
     type PromptSurfacePreset,
@@ -112,8 +112,8 @@ function resolveUserConfigDirectory(options: CreatePromptSurfaceRuntimeOptions):
     if (options.userConfigDirectory) return resolve(options.userConfigDirectory);
 
     const sharedBase = cortexKitUserConfigBasePath();
-    const shared = detectConfigFile(sharedBase);
-    if (shared.format !== "none") return dirname(shared.path);
+    const shared = locateConfigFile(sharedBase);
+    if (shared.exists) return dirname(shared.path);
 
     if (options.harness) {
         const legacy = resolveLegacyConfigSourcesForHarness(
