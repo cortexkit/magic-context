@@ -266,6 +266,48 @@ describe("entry digest cache work per pass", () => {
         }
     });
 
+    it("reuses every entry when sessions take turns with more text than the total budget", () => {
+        const cache = new LkgEntryDigestCache({
+            sessionMaxBytes: 48_000,
+            totalMaxBytes: 48_000,
+            maxSessions: 4,
+        });
+        const sessions = ["a", "b", "c"].map((id) => history(id, 8, 4_000));
+        sessions.forEach((messages, index) => cache.digests(String(index), reloaded(messages)));
+        const work = workDuring(() => {
+            sessions.forEach((messages, index) => {
+                expect(cache.digests(String(index), reloaded(messages)).digests).toEqual(
+                    messages.map(lkgContentDigest),
+                );
+            });
+        });
+        expect({ flattened: work.flattenedMessages, hashed: work.hashedMessages }).toEqual({
+            flattened: 0,
+            hashed: 0,
+        });
+    });
+
+    it("rejects a cached digest when long text has an equal-length edit", () => {
+        const cache = new LkgEntryDigestCache({
+            sessionMaxBytes: 48_000,
+            totalMaxBytes: 48_000,
+            maxSessions: 1,
+        });
+        const messages = history("a", 1, 4_000);
+        const state = (messages[0]?.parts[1] as { state: { output: string } }).state;
+        const prefix = state.output.slice(0, -1);
+        for (const [before, after] of [["a", "b"], ["\ud800", "\ud801"], ["\ufffd", "\ud800"]]) {
+            state.output = prefix + before;
+            const old = cache.digests("a", messages).digests;
+            expect(cache.digests("a", reloaded(messages)).stats.reused).toBe(1);
+            state.output = prefix + after;
+            const changed = cache.digests("a", messages);
+            expect(changed.stats.reused).toBe(0);
+            expect(changed.digests).not.toEqual(old);
+            expect(changed.digests).toEqual(messages.map(lkgContentDigest));
+        }
+    });
+
     it("trims sessions to a fair share when another joins, and never exceeds the ceiling", () => {
         const cache = new LkgEntryDigestCache({
             sessionMaxBytes: 2_000_000,

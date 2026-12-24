@@ -148,7 +148,7 @@ function newMessage(random: Random, created: number, role?: "user" | "assistant"
     const id = `msg_${String(messageCounter).padStart(6, "0")}`;
     const chosenRole = role ?? (random() < 0.5 ? "user" : "assistant");
     const parts: Array<Record<string, unknown>> = [
-        { type: "text", text: `${id} says ${"lorem ".repeat(1 + Math.floor(random() * 20))}` },
+        { type: "text", text: `${id} says ${"lorem ".repeat(32 + Math.floor(random() * 100))}` },
     ];
     if (chosenRole === "assistant" && random() < 0.6) {
         const failed = random() < 0.2;
