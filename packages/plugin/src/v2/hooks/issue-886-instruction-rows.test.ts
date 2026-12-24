@@ -386,3 +386,51 @@ test("rows the OpenCode 2 hook restores after a host checkpoint go through the s
         await f.cleanup();
     }
 }, 60000);
+
+test("a HARD fold and its next defer omit retired instructions before an overlapping host window", async () => {
+    const f = await oc2ContextFixture(44886, {
+        ...options,
+        provider: "anthropic",
+        model: "claude-opus-5-5",
+    });
+    try {
+        f.compartment(4);
+        const anchorID = f.rows.at(-1)!.id;
+        const retired = catalogRow("REPEATED_CATALOG", [docs, github], [docs]);
+        f.instruction(retired, both);
+        const first = f.rows.at(-1)!.id;
+        f.instruction(retired, both);
+        const second = f.rows.at(-1)!.id;
+        const initial = await f.pass();
+        const anchor = initial.input.find((message) => message.id === anchorID)!;
+        expect(anchor).toBeDefined();
+        await f.fold(0);
+
+        const newest = catalogRow("NEW_CATALOG", [docs], [docs, github]);
+        f.instruction(newest, both);
+        f.user("Continue the review.", 60_000);
+        f.respondWithTool(
+            { name: "read", input: { filePath: "one.ts" }, output: "one" },
+            20_000,
+            "Reasoning signed for the earlier model.",
+        );
+        f.compartment(f.rows.length - 1);
+        f.idle(18);
+        f.setModel("claude-opus-5-6");
+        f.setSystem("Review the isolated project with the new model.");
+        f.user("Inspect the next module.", 1000);
+        const rebuilt = await f.pass();
+        expect(rebuilt.logs.join("\n")).toMatch(/rewrite permission: allowed=true ride=hardFold/);
+        expect(instructionTexts(rebuilt)).toEqual([newest]);
+        expect(retiredLiveInstructionIDs(f.db, f.session)).toEqual(new Set([first, second]));
+
+        f.respond(1, 20_000);
+        const deferred = await f.pass((draft) => draft.messages.splice(1, 0, anchor));
+        expect(deferred.inputIds).toContain(anchorID);
+        expect(deferred.logs.join("\n")).toMatch(/rewrite permission: allowed=false ride=none/);
+        expect(instructionTexts(deferred)).toEqual([newest]);
+        sameBytes(deferred, rebuilt);
+    } finally {
+        await f.cleanup();
+    }
+}, 60000);
