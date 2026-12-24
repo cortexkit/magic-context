@@ -340,6 +340,26 @@ describe("renderPiChangelog", () => {
         );
     });
 
+    it("renders a prerelease note with its full version in the link", () => {
+        withNotesDir(
+            {
+                "v0.50.0-rc.1.md": note("0.50.0-rc.1", "## Fixed\n\n- **RC:** body."),
+                "v0.49.9.md": note("0.49.9", "## Fixed\n\n- **Stable:** body."),
+            },
+            (dir) => {
+                const markdown = renderPiChangelog({ notesDir: dir });
+                expect(markdown).toContain("## [0.50.0-rc.1]");
+                expect(markdown).toContain(
+                    "[Full release notes](https://github.com/cortexkit/magic-context/releases/tag/v0.50.0-rc.1)",
+                );
+                const entries = parsePiChangelog(markdown);
+                expect(
+                    entries.map((entry) => `${entry.major}.${entry.minor}.${entry.patch}`),
+                ).toEqual(["0.50.0", "0.49.9"]);
+            },
+        );
+    });
+
     it("renders the repository's newest 30 release notes as short entries", () => {
         const markdown = renderPiChangelog({ notesDir: NOTES_DIR });
         const entries = parsePiChangelog(markdown);
@@ -347,12 +367,13 @@ describe("renderPiChangelog", () => {
         const selected = selectReleaseNotes(NOTES_DIR);
         for (let index = 0; index < entries.length; index += 1) {
             const entry = entries[index];
-            const version = `${entry.major}.${entry.minor}.${entry.patch}`;
-            expect(version).toBe(selected[index].version);
+            const selectedVersion = selected[index].version;
+            const coreVersion = selectedVersion.split(/[-+]/, 1)[0];
+            expect(`${entry.major}.${entry.minor}.${entry.patch}`).toBe(coreVersion);
             expect(entry.content).toContain("### ");
             expect(entry.content).toContain("\n- ");
             expect(entry.content).toContain(
-                `[Full release notes](https://github.com/cortexkit/magic-context/releases/tag/v${version})`,
+                `[Full release notes](https://github.com/cortexkit/magic-context/releases/tag/v${selectedVersion})`,
             );
         }
     });
