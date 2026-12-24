@@ -505,8 +505,6 @@ export function piEncodeChainTail(
 		for (const value of content) {
 			let block = object(value);
 			if (block?.type === "audio" || block?.type === "video") {
-				// No host before 19.6.0 has these blocks.
-				if (ompVersionBefore(ompHostVersion, [19, 6, 0])) return undefined;
 				const { type, videoId, preview } = block;
 				if (type === "audio" ? supportsAudio : readsVideo) {
 					if (user)

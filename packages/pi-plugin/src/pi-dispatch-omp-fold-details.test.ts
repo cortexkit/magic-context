@@ -222,53 +222,46 @@ describe("an extension's own API that hands the request to the host's Chat conve
 		expect(piPreparedDispatchRowLimit(prepared)).toBe(4);
 	});
 
-	test("a date reminder has to name the session's folder", async () => {
+	/** The request with a date reminder behind the last prompt. */
+	const reminded = async (cwd: string, sender: FoldModel) => {
 		const messages = stampFolds([
 			foldUser([foldText("prompt")]),
-			foldAssistant(model, [foldText("done")]),
+			foldAssistant(sender, [foldText("done")]),
 			foldUser([foldText("next")]),
 		]);
-		const reminded = async (cwd: string) => {
-			const { messages: sent } = host
-				.reminders()
-				.transform(
-					{ systemPrompt: ["system"], messages: host.convert(messages, model) },
-					"2026-01-01",
-					cwd,
-				);
-			// The host's later form of it: a developer message of its own.
-			const [first, ...rest] = sent;
-			const [reminder, ...content] = first.content;
-			return difference(
-				await host.encode(
-					[
-						{ ...first, content },
-						...rest,
-						{ role: "developer", content: reminder.text, timestamp: 9 },
-					],
-					model,
-				),
-				messages,
-				model,
-			);
-		};
-		expect(await reminded("/fixture")).toBeUndefined();
-		expect(await reminded("/elsewhere")).toBeDefined();
+		const { messages: sent } = host.reminders().transform(
+			{
+				systemPrompt: ["system"],
+				messages: host.convert(messages, sender),
+			},
+			"2026-01-01",
+			cwd,
+		);
+		const [first, ...rest] = sent;
+		const [reminder, ...content] = first.content;
+		return difference(
+			await host.encode(
+				[
+					{ ...first, content },
+					...rest,
+					{ role: "developer", content: reminder.text, timestamp: 9 },
+				],
+				sender,
+			),
+			messages,
+			sender,
+		);
+	};
+
+	test("a date reminder has to name the session's folder", async () => {
+		expect(await reminded("/fixture", model)).toBeUndefined();
+		expect(await reminded("/elsewhere", model)).toBeDefined();
 	});
 
-	test("the user's own compat settings shape the request", async () => {
-		const configured = {
-			...model,
-			compatConfig: { requiresAssistantAfterToolResult: true },
-		};
-		const messages = turn(
-			configured,
-			[[foldText("file body")]],
-			foldAssistant(configured, [foldText("done")]),
-			foldUser("next"),
-		);
+	test("the user's own compat settings decide the role of that reminder", async () => {
+		const compatConfig = { supportsDeveloperRole: true };
 		expect(
-			difference(await host.send(messages, configured), messages, configured),
+			await reminded("/fixture", { ...model, compatConfig } as FoldModel),
 		).toBeUndefined();
 	});
 

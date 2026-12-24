@@ -38,6 +38,7 @@ const models = {
 	"text and images": [["text", "image"], separate],
 	"text, images and audio": [["text", "image", "audio"], separate],
 	"text only": [["text"], separate],
+	"text and audio": [["text", "audio"], separate],
 	"Gemini 4": [["text", "image", "audio"], {}],
 	"Gemini 4 with outputs in JSON": [
 		["text", "image"],
