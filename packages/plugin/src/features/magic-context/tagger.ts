@@ -1,5 +1,9 @@
 import { getHarness } from "../../shared/harness";
-import type { Database, Statement as PreparedStatement } from "../../shared/sqlite";
+import {
+    type Database,
+    isUniqueConstraintError,
+    type Statement as PreparedStatement,
+} from "../../shared/sqlite";
 import { tagIdentityRevisionKey } from "./storage-tag-identity-revision";
 import {
     adoptNullOwnerToolTag,
@@ -385,14 +389,6 @@ export function createTagger(): Tagger {
             heapHolder.toolAccountingBySession.set(sessionId, map);
         }
         return map;
-    }
-
-    function isUniqueConstraintError(error: unknown): boolean {
-        return (
-            error instanceof Error &&
-            "code" in error &&
-            (error as { code?: unknown }).code === "SQLITE_CONSTRAINT_UNIQUE"
-        );
     }
 
     /**
