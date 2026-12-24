@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
 import { mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { isolatedTestGitEnv } from "../../../shared/test-git-env";
 import { createTestTempDirFromPath } from "../../../shared/test-temp-dir";
 
 import { createSmartNoteCapabilities, isSecretDeniedPath } from "./capabilities";
@@ -14,6 +16,25 @@ async function withTempDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
         await rm(dir, { recursive: true, force: true });
     }
 }
+
+test("gitTag gives the tag name also when the checkout has local changes", async () => {
+    await withTempDir(async (dir) => {
+        const git = (...args: string[]) =>
+            execFileSync("git", args, { cwd: dir, env: isolatedTestGitEnv(), stdio: "pipe" });
+        git("init", "-q");
+        await writeFile(path.join(dir, "file.txt"), "committed", "utf8");
+        git("add", "file.txt");
+        git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "one");
+        git("tag", "v1.2.3");
+        const cap = createSmartNoteCapabilities({
+            projectRoot: dir,
+            signal: new AbortController().signal,
+        });
+        expect(await cap.gitTag()).toBe("v1.2.3");
+        await writeFile(path.join(dir, "file.txt"), "changed", "utf8");
+        expect(await cap.gitTag()).toBe("v1.2.3");
+    });
+});
 
 describe("smart-note readFile capability", () => {
     test("reads regular project files", async () => {
