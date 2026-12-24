@@ -129,6 +129,11 @@ fusiform-protocol = { version = "=0.110.0", default-features = false }
 # window on (`dreamer::lease::monotonic_ms`).
 nix = { version = "0.31.3", features = ["dir", "fs", "signal", "time", "user"] }
 
+[target.'cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))'.dependencies]
+# sha2 0.10 uses an Arm chip's SHA-256 instructions only with `asm`; on x86-64
+# it finds them by itself. Windows can't assemble the feature's sources.
+sha2 = { workspace = true, features = ["asm"] }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "=0.61.2", default-features = false, features = ["Win32_Storage_FileSystem", "Win32_System_SystemInformation"] }
 
