@@ -14,7 +14,9 @@ import {
     getLastIndexedOrdinal,
     getUndoneIndexBoundary,
     indexMessagesAfterOrdinal,
+    MessageIndexDiverged,
     markMessageIndexDirty,
+    messageIndexSweptKey,
 } from "./message-index";
 import {
     __resetMessageIndexAsyncForTests,
@@ -112,6 +114,12 @@ function hostFile() {
         },
         remove: (from: number) =>
             raw.prepare("DELETE FROM session_message WHERE seq >= ?").run(from),
+        ids: () =>
+            (
+                raw.prepare("SELECT id FROM session_message ORDER BY seq").all() as Array<{
+                    id: string;
+                }>
+            ).map((row) => row.id),
         close: () => raw.close(),
     };
 }
@@ -124,6 +132,14 @@ const indexedIds = () =>
             )
             .all(SESSION) as Array<{ id: string }>
     ).map((row) => row.id);
+/** Mark all rows as they are now. A row that is deleted and written again loses the mark. */
+const stampRows = () => db.exec("UPDATE message_history_source SET harness = 'stamped'");
+const countStamped = () =>
+    (
+        db
+            .prepare("SELECT count(*) AS n FROM message_history_source WHERE harness = 'stamped'")
+            .get() as { n: number }
+    ).n;
 const isFound = (id: string) =>
     searchMessageHistory(db, {
         sessionId: SESSION,
@@ -438,4 +454,110 @@ it("a finished message that the host cannot place yet is left to a run", async (
     scheduleIncrementalIndex(db, SESSION, "m-4", () => null);
     await settled();
     expect(indexedIds()).toEqual(["m-1", "m-2", "m-3", "m-4"]);
+});
+
+describe("what proves another history", () => {
+    it("is also the message in front of a page", () => {
+        indexMessagesAfterOrdinal(db, SESSION, history(3), 0);
+        const write = (id: string) => () =>
+            indexMessagesAfterOrdinal(db, SESSION, [message("m-4", 4)], 3, 4, undefined, {
+                ordinal: 3,
+                id,
+            });
+        expect(write("x-3")).toThrow(MessageIndexDiverged);
+        expect(indexedIds()).toEqual(["m-1", "m-2", "m-3"]);
+        write("m-3")();
+        expect(indexedIds()).toEqual(["m-1", "m-2", "m-3", "m-4"]);
+    });
+
+    it("is told to the worker, for a host that changes after the comparison", async () => {
+        const file = hostFile();
+        const real = createMessageIndexReconciler(db, () => false);
+        let changed = false;
+        const worker = Object.assign(Object.create(real) as Reconciler, {
+            page: (input: Parameters<Reconciler["page"]>[0]) => {
+                if (!changed) {
+                    changed = true;
+                    // Another process undoes the end of the chat and goes on.
+                    file.remove(4);
+                    file.append("n-4", "n-5", "n-6");
+                }
+                return real.page(input);
+            },
+        });
+        try {
+            file.append("m-1", "m-2", "m-3", "m-4");
+            const messages = history(4);
+            indexMessagesAfterOrdinal(db, SESSION, messages, 0);
+            // The one-time comparison of the chat is over, so it cannot repair this later.
+            db.prepare("INSERT INTO schema_migrations_meta(key,value) VALUES (?,'done')").run(
+                messageIndexSweptKey(SESSION),
+            );
+            file.append("m-5", "m-6");
+            scheduleReconciliation(db, SESSION, { ...file.reader, reconciliationWorker: worker });
+            await settled();
+            expect(changed).toBe(true);
+            expect(indexedIds()).toEqual(file.ids());
+        } finally {
+            await real.stop();
+            file.close();
+        }
+    });
+
+    it("has to be found twice, because one search can see two states of the host", async () => {
+        const host = hostOf(history(4));
+        indexMessagesAfterOrdinal(db, SESSION, host.messages, 0);
+        stampRows();
+        let reads = 0;
+        scheduleReconciliation(db, SESSION, {
+            ...host,
+            readIds: (...args: Parameters<typeof host.readIds>) =>
+                reads++ === 0 ? ["torn"] : host.readIds(...args),
+        });
+        await settled();
+        expect(reads).toBeGreaterThan(1);
+        expect(countStamped()).toBe(4);
+    });
+
+    it("is not an older view of a branch", async () => {
+        const host = hostOf(history(4));
+        indexMessagesAfterOrdinal(db, SESSION, host.messages, 0);
+        // The user went to another branch and then to another session, so only the branch
+        // from before is left.
+        host.messages = [...history(2), message("old-3", 3), message("old-4", 4)];
+        scheduleReconciliation(db, SESSION, { ...host, hasCurrentView: () => false });
+        await settled();
+        expect(indexedIds()).toEqual(["m-1", "m-2", "m-3", "m-4"]);
+        expect(getUndoneIndexBoundary(db, SESSION)).toBeNull();
+    });
+});
+
+it("a count from before an undo by another process is not used again", async () => {
+    const file = hostFile();
+    try {
+        file.append(...history(10).map((entry) => entry.id));
+        const source = { ...file.reader, storePath: undefined };
+        scheduleReconciliation(db, SESSION, source);
+        await settled();
+        expect(indexedIds()).toEqual(file.ids());
+        file.remove(8);
+        file.append("n-8", "n-9");
+        scheduleReconciliation(db, SESSION, source);
+        await settled();
+        expect(indexedIds()).toEqual(file.ids());
+    } finally {
+        file.close();
+    }
+});
+
+it("a chat goes on after the comparison of stored texts found another history", async () => {
+    // An older version put a message of an undone history into the middle. The end is the
+    // host's, so only the comparison finds it, and nothing touches the chat after that.
+    const host = hostOf(history(150));
+    const mixed = host.messages.map((entry) => (entry.ordinal === 70 ? message("x", 70) : entry));
+    indexMessagesAfterOrdinal(db, SESSION, mixed, 0);
+    scheduleReconciliation(db, SESSION, host);
+    await settled();
+    expect(getUndoneIndexBoundary(db, SESSION)).toBeNull();
+    expect(indexedIds()).toEqual(host.messages.map((entry) => entry.id));
 });

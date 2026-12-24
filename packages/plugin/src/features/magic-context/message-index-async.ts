@@ -385,8 +385,6 @@ function hostHistory(
         return lastRead;
     };
     const isHostMessageAt: IsHostMessageAt = (messageId, ordinal) => {
-        // The host may have an older copy of the chat that ends in front of it.
-        if (ordinal > count()) return undefined;
         if (source.orderOf && source.getCountAfterRevision && revision !== undefined) {
             // Counting from the end stays small near the end, where an undo is. The
             // paged read would walk every row before the position.
@@ -1323,7 +1321,9 @@ async function settleUndo(
         if (undo?.ask) {
             const kept = source && findKeptByHost(db, sessionId, source, ready);
             if (kept !== undefined) {
-                undo.kept = Math.min(undo.kept ?? kept, kept);
+                // The host answers after all undos it announced, so its answer includes an
+                // undo whose position was known already.
+                undo.kept = kept;
                 undo.ask = false;
                 // Another branch can begin inside the last common message.
                 heapHolder.endReadSessions.delete(sessionId);
