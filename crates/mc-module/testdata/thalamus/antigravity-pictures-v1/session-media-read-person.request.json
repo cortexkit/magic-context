@@ -1,0 +1,8 @@
+{
+  "method": "session.media_read",
+  "params": {
+    "length": 2097152,
+    "offset": 0,
+    "sha256": "6e559f2daeb4e45546f808456db3aac64e14154870058b54fc9d9319d7e5dc30"
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "method": "session.upload_append",
+  "params": {
+    "data": "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGO4IycHRAwQCgAhpgRhTxp8CQAAAABJRU5ErkJggg==",
+    "offset": 0,
+    "upload_id": "7764e68e-9a83-4cce-adea-7c9cd994dc2a"
+  }
+}

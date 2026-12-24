@@ -1,0 +1,190 @@
+{
+  "history_version": 0,
+  "incarnation": "inc_21a0c24bb93e4824945c04db7b626446",
+  "messages": [
+    {
+      "mid": "step-0",
+      "ordinal": 1,
+      "row": {
+        "parts": [
+          {
+            "part": "0",
+            "text": "Hello.",
+            "type": "text"
+          }
+        ],
+        "role": "user",
+        "sender": "prefrontal-core",
+        "text": "Hello."
+      },
+      "written_at": 1798103909561
+    },
+    {
+      "mid": "step-1",
+      "ordinal": 2,
+      "row": {
+        "model": "antigravity-gemini-4-neon",
+        "parts": [
+          {
+            "part": "0",
+            "text": "Stand-in final response.",
+            "type": "text"
+          }
+        ],
+        "role": "assistant",
+        "text": "Stand-in final response."
+      },
+      "written_at": 1798103909666
+    },
+    {
+      "mid": "step-2",
+      "ordinal": 3,
+      "row": {
+        "parts": [
+          {
+            "part": "0",
+            "text": "ANTIGRAVITY_READER_SAMPLE: Please echo the sample text.",
+            "type": "text"
+          },
+          {
+            "media": {
+              "byte_size": 73,
+              "height": 2,
+              "kind": "image",
+              "mime": "image/png",
+              "sha256": "6e559f2daeb4e45546f808456db3aac64e14154870058b54fc9d9319d7e5dc30",
+              "type": "media_ref",
+              "width": 2
+            },
+            "mime": "image/png",
+            "part": "1",
+            "type": "file"
+          }
+        ],
+        "role": "user",
+        "sender": "prefrontal-core",
+        "text": "ANTIGRAVITY_READER_SAMPLE: Please echo the sample text."
+      },
+      "written_at": 1798103910136
+    },
+    {
+      "mid": "step-3",
+      "ordinal": 4,
+      "row": {
+        "model": "antigravity-gemini-4-neon",
+        "parts": [
+          {
+            "part": "0",
+            "text": "I will echo the sample text.",
+            "type": "text"
+          },
+          {
+            "arguments": "{\"text\":\"sample text\",\"toolSummary\":\"Echo text\"}",
+            "call_key": "g:ad61a07c-79f8-487f-8662-d2a1e9da29d3/step-3/c96a3b04-8759-4714-81c1-ad88615eb863",
+            "finished_at": 1798103910928,
+            "name": "echo",
+            "part": "1",
+            "schema_pin": "tp1:echo:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
+            "started_at": 1798103910285,
+            "tool_call_id": "c96a3b04-8759-4714-81c1-ad88615eb863",
+            "type": "tool_call"
+          }
+        ],
+        "role": "assistant",
+        "text": "I will echo the sample text."
+      },
+      "written_at": 1798103910161
+    },
+    {
+      "mid": "step-4",
+      "ordinal": 5,
+      "row": {
+        "parts": [
+          {
+            "content": "SEEN",
+            "files": [
+              {
+                "media": {
+                  "byte_size": 73,
+                  "height": 2,
+                  "kind": "image",
+                  "mime": "image/png",
+                  "sha256": "8b6afd82652864a96a6545f94179534bc6408653086436b61c84ce0272b75ea0",
+                  "type": "media_ref",
+                  "width": 2
+                },
+                "mime": "image/png"
+              },
+              {
+                "media": {
+                  "byte_size": 1800000,
+                  "height": 2,
+                  "kind": "image",
+                  "mime": "image/png",
+                  "sha256": "cf421e2dc1ec3f6e66102c50f09cc355aca92fc06fcbf10628e8e885aef144a9",
+                  "type": "media_ref",
+                  "width": 2
+                },
+                "mime": "image/png"
+              }
+            ],
+            "part": "0",
+            "tool_call_id": "c96a3b04-8759-4714-81c1-ad88615eb863",
+            "type": "tool_result"
+          }
+        ],
+        "role": "tool",
+        "text": ""
+      },
+      "written_at": 1798103910235
+    },
+    {
+      "mid": "step-5",
+      "ordinal": 6,
+      "row": {
+        "parts": [
+          {
+            "part": "0",
+            "text": "And this one?",
+            "type": "text"
+          },
+          {
+            "media": {
+              "byte_size": 73,
+              "height": 2,
+              "kind": "image",
+              "mime": "image/png",
+              "sha256": "45868f1e527751c668c906f6c543b253f8626613bb3ff8a3250b5317c267920b",
+              "type": "media_ref",
+              "width": 2
+            },
+            "mime": "image/png",
+            "part": "1",
+            "type": "file"
+          }
+        ],
+        "role": "user",
+        "sender": "prefrontal-core",
+        "text": "And this one?"
+      },
+      "written_at": 1798103911135
+    },
+    {
+      "mid": "step-6",
+      "ordinal": 7,
+      "row": {
+        "model": "antigravity-gemini-4-neon",
+        "parts": [
+          {
+            "part": "0",
+            "text": "Stand-in final response.",
+            "type": "text"
+          }
+        ],
+        "role": "assistant",
+        "text": "Stand-in final response."
+      },
+      "written_at": 1798103911153
+    }
+  ]
+}

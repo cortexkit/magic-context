@@ -469,7 +469,7 @@ fn source_of_recorded_list(value: &mut Value) -> ClosedFixture {
 #[test]
 fn closed_move_runs_thalamus_recorded_lists() {
     let folder =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/thalamus-move-list-v2.4");
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/thalamus-move-list-v2.5");
     for (name, destination_cut) in [
         (
             "opencode2-to-claude-code",

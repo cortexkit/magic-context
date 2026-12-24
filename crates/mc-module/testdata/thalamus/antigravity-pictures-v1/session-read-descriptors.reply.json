@@ -1,0 +1,368 @@
+{
+  "head": {
+    "session": "b4a23d79216825fd",
+    "sub_index": 0,
+    "wal_seq": 15
+  },
+  "history_version": 0,
+  "incarnation": "inc_21a0c24bb93e4824945c04db7b626446",
+  "messages": [
+    {
+      "delivered_as": {
+        "mode": "idle_start"
+      },
+      "digest": "b520be8e2849ab73da14cfc4026dd5d8a2b856773323931137c3156b674d9124",
+      "message": {
+        "createdAt": 1798103909561,
+        "finishedAt": null,
+        "id": "step-0",
+        "kind": "prompt",
+        "parts": [
+          {
+            "text": "Hello."
+          }
+        ],
+        "role": "user",
+        "status": 3,
+        "stepDigest": "1c600988ec01678b0d91fe6cfd601f4334f10ac09216f72005ff9ca2796de62b",
+        "stopReason": null,
+        "toolCallId": "",
+        "toolName": "",
+        "trajectoryId": ""
+      },
+      "mid": "step-0",
+      "ordinal": 1,
+      "part_digests": [
+        {
+          "digest": "72931acb574fb4d23afd011196efee8f835339a55ae9802254d9050c527e4cd5",
+          "part": "0"
+        }
+      ],
+      "role": "user",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_4f6b4817c97519a325f1a695"
+      },
+      "time": null,
+      "tool_calls": [],
+      "written_at": 1798103909561
+    },
+    {
+      "digest": "410ea6e590eb2a68a9543cf259c2a8833002cfa0621c5beff14c5212fcba8f3c",
+      "message": {
+        "createdAt": 1798103909666,
+        "finishedAt": 1798103909717,
+        "id": "step-1",
+        "kind": "model",
+        "parts": [
+          {
+            "text": "Stand-in final response."
+          }
+        ],
+        "role": "model",
+        "status": 3,
+        "stepDigest": "0fff9438345927bca9e8a69ceecf0a579b7d0160bb8d22570335e8acef529d41",
+        "stopReason": 2,
+        "toolCallId": "",
+        "toolName": "",
+        "trajectoryId": ""
+      },
+      "mid": "step-1",
+      "ordinal": 2,
+      "part_digests": [
+        {
+          "digest": "cc2c09982c28b35feeca94bbf5e402bd24fa6a29a1e4d622e69f6653bc265e17",
+          "part": "0"
+        }
+      ],
+      "role": "assistant",
+      "run": {
+        "episode": "1",
+        "final": true,
+        "run_id": "run_4f6b4817c97519a325f1a695"
+      },
+      "time": null,
+      "tool_calls": [],
+      "written_at": 1798103909666
+    },
+    {
+      "delivered_as": {
+        "mode": "idle_start"
+      },
+      "digest": "cf01e05bb4e9247e2f09b8fd220667a84dad501e68798f6366fa35ee065dff68",
+      "message": {
+        "createdAt": 1798103910136,
+        "finishedAt": null,
+        "id": "step-2",
+        "kind": "prompt",
+        "parts": [
+          {
+            "text": "ANTIGRAVITY_READER_SAMPLE: Please echo the sample text."
+          },
+          {
+            "inlineData": {
+              "byte_size": 73,
+              "height": 2,
+              "kind": "image",
+              "mime": "image/png",
+              "sha256": "6e559f2daeb4e45546f808456db3aac64e14154870058b54fc9d9319d7e5dc30",
+              "type": "media_ref",
+              "width": 2
+            }
+          }
+        ],
+        "role": "user",
+        "status": 3,
+        "stepDigest": "8164e81bc447bc039a0e1f9be581477321f702e8575a8ed4de8978be53ca3b1c",
+        "stopReason": null,
+        "toolCallId": "",
+        "toolName": "",
+        "trajectoryId": ""
+      },
+      "mid": "step-2",
+      "ordinal": 3,
+      "part_digests": [
+        {
+          "digest": "d0f644b41c246c422cd6192dadf13bd3d72b146d568d19747cb91eb2e61b79d4",
+          "part": "0"
+        },
+        {
+          "digest": "736a9f712e20608392f9832f2ebc39db6ce8334fc02679d53277d7db75f7b71f",
+          "part": "1"
+        }
+      ],
+      "role": "user",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_588c94d5659ae925ae034160"
+      },
+      "time": null,
+      "tool_calls": [],
+      "written_at": 1798103910136
+    },
+    {
+      "digest": "1bffcfacd092fac03101513ab07711a95e116a7d75e7dc3be45793ce72afa03b",
+      "message": {
+        "createdAt": 1798103910161,
+        "finishedAt": 1798103910235,
+        "id": "step-3",
+        "kind": "model",
+        "parts": [
+          {
+            "text": "I will echo the sample text."
+          },
+          {
+            "functionCall": {
+              "args": {
+                "text": "sample text",
+                "toolSummary": "Echo text"
+              },
+              "id": "c96a3b04-8759-4714-81c1-ad88615eb863",
+              "name": "mcp_thalamus_echo"
+            },
+            "thoughtSignature": "YWd5U2lnRWNobw=="
+          }
+        ],
+        "role": "model",
+        "status": 3,
+        "stepDigest": "2cd901b7d2b677f5571962635b1910c2020a151ad829ebca1bdf896e6ba39e3c",
+        "stopReason": 2,
+        "toolCallId": "",
+        "toolName": "",
+        "trajectoryId": ""
+      },
+      "mid": "step-3",
+      "ordinal": 4,
+      "part_digests": [
+        {
+          "digest": "946235b177e2d9116dc74c48194011241814c5abe95d66adc7fc921fbc00374f",
+          "part": "0"
+        },
+        {
+          "digest": "729a4235678645215997f00f44df94c860cea932f2100691fd24a8761484b1e0",
+          "part": "1"
+        }
+      ],
+      "role": "assistant",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_588c94d5659ae925ae034160"
+      },
+      "time": null,
+      "tool_calls": [
+        {
+          "call_key": "g:ad61a07c-79f8-487f-8662-d2a1e9da29d3/step-3/c96a3b04-8759-4714-81c1-ad88615eb863",
+          "dispatched_to": "prefrontal-core",
+          "indeterminate": false,
+          "tool_call_id": "c96a3b04-8759-4714-81c1-ad88615eb863"
+        }
+      ],
+      "written_at": 1798103910161
+    },
+    {
+      "digest": "e9f5c4651c3ff0f3f645e62ac00e83621a90764a028d7b0d0eda99b08dc7cc9b",
+      "message": {
+        "createdAt": 1798103910235,
+        "finishedAt": 1798103911062,
+        "id": "step-4",
+        "kind": "tool",
+        "parts": [
+          {
+            "functionResponse": {
+              "id": "c96a3b04-8759-4714-81c1-ad88615eb863",
+              "name": "mcp_thalamus_echo",
+              "parts": [
+                {
+                  "inlineData": {
+                    "byte_size": 73,
+                    "height": 2,
+                    "kind": "image",
+                    "mime": "image/png",
+                    "sha256": "8b6afd82652864a96a6545f94179534bc6408653086436b61c84ce0272b75ea0",
+                    "type": "media_ref",
+                    "width": 2
+                  }
+                },
+                {
+                  "inlineData": {
+                    "byte_size": 1800000,
+                    "height": 2,
+                    "kind": "image",
+                    "mime": "image/png",
+                    "sha256": "cf421e2dc1ec3f6e66102c50f09cc355aca92fc06fcbf10628e8e885aef144a9",
+                    "type": "media_ref",
+                    "width": 2
+                  }
+                }
+              ],
+              "response": {
+                "output": "SEEN"
+              }
+            }
+          }
+        ],
+        "role": "user",
+        "status": 3,
+        "stepDigest": "8e809e22035772731566f04b3f812a6ba9dd98f9b9249b0c0b89173bb5cc6509",
+        "stopReason": null,
+        "toolCallId": "c96a3b04-8759-4714-81c1-ad88615eb863",
+        "toolName": "mcp_thalamus_echo",
+        "trajectoryId": "22e07dea-e4b8-47f1-bd2b-4074454dc2bd"
+      },
+      "mid": "step-4",
+      "ordinal": 5,
+      "part_digests": [
+        {
+          "digest": "d3fd3c15131425dff39fcce6c0eac3c784082e76de84eefaa5580dc6ca3617b5",
+          "part": "0"
+        }
+      ],
+      "role": "user",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_588c94d5659ae925ae034160"
+      },
+      "time": null,
+      "tool_calls": [],
+      "written_at": 1798103910235
+    },
+    {
+      "delivered_as": {
+        "mode": "steer"
+      },
+      "digest": "54fd3aad428c188ba567978e82c9d739a8a3d3e8fe32c3a934cb260a2800f8b0",
+      "message": {
+        "createdAt": 1798103911135,
+        "finishedAt": null,
+        "id": "step-5",
+        "kind": "prompt",
+        "parts": [
+          {
+            "text": "And this one?"
+          },
+          {
+            "inlineData": {
+              "byte_size": 73,
+              "height": 2,
+              "kind": "image",
+              "mime": "image/png",
+              "sha256": "45868f1e527751c668c906f6c543b253f8626613bb3ff8a3250b5317c267920b",
+              "type": "media_ref",
+              "width": 2
+            }
+          }
+        ],
+        "role": "user",
+        "status": 3,
+        "stepDigest": "63ae2ce0945661f5bc81271b9a9427245929832179f8b57366272c763ead92a3",
+        "stopReason": null,
+        "toolCallId": "",
+        "toolName": "",
+        "trajectoryId": ""
+      },
+      "mid": "step-5",
+      "ordinal": 6,
+      "part_digests": [
+        {
+          "digest": "b4307b0f6b1ad9d69c640415c21f3548adcf5cb4eeccac55809eb96b51779c68",
+          "part": "0"
+        },
+        {
+          "digest": "cbb99a922caaa95bc60bb1e8b5b4cee745bb22180053e6a1622b997f27a15216",
+          "part": "1"
+        }
+      ],
+      "role": "user",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_588c94d5659ae925ae034160"
+      },
+      "time": null,
+      "tool_calls": [],
+      "written_at": 1798103911135
+    },
+    {
+      "digest": "fe4230daa3b53cc267b43942dd699a134d21037f0355d1af3958856d844ec8cf",
+      "message": {
+        "createdAt": 1798103911153,
+        "finishedAt": 1798103911265,
+        "id": "step-6",
+        "kind": "model",
+        "parts": [
+          {
+            "text": "Stand-in final response."
+          }
+        ],
+        "role": "model",
+        "status": 3,
+        "stepDigest": "ab9912cc61404480a3657a0d07b118b0f914274e9a83536cc8432fa46368e7d5",
+        "stopReason": 2,
+        "toolCallId": "",
+        "toolName": "",
+        "trajectoryId": ""
+      },
+      "mid": "step-6",
+      "ordinal": 7,
+      "part_digests": [
+        {
+          "digest": "cc2c09982c28b35feeca94bbf5e402bd24fa6a29a1e4d622e69f6653bc265e17",
+          "part": "0"
+        }
+      ],
+      "role": "assistant",
+      "run": {
+        "episode": "1",
+        "final": true,
+        "run_id": "run_588c94d5659ae925ae034160"
+      },
+      "time": null,
+      "tool_calls": [],
+      "written_at": 1798103911153
+    }
+  ]
+}

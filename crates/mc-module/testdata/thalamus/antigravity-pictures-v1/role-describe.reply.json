@@ -1,0 +1,173 @@
+{
+  "result": {
+    "capabilities": [
+      "tool_routes",
+      "plans",
+      "adopt",
+      "structured_output",
+      "submit_streamed_siblings",
+      "queue",
+      "steer",
+      "send_status",
+      "run_status",
+      "run_ops",
+      "run_cancel",
+      "run_cancel_by_interrupt",
+      "delivery_order",
+      "transcript_reads",
+      "host_history",
+      "history_display",
+      "read_display_facts",
+      "call_identity",
+      "app_readers",
+      "session_change",
+      "plan_notes",
+      "tool_versions",
+      "plan_view",
+      "turn_end_word",
+      "head_selection",
+      "step_events",
+      "run_usage",
+      "session_usage",
+      "message_marks",
+      "notice_with_speaks_for",
+      "notice_keep",
+      "notices",
+      "call_yield",
+      "notice_yield",
+      "client_message_id",
+      "retract",
+      "retract_own_send",
+      "send_promote",
+      "interrupt",
+      "interrupt_reason",
+      "stop_all",
+      "send_ids",
+      "head_sender",
+      "sender_succession",
+      "template_datetime",
+      "system_text_default",
+      "rich_ui_stamp",
+      "streaming",
+      "live_events",
+      "message_senders",
+      "run_tool_calls",
+      "finish_reason",
+      "max_steps",
+      "max_output_tokens",
+      "no_tools",
+      "turn_directives",
+      "user_commands",
+      "tag_read",
+      "tag_read_history",
+      "admission_reports",
+      "retention",
+      "session_retention",
+      "fork_answer",
+      "attachments",
+      "media_refs",
+      "tool_media_refs",
+      "reply_method",
+      "serves",
+      "agent-data/v1",
+      "harness_move",
+      "ordered_hook_phases"
+    ],
+    "delivery_order_modes": [
+      "tool_result",
+      "steer",
+      "idle_start"
+    ],
+    "extensions": [
+      "harness.host_start"
+    ],
+    "fork_idle_s": 600,
+    "harness_move": {
+      "exports": [],
+      "format": "harness-move/v1",
+      "imports": [],
+      "within": [
+        {
+          "from": "opencode2",
+          "to": "claude-code"
+        },
+        {
+          "from": "claude-code",
+          "to": "opencode2"
+        },
+        {
+          "from": "opencode2",
+          "to": "antigravity"
+        },
+        {
+          "from": "claude-code",
+          "to": "antigravity"
+        }
+      ]
+    },
+    "implementation_version": "0.1.0",
+    "majors": [
+      {
+        "ops": [
+          "role.describe",
+          "session.baseline",
+          "session.send",
+          "session.send_status",
+          "send.status",
+          "session.read",
+          "session.plan_view",
+          "session.history",
+          "session.head",
+          "session.subscribe",
+          "session.refresh",
+          "session.refresh_policy",
+          "session.flush_prefix",
+          "run.result",
+          "run.status",
+          "run.cancel",
+          "session.adopt",
+          "session.retract",
+          "session.promote",
+          "session.stop_all",
+          "session.release",
+          "run.tool_calls",
+          "session.fork_prepare",
+          "session.fork_ask",
+          "session.fork_end",
+          "session.upload_begin",
+          "session.upload_append",
+          "session.upload_status",
+          "session.upload_commit",
+          "session.media_read",
+          "session.user_command",
+          "session.user_command_status"
+        ],
+        "stability": "alpha",
+        "version": "llm-runner/v1"
+      }
+    ],
+    "max_bytes": {
+      "default": 1048576,
+      "maximum": 3145728
+    },
+    "retention": {
+      "delete_within_ms": 300000,
+      "max_seconds": 31536000
+    },
+    "session_capabilities_from": "admission",
+    "session_retention": {
+      "deletion_waits_for_readers": true,
+      "max_days": 365,
+      "max_unreleased_hold_ms": 300000,
+      "release_expect": true,
+      "required": false
+    },
+    "step_events": {
+      "granularity": "per_completed_step",
+      "history_key": "harness"
+    },
+    "step_hooks": [
+      "pre_tool"
+    ]
+  }
+}

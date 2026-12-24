@@ -1,0 +1,162 @@
+{
+  "entries": [
+    {
+      "digest": "0f6c9a0e52727a37b17a49ec6fd24e358e17fe4ed3f80c8d1c798c05fe90a6d3",
+      "mid": "step-0",
+      "ordinal": 1,
+      "parts": [
+        {
+          "digest": "5910fe6ce109519ed202ac0c952aa8fc7e90f25bf31f994074982e6ae3e5add0",
+          "id": "0",
+          "kind": "text",
+          "tag": 1,
+          "text": "Hello.",
+          "tokens": {
+            "count": 5
+          }
+        }
+      ],
+      "role": "user",
+      "written_at": 1798103909260
+    },
+    {
+      "digest": "b0315e3f905e4db9d30b672a9c639f086313f83aa19323e0ea134425148e8637",
+      "mid": "step-1",
+      "ordinal": 2,
+      "parts": [
+        {
+          "digest": "1386a88cd235f8a64695fb413d8fbc4b6507af5faf0635a07f7a060aa84c112d",
+          "id": "0",
+          "kind": "text",
+          "tag": 2,
+          "text": "Stand-in final response.",
+          "tokens": {
+            "count": 9
+          }
+        }
+      ],
+      "role": "assistant",
+      "written_at": 1798103909332
+    },
+    {
+      "digest": "81c3328ab13e8d9fb5f534fad7186e5005c28ab5eaad8965601b4a93cc6ccc7b",
+      "mid": "step-2",
+      "ordinal": 3,
+      "parts": [
+        {
+          "digest": "4b5745e7595b8df55868317faeafc6d5a115bab967231f28395c1f65e031662e",
+          "id": "0",
+          "kind": "text",
+          "tag": 3,
+          "text": "ANTIGRAVITY_READER_SAMPLE: Please echo the sample text.",
+          "tokens": {
+            "count": 18
+          }
+        },
+        {
+          "digest": "8546d6bc4bd3b2c488e1d59f6bd978d54e934a3223ecabfae642b9016c98def2",
+          "height": 2,
+          "id": "1",
+          "kind": "file",
+          "mime": "image/png",
+          "size": 73,
+          "transport": "inline",
+          "width": 2
+        }
+      ],
+      "role": "user",
+      "written_at": 1798103910347
+    },
+    {
+      "digest": "ef22bdada8568e6c7bd26ff0ae64e397066ab42cea41cabd4c97fd64b120372f",
+      "mid": "step-3",
+      "ordinal": 4,
+      "parts": [
+        {
+          "digest": "385cfa852b23f44220a6f9f63ad6de8bc25ef17dff8028f4d4b3b57a3c76f204",
+          "id": "0",
+          "kind": "text",
+          "tag": 4,
+          "text": "I will echo the sample text.",
+          "tokens": {
+            "count": 10
+          }
+        },
+        {
+          "attachments": [
+            {
+              "height": 2,
+              "id": "0",
+              "kind": "file",
+              "mime": "image/png",
+              "size": 73,
+              "transport": "inline",
+              "width": 2
+            },
+            {
+              "height": 2,
+              "id": "1",
+              "kind": "file",
+              "mime": "image/png",
+              "size": 1800000,
+              "transport": "inline",
+              "width": 2
+            }
+          ],
+          "call_id": "0629cf80-b5d0-4aa7-87cf-08cea1865c08",
+          "digest": "c94d5e27524c7c56e1fff9ec1b1f184fb60486980a818768c8e19c47e6362f3b",
+          "id": "0629cf80-b5d0-4aa7-87cf-08cea1865c08",
+          "input": {
+            "text": "sample text",
+            "toolSummary": "Echo text"
+          },
+          "kind": "tool",
+          "name": "mcp_thalamus_echo",
+          "output": "SEEN",
+          "output_bytes": 4,
+          "status": "completed",
+          "tag": 5
+        }
+      ],
+      "role": "assistant",
+      "written_at": 1798103910366
+    },
+    {
+      "digest": "4da7716e04117af964049e583e4fa86ae872c38bfb148feca1d39a2b5180a363",
+      "mid": "step-4",
+      "ordinal": 5,
+      "parts": [],
+      "role": "user",
+      "written_at": 1798103910422
+    },
+    {
+      "digest": "0245968f1614bd6fe44f118c97e2833cbe1464f215ebde9e6669362a88a0620d",
+      "mid": "step-5",
+      "ordinal": 6,
+      "parts": [
+        {
+          "digest": "6f0f2ba4e6e6245161ef9b68bac2b77845b57afedca61cfa7838f9e824514f6c",
+          "id": "0",
+          "kind": "text",
+          "seal": "signed",
+          "tag": 6,
+          "text": "The echo is complete.",
+          "tokens": {
+            "count": 8
+          }
+        }
+      ],
+      "role": "assistant",
+      "written_at": 1798103910656
+    }
+  ],
+  "head": {
+    "newest": {
+      "digest": "0245968f1614bd6fe44f118c97e2833cbe1464f215ebde9e6669362a88a0620d",
+      "mid": "step-5",
+      "ordinal": 6
+    }
+  },
+  "token_family": "gemini/1",
+  "token_family_exact": true
+}

@@ -1,0 +1,9 @@
+{
+  "method": "session.entries",
+  "params": {
+    "detail": "full",
+    "select": {
+      "by": "after"
+    }
+  }
+}

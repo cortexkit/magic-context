@@ -8,6 +8,7 @@ use cortexkit_role_compaction::part::{
 };
 use cortexkit_role_compaction::ride::{RideAnswer, RideCause};
 use cortexkit_role_compaction::wire;
+use serde_json::json;
 
 fn vector(name: &str) -> Vec<u8> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -524,6 +525,64 @@ async fn tool_result_waits_for_a_notice_to_read_output_then_keeps_text_and_the_o
     assert!(next.edits.iter().any(|edit| matches!(&edit.op,
         EditOp::Replace { mid, field, value, .. } if mid == "result" && field == "output"
             && value == "§2§ original output\n[file stripped]\n[file stripped]")));
+}
+
+/// Thalamus's recorded entries of an Antigravity chat: a person's picture is a
+/// part of the message, a tool's are attachments of the call's part, named by
+/// their place in the result.
+#[test]
+fn pictures_of_an_antigravity_chat_are_counted_and_named_as_recorded() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("testdata/thalamus/antigravity-pictures-v1/session-entries.reply.json");
+    let recorded = std::fs::read_to_string(path).unwrap();
+    let entries = |text: &str| {
+        crate::transport::decode_session_entries("sample", text.as_bytes())
+            .unwrap()
+            .entries
+    };
+    for entry in entries(&recorded) {
+        let digest = cortexkit_role_compaction::read::entry_digest(
+            entry.role.clone(),
+            entry.notice.as_ref(),
+            &entry.parts,
+        );
+        assert_eq!(entry.digest, digest, "{}", entry.mid);
+    }
+    // Two of the recorded pictures are so small that they never count.
+    let entries = entries(&recorded.replace(r#""size": 73"#, r#""size": 7300"#));
+    let (mut session, _, settings) = session_with(Some(two_item_limit()), entries.clone());
+    fill_outputs(&mut session, &entries);
+
+    // Three pictures against a limit of two: the two oldest go.
+    let view = reclaim_one_item(&mut session, &settings);
+    let edits: Vec<_> = view
+        .edits
+        .iter()
+        .filter_map(|edit| match &edit.op {
+            EditOp::Replace {
+                mid,
+                part,
+                field,
+                value,
+                ..
+            } => Some((mid.as_str(), part.as_str(), field.as_str(), value.clone())),
+            _ => None,
+        })
+        .collect();
+    let call = entries[3].parts[1].id.as_str();
+    assert_eq!(
+        edits,
+        [
+            ("step-2", "1", "text", json!("[image stripped]")),
+            (
+                "step-3",
+                call,
+                "output",
+                json!("§5§ SEEN\n[image stripped]")
+            ),
+            ("step-3", call, "attachments", json!(["1"])),
+        ]
+    );
 }
 
 /// Screenshots a tool returned, each larger than the limit's long edge, with
