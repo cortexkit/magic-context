@@ -106,7 +106,7 @@ fn doctor_reports_last_fleet_join_divergence_with_sequence_form_and_time() {
             [serde_json::json!({"seq": 17, "form": form, "observed_at_ms": 1000}).to_string()],
         ).unwrap();
         let findings = f.findings();
-        expect(
+        let evidence = expect(
             &findings,
             "sharing.join_history_diverged",
             Severity::Warning,
@@ -119,10 +119,9 @@ fn doctor_reports_last_fleet_join_divergence_with_sequence_form_and_time() {
             finding.summary(),
             "When last seen, memory sharing was paused: the joined computers recorded here don't match those in Fonsos and Projects, whose data was probably restored from an older backup."
         );
-        let evidence = evidence_values(finding);
         assert_eq!(evidence["seq"], 17);
         assert_eq!(evidence["difference"], form);
-        assert!(evidence.contains_key("last_observed_at"));
+        assert_eq!(evidence["last_observed_at"], 1000);
     }
 }
 
