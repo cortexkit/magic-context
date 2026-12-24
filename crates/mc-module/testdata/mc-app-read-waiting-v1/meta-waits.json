@@ -1,0 +1,23 @@
+{
+  "name": "meta-waits",
+  "request": {
+    "method": "session_data.read",
+    "params": {
+      "section": "meta",
+      "session": {
+        "harness": "opencode2",
+        "runner": "thalamus-harness",
+        "session": "s-imported"
+      }
+    }
+  },
+  "response": {
+    "error": {
+      "code": "store_unavailable",
+      "detail": {
+        "reason": "waits_for_next_message"
+      },
+      "message": "The session is ready with its next message."
+    }
+  }
+}

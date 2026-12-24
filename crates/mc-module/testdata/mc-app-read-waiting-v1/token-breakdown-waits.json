@@ -1,0 +1,23 @@
+{
+  "name": "token-breakdown-waits",
+  "request": {
+    "method": "session_data.read",
+    "params": {
+      "section": "token_breakdown",
+      "session": {
+        "harness": "opencode2",
+        "runner": "thalamus-harness",
+        "session": "s-imported"
+      }
+    }
+  },
+  "response": {
+    "error": {
+      "code": "store_unavailable",
+      "detail": {
+        "reason": "waits_for_next_message"
+      },
+      "message": "The session is ready with its next message."
+    }
+  }
+}

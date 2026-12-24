@@ -398,6 +398,46 @@ fn app_read_lazy_failed_load_retains_updates_until_checkpoint_can_be_read() {
     assert!(lazy.cache.pending.is_empty());
 }
 
+/// The sample set `mc-app-read-waiting-v1`: a chat that was imported or moved
+/// here and has had no message since.
+#[test]
+fn reads_of_a_chat_that_waits_for_its_next_message_are_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(&dir.path().join("sessions.db")).unwrap();
+    let mut waiting = cold(&store);
+    let session = SessionRef::new("thalamus-harness", "opencode2", "s-imported");
+    waiting.known.insert(session.clone());
+    let mut samples = BTreeMap::new();
+    for (name, method, params) in [
+        (
+            "meta-waits",
+            "session_data.read",
+            json!({"session": session, "section": "meta"}),
+        ),
+        (
+            "token-breakdown-waits",
+            "session_data.read",
+            json!({"session": session, "section": "token_breakdown"}),
+        ),
+        (
+            "cache-why-waits",
+            "context.cache_why",
+            json!({"session": session}),
+        ),
+    ] {
+        let refusal = waiting.read(method, &params).unwrap_err();
+        let sample = json!({
+            "name": name,
+            "request": {"method": method, "params": params},
+            "response": {"error": refusal},
+        });
+        let text = format!("{}\n", serde_json::to_string_pretty(&sample).unwrap());
+        samples.insert(format!("{name}.json"), text.into_bytes());
+    }
+    let testdata = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
+    super::tests::check_samples(&testdata.join("mc-app-read-waiting-v1"), samples);
+}
+
 #[test]
 fn app_read_lazy_oversized_checkpoint_reply_keeps_the_size_refusal() {
     let dir = tempfile::tempdir().unwrap();
