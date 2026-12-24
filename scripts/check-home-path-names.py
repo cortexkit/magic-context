@@ -56,7 +56,8 @@ MADE_UP_NAMES = frozenset(
 # are excluded so placeholders (`<USER>`) and dot-directories (`.local`) do not match.
 NAME = r"[^\W_](?:[^\W_]|[_.~'-])*"
 PATTERNS = (
-    re.compile(r"/(?:Users|home)/(" + NAME + r")"),
+    # Skip ":" before "/Users/" so Windows C:/Users/ paths are reported once, by the rule below.
+    re.compile(r"(?<!:)/(?:Users|home)/(" + NAME + r")"),
     re.compile(r"[Cc]:(?:\\\\|[/\\])[Uu][Ss][Ee][Rr][Ss](?:\\\\|[/\\])(" + NAME + r")"),
 )
 
