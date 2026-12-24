@@ -138,7 +138,7 @@ import {
 } from "./rust-mode-transform";
 import { rustRawRebuild, servedRawBlockIds } from "./rust-served-raw";
 import { StorageBusyRefusalError } from "./storage-busy-refusal";
-import { registerSystemDateRefresh } from "./system-date-refresh";
+import { registerSystemDateRefresh, systemDateRequestForOutput } from "./system-date-refresh";
 import { createSystemPromptHashHandler } from "./system-prompt-hash";
 import { buildSyntheticTodoPart } from "./todo-view";
 import type { TransformDeps } from "./transform";
@@ -6733,6 +6733,47 @@ describe("Rust mode authority adapter", () => {
         expect(output.messages).toEqual([]);
         expect(calls).toBe(1);
         expect(transform.getState(sessionId).consecutiveFailures).toBe(1);
+    });
+
+    it("releases a date request when Rust refuses before setting permission", async () => {
+        const sessionId = "rust-date-request-refused";
+        sessions.push(sessionId);
+        const db = makeDb();
+        installRawProvider(sessionId);
+        const moduleClient: RustModeModuleClient = {
+            call: async ({ method }) => {
+                if (method !== "transform") return { ok: true };
+                throw Object.assign(new Error("Transform transport interrupted"), {
+                    code: "transform_transport_interrupted",
+                });
+            },
+        };
+        const deps = makeDeps(db, moduleClient);
+        const history = deps.historyRefreshSessions;
+        registerSystemDateRefresh(history);
+        const system = createSystemPromptHashHandler({
+            db,
+            dreamerEnabled: false,
+            historyRefreshSessions: history,
+            pendingMaterializationSessions: deps.pendingMaterializationSessions,
+            systemPromptRefreshSessions: new Set(),
+            lastHeuristicsTurnId: deps.lastHeuristicsTurnId,
+            resolveDateTurnId: () => "m1",
+        });
+        const transform = createRustModeTransform(deps, { moduleClient });
+        try {
+            const systemOutput = { system: ["Host prompt"] };
+            await system.handler({ sessionID: sessionId }, systemOutput);
+            expect(systemDateRequestForOutput(history, systemOutput)).toBeDefined();
+            const output = { messages: [] as unknown[] };
+            await expect(
+                transform.run(sessionId, makeMessages(sessionId), output, makeMeta(db, sessionId)),
+            ).rejects.toThrow("Magic Context's engine is reconnecting");
+            expect(systemDateRequestForOutput(history, systemOutput)).toBeUndefined();
+        } finally {
+            system.clearSession(sessionId);
+            transform.dispose();
+        }
     });
 
     it("refuses instead of rebuilding forever when every state sync loses the module connection", async () => {
