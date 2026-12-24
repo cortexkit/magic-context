@@ -3323,6 +3323,10 @@ mod run_awaits_tests;
 mod send_awaits_tests;
 
 #[cfg(test)]
+#[path = "vault_wait_tests.rs"]
+mod vault_wait_tests;
+
+#[cfg(test)]
 #[path = "temperature_tests.rs"]
 mod temperature_tests;
 

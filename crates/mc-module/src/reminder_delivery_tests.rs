@@ -426,6 +426,29 @@ async fn detail_less_runner_messages_fall_back_only_on_invalid_params() {
     }
 }
 
+/// A reminder that Model Runner keeps while the credential vault restarts, and
+/// gives up after five minutes, never reached the agent: neither answer may
+/// count as delivered.
+#[test]
+fn a_reminder_that_waited_for_the_credential_vault_is_not_settled() {
+    for name in [
+        "waiting.session_send",
+        "waiting.session_send_status",
+        "ended.session_send",
+        "ended.session_send_status",
+    ] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("testdata/broca-vault-wait-v1")
+            .join(format!("{name}.json"));
+        let mut body: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let reply: SendReply = serde_json::from_value(body["result"].take()).unwrap();
+        assert!(
+            !crate::session::reminders::settles_a_reminder(&reply),
+            "{name}"
+        );
+    }
+}
+
 /// What Thalamus recorded with the real Antigravity agent: a reminder rode a
 /// tool's result. The reminder is no word of the tool's, the receipt settles
 /// the send, and the page is one this module reads without a difference.
