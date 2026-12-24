@@ -5552,7 +5552,8 @@ mod app_read_tests {
                 ("context.search".into(), "query".into()),
                 ("context.states".into(), "query".into()),
                 ("context.watch".into(), "query".into()),
-                // The two reads a Basal flow may call (docs proposals).
+                // The two reads that flows may call.
+                ("diagnostics.findings".into(), "query".into()),
                 ("docs_proposals.state".into(), "query".into()),
                 ("dreamer.run".into(), "query".into()),
                 ("dreamer.runs".into(), "query".into()),
