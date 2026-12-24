@@ -16,17 +16,18 @@ test.each([
     const bind = spyOn(dates, "bindSystemDateRequest");
     const latestCompaction = V2StoreReader.prototype.latestCompaction;
     let draftIdentity: object | undefined;
-    const reader = spyOn(V2StoreReader.prototype, "latestCompaction").mockImplementation(
-        function (this: V2StoreReader, sessionID: string) {
-            if (
-                !skipSystem &&
-                sessionID === f.session &&
-                bind.mock.calls.some(([, request]) => request?.identity === draftIdentity)
-            )
-                throw new Error("Host checkpoint read failed");
-            return latestCompaction.call(this, sessionID);
-        },
-    );
+    const reader = spyOn(V2StoreReader.prototype, "latestCompaction").mockImplementation(function (
+        this: V2StoreReader,
+        sessionID: string,
+    ) {
+        if (
+            !skipSystem &&
+            sessionID === f.session &&
+            bind.mock.calls.some(([, request]) => request?.identity === draftIdentity)
+        )
+            throw new Error("Host checkpoint read failed");
+        return latestCompaction.call(this, sessionID);
+    });
     try {
         const attempt = await f.attempt((draft) => {
             draftIdentity = draft;
@@ -38,7 +39,9 @@ test.each([
             expect(attempt.error).toBeDefined();
             expect(attempt.logs.join("\n")).toContain("Host checkpoint read failed");
         }
-        const output = bind.mock.calls.find(([, request]) => request?.identity === attempt.draft)?.[0];
+        const output = bind.mock.calls.find(
+            ([, request]) => request?.identity === attempt.draft,
+        )?.[0];
         expect(output).toBeDefined();
         const history = createPrompt.mock.calls[0]![0].historyRefreshSessions;
         expect(dates.systemDateRequestForOutput(history, output!)).toBeUndefined();
