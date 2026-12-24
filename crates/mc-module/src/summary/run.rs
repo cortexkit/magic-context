@@ -2226,6 +2226,9 @@ impl<'a> SendFence<'a> {
 enum QueuedExit {
     TimedOutOrStopped,
     PackChanged,
+    /// The runner permanently refused a retry, for the reason held here, and
+    /// its send status didn't say what became of the first send.
+    Refused(String),
 }
 
 /// A checked input's authority can change while the runner's capabilities
@@ -2358,7 +2361,6 @@ async fn send_and_wait_inner<C: RunnerClient>(
     let mut resent = false;
     let mut reattachments = 0;
     let mut pending = false;
-    let mut acknowledged = false;
     let mut submission = None;
     let reading =
         crate::stop_session::Reading::start().map_err(|()| SummaryError::StoppedBeforeSend)?;
@@ -2407,24 +2409,37 @@ async fn send_and_wait_inner<C: RunnerClient>(
                 }
                 return Err(SummaryError::PackChanged.into());
             }
-            Ok(Err(error)) if acknowledged && permanent_send_refusal(&error) => {
+            Ok(Err(error)) if pending && permanent_send_refusal(&error) => {
                 // The retry was refused, but that says nothing about the
-                // earlier accepted send. Do not retry its body or change IDs.
+                // earlier send, which the runner may hold or have started. Do
+                // not retry its body or change IDs.
                 if let Some(observed) = reported.as_deref_mut() {
-                    observed.queued_request = None;
                     if service_tier.is_some() {
                         record_lab_refusal(observed, &error);
                     }
                 }
-                let result =
-                    resolve_permanent_refusal(client, child, &request.send_id, error, how.deadline)
-                        .await;
-                if matches!(result, Err(SummaryError::Failed(_))) {
-                    if let Some(observed) = reported.as_deref_mut() {
-                        observed.never_delivered = true;
+                let error = match resolve_permanent_refusal(
+                    client,
+                    child,
+                    &request.send_id,
+                    error,
+                    how.deadline,
+                )
+                .await
+                {
+                    Ok(run_id) => break Ok(run_id),
+                    // A submission left queued could still run after another
+                    // child was asked for the same work, so withdraw it.
+                    Err(SummaryError::Uncertain(reason)) if submission.is_some() => {
+                        break Err(QueuedExit::Refused(reason));
                     }
+                    Err(error) => error,
+                };
+                if let Some(observed) = reported.as_deref_mut() {
+                    observed.queued_request = None;
+                    observed.never_delivered |= matches!(error, SummaryError::Failed(_));
                 }
-                break Ok(result?);
+                return Err(error.into());
             }
             // A tiered experiment must report the refusal, not reselect a
             // route or repeat a send the runner has explicitly rejected.
@@ -2564,7 +2579,6 @@ async fn send_and_wait_inner<C: RunnerClient>(
             request.runner_params.remove("tools");
             resent = true;
             pending = false;
-            acknowledged = false;
             submission = None;
             if let Some(observed) = reported.as_deref_mut() {
                 observed.queued_request = None;
@@ -2574,7 +2588,6 @@ async fn send_and_wait_inner<C: RunnerClient>(
             // Interrupting another turn does not retire this queued send.
             // Replay its identical id until the runner names its own run.
             pending = true;
-            acknowledged = true;
             if reply.submission_id.is_some() {
                 submission = reply.submission_id;
             }
@@ -2622,6 +2635,7 @@ async fn send_and_wait_inner<C: RunnerClient>(
                 &request,
                 &mut wait,
                 replayed,
+                matches!(exit, QueuedExit::Refused(_)),
             )
             .await;
             if let Some(observed) = reported.as_deref_mut() {
@@ -2631,12 +2645,28 @@ async fn send_and_wait_inner<C: RunnerClient>(
                 Ok(run_id) => (run_id, true),
                 Err(error) => {
                     observe_withdrawal(reported.as_deref_mut(), &error);
-                    if matches!(exit, QueuedExit::PackChanged)
-                        && matches!(error.bookkeeping(), SummaryError::NeverRan(_))
-                    {
-                        return Err(SummaryError::PackChanged.into());
+                    return Err(match (exit, error) {
+                        (QueuedExit::PackChanged, error)
+                            if matches!(error.bookkeeping(), SummaryError::NeverRan(_)) =>
+                        {
+                            SummaryError::PackChanged
+                        }
+                        // The same send would be refused again, so this is a
+                        // counted failure, not a wait that asks again within
+                        // seconds and never backs off.
+                        (QueuedExit::Refused(reason), SummaryError::NeverRan(wait))
+                            if wait.code == send_states::NOT_DELIVERED =>
+                        {
+                            SummaryError::Failed(format!("{reason}; the queued send was withdrawn"))
+                        }
+                        (QueuedExit::Refused(reason), SummaryError::Uncertain(_)) => {
+                            SummaryError::Uncertain(format!(
+                                "{reason}; the queued send's withdrawal was not confirmed"
+                            ))
+                        }
+                        (_, error) => error,
                     }
-                    return Err(error.into());
+                    .into());
                 }
             }
         }
@@ -2894,6 +2924,10 @@ fn observe_withdrawal(observed: Option<&mut ObservedSend>, error: &SummaryError)
     }
 }
 
+/// Withdraw a queued send whose wait ended before the runner named its run.
+/// The wait ends at the time limit, on a stop, on a changed pack, or on a
+/// permanent refusal of a retry (`refused`), which is logged where it arrives.
+/// `Ok` is the run that started before the withdrawal.
 async fn queued_timeout<C: RunnerClient>(
     client: &C,
     child: &Child,
@@ -2901,6 +2935,7 @@ async fn queued_timeout<C: RunnerClient>(
     request: &SendRequest,
     wait: &mut RunWait<'_>,
     replayed: &mut bool,
+    refused: bool,
 ) -> Result<String, SummaryError> {
     use crate::stop_session::{Outcome, Reading};
 
@@ -2957,7 +2992,7 @@ async fn queued_timeout<C: RunnerClient>(
             Retraction::Refused => outcome = Outcome::Refused,
             Retraction::Unconfirmed => {}
         }
-        if stop.is_none() {
+        if stop.is_none() && !refused {
             tracing::warn!(
                 %submission,
                 session = %child.session.session,
@@ -3135,7 +3170,7 @@ async fn resolve_permanent_refusal<C: RunnerClient>(
         session = %child.session.session,
         code = error.code.as_deref(),
         %detail,
-        "ck-mc: the runner permanently refused a retry of an acknowledged send"
+        "ck-mc: the runner permanently refused a retry of a send it may already hold"
     );
     let reason = send_error(&error);
     match timeout_at(

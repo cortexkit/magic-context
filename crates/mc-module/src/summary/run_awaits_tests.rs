@@ -42,12 +42,15 @@ struct Runner {
     sent_ids: Mutex<Vec<String>>,
     sent_bodies: Mutex<Vec<Vec<u8>>>,
     send_status_answer: Option<Result<SendReply, ClientError>>,
+    /// Answered before `send_status_answer`.
+    status_answers: Mutex<VecDeque<SendReply>>,
     queried_sends: Mutex<Vec<String>>,
     cache_policy: bool,
     polled_ids: Mutex<Vec<String>>,
     status_ids: Mutex<Vec<Option<String>>>,
     withdrawn: Mutex<Vec<String>>,
     already_started: bool,
+    withdrawal_refused: bool,
     result_delay: Duration,
     select_delay: Duration,
     report_delay: Duration,
@@ -79,12 +82,14 @@ impl Runner {
             sent_ids: Mutex::default(),
             sent_bodies: Mutex::default(),
             send_status_answer: None,
+            status_answers: Mutex::default(),
             queried_sends: Mutex::default(),
             cache_policy: false,
             polled_ids: Mutex::default(),
             status_ids: Mutex::default(),
             withdrawn: Mutex::new(Vec::new()),
             already_started: false,
+            withdrawal_refused: false,
             result_delay: Duration::ZERO,
             select_delay: Duration::ZERO,
             report_delay: Duration::ZERO,
@@ -214,12 +219,15 @@ impl RunnerClient for Runner {
     ) -> Option<Result<SendReply, ClientError>> {
         let answer = self.send_status_answer.clone()?;
         self.queried_sends.lock().unwrap().push(request.send_id);
-        Some(answer)
+        let earlier = self.status_answers.lock().unwrap().pop_front();
+        Some(earlier.map_or(answer, Ok))
     }
     async fn retract_child_send(&self, _: &Child, id: &str) -> Result<ChildRetract, ClientError> {
         self.withdrawn.lock().unwrap().push(id.to_owned());
         Ok(if self.already_started {
             ChildRetract::AlreadyStarted
+        } else if self.withdrawal_refused {
+            ChildRetract::NotPending
         } else {
             ChildRetract::Retracted
         })

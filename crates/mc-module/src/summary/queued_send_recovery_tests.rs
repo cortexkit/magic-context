@@ -41,11 +41,20 @@ fn refusal_then_status(status: Option<Result<SendReply, ClientError>>) -> Runner
 }
 
 async fn wait_for_refused_retry(runner: &Runner) -> Result<Ended, SummaryError> {
+    wait_for_refused_retry_of(runner, SendKind::Dream, Duration::from_secs(2)).await
+}
+
+async fn wait_for_refused_retry_of(
+    runner: &Runner,
+    send: SendKind,
+    within: Duration,
+) -> Result<Ended, SummaryError> {
     let start = Instant::now();
     let model = ModelRef::new("test", "model");
-    let how = how(&model, start + Duration::from_secs(30));
+    let mut how = how(&model, start + Duration::from_secs(30));
+    how.send = send;
     let (result, logs) = crate::test_log::logged_async(timeout_at(
-        start + Duration::from_secs(2),
+        start + within,
         send_and_wait_stepped(runner, &child(), "send", "prompt", &how, &mut None),
     ))
     .await;
@@ -53,11 +62,12 @@ async fn wait_for_refused_retry(runner: &Runner) -> Result<Ended, SummaryError> 
     let sends = runner.sent_bodies.lock().unwrap();
     assert_eq!(sends.len(), 2);
     assert_eq!(sends[0], sends[1]);
-    assert!(runner.withdrawn.lock().unwrap().is_empty());
     let warnings: Vec<_> = logs.lines().filter(|line| line.contains("WARN")).collect();
     assert_eq!(warnings.len(), 1, "{logs}");
     assert!(
-        warnings[0].contains("invalid_params") && warnings[0].contains("cache"),
+        warnings[0].contains("invalid_params")
+            && warnings[0].contains("cache")
+            && warnings[0].contains(&child().session.session),
         "{logs}"
     );
     result
@@ -75,17 +85,105 @@ async fn queued_send_permanent_refusal_follows_a_run_named_by_send_status() {
     assert_eq!(*runner.queried_sends.lock().unwrap(), ["send"]);
     assert_eq!(*runner.polled_ids.lock().unwrap(), ["r1"]);
     assert!(runner.cancel_calls.lock().unwrap().is_empty());
+    assert!(runner.withdrawn.lock().unwrap().is_empty());
+}
+
+/// Without a status that settles the first send, its submission would stay
+/// queued and could run beside the next attempt at the same work.
+#[tokio::test(start_paused = true)]
+async fn queued_send_permanent_refusal_withdraws_the_send_when_its_status_is_unsettled() {
+    for status in [
+        None,
+        Some(Err(ClientError::new("status unavailable"))),
+        Some(Ok(
+            SendReply::new(send_states::PENDING).with_submission_id("queued-1")
+        )),
+    ] {
+        let runner = refusal_then_status(status);
+        let result = wait_for_refused_retry(&runner).await;
+        // `Failed` is counted and backed off. `NeverRan` would ask again
+        // within seconds, against a refusal that doesn't change.
+        assert!(
+            matches!(&result, Err(SummaryError::Failed(reason)) if reason.contains("invalid_params") && reason.contains("cache")),
+            "{:?}",
+            result.err()
+        );
+        assert_eq!(*runner.withdrawn.lock().unwrap(), ["queued-1"]);
+        assert!(runner.polled_ids.lock().unwrap().is_empty());
+    }
 }
 
 #[tokio::test(start_paused = true)]
-async fn queued_send_permanent_refusal_ends_with_the_reason_without_send_status() {
-    let runner = refusal_then_status(None);
+async fn queued_send_permanent_refusal_is_uncertain_when_the_withdrawal_is_not_confirmed() {
+    let mut runner = refusal_then_status(None);
+    runner.withdrawal_refused = true;
     let result = wait_for_refused_retry(&runner).await;
     assert!(
-        matches!(result, Err(SummaryError::Uncertain(reason)) if reason.contains("invalid_params") && reason.contains("cache"))
+        matches!(&result, Err(SummaryError::Uncertain(reason)) if reason.contains("invalid_params") && reason.contains("not confirmed")),
+        "{:?}",
+        result.err()
     );
-    assert!(runner.queried_sends.lock().unwrap().is_empty());
-    assert!(runner.polled_ids.lock().unwrap().is_empty());
+    assert_eq!(*runner.withdrawn.lock().unwrap(), ["queued-1"]);
+}
+
+/// The send's status can name no run just before the runner starts it; the
+/// withdrawal then finds it started, and its run is followed, not repeated.
+#[tokio::test(start_paused = true)]
+async fn queued_send_permanent_refusal_follows_a_run_that_started_before_the_withdrawal() {
+    let mut runner = refusal_then_status(Some(Ok(
+        SendReply::new(send_states::FINISHED).with_run_id("r1")
+    )));
+    runner.already_started = true;
+    runner
+        .status_answers
+        .get_mut()
+        .unwrap()
+        .push_back(SendReply::new(send_states::PENDING).with_submission_id("queued-1"));
+    let result = wait_for_refused_retry(&runner).await;
+    assert_eq!(
+        result.unwrap().completed().unwrap().text,
+        "recovered answer"
+    );
+    assert_eq!(*runner.withdrawn.lock().unwrap(), ["queued-1"]);
+    assert_eq!(*runner.queried_sends.lock().unwrap(), ["send", "send"]);
+    assert_eq!(*runner.polled_ids.lock().unwrap(), ["r1"]);
+}
+
+/// The first send's answer was lost, so the runner may hold it. A permanent
+/// refusal of its replay ends the wait at once, with one warning.
+#[tokio::test(start_paused = true)]
+async fn lost_send_answer_then_a_permanent_refusal_ends_without_another_replay() {
+    for (status, follows) in [
+        (
+            Some(Ok(SendReply::new(send_states::FINISHED).with_run_id("r1"))),
+            true,
+        ),
+        (None, false),
+    ] {
+        let mut runner = refusal_then_status(status);
+        runner.send_answers.get_mut().unwrap()[0] = Err(ClientError::unanswered("lost answer"));
+        let result = wait_for_refused_retry_of(
+            &runner,
+            SendKind::TurnOne,
+            // The first replay waits up to three seconds, a second one at least six more.
+            Duration::from_secs(4),
+        )
+        .await;
+        if follows {
+            assert_eq!(
+                result.unwrap().completed().unwrap().text,
+                "recovered answer"
+            );
+        } else {
+            assert!(
+                matches!(&result, Err(SummaryError::Uncertain(reason)) if reason.contains("invalid_params")),
+                "{:?}",
+                result.err()
+            );
+        }
+        // The lost answer carried the only submission ID there was.
+        assert!(runner.withdrawn.lock().unwrap().is_empty());
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -95,6 +193,7 @@ async fn queued_send_permanent_refusal_does_not_restart_a_send_status_refusal() 
         .with_run_id("r1"))));
     let result = wait_for_refused_retry(&runner).await;
     assert!(matches!(result, Err(SummaryError::Failed(reason)) if reason.contains("host_refused")));
+    assert!(runner.withdrawn.lock().unwrap().is_empty());
     assert_eq!(*runner.queried_sends.lock().unwrap(), ["send"]);
     assert!(runner.polled_ids.lock().unwrap().is_empty());
 }
