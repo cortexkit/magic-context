@@ -269,6 +269,8 @@ describe("mapMemories disposition", () => {
                 args,
                 () => {},
                 () => 0,
+                () => [],
+                () => [],
             );
             args.hiddenCompletionExecutor = {
                 ...executor,
