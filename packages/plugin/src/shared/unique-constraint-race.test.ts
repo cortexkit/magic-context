@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isUniqueConstraintError } from "./sqlite";
 import { createTestTempDirFromPath } from "./test-temp-dir";
-import { runUniqueConstraintRaces } from "./unique-constraint-race-test-support";
+import { runUniqueConstraintRaces } from "./unique-constraint-race.test-support";
 
 const raceResult = {
     tags: [
@@ -33,7 +33,7 @@ describe("a write that loses a race for a UNIQUE key", () => {
             const directory = createTestTempDirFromPath(join(tmpdir(), "unique-race-node-"));
             try {
                 const entry = join(directory, "entry.ts");
-                const support = new URL("./unique-constraint-race-test-support.ts", import.meta.url)
+                const support = new URL("./unique-constraint-race.test-support.ts", import.meta.url)
                     .pathname;
                 writeFileSync(
                     entry,

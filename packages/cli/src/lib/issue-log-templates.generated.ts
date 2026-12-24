@@ -4089,7 +4089,7 @@ const SOURCE_FILE_DATA = [
 "s:emporal-upgrade-fixture.ts",
 "t:st-temp-dir.ts",
 "s:ui-config.ts",
-"r:unique-constraint-race-test-support.ts",
+"r:unique-constraint-race.test-support.ts",
 "r:window-geometry.ts",
 "s:rite-transaction-timing.ts",
 "l:tandalone-plugin-marker.ts",
