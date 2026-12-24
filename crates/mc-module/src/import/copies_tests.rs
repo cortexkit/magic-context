@@ -389,6 +389,12 @@ async fn another_import_sees_what_the_old_store_gained() {
         assert_eq!(copies.preparations(), 2);
         assert_eq!(machine.memories(), ["learned later", "memory of project 0"]);
         assert_eq!(machine.copies_on_disk(), 1, "the outdated copy goes");
+
+        // A chat of another import reads the store as it is then, too.
+        old.remember(0, "learned last");
+        let chat = machine.chat(&copies, "third", 1, 2, first_view).await;
+        assert_eq!(chat.unwrap()["result"]["done"]["summaries"], 2);
+        assert_eq!(copies.preparations(), 3);
         drop(writer);
     }
 }
