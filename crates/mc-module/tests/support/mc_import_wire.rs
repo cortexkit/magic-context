@@ -168,7 +168,8 @@ async fn import_admission_and_store_split_over_the_real_wire() {
     );
     assert_eq!(
         scan["result"]["listings"],
-        json!({"thalamus":"unavailable","model_runner":"unavailable"})
+        json!({"thalamus":"unavailable","model_runner":"unavailable",
+            "harnesses":{"opencode2":"unavailable","pi":"unavailable","oh-my-pi":"unavailable"}})
     );
     stores.unchanged();
     // Without a listing no chat names a folder, so the memory stands apart.
@@ -180,7 +181,7 @@ async fn import_admission_and_store_split_over_the_real_wire() {
     };
     assert_eq!(
         projects["result"],
-        json!({"store":scan["result"]["store"], "listings":scan["result"]["listings"],
+        json!({"store":scan["result"]["store"], "listings":{"thalamus":"unavailable","model_runner":"unavailable"},
             "projects":[], "projects_without_folder":[{
                 "id":folder_key, "folders":[], "memories":1, "notes":0, "last_used_ms":0
             }], "without_folder":{"memories":1,"notes":0}})
