@@ -223,7 +223,7 @@ describe("an answer the provider cut off is restored as the host sends it", () =
                 throw new Error("looked for an earlier row");
             },
         };
-        expect(servedBoundaryRow(reader, "s", "a")).toBe(boundary);
+        expect(servedBoundaryRow(reader, "s", "a", "whole")).toBe(boundary);
     });
 });
 

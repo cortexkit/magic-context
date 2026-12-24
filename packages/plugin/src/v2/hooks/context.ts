@@ -2195,6 +2195,8 @@ async function setupContext(
         ...createV2RawMessageReader(
             openStoreReader,
             gaDatabasePath(getDataDir(), process.env.OPENCODE_CHANNEL ?? "latest"),
+            undefined,
+            hostLeavesOut ? "host" : "whole",
         ),
         get reconciliationWorker() {
             return (indexReconciler ??=
@@ -3585,7 +3587,7 @@ async function setupContext(
         // same cut the transform's trim makes, so a priced pass and the
         // defers after it restore identical rows.
         const servedBoundary = boundaryID
-            ? servedBoundaryRow(reader, draft.sessionID, boundaryID)
+            ? servedBoundaryRow(reader, draft.sessionID, boundaryID, "whole")
             : null;
         const retiredInstructions =
             (await nativeFoldReplay?.instructionRetirement(draft.sessionID, reader)) ??

@@ -190,13 +190,15 @@ const SERVED_BOUNDARY_PAGE = 50;
  * row itself when the host serves it by id, otherwise the nearest earlier row
  * that it does serve. Returns null when the id is not a conversational row in
  * the store or no earlier served row exists; callers then keep the stored id.
- * Checkpoint restoration uses whole rows to keep covered content out of the tail.
+ *
+ * `cutOff` says what the caller's messages hold: "host" when they come from a
+ * host that leaves cut-off answers out, "whole" when such answers are in them.
  */
 export function servedBoundaryRow(
     reader: Pick<V2StoreReader, "messageById" | "rawRowsThrough">,
     sessionID: string,
     messageID: string,
-    cutOff: "host" | "whole" = "whole",
+    cutOff: "host" | "whole",
 ): StoreRow | null {
     const boundary = reader.messageById(sessionID, messageID);
     if (!boundary) return null;
@@ -286,11 +288,13 @@ export function* readV2RawMessagePagesForConversion(
  * Build the SQL-bounded reader used by context, indexing, and historian passes.
  * A caller that retains one lease for a whole request can override releaseReader;
  * that caller must close the lease when the request ends.
+ * `cutOff` is "whole" on a host that still sends cut-off answers.
  */
 export function createV2RawMessageReader(
     openReader: () => V2StoreReader,
     storePath?: string,
     releaseReader: (reader: V2StoreReader) => void = (reader) => reader.close(),
+    cutOff: "host" | "whole" = "host",
 ): V2RawMessageReader {
     const servedBoundaryCache = new Map<string, string | null>();
     return {
@@ -444,7 +448,7 @@ export function createV2RawMessageReader(
             if (servedBoundaryCache.has(key)) return servedBoundaryCache.get(key) ?? null;
             const reader = openReader();
             try {
-                const served = servedBoundaryRow(reader, sessionID, messageID, "host")?.id ?? null;
+                const served = servedBoundaryRow(reader, sessionID, messageID, cutOff)?.id ?? null;
                 if (servedBoundaryCache.size >= 1000) servedBoundaryCache.clear();
                 if (served !== null) servedBoundaryCache.set(key, served);
                 return served;

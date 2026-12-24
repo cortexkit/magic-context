@@ -51,15 +51,15 @@ describe("OpenCode 2 rows the host serves by id", () => {
 
     it("maps a boundary on an instruction row to the nearest earlier served row", () => {
         const rows = [user(1), assistant(2), instruction(3), instruction(4), user(5)];
-        expect(servedBoundaryRow(fakeReader(rows), "s", "row-4")?.id).toBe("row-2");
-        expect(servedBoundaryRow(fakeReader(rows), "s", "row-2")?.id).toBe("row-2");
-        expect(servedBoundaryRow(fakeReader(rows), "s", "missing")).toBeNull();
-        expect(servedBoundaryRow(fakeReader([instruction(1)]), "s", "row-1")).toBeNull();
+        expect(servedBoundaryRow(fakeReader(rows), "s", "row-4", "whole")?.id).toBe("row-2");
+        expect(servedBoundaryRow(fakeReader(rows), "s", "row-2", "whole")?.id).toBe("row-2");
+        expect(servedBoundaryRow(fakeReader(rows), "s", "missing", "whole")).toBeNull();
+        expect(servedBoundaryRow(fakeReader([instruction(1)]), "s", "row-1", "whole")).toBeNull();
     });
 
     it("walks back across more than one page of unserved rows", () => {
         const rows = [user(1)];
         for (let seq = 2; seq <= 130; seq++) rows.push(instruction(seq));
-        expect(servedBoundaryRow(fakeReader(rows), "s", "row-130")?.id).toBe("row-1");
+        expect(servedBoundaryRow(fakeReader(rows), "s", "row-130", "whole")?.id).toBe("row-1");
     });
 });
