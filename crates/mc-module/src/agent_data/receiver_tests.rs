@@ -1813,7 +1813,10 @@ async fn a_ref_that_is_the_sessions_id_moves_to_a_machine_that_does_not_bind_it_
             "{kind}"
         );
         let imported = b.refs("import", CUT, &refs).await.unwrap();
-        assert_eq!(imported["items"][0]["digest"], prepared["items"][0]["digest"]);
+        assert_eq!(
+            imported["items"][0]["digest"],
+            prepared["items"][0]["digest"]
+        );
         assert_eq!((rows(&b), gate(&b)), (0, Err(SESSION_MOVING)), "{kind}");
         a.refs("release", CUT, &refs).await.unwrap();
         b.refs("activate", CUT, &refs).await.unwrap();
@@ -1843,7 +1846,10 @@ async fn import_refuses_a_cut_without_the_session_that_an_id_names() {
     {
         let from = a.shared.door.lock().unwrap();
         let mut door = shared.door.lock().unwrap();
-        let (s1, s2) = (source::session_ref(&key("s1")), source::session_ref(&key("s2")));
+        let (s1, s2) = (
+            source::session_ref(&key("s1")),
+            source::session_ref(&key("s2")),
+        );
         door.streams.insert(s1.clone(), from.streams[&s2].clone());
         door.sealed.insert(
             (CUT.to_owned(), s1),
