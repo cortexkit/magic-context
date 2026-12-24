@@ -405,3 +405,325 @@ async fn the_last_summary_at_the_threshold_waits_for_the_switchs_view() {
     assert!(!session.switch_view_pending());
     assert_eq!(client.offered.lock().unwrap().len(), 1);
 }
+
+#[tokio::test(start_paused = true)]
+async fn wrapup_refusal_does_not_leave_a_switch_only_fold_due() {
+    let (mut session, client, settings) = ready();
+    session.switch_wrapup_start(&settings).unwrap();
+    publish(&mut session, &client, &settings, 1, 25).await;
+    session.fold_due = false;
+    *client.refuse.lock().unwrap() = true;
+
+    session.hand_over_switch_view(&client, &settings).await;
+
+    assert_eq!(client.offered.lock().unwrap().len(), 1);
+    assert!(
+        !session.fold_due,
+        "the refused switch view left a rebuild due"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn wrapup_refusal_preserves_an_emergency_batch_already_spent() {
+    let (mut session, client, settings) = ready();
+    session.switch_wrapup_start(&settings).unwrap();
+    publish(&mut session, &client, &settings, 1, 25).await;
+    session.emergency_latched = true;
+    *client.refuse.lock().unwrap() = true;
+
+    session.hand_over_switch_view(&client, &settings).await;
+
+    assert_eq!(client.offered.lock().unwrap().len(), 1);
+    assert!(
+        session.durable().emergency_latched,
+        "the refused switch view rearmed emergency reclaim"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn wrapup_switch_view_lands_a_ready_keep() {
+    let (mut session, client, settings) = ready();
+    session.switch_wrapup_start(&settings).unwrap();
+    publish(&mut session, &client, &settings, 1, 25).await;
+
+    // The remaining turns arrived after the wrap-up target was set.
+    let mut drop = session.index.at(2).unwrap().clone();
+    drop.ordinal = 25;
+    drop.mid = "drop-after-summary".into();
+    drop.parts[0].tag = Some(25);
+    let mut keep = drop.clone();
+    keep.ordinal = 26;
+    keep.mid = "keep-after-summary".into();
+    keep.parts[0].tag = Some(26);
+    session.index.extend([drop, keep]);
+    *client.entries.lock().unwrap() = session.index.entries().to_vec();
+    session
+        .tool(
+            &client,
+            &settings,
+            "ctx_keep",
+            &json!({"tags":"26", "note":"continue"}),
+        )
+        .await
+        .unwrap();
+    session.index.extend([
+        super::super::keep_call(27, "ctx_keep"),
+        super::super::text(28, "next"),
+    ]);
+    *client.entries.lock().unwrap() = session.index.entries().to_vec();
+
+    session.hand_over_switch_view(&client, &settings).await;
+
+    let views = client.offered.lock().unwrap();
+    assert_eq!(views.len(), 1);
+    assert!(
+        super::super::view_edits_message(&views[0], "drop-after-summary"),
+        "the switch view did not land the keep selection: {:?}",
+        views[0].edits
+    );
+    assert!(!super::super::view_edits_message(
+        &views[0],
+        "keep-after-summary"
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn wrapup_switch_view_stops_retrying_when_its_budget_expires() {
+    use crate::summary::account_wait::TEST_NOW_MS;
+    let (mut session, client, settings) = ready();
+    TEST_NOW_MS
+        .scope(100, async {
+            session.switch_wrapup_start(&settings).unwrap();
+            publish(&mut session, &client, &settings, 1, 25).await;
+        })
+        .await;
+    session.latest_unknown = true;
+    *client.fail_applied_view.lock().unwrap() = true;
+
+    TEST_NOW_MS
+        .scope(
+            100 + 24 * 60 * 60_000,
+            session.hand_over_switch_view(&client, &settings),
+        )
+        .await;
+
+    assert!(client.offered.lock().unwrap().is_empty());
+    assert_eq!(
+        session.summarizer_projection().row(100 + 24 * 60 * 60_000)["summarizer"]["wrapup"]
+            ["ended"],
+        "finished",
+        "the wrap-up did not finish when no view retry remained"
+    );
+}
+
+fn set_move_hold(journal: &crate::agent_data::Journal, key: &SessionRef, held: bool) {
+    use crate::agent_data::journal::{Moving, MovingState};
+    journal
+        .change(|contents| {
+            contents
+                .session_mut(&key.runner, &key.harness, &key.session)
+                .moving = held.then(|| Moving {
+                cut: "outgoing-cut".into(),
+                state: MovingState::Frozen,
+            });
+        })
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn wrapup_switch_view_is_not_reoffered_until_the_move_lets_go() {
+    assert_wrapup_switch_view_waits_for_hold(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn wrapup_switch_view_is_not_reoffered_if_the_switch_just_took_its_run_hold() {
+    assert_wrapup_switch_view_waits_for_hold(true).await;
+}
+
+async fn assert_wrapup_switch_view_waits_for_hold(switch_starts_after_gate_check: bool) {
+    use crate::agent_data::gate::SwitchKind;
+
+    let (mut session, client, settings) = ready();
+    let journal = Arc::new(crate::agent_data::Journal::in_memory());
+    let module = crate::module::Module::with_journal(
+        client,
+        settings.clone(),
+        None,
+        None,
+        journal.clone(),
+        false,
+    );
+    let client = module.runner_client();
+    session.use_live_move_gate(journal.gate().clone());
+    session.switch_wrapup_start(&settings).unwrap();
+    publish(&mut session, client, &settings, 1, 25).await;
+    *client.lose_apply_answers.lock().unwrap() = 1;
+    module
+        .hand_over_switch_view_for_test(&mut session, &settings)
+        .await;
+    let first = client.offered.lock().unwrap().clone();
+    assert_eq!(first.len(), 1);
+
+    // Reoffers don't render a new head, so they need the handover's gate.
+    let switch_hold = std::rc::Rc::new(std::cell::RefCell::new(None));
+    if switch_starts_after_gate_check {
+        // A switch can take its run hold between handover's two gate reads.
+        let (journal, key, hold) = (journal.clone(), session.key.clone(), switch_hold.clone());
+        module.after_switch_view_gate_check_for_test(move || {
+            let to = SessionRef::new(&key.runner, "other-harness", "destination");
+            *hold.borrow_mut() = Some(
+                journal
+                    .hold_for_switch(
+                        &[(key.harness.clone(), key.session.clone())],
+                        SwitchKind::Run,
+                        &to,
+                    )
+                    .expect("the switch took its run hold"),
+            );
+        });
+    } else {
+        set_move_hold(&journal, &session.key, true);
+    }
+    module
+        .hand_over_switch_view_for_test(&mut session, &settings)
+        .await;
+    assert_eq!(
+        *client.offered.lock().unwrap(),
+        first,
+        "a held chat reoffered its view"
+    );
+
+    if switch_starts_after_gate_check {
+        drop(
+            switch_hold
+                .borrow_mut()
+                .take()
+                .expect("handover ran the gate hook"),
+        );
+    } else {
+        set_move_hold(&journal, &session.key, false);
+    }
+    module
+        .hand_over_switch_view_for_test(&mut session, &settings)
+        .await;
+    assert_eq!(
+        *client.offered.lock().unwrap(),
+        [first[0].clone(), first[0].clone()]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn wrapup_stays_pending_if_a_move_starts_during_the_switch_view_build() {
+    let (mut session, client, settings) = ready();
+    let dir = tempfile::tempdir().unwrap();
+    session.db = Some(Arc::new(
+        ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap(),
+    ));
+    let journal = Arc::new(crate::agent_data::Journal::in_memory());
+    session.use_live_move_gate(journal.gate().clone());
+    session.switch_wrapup_start(&settings).unwrap();
+    publish(&mut session, &client, &settings, 1, 25).await;
+    let (during, key) = (journal.clone(), session.key.clone());
+    Session::after_move_head_read(move || set_move_hold(&during, &key, true));
+
+    session.hand_over_switch_view(&client, &settings).await;
+
+    assert!(
+        client.offered.lock().unwrap().is_empty(),
+        "the runner got a view during the move"
+    );
+    let status = session
+        .summarizer_projection()
+        .row(crate::summary::account_wait::now_ms());
+    assert!(
+        status["summarizer"]["wrapup"]["ended"].is_null(),
+        "the view was never sent: {status}"
+    );
+
+    set_move_hold(&journal, &session.key, false);
+    session.hand_over_switch_view(&client, &settings).await;
+    assert_eq!(client.offered.lock().unwrap().len(), 1);
+}
+
+async fn wrapup_does_not_repeat_a_view_at_the_summary_boundary(stale_cut: bool) {
+    let (mut session, client, settings) = ready();
+    schedule(&mut session, &client, &settings, 8).await;
+    publish(&mut session, &client, &settings, 1, 17).await;
+    session.hand_over_switch_view(&client, &settings).await;
+    let views = client.offered.lock().unwrap().clone();
+    assert_eq!(views.len(), 1);
+    assert!(views[0]
+        .edits
+        .iter()
+        .any(|edit| matches!(&edit.op, EditOp::Cut { through } if through == "m16")));
+    let mut report = super::super::notice(
+        &session,
+        1,
+        client.entries.lock().unwrap().last().map(cursor),
+    );
+    report.applied_view = Some(views[0].applied());
+    session.notice(&client, &settings, report).await;
+    if stale_cut {
+        // The restored checkpoint's cut can lag behind the runner's view.
+        session.cut = Some(15);
+    }
+    // A rebuild would now have a new edit to offer instead of deduplicating
+    // against the identical view that already shows the summaries.
+    session.queued.insert(("m18".into(), "p".into()));
+    session.hand_over_switch_view(&client, &settings).await;
+    assert_eq!(
+        *client.offered.lock().unwrap(),
+        views,
+        "the runner already shows the summaries"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn wrapup_does_not_rebuild_at_the_same_cut() {
+    wrapup_does_not_repeat_a_view_at_the_summary_boundary(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn wrapup_uses_the_applied_view_cut_over_the_saved_cut() {
+    wrapup_does_not_repeat_a_view_at_the_summary_boundary(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn wrapup_pending_switch_view_does_not_mistake_its_own_cut_for_replaced_history() {
+    let (mut session, client, settings) = ready();
+    session.switch_wrapup_start(&settings).unwrap();
+    session
+        .index
+        .extend([super::super::text(25, "m25"), super::super::text(26, "m26")]);
+    // A summary run reached one message farther than the switch needed.
+    publish(&mut session, &client, &settings, 1, 26).await;
+    let ride = RideRequest::new(
+        vec![RideCause::ModelChange],
+        1_000,
+        session.conditions.clone(),
+    );
+    let view = session.ride(&settings, &ride).unwrap();
+    assert!(view
+        .edits
+        .iter()
+        .any(|edit| matches!(&edit.op, EditOp::Cut { through } if through == "m25")));
+    assert!(
+        session.index.at(24).is_none(),
+        "the chat's own cut removed the target message"
+    );
+
+    session.settle_wrapup_status();
+
+    let status = session
+        .summarizer_projection()
+        .row(crate::summary::account_wait::now_ms());
+    assert!(
+        status["summarizer"]["wrapup"]["ended"].is_null(),
+        "the chat's own cut ended the wrap-up: {status}"
+    );
+    session.hand_over_switch_view(&client, &settings).await;
+    let status = session
+        .summarizer_projection()
+        .row(crate::summary::account_wait::now_ms());
+    assert_eq!(status["summarizer"]["wrapup"]["ended"], "finished");
+}

@@ -1210,10 +1210,16 @@ async fn a_stored_chats_memories_come_with_the_pack_that_shows_them() {
     assert!(Reader::checked_for_session(Some(&stored)).is_none());
 
     let reads = fixture.catalog_reads();
+    let context_reads = fixture.reads();
     let warm = module.memories_of(chat).await.unwrap();
     assert!(Reader::checked_for_session(Some(&warm)).is_some());
     assert!(warm.same_outcome(&stored));
     assert_eq!(fixture.catalog_reads(), reads);
+    assert_eq!(
+        fixture.reads(),
+        context_reads,
+        "an already loaded pack needs no context lookup"
+    );
 
     let restarted = fixture.start();
     let cold = restarted.memories_of(chat).await.unwrap();

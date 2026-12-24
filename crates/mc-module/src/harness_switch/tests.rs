@@ -99,6 +99,7 @@ struct Lists {
     selects_open: watch::Sender<bool>,
     /// When installed, let the summary reach the child send and report its scope.
     child_scope: Mutex<Option<tokio::sync::oneshot::Sender<Result<String, ClientError>>>>,
+    fleet: Mutex<Option<Value>>,
     idle_sends: Mutex<idle_send_tests::Recorded>,
 }
 
@@ -122,6 +123,7 @@ impl Default for Lists {
             selects: AtomicUsize::new(0),
             selects_open: watch::channel(true).0,
             child_scope: Mutex::default(),
+            fleet: Mutex::default(),
             idle_sends: Mutex::default(),
         }
     }
@@ -238,6 +240,18 @@ impl RunnerClient for Runner {
         answer.view = self.0.applied.lock().unwrap().clone();
         answer.applied_by = answer.view.as_ref().map(|_| crate::MODULE_ID.to_owned());
         Ok(answer)
+    }
+    async fn entorhinal_call(
+        &self,
+        _: &SessionRef,
+        body: Vec<u8>,
+    ) -> Option<Result<Vec<u8>, crate::client::EntorhinalRefusal>> {
+        let request: Value = serde_json::from_slice(&body).unwrap();
+        if request["method"] != "agent.fleet_identity" {
+            return None;
+        }
+        let fleet = self.0.fleet.lock().unwrap();
+        Some(Ok(serde_json::to_vec(fleet.as_ref()?).unwrap()))
     }
     // A summary run a wrap-up starts fails at once: the tests here follow
     // what the service answers, not the run.
@@ -741,6 +755,47 @@ async fn a_run_moves_and_a_repeat_answers_the_same_bytes_writing_nothing() {
     assert_eq!(result_bytes(&restarted), bytes);
     assert_eq!(fixture.pages(), pages, "the repeat read no list page");
     assert_eq!(fixture.dump(), before);
+}
+
+#[tokio::test(start_paused = true)]
+async fn move_run_offers_the_workspace_heads_own_memories_in_the_first_view() {
+    let _serial = SERIAL.lock().await;
+    let fixture = Fixture::new();
+    let agent = "agent_0000000000000002";
+    let store = crate::store::Store::open(&fixture.path("sessions.db")).unwrap();
+    let mut state = store.load(&source()).unwrap();
+    state.setup_scope = Some(crate::store::SetupScope {
+        workdir: None,
+        project: None,
+        agent_id: Some(agent.into()),
+    });
+    store.save(&source(), &state).unwrap();
+    let mut context = crate::memory_profile::visibility_tests::coding_context();
+    context.project_id = None;
+    context.workspace_id = None;
+    assert!(store.write_project_context(&source(), &context));
+    *fixture.lists.fleet.lock().unwrap() = Some(json!({"result":{"agents":[{
+        "agentId":agent,"role":"workspace_head","workspace":{"id":"workspace-1"}
+    }]}}));
+    crate::context_db::ContextDb::open(&fixture.path("context.db")).unwrap().with_connection(|conn| conn.execute_batch(
+        "WITH m(owner,content) AS (VALUES
+            ('agent_0000000000000002','The agent reviews deployments.'),
+            ('other-agent','Someone else owns this note.'))
+         INSERT INTO memories(level,owner_id,category,origin_category,content,status,normalized_hash,
+            first_seen_at,created_at,updated_at,last_seen_at)
+         SELECT 'agent',owner,'swe:architecture','ARCHITECTURE',content,'active',owner,1,1,1,1 FROM m;"
+    )).unwrap();
+
+    let params = forward("workspace-head-move");
+    assert_eq!(fixture.settle(MOVE_CHECK, &params).await, Ok(ok_check()));
+    let moved = fixture.settle(MOVE_RUN, &params).await.unwrap();
+    assert_eq!(moved["state"], "done");
+    let first_view = moved["view"].to_string();
+    assert!(
+        first_view.contains("The agent reviews deployments."),
+        "first view lost the source chat's memory: {first_view}"
+    );
+    assert!(!first_view.contains("Someone else owns this note."));
 }
 
 /// Two identical calls while the work runs start one piece of work; each

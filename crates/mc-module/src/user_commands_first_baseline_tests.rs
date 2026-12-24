@@ -116,3 +116,33 @@ async fn flush_without_waiting_summaries_still_makes_no_baseline() {
     let offered = client.offered.lock().unwrap().clone();
     assert!(!offered[0].edits.iter().any(|edit| head::is_head(&edit.op)));
 }
+
+#[tokio::test(start_paused = true)]
+async fn worker_flush_does_not_promise_a_first_baseline_for_old_summaries() {
+    let (mut session, client, settings) = ready();
+    wrapup::schedule(&mut session, &client, &settings, 4).await;
+    wrapup::publish(&mut session, &client, &settings, 1, 21).await;
+    // The chat has summaries from its previous preset, but now runs as a worker.
+    session.preset = crate::catalog::Preset::Worker;
+    session.features.summarizer = false;
+    session.queued.insert(("m2".into(), "p".into()));
+
+    let shown = preview(&mut session, &client, &settings, "flush").await;
+    assert_eq!(
+        shown.effect.as_deref(),
+        Some("Lands queued drops and cleanup in one rebuild"),
+        "a worker's flush must not promise to show the old summaries"
+    );
+    assert_eq!(
+        flush(&mut session, &client, &settings, &shown)
+            .await
+            .outcome,
+        "scheduled"
+    );
+    let views = client.offered.lock().unwrap();
+    assert_eq!(views.len(), 1);
+    assert!(!views[0]
+        .edits
+        .iter()
+        .any(|edit| head::is_head(&edit.op) || matches!(edit.op, EditOp::Cut { .. })));
+}

@@ -55,6 +55,40 @@ async fn a_workspace_heads_stored_memories_come_with_its_workspace() {
     assert!(head.is_none());
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_stored_chat_does_not_ask_for_a_gone_agents_workspace() {
+    let mut fixture = Fixture::new(Reply::Gone);
+    fixture.route.project = None;
+    fixture.client.0.lock().unwrap().fleet = Some(fleet("workspace_head", None));
+    let module = fixture.start();
+    fixture.setup(&module).await;
+    let chat = &fixture.route.session;
+    let stored = module
+        .inner
+        .store
+        .as_ref()
+        .unwrap()
+        .memory_context(chat)
+        .unwrap();
+    assert!(
+        stored.agent_gone,
+        "Setup must have recorded the agent as gone"
+    );
+    let fleet_reads = fixture.client.0.lock().unwrap().fleet_reads;
+
+    // Even if the fleet still lists the agent, a move must not grant its memories.
+    assert!(
+        module
+            .memories_of(chat)
+            .await
+            .unwrap()
+            .workspace_head
+            .is_none(),
+        "a gone agent got its workspace back for the move"
+    );
+    assert_eq!(fixture.client.0.lock().unwrap().fleet_reads, fleet_reads);
+}
+
 #[tokio::test]
 async fn workspace_head_placement_is_not_inferred_from_its_folder() {
     let mut fixture = Fixture::new(Reply::NoPin);

@@ -376,3 +376,45 @@ async fn switch_view_of_a_restored_chat_loads_its_memory_context_first() {
         views[0].edits
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn switch_view_keeps_the_live_workspace_heads_memory_without_rereading_placement() {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    let mut f = chat(Mode::Publish).await;
+    let agent = "agent_0000000000000002";
+    f.route.project = None;
+    f.route.agent_id = Some(agent.into());
+    *f.trace.fleet.lock().unwrap() = Some(json!({"result":{"agents":[{
+        "agentId":agent, "role":"workspace_head", "workspace":{"id":"workspace-1"}
+    }]}}));
+    ContextDb::open(&f.db)
+        .unwrap()
+        .with_connection(|conn| conn.execute(
+            "INSERT INTO memories(level, owner_id, category, origin_category, content, status, normalized_hash, first_seen_at, created_at, updated_at, last_seen_at) VALUES ('agent', ?1, 'swe:architecture', 'ARCHITECTURE', 'The agent reviews deployments.', 'active', 'agent-rule', 1, 1, 1, 1)",
+            [agent],
+        ))
+        .unwrap();
+    let module = f.start().await;
+    let reads = f.trace.fleet_reads.load(Relaxed);
+    assert_eq!(reads, 1, "Setup learns the chat's workspace placement");
+    // A transient fleet outage must not replace the live placement with no owner.
+    *f.trace.fleet.lock().unwrap() = None;
+
+    assert_eq!(switch(&f, &module).await, scheduled(24, true));
+    f.idle(&module).await;
+
+    let views = offered(&f);
+    let newest = views.last().expect("the runner got the wrap-up view");
+    assert_eq!(cut(newest), Some("m23"));
+    assert!(
+        newest.edits.iter().any(|edit| matches!(
+            &edit.op,
+            EditOp::Insert { message, .. }
+                if message.texts.iter().any(|text| text.contains("The agent reviews deployments."))
+        )),
+        "the wrap-up view lost the agent's memory: {:?}",
+        newest.edits
+    );
+    assert_eq!(f.trace.fleet_reads.load(Relaxed), reads);
+}

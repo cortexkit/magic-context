@@ -14,6 +14,8 @@ struct Trace {
     complete: bool,
     telemetry: Option<TelemetryCase>,
     retry: Option<Arc<retry::Script>>,
+    fleet: Mutex<Option<Value>>,
+    fleet_reads: std::sync::atomic::AtomicUsize,
 }
 
 struct SummaryClient(Arc<Trace>);
@@ -110,6 +112,21 @@ impl RunnerClient for SummaryClient {
     }
     async fn applied_view(&self, session: &SessionRef) -> Result<AppliedViewAnswer, ClientError> {
         self.0.runner.applied_view(session).await
+    }
+    async fn entorhinal_call(
+        &self,
+        _: &SessionRef,
+        body: Vec<u8>,
+    ) -> Option<Result<Vec<u8>, crate::client::EntorhinalRefusal>> {
+        let request: Value = serde_json::from_slice(&body).unwrap();
+        if request["method"] != "agent.fleet_identity" {
+            return None;
+        }
+        self.0
+            .fleet_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let reply = self.0.fleet.lock().unwrap();
+        Some(Ok(serde_json::to_vec(reply.as_ref()?).unwrap()))
     }
     async fn send(
         &self,
