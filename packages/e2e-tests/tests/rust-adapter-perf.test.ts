@@ -63,7 +63,7 @@ describe.skipIf(!rustPrereqs.ok)("rust adapter performance", () => {
         getOrCreateSessionMeta(db, sessionId);
         if (snapshot) {
             const sourceSession =
-                process.env.MC_ADAPTER_SNAPSHOT_SESSION ?? "ses_227ce5788ffeRPA9THoPLOQreO";
+                process.env.MC_ADAPTER_SNAPSHOT_SESSION ?? "ses_example0000000000000000012";
             const columns = [
                 "note_nudge_anchors",
                 "auto_search_hint_decisions",

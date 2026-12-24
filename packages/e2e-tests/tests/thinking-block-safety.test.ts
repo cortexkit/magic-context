@@ -14,7 +14,7 @@ import { openTestDb } from "../src/test-db";
  *    as they were in the original response."
  *
  * Three distinct bugs have been observed in production sessions
- * (ses_331acff95fferWZOYF1pG0cjOn is the canonical reproducer). Each bug
+ * (ses_example0000000000000000014 is the canonical reproducer). Each bug
  * causes the plugin to mutate content that ultimately becomes part of an
  * assistant block carrying signed thinking. Anthropic re-validates those
  * signatures against the replayed content on every request and rejects the

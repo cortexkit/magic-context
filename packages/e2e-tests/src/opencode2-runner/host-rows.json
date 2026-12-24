@@ -1,7 +1,7 @@
 [
 	{
 		"id": "msg_09b67476c001MZMCs3OfaWYJud",
-		"session_id": "ses_f6498b9feffevmSIRgPiBvqC5w",
+		"session_id": "ses_example0000000000000000054",
 		"type": "user",
 		"seq": 4,
 		"data": {
@@ -13,7 +13,7 @@
 	},
 	{
 		"id": "msg_09b6747a3001f8TB92HI6tzDbM",
-		"session_id": "ses_f6498b9feffevmSIRgPiBvqC5w",
+		"session_id": "ses_example0000000000000000054",
 		"type": "assistant",
 		"seq": 5,
 		"data": {
@@ -55,7 +55,7 @@
 	},
 	{
 		"id": "msg_09b6747cc0017D20kTx2CzwClb",
-		"session_id": "ses_f6498b9feffevmSIRgPiBvqC5w",
+		"session_id": "ses_example0000000000000000054",
 		"type": "idle",
 		"seq": 10,
 		"data": {
