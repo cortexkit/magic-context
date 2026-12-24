@@ -2344,6 +2344,7 @@ async function setupContext(
      * Record the provider's usage for the session's latest reply. Returns true only
      * when that could not be done safely (the context database is not durable, or a
      * store could not be read); the usage figure itself never makes a turn unsafe.
+     * At the start of a pass, a lost write lock is thrown for the pass to handle.
      */
     const latestLkgResponseIds = new BoundedSessionMap<string | undefined>(1000);
     const recordUsage = async (
@@ -2507,6 +2508,9 @@ async function setupContext(
             }
         } catch (error) {
             if (signal?.aborted) return false;
+            // A lost lock is for the pass to handle: it sends the last good request
+            // again or shows the storage notice. Refusing here ends the turn silently.
+            if (passStarting && !compactionOff && isTransientSqliteError(error)) throw error;
             if (
                 storage.current() ||
                 !storage.reason() ||
