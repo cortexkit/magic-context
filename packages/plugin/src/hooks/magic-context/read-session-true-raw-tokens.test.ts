@@ -28,6 +28,54 @@ describe("inline file images without MIME metadata", () => {
         });
     }
 
+    // OpenCode 2 gives an attachment as a `media` part that holds the bytes in `media.source`.
+    // 1 MB of base64 as text costs about 0.7 s on the serving thread.
+    const bytes = "a".repeat(1_000_000);
+    for (const [name, part, image, other] of [
+        [
+            "an image of OpenCode 2",
+            {
+                type: "media",
+                media: { mediaType: "image/png", source: { type: "base64", data: bytes } },
+            },
+            1200,
+            0,
+        ],
+        [
+            "a PDF of OpenCode 2",
+            {
+                type: "media",
+                filename: "a.pdf",
+                media: { mediaType: "application/pdf", source: { type: "base64", data: bytes } },
+            },
+            0,
+            1200,
+        ],
+        [
+            "a PDF of OpenCode 1",
+            { type: "file", mime: "application/pdf", url: `data:application/pdf;base64,${bytes}` },
+            0,
+            1200,
+        ],
+        ["a PDF row", { type: "file", mime: "application/pdf", data: bytes }, 0, 1200],
+    ] as const) {
+        it(`does not count the bytes of ${name} as text`, () => {
+            const raw = estimateTrueRawMessageTokens(
+                { id: "attachment", ordinal: 1, role: "user", parts: [part] },
+                { providerShapeVersion: "opencode-v1" },
+            );
+            expect(raw).toEqual({
+                text: 0,
+                reasoning: 0,
+                toolInput: 0,
+                toolOutput: 0,
+                image,
+                other,
+                total: 1200,
+            });
+        });
+    }
+
     it("does not turn ordinary file content into an image", () => {
         const raw = estimateTrueRawMessageTokens(
             {
