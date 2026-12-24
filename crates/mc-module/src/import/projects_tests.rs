@@ -1424,6 +1424,7 @@ fn folder_states_look_at_each_distinct_folder_once_and_keep_folders_order() {
         listings: Listings {
             thalamus: ListingStatus::Ok,
             model_runner: ListingStatus::Ok,
+            harnesses: None,
         },
         projects: vec![OldProject {
             id: "dir:1".into(),
@@ -1496,6 +1497,7 @@ fn relative_and_network_paths_are_in_neither_folder_list() {
         listings: Listings {
             thalamus: ListingStatus::Ok,
             model_runner: ListingStatus::Ok,
+            harnesses: None,
         },
         projects: Vec::new(),
         projects_without_folder: vec![OldProjectWithoutFolder {
