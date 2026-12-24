@@ -194,7 +194,8 @@ impl Session {
 
     /// Whether the memory context may lack what only a Setup reads: none is
     /// loaded, or the chat belongs to an agent and no project and doesn't
-    /// know the agent's own memories, which no saved state records.
+    /// know the agent's own memories. No saved state records those, and the
+    /// chat's Setup may have failed to read them.
     pub(crate) fn lacks_setup_memory_context(&self) -> bool {
         !self.has_memory_context()
             || (self.project.is_none()

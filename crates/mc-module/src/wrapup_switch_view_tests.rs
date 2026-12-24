@@ -424,26 +424,19 @@ async fn switch_view_keeps_the_live_workspace_heads_memory_without_rereading_pla
     assert_eq!(f.trace.fleet_reads.load(Relaxed), reads);
 }
 
-/// A memory call after a restart loads the chat's saved memory context, which
-/// does not say where the agent belongs. When that could not be read at the
-/// call, the view that follows still has to read it.
+/// Where the agent belongs could not be read at the chat's Setup, so the chat
+/// lives without the agent's own memories. The view a switch waits for asks
+/// again, because the chat goes on elsewhere with what that view shows.
 #[tokio::test(start_paused = true)]
-async fn switch_view_after_a_restart_and_a_memory_call_keeps_the_agents_own_memories() {
-    let f = workspace_agents_chat(Mode::BlockedResult).await;
-    stopped_before_the_view(&f).await;
-    let module = f.new_module();
+async fn switch_view_asks_again_for_the_agents_memories_a_setup_could_not_read() {
+    let f = workspace_agents_chat(Mode::Publish).await;
     let fleet = f.trace.fleet.lock().unwrap().take();
-    let listed = module
-        .tool(
-            &f.route,
-            "ctx_memory",
-            json!({"action":"list","content":"","category":"","ids":[]}),
-        )
-        .await;
-    assert!(listed.is_err(), "nothing says yet where the agent belongs");
+    let module = f.start().await;
     *f.trace.fleet.lock().unwrap() = fleet;
-    module.resume_saved_wrapups().await;
+
+    assert_eq!(switch(&f, &module).await, scheduled(24, true));
     f.idle(&module).await;
+
     let views = offered(&f);
     let newest = views.last().expect("the runner got the wrap-up view");
     assert_eq!(cut(newest), Some("m23"));
