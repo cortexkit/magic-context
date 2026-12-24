@@ -31,6 +31,7 @@ use subc_protocol::{
 use tokio::sync::Semaphore;
 
 const SCAN: &[u8] = include_bytes!("../testdata/mc-import-v1/scan.request.json");
+const PROJECTS: &[u8] = include_bytes!("../testdata/mc-import-projects-v1/projects.request.json");
 const CHECK: &[u8] = include_bytes!("../testdata/mc-import-v1/check.request.json");
 const PROJECT: &[u8] = include_bytes!("../testdata/mc-import-v1/project.request.json");
 const RUN: &[u8] = include_bytes!("../testdata/mc-import-v1/run.request.json");
@@ -52,7 +53,7 @@ fn manifest_declares_import_as_a_non_agent_bulk_service() {
                 "service_id": "mc-import/v1",
                 "agent_facing": false,
                 "transport": "bulk",
-                "operations": ["import.scan", "import.check", "import.project", "import.run"]
+                "operations": ["import.scan", "import.projects", "import.check", "import.project", "import.run"]
             })]
         );
     }
@@ -165,6 +166,7 @@ async fn production_requests_fail_closed_without_an_open_module_store() {
         .await;
     for body in [
         br#"{"method":"import.scan","params":{}}"#.as_slice(),
+        PROJECTS,
         CHECK,
         PROJECT,
         RUN,
@@ -208,6 +210,7 @@ struct WorkGate {
 struct Fixture {
     path: PathBuf,
     scans: AtomicU64,
+    listed_projects: AtomicU64,
     checks: AtomicU64,
     projects: AtomicU64,
     runs: AtomicU64,
@@ -221,6 +224,7 @@ impl Fixture {
         Arc::new(Self {
             path,
             scans: AtomicU64::default(),
+            listed_projects: AtomicU64::default(),
             checks: AtomicU64::default(),
             projects: AtomicU64::default(),
             runs: AtomicU64::default(),
@@ -265,6 +269,15 @@ impl Backend for Fixture {
             parse::<Reply<ScanReply>>(include_bytes!("../testdata/mc-import-v1/scan.reply.json"))
                 .result;
         reply.opencode1_chats = Some(1 + self.scans.fetch_add(1, SeqCst));
+        Ok(reply)
+    }
+
+    async fn projects(&self) -> Result<ProjectsReply, Refusal> {
+        let mut reply = parse::<Reply<ProjectsReply>>(include_bytes!(
+            "../testdata/mc-import-projects-v1/projects.reply.json"
+        ))
+        .result;
+        reply.without_folder.memories = 1 + self.listed_projects.fetch_add(1, SeqCst);
         Ok(reply)
     }
 
@@ -357,7 +370,7 @@ async fn strict_decode_refuses_before_calling_any_backend_operation() {
     let dir = tempfile::tempdir().unwrap();
     let fixture = Fixture::new(dir.path(), false);
     let service = Service::new(fixture.clone());
-    let mut invalid: Vec<_> = [SCAN, CHECK, PROJECT, RUN]
+    let mut invalid: Vec<_> = [SCAN, PROJECTS, CHECK, PROJECT, RUN]
         .into_iter()
         .map(|body| change(body, "surprise", json!(true)))
         .collect();
@@ -367,6 +380,11 @@ async fn strict_decode_refuses_before_calling_any_backend_operation() {
         change(SCAN, "cursor", json!("mci1.broken")),
         br#"{"method":"import.scan","params":{"limit":1,"limit":2}}"#.to_vec(),
         br#"{"method":"import.scan","params":{},"extra":true}"#.to_vec(),
+        change(PROJECTS, "limit", json!(5)),
+        br#"{"method":"import.projects"}"#.to_vec(),
+        br#"{"method":"import.projects","params":{},"extra":true}"#.to_vec(),
+        br#"{"method":"import.projects","params":{},"params":{}}"#.to_vec(),
+        br#"{"method":"import.projects","method":"import.projects","params":{}}"#.to_vec(),
     ]);
     for body in invalid {
         let refusal = service.handle(Caller::Prefrontal, &body).await.unwrap_err();
@@ -380,6 +398,7 @@ async fn strict_decode_refuses_before_calling_any_backend_operation() {
     }
     for calls in [
         &fixture.scans,
+        &fixture.listed_projects,
         &fixture.checks,
         &fixture.projects,
         &fixture.runs,
@@ -390,7 +409,7 @@ async fn strict_decode_refuses_before_calling_any_backend_operation() {
 }
 
 #[tokio::test]
-async fn scan_and_check_are_fresh_and_never_stored() {
+async fn scan_projects_and_check_are_fresh_and_never_stored() {
     let dir = tempfile::tempdir().unwrap();
     let fixture = Fixture::new(dir.path(), false);
     let service = Service::new(fixture.clone());
@@ -407,11 +426,20 @@ async fn scan_and_check_are_fresh_and_never_stored() {
         let scan = service.handle(Caller::Prefrontal, SCAN).await.unwrap();
         assert_eq!(parse::<Value>(&scan)["result"]["opencode1_chats"], expected);
     }
+    for (caller, expected) in [(Caller::Desktop, 1), (Caller::Prefrontal, 2)] {
+        let projects = service.handle(caller, PROJECTS).await.unwrap();
+        let reply: Value = parse(&projects);
+        assert_eq!(reply["result"]["without_folder"]["memories"], expected);
+    }
     for expected in [1, 2] {
         let check = service.handle(Caller::Prefrontal, CHECK).await.unwrap();
         assert_eq!(parse::<Value>(&check)["result"]["floor"], expected);
     }
-    assert_eq!(fixture.reply_count(), 0, "scan or check was stored");
+    assert_eq!(
+        fixture.reply_count(),
+        0,
+        "scan, projects or check was stored"
+    );
     assert_eq!(data_version(&observer), version);
 }
 

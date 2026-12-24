@@ -1,0 +1,17 @@
+{
+  "result": {
+    "store": {
+      "state": "unreadable",
+      "schema": null
+    },
+    "listings": {
+      "thalamus": "ok",
+      "model_runner": "ok"
+    },
+    "projects": [],
+    "without_folder": {
+      "memories": 0,
+      "notes": 0
+    }
+  }
+}

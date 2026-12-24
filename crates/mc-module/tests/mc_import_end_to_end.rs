@@ -27,14 +27,14 @@ use mc_module::{
     import::{
         check,
         list::{self, ListFormat},
-        project,
+        project, projects,
         run::{RunEngine, RunList},
         scan::{self, Feed, ListingPages},
         service::{Backend, Caller, ReplyKey, Service, StoredReply, WriteRequest},
         snapshot, view,
         wire::{
-            CheckParams, CheckReply, ProjectDone, ProjectParams, Reply, Request, RunDone,
-            RunParams, ScanParams, ScanReason, ScanReply, StoreState, WorkReply,
+            CheckParams, CheckReply, ProjectDone, ProjectParams, ProjectsReply, Reply, Request,
+            RunDone, RunParams, ScanParams, ScanReason, ScanReply, StoreState, WorkReply,
         },
     },
     pass::Settings,
@@ -364,6 +364,15 @@ impl Backend for FixtureBackend {
     async fn scan(&self, params: ScanParams) -> Result<ScanReply, Refusal> {
         scan::scan(
             params,
+            &self.listings,
+            &self.engine.old_store_path,
+            self.engine.module.clone(),
+        )
+        .await
+    }
+
+    async fn projects(&self) -> Result<ProjectsReply, Refusal> {
+        projects::projects(
             &self.listings,
             &self.engine.old_store_path,
             self.engine.module.clone(),

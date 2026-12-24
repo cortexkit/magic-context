@@ -11,6 +11,7 @@ pub(crate) mod origins;
 pub mod positions;
 pub mod project;
 mod project_tables;
+pub mod projects;
 mod records;
 pub(crate) use records::{search_import_claims_destination, search_import_holds};
 pub mod run;
@@ -27,10 +28,17 @@ pub mod wire;
 
 pub const SERVICE_ID: &str = "mc-import/v1";
 pub const IMPORT_SCAN: &str = "import.scan";
+pub const IMPORT_PROJECTS: &str = "import.projects";
 pub const IMPORT_CHECK: &str = "import.check";
 pub const IMPORT_PROJECT: &str = "import.project";
 pub const IMPORT_RUN: &str = "import.run";
-pub const OPS: [&str; 4] = [IMPORT_SCAN, IMPORT_CHECK, IMPORT_PROJECT, IMPORT_RUN];
+pub const OPS: [&str; 5] = [
+    IMPORT_SCAN,
+    IMPORT_PROJECTS,
+    IMPORT_CHECK,
+    IMPORT_PROJECT,
+    IMPORT_RUN,
+];
 
 pub use harness_map::HARNESS_MAP;
 

@@ -142,10 +142,88 @@ impl Listed {
     }
 }
 
+/// Every chat the runners list now, with all pages read.
+pub(super) struct Feeds {
+    opencode: Option<Vec<Listed>>,
+    pi: Option<Vec<Listed>>,
+    runner: Option<Vec<Listed>>,
+    opencode_store: Option<OpencodeStore>,
+    opencode_file: Option<PathBuf>,
+}
+
+/// What a listing says about where a chat ran and when.
+pub(super) struct ChatFolder<'a> {
+    pub harness: &'a str,
+    pub session: &'a str,
+    pub folder: &'a str,
+    pub updated_ms: i64,
+}
+
+impl Feeds {
+    pub(super) async fn fetch(pages: &dyn ListingPages) -> Self {
+        let mut opencode_store = None;
+        let mut opencode_file = None;
+        let (opencode, pi, runner) = tokio::join!(
+            fetch(
+                pages,
+                Feed::Opencode2,
+                Some((&mut opencode_store, &mut opencode_file))
+            ),
+            fetch(pages, Feed::Pi, None),
+            fetch(pages, Feed::OhMyPi, None),
+        );
+        Self {
+            opencode,
+            pi,
+            runner,
+            opencode_store,
+            opencode_file,
+        }
+    }
+
+    /// Thalamus answers for OpenCode 2 and Pi, and is available only when
+    /// both of its listings are.
+    pub(super) fn status(&self) -> Listings {
+        let status = |answered| {
+            if answered {
+                ListingStatus::Ok
+            } else {
+                ListingStatus::Unavailable
+            }
+        };
+        Listings {
+            thalamus: status(self.opencode.is_some() && self.pi.is_some()),
+            model_runner: status(self.runner.is_some()),
+        }
+    }
+
+    /// The listed chats, subagents included. If only one of Thalamus's two
+    /// listings failed, the chats of the other are here.
+    pub(super) fn chats(&self) -> impl Iterator<Item = ChatFolder<'_>> {
+        [&self.opencode, &self.pi, &self.runner]
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|listed| ChatFolder {
+                harness: &listed.harness,
+                session: &listed.chat.session,
+                folder: &listed.chat.folder,
+                updated_ms: listed.chat.updated_at_ms,
+            })
+    }
+
+    /// Where OpenCode's own database is, if the listing named a place this
+    /// computer can open. The listing can't read a database that OpenCode 2
+    /// never opened, so it calls one with only OpenCode 1 chats unreadable.
+    pub(super) fn opencode_file(&self) -> Option<&Path> {
+        self.opencode_file.as_deref()
+    }
+}
+
 async fn fetch(
     pages: &dyn ListingPages,
     feed: Feed,
-    mut opencode_store: Option<&mut Option<OpencodeStore>>,
+    mut opencode: Option<(&mut Option<OpencodeStore>, &mut Option<PathBuf>)>,
 ) -> Option<Vec<Listed>> {
     let mut result = Vec::new();
     let mut continuations = HashSet::new();
@@ -163,11 +241,19 @@ async fn fetch(
             (chats, page.next_after)
         } else {
             let page: ThalamusPage = serde_json::from_value(body).ok()?;
-            if matches!(page.source.state, ThalamusState::Unreadable) {
-                return None;
+            let unreadable = matches!(page.source.state, ThalamusState::Unreadable);
+            if let (Feed::Opencode2, Some((store, file))) = (feed, opencode.take()) {
+                *file = page
+                    .source
+                    .location
+                    .is_absolute()
+                    .then(|| page.source.location.clone());
+                if !unreadable {
+                    *store = Some(opencode_store_of(page.source));
+                }
             }
-            if let (Feed::Opencode2, Some(store)) = (feed, opencode_store.take()) {
-                *store = Some(opencode_store_of(page.source));
+            if unreadable {
+                return None;
             }
             (page.sessions, page.next)
         };
@@ -306,14 +392,15 @@ pub async fn scan(
         (Some(cursor.thalamus), Some(cursor.model_runner))
     });
     let positions = [Position::decode(thalamus)?, Position::decode(runner)?];
-    let mut opencode_store = None;
-    let (oc, pi, runner) = tokio::join!(
-        fetch(pages, Feed::Opencode2, Some(&mut opencode_store)),
-        fetch(pages, Feed::Pi, None),
-        fetch(pages, Feed::OhMyPi, None),
-    );
-    let opencode_listing_answered = oc.is_some();
-    let thalamus = oc.zip(pi).map(|(mut oc, pi)| {
+    let Feeds {
+        opencode,
+        pi,
+        runner,
+        opencode_store,
+        ..
+    } = Feeds::fetch(pages).await;
+    let opencode_listing_answered = opencode.is_some();
+    let thalamus = opencode.zip(pi).map(|(mut oc, pi)| {
         oc.extend(pi);
         oc
     });
@@ -391,7 +478,7 @@ fn merge(
                 value: Err(error), ..
             } = other
             {
-                tracing::warn!(%error, "could not read import history");
+                log_unreadable(&error);
                 store.state = StoreState::Unreadable;
             }
             let page = select(&providers, &positions, limit, &HashSet::new(), &opencode);
@@ -768,7 +855,11 @@ fn scan_chat(
     })
 }
 
-fn busy() -> Refusal {
+pub(super) fn log_unreadable(error: &rusqlite::Error) {
+    tracing::warn!(%error, "could not read import history");
+}
+
+pub(super) fn busy() -> Refusal {
     Refusal::new(
         "busy",
         "The import store is busy.",
@@ -778,11 +869,11 @@ fn busy() -> Refusal {
     )
 }
 
-fn is_busy(error: &rusqlite::Error) -> bool {
+pub(super) fn is_busy(error: &rusqlite::Error) -> bool {
     error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy)
 }
 
-fn internal(error: impl std::fmt::Display) -> Refusal {
+pub(super) fn internal(error: impl std::fmt::Display) -> Refusal {
     tracing::error!(%error, "could not read import status");
     Refusal::new("internal", "Could not read import status.", None)
 }

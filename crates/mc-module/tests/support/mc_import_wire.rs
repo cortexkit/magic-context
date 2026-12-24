@@ -2,7 +2,7 @@
 
 use super::*;
 
-use mc_module::import::{IMPORT_CHECK, IMPORT_PROJECT, IMPORT_RUN, IMPORT_SCAN};
+use mc_module::import::{IMPORT_CHECK, IMPORT_PROJECT, IMPORT_PROJECTS, IMPORT_RUN, IMPORT_SCAN};
 use rusqlite::Connection;
 
 const OLD_PI: &str = "b41066f2-a457-4af0-b448-84966ac0baeb";
@@ -169,6 +169,15 @@ async fn import_admission_and_store_split_over_the_real_wire() {
     assert_eq!(
         scan["result"]["listings"],
         json!({"thalamus":"unavailable","model_runner":"unavailable"})
+    );
+    stores.unchanged();
+    // Without a listing no chat names a folder, so the memory stands apart.
+    let projects: Value =
+        serde_json::from_slice(&call(desktop, IMPORT_PROJECTS, &json!({})).await.unwrap()).unwrap();
+    assert_eq!(
+        projects["result"],
+        json!({"store":scan["result"]["store"], "listings":scan["result"]["listings"],
+            "projects":[], "without_folder":{"memories":1,"notes":0}})
     );
     stores.unchanged();
 

@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use mc_module::import::{wire::*, OPS};
+use mc_module::import::{wire::*, IMPORT_PROJECTS, OPS};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -12,8 +12,18 @@ fn directory() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata/mc-import-v1")
 }
 
+/// `import.projects` came later and has a folder of its own.
+fn projects_directory() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata/mc-import-projects-v1")
+}
+
 fn sample(name: &str) -> String {
-    fs::read_to_string(directory().join(name)).unwrap_or_else(|e| panic!("{name}: {e}"))
+    let directory = if name.starts_with("projects.") {
+        projects_directory()
+    } else {
+        directory()
+    };
+    fs::read_to_string(directory.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"))
 }
 
 fn round_trip<T: DeserializeOwned + Serialize>(name: &str) -> T {
@@ -24,6 +34,15 @@ fn round_trip<T: DeserializeOwned + Serialize>(name: &str) -> T {
     assert_eq!(encoded, bytes, "{name}");
     frame
 }
+
+const PROJECTS_REPLIES: &[&str] = &[
+    "projects.reply.json",
+    "projects.listing_unavailable.reply.json",
+    "projects.without_folder.reply.json",
+    "projects.store_none.reply.json",
+    "projects.store_unreadable.reply.json",
+    "projects.empty.reply.json",
+];
 
 const REPLIES: &[&str] = &[
     "scan.reply.json",
@@ -81,6 +100,12 @@ fn import_samples_round_trip_through_the_wire_types() {
     round_trip::<Reply<ScanReply>>("scan.reply.json");
     let unavailable = round_trip::<Reply<ScanReply>>("scan.listing_unavailable.reply.json").result;
     assert_eq!(unavailable.opencode1_chats, None);
+    for name in PROJECTS_REPLIES {
+        let reply = round_trip::<Reply<ProjectsReply>>(name).result;
+        for project in reply.projects {
+            assert!(project.folders.contains(&project.folder), "{name}");
+        }
+    }
     round_trip::<Reply<CheckReply>>("check.reply.json");
     assert!(matches!(
         round_trip::<Reply<ProjectReply>>("project.running.reply.json").result,
@@ -128,7 +153,7 @@ fn import_samples_round_trip_through_the_wire_types() {
 #[test]
 fn import_samples_manifest_covers_exactly_the_contract_samples() {
     let mut expected = BTreeSet::new();
-    for method in OPS {
+    for method in OPS.into_iter().filter(|method| *method != IMPORT_PROJECTS) {
         let op = method.strip_prefix("import.").unwrap();
         expected.insert(format!("{op}.request.json"));
     }
@@ -136,14 +161,25 @@ fn import_samples_manifest_covers_exactly_the_contract_samples() {
     for &(kind, ops) in REFUSALS {
         expected.extend(ops.iter().map(|op| format!("{op}.refusal.{kind}.json")));
     }
-    let json_files: BTreeSet<_> = fs::read_dir(directory())
+    assert_manifest(&directory(), &expected);
+
+    let expected = ["projects.request.json"]
+        .iter()
+        .chain(PROJECTS_REPLIES)
+        .map(|name| (*name).to_owned())
+        .collect();
+    assert_manifest(&projects_directory(), &expected);
+}
+
+fn assert_manifest(directory: &Path, expected: &BTreeSet<String>) {
+    let json_files: BTreeSet<_> = fs::read_dir(directory)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .filter(|name| name.ends_with(".json"))
         .collect();
-    assert_eq!(json_files, expected);
+    assert_eq!(&json_files, expected);
 
-    let manifest = sample("SHA256SUMS");
+    let manifest = fs::read_to_string(directory.join("SHA256SUMS")).unwrap();
     let mut checksums = BTreeMap::new();
     for line in manifest.lines() {
         let (hash, name) = line.split_once("  ").expect("SHA-256 and filename");
@@ -157,7 +193,7 @@ fn import_samples_manifest_covers_exactly_the_contract_samples() {
         "manifest must cover each sample exactly once"
     );
     for (name, hash) in checksums {
-        let bytes = fs::read(directory().join(&name)).unwrap();
+        let bytes = fs::read(directory.join(&name)).unwrap();
         assert_eq!(format!("{:x}", Sha256::digest(bytes)), hash, "{name}");
     }
 }

@@ -13,6 +13,8 @@ const CURSOR_PREFIX: &str = "mci1.";
 pub enum Request {
     #[serde(rename = "import.scan")]
     Scan(ScanParams),
+    #[serde(rename = "import.projects")]
+    Projects(ProjectsParams),
     #[serde(rename = "import.check")]
     Check(CheckParams),
     #[serde(rename = "import.project")]
@@ -120,6 +122,10 @@ impl<'de> Deserialize<'de> for ScanCursor {
         })
     }
 }
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectsParams {}
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -321,6 +327,44 @@ pub struct Imported {
     pub agent_id: String,
     pub session_ref: String,
     pub at_ms: i64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectsReply {
+    pub store: OldStore,
+    pub listings: Listings,
+    /// The most recently used project first, at most 500.
+    pub projects: Vec<OldProject>,
+    /// What is left in projects whose folder wasn't found.
+    pub without_folder: LeftToBring,
+    /// Present, and `true`, only when more projects had a folder than
+    /// `projects` can hold. Those left out are not in `without_folder`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+/// One 0.49 project with memories or notes no import has copied yet.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct OldProject {
+    /// A folder that exists here and that `import.project` accepts for this
+    /// project.
+    pub folder: String,
+    /// The folders of this project's chats, spelled as `import.scan` spells
+    /// them, the most recently used first. Some may no longer exist. At most
+    /// 50, and `folder` is always one of them.
+    pub folders: Vec<String>,
+    pub memories: u64,
+    pub notes: u64,
+    pub last_used_ms: i64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LeftToBring {
+    pub memories: u64,
+    pub notes: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

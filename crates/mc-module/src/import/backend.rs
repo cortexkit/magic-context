@@ -15,13 +15,16 @@ use serde_json::{json, Value};
 use super::{
     check,
     list::{self, ListFormat},
-    project, records,
+    project, projects, records,
     records::{db_error, internal},
     run::{RunEngine, RunList},
     scan::{self, Feed, ListingPages},
     service::{Backend, ReplyKey, StoredReply, WriteFailure, WriteRequest},
     view,
-    wire::{CheckParams, CheckReply, ProjectDone, ProjectParams, RunParams, ScanParams, ScanReply},
+    wire::{
+        CheckParams, CheckReply, ProjectDone, ProjectParams, ProjectsReply, RunParams, ScanParams,
+        ScanReply,
+    },
 };
 use crate::{
     client::RunnerClient,
@@ -77,6 +80,11 @@ impl Backend for Production {
     async fn scan(&self, params: ScanParams) -> Result<ScanReply, Refusal> {
         let (old, module) = self.paths()?;
         scan::scan(params, self.module.runner_client(), &old, module).await
+    }
+
+    async fn projects(&self) -> Result<ProjectsReply, Refusal> {
+        let (old, module) = self.paths()?;
+        projects::projects(self.module.runner_client(), &old, module).await
     }
 
     async fn check(&self, params: CheckParams) -> Result<CheckReply, Refusal> {

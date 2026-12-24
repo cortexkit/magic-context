@@ -301,6 +301,72 @@ fn find_git_directory(start: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Whether `path` is spelled as a network path (`\\server\share`,
+/// `//server/share`, `\\?\UNC\...`) or a device path. On Windows, opening one
+/// can wait a long time for a server that isn't there. Decided from the
+/// spelling alone, so a mapped drive letter or a mounted share looks like any
+/// other folder.
+pub(crate) fn on_network(path: &Path) -> bool {
+    let text = path.to_string_lossy();
+    let is_separator = |byte: Option<&u8>| matches!(byte, Some(b'/' | b'\\'));
+    let bytes = text.as_bytes();
+    is_separator(bytes.first())
+        && is_separator(bytes.get(1))
+        && without_verbatim_drive(&text).is_none()
+}
+
+/// `C:\folder` for `\\?\C:\folder`, the spelling Windows gives real paths and
+/// git doesn't accept as a working directory.
+fn without_verbatim_drive(text: &str) -> Option<&str> {
+    let drive = text.strip_prefix(r"\\?\")?;
+    let bytes = drive.as_bytes();
+    (bytes.first().is_some_and(u8::is_ascii_alphabetic) && bytes.get(1..3) == Some(br":\"))
+        .then_some(drive)
+}
+
+/// The top folder of the checkout `folder` lies in. Git looks for it from the
+/// folder's real path, so this does too, but the answer keeps the spelling of
+/// `folder` where that names the same place.
+pub(crate) fn checkout_top(folder: &Path) -> Option<PathBuf> {
+    let spelled = node_path_resolve(folder);
+    let real = realpath(&spelled)?;
+    let top = git_root_in_ancestor_chain(&real)?;
+    let below = real.strip_prefix(&top).ok()?.components().count();
+    if let Some(same) = spelled.ancestors().nth(below) {
+        if realpath(same).as_ref() == Some(&top) {
+            return Some(same.to_owned());
+        }
+    }
+    match without_verbatim_drive(&top.to_string_lossy()) {
+        Some(drive) => Some(drive.into()),
+        None => (!on_network(&top)).then_some(top),
+    }
+}
+
+/// The main checkout of the repository whose checkout has its top at `top`:
+/// `top` itself, unless it is a linked worktree. `None` for a worktree of a
+/// repository that has no main checkout (a bare one), or when the files that
+/// link the two can't be read.
+pub(crate) fn main_checkout(top: &Path) -> Option<PathBuf> {
+    if entry_kind(&top.join(".git")) == EntryKind::Directory {
+        return Some(top.to_owned());
+    }
+    let git_directory = find_git_directory(top)?;
+    if on_network(&git_directory) {
+        return None;
+    }
+    // Only a linked worktree's git directory has `commondir`. A submodule's,
+    // or one kept apart with `--separate-git-dir`, belongs to `top` alone.
+    let Some(text) = read_metadata_text(&git_directory.join("commondir")).ok()? else {
+        return Some(top.to_owned());
+    };
+    let common = node_path_resolve(&git_directory.join(strip_line_ending(&text)));
+    if common.file_name()? != ".git" {
+        return None;
+    }
+    common.parent().map(Path::to_owned)
+}
+
 /// Whether `packed-refs` text lists `reference`; `None` when it has a line
 /// this reader does not understand.
 fn packed_refs_list(text: &str, reference: &str) -> Option<bool> {
@@ -408,4 +474,4 @@ fn unborn_head_on_disk(directory: &Path) -> bool {
 
 #[cfg(test)]
 #[path = "key_tests.rs"]
-pub(super) mod tests;
+pub(crate) mod tests;

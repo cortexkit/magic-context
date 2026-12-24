@@ -1,0 +1,37 @@
+{
+  "result": {
+    "store": {
+      "state": "plugin",
+      "schema": 95
+    },
+    "listings": {
+      "thalamus": "ok",
+      "model_runner": "ok"
+    },
+    "projects": [
+      {
+        "folder": "/home/anna/maple",
+        "folders": [
+          "/home/anna/maple-fix",
+          "/home/anna/maple"
+        ],
+        "memories": 812,
+        "notes": 14,
+        "last_used_ms": 1766000000000
+      },
+      {
+        "folder": "/home/anna/recipes",
+        "folders": [
+          "/home/anna/recipes"
+        ],
+        "memories": 0,
+        "notes": 1,
+        "last_used_ms": 1765913600000
+      }
+    ],
+    "without_folder": {
+      "memories": 0,
+      "notes": 0
+    }
+  }
+}

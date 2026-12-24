@@ -1,8 +1,8 @@
 //! Admission, request dispatch and replay for the local legacy import service.
 
 use super::wire::{
-    CheckParams, CheckReply, ProjectDone, ProjectParams, Reply, Request, RunParams, RunningState,
-    ScanParams, ScanReply, WorkReply,
+    CheckParams, CheckReply, ProjectDone, ProjectParams, ProjectsReply, Reply, Request, RunParams,
+    RunningState, ScanParams, ScanReply, WorkReply,
 };
 use super::{IMPORT_PROJECT, IMPORT_RUN};
 use cortexkit_role_compaction::wire::Refusal;
@@ -86,6 +86,7 @@ pub struct StoredReply {
 #[async_trait::async_trait]
 pub trait Backend: Send + Sync + 'static {
     async fn scan(&self, params: ScanParams) -> Result<ScanReply, Refusal>;
+    async fn projects(&self) -> Result<ProjectsReply, Refusal>;
     async fn check(&self, params: CheckParams) -> Result<CheckReply, Refusal>;
 
     /// A read-only lookup in the module store. For run, retirement must be
@@ -236,6 +237,7 @@ impl Service {
         })?;
         let request = match request {
             Request::Scan(params) => return Ok(encode(self.backend()?.scan(params).await?)),
+            Request::Projects(_) => return Ok(encode(self.backend()?.projects().await?)),
             Request::Check(params) => {
                 require_prefrontal(caller)?;
                 return Ok(encode(self.backend()?.check(params).await?));
