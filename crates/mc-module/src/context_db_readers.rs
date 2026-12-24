@@ -170,7 +170,7 @@ impl Readers {
                 pool.open += 1;
                 pool.keeper_leases += usize::from(keeper);
                 drop(pool);
-                let opened = open(path);
+                let opened = open(path, super::CONTEXT_BUSY_TIMEOUT);
                 let mut pool = self.lock();
                 return match opened {
                     Ok(conn) => {
@@ -220,13 +220,13 @@ impl Readers {
 /// A read-only connection to the store, refused unless the store is at the
 /// schema version this build reads and in WAL mode, where readers and
 /// writers never wait for each other.
-fn open(path: &Path) -> Result<Connection, String> {
+pub(super) fn open(path: &Path, busy_timeout: std::time::Duration) -> Result<Connection, String> {
     let conn = crate::sqlite_checkpoint::open_context(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(|error| error.to_string())?;
-    conn.busy_timeout(super::CONTEXT_BUSY_TIMEOUT)
+    conn.busy_timeout(busy_timeout)
         .map_err(|error| error.to_string())?;
     let found = super::live_schema_version(&conn).map_err(|error| error.to_string())?;
     if found != i64::from(super::SCHEMA_VERSION) {

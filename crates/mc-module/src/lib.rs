@@ -72,6 +72,7 @@ pub(crate) mod context_migrations;
 pub mod context_read;
 pub mod context_store_startup;
 pub mod count;
+mod diagnostics_findings;
 pub(crate) mod docs_proposals;
 pub mod doctor;
 pub(crate) mod dreamer;

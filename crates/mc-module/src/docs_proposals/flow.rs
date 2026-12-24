@@ -40,7 +40,8 @@ pub(crate) const EVENTS_GET: &str = "events_get";
 pub(crate) const STATE: &str = "docs_proposals.state";
 /// The only methods a flow-scoped route may call. A new flow op joins this
 /// list deliberately.
-pub(crate) const FLOW_ROUTE_METHODS: &[&str] = &[EVENTS_GET, STATE];
+pub(crate) const FLOW_ROUTE_METHODS: &[&str] =
+    &[EVENTS_GET, STATE, crate::diagnostics_findings::OP];
 /// The module that carries every flow's calls to other modules.
 const FLOW_CARRIER: &str = "basal";
 /// Basal registers and approves flows, so it owns their scopes and sets their attributes.

@@ -542,10 +542,11 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             app_read.installed(&key);
         }
         let search = db.as_ref().map(|db| {
-            crate::search::background::Background::new(
+            crate::search::background::Background::new_observed(
                 client.clone(),
                 db.path.clone(),
                 db.message_index.clone(),
+                db.diagnostics.clone(),
             )
         });
         let dreamer = db.as_ref().map(|_| {

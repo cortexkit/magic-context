@@ -313,6 +313,7 @@ fn build_manifest(
                         "Whether a documentation proposal addressed to this Fonso is still pending"
                             .into(),
                     ),
+                    crate::diagnostics_findings::OP => Some("Current Magic Context faults".into()),
                     _ => None,
                 },
             })
@@ -383,7 +384,7 @@ fn build_manifest(
         subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.to_owned(),
         subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY.to_owned(),
         // A flow's route is stamped with its flow, and admitted only to the
-        // flow operations (`crate::docs_proposals::flow`): ck-mc never
+        // declared flow operations: ck-mc never
         // treats a call from a flow as a call from the agent that owns it.
         subc_protocol::scope::FLOW_SCOPES_CAPABILITY.to_owned(),
     ];
@@ -3230,6 +3231,11 @@ impl Handler {
                     );
                 }
             };
+        if op == crate::diagnostics_findings::OP {
+            return Some(
+                crate::diagnostics_findings::handle(self.module.store_db(), &request).await,
+            );
+        }
         let agent_id = route
             .scope
             .as_ref()
@@ -4813,8 +4819,11 @@ impl Handler {
             // recorded caller for this route.
             let admitted =
                 cortexkit_role_user_commands::check_admission(&principal, false, false).is_ok();
-            let command = crate::user_commands::method(body)
-                .map_or(admitted, |method| method.starts_with("commands."));
+            let method = crate::user_commands::method(body);
+            if method.as_deref() == Some(crate::diagnostics_findings::OP) {
+                return Some(Err(crate::diagnostics_findings::flow_required()));
+            }
+            let command = method.map_or(admitted, |method| method.starts_with("commands."));
             if command {
                 return Some(
                     self.module
@@ -7023,6 +7032,91 @@ mod flow_tests {
         assert_eq!(call(&handler, 60, state()).await.0, "ok");
     }
 
+    #[tokio::test]
+    async fn diagnostics_findings_refuses_local_operator_app_phone_and_agent_callers() {
+        let dir = tempfile::tempdir().unwrap();
+        let handler = handler(dir.path());
+        let management = || RouteTarget::ManagementSurface {
+            module_id: crate::MODULE_ID.into(),
+        };
+        let request = |channel, principal, harness| {
+            let mut request = RouteBindRequest::new(
+                subc_client_rs::RouteHandle::detached(channel, 1),
+                management(),
+                BindIdentity::new(harness, "caller"),
+            );
+            request.principal = Some(principal);
+            request
+        };
+        let mut local = request(60, Principal::Direct, "local");
+        let peer =
+            serde_json::from_value(json!({"status":"observed","uid":local_lab_user()})).unwrap();
+        local.peer = subc_protocol::peer::RouteBindPeer::new().with_observed_peer(Some(peer));
+        let desktop = super::operator_app_tests::with_desktop_stamp(request(
+            61,
+            Principal::Direct,
+            "desktop",
+        ));
+        let phone = request(
+            62,
+            Principal::Reserved {
+                module_id: "callosum".into(),
+            },
+            "fed-phone:phone",
+        );
+        let mut agent = request(63, basal(), "agent");
+        let mut scope = ScopeStamp::new(basal(), "head/agent", 1, ScopeKind::Head);
+        scope.owner_authorized = true;
+        scope.attributes.agent_id = Some(HEAD.into());
+        agent.scope = Some(scope);
+        let body = br#"{"method":"diagnostics.findings","params":{"unknown":true}}"#;
+        for request in [local, desktop, phone, agent] {
+            handler.on_bind(&request).await;
+            match handler
+                .routed(
+                    request.handle.channel,
+                    body,
+                    crate::user_commands::delete_approval::Check::NoRoute,
+                )
+                .await
+            {
+                Some(
+                    HandlerOutcome::Error { code, .. }
+                    | HandlerOutcome::ErrorWithDetail { code, .. },
+                ) => {
+                    assert_eq!(code, "caller_forbidden", "{request:?}");
+                }
+                other => panic!("{request:?}: {other:?}"),
+            }
+        }
+        bind(&handler, 64, management(), None, basal(), flow_scope()).await;
+        let (code, response) = call(
+            &handler,
+            64,
+            json!({"method": crate::diagnostics_findings::OP}),
+        )
+        .await;
+        assert_eq!(code, "ok");
+        assert_eq!(response["result"]["window_ms"], 21_600_000);
+        assert_eq!(response["result"]["findings"], json!([]));
+        let (code, _) = call(&handler, 64, serde_json::from_slice(body).unwrap()).await;
+        assert_eq!(code, "invalid_params");
+
+        let mut unauthorized = flow_scope();
+        unauthorized.owner_authorized = false;
+        bind(&handler, 65, management(), None, basal(), unauthorized).await;
+        assert_eq!(
+            call(
+                &handler,
+                65,
+                json!({"method": crate::diagnostics_findings::OP})
+            )
+            .await
+            .0,
+            "caller_forbidden"
+        );
+    }
+
     /// A flow scope any other module owns is refused, and the refusal names
     /// Basal as the required owner.
     #[tokio::test]
@@ -7250,6 +7344,10 @@ mod flow_tests {
             (
                 "docs_proposals.state",
                 "Whether a documentation proposal addressed to this Fonso is still pending",
+            ),
+            (
+                crate::diagnostics_findings::OP,
+                "Current Magic Context faults",
             ),
         ] {
             let declared = surface["operations"]

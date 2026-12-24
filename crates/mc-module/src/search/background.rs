@@ -29,6 +29,46 @@ enum Progress<T> {
     Stopped(LocalMoveHold),
 }
 
+#[derive(Debug)]
+struct BatchError {
+    message: String,
+    write_code: Option<&'static str>,
+}
+
+impl From<String> for BatchError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            write_code: None,
+        }
+    }
+}
+
+impl From<&str> for BatchError {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+
+impl BatchError {
+    fn write(message: String, code: &'static str) -> Self {
+        Self {
+            message,
+            write_code: Some(code),
+        }
+    }
+
+    fn sqlite_write(error: rusqlite::Error) -> Self {
+        let code = match error.sqlite_error_code() {
+            Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
+                "sqlite_lock"
+            }
+            _ => "sqlite_write_error",
+        };
+        Self::write(error.to_string(), code)
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Mark {
     pub limits: crate::reads::Limits,
@@ -229,10 +269,20 @@ impl Drop for Background {
 }
 
 impl Background {
+    #[cfg(test)]
     pub fn new<C: RunnerClient>(
         client: Arc<C>,
         path: PathBuf,
         index: Arc<super::messages::IndexGeneration>,
+    ) -> Self {
+        Self::new_observed(client, path, index, Arc::default())
+    }
+
+    pub(crate) fn new_observed<C: RunnerClient>(
+        client: Arc<C>,
+        path: PathBuf,
+        index: Arc<super::messages::IndexGeneration>,
+        diagnostics: Arc<crate::diagnostics_findings::Events>,
     ) -> Self {
         // Client reconnects spawn reader/writer tasks on the current runtime.
         // They must belong to the module's continuously driven runtime, not
@@ -341,7 +391,8 @@ impl Background {
                     let reader = mark.read_wait.reader(client.as_ref());
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         if db.is_none() {
-                            db = Some(ContextDb::open_background(&path)?);
+                            db = Some(ContextDb::open_background(&path)
+                                .map_err(|error| BatchError::write(error, "store_open_error"))?);
                         }
                         db.as_ref().unwrap().with_connection(|conn| {
                             runtime.block_on(batch(
@@ -365,7 +416,7 @@ impl Background {
                                 .copied()
                                 .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
                                 .unwrap_or("unknown panic");
-                            Err(format!("search batch panicked: {message}"))
+                            Err(BatchError::write(format!("search batch panicked: {message}"), "batch_panicked"))
                         }
                     };
                     let mut state = own.state.lock().unwrap();
@@ -406,7 +457,12 @@ impl Background {
                             pending.error = None;
                             pending.activity = Activity::default();
                         }
-                        Err(error) => {
+                        Err(BatchError { message: error, write_code }) => {
+                            if pending.generation == generation {
+                                if let Some(code) = write_code {
+                                    diagnostics.index_write_failed(&key, code);
+                                }
+                            }
                             let non_wal = error.contains("context_wal_required:");
                             if !reader.wait_logged() && (!non_wal || !pending.warned_non_wal) {
                                 tracing::warn!(
@@ -567,7 +623,7 @@ async fn batch<C: EntryReader>(
     key: &SessionRef,
     mark: &mut Mark,
     activity: &mut Activity,
-) -> Result<Progress<bool>, String> {
+) -> Result<Progress<bool>, BatchError> {
     // A chat that is being moved to another name, or has moved away, has a
     // move record in the store, and nothing may be indexed for it. Check
     // that first, so such a chat costs no runner read and no write lock. If
@@ -582,7 +638,7 @@ async fn batch<C: EntryReader>(
     }
     if let Progress::Stopped(hold) = activity
         .publish(conn, key, mark.is_subagent, Instant::now())
-        .map_err(|e| e.to_string())?
+        .map_err(BatchError::sqlite_write)?
     {
         return Ok(Progress::Stopped(hold));
     }
@@ -596,13 +652,16 @@ async fn index_batch<C: EntryReader>(
     key: &SessionRef,
     mark: &mut Mark,
     activity: &mut Activity,
-) -> Result<Progress<bool>, String> {
+) -> Result<Progress<bool>, BatchError> {
     let _timing = crate::notice_cost_timing::span("search.background_batch");
     let mode: String = conn
         .pragma_query_value(None, "journal_mode", |r| r.get(0))
         .map_err(|e| e.to_string())?;
     if !mode.eq_ignore_ascii_case("wal") {
-        return Err(format!("context_wal_required: indexer found {mode}"));
+        return Err(BatchError::write(
+            format!("context_wal_required: indexer found {mode}"),
+            "wal_required",
+        ));
     }
     let session = &key.session;
     let dirty: u64 = conn
@@ -622,7 +681,7 @@ async fn index_batch<C: EntryReader>(
         .min()
     {
         for _ in 0..PAGES_PER_BATCH {
-            match truncate_chunk(conn, index, key, from).map_err(|e| e.to_string())? {
+            match truncate_chunk(conn, index, key, from).map_err(BatchError::sqlite_write)? {
                 Progress::Indexed(true) => break,
                 Progress::Indexed(false) => (),
                 Progress::Stopped(hold) => return Ok(Progress::Stopped(hold)),
@@ -658,7 +717,7 @@ async fn index_batch<C: EntryReader>(
             Ok(WriteOutcome::Stopped(hold)) => return Ok(Progress::Stopped(hold)),
             Err(error) => {
                 mark.reconcile = Some(from);
-                return Err(error.to_string());
+                return Err(BatchError::sqlite_write(error));
             }
         }
     }
@@ -739,10 +798,10 @@ fn index_page(
     key: &SessionRef,
     entries: &[Entry],
     activity: &mut Activity,
-) -> Result<Progress<u64>, String> {
+) -> Result<Progress<u64>, BatchError> {
     if let WriteOutcome::Stopped(hold) =
         super::messages::index_with_generation(conn, index, &key.harness, &key.session, entries)
-            .map_err(|e| e.to_string())?
+            .map_err(BatchError::sqlite_write)?
     {
         return Ok(Progress::Stopped(hold));
     }

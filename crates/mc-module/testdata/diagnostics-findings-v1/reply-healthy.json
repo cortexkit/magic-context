@@ -1,0 +1,17 @@
+{
+  "result": {
+    "coverage": {
+      "index_write_failures": {
+        "since_ms": 1799999999000,
+        "truncated": false
+      },
+      "view_refused": {
+        "since_ms": 1799999999000,
+        "truncated": false
+      }
+    },
+    "findings": [],
+    "generated_at_ms": 1800000000000,
+    "window_ms": 21600000
+  }
+}

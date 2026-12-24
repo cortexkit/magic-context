@@ -1,0 +1,1481 @@
+{
+  "result": {
+    "coverage": {
+      "index_write_failures": {
+        "since_ms": 1799999999000,
+        "truncated": false
+      },
+      "view_refused": {
+        "since_ms": 1799999999000,
+        "truncated": false
+      }
+    },
+    "findings": [
+      {
+        "check": "view_refused",
+        "count": 5,
+        "first_seen_ms": 1799999999993,
+        "hint": "Look for ‘runner refused a view’ or ‘render_failed’ in the Magic Context log for a sampled chat and view version.",
+        "key": "[\"runner-000-rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr\",\"pi\",\"render_failed\"]",
+        "last_seen_ms": 1799999999997,
+        "samples": [
+          {
+            "at_ms": 1799999999993,
+            "chat_id": "chat-000-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "coverage_since_ms": 1799999999000,
+            "view_version": 0
+          },
+          {
+            "at_ms": 1799999999994,
+            "chat_id": "chat-000-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 1
+          },
+          {
+            "at_ms": 1799999999995,
+            "chat_id": "chat-000-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 2
+          },
+          {
+            "at_ms": 1799999999996,
+            "chat_id": "chat-000-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 3
+          },
+          {
+            "at_ms": 1799999999997,
+            "chat_id": "chat-000-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 4
+          }
+        ],
+        "severity": "error",
+        "summary": "Runner refused 5 published views (render_failed) across 1 chats since 2027-01-15T07:59:59.993Z. 1 chats had at least three refusals without a later acceptance."
+      },
+      {
+        "check": "view_refused",
+        "count": 5,
+        "first_seen_ms": 1799999999993,
+        "hint": "Look for ‘runner refused a view’ or ‘render_failed’ in the Magic Context log for a sampled chat and view version.",
+        "key": "[\"runner-001-rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr\",\"pi\",\"render_failed\"]",
+        "last_seen_ms": 1799999999997,
+        "samples": [
+          {
+            "at_ms": 1799999999993,
+            "chat_id": "chat-001-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "coverage_since_ms": 1799999999000,
+            "view_version": 0
+          },
+          {
+            "at_ms": 1799999999994,
+            "chat_id": "chat-001-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 1
+          },
+          {
+            "at_ms": 1799999999995,
+            "chat_id": "chat-001-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 2
+          },
+          {
+            "at_ms": 1799999999996,
+            "chat_id": "chat-001-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 3
+          },
+          {
+            "at_ms": 1799999999997,
+            "chat_id": "chat-001-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 4
+          }
+        ],
+        "severity": "error",
+        "summary": "Runner refused 5 published views (render_failed) across 1 chats since 2027-01-15T07:59:59.993Z. 1 chats had at least three refusals without a later acceptance."
+      },
+      {
+        "check": "view_refused",
+        "count": 5,
+        "first_seen_ms": 1799999999993,
+        "hint": "Look for ‘runner refused a view’ or ‘render_failed’ in the Magic Context log for a sampled chat and view version.",
+        "key": "[\"runner-002-rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr\",\"pi\",\"render_failed\"]",
+        "last_seen_ms": 1799999999997,
+        "samples": [
+          {
+            "at_ms": 1799999999993,
+            "chat_id": "chat-002-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "coverage_since_ms": 1799999999000,
+            "view_version": 0
+          },
+          {
+            "at_ms": 1799999999994,
+            "chat_id": "chat-002-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 1
+          },
+          {
+            "at_ms": 1799999999995,
+            "chat_id": "chat-002-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 2
+          },
+          {
+            "at_ms": 1799999999996,
+            "chat_id": "chat-002-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 3
+          },
+          {
+            "at_ms": 1799999999997,
+            "chat_id": "chat-002-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 4
+          }
+        ],
+        "severity": "error",
+        "summary": "Runner refused 5 published views (render_failed) across 1 chats since 2027-01-15T07:59:59.993Z. 1 chats had at least three refusals without a later acceptance."
+      },
+      {
+        "check": "view_refused",
+        "count": 5,
+        "first_seen_ms": 1799999999993,
+        "hint": "Look for ‘runner refused a view’ or ‘render_failed’ in the Magic Context log for a sampled chat and view version.",
+        "key": "[\"runner-003-rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr\",\"pi\",\"render_failed\"]",
+        "last_seen_ms": 1799999999997,
+        "samples": [
+          {
+            "at_ms": 1799999999993,
+            "chat_id": "chat-003-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "coverage_since_ms": 1799999999000,
+            "view_version": 0
+          },
+          {
+            "at_ms": 1799999999994,
+            "chat_id": "chat-003-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 1
+          },
+          {
+            "at_ms": 1799999999995,
+            "chat_id": "chat-003-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 2
+          },
+          {
+            "at_ms": 1799999999996,
+            "chat_id": "chat-003-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 3
+          },
+          {
+            "at_ms": 1799999999997,
+            "chat_id": "chat-003-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 4
+          }
+        ],
+        "severity": "error",
+        "summary": "Runner refused 5 published views (render_failed) across 1 chats since 2027-01-15T07:59:59.993Z. 1 chats had at least three refusals without a later acceptance."
+      },
+      {
+        "check": "view_refused",
+        "count": 5,
+        "first_seen_ms": 1799999999993,
+        "hint": "Look for ‘runner refused a view’ or ‘render_failed’ in the Magic Context log for a sampled chat and view version.",
+        "key": "[\"runner-004-rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr\",\"pi\",\"render_failed\"]",
+        "last_seen_ms": 1799999999997,
+        "samples": [
+          {
+            "at_ms": 1799999999993,
+            "chat_id": "chat-004-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "coverage_since_ms": 1799999999000,
+            "view_version": 0
+          },
+          {
+            "at_ms": 1799999999994,
+            "chat_id": "chat-004-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 1
+          },
+          {
+            "at_ms": 1799999999995,
+            "chat_id": "chat-004-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 2
+          },
+          {
+            "at_ms": 1799999999996,
+            "chat_id": "chat-004-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 3
+          },
+          {
+            "at_ms": 1799999999997,
+            "chat_id": "chat-004-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 4
+          }
+        ],
+        "severity": "error",
+        "summary": "Runner refused 5 published views (render_failed) across 1 chats since 2027-01-15T07:59:59.993Z. 1 chats had at least three refusals without a later acceptance."
+      },
+      {
+        "check": "view_refused",
+        "count": 5,
+        "first_seen_ms": 1799999999993,
+        "hint": "Look for ‘runner refused a view’ or ‘render_failed’ in the Magic Context log for a sampled chat and view version.",
+        "key": "[\"runner-005-rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr\",\"pi\",\"render_failed\"]",
+        "last_seen_ms": 1799999999997,
+        "samples": [
+          {
+            "at_ms": 1799999999993,
+            "chat_id": "chat-005-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "coverage_since_ms": 1799999999000,
+            "view_version": 0
+          },
+          {
+            "at_ms": 1799999999994,
+            "chat_id": "chat-005-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 1
+          },
+          {
+            "at_ms": 1799999999995,
+            "chat_id": "chat-005-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 2
+          },
+          {
+            "at_ms": 1799999999996,
+            "chat_id": "chat-005-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 3
+          },
+          {
+            "at_ms": 1799999999997,
+            "chat_id": "chat-005-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 4
+          }
+        ],
+        "severity": "error",
+        "summary": "Runner refused 5 published views (render_failed) across 1 chats since 2027-01-15T07:59:59.993Z. 1 chats had at least three refusals without a later acceptance."
+      },
+      {
+        "check": "view_refused",
+        "count": 5,
+        "first_seen_ms": 1799999999993,
+        "hint": "Look for ‘runner refused a view’ or ‘render_failed’ in the Magic Context log for a sampled chat and view version.",
+        "key": "[\"runner-006-rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr\",\"pi\",\"render_failed\"]",
+        "last_seen_ms": 1799999999997,
+        "samples": [
+          {
+            "at_ms": 1799999999993,
+            "chat_id": "chat-006-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "coverage_since_ms": 1799999999000,
+            "view_version": 0
+          },
+          {
+            "at_ms": 1799999999994,
+            "chat_id": "chat-006-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 1
+          },
+          {
+            "at_ms": 1799999999995,
+            "chat_id": "chat-006-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 2
+          },
+          {
+            "at_ms": 1799999999996,
+            "chat_id": "chat-006-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 3
+          },
+          {
+            "at_ms": 1799999999997,
+            "chat_id": "chat-006-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 4
+          }
+        ],
+        "severity": "error",
+        "summary": "Runner refused 5 published views (render_failed) across 1 chats since 2027-01-15T07:59:59.993Z. 1 chats had at least three refusals without a later acceptance."
+      },
+      {
+        "check": "view_refused",
+        "count": 5,
+        "first_seen_ms": 1799999999993,
+        "hint": "Look for ‘runner refused a view’ or ‘render_failed’ in the Magic Context log for a sampled chat and view version.",
+        "key": "[\"runner-007-rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr\",\"pi\",\"render_failed\"]",
+        "last_seen_ms": 1799999999997,
+        "samples": [
+          {
+            "at_ms": 1799999999993,
+            "chat_id": "chat-007-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "coverage_since_ms": 1799999999000,
+            "view_version": 0
+          },
+          {
+            "at_ms": 1799999999994,
+            "chat_id": "chat-007-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 1
+          },
+          {
+            "at_ms": 1799999999995,
+            "chat_id": "chat-007-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 2
+          },
+          {
+            "at_ms": 1799999999996,
+            "chat_id": "chat-007-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 3
+          },
+          {
+            "at_ms": 1799999999997,
+            "chat_id": "chat-007-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 4
+          }
+        ],
+        "severity": "error",
+        "summary": "Runner refused 5 published views (render_failed) across 1 chats since 2027-01-15T07:59:59.993Z. 1 chats had at least three refusals without a later acceptance."
+      },
+      {
+        "check": "view_refused",
+        "count": 5,
+        "first_seen_ms": 1799999999993,
+        "hint": "Look for ‘runner refused a view’ or ‘render_failed’ in the Magic Context log for a sampled chat and view version.",
+        "key": "[\"runner-008-rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr\",\"pi\",\"render_failed\"]",
+        "last_seen_ms": 1799999999997,
+        "samples": [
+          {
+            "at_ms": 1799999999993,
+            "chat_id": "chat-008-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "coverage_since_ms": 1799999999000,
+            "view_version": 0
+          },
+          {
+            "at_ms": 1799999999994,
+            "chat_id": "chat-008-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 1
+          },
+          {
+            "at_ms": 1799999999995,
+            "chat_id": "chat-008-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 2
+          },
+          {
+            "at_ms": 1799999999996,
+            "chat_id": "chat-008-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 3
+          },
+          {
+            "at_ms": 1799999999997,
+            "chat_id": "chat-008-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 4
+          }
+        ],
+        "severity": "error",
+        "summary": "Runner refused 5 published views (render_failed) across 1 chats since 2027-01-15T07:59:59.993Z. 1 chats had at least three refusals without a later acceptance."
+      },
+      {
+        "check": "view_refused",
+        "count": 5,
+        "first_seen_ms": 1799999999993,
+        "hint": "Look for ‘runner refused a view’ or ‘render_failed’ in the Magic Context log for a sampled chat and view version.",
+        "key": "[\"runner-009-rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr\",\"pi\",\"render_failed\"]",
+        "last_seen_ms": 1799999999997,
+        "samples": [
+          {
+            "at_ms": 1799999999993,
+            "chat_id": "chat-009-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "coverage_since_ms": 1799999999000,
+            "view_version": 0
+          },
+          {
+            "at_ms": 1799999999994,
+            "chat_id": "chat-009-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 1
+          },
+          {
+            "at_ms": 1799999999995,
+            "chat_id": "chat-009-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 2
+          },
+          {
+            "at_ms": 1799999999996,
+            "chat_id": "chat-009-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 3
+          },
+          {
+            "at_ms": 1799999999997,
+            "chat_id": "chat-009-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 4
+          }
+        ],
+        "severity": "error",
+        "summary": "Runner refused 5 published views (render_failed) across 1 chats since 2027-01-15T07:59:59.993Z. 1 chats had at least three refusals without a later acceptance."
+      },
+      {
+        "check": "view_refused",
+        "count": 5,
+        "first_seen_ms": 1799999999993,
+        "hint": "Look for ‘runner refused a view’ or ‘render_failed’ in the Magic Context log for a sampled chat and view version.",
+        "key": "[\"runner-010-rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr\",\"pi\",\"render_failed\"]",
+        "last_seen_ms": 1799999999997,
+        "samples": [
+          {
+            "at_ms": 1799999999993,
+            "chat_id": "chat-010-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "coverage_since_ms": 1799999999000,
+            "view_version": 0
+          },
+          {
+            "at_ms": 1799999999994,
+            "chat_id": "chat-010-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 1
+          },
+          {
+            "at_ms": 1799999999995,
+            "chat_id": "chat-010-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 2
+          },
+          {
+            "at_ms": 1799999999996,
+            "chat_id": "chat-010-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 3
+          },
+          {
+            "at_ms": 1799999999997,
+            "chat_id": "chat-010-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 4
+          }
+        ],
+        "severity": "error",
+        "summary": "Runner refused 5 published views (render_failed) across 1 chats since 2027-01-15T07:59:59.993Z. 1 chats had at least three refusals without a later acceptance."
+      },
+      {
+        "check": "view_refused",
+        "count": 5,
+        "first_seen_ms": 1799999999993,
+        "hint": "Look for ‘runner refused a view’ or ‘render_failed’ in the Magic Context log for a sampled chat and view version.",
+        "key": "[\"runner-011-rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr\",\"pi\",\"render_failed\"]",
+        "last_seen_ms": 1799999999997,
+        "samples": [
+          {
+            "at_ms": 1799999999993,
+            "chat_id": "chat-011-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "coverage_since_ms": 1799999999000,
+            "view_version": 0
+          },
+          {
+            "at_ms": 1799999999994,
+            "chat_id": "chat-011-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 1
+          },
+          {
+            "at_ms": 1799999999995,
+            "chat_id": "chat-011-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 2
+          },
+          {
+            "at_ms": 1799999999996,
+            "chat_id": "chat-011-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 3
+          },
+          {
+            "at_ms": 1799999999997,
+            "chat_id": "chat-011-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 4
+          }
+        ],
+        "severity": "error",
+        "summary": "Runner refused 5 published views (render_failed) across 1 chats since 2027-01-15T07:59:59.993Z. 1 chats had at least three refusals without a later acceptance."
+      },
+      {
+        "check": "view_refused",
+        "count": 5,
+        "first_seen_ms": 1799999999993,
+        "hint": "Look for ‘runner refused a view’ or ‘render_failed’ in the Magic Context log for a sampled chat and view version.",
+        "key": "[\"runner-012-rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr\",\"pi\",\"render_failed\"]",
+        "last_seen_ms": 1799999999997,
+        "samples": [
+          {
+            "at_ms": 1799999999993,
+            "chat_id": "chat-012-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "coverage_since_ms": 1799999999000,
+            "view_version": 0
+          },
+          {
+            "at_ms": 1799999999994,
+            "chat_id": "chat-012-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 1
+          },
+          {
+            "at_ms": 1799999999995,
+            "chat_id": "chat-012-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 2
+          },
+          {
+            "at_ms": 1799999999996,
+            "chat_id": "chat-012-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 3
+          },
+          {
+            "at_ms": 1799999999997,
+            "chat_id": "chat-012-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 4
+          }
+        ],
+        "severity": "error",
+        "summary": "Runner refused 5 published views (render_failed) across 1 chats since 2027-01-15T07:59:59.993Z. 1 chats had at least three refusals without a later acceptance."
+      },
+      {
+        "check": "view_refused",
+        "count": 5,
+        "first_seen_ms": 1799999999993,
+        "hint": "Look for ‘runner refused a view’ or ‘render_failed’ in the Magic Context log for a sampled chat and view version.",
+        "key": "[\"runner-013-rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr\",\"pi\",\"render_failed\"]",
+        "last_seen_ms": 1799999999997,
+        "samples": [
+          {
+            "at_ms": 1799999999993,
+            "chat_id": "chat-013-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "coverage_since_ms": 1799999999000,
+            "view_version": 0
+          },
+          {
+            "at_ms": 1799999999994,
+            "chat_id": "chat-013-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 1
+          },
+          {
+            "at_ms": 1799999999995,
+            "chat_id": "chat-013-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 2
+          },
+          {
+            "at_ms": 1799999999996,
+            "chat_id": "chat-013-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 3
+          },
+          {
+            "at_ms": 1799999999997,
+            "chat_id": "chat-013-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 4
+          }
+        ],
+        "severity": "error",
+        "summary": "Runner refused 5 published views (render_failed) across 1 chats since 2027-01-15T07:59:59.993Z. 1 chats had at least three refusals without a later acceptance."
+      },
+      {
+        "check": "view_refused",
+        "count": 5,
+        "first_seen_ms": 1799999999993,
+        "hint": "Look for ‘runner refused a view’ or ‘render_failed’ in the Magic Context log for a sampled chat and view version.",
+        "key": "[\"runner-014-rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr\",\"pi\",\"render_failed\"]",
+        "last_seen_ms": 1799999999997,
+        "samples": [
+          {
+            "at_ms": 1799999999993,
+            "chat_id": "chat-014-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "coverage_since_ms": 1799999999000,
+            "view_version": 0
+          },
+          {
+            "at_ms": 1799999999994,
+            "chat_id": "chat-014-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 1
+          },
+          {
+            "at_ms": 1799999999995,
+            "chat_id": "chat-014-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 2
+          },
+          {
+            "at_ms": 1799999999996,
+            "chat_id": "chat-014-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 3
+          },
+          {
+            "at_ms": 1799999999997,
+            "chat_id": "chat-014-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 4
+          }
+        ],
+        "severity": "error",
+        "summary": "Runner refused 5 published views (render_failed) across 1 chats since 2027-01-15T07:59:59.993Z. 1 chats had at least three refusals without a later acceptance."
+      },
+      {
+        "check": "view_refused",
+        "count": 5,
+        "first_seen_ms": 1799999999993,
+        "hint": "Look for ‘runner refused a view’ or ‘render_failed’ in the Magic Context log for a sampled chat and view version.",
+        "key": "[\"runner-015-rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr\",\"pi\",\"render_failed\"]",
+        "last_seen_ms": 1799999999997,
+        "samples": [
+          {
+            "at_ms": 1799999999993,
+            "chat_id": "chat-015-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "coverage_since_ms": 1799999999000,
+            "view_version": 0
+          },
+          {
+            "at_ms": 1799999999994,
+            "chat_id": "chat-015-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 1
+          },
+          {
+            "at_ms": 1799999999995,
+            "chat_id": "chat-015-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 2
+          },
+          {
+            "at_ms": 1799999999996,
+            "chat_id": "chat-015-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 3
+          },
+          {
+            "at_ms": 1799999999997,
+            "chat_id": "chat-015-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 4
+          }
+        ],
+        "severity": "error",
+        "summary": "Runner refused 5 published views (render_failed) across 1 chats since 2027-01-15T07:59:59.993Z. 1 chats had at least three refusals without a later acceptance."
+      },
+      {
+        "check": "view_refused",
+        "count": 5,
+        "first_seen_ms": 1799999999993,
+        "hint": "Look for ‘runner refused a view’ or ‘render_failed’ in the Magic Context log for a sampled chat and view version.",
+        "key": "[\"runner-016-rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr\",\"pi\",\"render_failed\"]",
+        "last_seen_ms": 1799999999997,
+        "samples": [
+          {
+            "at_ms": 1799999999993,
+            "chat_id": "chat-016-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "coverage_since_ms": 1799999999000,
+            "view_version": 0
+          },
+          {
+            "at_ms": 1799999999994,
+            "chat_id": "chat-016-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 1
+          },
+          {
+            "at_ms": 1799999999995,
+            "chat_id": "chat-016-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 2
+          },
+          {
+            "at_ms": 1799999999996,
+            "chat_id": "chat-016-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 3
+          },
+          {
+            "at_ms": 1799999999997,
+            "chat_id": "chat-016-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 4
+          }
+        ],
+        "severity": "error",
+        "summary": "Runner refused 5 published views (render_failed) across 1 chats since 2027-01-15T07:59:59.993Z. 1 chats had at least three refusals without a later acceptance."
+      },
+      {
+        "check": "view_refused",
+        "count": 5,
+        "first_seen_ms": 1799999999993,
+        "hint": "Look for ‘runner refused a view’ or ‘render_failed’ in the Magic Context log for a sampled chat and view version.",
+        "key": "[\"runner-017-rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr\",\"pi\",\"render_failed\"]",
+        "last_seen_ms": 1799999999997,
+        "samples": [
+          {
+            "at_ms": 1799999999993,
+            "chat_id": "chat-017-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "coverage_since_ms": 1799999999000,
+            "view_version": 0
+          },
+          {
+            "at_ms": 1799999999994,
+            "chat_id": "chat-017-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 1
+          },
+          {
+            "at_ms": 1799999999995,
+            "chat_id": "chat-017-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 2
+          },
+          {
+            "at_ms": 1799999999996,
+            "chat_id": "chat-017-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 3
+          },
+          {
+            "at_ms": 1799999999997,
+            "chat_id": "chat-017-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 4
+          }
+        ],
+        "severity": "error",
+        "summary": "Runner refused 5 published views (render_failed) across 1 chats since 2027-01-15T07:59:59.993Z. 1 chats had at least three refusals without a later acceptance."
+      },
+      {
+        "check": "view_refused",
+        "count": 5,
+        "first_seen_ms": 1799999999993,
+        "hint": "Look for ‘runner refused a view’ or ‘render_failed’ in the Magic Context log for a sampled chat and view version.",
+        "key": "[\"runner-018-rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr\",\"pi\",\"render_failed\"]",
+        "last_seen_ms": 1799999999997,
+        "samples": [
+          {
+            "at_ms": 1799999999993,
+            "chat_id": "chat-018-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "coverage_since_ms": 1799999999000,
+            "view_version": 0
+          },
+          {
+            "at_ms": 1799999999994,
+            "chat_id": "chat-018-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 1
+          },
+          {
+            "at_ms": 1799999999995,
+            "chat_id": "chat-018-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 2
+          },
+          {
+            "at_ms": 1799999999996,
+            "chat_id": "chat-018-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 3
+          },
+          {
+            "at_ms": 1799999999997,
+            "chat_id": "chat-018-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 4
+          }
+        ],
+        "severity": "error",
+        "summary": "Runner refused 5 published views (render_failed) across 1 chats since 2027-01-15T07:59:59.993Z. 1 chats had at least three refusals without a later acceptance."
+      },
+      {
+        "check": "view_refused",
+        "count": 5,
+        "first_seen_ms": 1799999999993,
+        "hint": "Look for ‘runner refused a view’ or ‘render_failed’ in the Magic Context log for a sampled chat and view version.",
+        "key": "[\"runner-019-rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr\",\"pi\",\"render_failed\"]",
+        "last_seen_ms": 1799999999997,
+        "samples": [
+          {
+            "at_ms": 1799999999993,
+            "chat_id": "chat-019-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "coverage_since_ms": 1799999999000,
+            "view_version": 0
+          },
+          {
+            "at_ms": 1799999999994,
+            "chat_id": "chat-019-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 1
+          },
+          {
+            "at_ms": 1799999999995,
+            "chat_id": "chat-019-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 2
+          },
+          {
+            "at_ms": 1799999999996,
+            "chat_id": "chat-019-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 3
+          },
+          {
+            "at_ms": 1799999999997,
+            "chat_id": "chat-019-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 4
+          }
+        ],
+        "severity": "error",
+        "summary": "Runner refused 5 published views (render_failed) across 1 chats since 2027-01-15T07:59:59.993Z. 1 chats had at least three refusals without a later acceptance."
+      },
+      {
+        "check": "view_refused",
+        "count": 5,
+        "first_seen_ms": 1799999999993,
+        "hint": "Look for ‘runner refused a view’ or ‘render_failed’ in the Magic Context log for a sampled chat and view version.",
+        "key": "[\"runner-020-rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr\",\"pi\",\"render_failed\"]",
+        "last_seen_ms": 1799999999997,
+        "samples": [
+          {
+            "at_ms": 1799999999993,
+            "chat_id": "chat-020-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "coverage_since_ms": 1799999999000,
+            "view_version": 0
+          },
+          {
+            "at_ms": 1799999999994,
+            "chat_id": "chat-020-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 1
+          },
+          {
+            "at_ms": 1799999999995,
+            "chat_id": "chat-020-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 2
+          },
+          {
+            "at_ms": 1799999999996,
+            "chat_id": "chat-020-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 3
+          },
+          {
+            "at_ms": 1799999999997,
+            "chat_id": "chat-020-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 4
+          }
+        ],
+        "severity": "error",
+        "summary": "Runner refused 5 published views (render_failed) across 1 chats since 2027-01-15T07:59:59.993Z. 1 chats had at least three refusals without a later acceptance."
+      },
+      {
+        "check": "view_refused",
+        "count": 5,
+        "first_seen_ms": 1799999999993,
+        "hint": "Look for ‘runner refused a view’ or ‘render_failed’ in the Magic Context log for a sampled chat and view version.",
+        "key": "[\"runner-021-rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr\",\"pi\",\"render_failed\"]",
+        "last_seen_ms": 1799999999997,
+        "samples": [
+          {
+            "at_ms": 1799999999993,
+            "chat_id": "chat-021-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "coverage_since_ms": 1799999999000,
+            "view_version": 0
+          },
+          {
+            "at_ms": 1799999999994,
+            "chat_id": "chat-021-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 1
+          },
+          {
+            "at_ms": 1799999999995,
+            "chat_id": "chat-021-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 2
+          },
+          {
+            "at_ms": 1799999999996,
+            "chat_id": "chat-021-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 3
+          },
+          {
+            "at_ms": 1799999999997,
+            "chat_id": "chat-021-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 4
+          }
+        ],
+        "severity": "error",
+        "summary": "Runner refused 5 published views (render_failed) across 1 chats since 2027-01-15T07:59:59.993Z. 1 chats had at least three refusals without a later acceptance."
+      },
+      {
+        "check": "view_refused",
+        "count": 5,
+        "first_seen_ms": 1799999999993,
+        "hint": "Look for ‘runner refused a view’ or ‘render_failed’ in the Magic Context log for a sampled chat and view version.",
+        "key": "[\"runner-022-rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr\",\"pi\",\"render_failed\"]",
+        "last_seen_ms": 1799999999997,
+        "samples": [
+          {
+            "at_ms": 1799999999993,
+            "chat_id": "chat-022-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "coverage_since_ms": 1799999999000,
+            "view_version": 0
+          },
+          {
+            "at_ms": 1799999999994,
+            "chat_id": "chat-022-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 1
+          },
+          {
+            "at_ms": 1799999999995,
+            "chat_id": "chat-022-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 2
+          },
+          {
+            "at_ms": 1799999999996,
+            "chat_id": "chat-022-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 3
+          },
+          {
+            "at_ms": 1799999999997,
+            "chat_id": "chat-022-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 4
+          }
+        ],
+        "severity": "error",
+        "summary": "Runner refused 5 published views (render_failed) across 1 chats since 2027-01-15T07:59:59.993Z. 1 chats had at least three refusals without a later acceptance."
+      },
+      {
+        "check": "view_refused",
+        "count": 5,
+        "first_seen_ms": 1799999999993,
+        "hint": "Look for ‘runner refused a view’ or ‘render_failed’ in the Magic Context log for a sampled chat and view version.",
+        "key": "[\"runner-023-rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr\",\"pi\",\"render_failed\"]",
+        "last_seen_ms": 1799999999997,
+        "samples": [
+          {
+            "at_ms": 1799999999993,
+            "chat_id": "chat-023-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "coverage_since_ms": 1799999999000,
+            "view_version": 0
+          },
+          {
+            "at_ms": 1799999999994,
+            "chat_id": "chat-023-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 1
+          },
+          {
+            "at_ms": 1799999999995,
+            "chat_id": "chat-023-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 2
+          },
+          {
+            "at_ms": 1799999999996,
+            "chat_id": "chat-023-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 3
+          },
+          {
+            "at_ms": 1799999999997,
+            "chat_id": "chat-023-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 4
+          }
+        ],
+        "severity": "error",
+        "summary": "Runner refused 5 published views (render_failed) across 1 chats since 2027-01-15T07:59:59.993Z. 1 chats had at least three refusals without a later acceptance."
+      },
+      {
+        "check": "view_refused",
+        "count": 5,
+        "first_seen_ms": 1799999999993,
+        "hint": "Look for ‘runner refused a view’ or ‘render_failed’ in the Magic Context log for a sampled chat and view version.",
+        "key": "[\"runner-024-rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr\",\"pi\",\"render_failed\"]",
+        "last_seen_ms": 1799999999997,
+        "samples": [
+          {
+            "at_ms": 1799999999993,
+            "chat_id": "chat-024-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "coverage_since_ms": 1799999999000,
+            "view_version": 0
+          },
+          {
+            "at_ms": 1799999999994,
+            "chat_id": "chat-024-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 1
+          },
+          {
+            "at_ms": 1799999999995,
+            "chat_id": "chat-024-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 2
+          },
+          {
+            "at_ms": 1799999999996,
+            "chat_id": "chat-024-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 3
+          },
+          {
+            "at_ms": 1799999999997,
+            "chat_id": "chat-024-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 4
+          }
+        ],
+        "severity": "error",
+        "summary": "Runner refused 5 published views (render_failed) across 1 chats since 2027-01-15T07:59:59.993Z. 1 chats had at least three refusals without a later acceptance."
+      },
+      {
+        "check": "view_refused",
+        "count": 5,
+        "first_seen_ms": 1799999999993,
+        "hint": "Look for ‘runner refused a view’ or ‘render_failed’ in the Magic Context log for a sampled chat and view version.",
+        "key": "[\"runner-025-rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr\",\"pi\",\"render_failed\"]",
+        "last_seen_ms": 1799999999997,
+        "samples": [
+          {
+            "at_ms": 1799999999993,
+            "chat_id": "chat-025-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "coverage_since_ms": 1799999999000,
+            "view_version": 0
+          },
+          {
+            "at_ms": 1799999999994,
+            "chat_id": "chat-025-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 1
+          },
+          {
+            "at_ms": 1799999999995,
+            "chat_id": "chat-025-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 2
+          },
+          {
+            "at_ms": 1799999999996,
+            "chat_id": "chat-025-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 3
+          },
+          {
+            "at_ms": 1799999999997,
+            "chat_id": "chat-025-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 4
+          }
+        ],
+        "severity": "error",
+        "summary": "Runner refused 5 published views (render_failed) across 1 chats since 2027-01-15T07:59:59.993Z. 1 chats had at least three refusals without a later acceptance."
+      },
+      {
+        "check": "view_refused",
+        "count": 5,
+        "first_seen_ms": 1799999999993,
+        "hint": "Look for ‘runner refused a view’ or ‘render_failed’ in the Magic Context log for a sampled chat and view version.",
+        "key": "[\"runner-026-rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr\",\"pi\",\"render_failed\"]",
+        "last_seen_ms": 1799999999997,
+        "samples": [
+          {
+            "at_ms": 1799999999993,
+            "chat_id": "chat-026-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "coverage_since_ms": 1799999999000,
+            "view_version": 0
+          },
+          {
+            "at_ms": 1799999999994,
+            "chat_id": "chat-026-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 1
+          },
+          {
+            "at_ms": 1799999999995,
+            "chat_id": "chat-026-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 2
+          },
+          {
+            "at_ms": 1799999999996,
+            "chat_id": "chat-026-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 3
+          },
+          {
+            "at_ms": 1799999999997,
+            "chat_id": "chat-026-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 4
+          }
+        ],
+        "severity": "error",
+        "summary": "Runner refused 5 published views (render_failed) across 1 chats since 2027-01-15T07:59:59.993Z. 1 chats had at least three refusals without a later acceptance."
+      },
+      {
+        "check": "view_refused",
+        "count": 5,
+        "first_seen_ms": 1799999999993,
+        "hint": "Look for ‘runner refused a view’ or ‘render_failed’ in the Magic Context log for a sampled chat and view version.",
+        "key": "[\"runner-027-rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr\",\"pi\",\"render_failed\"]",
+        "last_seen_ms": 1799999999997,
+        "samples": [
+          {
+            "at_ms": 1799999999993,
+            "chat_id": "chat-027-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "coverage_since_ms": 1799999999000,
+            "view_version": 0
+          },
+          {
+            "at_ms": 1799999999994,
+            "chat_id": "chat-027-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 1
+          },
+          {
+            "at_ms": 1799999999995,
+            "chat_id": "chat-027-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 2
+          },
+          {
+            "at_ms": 1799999999996,
+            "chat_id": "chat-027-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 3
+          },
+          {
+            "at_ms": 1799999999997,
+            "chat_id": "chat-027-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 4
+          }
+        ],
+        "severity": "error",
+        "summary": "Runner refused 5 published views (render_failed) across 1 chats since 2027-01-15T07:59:59.993Z. 1 chats had at least three refusals without a later acceptance."
+      },
+      {
+        "check": "view_refused",
+        "count": 5,
+        "first_seen_ms": 1799999999993,
+        "hint": "Look for ‘runner refused a view’ or ‘render_failed’ in the Magic Context log for a sampled chat and view version.",
+        "key": "[\"runner-028-rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr\",\"pi\",\"render_failed\"]",
+        "last_seen_ms": 1799999999997,
+        "samples": [
+          {
+            "at_ms": 1799999999993,
+            "chat_id": "chat-028-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "coverage_since_ms": 1799999999000,
+            "view_version": 0
+          },
+          {
+            "at_ms": 1799999999994,
+            "chat_id": "chat-028-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 1
+          },
+          {
+            "at_ms": 1799999999995,
+            "chat_id": "chat-028-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 2
+          },
+          {
+            "at_ms": 1799999999996,
+            "chat_id": "chat-028-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 3
+          },
+          {
+            "at_ms": 1799999999997,
+            "chat_id": "chat-028-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 4
+          }
+        ],
+        "severity": "error",
+        "summary": "Runner refused 5 published views (render_failed) across 1 chats since 2027-01-15T07:59:59.993Z. 1 chats had at least three refusals without a later acceptance."
+      },
+      {
+        "check": "view_refused",
+        "count": 5,
+        "first_seen_ms": 1799999999993,
+        "hint": "Look for ‘runner refused a view’ or ‘render_failed’ in the Magic Context log for a sampled chat and view version.",
+        "key": "[\"runner-029-rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr\",\"pi\",\"render_failed\"]",
+        "last_seen_ms": 1799999999997,
+        "samples": [
+          {
+            "at_ms": 1799999999993,
+            "chat_id": "chat-029-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "coverage_since_ms": 1799999999000,
+            "view_version": 0
+          },
+          {
+            "at_ms": 1799999999994,
+            "chat_id": "chat-029-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 1
+          },
+          {
+            "at_ms": 1799999999995,
+            "chat_id": "chat-029-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 2
+          },
+          {
+            "at_ms": 1799999999996,
+            "chat_id": "chat-029-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 3
+          },
+          {
+            "at_ms": 1799999999997,
+            "chat_id": "chat-029-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 4
+          }
+        ],
+        "severity": "error",
+        "summary": "Runner refused 5 published views (render_failed) across 1 chats since 2027-01-15T07:59:59.993Z. 1 chats had at least three refusals without a later acceptance."
+      },
+      {
+        "check": "view_refused",
+        "count": 5,
+        "first_seen_ms": 1799999999993,
+        "hint": "Look for ‘runner refused a view’ or ‘render_failed’ in the Magic Context log for a sampled chat and view version.",
+        "key": "[\"runner-030-rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr\",\"pi\",\"render_failed\"]",
+        "last_seen_ms": 1799999999997,
+        "samples": [
+          {
+            "at_ms": 1799999999993,
+            "chat_id": "chat-030-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "coverage_since_ms": 1799999999000,
+            "view_version": 0
+          },
+          {
+            "at_ms": 1799999999994,
+            "chat_id": "chat-030-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 1
+          },
+          {
+            "at_ms": 1799999999995,
+            "chat_id": "chat-030-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 2
+          },
+          {
+            "at_ms": 1799999999996,
+            "chat_id": "chat-030-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 3
+          },
+          {
+            "at_ms": 1799999999997,
+            "chat_id": "chat-030-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 4
+          }
+        ],
+        "severity": "error",
+        "summary": "Runner refused 5 published views (render_failed) across 1 chats since 2027-01-15T07:59:59.993Z. 1 chats had at least three refusals without a later acceptance."
+      },
+      {
+        "check": "view_refused",
+        "count": 5,
+        "first_seen_ms": 1799999999993,
+        "hint": "Look for ‘runner refused a view’ or ‘render_failed’ in the Magic Context log for a sampled chat and view version.",
+        "key": "[\"runner-031-rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr\",\"pi\",\"render_failed\"]",
+        "last_seen_ms": 1799999999997,
+        "samples": [
+          {
+            "at_ms": 1799999999993,
+            "chat_id": "chat-031-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "coverage_since_ms": 1799999999000,
+            "view_version": 0
+          },
+          {
+            "at_ms": 1799999999994,
+            "chat_id": "chat-031-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 1
+          },
+          {
+            "at_ms": 1799999999995,
+            "chat_id": "chat-031-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 2
+          },
+          {
+            "at_ms": 1799999999996,
+            "chat_id": "chat-031-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 3
+          },
+          {
+            "at_ms": 1799999999997,
+            "chat_id": "chat-031-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 4
+          }
+        ],
+        "severity": "error",
+        "summary": "Runner refused 5 published views (render_failed) across 1 chats since 2027-01-15T07:59:59.993Z. 1 chats had at least three refusals without a later acceptance."
+      },
+      {
+        "check": "view_refused",
+        "count": 5,
+        "first_seen_ms": 1799999999993,
+        "hint": "Look for ‘runner refused a view’ or ‘render_failed’ in the Magic Context log for a sampled chat and view version.",
+        "key": "[\"runner-032-rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr\",\"pi\",\"render_failed\"]",
+        "last_seen_ms": 1799999999997,
+        "samples": [
+          {
+            "at_ms": 1799999999993,
+            "chat_id": "chat-032-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "coverage_since_ms": 1799999999000,
+            "view_version": 0
+          },
+          {
+            "at_ms": 1799999999994,
+            "chat_id": "chat-032-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 1
+          },
+          {
+            "at_ms": 1799999999995,
+            "chat_id": "chat-032-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 2
+          },
+          {
+            "at_ms": 1799999999996,
+            "chat_id": "chat-032-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 3
+          },
+          {
+            "at_ms": 1799999999997,
+            "chat_id": "chat-032-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 4
+          }
+        ],
+        "severity": "error",
+        "summary": "Runner refused 5 published views (render_failed) across 1 chats since 2027-01-15T07:59:59.993Z. 1 chats had at least three refusals without a later acceptance."
+      },
+      {
+        "check": "view_refused",
+        "count": 5,
+        "first_seen_ms": 1799999999993,
+        "hint": "Look for ‘runner refused a view’ or ‘render_failed’ in the Magic Context log for a sampled chat and view version.",
+        "key": "[\"runner-033-rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr\",\"pi\",\"render_failed\"]",
+        "last_seen_ms": 1799999999997,
+        "samples": [
+          {
+            "at_ms": 1799999999993,
+            "chat_id": "chat-033-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "coverage_since_ms": 1799999999000,
+            "view_version": 0
+          },
+          {
+            "at_ms": 1799999999994,
+            "chat_id": "chat-033-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 1
+          },
+          {
+            "at_ms": 1799999999995,
+            "chat_id": "chat-033-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 2
+          },
+          {
+            "at_ms": 1799999999996,
+            "chat_id": "chat-033-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 3
+          },
+          {
+            "at_ms": 1799999999997,
+            "chat_id": "chat-033-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "code": "render_failed",
+            "view_version": 4
+          }
+        ],
+        "severity": "error",
+        "summary": "Runner refused 5 published views (render_failed) across 1 chats since 2027-01-15T07:59:59.993Z. 1 chats had at least three refusals without a later acceptance."
+      }
+    ],
+    "findings_omitted": 60,
+    "generated_at_ms": 1800000000000,
+    "window_ms": 21600000
+  }
+}

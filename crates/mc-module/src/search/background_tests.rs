@@ -108,7 +108,7 @@ pub(crate) async fn index_moved_window(
     )
     .await;
     (
-        result.map(Progress::indexed),
+        result.map(Progress::indexed).map_err(|error| error.message),
         client.reads.load(Ordering::SeqCst),
     )
 }
@@ -1207,6 +1207,7 @@ async fn failed_reconcile_keeps_its_mark_until_the_retry_finishes() {
     )
     .await
     .unwrap_err()
+    .message
     .contains("later batch"));
     assert_eq!(mark.reconcile, Some(1));
     conn.execute_batch("DROP TRIGGER fail_later").unwrap();

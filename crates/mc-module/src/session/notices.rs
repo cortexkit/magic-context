@@ -158,6 +158,14 @@ impl Session {
         // this notice.
         let held = self.latest.as_ref().map(|view| view.version);
         self.settle_stated(stated, &refused);
+        // A notice can repeat an older applied view while refusing a newer
+        // one. Record its refusals after judging the applied view and before
+        // any reoffer can return a new acceptance.
+        for event in &notice.events {
+            if let Event::ViewRefused { version, refusal } = event {
+                self.diagnostic_view_refused(*version, refusal);
+            }
+        }
         // A view is offered again now if its offer after a restart waited
         // because the runner couldn't place the view's cut (the point before
         // which the view leaves the session's messages out), or if the

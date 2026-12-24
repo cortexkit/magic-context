@@ -43,6 +43,7 @@ impl Session {
             // have reached the runner, and the runner took that one.
             Ok(answer) if holds_offered(&answer, view.version) => {
                 self.runner_holds(view.version);
+                self.diagnostic_view_accepted();
                 self.log_view_accepted(&view, None);
                 self.app_view_status(view.version, "accepted");
                 return (true, Some(durable));
@@ -202,6 +203,7 @@ impl Session {
         {
             Ok(ApplyViewAnswer::Accepted) => {
                 self.runner_holds(view.version);
+                self.diagnostic_view_accepted();
                 self.app_view_status(view.version, "accepted");
                 // The runner took the view with this offer, so a view whose
                 // first answer was lost is accepted from now.
@@ -213,6 +215,7 @@ impl Session {
                 refusal: ViewRefusal::StaleVersion { latest, .. },
             }) if latest == view.version => {
                 self.runner_holds(view.version);
+                self.diagnostic_view_accepted();
                 self.reset_transcript_retry();
                 self.lost_answer_found(view.version, true);
             }
@@ -277,6 +280,7 @@ impl Session {
     /// Both answers are judged the same way here, so a refusal blames the
     /// same drops whichever offer drew it.
     fn roll_back_refused(&mut self, view: &View, from: u64, refusal: &ViewRefusal) {
+        self.diagnostic_view_refused(view.version, refusal);
         // The runner holds a newer view than ck-mc knows (one handed over
         // before a crash): the next view must be newer still, and the drops
         // this one carried were not at fault.
@@ -516,6 +520,18 @@ impl Session {
         }
     }
 
+    fn diagnostic_view_accepted(&self) {
+        if let Some(db) = &self.db {
+            db.diagnostics.view_accepted(&self.key);
+        }
+    }
+
+    pub(super) fn diagnostic_view_refused(&self, version: u64, refusal: &ViewRefusal) {
+        if let Some(db) = &self.db {
+            db.diagnostics.view_refused(&self.key, version, refusal);
+        }
+    }
+
     /// Settle the unconfirmed views against what the runner reports: each
     /// one it applies (or a later one it applies) is confirmed, and one it
     /// refused is rolled back with every view built on it.
@@ -528,6 +544,7 @@ impl Session {
         // is absent. Taken as it stands, not as a maximum: a runner whose
         // state went back, or that stopped applying any view, measures its
         // requests under what it applies now.
+        let previous_applied = self.newest_applied;
         self.newest_applied = applied.map_or(0, |applied| applied.version);
         self.app_confirm_head(self.newest_applied);
         // The view the runner applies is ck-mc's own when ck-mc holds it,
@@ -541,6 +558,17 @@ impl Session {
                 .map(cuts)
         });
         if let Some(cuts) = own {
+            // Repeating the last applied view is not an acceptance after a
+            // refusal. A later notice can confirm a newly delivered view.
+            if self.newest_applied > previous_applied
+                && refused
+                    .iter()
+                    .all(|(version, _)| *version < self.newest_applied)
+            {
+                if let Some(db) = &self.db {
+                    db.diagnostics.view_applied(&self.key, self.newest_applied);
+                }
+            }
             self.runner_applies_own_view(cuts);
         }
         if let Some(applied) = applied {

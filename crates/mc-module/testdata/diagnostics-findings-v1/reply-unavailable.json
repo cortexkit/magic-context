@@ -1,0 +1,53 @@
+{
+  "result": {
+    "coverage": {},
+    "findings": [
+      {
+        "check": "evidence_unavailable",
+        "count": 1,
+        "first_seen_ms": 1800000000000,
+        "hint": "Look for ‘updating the background search index failed’ in the Magic Context log for a sampled chat.",
+        "key": "index_write_failures",
+        "last_seen_ms": 1800000000000,
+        "samples": [],
+        "severity": "error",
+        "summary": "Magic Context could not read evidence for index_write_failures at 2027-01-15T08:00:00.000Z."
+      },
+      {
+        "check": "evidence_unavailable",
+        "count": 1,
+        "first_seen_ms": 1800000000000,
+        "hint": "Run ck doctor to check that mc.db is readable and in WAL mode.",
+        "key": "nightly_task_failures",
+        "last_seen_ms": 1800000000000,
+        "samples": [],
+        "severity": "error",
+        "summary": "Magic Context could not read evidence for nightly_task_failures at 2027-01-15T08:00:00.000Z."
+      },
+      {
+        "check": "evidence_unavailable",
+        "count": 1,
+        "first_seen_ms": 1800000000000,
+        "hint": "Run ck doctor to check that mc.db is readable and in WAL mode.",
+        "key": "summary_failures",
+        "last_seen_ms": 1800000000000,
+        "samples": [],
+        "severity": "error",
+        "summary": "Magic Context could not read evidence for summary_failures at 2027-01-15T08:00:00.000Z."
+      },
+      {
+        "check": "evidence_unavailable",
+        "count": 1,
+        "first_seen_ms": 1800000000000,
+        "hint": "Look for ‘runner refused a view’ or ‘render_failed’ in the Magic Context log for a sampled chat and view version.",
+        "key": "view_refused",
+        "last_seen_ms": 1800000000000,
+        "samples": [],
+        "severity": "error",
+        "summary": "Magic Context could not read evidence for view_refused at 2027-01-15T08:00:00.000Z."
+      }
+    ],
+    "generated_at_ms": 1800000000000,
+    "window_ms": 21600000
+  }
+}

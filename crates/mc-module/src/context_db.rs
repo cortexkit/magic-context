@@ -338,6 +338,7 @@ pub struct ContextDb {
     /// Read-only connections for searches, opened when first needed.
     readers: readers::Readers,
     pub(crate) message_index: Arc<crate::search::messages::IndexGeneration>,
+    pub(crate) diagnostics: Arc<crate::diagnostics_findings::Events>,
     #[cfg(feature = "context-db-timing")]
     timing: timing::Timing,
     #[cfg(test)]
@@ -577,6 +578,7 @@ impl ContextDb {
             join_history: Default::default(),
             readers: readers::Readers::default(),
             message_index: Arc::default(),
+            diagnostics: Arc::default(),
             #[cfg(feature = "context-db-timing")]
             timing,
             #[cfg(test)]
@@ -966,6 +968,11 @@ impl ContextDb {
 
     pub(crate) fn stretch_rewrites_allowed(&self) -> bool {
         self.stretch_rewrite_admission.get() == Some(&true)
+    }
+
+    pub(crate) fn diagnostics_reader(path: &Path) -> Result<Connection, String> {
+        // Unlike search, diagnoses must not fall back to the shared writer.
+        readers::open(path, Duration::ZERO)
     }
 
     /// Find the 0.49 project keys (`git:<root commit>`, `dir:<path hash>`)

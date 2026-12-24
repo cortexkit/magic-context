@@ -1,0 +1,135 @@
+{
+  "result": {
+    "coverage": {
+      "index_write_failures": {
+        "since_ms": 1799999999000,
+        "truncated": false
+      },
+      "view_refused": {
+        "since_ms": 1799999999000,
+        "truncated": false
+      }
+    },
+    "findings": [
+      {
+        "check": "summary_failures",
+        "count": 3,
+        "first_seen_ms": 1799999999970,
+        "hint": "Look for ‘session: summary failed’ or ‘stretch model did not produce usable text’ in the Magic Context log.",
+        "key": "[\"turn_one\",\"pi\",\"chat\"]",
+        "last_seen_ms": 1799999999990,
+        "samples": [
+          {
+            "at_ms": 1799999999990,
+            "chat_id": "chat",
+            "code": "invalid_turn_one_reply",
+            "harness": "pi",
+            "invocation_id": 3
+          },
+          {
+            "at_ms": 1799999999980,
+            "chat_id": "chat",
+            "code": "invalid_turn_one_reply",
+            "harness": "pi",
+            "invocation_id": 2
+          },
+          {
+            "at_ms": 1799999999970,
+            "chat_id": "chat",
+            "code": "invalid_turn_one_reply",
+            "harness": "pi",
+            "invocation_id": 1
+          }
+        ],
+        "severity": "error",
+        "summary": "3 turn_one summaries in a row failed for one chat since 2027-01-15T07:59:59.970Z (latest: invalid_turn_one_reply), so its context no longer shrinks."
+      },
+      {
+        "check": "view_refused",
+        "count": 3,
+        "first_seen_ms": 1799999999980,
+        "hint": "Look for ‘runner refused a view’ or ‘render_failed’ in the Magic Context log for a sampled chat and view version.",
+        "key": "[\"broca\",\"pi\",\"bad_since\"]",
+        "last_seen_ms": 1799999999982,
+        "samples": [
+          {
+            "at_ms": 1799999999980,
+            "chat_id": "chat",
+            "code": "bad_since",
+            "coverage_since_ms": 1799999999000,
+            "view_version": 0
+          },
+          {
+            "at_ms": 1799999999981,
+            "chat_id": "chat",
+            "code": "bad_since",
+            "view_version": 1
+          },
+          {
+            "at_ms": 1799999999982,
+            "chat_id": "chat",
+            "code": "bad_since",
+            "view_version": 2
+          }
+        ],
+        "severity": "error",
+        "summary": "Runner refused 3 published views (bad_since) across 1 chats since 2027-01-15T07:59:59.980Z. 1 chats had at least three refusals without a later acceptance."
+      },
+      {
+        "check": "index_write_failures",
+        "count": 3,
+        "first_seen_ms": 1799999999980,
+        "hint": "Look for ‘updating the background search index failed’ in the Magic Context log for a sampled chat.",
+        "key": "search_index",
+        "last_seen_ms": 1799999999982,
+        "samples": [
+          {
+            "at_ms": 1799999999980,
+            "chat_id": "chat",
+            "code": "sqlite_lock",
+            "coverage_since_ms": 1799999999000,
+            "harness": "pi",
+            "runner": "broca"
+          },
+          {
+            "at_ms": 1799999999981,
+            "chat_id": "chat",
+            "code": "sqlite_lock",
+            "harness": "pi",
+            "runner": "broca"
+          },
+          {
+            "at_ms": 1799999999982,
+            "chat_id": "chat",
+            "code": "sqlite_lock",
+            "harness": "pi",
+            "runner": "broca"
+          }
+        ],
+        "severity": "warn",
+        "summary": "3 background search index writes gave up across 1 chats since 2027-01-15T07:59:59.980Z; search may miss recent entries."
+      },
+      {
+        "check": "nightly_task_failures",
+        "count": 1,
+        "first_seen_ms": 1799999999950,
+        "hint": "Read dreamer.runs and dreamer.run for the sampled project and run IDs.",
+        "key": "[\"pj-test\",\"swe:verify\"]",
+        "last_seen_ms": 1799999999950,
+        "samples": [
+          {
+            "at_ms": 1799999999950,
+            "code": "failed",
+            "project_id": "pj-test",
+            "run_id": 1,
+            "task": "swe:verify"
+          }
+        ],
+        "severity": "warn",
+        "summary": "The newest run failed for nightly task swe:verify in one project since 2027-01-15T07:59:59.950Z."
+      }
+    ],
+    "generated_at_ms": 1800000000000,
+    "window_ms": 21600000
+  }
+}
