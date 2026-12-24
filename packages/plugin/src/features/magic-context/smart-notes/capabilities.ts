@@ -47,7 +47,7 @@ export function createSmartNoteCapabilities(
         gitTag: () =>
             runGitScalar(
                 projectRoot,
-                ["describe", "--tags", "--abbrev=0", "--always", "--dirty=never"],
+                ["describe", "--tags", "--abbrev=0", "--always"],
                 options.signal,
             ),
         gitLog: (opts) => guardedGitLog(projectRoot, opts, options.signal),
