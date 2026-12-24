@@ -1,6 +1,7 @@
 import { clearRecompStaging } from "../../features/magic-context/compartment-storage";
 import {
     applyStrippedPlaceholderDelta,
+    getAutoSearchHintDecisions,
     getNoteNudgeAnchors,
     getPersistedNoteNudge,
     getPersistedReasoningWatermark,
@@ -11,7 +12,7 @@ import {
 } from "../../features/magic-context/storage-meta-persisted";
 import {
     getMaxTagNumberBySession,
-    getTagsBySession,
+    normalizeTagSnapshotRow,
 } from "../../features/magic-context/storage-tags";
 import { repairMissingHistoryBoundary } from "../../hooks/magic-context/history-boundary-repair";
 import { clearNoteNudgeTriggerOnly } from "../../hooks/magic-context/note-nudger";
@@ -169,17 +170,65 @@ export class V2RevertMessageCleanup {
     }
 }
 
+function tagNumbersOfMessages(
+    db: Database,
+    sessionID: string,
+    messageIDs: ReadonlySet<string>,
+): number[] {
+    const ids = JSON.stringify([...messageIDs]);
+    // Name the indexes: with old statistics SQLite can read all tags of the session.
+    // A content tag is the message ID, or the message ID with a suffix that starts with ":".
+    const rows = db
+        .prepare(
+            `SELECT t.* FROM json_each(?) AS removed
+             CROSS JOIN tags AS t INDEXED BY idx_tags_session_message_id
+             WHERE t.session_id = ? AND t.type != 'tool' AND t.message_id = removed.value
+             UNION ALL
+             SELECT t.* FROM json_each(?) AS removed
+             CROSS JOIN tags AS t INDEXED BY idx_tags_session_message_id
+             WHERE t.session_id = ? AND t.type != 'tool'
+               AND t.message_id >= removed.value || ':' AND t.message_id < removed.value || ';'
+             UNION ALL
+             SELECT t.* FROM json_each(?) AS removed
+             CROSS JOIN tags AS t INDEXED BY idx_tags_pi_fallback_tool_owner
+             WHERE t.session_id = ? AND t.type = 'tool'
+               AND t.tool_owner_message_id = removed.value`,
+        )
+        .all(ids, sessionID, ids, sessionID, ids, sessionID);
+    // Match exact host owners, never the call ID of an ownerless tool.
+    return rows.flatMap((row) => {
+        const tag = normalizeTagSnapshotRow(row);
+        if (!tag) return [];
+        const owner =
+            tag.type === "tool" ? tag.toolOwnerMessageId : contentTagOwnerMessageId(tag.messageId);
+        return owner && messageIDs.has(owner) ? [tag.tagNumber] : [];
+    });
+}
+
+function hasStateOfMessages(
+    db: Database,
+    sessionID: string,
+    messageIDs: ReadonlySet<string>,
+): boolean {
+    const isRemoved = ({ messageId }: { messageId: string }) => messageIDs.has(messageId);
+    const trigger = getPersistedNoteNudge(db, sessionID).triggerMessageId;
+    return (
+        tagNumbersOfMessages(db, sessionID, messageIDs).length > 0 ||
+        db
+            .prepare(
+                "SELECT 1 FROM temporal_decisions WHERE session_id = ? AND message_id IN (SELECT value FROM json_each(?)) LIMIT 1",
+            )
+            .get(sessionID, JSON.stringify([...messageIDs])) != null ||
+        [...getStrippedPlaceholderIds(db, sessionID)].some((id) => messageIDs.has(id)) ||
+        getNoteNudgeAnchors(db, sessionID).some(isRemoved) ||
+        (trigger !== null && messageIDs.has(trigger)) ||
+        getAutoSearchHintDecisions(db, sessionID).some(isRemoved)
+    );
+}
+
 function pruneMessages(db: Database, sessionID: string, removed: ReadonlySet<string>): void {
-    db.transaction(() => {
-        // Match exact host owners, never the call ID of an ownerless tool.
-        // Scan the session's tags once even when the removed suffix is large.
-        const tagNumbers = getTagsBySession(db, sessionID).flatMap((tag) => {
-            const owner =
-                tag.type === "tool"
-                    ? tag.toolOwnerMessageId
-                    : contentTagOwnerMessageId(tag.messageId);
-            return owner && removed.has(owner) ? [tag.tagNumber] : [];
-        });
+    const prune = db.transaction(() => {
+        const tagNumbers = tagNumbersOfMessages(db, sessionID, removed);
         if (tagNumbers.length) {
             db.prepare(
                 "DELETE FROM tags WHERE session_id = ? AND tag_number IN (SELECT value FROM json_each(?))",
@@ -211,6 +260,9 @@ function pruneMessages(db: Database, sessionID: string, removed: ReadonlySet<str
             const maxRetained = getMaxTagNumberBySession(db, sessionID);
             if (watermark > maxRetained) setPersistedReasoningWatermark(db, sessionID, maxRetained);
         }
-    }).immediate();
+    });
+    // Each open folder gets this event. After the first one, usually nothing is left to
+    // remove, and the others must not take the write lock.
+    if (hasStateOfMessages(db, sessionID, removed)) prune.immediate();
     for (const id of removed) forgetUnpublishedAutoSearchNoHint(sessionID, id);
 }
