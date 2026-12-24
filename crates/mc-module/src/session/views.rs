@@ -902,8 +902,24 @@ impl Session {
         } else {
             lanes::media::Plan::default()
         };
-        if media_ride.is_some() && over_limit.is_none() && !prefix_changes && media.ops.is_empty() {
-            return (Sealed::Done(None), 0);
+        if let Some(over) = media_ride.filter(|_| media.ops.is_empty()) {
+            let served = self.rendered_view(self.latest.as_ref());
+            tracing::warn!(
+                session = %self.key.session,
+                media_over = ?over,
+                media = %lanes::media::why_kept(
+                    &context,
+                    &images,
+                    served
+                        .iter()
+                        .flat_map(|view| &view.edits)
+                        .map(|edit| &edit.op),
+                ),
+                "ck-mc: session: found no media to remove for a request with too many"
+            );
+            if over_limit.is_none() && !prefix_changes {
+                return (Sealed::Done(None), 0);
+            }
         }
         let (image_ops, image_parts) = if media.parts.is_empty() {
             lanes::answered_images(&context, &images)

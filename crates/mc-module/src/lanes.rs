@@ -1329,13 +1329,19 @@ pub fn caveman(
 /// The text an answered image becomes.
 pub const IMAGE_STRIPPED: &str = "[image stripped]";
 
+/// Whether a file's bytes go with every request. `reference` only says that
+/// somebody else keeps them: Model Runner stores its files that way and still
+/// sends each one's bytes in the request.
+pub(crate) fn is_sent_with_request(media: &FileMedia) -> bool {
+    matches!(media.transport, Transport::Inline | Transport::Reference)
+}
+
 /// An image whose bytes go with every request, as the plugin counts one
-/// (`isProcessedImagePart`): inline, with a data URL longer than 200
-/// characters.
-pub fn is_inline_image(media: &FileMedia) -> bool {
+/// (`isProcessedImagePart`): its data URL is longer than 200 characters.
+pub fn is_sent_image(media: &FileMedia) -> bool {
     let data_url_prefix = ("data:;base64,".len() + media.mime.len()) as u64;
     media.mime.starts_with("image/")
-        && media.transport == Transport::Inline
+        && is_sent_with_request(media)
         && media
             .size
             .is_none_or(|bytes| bytes.div_ceil(3) * 4 + data_url_prefix > 200)
@@ -1344,11 +1350,11 @@ pub fn is_inline_image(media: &FileMedia) -> bool {
 fn image_attachments(tool: &ToolPart) -> usize {
     tool.attachments()
         .iter()
-        .filter(|attachment| matches!(&attachment.item, AttachmentItem::File(media) if is_inline_image(media)))
+        .filter(|attachment| matches!(&attachment.item, AttachmentItem::File(media) if is_sent_image(media)))
         .count()
 }
 
-/// Finished tool results with an inline image attachment that no view has
+/// Finished tool results with an image attachment that no view has
 /// changed yet: the answered-images lane rewrites their output, so it needs
 /// their output text, which the index does not hold.
 pub fn image_results(index: &Index, edited: &Edited) -> Vec<PartKey> {
@@ -1371,7 +1377,7 @@ pub(crate) fn attachment_results(index: &Index, edited: &Edited, documents: bool
                         || (documents
                             && tool.attachments().iter().any(|attachment| {
                                 matches!(&attachment.item, AttachmentItem::File(file)
-                                if media::is_inline_document(file))
+                                if media::is_sent_document(file))
                             })))
                     && (if documents {
                         !edited.covers(&entry.mid, &part.id)
@@ -1400,7 +1406,7 @@ pub struct Images<'a> {
 }
 
 /// Answered images, as in the plugin (`stripProcessedImages` with
-/// `createProcessedImageEligibility`): an inline image in a person's message
+/// `createProcessedImageEligibility`): an image sent with the request in a person's message
 /// or a tool result goes once a later assistant message has answered it and
 /// content at least as new as its message has been dropped (its message's
 /// highest tag, or the next tagged message's, is at or below the watermark),
@@ -1457,7 +1463,7 @@ pub fn answered_images(context: &Context, images: &Images) -> (Vec<EditOp>, Vec<
                 continue;
             }
             match &part.body {
-                PartBody::File(media) if entry.role == Role::User && is_inline_image(media) => {
+                PartBody::File(media) if entry.role == Role::User && is_sent_image(media) => {
                     ops.push(media::strip_file(entry, part, IMAGE_STRIPPED));
                     changed.push(key);
                 }
@@ -1476,7 +1482,7 @@ pub fn answered_images(context: &Context, images: &Images) -> (Vec<EditOp>, Vec<
                     let kept: Vec<&str> = tool
                         .attachments()
                         .iter()
-                        .filter(|attachment| !matches!(&attachment.item, AttachmentItem::File(media) if is_inline_image(media)))
+                        .filter(|attachment| !matches!(&attachment.item, AttachmentItem::File(media) if is_sent_image(media)))
                         .map(|attachment| attachment.id.as_str())
                         .collect();
                     ops.extend(media::strip_attachments(

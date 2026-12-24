@@ -4,7 +4,7 @@ use cortexkit_role_compaction::media::{
     MediaCount, MediaKind, MediaLimit, MediaLimits, MediaLongEdge, MediaOver,
 };
 use cortexkit_role_compaction::part::{
-    Attachment, AttachmentItem, FileMedia, ToolPart, ToolStatus,
+    Attachment, AttachmentItem, FileMedia, ToolPart, ToolStatus, Transport,
 };
 use cortexkit_role_compaction::ride::{RideAnswer, RideCause};
 use cortexkit_role_compaction::wire;
@@ -347,8 +347,8 @@ fn byte_fallback_and_count_kinds_share_one_oldest_first_batch() {
 }
 
 #[test]
-fn known_long_edge_triggers_the_strictest_applicable_all_media_count() {
-    for (width, removed) in [(None, 0), (Some(1500), 2), (Some(2100), 4)] {
+fn one_image_with_a_known_long_edge_goes_when_the_strictest_rule_is_near() {
+    for (width, removed) in [(None, false), (Some(1500), true), (Some(2100), true)] {
         let entries = vec![
             file(1, "application/pdf", None, None),
             image(2),
@@ -367,14 +367,167 @@ fn known_long_edge_triggers_the_strictest_applicable_all_media_count() {
         let (mut session, _, settings) = session_with(Some(limits), entries);
         let rebuild = ride(&session, RideCause::SurfaceChange);
         let view = session.ride(&settings, &rebuild);
+        let expected: &[_] = if removed {
+            &[("media-6", "[image stripped]")]
+        } else {
+            &[]
+        };
+        assert_eq!(view.as_ref().map(stripped).unwrap_or_default(), expected);
+    }
+}
+
+/// An image as Model Runner serves it: it keeps the bytes and sends them with
+/// every request.
+fn stored(width: u64) -> FileMedia {
+    let mut file = FileMedia::inline("image/jpeg", Some(150_000));
+    file.transport = Transport::Reference;
+    file.width = Some(width);
+    file.height = Some(900);
+    file
+}
+
+fn persons_picture(at: u64, width: u64) -> Entry {
+    let mut entry = file(at, "image/jpeg", None, None);
+    entry.parts[1] = Part::new("file", PartBody::File(stored(width)));
+    entry
+}
+
+/// Twenty items at most once an image is wider than 3,000 pixels, as Model
+/// Runner states it for Claude.
+fn claude_edges() -> MediaLimits {
+    MediaLimits::new()
+        .with_count(MediaCount::new(600, None))
+        .with_long_edge_above(vec![MediaLongEdge::new(20, 3_000)])
+}
+
+fn too_wide(session: &Session) -> RideRequest {
+    media_ride(
+        session,
+        vec![MediaOver::new(
+            MediaLimit::LongEdgeAbove,
+            Some(3_000),
+            Some(4_096),
+        )],
+    )
+}
+
+/// A real chat: a person's wide picture, then twenty that the model read.
+/// Only the wide one goes, so the chat can take pictures until the next limit.
+#[tokio::test]
+async fn one_wide_picture_among_many_is_the_only_one_removed() {
+    let mut entries = vec![persons_picture(1, 4_096)];
+    entries.extend((2..=21).map(|at| tool_result(at, "read", "picture", vec![stored(1_024)])));
+    entries.push(answer(22));
+    let (mut session, _, settings) = session_with(Some(claude_edges()), entries.clone());
+    fill_outputs(&mut session, &entries);
+    let ask = too_wide(&session);
+    let view = session.ride(&settings, &ask).expect("an answer");
+    assert_eq!(stripped(&view), [("media-1", "[image stripped]")]);
+    assert_eq!(emptied(&view), 0);
+
+    // With a rebuild that happens anyway it goes earlier, at fifteen items.
+    for (reads, removed) in [(13, 0), (14, 1)] {
+        let mut entries = vec![persons_picture(1, 4_096)];
+        entries.extend(
+            (2..=reads + 1).map(|at| tool_result(at, "read", "picture", vec![stored(1_024)])),
+        );
+        entries.push(answer(reads + 2));
+        let (mut session, _, settings) = session_with(Some(claude_edges()), entries.clone());
+        fill_outputs(&mut session, &entries);
+        let rebuild = ride(&session, RideCause::SurfaceChange);
+        let view = session.ride(&settings, &rebuild);
         assert_eq!(
             view.as_ref().map(stripped).unwrap_or_default().len(),
-            removed
+            removed,
+            "{reads} read"
         );
-        if let Some(view) = &view {
-            assert_eq!(stripped(view)[0], ("media-1", "[file stripped]"));
-        }
     }
+}
+
+/// Up to a quarter of the allowed number, the wide ones go. Of more, or when
+/// one of them has to stay, the oldest items go until the rule doesn't count.
+#[tokio::test]
+async fn many_wide_pictures_or_one_that_stays_cost_the_oldest_items() {
+    // (wide pictures after sixteen narrow ones, is the last one answered)
+    for (wide, answered, removed) in [
+        (5, true, (17..=21).collect::<Vec<u64>>()),
+        (6, true, (1..=12).collect()),
+        (5, false, (1..=11).collect()),
+    ] {
+        let mut entries: Vec<Entry> = (1..=16)
+            .map(|at| persons_picture(at, 1_024))
+            .chain((17..17 + wide).map(|at| persons_picture(at, 3_200)))
+            .collect();
+        let last = entries.len() as u64;
+        entries.insert(last as usize - 1, answer(last + 10));
+        if answered {
+            entries.push(answer(last + 20));
+        }
+        for (at, entry) in entries.iter_mut().enumerate() {
+            entry.ordinal = at as u64 + 1;
+        }
+        let (mut session, _, settings) = session_with(Some(claude_edges()), entries);
+        let ask = too_wide(&session);
+        let view = session.ride(&settings, &ask).expect("an answer");
+        let expected: Vec<String> = removed.iter().map(|at| format!("media-{at}")).collect();
+        let gone: Vec<_> = stripped(&view).into_iter().map(|(mid, _)| mid).collect();
+        assert_eq!(gone, expected, "{wide} wide, answered {answered}");
+    }
+}
+
+/// A provider can refuse a side that the runner never stated.
+#[test]
+fn a_side_only_the_provider_named_removes_the_wide_ones() {
+    let entries = vec![
+        persons_picture(1, 1_024),
+        persons_picture(2, 4_096),
+        answer(3),
+    ];
+    let (mut session, _, settings) = session_with(None, entries);
+    let ask = too_wide(&session);
+    let view = session.ride(&settings, &ask).expect("an answer");
+    assert_eq!(stripped(&view), [("media-2", "[image stripped]")]);
+}
+
+/// A runner that gets no view for too many pictures removes some by itself,
+/// again and again. The log then says why none could go.
+#[test]
+fn a_media_ride_without_an_answer_says_why_the_pictures_stay() {
+    let mut sealed = tool_result(3, "read", "picture", vec![stored(1_024)]);
+    sealed.parts[0].seal = cortexkit_role_compaction::part::Seal::Encrypted;
+    let mut linked = tool_result(4, "read", "picture", vec![stored(1_024)]);
+    if let PartBody::Tool(tool) = &mut linked.parts[0].body {
+        let mut file = stored(1_024);
+        file.transport = Transport::Url;
+        tool.set_attachments(vec![Attachment::new("1", AttachmentItem::File(file))]);
+    }
+    let entries = vec![
+        tool_result(1, "read", "picture", vec![stored(4_096), stored(1_024)]),
+        tool_result(2, "keep_probe", "picture", vec![stored(1_024)]),
+        sealed,
+        linked,
+        answer(5),
+        persons_picture(6, 1_024),
+    ];
+    let (mut session, _, mut settings) = session_with(Some(claude_edges()), entries);
+    settings.protected_tools.insert("keep_probe".into(), 1);
+    let ask = media_ride(
+        &session,
+        vec![MediaOver::new(MediaLimit::Count, Some(2), Some(6))],
+    );
+    let logs = crate::test_log::capture();
+    assert!(session.ride(&settings, &ask).is_none());
+    let text = logs.text();
+    let line = text
+        .lines()
+        .find(|line| line.contains("found no media to remove"))
+        .expect("a warning");
+    assert!(
+        line.contains(
+            "longest_edge=4096 not_sent=1 output_not_read=2 protected_part=1 sealed=1 unanswered=1"
+        ),
+        "{line}"
+    );
 }
 
 #[test]
@@ -663,7 +816,11 @@ async fn a_chat_that_never_rebuilt_answers_its_first_media_ride_with_a_batch() {
 
     let ask = media_ride(
         &session,
-        vec![MediaOver::new(MediaLimit::LongEdgeAbove, Some(8), Some(9))],
+        vec![MediaOver::new(
+            MediaLimit::LongEdgeAbove,
+            Some(3_000),
+            Some(3_200),
+        )],
     );
     let view = session.ride(&settings, &ask).expect("a batch");
     assert_eq!(emptied(&view), 5, "down to half of the limit");

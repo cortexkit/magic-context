@@ -1,13 +1,13 @@
 //! Count request-wide media from the indexed parts, and choose a batch of old
 //! answered items on an already-authorized rebuild.
 
-use super::{is_inline_image, Context, Images, PartKey, IMAGE_STRIPPED};
+use super::{is_sent_image, Context, Images, PartKey, IMAGE_STRIPPED};
 use crate::neutral::{
     carried_parts, first_request_entry, is_finished, protects_from_automatic_reclaim,
 };
 use cortexkit_role_compaction::media::{MediaKind, MediaLimit, MediaLimits, MediaOver};
 use cortexkit_role_compaction::part::{
-    AttachmentItem, FileMedia, OutputFormat, Part, PartBody, Seal, ToolPart, Transport,
+    AttachmentItem, FileMedia, OutputFormat, Part, PartBody, Seal, ToolPart,
 };
 use cortexkit_role_compaction::read::{Entry, Role};
 use cortexkit_role_compaction::view::EditOp;
@@ -18,8 +18,8 @@ const TRIGGER_PERCENT: u64 = 75;
 const TARGET_PERCENT: u64 = 50;
 const FILE_STRIPPED: &str = "[file stripped]";
 
-pub(super) fn is_inline_document(file: &FileMedia) -> bool {
-    file.transport == Transport::Inline
+pub(super) fn is_sent_document(file: &FileMedia) -> bool {
+    super::is_sent_with_request(file)
         && !file.is_image()
         && !file.mime.starts_with("audio/")
         && !file.mime.starts_with("video/")
@@ -30,9 +30,9 @@ pub(super) fn can_replace_output(tool: &ToolPart) -> bool {
 }
 
 fn media_kind(file: &FileMedia) -> Option<MediaKind> {
-    if is_inline_image(file) {
+    if is_sent_image(file) {
         Some(MediaKind::Image)
-    } else if is_inline_document(file) {
+    } else if is_sent_document(file) {
         Some(MediaKind::Document)
     } else {
         None
@@ -188,12 +188,13 @@ impl<'a> Projection<'a> {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 struct Totals {
     count: u64,
     all: u64,
     bytes: u64,
-    longest_edge: u64,
+    /// The longer side of each image, 0 where it isn't known.
+    edges: Vec<u64>,
 }
 
 impl Totals {
@@ -202,9 +203,7 @@ impl Totals {
         self.all += 1;
         self.bytes = self.bytes.saturating_add(units.bytes.unwrap_or(0));
         if units.kind == MediaKind::Image {
-            self.longest_edge = self
-                .longest_edge
-                .max(file.width.max(file.height).unwrap_or(0));
+            self.edges.push(longest_edge(file));
         }
     }
 }
@@ -230,6 +229,11 @@ struct Candidate<'a> {
     part: &'a Part,
     attachment: Option<&'a str>,
     units: Units,
+    longest_edge: u64,
+}
+
+fn longest_edge(file: &FileMedia) -> u64 {
+    file.width.max(file.height).unwrap_or(0)
 }
 
 #[derive(Clone, Copy)]
@@ -263,6 +267,83 @@ impl Bound {
             remaining: counted.saturating_sub(target),
         })
     }
+}
+
+/// What to do about a `long_edge_above` rule: from so many items on, no image
+/// may have a longer side than `px`.
+struct Wide {
+    /// The limit as the log names it: how many images are too wide, and how
+    /// many of those stay.
+    bound: Bound,
+    /// Remove every image with a longer side than this.
+    remove_above_px: Option<u64>,
+    /// Get below the number of items from which the rule counts.
+    fewer_than: Option<Bound>,
+}
+
+/// The strictest long-edge rule the served media break, or are about to.
+///
+/// Taking out the few images that are too wide cures it for good. When they
+/// are more than a quarter of the number allowed, or one of them has to stay,
+/// the oldest items go instead until the rule no longer counts: a chat full of
+/// large screenshots then keeps its newest ones. Model Runner's own last
+/// resort decides the same way.
+fn wide_images(
+    limits: Option<&MediaLimits>,
+    report: Option<&MediaOver>,
+    after: &Totals,
+    candidates: &[Candidate<'_>],
+) -> Option<Wide> {
+    const NAME: &str = "long_edge_above";
+    let rules = limits
+        .and_then(|limits| limits.long_edge_above.as_deref())
+        .unwrap_or_default();
+    let reported_px = report.and_then(|report| report.value);
+    let wider = |px: u64| after.edges.iter().filter(|edge| **edge > px).count() as u64;
+    let rule = rules
+        .iter()
+        .find(|rule| {
+            let near = after.all >= rule.above.saturating_mul(TRIGGER_PERCENT) / 100;
+            wider(rule.px) > 0 && (near || reported_px == Some(rule.px))
+        })
+        .map(|rule| (Some(rule.above), rule.px))
+        // The provider can name a side that the runner never stated.
+        .or_else(|| reported_px.map(|px| (None, px)))?;
+    let (above, px) = rule;
+    let held = wider(px);
+    if held == 0 {
+        return None;
+    }
+    let removable = candidates
+        .iter()
+        .filter(|item| item.longest_edge > px)
+        .count() as u64;
+    let few = above.is_none_or(|above| held <= (above / 4).max(1));
+    if removable == held && few {
+        return Some(Wide {
+            bound: Bound {
+                limit: NAME,
+                counted: held,
+                target: 0,
+                remaining: held,
+            },
+            remove_above_px: Some(px),
+            fewer_than: None,
+        });
+    }
+    let above = above?;
+    let target = (above.saturating_mul(TARGET_PERCENT) / 100).max(1);
+    let fewer_than = Bound {
+        limit: NAME,
+        counted: after.all,
+        target,
+        remaining: after.all.saturating_sub(target),
+    };
+    Some(Wide {
+        bound: fewer_than,
+        remove_above_px: None,
+        fewer_than: Some(fewer_than),
+    })
 }
 
 #[derive(Default)]
@@ -306,6 +387,99 @@ impl Plan {
             "ck-mc: session: removed old media in a planned batch"
         );
     }
+}
+
+/// Why the media still in the request stay there, as `reason=items` for a log
+/// line: a runner that asked for fewer of them and got no view would otherwise
+/// ask again on every step without a trace of the cause.
+pub(crate) fn why_kept<'edit>(
+    context: &Context<'_>,
+    images: &Images<'_>,
+    served: impl IntoIterator<Item = &'edit EditOp>,
+) -> String {
+    let served = Projection::of(context, served);
+    let entries = context.index.entries();
+    let first = context
+        .keep_first_message
+        .then(|| first_request_entry(entries))
+        .flatten();
+    let mut protected_tools = context.protected_tools.clone();
+    let mut answered = false;
+    let mut kept: std::collections::BTreeMap<&str, usize> = Default::default();
+    let mut widest = 0;
+    for entry in entries.iter().rev() {
+        let was_answered = answered;
+        if !served.serves_entry(entry) {
+            continue;
+        }
+        for part in carried_parts(entry).rev() {
+            let edit = served.edit(entry, part);
+            answered |= !edit.dropped && entry.role == Role::Assistant;
+            let protected_tool = match &part.body {
+                PartBody::Tool(tool) => super::protects_tool(&tool.name, &mut protected_tools),
+                _ => false,
+            };
+            let key = (entry.mid.clone(), part.id.clone());
+            let files: Vec<&FileMedia> = match &part.body {
+                _ if edit.dropped => continue,
+                PartBody::File(file) if !edit.replaced_text => vec![file],
+                PartBody::Tool(tool) => tool
+                    .attachments()
+                    .iter()
+                    .filter(|attachment| edit.serves_attachment(&attachment.id))
+                    .filter_map(|attachment| match &attachment.item {
+                        AttachmentItem::File(file) => Some(file),
+                        _ => None,
+                    })
+                    .collect(),
+                _ => continue,
+            };
+            let reason = if !was_answered {
+                "unanswered"
+            } else if first.is_some_and(|first| first.mid == entry.mid)
+                || protects_from_automatic_reclaim(entry)
+            {
+                "protected_message"
+            } else if part.seal != Seal::None {
+                "sealed"
+            } else if protected_tool || images.skip.contains(&key) {
+                "protected_part"
+            } else if let PartBody::Tool(tool) = &part.body {
+                if entry.role != Role::Assistant
+                    || !is_finished(&tool.status)
+                    || tool.provider_executed
+                {
+                    "not_a_finished_result"
+                } else if !can_replace_output(tool) {
+                    "output_not_replaceable"
+                } else if edit.output.is_none() && part.tag.is_none() {
+                    "untagged"
+                } else if edit.output.is_none() && !images.outputs.contains_key(&key) {
+                    "output_not_read"
+                } else {
+                    "removable"
+                }
+            } else if entry.role != Role::User {
+                "not_the_persons"
+            } else {
+                "removable"
+            };
+            for file in files {
+                let reason = if media_kind(file).is_some() {
+                    reason
+                } else {
+                    "not_sent"
+                };
+                *kept.entry(reason).or_default() += 1;
+                widest = widest.max(longest_edge(file));
+            }
+        }
+    }
+    let mut line = format!("longest_edge={widest}");
+    for (reason, items) in kept {
+        line.push_str(&format!(" {reason}={items}"));
+    }
+    line
 }
 
 pub(crate) fn has_limits(media: Option<&MediaLimits>) -> bool {
@@ -452,6 +626,7 @@ pub(crate) fn plan<'entry, 'edit>(
                             part,
                             attachment,
                             units,
+                            longest_edge: longest_edge(file),
                         });
                     }
                 }
@@ -502,13 +677,13 @@ pub(crate) fn plan<'entry, 'edit>(
         }
     }
 
-    // A stricter long-edge rule matters as soon as a served image exceeds its
-    // pixel limit. Use the smallest applicable count cap, even before the
-    // request reaches it.
-    let edge_cap = limits
-        .and_then(|limits| limits.long_edge_above.as_ref())
-        .and_then(|edges| edges.iter().find(|edge| after.longest_edge > edge.px))
-        .map(|edge| edge.above);
+    candidates.reverse();
+    let wide = wide_images(
+        limits,
+        report(MediaLimit::LongEdgeAbove),
+        &after,
+        &candidates,
+    );
     let mut count_bound = Bound::new(
         "count",
         count.map(|count| count.max),
@@ -516,13 +691,8 @@ pub(crate) fn plan<'entry, 'edit>(
         before.count,
         after.count,
     );
-    let mut edge_bound = Bound::new(
-        "long_edge_above",
-        edge_cap,
-        report(MediaLimit::LongEdgeAbove),
-        before.all,
-        after.all,
-    );
+    // The report's numbers are pixels here, so only the count held counts.
+    let mut edge_bound = wide.as_ref().and_then(|wide| wide.fewer_than);
     let mut bytes_bound = Bound::new(
         "request_bytes",
         limits.and_then(|limits| limits.request_bytes),
@@ -530,13 +700,14 @@ pub(crate) fn plan<'entry, 'edit>(
         before.bytes,
         after.bytes,
     );
-    if count_bound.is_none() && edge_bound.is_none() && bytes_bound.is_none() {
+    if count_bound.is_none() && wide.is_none() && bytes_bound.is_none() {
         return Plan::default();
     }
     let mut plan = Plan {
-        bounds: [count_bound, edge_bound, bytes_bound]
+        bounds: [count_bound, bytes_bound]
             .into_iter()
             .flatten()
+            .chain(wide.as_ref().map(|wide| wide.bound))
             .collect(),
         on_ride,
         ..Plan::default()
@@ -547,12 +718,13 @@ pub(crate) fn plan<'entry, 'edit>(
             bound.remaining = bound.remaining.saturating_sub(units);
         }
     };
-    candidates.reverse();
+    let removed_px = wide.as_ref().and_then(|wide| wide.remove_above_px);
     let mut selected: Vec<_> = candidates
         .iter()
         .map(|item| {
             let counted = counted_kind(item.units.kind);
-            if !(active(edge_bound)
+            if !(removed_px.is_some_and(|px| item.longest_edge > px)
+                || active(edge_bound)
                 || (active(count_bound) && counted)
                 || (active(bytes_bound) && item.units.bytes.is_some_and(|bytes| bytes > 0)))
             {
@@ -583,6 +755,7 @@ pub(crate) fn plan<'entry, 'edit>(
             part,
             attachment,
             units,
+            ..
         } = items[0];
         if attachment.is_none() {
             plan.ops.push(strip_file(entry, part, units.placeholder()));
