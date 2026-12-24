@@ -75,7 +75,17 @@ pub(crate) fn settings_schema(kinds: &BTreeSet<String>) -> Value {
 /// installed packs' kinds that ck-mc has settings for. The startup
 /// conversion keeps the settings of these tasks and removes any other's.
 pub(crate) fn declared_task_kinds() -> BTreeSet<String> {
-    schema_value()
+    task_kinds(schema_value())
+}
+
+/// Whether the schema declared at this start names other nightly tasks than
+/// it would for memory packs with the task kinds `installed`.
+pub(crate) fn names_other_tasks(installed: &BTreeSet<String>) -> bool {
+    task_kinds(&settings_schema(installed)) != declared_task_kinds()
+}
+
+fn task_kinds(schema: &Value) -> BTreeSet<String> {
+    schema
         .pointer("/properties/dreamer/properties/tasks/properties")
         .and_then(Value::as_object)
         .map(|tasks| tasks.keys().cloned().collect())

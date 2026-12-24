@@ -12,7 +12,7 @@ use cortexkit_role_llm_runner::send::{SendReply, SendRequest};
 use super::*;
 use crate::bus::tests::TestBus;
 use crate::client::{Child, ClientError};
-use crate::memory_profile::pack_fixtures::{legal, Built};
+use crate::memory_profile::pack_fixtures::{desk, legal, Built};
 use crate::module::Module;
 use crate::pass::Settings;
 use crate::routing::Router;
@@ -336,6 +336,97 @@ async fn a_refused_acknowledgement_records_no_task_kinds() {
     script.finished();
 }
 
+/// Answers restart requests from a script and counts them.
+struct Service(Mutex<Vec<Result<bool, RestartSelfError>>>, AtomicUsize);
+
+impl Service {
+    fn new(answers: Vec<Result<bool, RestartSelfError>>) -> Self {
+        Self(Mutex::new(answers), AtomicUsize::new(0))
+    }
+
+    fn asked(&self) -> usize {
+        self.1.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl Restart for Service {
+    async fn restart(&self) -> Result<bool, RestartSelfError> {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        self.0.lock().unwrap().remove(0)
+    }
+}
+
+/// The state after Entorhinal took the acknowledgement of an install of
+/// `pack`, with the record before it holding `before`.
+async fn after_installing(pack: Built, before: &[&str]) -> State {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("mc.db")).unwrap();
+    let before = before.iter().map(|kind| (*kind).to_owned()).collect();
+    db.with_connection(|conn| super::super::task_kinds::record(conn, &before))
+        .unwrap();
+    let closure = json!([pack_entry(&pack)]);
+    let script = Script::new([ready(closure.clone()), ack("active", closure)]);
+    script.serve(pack);
+    let mut state = State::default();
+    let loader = Arc::new(Loader::default());
+    assert!(!poll_recording(&script, &mut state, &loader, Some(&db)).await);
+    script.finished();
+    state
+}
+
+/// The service takes the settings schema only at a start. So an install that
+/// changes the nightly tasks with settings asks for one restart; any other
+/// install asks for none.
+#[tokio::test]
+async fn only_an_install_with_other_nightly_tasks_asks_for_a_restart() {
+    let service = Service::new(vec![Ok(true)]);
+    let mut state = after_installing(desk(), &[]).await;
+    assert!(!state.ask_for_restart(Some(&service)).await);
+    assert_eq!(service.asked(), 1);
+    // The restart is planned, not immediate: the same install doesn't ask twice.
+    assert!(!state.ask_for_restart(Some(&service)).await);
+    assert_eq!(service.asked(), 1);
+
+    // The legal pack only runs tasks the settings already have, whatever the
+    // record said before.
+    let mut state = after_installing(legal(|_| {}), &["verify"]).await;
+    assert!(!state.ask_for_restart(Some(&service)).await);
+    assert_eq!(service.asked(), 1);
+}
+
+/// Without an answer the restart is asked for again on the timer. A refusal
+/// and an old service are final: the settings then change at the next start.
+#[tokio::test]
+async fn only_an_unanswered_restart_request_is_repeated() {
+    let mut state = after_installing(desk(), &[]).await;
+    let service = Service::new(vec![
+        Err(RestartSelfError::Timeout),
+        Err(RestartSelfError::ConnectionClosed),
+        Ok(false),
+    ]);
+    assert!(state.ask_for_restart(Some(&service)).await);
+    assert!(state.ask_for_restart(Some(&service)).await);
+    assert!(!state.ask_for_restart(Some(&service)).await);
+    assert!(!state.ask_for_restart(Some(&service)).await);
+    assert_eq!(service.asked(), 3);
+
+    let mut state = after_installing(desk(), &[]).await;
+    let refused = subc_protocol::ErrorBody {
+        code: "restart_self_refused".into(),
+        message: "no".into(),
+        detail: None,
+    };
+    let service = Service::new(vec![Err(RestartSelfError::Refused(Box::new(refused)))]);
+    assert!(!state.ask_for_restart(Some(&service)).await);
+    assert!(!state.ask_for_restart(Some(&service)).await);
+    assert_eq!(service.asked(), 1);
+
+    // A build whose settings the service doesn't manage has nobody to ask.
+    let mut state = after_installing(desk(), &[]).await;
+    assert!(!state.ask_for_restart(None).await);
+}
+
 #[tokio::test]
 async fn a_ready_ack_waiting_for_other_consumers_can_be_replayed_after_restart() {
     let closure = json!([]);
@@ -483,7 +574,7 @@ async fn startup_acknowledges_a_ready_install_without_a_marker_or_chat() {
     script.serve(pack);
     let module = Module::new(script.clone(), Settings::default(), None, None);
     let bus = TestBus::new();
-    let _activation = module.spawn_memory_pack_activation(bus.bus());
+    let _activation = module.spawn_memory_pack_activation(bus.bus(), None);
     script.wait_for_calls(2).await;
     assert!(script.0.member_reads.load(Ordering::SeqCst) > 0);
     script.finished();
@@ -495,7 +586,7 @@ async fn registry_install_and_status_marker_changes_each_reread_the_generation()
     let module = Module::new(script.clone(), Settings::default(), None, None);
     let bus = TestBus::new();
     let connection = bus.bus();
-    let _activation = module.spawn_memory_pack_activation(connection.clone());
+    let _activation = module.spawn_memory_pack_activation(connection.clone(), None);
     let _registry = module.spawn_entorhinal_follow(connection);
     script.wait_for_calls(1).await;
     for (i, key) in [
@@ -515,6 +606,39 @@ async fn registry_install_and_status_marker_changes_each_reread_the_generation()
     script.finished();
 }
 
+/// The background worker asks for the restart itself, and repeats a request
+/// that got no answer on its timer.
+#[tokio::test(start_paused = true)]
+async fn an_install_with_other_tasks_restarts_magic_context() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(ContextDb::create_for_tests(&dir.path().join("mc.db")).unwrap());
+    let pack = desk();
+    let closure = json!([pack_entry(&pack)]);
+    let script = Script::new([
+        ready(closure.clone()),
+        ack("active", closure.clone()),
+        active(closure),
+    ]);
+    script.serve(pack);
+    let service = Arc::new(Service::new(vec![Err(RestartSelfError::Timeout), Ok(true)]));
+    let bus = TestBus::new();
+    let _activation = spawn(
+        Arc::new(script.clone()),
+        Arc::new(Loader::default()),
+        Arc::new(Notify::new()),
+        bus.bus(),
+        Some(db),
+        Some(Arc::clone(&service) as _),
+        || {},
+    );
+    script.wait_for_calls(2).await;
+    tokio::time::sleep(RETRY - Duration::from_secs(1)).await;
+    assert_eq!(service.asked(), 1);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(service.asked(), 2);
+    script.finished();
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_unconfirmed_ack_is_retried_on_the_timer_without_a_marker() {
     let script = Script::new([
@@ -525,7 +649,7 @@ async fn an_unconfirmed_ack_is_retried_on_the_timer_without_a_marker() {
     ]);
     let module = Module::new(script.clone(), Settings::default(), None, None);
     let bus = TestBus::new();
-    let _activation = module.spawn_memory_pack_activation(bus.bus());
+    let _activation = module.spawn_memory_pack_activation(bus.bus(), None);
     script.wait_for_calls(2).await;
     tokio::time::advance(RETRY - Duration::from_secs(1)).await;
     assert_eq!(script.0.completed.load(Ordering::SeqCst), 2);

@@ -7,6 +7,9 @@ use std::time::Duration;
 
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
+use subc_client_rs::{
+    async_trait, ModuleHandle, RestartSelfError, RESTART_SELF_DECLARATION_CHANGED,
+};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
@@ -14,6 +17,7 @@ use super::consumer::{self, HoldError, Package, Trim, KIND};
 use super::{EntorhinalPacks, Loader, READ_DEADLINE};
 use crate::bus::Bus;
 use crate::client::{EntorhinalRefusal, RunnerClient};
+use crate::config::review;
 use crate::context_db::ContextDb;
 use crate::entorhinal_changes::{spawn_marker, MarkerTask, WatchState};
 
@@ -45,12 +49,28 @@ impl Drop for ActivationTask {
     }
 }
 
+/// The CortexKit service, which takes the settings schema only when ck-mc
+/// starts.
+#[async_trait]
+pub(crate) trait Restart: Send + Sync {
+    /// Ask for a planned restart. `false` means that the service is too old.
+    async fn restart(&self) -> Result<bool, RestartSelfError>;
+}
+
+#[async_trait]
+impl Restart for ModuleHandle {
+    async fn restart(&self) -> Result<bool, RestartSelfError> {
+        self.restart_self(RESTART_SELF_DECLARATION_CHANGED).await
+    }
+}
+
 pub(crate) fn spawn<C: RunnerClient>(
     client: Arc<C>,
     loader: Arc<Loader>,
     wake: Arc<Notify>,
     bus: Arc<Bus>,
     db: Option<Arc<ContextDb>>,
+    service: Option<Arc<dyn Restart>>,
     refresh_live_projects: impl Fn() + Send + Sync + 'static,
 ) -> ActivationTask {
     let install_watch = Arc::new(WatchState::for_marker_revision(
@@ -85,10 +105,11 @@ pub(crate) fn spawn<C: RunnerClient>(
         let mut state = State::default();
         let source = Arc::new(EntorhinalPacks::new(Arc::clone(&client)));
         loop {
-            if state
+            let mut retry = state
                 .poll(client.as_ref(), &loader, &source, db.as_deref())
-                .await
-            {
+                .await;
+            retry |= state.ask_for_restart(service.as_deref()).await;
+            if retry {
                 tokio::select! {
                     () = wake.notified() => {},
                     () = tokio::time::sleep(RETRY) => {},
@@ -212,6 +233,8 @@ impl Progress {
 #[derive(Default)]
 struct State {
     ready: BTreeMap<String, Progress>,
+    /// The install accepted last changed which nightly tasks have settings.
+    restart_due: bool,
 }
 
 impl State {
@@ -284,12 +307,40 @@ impl State {
             if outcome == AckOutcome::Accepted {
                 if let Some(db) = db {
                     record_task_kinds(db, &id, &consumer::task_kinds(&held));
+                    self.restart_due = review::names_other_tasks(&super::installed_task_kinds(db));
                 }
             }
             progress.done = outcome != AckOutcome::Retry;
             retry |= !matches!(outcome, AckOutcome::Done | AckOutcome::Accepted);
         }
         retry
+    }
+
+    /// Ask for the restart after which Settings shows the installed tasks.
+    /// Returns whether to ask again on the timer.
+    async fn ask_for_restart(&mut self, service: Option<&dyn Restart>) -> bool {
+        let Some(service) = service.filter(|_| self.restart_due) else {
+            return false;
+        };
+        match service.restart().await {
+            Ok(true) => {
+                tracing::info!("ck-mc: memory pack: the installed nightly tasks changed; restarting so that Settings shows them");
+            }
+            // An old service, or one that won't restart this process: it is
+            // about to end, or wasn't started by the service.
+            Ok(false) => {
+                tracing::info!("ck-mc: memory pack: the installed nightly tasks changed; Settings shows them from the next start on");
+            }
+            Err(RestartSelfError::Refused(refusal)) => {
+                tracing::info!(code = %refusal.code, "ck-mc: memory pack: the restart after a change of the nightly tasks was refused; Settings shows them from the next start on");
+            }
+            Err(error) => {
+                tracing::debug!(%error, "ck-mc: memory pack: the restart after a change of the nightly tasks was not confirmed; asking again");
+                return true;
+            }
+        }
+        self.restart_due = false;
+        false
     }
 }
 

@@ -474,7 +474,7 @@ async fn the_install_marker_applies_newly_available_pack_to_an_existing_chat() {
     assert_eq!(saved(&module, key).profile.state, "unavailable");
 
     let bus = crate::bus::tests::TestBus::new();
-    let activation = module.spawn_memory_pack_activation(bus.bus());
+    let activation = module.spawn_memory_pack_activation(bus.bus(), None);
     let processed = || {
         tokio::time::timeout(
             Duration::from_secs(10),

@@ -729,7 +729,7 @@ async fn serve(
     let db = mc_module::context_store_startup::open(&context_path).map_err(CliPathRefusal)?;
     // The settings schema names the nightly tasks of the installed memory
     // packs, as last recorded. The daemon takes the schema once per
-    // connection, so a pack change shows in Settings at the next start.
+    // connection, so a pack change needs a restart to show in Settings.
     #[cfg(feature = "managed-settings")]
     if !mc_module::config::install_task_kinds(mc_module::memory_profile::installed_task_kinds(&db))
     {
@@ -819,6 +819,8 @@ async fn serve(
     if let Some(loader) = module.config().loader() {
         loader.link_fit_project_settings(handle.clone());
     }
+    // Without managed settings the daemon has no schema of ck-mc to renew.
+    let restarts = cfg!(feature = "managed-settings").then(|| handle.clone());
     // ck-mc's child scopes are published through its serving connection.
     child_scopes.install(handle);
     // Registered, so the connection the vault reads go over can be bound.
@@ -838,7 +840,7 @@ async fn serve(
     module.spawn_dreamer(dreamer).await?;
     let routing_changes = module.spawn_routing_changes(Arc::clone(&bus));
     module.spawn_legacy_projects(replica_consumer);
-    let pack_activation = module.spawn_memory_pack_activation(Arc::clone(&bus));
+    let pack_activation = module.spawn_memory_pack_activation(Arc::clone(&bus), restarts);
     let registry_watch = module.spawn_entorhinal_follow(Arc::clone(&bus));
     // An install a move started before a crash is finished in every build:
     // its sessions are refused until it is.

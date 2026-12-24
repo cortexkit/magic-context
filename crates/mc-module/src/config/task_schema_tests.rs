@@ -294,6 +294,17 @@ fn sorted<T: Ord>(mut items: Vec<T>) -> Vec<T> {
     items
 }
 
+/// Without a recorded install (as in tests) the declared schema names the
+/// bundled packs' kinds. A kind without settings of its own changes nothing.
+#[test]
+fn only_kinds_with_settings_change_the_declared_tasks() {
+    let with = |more: &[&str]| kinds(&[SWE_1_3.as_slice(), more].concat());
+    assert!(!super::review::names_other_tasks(&with(&[])));
+    assert!(!super::review::names_other_tasks(&with(&["unheard-of"])));
+    assert!(super::review::names_other_tasks(&with(&["verify"])));
+    assert!(super::review::names_other_tasks(&kinds(&SWE_1_3[1..])));
+}
+
 #[test]
 fn the_startup_conversion_removes_the_tasks_no_installed_pack_runs() {
     // Without a recorded install (as in tests) the declared schema names the

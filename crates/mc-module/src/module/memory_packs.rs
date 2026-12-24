@@ -47,9 +47,12 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
 
     /// Apply ready catalog installs on startup and on Entorhinal marker
     /// changes. Keep the handle until shutdown; chat setup never waits for it.
+    /// `service` is asked for a restart when an install changes which nightly
+    /// tasks have settings.
     pub fn spawn_memory_pack_activation(
         &self,
         bus: Arc<crate::bus::Bus>,
+        service: Option<subc_client_rs::ModuleHandle>,
     ) -> crate::memory_profile::ActivationTask {
         let module = self.clone();
         crate::memory_profile::activation::spawn(
@@ -58,6 +61,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             Arc::clone(&self.inner.pack_activation_wake),
             bus,
             self.inner.db.clone(),
+            service.map(|handle| Arc::new(handle) as _),
             move || project_packs::wake(&module),
         )
     }

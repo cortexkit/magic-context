@@ -58,8 +58,20 @@ pub(crate) fn built_as_is(env: Value, mut files: BTreeMap<String, Vec<u8>>) -> B
 /// The `@acme/memory-legal` fixture: another publisher's pack with one
 /// category and no nightly task, extending `@cortexkit/memory-base`.
 pub(crate) fn legal_parts() -> (Value, BTreeMap<String, Vec<u8>>) {
-    let root =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/memory_profile/acme-memory-legal");
+    parts("acme-memory-legal")
+}
+
+/// The `@test/memory-desk` fixture: a pack for a project without code, whose
+/// nightly tasks include one the bundled packs don't have (`verify`).
+pub(crate) fn desk() -> Built {
+    let (env, files) = parts("test-memory-desk");
+    build(env, files)
+}
+
+fn parts(folder: &str) -> (Value, BTreeMap<String, Vec<u8>>) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("testdata/memory_profile")
+        .join(folder);
     let env: Value = serde_json::from_slice(&std::fs::read(root.join("ck.json")).unwrap()).unwrap();
     let files = list(&env, "files")
         .iter()
