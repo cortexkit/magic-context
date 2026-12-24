@@ -256,6 +256,34 @@ async fn a_worktree_whose_main_checkout_has_another_key_is_offered_itself() {
 }
 
 #[tokio::test]
+async fn a_checkout_with_its_git_folder_elsewhere_is_offered_from_its_top() {
+    let (mut fixture, store) = Fixture::with_store();
+    let repo = fixture.repository("maple");
+    git(
+        &fixture.root,
+        &[
+            "clone",
+            "-q",
+            "--separate-git-dir",
+            "maple-git",
+            "maple",
+            "maple-copy",
+        ],
+    );
+    let copy = fixture.root.join("maple-copy");
+    let inside = copy.join("inside");
+    std::fs::create_dir(&inside).unwrap();
+    let key = git_key(&repo);
+    memories(&store, &key, 1);
+    bind(&store, "pi", "chat", &key);
+    fixture.pi(vec![chat("chat", &text(&inside), 5)]);
+
+    // Like a submodule, it has a `.git` file, but it isn't a worktree of
+    // another checkout.
+    assert_eq!(folders(&fixture.find().await), [text(&copy)]);
+}
+
+#[tokio::test]
 async fn a_worktree_of_a_bare_repository_is_offered_itself() {
     let (mut fixture, store) = Fixture::with_store();
     let repo = fixture.repository("maple");
