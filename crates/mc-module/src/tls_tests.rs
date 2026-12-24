@@ -38,6 +38,87 @@ async fn http_client_prefers_hybrid_tls_with_x25519_fallback() {
     assert!(groups.contains(&X25519));
 }
 
+/// A certificate authority and a certificate for 127.0.0.1 that it signed.
+fn authority() -> (String, rustls::ServerConfig) {
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+
+    super::ensure_provider();
+    let mut params = CertificateParams::new(vec![]).unwrap();
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let key = KeyPair::generate().unwrap();
+    let root = params.self_signed(&key).unwrap().pem();
+    let issuer = Issuer::new(params, key);
+    let key = KeyPair::generate().unwrap();
+    let certificate = CertificateParams::new(vec!["127.0.0.1".into()])
+        .unwrap()
+        .signed_by(&key, &issuer)
+        .unwrap();
+    let config = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![certificate.der().clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+        )
+        .unwrap();
+    (root, config)
+}
+
+/// The computer's list is read once per process and `SSL_CERT_FILE` stands for
+/// it, so each case asks from a process of its own.
+#[tokio::test]
+async fn an_issuer_only_the_computer_knows_is_accepted_and_an_unknown_one_is_not() {
+    use std::io::{Read, Write};
+
+    const ENDPOINT: &str = "MC_TEST_TLS_ENDPOINT";
+    if let Ok(endpoint) = std::env::var(ENDPOINT) {
+        let client = crate::embedding::client_for(&endpoint).unwrap();
+        let answer = client.get(&endpoint).send().await;
+        println!("answered: {}", answer.is_ok());
+        return;
+    }
+
+    let (known, config) = authority();
+    let (unknown, _) = authority();
+    let config = std::sync::Arc::new(config);
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let endpoint = format!("https://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for socket in listener.incoming() {
+            let connection = rustls::ServerConnection::new(config.clone()).unwrap();
+            let mut stream = rustls::StreamOwned::new(connection, socket.unwrap());
+            if stream.read(&mut [0; 4096]).is_ok_and(|length| length > 0) {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                );
+                let _ = stream.flush();
+            }
+        }
+    });
+
+    let folder = tempfile::tempdir().unwrap();
+    for (list, answered) in [(known, true), (unknown, false)] {
+        let file = folder.path().join("list.pem");
+        std::fs::write(&file, list).unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tls::tests::an_issuer_only_the_computer_knows_is_accepted_and_an_unknown_one_is_not",
+                "--nocapture",
+            ])
+            .env(ENDPOINT, &endpoint)
+            .env("SSL_CERT_FILE", &file)
+            .env_remove("SSL_CERT_DIR")
+            .output()
+            .unwrap();
+        let output = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            output.contains(&format!("answered: {answered}")),
+            "{output}{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+    }
+}
+
 #[tokio::test]
 async fn nats_client_builds_tls_with_both_providers_linked() {
     use cortexkit_bus_nats::{ConnectConfig, NatsConnection};
