@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import * as nodeCrypto from "node:crypto";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
@@ -510,7 +510,7 @@ function exactTokenizerIdentity(): string | undefined {
     if (!tokenizerImplementationPath || !tokenizerEncodingPath) return;
     try {
         // Change the epoch if the local encoder's token semantics ever change.
-        const digest = createHash("sha256").update("magic-context-exact-claude-v1\0");
+        const digest = nodeCrypto.createHash("sha256").update("magic-context-exact-claude-v1\0");
         const pending = [tokenizerImplementationPath, tokenizerEncodingPath];
         const root = `${dirname(realpathSync(tokenizerImplementationPath))}${sep}`;
         const visited = new Set<string>();
@@ -566,17 +566,38 @@ export function estimateTokens(text: string, scope?: "session"): number {
 }
 
 const LITERAL_MEMO_KEY_UNITS = 64;
-const memoKeyHash = typeof Bun === "undefined" ? undefined : Bun.hash;
-const memoKeyIsWellFormed = (String.prototype as { isWellFormed?: () => boolean }).isWellFormed;
+const isWellFormed = (String.prototype as { isWellFormed?: () => boolean }).isWellFormed;
 
-function compactTokenCountKey(text: string): string {
+/** The ways to hash that this runtime has, the quickest first. */
+const memoKeyHashers = {
+    bun: typeof Bun === "undefined" ? undefined : Bun.hash,
+    // One call costs Node about a third of creating a Hash object per text.
+    once: (
+        nodeCrypto as {
+            hash?: (algorithm: string, text: string, encoding: "base64url") => string;
+        }
+    ).hash,
+};
+
+/**
+ * A short key for `text`, so that the shared memo's size doesn't depend on how
+ * long the texts are. Two texts with one key would share a count; with 128 bits
+ * or more that doesn't happen by accident.
+ */
+export function compactTokenCountKey(text: string, hashers = memoKeyHashers): string {
     // Reserve one NUL for hash keys and two for escaped literal keys.
     if (text.length <= LITERAL_MEMO_KEY_UNITS) return text.startsWith("\0") ? `\0${text}` : text;
-    if (memoKeyHash && memoKeyIsWellFormed?.call(text)) {
-        return `\0${text.length}:${memoKeyHash.xxHash3(text).toString(36)}:${memoKeyHash.wyhash(text).toString(36)}`;
+    const prefix = `\0${text.length}:`;
+    if (isWellFormed?.call(text)) {
+        const { bun, once } = hashers;
+        if (bun) {
+            return `${prefix}${bun.xxHash3(text).toString(36)}:${bun.wyhash(text).toString(36)}`;
+        }
+        if (once) return `${prefix}${once("sha256", text, "base64url")}`;
     }
-    // UTF-8 can replace different lone surrogates with the same character.
-    return `\0${text.length}:${createHash("sha256").update(text, "utf16le").digest("base64url")}`;
+    // Hashing as UTF-8 would turn different lone surrogates into the same
+    // character, and with them the keys of different texts.
+    return `${prefix}${nodeCrypto.createHash("sha256").update(text, "utf16le").digest("base64url")}`;
 }
 
 /** Bounded counts by content; fallback invalidates counts from the previous tokenizer. */

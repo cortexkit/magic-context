@@ -1,5 +1,7 @@
 import { expect, spyOn, test } from "bun:test";
+import * as nodeCrypto from "node:crypto";
 import {
+    compactTokenCountKey,
     createTokenCountMemo,
     estimateMemoizedSessionTokens,
     estimateTokens,
@@ -50,4 +52,57 @@ test("the session memo agrees with exact text keys over randomized wire text", (
     expect(expected).toEqual(texts.map((text) => estimateTokens(text)));
     for (let round = 0; round < 2; round++)
         expect(texts.map(estimateMemoizedSessionTokens)).toEqual(expected);
+});
+
+test("every way of hashing keeps different texts apart and finds equal ones", () => {
+    const once = (algorithm: string, text: string, encoding: "base64url") =>
+        nodeCrypto.createHash(algorithm).update(text).digest(encoding);
+    const body = "a sentence that is longer than a literal key ".repeat(3);
+    const texts = [
+        "",
+        "short",
+        "\0short",
+        body,
+        `${body}é`,
+        `${body}工具 🙂`,
+        `${body}\ud800`,
+        `${body}\ud801`,
+        `${body}\ufffd`,
+        `\0${body}`,
+    ];
+    for (const hashers of [
+        { bun: Bun.hash, once },
+        { bun: undefined, once },
+        { bun: undefined, once: undefined },
+    ]) {
+        const keys = texts.map((text) => compactTokenCountKey(text, hashers));
+        expect(new Set(keys).size).toBe(texts.length);
+        for (const key of keys) expect(key.length).toBeLessThanOrEqual(65);
+        // The same characters in another string object.
+        const copies = texts.map((text) => [...text].join(""));
+        expect(copies.map((text) => compactTokenCountKey(text, hashers))).toEqual(keys);
+        // A short text can't pass for the key of a long one.
+        const long = compactTokenCountKey(body, hashers);
+        expect(compactTokenCountKey(long, hashers)).not.toBe(long);
+    }
+});
+
+test("the memo lets its oldest counts go at either limit", () => {
+    const count = spyOn(tokenCount, "countTokensExactly").mockReturnValue(3);
+    try {
+        const calls = (memo: (text: string) => number, texts: string[]) => {
+            count.mockClear();
+            for (const text of texts) memo(text);
+            return count.mock.calls.length;
+        };
+        const few = createTokenCountMemo(2, 1024 * 1024, "session", true);
+        expect(calls(few, ["a", "b", "b", "a"])).toBe(2);
+        expect(calls(few, ["c", "b", "c", "a"])).toBe(2);
+        // An entry of a one-letter text costs 98 bytes, so two fit.
+        const small = createTokenCountMemo(100, 200, "session", true);
+        expect(calls(small, ["a", "b", "b", "a"])).toBe(2);
+        expect(calls(small, ["c", "b", "c", "a"])).toBe(2);
+    } finally {
+        count.mockRestore();
+    }
 });
