@@ -1,24 +1,10 @@
 {
   "entries": [
     {
-      "digest": "cc3dfa9bb88aa64dfbc923ed3e140ba8964a9f294a23b0c90f17f6a1b3d7b329",
+      "digest": "cf2593ab28c8c6678892438c6f82f3a88c5978ec718a5ad0489a6ee07bd8d938",
       "mid": "msg_1e107506e7f322db351ec027e70700819ad5bb5eb114c22ef4b81c4ea5a282a0",
       "ordinal": 6,
       "parts": [
-        {
-          "digest": "29429f46c62834a72bce71e0e1de1aa27e5e804b42da82d2f231ebe43c555b62",
-          "id": "0",
-          "kind": "reasoning",
-          "text": "AGENTS-THOUGHT",
-          "text_bytes": 14
-        },
-        {
-          "digest": "445805f631c556e81b6d201f611042f036a922cb17202221ab8170273f6d79dc",
-          "id": "1",
-          "kind": "reasoning",
-          "text": "GOOGLES-THOUGHT",
-          "text_bytes": 15
-        },
         {
           "digest": "420a4c20acd7597645a1482fbcd852943740b994b319adec69e316da0ee977dd",
           "id": "2",

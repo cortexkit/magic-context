@@ -88,24 +88,24 @@ fn a_sealed_copy_reads_the_same_in_summaries_and_search() {
     }
 }
 
-/// Some harnesses keep a reply's thinking beside the reply. While the reply
-/// is in use its entry shows no trace of it; sealed, the thinking is a
-/// reasoning part of the entry, which moves the ids of the parts after it and
-/// changes the entry's digest. Nothing else may change, and the words of the
-/// thinking may not reach a summary or the search.
+/// Some harnesses keep a reply's thinking beside the reply, never in the
+/// message a model gets, and its entry shows no trace of it. Sealed, the
+/// thinking is a block of the stored message that the entry still leaves out,
+/// which moves the ids of the parts after it and so the entry's digest.
+/// Nothing else may change.
 #[test]
-fn thinking_that_joins_a_sealed_reply_changes_only_ids_and_the_entry_digest() {
+fn thinking_beside_a_sealed_reply_changes_only_ids_and_the_entry_digest() {
     let entry = |stem: &str, form: &str| -> (Entry, Option<String>) {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("testdata/thalamus/sealed-reasoning-entries-v1")
+            .join("testdata/thalamus/sealed-reasoning-entries-v2")
             .join(format!("{stem}.{form}.reply.json"));
         let mut page = decode_session_entries("sample", &std::fs::read(path).unwrap()).unwrap();
         assert_eq!(page.entries.len(), 1);
         (page.entries.remove(0), page.token_family)
     };
-    let thinking = |entry: &Entry| -> Vec<Part> {
+    let thinking = |entry: &Entry| {
         let reasoning = |part: &&Part| matches!(part.body, PartBody::Reasoning { .. });
-        entry.parts.iter().filter(reasoning).cloned().collect()
+        entry.parts.iter().filter(reasoning).count()
     };
     let counter = crate::count::Counter::for_model(None);
     for stem in ["antigravity", "switched"] {
@@ -120,11 +120,12 @@ fn thinking_that_joins_a_sealed_reply_changes_only_ids_and_the_entry_digest() {
                     entry_digest(sealed.role.clone(), sealed.notice.as_ref(), &sealed.parts)
                 );
             }
-            let hidden = thinking(&sealed);
-            assert!(hidden.len() > thinking(&held).len());
-            assert!(hidden
-                .iter()
-                .all(|part| part.seal.is_none() && part.tag.is_none()));
+            let ids = |entry: &Entry| -> Vec<String> {
+                entry.parts.iter().map(|part| part.id.clone()).collect()
+            };
+            assert_ne!(ids(&held), ids(&sealed), "{stem} {form}");
+            assert_eq!(held.parts.len(), sealed.parts.len(), "{stem} {form}");
+            assert_eq!(thinking(&held), thinking(&sealed), "{stem} {form}");
 
             // What this module names a part by, its number and digest, stays.
             let numbered = |entry: &Entry| -> Vec<_> {

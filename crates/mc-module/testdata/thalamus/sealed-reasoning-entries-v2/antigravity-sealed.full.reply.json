@@ -1,16 +1,10 @@
 {
   "entries": [
     {
-      "digest": "5db82d962df09dd203d9ca8760078728edda6553ca3ff16dc44e0b9e19963af9",
+      "digest": "f3db228b04a609af8b903743775489df4d92241a3355bc6f4d16c95d49c86ea8",
       "mid": "step-1",
       "ordinal": 2,
       "parts": [
-        {
-          "digest": "1c22ad5ff8869478278341e82152d066f9551f6cfeeef378056c27c6f830ea05",
-          "id": "0",
-          "kind": "reasoning",
-          "text_bytes": 21
-        },
         {
           "digest": "9b53cbbaf392d096ec715c5e6d14bafc3f532d47f303286bfe5817d8111f3095",
           "id": "1",
