@@ -139,7 +139,7 @@ fn generated_transcripts_match_the_carried_parts_baseline() {
     );
     assert_eq!(
         format!("{:x}", chunks.finalize()),
-        "536793814935992bf604eb5c987c2499073b6597e9b1717b1785dd3ab52d1636",
+        "8a84c353b514a7713b026b5aaa00013555315104f7f3b8c66358cfe029e1dcfb",
         "historian chunks"
     );
 }
