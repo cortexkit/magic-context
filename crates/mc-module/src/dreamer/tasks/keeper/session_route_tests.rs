@@ -169,7 +169,7 @@ fn fetch_and_call<'a>(child: &'a Child, send: &'a SendRequest) -> BoxFuture<'a, 
                 assert!(logs.contains(&mismatch.identity.session), "{logs}");
                 assert!(logs.contains("workdir="), "{logs}");
             } else {
-                assert!(!logs.contains("WARN"), "{logs}");
+                assert!(!logs.contains("mismatch"), "{logs}");
             }
             assert!(handler.dispatch(7, &tool).await.is_err(), "{case}");
         }

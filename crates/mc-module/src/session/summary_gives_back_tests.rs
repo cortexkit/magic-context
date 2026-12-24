@@ -241,6 +241,10 @@ fn a_range_gives_back_only_what_the_view_still_serves() {
         let whole: u64 = (from..until).map(|n| costs[&(mid(n), "p".into())]).sum();
         assert_eq!(session.served_tokens_in(from, until, u64::MAX), whole);
     }
+
+    // What the view already cut is in no request.
+    show(&mut session, vec![EditOp::Cut { through: mid(2) }]);
+    assert_eq!(weighed(&session), 20_200);
 }
 
 /// Reasoning the runner strips at its signed floor is in no request, so a
@@ -273,6 +277,11 @@ fn reasoning_stripped_at_the_signed_floor_is_not_given_back() {
     assert_eq!(session.served_tokens_in(1, 3, u64::MAX), 2_000);
     session.signed_floor = Some("m1".into());
     assert_eq!(session.served_tokens_in(1, 3, u64::MAX), 1_000);
+
+    // The sizes of the whole request leave it out as well.
+    let (costs, _) = session.served_costs_with(&[], session.count_served_text());
+    let cost = |mid: &str| costs[&(mid.to_owned(), "p".into())];
+    assert_eq!((cost("m1"), cost("m2")), (0, 1_000));
 }
 
 /// The stretch check asks the plan without starting anything. Were its
@@ -467,6 +476,52 @@ fn the_floor_is_not_marked_for_a_range_that_gives_back_too_little() {
         assert_eq!(session.floor_pending_for, mark);
         assert!(session.floor_lifted_for.is_none());
     }
+}
+
+/// Queued work waits for the lift while the marked range is worth a run, also
+/// when an earlier pass found the range too small.
+#[test]
+fn a_mark_found_too_small_before_holds_work_again_once_it_is_worth_a_run() {
+    let long_turn = |waiting: u64| {
+        let mut entries = vec![prompt(1)];
+        entries.extend((2..=waiting + 1).map(|n| call(n, STEP, 0)));
+        chat(with_tail(entries))
+    };
+    let mark = Some((1, "m1".to_owned()));
+
+    // The run that took the mark gave up, and the lift is still to come.
+    let (mut session, _, settings) = long_turn(4);
+    session.floor_pending_for = mark.clone();
+    session.floor_lift_short = true;
+    assert!(!session.floor_lift_ready(&settings));
+    starts(&mut session, &settings);
+    session.summarizing = false;
+    session.floor_pending_for = mark.clone();
+    assert!(session.floor_lift_ready(&settings));
+
+    // The pass of a late statement takes no mark, but it can set one for a
+    // newer prompt than the mark that was found too small.
+    let (mut session, _, settings) = long_turn(4);
+    session.floor_pending_for = Some((1, "gone".into()));
+    session.floor_lift_short = true;
+    session.statement_late = true;
+    assert!(session.summary_due(&settings).is_none());
+    assert_eq!(session.floor_pending_for, mark);
+    assert!(session.floor_lift_ready(&settings));
+}
+
+/// What a pass read of a long chat serves the next one, so a pass costs what
+/// changed and not the chat.
+#[test]
+fn a_pass_keeps_what_it_read_for_the_next_one() {
+    let (mut session, _, settings) = chat(with_tail(steps(3)));
+    let empty = format!("{:?}", crate::summary::due::Window::default());
+    assert_eq!(format!("{:?}", session.due_window), empty);
+    assert!(session.summary_due(&settings).is_none());
+    let read = format!("{:?}", session.due_window);
+    assert_ne!(read, empty);
+    session.stretch_write_admitted(&settings);
+    assert_eq!(format!("{:?}", session.due_window), read);
 }
 
 /// A published summary gives its room back only when the view is rebuilt, so

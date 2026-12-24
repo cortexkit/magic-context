@@ -149,6 +149,32 @@ async fn queued_send_permanent_refusal_follows_a_run_that_started_before_the_wit
     assert_eq!(*runner.polled_ids.lock().unwrap(), ["r1"]);
 }
 
+/// The withdrawal can find that the runner gave the send up because the
+/// provider's list was withdrawn. That says when to ask again, so it stays a
+/// wait and isn't counted as the refusal's failure.
+#[tokio::test(start_paused = true)]
+async fn queued_send_permanent_refusal_keeps_the_wait_for_a_withdrawn_catalog() {
+    let vectors = catalog_withdrawn_tests::vectors();
+    let vector = &vectors["runs"][4];
+    let mut runner = refusal_then_status(Some(Ok(serde_json::from_value(
+        vector["send_status"].clone(),
+    )
+    .unwrap())));
+    *runner.results.get_mut().unwrap() =
+        [serde_json::from_value(vector["result"].clone()).unwrap()].into();
+    runner.already_started = true;
+    runner
+        .status_answers
+        .get_mut()
+        .unwrap()
+        .push_back(SendReply::new(send_states::PENDING).with_submission_id("queued-1"));
+    match wait_for_refused_retry(&runner).await {
+        Err(SummaryError::NeverRan(wait)) => assert_eq!(wait.code, "catalog_withdrawn"),
+        Err(error) => panic!("expected a wait, got {error:?}"),
+        Ok(_) => panic!("the refused send unexpectedly finished"),
+    }
+}
+
 /// The first send's answer was lost, so the runner may hold it. A permanent
 /// refusal of its replay ends the wait at once, with one warning.
 #[tokio::test(start_paused = true)]
@@ -176,7 +202,7 @@ async fn lost_send_answer_then_a_permanent_refusal_ends_without_another_replay()
             );
         } else {
             assert!(
-                matches!(&result, Err(SummaryError::Uncertain(reason)) if reason.contains("invalid_params")),
+                matches!(&result, Err(SummaryError::Uncertain(reason)) if reason.contains("invalid_params") && !reason.contains("withdrawal")),
                 "{:?}",
                 result.err()
             );
