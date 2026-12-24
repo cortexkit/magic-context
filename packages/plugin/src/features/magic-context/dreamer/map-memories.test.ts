@@ -6,7 +6,10 @@ import { createHash } from "node:crypto";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import type { HiddenCompletionExecutor } from "../../../hooks/magic-context/compartment-runner-types";
+import {
+    type HiddenCompletionExecutor,
+    HiddenCompletionRefusal,
+} from "../../../hooks/magic-context/compartment-runner-types";
 import * as logger from "../../../shared/logger";
 import { Database } from "../../../shared/sqlite";
 import { closeQuietly } from "../../../shared/sqlite-helpers";
@@ -243,6 +246,49 @@ describe("mapMemories disposition", () => {
             expect(selectMapMemoryInputs(db, projectIdentity, dir).map(({ id }) => id)).toEqual([
                 memory.id,
             ]);
+        } finally {
+            closeQuietly(db);
+        }
+    });
+
+    test("a disposed plugin instance stops the run at the first batch", async () => {
+        const db = freshDb();
+        try {
+            const projectIdentity = "git:map-disposed-instance";
+            const dir = tempProject();
+            for (let index = 0; index < 12; index += 1) {
+                insertMemory(db, {
+                    projectPath: projectIdentity,
+                    category: "ARCHITECTURE",
+                    content: `Refused mapping fact ${index}.`,
+                });
+            }
+            const args = mapArgs(db, dir, projectIdentity);
+            const initialIds = selectMapMemoryInputs(db, projectIdentity, dir).map(({ id }) => id);
+            const { executor, calls } = timedMapExecutor(
+                args,
+                () => {},
+                () => 0,
+            );
+            args.hiddenCompletionExecutor = {
+                ...executor,
+                attempt: async (...input) => {
+                    await executor.attempt(...input);
+                    throw new HiddenCompletionRefusal(
+                        "hidden_instance_disposed",
+                        "the plugin instance that started this run was disposed",
+                        true,
+                    );
+                },
+            };
+
+            const outcome = await mapMemories(args).catch((error: unknown) => String(error));
+
+            expect(calls).toHaveLength(1);
+            expect(outcome).toContain("hidden_instance_disposed");
+            expect(selectMapMemoryInputs(db, projectIdentity, dir).map(({ id }) => id)).toEqual(
+                initialIds,
+            );
         } finally {
             closeQuietly(db);
         }
