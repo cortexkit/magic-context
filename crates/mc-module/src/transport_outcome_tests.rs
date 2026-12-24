@@ -223,7 +223,7 @@ async fn check_route_open_outcomes(phase: &std::cell::Cell<&str>) {
             },
         );
         tokio::pin!(call);
-        let result = loop {
+        let result = 'exchange: loop {
             // Freeze time before polling the call again: it may enqueue an
             // open whose reply depends on the OS delivering socket bytes.
             let hold_clock = hold_outcome_clock();
@@ -286,9 +286,22 @@ async fn check_route_open_outcomes(phase: &std::cell::Cell<&str>) {
                 // Tokio reach the registered retry tick, which can be later
                 // than the nominal deadline because timers round up. The next
                 // loop freezes time again before polling the call.
+                let refused_at = tokio::time::Instant::now();
                 drop(hold_clock);
                 phase.set("wake client from route-open retry backoff");
-                response_wake.0.notified().await;
+                loop {
+                    response_wake.0.notified().await;
+                    if tokio::time::Instant::now() > refused_at {
+                        break;
+                    }
+                    // A wake that isn't the timer's: poll, so that the call
+                    // asks for the timer's wake again.
+                    if let std::task::Poll::Ready(result) =
+                        poll_outcome_call(call.as_mut(), &response_wake)
+                    {
+                        break 'exchange result;
+                    }
+                }
             }
         };
         let error = result.unwrap_err();
