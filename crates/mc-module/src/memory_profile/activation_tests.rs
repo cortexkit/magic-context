@@ -379,9 +379,12 @@ async fn a_blocked_or_unrequired_generation_is_acknowledged_at_most_once_and_log
         assert!(!poll(&script, &mut state, &loader).await);
         script.finished();
         let log = logs.text();
-        assert_eq!(log.matches(code).count(), 1, "{log}");
-        assert!(log.contains(ID) && log.contains("INFO"), "{log}");
-        if code == "activation_blocked" {
+        if code == "caller_forbidden" {
+            // An installation that has nothing to do with memory packs.
+            assert!(!log.contains("INFO") && !log.contains("WARN"), "{log}");
+        } else {
+            assert_eq!(log.matches(code).count(), 1, "{log}");
+            assert!(log.contains(ID) && log.contains("INFO"), "{log}");
             for detail in ["@acme/memory-legal", "1.0.0", "publisher security notice"] {
                 assert!(log.contains(detail), "{log}");
             }
@@ -565,7 +568,7 @@ async fn recorded_status_reads_decode_and_do_not_ack_non_memory_closures() {
         json!({"target": "install", "generation": blocked}),
     )
     .await;
-    assert!(ack_outcome(&script, blocked, reply).await == AckOutcome::Done);
+    assert!(ack_outcome(&script, blocked, false, reply).await == AckOutcome::Done);
     script.finished();
 }
 

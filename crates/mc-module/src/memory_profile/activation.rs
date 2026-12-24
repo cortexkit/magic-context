@@ -280,7 +280,7 @@ impl State {
             let reply =
                 call::<Acknowledged>(client, ACK, json!({"target": "install", "generation": id}))
                     .await;
-            let outcome = ack_outcome(client, &id, reply).await;
+            let outcome = ack_outcome(client, &id, empty, reply).await;
             if outcome == AckOutcome::Accepted {
                 if let Some(db) = db {
                     record_task_kinds(db, &id, &consumer::task_kinds(&held));
@@ -315,6 +315,7 @@ fn record_task_kinds(db: &ContextDb, generation: &str, kinds: &BTreeSet<String>)
 async fn ack_outcome(
     client: &impl RunnerClient,
     generation: &str,
+    empty: bool,
     reply: Result<Acknowledged, CallError>,
 ) -> AckOutcome {
     match reply {
@@ -355,6 +356,11 @@ async fn ack_outcome(
             };
             tracing::info!(%generation, %outcome, code = %refusal.code, "ck-mc: memory pack: install acknowledgement was stale");
             next
+        }
+        // Asked only in case the installation removes a memory pack; it doesn't.
+        Err(CallError::Refused(refusal)) if empty && refusal.code == "caller_forbidden" => {
+            tracing::debug!(%generation, "ck-mc: memory pack: the installation neither brings nor removes one");
+            AckOutcome::Done
         }
         Err(CallError::Refused(refusal)) => {
             let detail = refusal.detail.as_ref();
