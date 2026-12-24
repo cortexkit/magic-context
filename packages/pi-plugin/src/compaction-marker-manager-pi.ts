@@ -12,6 +12,7 @@ import {
 	isPiOrdinalAlignmentUnanchored,
 	resolvePiOrdinalAlignment,
 } from "./pi-ordinal-alignment";
+import { computePiPressure, extractAssistantUsage } from "./pi-pressure";
 import { SYNTH_USER_ID_PREFIX } from "./read-session-pi";
 
 export type PiMarkerUpdateOutcome =
@@ -40,6 +41,14 @@ export interface ApplyDeferredPiCompactionMarkerDeps {
 		details?: unknown,
 		fromHook?: boolean,
 	) => string | undefined;
+	/** Host usage the pass already read, reused to avoid a second projection build. */
+	passContextUsage?: { tokens: number | null } | null;
+	/** Branch leaf when `passContextUsage` was read; a moved leaf makes that reading stale. */
+	contextUsageLeafId?: string | null;
+	/** Host usage probe, called only when no current pass reading was supplied. */
+	getContextUsage?: () => { tokens?: number | null } | null | undefined;
+	/** Upper bound for one request's input tokens. */
+	providerInputLimit?: number;
 }
 
 export type PiCompactionMarkerDrainGate =
@@ -358,10 +367,11 @@ export function applyDeferredPiCompactionMarker(
 			}
 		}
 
+		const tokensBefore = resolvePiCompactionTokensBefore(deps, branchEntries);
 		const compactionId = deps.appendCompaction(
 			pending.summary,
 			firstKeptEntryId,
-			pending.tokensBefore,
+			tokensBefore,
 			{
 				source: "magic-context",
 				lastCompactedOrdinal: pending.ordinal,
@@ -383,7 +393,7 @@ export function applyDeferredPiCompactionMarker(
 		}
 		sessionLog(
 			sessionId,
-			`Pi compaction-marker drain: persisted compactionId=${compactionId} firstKept=${firstKeptEntryId} endMessageId=${pending.endMessageId} ordinal=${pending.ordinal} tokensBefore=${pending.tokensBefore}`,
+			`Pi compaction-marker drain: persisted compactionId=${compactionId} firstKept=${firstKeptEntryId} endMessageId=${pending.endMessageId} ordinal=${pending.ordinal} tokensBefore=${tokensBefore}`,
 		);
 		return { kind: "applied", firstKeptEntryId, compactionId };
 	} catch (err) {
@@ -462,6 +472,75 @@ function getEntryId(entry: unknown): string | null {
 	if (entry === null || typeof entry !== "object") return null;
 	const id = (entry as { id?: unknown }).id;
 	return typeof id === "string" ? id : null;
+}
+
+function isPositiveTokenCount(value: unknown): value is number {
+	return typeof value === "number" && Number.isFinite(value) && value > 0;
+}
+
+/**
+ * Branch size when this entry is written, never the staged chunk size: turns can
+ * pass between staging and drain. Unknown size is 0 rather than a wrong count.
+ */
+function resolvePiCompactionTokensBefore(
+	deps: ApplyDeferredPiCompactionMarkerDeps,
+	branchEntries: readonly unknown[],
+): number {
+	const drainLeafId = getEntryId(branchEntries.at(-1));
+	const passReadingCurrent =
+		deps.passContextUsage !== undefined &&
+		(deps.contextUsageLeafId == null ||
+			drainLeafId == null ||
+			deps.contextUsageLeafId === drainLeafId);
+	let hostTokens: number | null | undefined;
+	if (passReadingCurrent) {
+		hostTokens = deps.passContextUsage?.tokens;
+	} else if (deps.getContextUsage) {
+		try {
+			hostTokens = deps.getContextUsage()?.tokens;
+		} catch {
+			hostTokens = undefined;
+		}
+	}
+	if (isPositiveTokenCount(hostTokens)) return hostTokens;
+	// Scan only the tail after the last compaction, not session_meta's last
+	// count, which can predate a compaction or come from another branch.
+	return (
+		lastPostCompactionRequestTokens(branchEntries, deps.providerInputLimit) ?? 0
+	);
+}
+
+/**
+ * Input tokens of the newest post-compaction assistant reply on this branch
+ * (same rule as message_end's lastInputTokens); stops at the last compaction.
+ */
+function lastPostCompactionRequestTokens(
+	branchEntries: readonly unknown[],
+	providerInputLimit?: number,
+): number | undefined {
+	for (let index = branchEntries.length - 1; index >= 0; index -= 1) {
+		const entry = branchEntries[index] as
+			| { type?: unknown; message?: unknown }
+			| null
+			| undefined;
+		if (!entry || typeof entry !== "object") continue;
+		if (entry.type === "compaction") return undefined;
+		if (entry.type !== "message") continue;
+		const message = entry.message as
+			| { role?: unknown; stopReason?: unknown }
+			| null
+			| undefined;
+		if (message?.role !== "assistant") continue;
+		if (message.stopReason === "aborted" || message.stopReason === "error")
+			continue;
+		const inputTokens = computePiPressure(
+			extractAssistantUsage(message),
+			0,
+			providerInputLimit,
+		)?.inputTokens;
+		if (isPositiveTokenCount(inputTokens)) return inputTokens;
+	}
+	return undefined;
 }
 
 function findEntryIndex(branchEntries: unknown[], entryId: string): number {

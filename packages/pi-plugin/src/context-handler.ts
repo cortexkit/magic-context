@@ -5160,8 +5160,11 @@ export function registerPiContextHandler(
 			let piUsage:
 				| ReturnType<NonNullable<ExtensionContext["getContextUsage"]>>
 				| undefined;
+			let piUsageLeafId: string | null = null;
 			try {
 				piUsage = ctx.getContextUsage?.();
+				const leafId = ctx.sessionManager.getLeafId?.();
+				piUsageLeafId = typeof leafId === "string" ? leafId : null;
 			} catch {
 				// Model metadata remains available if the host usage probe fails.
 			}
@@ -6893,6 +6896,12 @@ export function registerPiContextHandler(
 					assertCurrentPass,
 					budget,
 				),
+				passContextUsage: {
+					tokens: typeof piUsage?.tokens === "number" ? piUsage.tokens : null,
+				},
+				contextUsageLeafId: piUsageLeafId,
+				getContextUsage: () => ctx.getContextUsage?.(),
+				providerInputLimit,
 				setStage: (stage) => {
 					budget.stage = stage;
 				},
@@ -10507,6 +10516,10 @@ interface RunPipelineArgs {
 	temporalAwareness?: boolean;
 	appendCompaction?: ApplyDeferredPiCompactionMarkerDeps["appendCompaction"];
 	readBranchEntries?: ApplyDeferredPiCompactionMarkerDeps["readBranchEntries"];
+	passContextUsage?: ApplyDeferredPiCompactionMarkerDeps["passContextUsage"];
+	contextUsageLeafId?: ApplyDeferredPiCompactionMarkerDeps["contextUsageLeafId"];
+	getContextUsage?: ApplyDeferredPiCompactionMarkerDeps["getContextUsage"];
+	providerInputLimit?: number;
 	/** Pass-local cache, replaced after a HARD fold writes new cache metadata. */
 	injectionPassSnapshot?: PiM0M1PassSnapshot;
 }
@@ -14437,6 +14450,10 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 						db: args.db,
 						appendCompaction: args.appendCompaction,
 						readBranchEntries: args.readBranchEntries,
+						passContextUsage: args.passContextUsage,
+						contextUsageLeafId: args.contextUsageLeafId,
+						getContextUsage: args.getContextUsage,
+						providerInputLimit: args.providerInputLimit,
 					},
 					args.sessionId,
 					pending,
