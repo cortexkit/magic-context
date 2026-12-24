@@ -127,6 +127,26 @@ test("the second open folder finds nothing to remove and takes no write lock", (
     });
 });
 
+test("an undo keeps tags that only look like those of a removed message", () => {
+    const [removed] = REMOVED;
+    db.prepare(
+        `INSERT INTO tags (session_id, message_id, type, status, byte_size, tag_number, tool_owner_message_id)
+         VALUES (?1, 'msg_1:p0', 'message', 'active', 10, 1, NULL),
+                (?1, ?3 || '0:p0', 'message', 'active', 10, 2, NULL),
+                (?1, ?3, 'tool', 'active', 10, 3, NULL),
+                (?1, ?3 || ':p0', 'message', 'active', 10, 4, NULL),
+                (?2, ?3 || ':p0', 'message', 'active', 10, 1, NULL),
+                (?2, 'call', 'tool', 'active', 10, 2, ?3)`,
+    ).run(SESSION, "ses-fork", removed);
+
+    openFolder().commit();
+
+    // The tool call without an owner has the removed message's id as its call id. The
+    // other session has the same messages under the numbers this session gave to others.
+    expect(getTagsBySession(db, SESSION).map(({ tagNumber }) => tagNumber)).toEqual([1, 2, 3]);
+    expect(getTagsBySession(db, "ses-fork")).toHaveLength(2);
+});
+
 const id = REMOVED[1];
 const insertTag = (messageID: string, type: string, owner: string | null) =>
     db

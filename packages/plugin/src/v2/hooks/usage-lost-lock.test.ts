@@ -1,9 +1,14 @@
 import { expect, test } from "bun:test";
 import { SqliteAcquisitionBusyError } from "../../shared/sqlite";
 import { oc2ContextFixture } from "./__tests__/oc2-context.fixture";
+import { HEAD_IDS } from "./payload";
 
-test("a lost lock while the usage is saved ends the turn with the storage notice", async () => {
-    const f = await oc2ContextFixture(143, { area: "usage-lost-lock" });
+/** One turn in which only the write that saves the last usage never gets the lock. */
+async function turnWithLostLock(enabled: boolean) {
+    const f = await oc2ContextFixture(143, {
+        area: "usage-lost-lock",
+        configOverrides: { compaction: { enabled } },
+    });
     try {
         const exec = f.db.exec.bind(f.db);
         let refused = 0;
@@ -19,12 +24,22 @@ test("a lost lock while the usage is saved ends the turn with the storage notice
             }
             return exec(sql);
         }) as typeof f.db.exec;
-        const turn = await f.attempt();
+        const { draft, error, logs } = await f.attempt();
         expect(refused).toBeGreaterThan(0);
-        const logs = turn.logs.join("\n");
-        expect(logs).not.toContain("usage-unavailable");
-        expect(logs).toContain("arm=storage-busy");
+        expect(logs.join("\n")).not.toContain("usage-unavailable");
+        return { error, logs: logs.join("\n"), firstMessage: draft.messages[0]?.id };
     } finally {
         await f.cleanup();
     }
+}
+
+test("a lost lock while the usage is saved ends the turn with the storage notice", async () => {
+    expect((await turnWithLostLock(true)).logs).toContain("arm=storage-busy");
+});
+
+test("without compaction, a turn keeps its memories when the lock is lost", async () => {
+    const { error, firstMessage, logs } = await turnWithLostLock(false);
+    expect(error).toBeUndefined();
+    expect(logs).not.toContain("arm=");
+    expect(firstMessage).toBe(HEAD_IDS[0]);
 });
