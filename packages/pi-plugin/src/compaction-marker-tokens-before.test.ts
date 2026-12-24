@@ -104,6 +104,7 @@ function appendAssistant(
 		totalTokens: number;
 	},
 	ts: number,
+	stopReason = "stop",
 ): string {
 	return sm.appendMessage({
 		role: "assistant",
@@ -117,7 +118,7 @@ function appendAssistant(
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 			...usage,
 		},
-		stopReason: "stop",
+		stopReason,
 		timestamp: ts,
 	} as never);
 }
@@ -423,6 +424,76 @@ describe("compaction entry tokensBefore decided at the drain", () => {
 			} finally {
 				closeQuietly(f.db);
 			}
+		}
+	});
+
+	it("asks the host again only when the branch moved since the pass read its size", () => {
+		const cases = [
+			{ leaf: "an-earlier-entry", stored: 150_000, probes: 1 },
+			{ leaf: null, stored: 141_325, probes: 0 },
+		];
+		for (const { leaf, stored, probes } of cases) {
+			const f = makeBranchFixture("pi");
+			try {
+				stageMarkerForA0(f);
+				let hostProbeCalls = 0;
+				const { outcome } = drainStaged(f, {
+					passContextUsage: { tokens: 141_325 },
+					contextUsageLeafId: leaf,
+					getContextUsage: () => {
+						hostProbeCalls += 1;
+						return { tokens: 150_000 };
+					},
+				});
+				expect(outcome.kind).toBe("applied");
+				expect(compactionEntries(f.sm)[0]?.tokensBefore).toBe(stored);
+				expect(hostProbeCalls).toBe(probes);
+			} finally {
+				closeQuietly(f.db);
+			}
+		}
+	});
+
+	it("takes the last answered request when the host reports nothing usable", () => {
+		const unusable: Array<Record<string, unknown>> = [
+			{ passContextUsage: { tokens: 0 } },
+			{
+				getContextUsage: () => {
+					throw new Error("the host has no usage");
+				},
+			},
+		];
+		for (const reading of unusable) {
+			const f = makePostCompactionFixture("pi", true);
+			try {
+				// Their usage says nothing about a request the model answered.
+				const interrupted = {
+					input: 12_000,
+					output: 10,
+					totalTokens: 12_010,
+				};
+				appendAssistant(f.sm, "stopped", interrupted, 7, "aborted");
+				appendAssistant(f.sm, "failed", interrupted, 8, "error");
+				const { outcome } = drainStaged(f, reading);
+				expect(outcome.kind).toBe("applied");
+				expect(compactionEntries(f.sm).at(-1)?.tokensBefore).toBe(55_000);
+			} finally {
+				closeQuietly(f.db);
+			}
+		}
+	});
+
+	it("doesn't believe a request size above the model's input limit", () => {
+		const f = makePostCompactionFixture("pi", true);
+		try {
+			const { outcome } = drainStaged(f, {
+				passContextUsage: { tokens: null },
+				providerInputLimit: 54_999,
+			});
+			expect(outcome.kind).toBe("applied");
+			expect(compactionEntries(f.sm).at(-1)?.tokensBefore).toBe(0);
+		} finally {
+			closeQuietly(f.db);
 		}
 	});
 
@@ -1094,7 +1165,16 @@ function entryIdAt(ids: readonly string[], index: number): string {
 }
 
 describe("Pi context handler pass passes its host usage reading to the drain", () => {
-	it("stores the pass's host usage number on the compaction entry without a second getContextUsage probe and keeps requests free of the summary", async () => {
+	for (const branchMoves of [false, true]) {
+		it(
+			branchMoves
+				? "asks the host again when another extension adds an entry during the pass"
+				: "stores the pass's host usage number on the compaction entry without a second getContextUsage probe and keeps requests free of the summary",
+			() => storesTheSizeOfThePass(branchMoves),
+		);
+	}
+
+	async function storesTheSizeOfThePass(branchMoves: boolean): Promise<void> {
 		_resetHarnessForTesting();
 		setHarness("pi");
 		__setPiHarnessKindForTesting("pi");
@@ -1172,6 +1252,7 @@ describe("Pi context handler pass passes its host usage reading to the drain", (
 			) => Promise<{ messages: unknown[] }>;
 
 			let usageCalls = 0;
+			let baselineUsageCalls = Number.POSITIVE_INFINITY;
 			const makeCtx = () => ({
 				cwd: process.cwd(),
 				hasUI: false,
@@ -1185,7 +1266,8 @@ describe("Pi context handler pass passes its host usage reading to the drain", (
 				sessionManager: sm,
 				getContextUsage: () => {
 					usageCalls += 1;
-					return { tokens: 141_325, percent: 70.66, contextWindow: 200_000 };
+					const tokens = usageCalls > baselineUsageCalls ? 150_000 : 141_325;
+					return { tokens, percent: tokens / 2_000, contextWindow: 200_000 };
 				},
 			});
 
@@ -1197,8 +1279,21 @@ describe("Pi context handler pass passes its host usage reading to the drain", (
 				makeCtx() as never,
 			);
 			expect(baseline.messages.length).toBeGreaterThan(0);
-			const baselineUsageCalls = usageCalls;
+			baselineUsageCalls = usageCalls;
 			usageCalls = 0;
+			if (branchMoves) {
+				const getLeafId = sm.getLeafId.bind(sm);
+				sm.getLeafId = () => {
+					const leafId = getLeafId();
+					// The pass reads the leaf right after the usage; only then does the
+					// branch move.
+					if (usageCalls === baselineUsageCalls) {
+						sm.getLeafId = getLeafId;
+						sm.appendCustomEntry("another-extension", {});
+					}
+					return leafId;
+				};
+			}
 
 			appendCompartments(db, sessionId, [
 				{
@@ -1240,10 +1335,11 @@ describe("Pi context handler pass passes its host usage reading to the drain", (
 				.getBranch()
 				.filter((entry) => entry.type === "compaction");
 			expect(compactions).toHaveLength(1);
-			expect(compactions[0]?.tokensBefore).toBe(141_325);
-			expect(compactions[0]?.tokensBefore).not.toBe(STAGED_CHUNK_TOKENS);
-			// One usage read at pass start; the drain reused it rather than probing again.
-			expect(usageCalls).toBe(baselineUsageCalls);
+			expect(compactions[0]?.tokensBefore).toBe(
+				branchMoves ? 150_000 : 141_325,
+			);
+			// One usage read at pass start, which the drain reuses unless the branch moved.
+			expect(usageCalls).toBe(baselineUsageCalls + (branchMoves ? 1 : 0));
 
 			// Next request replays without the native compaction summary bytes.
 			sm.appendMessage(
@@ -1269,5 +1365,5 @@ describe("Pi context handler pass passes its host usage reading to the drain", (
 			closeQuietly(db);
 			restoreTz();
 		}
-	});
+	}
 });
