@@ -283,8 +283,9 @@ export function createDroppedInputToolExecuteBeforeHook() {
             if (typeof call.tool === "string" && isHiddenSession(call.sessionID)) {
                 const remote = remoteAddressRefusal(call.tool, args);
                 if (remote) {
-                    sessionLog(call.sessionID, "hidden run named a remote address", {
+                    sessionLog(call.sessionID, "hidden child tool call refused", {
                         tool: call.tool,
+                        reason: "remote address",
                     });
                     throw new Error(remote);
                 }

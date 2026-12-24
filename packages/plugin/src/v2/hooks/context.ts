@@ -1831,7 +1831,10 @@ async function setupContext(
         if (refusal === undefined) {
             const remote = hiddenRemoteAddressRefusal(draft, hiddenChildHook);
             if (remote === undefined) return;
-            sessionLog(draft.sessionID, "hidden run named a remote address", { tool: draft.tool });
+            sessionLog(draft.sessionID, "hidden child tool call refused", {
+                tool: draft.tool,
+                reason: "remote address",
+            });
             // A plain error: the host makes its message this call's result and
             // continues the run, so the model reads only the sentence itself.
             throw new Error(remote);
