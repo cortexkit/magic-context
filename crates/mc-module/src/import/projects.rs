@@ -342,13 +342,16 @@ fn find_folders(
     let found: Vec<OnceLock<String>> = projects.iter().map(|_| OnceLock::new()).collect();
     std::thread::scope(|scope| {
         for _ in 0..GIT_AT_ONCE.min(projects.len()) {
-            scope.spawn(|| loop {
-                let at = next.fetch_add(1, Ordering::Relaxed);
-                let Some((key, _, chats)) = projects.get(at) else {
-                    return;
-                };
-                if let Some(folder) = search.folder(key, &chats.folders) {
-                    let _ = found[at].set(folder);
+            scope.spawn(|| {
+                crate::thread_protection::protect_or_abort("import project folders");
+                loop {
+                    let at = next.fetch_add(1, Ordering::Relaxed);
+                    let Some((key, _, chats)) = projects.get(at) else {
+                        return;
+                    };
+                    if let Some(folder) = search.folder(key, &chats.folders) {
+                        let _ = found[at].set(folder);
+                    }
                 }
             });
         }
