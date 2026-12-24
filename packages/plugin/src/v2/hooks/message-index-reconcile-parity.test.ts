@@ -155,7 +155,8 @@ test("worker reconciliation matches the existing index after catch-up, edits and
         markMessageIndexDirty(control, capped, 1);
         markMessageIndexDirty(target, capped, 1);
         await run(capped);
-        expect(worker.stats().maxDirtyBytes).toBe(256 * 1024);
+        // A repair writes no row whose text is still the same, so only the new text counts.
+        expect(worker.stats().maxDirtyBytes).toBe(128 * 1024);
         const oldLimit = "cap-old";
         for (let i = 1; i <= 4; i++)
             insert.run(`${oldLimit}-${i}`, oldLimit, "user", i, i, JSON.stringify({ text: sized }));
@@ -169,7 +170,8 @@ test("worker reconciliation matches the existing index after catch-up, edits and
         const beforeDirty = worker.stats().fallbacks;
         await run(oldLimit);
         const oldTextFallbacks = worker.stats().fallbacks - beforeDirty;
-        expect(oldTextFallbacks).toBe(1);
+        // The old text fills more than one page, and each page stays in the worker.
+        expect(oldTextFallbacks).toBe(0);
         const over = "cap-raw";
         insert.run(
             `${over}-1`,

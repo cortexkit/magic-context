@@ -422,8 +422,11 @@ describe("message-index-async", () => {
         scheduleIncrementalIndex(db, "ses-out-of-order", "m-3", history[2]!);
         scheduleIncrementalIndex(db, "ses-out-of-order", "m-1", history[0]!);
         scheduleIncrementalIndex(db, "ses-out-of-order", "m-2", history[1]!);
-        await waitUntil(() => countMessageRows(db, "ses-out-of-order", "m-2") === 1);
+        await waitUntil(() => countMessageRows(db, "ses-out-of-order", "m-1") === 1);
+        await waitUntil(queueIsEmpty);
 
+        // Nothing shows what the host has in front of the second and third message.
+        expect(countMessageRows(db, "ses-out-of-order", "m-2")).toBe(0);
         expect(countMessageRows(db, "ses-out-of-order", "m-3")).toBe(0);
         scheduleReconciliation(db, "ses-out-of-order", () => history);
         await waitUntil(() => isSessionReconciled("ses-out-of-order"));
@@ -650,7 +653,8 @@ describe("message-index-async", () => {
         scheduleReconciliation(db, "cached-gap", reader);
         await waitUntil(() => getMessageIndexQueueHeapStats().queueLength === 0);
         expect(getLastIndexedOrdinal(db, "cached-gap")).toBe(1);
-        expect(pages).toBe(1);
+        // One read compares the end of the index with the host, and one asks for the page.
+        expect(pages).toBe(2);
     });
 
     it("limits distinct reconciliation stalls and clears the limit with session tracking", async () => {

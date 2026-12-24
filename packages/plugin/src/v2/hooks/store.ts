@@ -1,10 +1,12 @@
 import { markHostUnservedRow } from "../../hooks/magic-context/host-served-rows";
 import type { BoundedRawMessageProvider } from "../../hooks/magic-context/read-session-chunk";
-import type {
-    RawMessage,
-    RawMessageOrdinalAnchor,
-    RawMessageOrdinalEntry,
-    RawMessageParts,
+import {
+    leadInFromIds,
+    type RawMessage,
+    type RawMessageLeadIn,
+    type RawMessageOrdinalAnchor,
+    type RawMessageOrdinalEntry,
+    type RawMessageParts,
 } from "../../hooks/magic-context/read-session-raw";
 import { type RestoreMedia, restoreRow } from "../fold/restore";
 import {
@@ -162,6 +164,9 @@ export interface V2RawMessageReader {
     hasById(sessionID: string, messageID: string): boolean;
     ordinalOf(sessionID: string, messageID: string): number | null;
     orderOf?(sessionID: string, messageID: string): number | null;
+    /** The messages directly in front of one, from `distance` positions before it on. */
+    readBefore(sessionID: string, message: RawMessage, distance: number): RawMessageLeadIn | null;
+    readIds(sessionID: string, afterOrdinal: number, limit: number): string[];
     ordinalMapForRange(
         sessionID: string,
         fromOrdinal: number,
@@ -361,6 +366,34 @@ export function createV2RawMessageReader(
             const reader = openReader();
             try {
                 return reader.sequenceForId(sessionID, messageID) ?? null;
+            } finally {
+                releaseReader(reader);
+            }
+        },
+        readBefore: (sessionID: string, message: RawMessage, distance: number) => {
+            const reader = openReader();
+            try {
+                return leadInFromIds(
+                    message,
+                    distance,
+                    reader.rawIdsBefore(sessionID, message.id, distance),
+                    (id) => {
+                        const row = reader.messageById(sessionID, id);
+                        return row ? (rawMessagePage([row], 0)[0] ?? null) : null;
+                    },
+                );
+            } finally {
+                releaseReader(reader);
+            }
+        },
+        readIds: (sessionID: string, afterOrdinal: number, limit: number) => {
+            const reader = openReader();
+            try {
+                return [
+                    ...reader
+                        .messageIdOrdinals(sessionID, afterOrdinal + 1, afterOrdinal + limit)
+                        .keys(),
+                ];
             } finally {
                 releaseReader(reader);
             }

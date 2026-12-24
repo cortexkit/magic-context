@@ -452,7 +452,10 @@ import {
 	isPiAnthropicMessagesRoute,
 	keptCallsKeepMarkerFor,
 } from "./kept-call-route-pi";
-import { createPiIndexSource } from "./message-index-source-pi";
+import {
+	createPiIndexSource,
+	createPiMessageSource,
+} from "./message-index-source-pi";
 import { findPiHostModel } from "./model-chain-health";
 import {
 	canClearNativeReasoning,
@@ -5862,20 +5865,18 @@ export function registerPiContextHandler(
 			logTransformTiming(sessionId, "findLastUserMessageId", tLastUser);
 			const tMessageIndexScheduling = performance.now();
 			if (latestUser && indexOrdinalsPlaceable()) {
-				const located = branchEntries
-					? convertLocatedPiUserEntry(
-							branchEntries,
-							latestUser.messageId,
-							ordinalOffset(),
-						)
-					: null;
+				const { messageId } = latestUser;
 				scheduleIncrementalIndex(
 					options.db,
 					sessionId,
-					latestUser.messageId,
-					located ??
-						((_sessionId, messageId) =>
-							readPiSessionMessageById(ctx, messageId, ordinalOffset())),
+					messageId,
+					createPiMessageSource(
+						options.db,
+						sessionId,
+						() => readCurrentBranch(ctx, sessionId),
+						(branch, offset) =>
+							convertLocatedPiUserEntry(branch, messageId, offset),
+					),
 				);
 			}
 			logTransformTiming(

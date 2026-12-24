@@ -1,4 +1,3 @@
-import type { RawMessageParts } from "../../hooks/magic-context/read-session-raw";
 import type { Database } from "../../shared/sqlite";
 import { logSlowWriteTransaction } from "../../shared/write-transaction-timing";
 import { clearCompressionDepthRange } from "./compression-depth-storage";
@@ -6,20 +5,23 @@ import { getMessageFtsRowidMapBackfillProgress } from "./message-fts-rowid-map";
 import {
     deleteIndexedOrdinalRange,
     getUndoneIndexBoundary,
+    indexedIdAt,
     messageIndexSkipKeyRange,
     messageIndexUndoneKey,
-    toMessageIndexSource,
 } from "./message-index";
 
 /**
  * Undo (a host revert, a removed message, a switch to another branch) removes
- * messages from the end of the indexed history. Three separate steps keep the
- * rest of the index and never hold the writer for long:
+ * messages from the end of the indexed history. Only two things prove one: the host
+ * announced it, or the host has another message at an indexed position. A history that
+ * is merely shorter proves nothing, because it can be an older copy of the store.
+ * Three separate steps keep the rest of the index and never hold the writer for long:
  *
- * 1. `findKeptOrdinal` finds the last indexed message the host still has at the
- *    same position.
+ * 1. The last indexed message that the host still has is found: by the position of the
+ *    removed message, or by comparing the two histories.
  * 2. `markMessagesUndone` records it. From that commit on no search returns a
- *    row above it and no writer adds one, in any process.
+ *    row above it and no writer adds one, in any process. The one-time comparison of
+ *    stored texts can replace such a row, but it stays hidden and goes with the others.
  * 3. `removeUndoneRows` deletes those rows in bounded transactions and drops the
  *    mark with the last of them. After an interruption, whichever process next
  *    reconciles the session continues from the mark.
@@ -29,23 +31,25 @@ const MAX_STEP_ROWS = 100;
 const MAX_STEP_BYTES = 256 * 1024;
 
 export function getHighestIndexedOrdinal(db: Database, sessionId: string): number {
-    const row = db
-        .prepare(
-            "SELECT MAX(message_ordinal) AS ordinal FROM message_history_source WHERE session_id = ?",
-        )
-        .get(sessionId) as { ordinal: number | null };
-    return row.ordinal ?? 0;
+    return nearestIndexedOrdinal(db, sessionId, Number.MAX_SAFE_INTEGER);
 }
 
-/** The id of the indexed message at a position. */
-export function indexedIdAt(db: Database, sessionId: string, ordinal: number): string | undefined {
+/**
+ * The last position up to `through` that has a message in the index, or 0. Messages
+ * indexed before their source was recorded only have an entry in the rowid map.
+ */
+function nearestIndexedOrdinal(db: Database, sessionId: string, through: number): number {
     const row = db
         .prepare(
-            `SELECT message_id AS id FROM message_history_source
-             WHERE session_id = ? AND message_ordinal = ? AND message_id != '' LIMIT 1`,
+            `SELECT max(
+                 coalesce((SELECT max(message_ordinal) FROM message_history_source
+                           WHERE session_id = ? AND message_ordinal <= ?), 0),
+                 coalesce((SELECT max(message_ordinal) FROM message_fts_rowid_map
+                           WHERE session_id = ? AND message_ordinal <= ?), 0)
+             ) AS ordinal`,
         )
-        .get(sessionId, ordinal) as { id: string } | null | undefined;
-    return row?.id;
+        .get(sessionId, through, sessionId, through) as { ordinal: number };
+    return row.ordinal;
 }
 
 /** What the index stored about a message, or nothing when it was never indexed. */
@@ -59,46 +63,43 @@ export function indexedMessage(db: Database, sessionId: string, messageId: strin
 }
 
 /**
+ * What the host has at an indexed position: the same message, another one, or
+ * undefined when it cannot tell. A Pi branch can lose its first messages that way.
+ */
+export type IsHostMessageAt = (messageId: string, ordinal: number) => boolean | undefined;
+
+/**
  * The last indexed ordinal up to which the index and the host hold the same
  * messages, or 0 when no common message is found.
  *
- * Host histories only ever grow at the end or lose messages, and a Pi branch is
- * a chain of parents. An equal id at one position therefore proves every
- * position before it, so the search asks for single positions: backwards from the
- * end in doubling steps, then by halving the last step.
+ * The index is a copy of one history, and host histories only ever grow at the end or
+ * lose messages. An equal id at one position therefore proves every position before
+ * it, so the search asks for single positions: backwards from the end in doubling
+ * steps, then by halving the last step.
  *
- * `isHostMessageAt` answers undefined for a position the host counts but can no
- * longer read: a Pi branch loses its first messages that way. That is no difference.
- * Such a position lies in front of everything the host still has, so its row stays,
- * and the search goes on behind it. A position without an indexed message says
- * nothing either; the nearest message before it answers for it.
+ * A position the host cannot tell is no difference. It lies in front of everything the
+ * host still has, so its row stays, and the search goes on behind it. A position
+ * without a known message says nothing either; the nearest one before it answers for it.
  */
 export function findKeptOrdinal(
     db: Database,
     sessionId: string,
     hostCount: number,
-    isHostMessageAt: (messageId: string, ordinal: number) => boolean | undefined,
+    isHostMessageAt: IsHostMessageAt,
 ): number {
-    const nearestIndexed = db.prepare(
-        `SELECT message_ordinal AS ordinal, message_id AS id FROM message_history_source
-         WHERE session_id = ? AND message_ordinal BETWEEN 1 AND ? AND message_id != ''
-         ORDER BY message_ordinal DESC LIMIT 1`,
-    );
     let kept = 0;
     // No difference is known up to `low`; the message at `high` is different.
     let low = 0;
     let high = Math.min(hostCount, getHighestIndexedOrdinal(db, sessionId)) + 1;
     const ask = (position: number) => {
-        const row = nearestIndexed.get(sessionId, position) as
-            | { ordinal: number; id: string }
-            | null
-            | undefined;
-        if (row && row.ordinal > low) {
-            if (isHostMessageAt(row.id, row.ordinal) === false) {
-                high = row.ordinal;
+        const ordinal = nearestIndexedOrdinal(db, sessionId, position);
+        const id = ordinal > low ? indexedIdAt(db, sessionId, ordinal) : undefined;
+        if (id !== undefined) {
+            if (isHostMessageAt(id, ordinal) === false) {
+                high = ordinal;
                 return;
             }
-            kept = row.ordinal;
+            kept = ordinal;
         }
         low = position;
     };
@@ -108,19 +109,40 @@ export function findKeptOrdinal(
 }
 
 /**
- * Whether the indexed text of a kept message is still the host's. The last kept
- * message can lose a part of its text in an undo while it keeps its id: Pi folds
- * neighbouring tool results into one message, and a branch can start inside it.
+ * The last common ordinal when the host has another message at the last indexed
+ * position up to `through`. Undefined when nothing proves a difference.
  */
-export function isKeptTextCurrent(
+export function findDivergence(
     db: Database,
     sessionId: string,
-    message: RawMessageParts,
-): boolean {
-    return (
-        indexedMessage(db, sessionId, message.id)?.contentHash ===
-        toMessageIndexSource({ ...message, ordinal: 0 }).contentHash
-    );
+    through: number,
+    isHostMessageAt: IsHostMessageAt,
+): number | undefined {
+    const ordinal = nearestIndexedOrdinal(db, sessionId, through);
+    const id = ordinal > 0 ? indexedIdAt(db, sessionId, ordinal) : undefined;
+    if (id === undefined || isHostMessageAt(id, ordinal) !== false) return undefined;
+    return findKeptOrdinal(db, sessionId, ordinal - 1, isHostMessageAt);
+}
+
+/**
+ * The last indexed message that is on a branch, for a branch whose positions do not
+ * fit the stored ones. A branch is a chain of parents, so a message on it proves all
+ * in front of it. The search reads the index from its end, and stops there.
+ */
+export function findKeptOnBranch(
+    db: Database,
+    sessionId: string,
+    branchIds: readonly string[],
+): number {
+    const onBranch = new Set(branchIds);
+    const rows = db
+        .prepare(
+            `SELECT message_ordinal AS ordinal, message_id AS id FROM message_history_source
+             WHERE session_id = ? AND message_id != '' ORDER BY message_ordinal DESC`,
+        )
+        .iterate(sessionId) as Iterable<{ ordinal: number; id: string }>;
+    for (const row of rows) if (onBranch.has(row.id)) return row.ordinal;
+    return 0;
 }
 
 /** Record durably that the host no longer has the messages above `kept`. */
@@ -143,17 +165,6 @@ export function markMessagesUndone(db: Database, sessionId: string, kept: number
              WHERE session_id = ?`,
         ).run(boundary, boundary, boundary + 1, Date.now(), sessionId);
     }).immediate();
-}
-
-/**
- * Hide a message the host reported as removed, with everything after it. False
- * when the index does not know the message, so its position is unknown.
- */
-export function markMessageRemoved(db: Database, sessionId: string, messageId: string): boolean {
-    const ordinal = indexedMessage(db, sessionId, messageId)?.ordinal;
-    if (ordinal === undefined) return false;
-    markMessagesUndone(db, sessionId, ordinal - 1);
-    return true;
 }
 
 /** Where a removal continues. It is only a shortcut: a new process starts from the mark. */

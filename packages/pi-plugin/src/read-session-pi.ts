@@ -78,7 +78,10 @@
 import { createHash } from "node:crypto";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { RawMessageOutline } from "@magic-context/core/hooks/magic-context/read-session-chunk";
-import type { RawMessage } from "@magic-context/core/hooks/magic-context/read-session-raw";
+import type {
+	RawMessage,
+	RawMessageLeadIn,
+} from "@magic-context/core/hooks/magic-context/read-session-raw";
 import { stableStringify } from "@magic-context/core/shared/stable-json";
 
 /**
@@ -833,6 +836,50 @@ export function convertPiAssistantEntryById(
 			: null;
 	}
 	return null;
+}
+
+/**
+ * What the branch has directly in front of a raw message, from `distance` positions
+ * before it on. Only the entries around it are converted. Each user or assistant entry
+ * is one raw message by itself, and folded tool results never reach behind one, so a
+ * walk that begins at such an entry folds everything behind it as the whole walk does.
+ */
+export function readPiMessagesBefore(
+	entries: readonly unknown[],
+	message: RawMessage,
+	distance: number,
+): RawMessageLeadIn | null {
+	const isFolded = message.id.startsWith(SYNTH_USER_ID_PREFIX);
+	const entryId = isFolded
+		? message.id.slice(SYNTH_USER_ID_PREFIX.length)
+		: message.id;
+	const isTurn = (entry: unknown): boolean => {
+		if (!isMessageEntry(entry)) return false;
+		const role = (entry.message as { role?: unknown }).role;
+		return role === "user" || role === "assistant";
+	};
+	let end = entries.length - 1;
+	const isEntry = (entry: unknown): boolean =>
+		isMessageEntry(entry) && entry.id === entryId;
+	while (end >= 0 && !isEntry(entries[end])) end--;
+	if (end < 0) return null;
+	let start = end;
+	for (let turns = 0; start > 0 && turns <= distance; )
+		if (isTurn(entries[--start])) turns++;
+	// Folded results take their position only where the next turn or the branch ends them.
+	if (isFolded)
+		while (end + 1 < entries.length && !isTurn(entries[end + 1])) end++;
+	const before = convertEntriesToRawMessages(entries.slice(start, end + 1));
+	const at = before.findIndex((candidate) => candidate.id === message.id);
+	if (at < 0) return null;
+	const first = message.ordinal - distance;
+	if (at < (first === 0 ? distance - 1 : distance)) return null;
+	return {
+		previousId: before[at - distance]?.id,
+		between: before
+			.slice(Math.max(0, at - distance + 1), at)
+			.map((entry, index) => ({ ...entry, ordinal: first + index + 1 })),
+	};
 }
 
 /** Convert only one raw-message page without hydrating the rest of the Pi branch. */

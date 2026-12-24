@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { RawMessage } from "../../hooks/magic-context/read-session-raw";
+import type { RawMessage, RawMessageLeadIn } from "../../hooks/magic-context/read-session-raw";
 import {
     type Database,
     withIndexChunk,
@@ -25,6 +25,19 @@ export interface IndexWorkerMeasurements {
     skipped: boolean;
 }
 
+/** A message and those the index lacks in front of it, each with the id it must follow. */
+export function liveWritesOf(
+    message: RawMessage,
+    leadIn: RawMessageLeadIn | undefined,
+): Array<{ message: RawMessage; previousId: string | undefined }> {
+    let previousId = leadIn?.previousId;
+    return [...(leadIn?.between ?? []), message].map((entry) => {
+        const write = { message: entry, previousId };
+        previousId = entry.id;
+        return write;
+    });
+}
+
 /** Large sources keep their identity/progress but cannot create a giant FTS transaction. */
 export async function indexMessageInShortChunks(
     db: Database,
@@ -32,6 +45,7 @@ export async function indexMessageInShortChunks(
     message: RawMessage,
     coordination: { indexCoordination?: SharedArrayBuffer; indexOwner?: number },
     isCurrent: () => boolean,
+    previousId?: string,
 ): Promise<{ inserted: boolean; measurements: IndexWorkerMeasurements }> {
     const measurements: IndexWorkerMeasurements = {
         holdMs: [],
@@ -123,7 +137,7 @@ export async function indexMessageInShortChunks(
         };
         const inserted = await withIndexChunk(coordination, () =>
             withSqliteBackgroundWriter(() =>
-                indexSingleMessage(db, sessionId, message, isCurrent, source, mark),
+                indexSingleMessage(db, sessionId, message, isCurrent, source, mark, previousId),
             ),
         );
         return { inserted, measurements };

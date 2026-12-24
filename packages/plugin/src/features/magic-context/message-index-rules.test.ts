@@ -148,17 +148,17 @@ describe("the one-time comparison of stored texts", () => {
         const whole = historyWith([205]);
         let switched = false;
         const source = {
-            // The user switches the session after the index run, before the comparison
-            // reads its first message. The view that is left ends at message 100.
-            getCount: () => {
-                switched ||= isSessionReconciled(SESSION);
-                return switched ? 100 : whole.length;
-            },
+            getCount: () => (switched ? 100 : whole.length),
             readPage: (_session: string, after: number, limit: number, through: number) =>
                 whole
                     .slice(0, switched ? 100 : undefined)
                     .slice(after, Math.min(after + limit, through)),
-            hasCurrentView: () => !switched,
+            // The user switches the session after the index run, before the comparison
+            // reads its first message. The view that is left ends at message 100.
+            hasCurrentView: () => {
+                switched ||= isSessionReconciled(SESSION);
+                return !switched;
+            },
         };
         await touch(source);
         expect(switched).toBe(true);
@@ -174,8 +174,8 @@ describe("the one-time comparison of stored texts", () => {
 
     it("does not start for a host whose history is shorter than the index", async () => {
         outdate(205);
-        // Another store holds a different history under the same session id.
-        await touch(hostOf(history(3).map((entry) => ({ ...entry, id: `x-${entry.ordinal}` }))));
+        // An older copy of the store has only the beginning of the chat.
+        await touch(hostOf(history(3)));
         expect(isSessionReconciled(SESSION)).toBe(true);
         expect(comparisonKey()).toBeFalsy();
         expect(found("secretword205")).toEqual(["m-205"]);

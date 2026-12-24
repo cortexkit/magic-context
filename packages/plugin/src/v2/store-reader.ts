@@ -1504,6 +1504,18 @@ export class V2StoreReader {
         });
     }
 
+    /** The ids of the conversational rows directly before one, nearest first. */
+    rawIdsBefore(sessionID: string, id: string, limit: number): string[] {
+        const seq = this.sequenceForId(sessionID, id);
+        if (seq === undefined) return [];
+        const rows = this.prepare(
+            `SELECT id FROM session_message
+             WHERE session_id = ? AND type IN (${RAW_MESSAGE_TYPE_PARAMETERS}) AND seq < ?
+             ORDER BY seq DESC LIMIT ?`,
+        ).all(sessionID, ...RAW_MESSAGE_TYPES, seq, limit) as Array<{ id: string }>;
+        return rows.map((row) => row.id);
+    }
+
     /**
      * Instruction-update rows (`type = 'system'`) at or before `throughSeq`,
      * oldest first. Only these rows are read, so a long session pays for its few

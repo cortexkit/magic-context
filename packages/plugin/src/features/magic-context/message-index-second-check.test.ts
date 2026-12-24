@@ -264,7 +264,12 @@ it("a repair that starts in front of unreachable positions keeps their messages"
     );
     markMessageIndexDirty(db, SESSION, 2);
     indexMessagesAfterOrdinal(db, SESSION, cut, 0, 10);
-    expect(found("firstword1 OR firstword2 OR firstword3").sort()).toEqual(["m-1", "m-2", "m-3"]);
+    // The search needs every word of a query, so the messages are asked for one by one.
+    expect([1, 2, 3].flatMap((ordinal) => found(`firstword${ordinal}`))).toEqual([
+        "m-1",
+        "m-2",
+        "m-3",
+    ]);
 });
 
 it("the comparison of stored texts lets other work in after a bounded number of host reads", async () => {

@@ -67,6 +67,38 @@ export function isStrictGapHealingMessage(message: RawMessage): boolean {
     return sawTool;
 }
 
+/** What the host has directly in front of a message, from the message at a known position on. */
+export interface RawMessageLeadIn {
+    /** The message at that position; undefined when the history begins behind it. */
+    previousId: string | undefined;
+    /** The messages between that position and the message, in order. */
+    between: RawMessage[];
+}
+
+/**
+ * Build the lead-in from the ids in front of a message, nearest first. Null when the
+ * host does not have that many, or cannot read one of them.
+ */
+export function leadInFromIds(
+    message: RawMessage,
+    distance: number,
+    idsBefore: readonly string[],
+    readParts: (messageId: string) => RawMessageParts | null,
+): RawMessageLeadIn | null {
+    const start = message.ordinal - distance;
+    if (idsBefore.length < (start === 0 ? distance - 1 : distance)) return null;
+    const between: RawMessage[] = [];
+    for (const [index, id] of idsBefore
+        .slice(0, distance - 1)
+        .reverse()
+        .entries()) {
+        const parts = readParts(id);
+        if (!parts) return null;
+        between.push({ ...parts, ordinal: start + index + 1 });
+    }
+    return { previousId: idsBefore[distance - 1], between };
+}
+
 export interface RawMessageOrdinalAnchor {
     timeCreated: number;
     id: string;
@@ -344,6 +376,47 @@ function readRawMessagePageRows(
                 }),
             );
     });
+}
+
+/** The ids of one page of messages, by the same positions as the page itself. */
+export function readRawSessionMessageIdPageFromDb(
+    db: Database,
+    sessionId: string,
+    afterOrdinal: number,
+    limit: number,
+): string[] {
+    return readRawMessagePageRows(db, sessionId, afterOrdinal, limit, Number.MAX_SAFE_INTEGER).map(
+        (row) => row.id,
+    );
+}
+
+/** The ids of the messages directly before one, nearest first. */
+export function readRawSessionMessageIdsBeforeFromDb(
+    db: Database,
+    sessionId: string,
+    message: RawMessageOrdinalAnchor,
+    limit: number,
+): string[] {
+    const ids: string[] = [];
+    let anchor = message;
+    // Finished summaries have no position. They are skipped here a few at a time.
+    for (let attempt = 0; attempt < 8 && ids.length < limit; attempt++) {
+        const wanted = limit - ids.length;
+        const rows = db
+            .prepare(
+                `SELECT id, time_created AS timeCreated, ${EXCLUDED_ROW_SQL} AS excluded
+                 FROM message WHERE session_id = ? AND (time_created, id) < (?, ?)
+                 ORDER BY time_created DESC, id DESC LIMIT ?`,
+            )
+            .all(sessionId, anchor.timeCreated, anchor.id, wanted) as Array<
+            RawMessageOrdinalAnchor & { excluded: number }
+        >;
+        for (const row of rows) if (row.excluded !== 1) ids.push(row.id);
+        const last = rows.at(-1);
+        if (!last || rows.length < wanted) break;
+        anchor = last;
+    }
+    return ids;
 }
 
 let rawMessagePageRowsVisited = 0;

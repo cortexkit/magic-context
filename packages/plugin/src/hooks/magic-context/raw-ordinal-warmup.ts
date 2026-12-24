@@ -35,6 +35,7 @@ import {
     installRawSessionSummaryScan,
     isRawSessionSummaryWarm,
     type RawMessage,
+    type RawMessageLeadIn,
     type RawSessionSummaryScan,
     rawOrdinalSummarySeed,
 } from "./read-session-raw";
@@ -47,6 +48,8 @@ export interface RawOrdinalWarmupInput {
     tagRatios?: number[];
     tagState?: TagOwnerWarmupState;
     indexMessage?: RawMessage;
+    /** What the host has between the end of the index and that message. */
+    indexLeadIn?: RawMessageLeadIn;
     previous?: RawSessionSummaryScan;
     harness?: HarnessId;
     indexCancellation?: SharedArrayBuffer;

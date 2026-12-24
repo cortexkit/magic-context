@@ -2203,6 +2203,9 @@ async function setupContext(
                     : undefined);
         },
     };
+    const readLiveMessage = Object.assign(pagedRead.findById, {
+        readBefore: pagedRead.readBefore,
+    });
     // Commands can precede the first context pass after a restart. Their background
     // historian reads need the same durable v2 source as automatic historian work.
     const prepareHistorySession = (sessionID: string): void => {
@@ -2898,7 +2901,7 @@ async function setupContext(
                                         db,
                                         sessionID,
                                         messageID,
-                                        pagedRead.findById,
+                                        readLiveMessage,
                                     );
                             }
                         }

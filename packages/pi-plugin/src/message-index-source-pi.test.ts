@@ -15,7 +15,10 @@ import {
 	registerPiContextHandler,
 } from "./context-handler";
 import { createPiIndexSource } from "./message-index-source-pi";
-import { convertEntriesToRawMessages } from "./read-session-pi";
+import {
+	convertEntriesToRawMessages,
+	readPiMessagesBefore,
+} from "./read-session-pi";
 import {
 	assistantMessage,
 	createFakePi,
@@ -145,5 +148,44 @@ it("never files the messages of another session that the context shows by then",
 		expect(indexedIds(db)).toEqual(["own-1", "own-2"]);
 	} finally {
 		db.close();
+	}
+});
+
+it("reads what is in front of a message as the whole branch folds it", () => {
+	// Tool results fold into the next user message, or into one of their own in front
+	// of an answer. Other entries take a position in between.
+	const kinds = ["user", "assistant", "toolResult", "toolResult", "bash"];
+	for (let seed = 1; seed <= 40; seed++) {
+		let state = seed;
+		const next = () => {
+			state = (state * 48271) % 2147483647;
+			return state;
+		};
+		const branch = Array.from({ length: 30 }, (_, index) => {
+			const role = kinds[next() % kinds.length];
+			const message =
+				role === "user"
+					? userMessage(`question ${index}`, index + 1)
+					: role === "assistant"
+						? assistantMessage(`answer ${index}`, index + 1)
+						: role === "toolResult"
+							? { role, toolCallId: `c-${index}`, content: [], timestamp: 1 }
+							: { role: "bashExecution", command: "ls", timestamp: 1 };
+			return { type: "message", id: `e-${index}`, message };
+		});
+		const offset = seed % 3 === 0 ? 4 : 0;
+		const all = convertEntriesToRawMessages(branch, offset);
+		for (const message of all.slice(offset))
+			for (const distance of [1, 2, 5]) {
+				const start = message.ordinal - distance;
+				const leadIn = readPiMessagesBefore(branch, message, distance);
+				if (start < offset || (start === offset && offset > 0))
+					expect(leadIn).toBeNull();
+				else
+					expect(leadIn).toEqual({
+						previousId: all[start - 1]?.id,
+						between: all.slice(start, message.ordinal - 1),
+					});
+			}
 	}
 });

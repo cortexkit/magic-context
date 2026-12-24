@@ -122,12 +122,15 @@ it("an older view of the branch removes nothing, and a later run compares again"
 		await advance(0);
 		expect(ids()).toEqual(["e-0", "e-1", "e-2"]);
 
-		// Back in the session, whose last message is gone.
+		// Back in the session, where another question took the place of the last one.
 		clearContextHandlerSession(sessionId);
-		present = branch.slice(0, 2);
+		present = [
+			...branch.slice(0, 2),
+			{ type: "message", id: "e-9", message: userMessage("next", 4) },
+		];
 		schedule();
 		await advance(0);
-		expect(ids()).toEqual(["e-0", "e-1"]);
+		expect(ids()).toEqual(["e-0", "e-1", "e-9"]);
 	} finally {
 		db.close();
 	}

@@ -1,6 +1,7 @@
 import { runSessionWarmupWorker } from "../../hooks/magic-context/raw-ordinal-warmup";
 import type {
     RawMessage,
+    RawMessageLeadIn,
     RawMessageOrdinalAnchor,
     RawMessageParts,
 } from "../../hooks/magic-context/read-session-raw";
@@ -20,24 +21,26 @@ import {
     getMessageIndexReconciliationStartOrdinal,
     getMessageIndexSourceIdentity,
     getUndoneIndexBoundary,
+    indexedIdAt,
     indexMessagesAfterOrdinal,
     indexSingleMessage,
     isMessageIndexReconciledThrough,
     isMessageIndexSourceCurrent,
+    MessageIndexDiverged,
     MessageIndexPageOutdated,
     markMessageIndexDirty,
     readIndexFloor,
 } from "./message-index";
-import type { IndexWorkerMeasurements } from "./message-index-bounded";
+import { type IndexWorkerMeasurements, liveWritesOf } from "./message-index-bounded";
 import type { createMessageIndexReconciler } from "./message-index-reconcile-client";
-import { isSearchTextSwept, sweepSearchTexts } from "./message-index-sweep";
+import { isSearchTextSwept, type SweepHost, sweepSearchTexts } from "./message-index-sweep";
 import {
+    findDivergence,
+    findKeptOnBranch,
     findKeptOrdinal,
     getHighestIndexedOrdinal,
-    indexedIdAt,
+    type IsHostMessageAt,
     indexedMessage,
-    isKeptTextCurrent,
-    markMessageRemoved,
     markMessagesUndone,
     removeUndoneRows,
     type UndoneRemovalProgress,
@@ -46,12 +49,20 @@ import {
 // Session teardown prevents queued indexing from starting; workers check cancellation before COMMIT.
 const indexCancellations = new Map<string, Set<Int32Array>>();
 const sessionEpochs = new Map<string, number>();
+/** An undo the host announced and the store does not have yet. */
+interface UnrecordedUndo {
+    /** The last kept ordinal. It is found once and stays known while the store is busy. */
+    kept?: number;
+    /** The index does not know the removed message, or the host named none: ask the host. */
+    ask: boolean;
+}
+
 /**
- * Sessions with an undo that is not recorded in the store yet, with the id of the
- * removed message when the host named one. Search returns no message of such a
- * session: until the record exists, nothing else tells undone rows from kept ones.
+ * Sessions with such an undo. Search returns no message of them: until the record
+ * exists, nothing else tells undone rows from kept ones. An undo stays here until it can
+ * be answered, because a host that cannot be read says nothing about what it kept.
  */
-const unrecordedUndos = new Map<string, string | undefined>();
+const unrecordedUndos = new Map<string, UnrecordedUndo>();
 /**
  * Messages per session whose live index write failed, or was dropped by an undo or
  * by leaving the session, with the source they came from. Its text is never used: a
@@ -127,7 +138,8 @@ function isDatabaseLockedError(error: unknown): boolean {
  *    a catch-up pass. Hosts exposing getRevision also catch up after appends. It resumes from
  *    `message_history_index.last_indexed_ordinal`, rewinds from any recorded
  *    dirty floor left by a failed incremental write, inserts missing rows, and
- *    advances the watermark to `messages.length`.
+ *    advances the watermark to `messages.length`. Before it appends anything it
+ *    compares the end of the index with the host.
  * 3. Revert/delete handling: an undo keeps the rows of every message the host
  *    still has at the same position. The last kept ordinal is stored first,
  *    which hides the undone rows from searches in every process. Those rows are
@@ -139,6 +151,11 @@ function isDatabaseLockedError(error: unknown): boolean {
  * the same session chains behind the prior Promise, so reconciliation, live
  * inserts, and undo removal cannot double-insert or race the watermark.
  *
+ * The index of a chat is always a copy of one history, without a gap, from the first
+ * message to its end. A live write therefore only replaces the text of the same message,
+ * or appends behind an end that is the host's as well (`indexSingleMessage`). Anything
+ * else is left to a reconciliation. That is why one equal id proves the common part.
+ *
  * Watermark semantics: `last_indexed_ordinal` means every message with ordinal
  * <= watermark has been processed (inserted when indexable, skipped otherwise).
  */
@@ -148,11 +165,11 @@ const RECONCILIATION_BATCH_SIZE = 100;
 const MAX_STALE_PAGE_ATTEMPTS = 3;
 const MAX_STALL_REASONS_PER_SESSION = 8;
 
+/** So many messages in front of a finished one may be missing, and are written with it. */
+const MAX_LEAD_IN = 20;
+
 interface PendingUndo {
     source: MessageReconciliationSource;
-    removedMessageId?: string;
-    /** The store holds the kept part as it is after the newest removal. */
-    recorded: boolean;
 }
 
 class MagicContextMessageIndexHeapHolder {
@@ -163,8 +180,12 @@ class MagicContextMessageIndexHeapHolder {
             revision: number;
             count: number;
             after?: RawMessageOrdinalAnchor;
+            /** While the host still has this message, no undo changed the count. */
+            lastId?: string;
         }
     >();
+    /** The source of the newest request, for work that a live write has to leave to a run. */
+    readonly sources = new Map<string, MessageReconciliationSource>();
     readonly stalledSessions = new Map<string, Set<string>>();
     readonly reconciliationScheduledSessions = new Set<string>();
     /**
@@ -174,8 +195,11 @@ class MagicContextMessageIndexHeapHolder {
      */
     readonly reconciliationRerunRequests = new Map<string, MessageReconciliationSource>();
     readonly clearAndReindexScheduledSessions = new Map<string, PendingUndo>();
-    /** Sessions whose index end was compared with the host's in this process. */
-    readonly endCheckedSessions = new Set<string>();
+    /**
+     * Sessions whose last indexed message was read again. It can have been indexed half
+     * written, and a change of the branch can have shortened it.
+     */
+    readonly endReadSessions = new Set<string>();
     readonly sessionLocks = new Map<string, Promise<void>>();
     readonly incrementalTimers = new Map<
         string,
@@ -211,6 +235,15 @@ interface RevisionedSource {
     orderOf?(sessionId: string, messageId: string): number | null;
     /** One stored message by its id, without its position. */
     findPartsById?(sessionId: string, messageId: string): RawMessageParts | null;
+    /** The ids behind a position; empty for a message the host cannot reach. */
+    readIds?(sessionId: string, afterOrdinal: number, limit: number): string[] | undefined;
+    /** The messages directly in front of one, from `distance` positions before it on. */
+    readBefore?(sessionId: string, message: RawMessage, distance: number): RawMessageLeadIn | null;
+    /**
+     * The ids of the present branch, also while its positions do not fit the stored ones.
+     * Undefined when it cannot be read.
+     */
+    branchIds?(sessionId: string): readonly string[] | undefined;
     /**
      * False when the history of the last `getCount` can be older than the index. Pi
      * loses sight of a session's branch when the user switches to another session.
@@ -251,8 +284,10 @@ export interface BoundedMessageReconciliationSource extends PreparedSource, Revi
 }
 
 export type MessageReconciliationSource = FullReadMessages | BoundedMessageReconciliationSource;
-type ReadSingleMessage = ((sessionId: string, messageId: string) => RawMessage | null) &
-    PreparedSource;
+/** `readBefore` is asked in the same turn as the message, so both show one history. */
+export type ReadSingleMessage = ((sessionId: string, messageId: string) => RawMessage | null) &
+    PreparedSource &
+    Pick<RevisionedSource, "readBefore">;
 type IncrementalMessageSource = ReadSingleMessage | RawMessage;
 
 function defer(fn: () => void): void {
@@ -322,66 +357,104 @@ function logReconciliationStall(sessionId: string, reason: string): void {
     sessionLog(sessionId, `message FTS reconciliation stalled: ${reason}; will retry`);
 }
 
-/** The host's message count, its single messages, and what it still shares with the index. */
+/** The host's message count, its single messages, and what it has at an indexed position. */
 function hostHistory(
-    db: Database,
     sessionId: string,
     source: MessageReconciliationSource,
-    knownCount?: number,
+    known?: { count: number; revision?: number; all?: readonly RawMessage[] | null },
 ) {
-    const all = source.readPage || typeof source !== "function" ? null : source(sessionId);
-    const count = knownCount ?? all?.length ?? source.getCount?.(sessionId) ?? 0;
-    const messageAt = (ordinal: number): RawMessage | undefined =>
-        all
-            ? all.find((message) => message.ordinal === ordinal)
-            : source.readPage?.(sessionId, ordinal - 1, 1, ordinal)[0];
+    const all =
+        known?.all ?? (source.readPage || typeof source !== "function" ? null : source(sessionId));
+    const revision = known ? known.revision : source.getRevision?.(sessionId);
+    let counted = known?.count ?? all?.length;
+    const count = () =>
+        (counted ??=
+            (revision !== undefined && source.getCountAfterRevision
+                ? source.getCountAfterRevision(sessionId, -1, revision)
+                : source.getCount?.(sessionId)) ?? 0);
+    let lastRead: RawMessage | undefined;
+    const messageAt = (ordinal: number): RawMessage | undefined => {
+        if (all) return all.find((message) => message.ordinal === ordinal);
+        if (lastRead?.ordinal !== ordinal)
+            lastRead = source.readPage?.(sessionId, ordinal - 1, 1, ordinal)[0];
+        return lastRead;
+    };
+    const isHostMessageAt: IsHostMessageAt = (messageId, ordinal) => {
+        // The host may have an older copy of the chat that ends in front of it.
+        if (ordinal > count()) return undefined;
+        if (source.orderOf && source.getCountAfterRevision && revision !== undefined) {
+            // Counting from the end stays small near the end, where an undo is. The
+            // paged read would walk every row before the position.
+            const order = source.orderOf(sessionId, messageId);
+            return (
+                order !== null &&
+                count() - source.getCountAfterRevision(sessionId, order, revision) === ordinal
+            );
+        }
+        const id = source.readIds?.(sessionId, ordinal - 1, 1)?.[0] ?? messageAt(ordinal)?.id;
+        // Pi counts positions its branch no longer reaches, without an id.
+        return id ? id === messageId : undefined;
+    };
     return {
+        count,
+        isHostMessageAt,
         /** The host's message that the index has at `ordinal`. */
         read: (messageId: string, ordinal: number): RawMessageParts | null | undefined =>
-            // A store that finds a message by id would walk every row before a position.
+            // OpenCode finds a message by its id with one lookup, but not by its position.
             source.findPartsById ? source.findPartsById(sessionId, messageId) : messageAt(ordinal),
-        findKeptOrdinal: () =>
-            findKeptOrdinal(db, sessionId, count, (messageId, ordinal) => {
-                if (!source.orderOf || !source.getCountAfterRevision) {
-                    const hostId = messageAt(ordinal)?.id;
-                    // Pi counts positions its branch no longer reaches, without an id.
-                    return hostId === "" ? undefined : hostId === messageId;
+        /** The same for one step of the comparison: by position, several in one pass. */
+        readForStep(): SweepHost["readMessage"] {
+            let page = new Map<number, RawMessage>();
+            let size = 4;
+            return (messageId, ordinal, through) => {
+                if (source.findPartsById) return source.findPartsById(sessionId, messageId);
+                if (!source.readPage) return messageAt(ordinal);
+                if (!page.has(ordinal)) {
+                    const last = Math.min(through, ordinal + size - 1);
+                    const read = source.readPage(sessionId, ordinal - 1, last - ordinal + 1, last);
+                    page = new Map(read.map((message) => [message.ordinal, message]));
+                    size *= 2;
                 }
-                // Counting from the end stays small near the end, where an undo is. The
-                // paged read would walk every row before the position.
-                const order = source.orderOf(sessionId, messageId);
-                return (
-                    order !== null &&
-                    count -
-                        source.getCountAfterRevision(sessionId, order, Number.MAX_SAFE_INTEGER) ===
-                        ordinal
-                );
-            }),
+                return page.get(ordinal);
+            };
+        },
     };
 }
 
 /**
- * Compare the end of the index with the host once per process. A process that
- * died between the host's undo and the durable mark left undone rows behind, and
- * no event announces them again. Without any common message this proves nothing:
- * the session may live in another OpenCode store, so its index stays as it is.
+ * What an announced undo left of the index, or undefined when the host cannot tell now.
+ * An unreadable host never means that nothing is left.
  */
-function markUnannouncedUndo(
+function findKeptByHost(
     db: Database,
     sessionId: string,
     source: MessageReconciliationSource,
-    highest: number,
-    hostCount: number,
-): void {
-    if (!source.readPage || heapHolder.endCheckedSessions.has(sessionId)) return;
-    // An older view lacks the newest messages, which looks exactly like an undo.
-    if (source.hasCurrentView?.() === false) return;
-    if (highest > 0) {
-        const kept = hostHistory(db, sessionId, source, hostCount).findKeptOrdinal();
-        if (kept > 0 && kept < highest)
-            withSqliteBackgroundWriter(() => markMessagesUndone(db, sessionId, kept));
+    ready: boolean,
+): number | undefined {
+    if (source.branchIds) {
+        const ids = source.branchIds(sessionId);
+        return ids && findKeptOnBranch(db, sessionId, ids);
     }
-    heapHolder.endCheckedSessions.add(sessionId);
+    if (!ready) return undefined;
+    const host = hostHistory(sessionId, source);
+    return findKeptOrdinal(db, sessionId, host.count(), host.isHostMessageAt);
+}
+
+/**
+ * The lead-in of a message that a live write appends: the host's message at the end of
+ * the index, and those between. Undefined when the message is not behind the end, or too
+ * far. The write then leaves the message to a reconciliation.
+ */
+function readLeadIn(
+    db: Database,
+    sessionId: string,
+    source: IncrementalMessageSource,
+    message: RawMessage,
+): RawMessageLeadIn | undefined {
+    const distance = message.ordinal - getLastIndexedOrdinal(db, sessionId);
+    if (distance < 1 || distance > MAX_LEAD_IN + 1 || typeof source !== "function")
+        return undefined;
+    return source.readBefore?.(sessionId, message, distance) ?? undefined;
 }
 
 /**
@@ -473,9 +546,9 @@ async function removeUndoneIndexRows(
 }
 
 /**
- * Compare a chat's stored texts with their sources, once per chat, in the background.
+ * Compare a chat's stored texts and ids once per chat, in the background.
  * It runs beside the reconciliations of the session and takes the session lock for
- * one page at a time, so live writes and new messages do not wait for it.
+ * one step at a time, so live writes and new messages do not wait for it.
  */
 async function sweepSession(
     db: Database,
@@ -486,21 +559,31 @@ async function sweepSession(
     const worker = typeof source === "function" ? undefined : source.reconciliationWorker;
     const hostPath = typeof source === "function" ? undefined : source.storePath;
     const current = () => getMessageIndexEpoch(sessionId) === epoch && !worker?.disposed;
+    let history: ReturnType<typeof hostHistory> | undefined;
     const nextPage = async (useWorker: boolean) => {
         if (useWorker && worker && hostPath) {
             const result = await worker.sweep({ hostPath, sessionId });
             return result.kind === "swept" ? result : { ...result, repaired: 0 };
         }
         try {
-            return withSqliteBackgroundWriter(() => {
-                let host: ReturnType<typeof hostHistory> | undefined;
-                return sweepSearchTexts(db, sessionId, (messageId, ordinal) => {
-                    host ??= hostHistory(db, sessionId, source);
-                    if (source.hasCurrentView?.() === false)
-                        throw new Error("the session's present history cannot be read");
-                    return host.read(messageId, ordinal);
-                });
-            });
+            let read: SweepHost["readMessage"] | undefined;
+            const assertCurrentView = () => {
+                if (source.hasCurrentView?.() === false)
+                    throw new Error("the session's present history cannot be read");
+            };
+            const host: SweepHost = {
+                readMessage: (...message) => {
+                    assertCurrentView();
+                    history ??= hostHistory(sessionId, source);
+                    read ??= history.readForStep();
+                    return read(...message);
+                },
+                readIds: (after, limit) => {
+                    assertCurrentView();
+                    return source.readIds?.(sessionId, after, limit) ?? [];
+                },
+            };
+            return withSqliteBackgroundWriter(() => sweepSearchTexts(db, sessionId, host));
         } catch (error) {
             if (isDatabaseLockedError(error)) return { kind: "busy" as const, repaired: 0 };
             throw error;
@@ -512,6 +595,7 @@ async function sweepSession(
     let done = false;
     const release = useWorker ? worker?.hold() : undefined;
     try {
+        if (!useWorker && !(await sourceReady(source, sessionId))) return;
         while (current() && !done) {
             // Other work of the session just ended in this turn, or the page before.
             await yieldToEventLoop();
@@ -523,6 +607,12 @@ async function sweepSession(
             repaired += result.repaired;
             if ("state" in result) {
                 if (result.state === "waiting") return;
+                if (result.state === "diverged") {
+                    // The run removes the rows behind the difference and goes on there.
+                    // It starts this comparison again, from the stored position.
+                    requestReconciliation(db, sessionId);
+                    return;
+                }
                 done = result.state === "done";
                 retryDelay = 25;
             } else if (result.kind === "busy") {
@@ -560,6 +650,26 @@ function startSweep(
         );
 }
 
+/**
+ * Read the last indexed message once more. A process can end while an answer is written,
+ * and then no event finishes it; a change of the branch can take a part of it.
+ */
+async function readEndAgain(
+    db: Database,
+    sessionId: string,
+    source: MessageReconciliationSource,
+    host: ReturnType<typeof hostHistory>,
+): Promise<void> {
+    const ordinal = getLastIndexedOrdinal(db, sessionId);
+    const id = indexedIdAt(db, sessionId, ordinal);
+    if (!id || ordinal > host.count() || source.hasCurrentView?.() === false) return;
+    const message = host.read(id, ordinal);
+    if (message?.id !== id) return;
+    const current = { ...message, ordinal };
+    if (!isMessageIndexSourceCurrent(db, sessionId, current))
+        await indexSingleMessageOffThread(db, sessionId, current);
+}
+
 async function reconcileSessionIndex(
     db: Database,
     sessionId: string,
@@ -586,12 +696,17 @@ async function reconcileSessionIndex(
         let fallbackSnapshot: RawMessage[] | null = null;
         try {
             const fullReader = typeof readMessages === "function" ? readMessages : null;
-            // Read before the host's count: every indexed message was in the host first,
-            // so a lower count means that the host lost messages. That holds only for a
-            // count of the present history; see `hasCurrentView`.
-            const highest = getHighestIndexedOrdinal(db, sessionId);
             const revision = readMessages.getRevision?.(sessionId);
-            const previous = heapHolder.reconciledSnapshots.get(sessionId);
+            const snapshot = heapHolder.reconciledSnapshots.get(sessionId);
+            // An undo by another process deletes the last message of the snapshot, and its
+            // count is wrong from then on.
+            const previous =
+                snapshot &&
+                (!readMessages.orderOf ||
+                    (snapshot.lastId !== undefined &&
+                        readMessages.orderOf(sessionId, snapshot.lastId) !== null))
+                    ? snapshot
+                    : undefined;
             const finalWatermark =
                 previous && revision === previous.revision
                     ? previous.count
@@ -607,7 +722,40 @@ async function reconcileSessionIndex(
                       : readMessages.getCount
                         ? readMessages.getCount(sessionId)
                         : (fallbackSnapshot = fullReader?.(sessionId) ?? []).length;
-            markUnannouncedUndo(db, sessionId, readMessages, highest, finalWatermark);
+            const host = hostHistory(sessionId, readMessages, {
+                count: finalWatermark,
+                revision,
+                all: fallbackSnapshot,
+            });
+            type Search = (view: typeof host) => number | undefined;
+            /**
+             * Another message at an indexed position proves an undo that nobody recorded.
+             * Another process can change the host between two reads of one search, so a
+             * second one from the beginning has to give the same answer.
+             */
+            const recordDivergence = (search: Search, view = host): boolean => {
+                // An older view of a branch shows messages that are gone by now.
+                if (readMessages.hasCurrentView?.() === false) return false;
+                const kept = search(view);
+                if (kept === undefined || search(hostHistory(sessionId, readMessages)) !== kept)
+                    return false;
+                withSqliteBackgroundWriter(() => markMessagesUndone(db, sessionId, kept));
+                return true;
+            };
+            const atEnd: Search = (view) =>
+                findDivergence(db, sessionId, view.count(), view.isHostMessageAt);
+            const compareAgain = (search: Search) =>
+                recordDivergence(search, hostHistory(sessionId, readMessages));
+            const compareBefore = (ordinal: number) =>
+                compareAgain((view) =>
+                    findKeptOrdinal(
+                        db,
+                        sessionId,
+                        Math.min(view.count(), ordinal - 1),
+                        view.isHostMessageAt,
+                    ),
+                );
+            if (!previous || revision !== previous.revision) recordDivergence(atEnd);
             storeUnwrittenPosition(db, sessionId);
             let cursor = getMessageIndexReconciliationStartOrdinal(db, sessionId);
             let after = cursor === previous?.count ? previous.after : undefined;
@@ -626,6 +774,12 @@ async function reconcileSessionIndex(
                     after = undefined;
                     staleAttempts = 0;
                 }
+                if (!heapHolder.endReadSessions.has(sessionId)) {
+                    await readEndAgain(db, sessionId, readMessages, host);
+                    if (!current()) return;
+                    heapHolder.endReadSessions.add(sessionId);
+                    cursor = getMessageIndexReconciliationStartOrdinal(db, sessionId);
+                }
                 if (cursor >= finalWatermark) break;
                 if (useWorker && worker && hostPath && staleAttempts < MAX_STALE_PAGE_ATTEMPTS) {
                     const result = await worker.page({
@@ -634,6 +788,7 @@ async function reconcileSessionIndex(
                         cursor,
                         watermark: finalWatermark,
                         after,
+                        previousId: indexedIdAt(db, sessionId, cursor),
                     });
                     if (!current() || result.kind === "cancelled") return;
                     if (result.kind === "committed") {
@@ -643,7 +798,12 @@ async function reconcileSessionIndex(
                         staleAttempts = 0;
                         continue;
                     }
+                    if (result.kind === "diverged") {
+                        if (!compareBefore(result.ordinal)) break;
+                        continue;
+                    }
                     if (result.kind === "busy" || result.kind === "stale") {
+                        if (result.kind === "stale" && compareAgain(atEnd)) continue;
                         logReconciliationStall(
                             sessionId,
                             result.kind === "busy" ? "database busy" : "source changed",
@@ -701,15 +861,32 @@ async function reconcileSessionIndex(
                     : (fallbackSnapshot ?? []).filter(
                           (message) => message.ordinal > cursor && message.ordinal <= pageEnd,
                       );
+                const first = messages[0];
+                const previousId =
+                    first && cursor > 0 && first.ordinal === cursor + 1
+                        ? readMessages.readBefore?.(sessionId, first, 1)?.previousId
+                        : undefined;
                 const retainedMessages = fallbackSnapshot ?? messages;
                 heapHolder.activeReconcilerBuffers.set(sessionId, retainedMessages);
 
                 if (!current()) return;
                 try {
                     withSqliteBackgroundWriter(() =>
-                        indexMessagesAfterOrdinal(db, sessionId, messages, cursor, pageEnd, floor),
+                        indexMessagesAfterOrdinal(
+                            db,
+                            sessionId,
+                            messages,
+                            cursor,
+                            pageEnd,
+                            floor,
+                            previousId ? { ordinal: cursor, id: previousId } : undefined,
+                        ),
                     );
                 } catch (error) {
+                    if (error instanceof MessageIndexDiverged) {
+                        if (!compareBefore(error.ordinal)) break;
+                        continue;
+                    }
                     if (
                         error instanceof MessageIndexPageOutdated &&
                         ++outdatedPages < MAX_STALE_PAGE_ATTEMPTS
@@ -781,6 +958,7 @@ async function reconcileSessionIndex(
                         revision,
                         count: finalWatermark,
                         after,
+                        lastId: indexedIdAt(db, sessionId, finalWatermark),
                     });
                 }
             } else {
@@ -805,11 +983,12 @@ export function scheduleReconciliation(
     readMessages: MessageReconciliationSource,
 ): void {
     if (typeof readMessages !== "function" && readMessages.reconciliationWorker?.disposed) return;
+    heapHolder.sources.set(sessionId, readMessages);
     if (unrecordedUndos.has(sessionId)) {
         // A normal append reconciliation must not certify the old watermark
         // while an undo still waits to be recorded or needs a retry.
         if (!heapHolder.clearAndReindexScheduledSessions.has(sessionId))
-            scheduleClearAndReindex(db, sessionId, readMessages, unrecordedUndos.get(sessionId));
+            startUndo(db, sessionId, readMessages);
         return;
     }
     const epoch = getMessageIndexEpoch(sessionId);
@@ -894,6 +1073,13 @@ function replayDroppedReconciliation(db: Database, sessionId: string): void {
     scheduleReconciliation(db, sessionId, source);
 }
 
+/** Let the next run compare the end of the index with the host and read what is missing. */
+function requestReconciliation(db: Database, sessionId: string): void {
+    heapHolder.reconciledSessions.delete(sessionId);
+    const source = heapHolder.sources.get(sessionId);
+    if (source) scheduleReconciliation(db, sessionId, source);
+}
+
 export function scheduleIncrementalIndex(
     db: Database,
     sessionId: string,
@@ -948,14 +1134,19 @@ export function scheduleIncrementalIndex(
                     return;
                 }
 
+                const leadIn = readLeadIn(db, sessionId, messageSource, message);
                 const wasReconciled = heapHolder.reconciledSessions.delete(sessionId);
                 storeUnwrittenPosition(db, sessionId);
-                await indexSingleMessageOffThread(db, sessionId, message);
+                await indexSingleMessageOffThread(db, sessionId, message, leadIn);
                 if (
                     (sessionEpochs.get(sessionId) ?? 0) !== epoch ||
                     !heapHolder.pendingIncrementalKeys.has(schedulingKey)
                 )
                     return;
+                if (!isMessageIndexSourceCurrent(db, sessionId, message)) {
+                    requestReconciliation(db, sessionId);
+                    return;
+                }
                 const finalWatermark = getLastIndexedOrdinal(db, sessionId);
                 if (
                     wasReconciled &&
@@ -1014,9 +1205,25 @@ export async function indexSingleMessageOffThread(
     db: Database,
     sessionId: string,
     message: RawMessage,
+    leadIn?: RawMessageLeadIn,
 ): Promise<boolean> {
     const path = getSqliteDatabasePath(db);
-    if (!path) return withSqliteBackgroundWriter(() => indexSingleMessage(db, sessionId, message));
+    if (!path) {
+        let inserted = false;
+        for (const write of liveWritesOf(message, leadIn))
+            inserted = withSqliteBackgroundWriter(() =>
+                indexSingleMessage(
+                    db,
+                    sessionId,
+                    write.message,
+                    undefined,
+                    undefined,
+                    undefined,
+                    write.previousId,
+                ),
+            );
+        return inserted;
+    }
     const cancellation = new Int32Array(new SharedArrayBuffer(4));
     const active = indexCancellations.get(sessionId) ?? new Set<Int32Array>();
     active.add(cancellation);
@@ -1026,6 +1233,7 @@ export async function indexSingleMessageOffThread(
             path,
             sessionId,
             indexMessage: message,
+            indexLeadIn: leadIn,
             harness: getHarness(),
             indexCancellation: cancellation.buffer as SharedArrayBuffer,
             ...indexCoordinationInput(),
@@ -1049,44 +1257,38 @@ export async function indexSingleMessageOffThread(
     return result.inserted;
 }
 
-/**
- * Record in the store which indexed messages an undo kept. False when the source
- * cannot be read yet, so the undo is still unrecorded.
- */
+/** Record a known undo, or find out first what it kept. False while the host cannot tell. */
 async function recordUndo(
     db: Database,
     sessionId: string,
-    pending: PendingUndo,
+    source: MessageReconciliationSource,
     epoch: number,
 ): Promise<boolean> {
-    const ready = await sourceReady(pending.source, sessionId);
-    // The host named the message it removed, so its position will be known once the
-    // source answers. A tree change names none: an unreadable branch then proves no
-    // common part, and the whole index of the session has to go.
-    if (!ready && pending.removedMessageId !== undefined) return false;
+    const ready = !unrecordedUndos.get(sessionId)?.ask || (await sourceReady(source, sessionId));
     await runWithSessionLock(sessionId, () => {
-        if (getMessageIndexEpoch(sessionId) !== epoch || pending.recorded) return;
-        let kept = 0;
-        if (ready) {
-            const host = hostHistory(db, sessionId, pending.source);
-            kept = host.findKeptOrdinal();
-            const lastId = kept > 0 ? indexedIdAt(db, sessionId, kept) : undefined;
-            const last = lastId ? host.read(lastId, kept) : undefined;
-            if (last?.id && !isKeptTextCurrent(db, sessionId, last)) kept -= 1;
+        const undo = unrecordedUndos.get(sessionId);
+        if (getMessageIndexEpoch(sessionId) !== epoch || !undo) return;
+        if (undo.ask) {
+            const kept = findKeptByHost(db, sessionId, source, ready);
+            if (kept === undefined) return;
+            undo.kept = Math.min(undo.kept ?? kept, kept);
+            undo.ask = false;
+            // Another branch can begin inside the last common message.
+            heapHolder.endReadSessions.delete(sessionId);
         }
+        const { kept = 0 } = undo;
         withSqliteBackgroundWriter(() => markMessagesUndone(db, sessionId, kept));
-        pending.recorded = true;
         unrecordedUndos.delete(sessionId);
-        heapHolder.endCheckedSessions.add(sessionId);
     });
-    return true;
+    return !unrecordedUndos.has(sessionId);
 }
 
 /**
  * Bring the index in line with a history that lost messages at its end or moved to
  * another branch. Messages the host still has at the same position keep their rows
- * and stay searchable. `removedMessageId` is the first message the host removed; it
- * lets the undone rows disappear from search before this function returns.
+ * and stay searchable. `removedMessageId` is the first message the host removed. When
+ * the index has it, its position is all that is needed, on every attempt, and the undone
+ * rows disappear from search before this function returns.
  */
 export function scheduleClearAndReindex(
     db: Database,
@@ -1097,38 +1299,54 @@ export function scheduleClearAndReindex(
     const worker =
         typeof readMessages === "function" ? undefined : readMessages.reconciliationWorker;
     if (worker?.disposed) return;
-    worker?.cancel(sessionId);
+    const undo = unrecordedUndos.get(sessionId) ?? { ask: false };
+    let removed: number | undefined;
+    try {
+        if (removedMessageId !== undefined)
+            removed = indexedMessage(db, sessionId, removedMessageId)?.ordinal;
+    } catch (error) {
+        logIndexingError(sessionId, "position of a removed message", error);
+    }
+    if (removed === undefined) undo.ask = true;
+    else undo.kept = Math.min(undo.kept ?? removed - 1, removed - 1);
+    unrecordedUndos.set(sessionId, undo);
+    startUndo(db, sessionId, readMessages);
+}
+
+/** Stop the work on the old history, record the undo, and go on behind the kept part. */
+function startUndo(
+    db: Database,
+    sessionId: string,
+    readMessages: MessageReconciliationSource,
+): void {
+    if (typeof readMessages !== "function") readMessages.reconciliationWorker?.cancel(sessionId);
+    heapHolder.sources.set(sessionId, readMessages);
     invalidateIncrementalWork(sessionId);
     const epoch = getMessageIndexEpoch(sessionId);
     heapHolder.reconciledSessions.delete(sessionId);
     heapHolder.reconciledSnapshots.delete(sessionId);
     heapHolder.reconciliationScheduledSessions.add(sessionId);
 
-    let recorded = false;
-    if (removedMessageId !== undefined) {
+    const undo = unrecordedUndos.get(sessionId);
+    if (undo && !undo.ask && undo.kept !== undefined) {
+        const { kept } = undo;
         try {
-            recorded = withSqliteNonWaitingBackgroundWriter(() =>
-                markMessageRemoved(db, sessionId, removedMessageId),
-            );
+            withSqliteNonWaitingBackgroundWriter(() => markMessagesUndone(db, sessionId, kept));
+            unrecordedUndos.delete(sessionId);
         } catch (error) {
             logIndexingError(sessionId, "undo record", error);
         }
     }
-    // An earlier undo that could not be recorded may reach further back than this one.
-    if (unrecordedUndos.has(sessionId)) recorded = false;
-    if (!recorded) unrecordedUndos.set(sessionId, removedMessageId);
 
     const existing = heapHolder.clearAndReindexScheduledSessions.get(sessionId);
-    const pending: PendingUndo = existing ?? { source: readMessages, recorded };
+    const pending: PendingUndo = existing ?? { source: readMessages };
     pending.source = readMessages;
-    pending.removedMessageId = removedMessageId;
-    pending.recorded = recorded;
-    if (!recorded) {
+    if (unrecordedUndos.has(sessionId)) {
         // Recording takes a few small reads and one small write. It does not wait for
         // boot quiet: until it is done, other processes can still find the undone text.
         defer(() => {
             if (getMessageIndexEpoch(sessionId) !== epoch) return;
-            void recordUndo(db, sessionId, pending, epoch).catch((error) => {
+            void recordUndo(db, sessionId, pending.source, epoch).catch((error) => {
                 if (getMessageIndexEpoch(sessionId) === epoch)
                     logIndexingError(sessionId, "undo record", error);
             });
@@ -1147,11 +1365,10 @@ export function scheduleClearAndReindex(
             const current = () => getMessageIndexEpoch(sessionId) === startEpoch;
             let retryDelay: number | undefined;
             void (async () => {
-                const recordedNow =
-                    pending.recorded || (await recordUndo(db, sessionId, pending, startEpoch));
+                const recorded = await recordUndo(db, sessionId, pending.source, startEpoch);
                 if (!current()) return;
                 if (
-                    !recordedNow ||
+                    !recorded ||
                     !(await reconcileSessionIndex(db, sessionId, pending.source, startEpoch))
                 )
                     retryDelay = PREPARE_RETRY_MS;
@@ -1222,7 +1439,8 @@ export function clearSessionTracking(sessionId: string): void {
     heapHolder.clearAndReindexScheduledSessions.delete(sessionId);
     heapHolder.reconciledSessions.delete(sessionId);
     heapHolder.reconciledSnapshots.delete(sessionId);
-    heapHolder.endCheckedSessions.delete(sessionId);
+    heapHolder.endReadSessions.delete(sessionId);
+    heapHolder.sources.delete(sessionId);
     heapHolder.sweeps.delete(sessionId);
     heapHolder.stalledSessions.delete(sessionId);
     heapHolder.reconciliationScheduledSessions.delete(sessionId);
@@ -1272,7 +1490,8 @@ export function __resetMessageIndexAsyncForTests(): void {
     }
     heapHolder.reconciledSessions.clear();
     heapHolder.reconciledSnapshots.clear();
-    heapHolder.endCheckedSessions.clear();
+    heapHolder.endReadSessions.clear();
+    heapHolder.sources.clear();
     heapHolder.sweeps.clear();
     heapHolder.stalledSessions.clear();
     heapHolder.reconciliationScheduledSessions.clear();

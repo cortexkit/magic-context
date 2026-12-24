@@ -38,8 +38,10 @@ import {
     countRawSessionMessageOrdinalsFromDb,
     countStoredRawSessionMessagesFromDb,
     hasRawSessionMessageByIdFromDb,
+    leadInFromIds,
     type RawBoundaryEndpoint,
     type RawMessage,
+    type RawMessageLeadIn,
     type RawMessageOrdinalAnchor,
     type RawMessageOrdinalEntry,
     type RawMessageParts,
@@ -47,6 +49,8 @@ import {
     readRawSessionBoundaryEndpointsFromDb,
     readRawSessionMessageByIdFromDb,
     readRawSessionMessageIdOrdinalsForRangeFromDb,
+    readRawSessionMessageIdPageFromDb,
+    readRawSessionMessageIdsBeforeFromDb,
     readRawSessionMessageOrdinalByIdFromDb,
     readRawSessionMessageOrdinalPageFromDb,
     readRawSessionMessagePageFromDb,
@@ -910,6 +914,45 @@ export function readRawSessionMessageRange(
 readRawSessionMessages.readPage = readRawSessionMessagePage;
 readRawSessionMessages.getCount = getRawSessionMessageOrdinalCount;
 readRawSessionMessages.prepare = prepareRawSessionOrdinals;
+readRawSessionMessages.readIds = readRawSessionMessageIdPage;
+readRawSessionMessages.findPartsById = readRawSessionMessagePartsById;
+readRawSessionMessages.readBefore = readRawSessionMessagesBefore;
+
+/** Ids by position, without parts. Undefined when this process has no OpenCode 1 store. */
+function readRawSessionMessageIdPage(
+    sessionId: string,
+    afterOrdinal: number,
+    limit: number,
+): string[] | undefined {
+    if (sessionProviders.has(sessionId) || !openCodeDbExists()) return undefined;
+    return withReadOnlySessionDb((db) =>
+        readRawSessionMessageIdPageFromDb(db, sessionId, afterOrdinal, limit),
+    );
+}
+
+/** The messages directly in front of one, found from its own key and not by position. */
+function readRawSessionMessagesBefore(
+    sessionId: string,
+    message: RawMessage,
+    distance: number,
+): RawMessageLeadIn | null {
+    const { id, createdAt } = message;
+    if (typeof createdAt !== "number" || sessionProviders.has(sessionId) || !openCodeDbExists())
+        return null;
+    return withReadOnlySessionDb((db) =>
+        leadInFromIds(
+            message,
+            distance,
+            readRawSessionMessageIdsBeforeFromDb(
+                db,
+                sessionId,
+                { id, timeCreated: createdAt },
+                distance,
+            ),
+            (previous) => readRawSessionMessagePartsByIdFromDb(db, sessionId, previous),
+        ),
+    );
+}
 
 /**
  * Prepare rank checkpoints on a worker for every newly touched file session.
@@ -1353,6 +1396,7 @@ export function readRawSessionMessageById(sessionId: string, messageId: string):
     return withReadOnlySessionDb((db) => readRawSessionMessageByIdFromDb(db, sessionId, messageId));
 }
 readRawSessionMessageById.prepare = prepareRawSessionOrdinals;
+readRawSessionMessageById.readBefore = readRawSessionMessagesBefore;
 
 function readRawSessionMessagesFromSource(sessionId: string): RawMessage[] {
     const provider = sessionProviders.get(sessionId)?.provider;

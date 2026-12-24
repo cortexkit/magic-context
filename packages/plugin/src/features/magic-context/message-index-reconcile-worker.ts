@@ -12,12 +12,13 @@ import {
     getReplacedTextBytes,
     indexBoundedMessagePage,
     MESSAGE_INDEX_MAX_FTS_BYTES,
-    MessageIndexPageTooLarge,
+    MessageIndexDiverged,
+    MessageIndexPageUnmapped,
     type MessageIndexSource,
     readIndexFloor,
     toMessageIndexSource,
 } from "./message-index";
-import { type SweepStep, sweepSearchTexts } from "./message-index-sweep";
+import { applyComparison, compareStoredTexts, type SweepStep } from "./message-index-sweep";
 import { removeUndoneRows, type UndoneRemovalProgress } from "./message-index-undo";
 
 const MAX_RAW_BYTES = 8 * 1024 * 1024;
@@ -34,6 +35,8 @@ export interface ReconcilePageInput {
     cursor: number;
     watermark: number;
     after?: RawMessageOrdinalAnchor;
+    /** The indexed message at the cursor. The page is read behind it on the host. */
+    previousId?: string;
     cancelled: SharedArrayBuffer;
     indexCoordination: SharedArrayBuffer;
     indexOwner: number;
@@ -49,10 +52,8 @@ export type ReconcilePageResult =
           dirty: boolean;
       }
     | { kind: "stale" | "cancelled" | "gap" | "busy" }
-    | {
-          kind: "fallback";
-          reason: "raw-row-limit" | "dirty-raw-page-limit" | "dirty-byte-limit" | "legacy-unmapped";
-      };
+    | { kind: "diverged"; ordinal: number }
+    | { kind: "fallback"; reason: "raw-row-limit" | "legacy-unmapped" };
 
 export interface UndoneRemovalInput {
     sessionId: string;
@@ -96,7 +97,10 @@ export interface SweepPageInput {
 
 export type SweepPageResult = ({ kind: "swept" } & SweepStep) | { kind: "cancelled" | "busy" };
 
-/** Compare one page of stored search texts; see `message-index-sweep.ts`. */
+/**
+ * Compare one step of stored search texts; see `message-index-sweep.ts`. The reads come
+ * before the permit, because a turn that starts meanwhile waits for its holder.
+ */
 export async function sweepFtsPage(
     db: Database,
     input: SweepPageInput,
@@ -105,14 +109,21 @@ export async function sweepFtsPage(
     const cancellation = new Int32Array(input.cancelled);
     const host = new V2StoreReader(input.hostPath, readers);
     try {
+        if (Atomics.load(cancellation, 0) !== 0) return { kind: "cancelled" };
+        const plan = compareStoredTexts(db, input.sessionId, {
+            readMessage: (messageId) => {
+                const row = host.messageById(input.sessionId, messageId);
+                return row ? rawMessagePage([row], 0)[0] : null;
+            },
+            readIds: (after, limit) => [
+                ...host.messageIdOrdinals(input.sessionId, after + 1, after + limit).keys(),
+            ],
+        });
         return await withIndexChunk(input, (): SweepPageResult => {
             if (Atomics.load(cancellation, 0) !== 0) return { kind: "cancelled" };
             try {
                 const step = withSqliteBackgroundWriter(() =>
-                    sweepSearchTexts(db, input.sessionId, (messageId) => {
-                        const row = host.messageById(input.sessionId, messageId);
-                        return row ? rawMessagePage([row], 0)[0] : null;
-                    }),
+                    applyComparison(db, input.sessionId, plan),
                 );
                 return { kind: "swept", ...step };
             } catch (error) {
@@ -148,17 +159,17 @@ export async function reconcileFtsPage(
         let bytes = 0;
         let rawRemaining = MAX_RAW_BYTES;
         let end = input.cursor;
-        let after = input.after;
+        const anchorId = input.after?.id ?? input.previousId;
+        let lastId = anchorId;
         let short = false;
         const expectedEnd = Math.min(input.watermark, input.cursor + MAX_BATCH_ROWS);
         const fingerprints: string[] = [];
         while (end < expectedEnd) {
             if (!current()) return { kind: "cancelled" };
-            const row = host.reconciliationRow(input.sessionId, end, after?.id, rawRemaining);
+            const row = host.reconciliationRow(input.sessionId, end, lastId, rawRemaining);
             if (row === "missing-anchor") return { kind: "stale" };
             if (row === "oversized") {
                 if (!sources.length) return { kind: "fallback", reason: "raw-row-limit" };
-                if (dirty) return { kind: "fallback", reason: "dirty-raw-page-limit" };
                 break;
             }
             if (!row) {
@@ -175,20 +186,14 @@ export async function reconcileFtsPage(
             }
             // Deleting old text costs the writer as much as inserting new text.
             size += getReplacedTextBytes(db, input.sessionId, source);
-            if (bytes + size > MAX_BATCH_BYTES) {
-                if (dirty) return { kind: "fallback", reason: "dirty-byte-limit" };
-                // Old text from before the size limit can fill a page by itself.
-                if (sources.length > 0) break;
-            }
+            // Old text from before the size limit can fill a page by itself.
+            if (bytes + size > MAX_BATCH_BYTES && sources.length > 0) break;
             bytes += size;
             sources.push(source);
             fingerprints.push(row.digest);
             rawRemaining -= row.bytes;
             end++;
-            after =
-                typeof source.createdAt === "number"
-                    ? { id: source.id, timeCreated: source.createdAt }
-                    : undefined;
+            lastId = source.id;
         }
         const pageEnd = short ? expectedEnd : end;
         if (observer?.projected) await observer.projected(current);
@@ -201,7 +206,7 @@ export async function reconcileFtsPage(
                 !host.matchesReconciliationPage(
                     input.sessionId,
                     input.cursor,
-                    input.after?.id,
+                    anchorId,
                     MAX_RAW_BYTES,
                     fingerprints,
                     short,
@@ -210,17 +215,15 @@ export async function reconcileFtsPage(
             )
                 return { kind: current() ? "stale" : "cancelled" };
             let holdMs: number | undefined;
-            let writtenBytes = bytes;
             try {
                 withSqliteBackgroundWriter(() =>
                     indexBoundedMessagePage(db, input.sessionId, sources, pageEnd, {
                         current,
                         start: input.cursor,
                         floor,
-                        maxBytes: MAX_BATCH_BYTES,
-                        onBytes: (size) => {
-                            writtenBytes = size;
-                        },
+                        ...(anchorId
+                            ? { predecessor: { ordinal: input.cursor, id: anchorId } }
+                            : {}),
                         onCommit: (ms) => {
                             holdMs = ms;
                         },
@@ -228,17 +231,29 @@ export async function reconcileFtsPage(
                     }),
                 );
             } catch (error) {
-                if (error instanceof MessageIndexPageTooLarge)
-                    return { kind: "fallback", reason: error.reason };
+                if (error instanceof MessageIndexPageUnmapped)
+                    return { kind: "fallback", reason: "legacy-unmapped" };
+                if (error instanceof MessageIndexDiverged)
+                    return { kind: "diverged", ordinal: error.ordinal };
                 if (isTransientSqliteError(error)) return { kind: "busy" };
                 throw error;
             }
             if (!current()) return { kind: "cancelled" };
             const cursor = getMessageIndexReconciliationStartOrdinal(db, input.sessionId);
             if (holdMs === undefined || cursor !== end) return { kind: "stale" };
-            return end === input.cursor
-                ? { kind: "gap" }
-                : { kind: "committed", cursor, after, bytes: writtenBytes, holdMs, dirty };
+            if (end === input.cursor) return { kind: "gap" };
+            const last = sources.at(-1);
+            return {
+                kind: "committed",
+                cursor,
+                after:
+                    last && typeof last.createdAt === "number"
+                        ? { id: last.id, timeCreated: last.createdAt }
+                        : undefined,
+                bytes,
+                holdMs,
+                dirty,
+            };
         };
         observer?.admitting?.();
         return await withIndexChunk(input, write);

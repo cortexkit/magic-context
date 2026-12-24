@@ -365,8 +365,12 @@ test("skipped split-part text still counts toward the raw page limit", async () 
             bytes: 0,
         });
         markMessageIndexDirty(fixture.db, "large", 1);
-        expect(await reconcileFtsPage(fixture.db, page)).toMatchObject({ kind: "fallback" });
-        expect(getLastIndexedOrdinal(fixture.db, "large")).toBe(6);
+        // A repair ends its page at the same limit and goes on behind it.
+        expect(await reconcileFtsPage(fixture.db, page)).toMatchObject({
+            kind: "committed",
+            cursor: 3,
+        });
+        expect(getLastIndexedOrdinal(fixture.db, "large")).toBe(3);
     } finally {
         await fixture.cleanup();
     }

@@ -149,12 +149,17 @@ test("oversized indexing uses short identity chunks, records its omission, and l
         expect(getLastIndexedOrdinal(db, "chunks")).toBe(1);
         expect(db.prepare("SELECT COUNT(*) AS n FROM message_history_fts").get()).toEqual({ n: 0 });
         expect(
-            await indexSingleMessageOffThread(db, "chunks", {
-                id: "normal",
-                ordinal: 2,
-                role: "user",
-                parts: [{ type: "text", text: "searchable sentinel" }],
-            }),
+            await indexSingleMessageOffThread(
+                db,
+                "chunks",
+                {
+                    id: "normal",
+                    ordinal: 2,
+                    role: "user",
+                    parts: [{ type: "text", text: "searchable sentinel" }],
+                },
+                { previousId: "large", between: [] },
+            ),
         ).toBe(true);
         expect(
             db

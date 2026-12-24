@@ -21,6 +21,7 @@ import {
     indexMessagesAfterOrdinal,
     indexSingleMessage,
     MESSAGE_INDEX_MAX_FTS_BYTES,
+    MessageIndexDiverged,
     markMessageIndexDirty,
     messageIndexSkipKey,
 } from "./message-index";
@@ -337,16 +338,13 @@ describe("a reconciliation that passes messages it indexed before", () => {
         expect(danglingMapRows()).toEqual([]);
     });
 
-    it.each([
-        ["message", { id: "another" }],
-        ["role", { role: "assistant" }],
-    ])("replaces a row with the same text but another %s", (_, change) => {
+    it("replaces a row with the same text but another role", () => {
         const before = [message(1), message(2), message(3)];
         indexMessagesAfterOrdinal(db, SESSION, before, 0);
         db.prepare(
             "UPDATE message_history_index SET last_indexed_ordinal = 0 WHERE session_id = ?",
         ).run(SESSION);
-        const changed = { ...message(3), ...change };
+        const changed = { ...message(3), role: "assistant" };
         indexMessagesAfterOrdinal(db, SESSION, [message(1), message(2), changed], 0);
         expect(
             db
@@ -357,10 +355,29 @@ describe("a reconciliation that passes messages it indexed before", () => {
         ).toEqual([{ id: changed.id, role: changed.role, content: originalText(3) }]);
     });
 
+    it("refuses a page with another message at an indexed position", () => {
+        indexMessagesAfterOrdinal(db, SESSION, [message(1), message(2), message(3)], 0);
+        db.prepare(
+            "UPDATE message_history_index SET last_indexed_ordinal = 0 WHERE session_id = ?",
+        ).run(SESSION);
+        const page = [message(1), message(2), { ...message(3), id: "another" }];
+        expect(() => indexMessagesAfterOrdinal(db, SESSION, page, 0)).toThrow(MessageIndexDiverged);
+        expect(getLastIndexedOrdinal(db, SESSION)).toBe(0);
+        expect([...indexedTexts().keys()]).toEqual(["m-1", "m-2", "m-3"]);
+    });
+
     it("gives a message of another role no search row", () => {
         const system = { ...message(2), role: "system" };
         indexMessagesAfterOrdinal(db, SESSION, [message(1), system], 0);
-        indexSingleMessage(db, SESSION, { ...message(3), role: "system" });
+        indexSingleMessage(
+            db,
+            SESSION,
+            { ...message(3), role: "system" },
+            undefined,
+            undefined,
+            undefined,
+            system.id,
+        );
         expect(getLastIndexedOrdinal(db, SESSION)).toBe(3);
         expect([...indexedTexts().keys()]).toEqual(["m-1"]);
     });
@@ -779,7 +796,10 @@ describe("the stored version of a source", () => {
         const [first, second] = [1, 2].map((ordinal) => ({ ...message(ordinal), version }));
         if (!first || !second) throw new Error("missing fixture");
         indexMessagesAfterOrdinal(db, SESSION, [first], 0, 1);
-        await indexSingleMessageOffThread(db, SESSION, second);
+        await indexSingleMessageOffThread(db, SESSION, second, {
+            previousId: first.id,
+            between: [],
+        });
         const [reconciled, live] = storedVersions();
         expect(live).toBe(reconciled as string);
 

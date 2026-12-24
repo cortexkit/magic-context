@@ -1,9 +1,6 @@
 import { scheduleIncrementalIndex } from "@magic-context/core/features/magic-context/message-index-async";
 import type { Database } from "@magic-context/core/shared/sqlite";
-import {
-	isPiOrdinalAlignmentUnanchored,
-	resolvePiOrdinalAlignment,
-} from "./pi-ordinal-alignment";
+import { createPiMessageSource } from "./message-index-source-pi";
 import { convertPiAssistantEntryById } from "./read-session-pi";
 
 export interface PiMessageEndIndexDeps {
@@ -65,15 +62,16 @@ export function schedulePiAssistantIndexOnMessageEnd(
 		db,
 		sessionId,
 		schedulingId,
-		() => {
-			const branch = session.readBranch();
-			const entryId = storedId ?? findEntryIdForMessage(branch, endedMessage);
-			if (!entryId || !branch) return null;
-			// The index files messages under stored ordinals; while those cannot
-			// be placed on this branch the message waits for a later index pass.
-			const alignment = resolvePiOrdinalAlignment(db, sessionId, branch);
-			if (isPiOrdinalAlignmentUnanchored(alignment)) return null;
-			return convertPiAssistantEntryById(branch, entryId, alignment.offset);
-		},
+		createPiMessageSource(
+			db,
+			sessionId,
+			session.readBranch,
+			(branch, offset) => {
+				const entryId = storedId ?? findEntryIdForMessage(branch, endedMessage);
+				return entryId
+					? convertPiAssistantEntryById(branch, entryId, offset)
+					: null;
+			},
+		),
 	);
 }

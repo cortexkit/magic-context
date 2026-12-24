@@ -627,17 +627,24 @@ describe("evaluateTaskGate", () => {
                     .get(),
             ).toBeNull();
             expect(evaluateTaskGate("retrospective", context)).toBe(true);
-            context.retrospectiveWatermarkMs = 300;
+            // One index write changes the row more than once, and each change raises its time
+            // by at least a millisecond, also while the clock stands still.
+            const indexed = db
+                .prepare("SELECT updated_at FROM message_history_index WHERE session_id = ?")
+                .get("bridge") as { updated_at: number };
+            expect(indexed.updated_at).toBeLessThan(400);
+            context.retrospectiveWatermarkMs = indexed.updated_at;
             expect(evaluateTaskGate("retrospective", context)).toBe(false);
 
             Date.now = () => 400;
-            indexSingleMessage(db, "bridge", {
+            const second = {
                 id: "second",
                 ordinal: 2,
                 role: "user",
                 parts: [{ type: "text", text: "Second turn" }],
                 createdAt: 400,
-            });
+            };
+            indexSingleMessage(db, "bridge", second, undefined, undefined, undefined, "first");
             expect(evaluateTaskGate("retrospective", context)).toBe(true);
         } finally {
             Date.now = originalNow;

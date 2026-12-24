@@ -1,4 +1,11 @@
-import type { BoundedMessageReconciliationSource } from "@magic-context/core/features/magic-context/message-index-async";
+import type {
+	BoundedMessageReconciliationSource,
+	ReadSingleMessage,
+} from "@magic-context/core/features/magic-context/message-index-async";
+import type {
+	RawMessage,
+	RawMessageLeadIn,
+} from "@magic-context/core/hooks/magic-context/read-session-raw";
 import type { Database } from "@magic-context/core/shared/sqlite";
 import {
 	isPiOrdinalAlignmentUnanchored,
@@ -7,6 +14,8 @@ import {
 import {
 	convertEntriesToRawMessagePage,
 	countPiRawMessages,
+	outlineEntriesAsRawMessages,
+	readPiMessagesBefore,
 } from "./read-session-pi";
 
 /**
@@ -30,6 +39,7 @@ export function createPiIndexSource(
 	let entries: readonly unknown[] = [];
 	let offset = 0;
 	let current = false;
+	let ids: string[] | undefined;
 	const use = (branch: readonly unknown[] | undefined): boolean => {
 		if (!branch) return false;
 		const alignment = resolvePiOrdinalAlignment(db, sessionId, branch);
@@ -37,6 +47,7 @@ export function createPiIndexSource(
 		if (isPiOrdinalAlignmentUnanchored(alignment)) return false;
 		entries = branch;
 		offset = alignment.offset;
+		ids = undefined;
 		return true;
 	};
 	const refresh = (): boolean => {
@@ -52,5 +63,54 @@ export function createPiIndexSource(
 		},
 		readPage: (_session, after, limit, watermark) =>
 			convertEntriesToRawMessagePage(entries, after, limit, watermark, offset),
+		// One walk over the branch serves every step that compares ids.
+		readIds: (_session, after, limit) => {
+			ids ??= outlineEntriesAsRawMessages(entries, offset).map(
+				(message) => message.id,
+			);
+			return ids.slice(after, after + limit);
+		},
+		readBefore: (_session, message, distance) =>
+			readPiMessagesBefore(entries, message, distance),
+		branchIds: () => {
+			const branch = readBranch() ?? scheduledBranch;
+			return (
+				branch &&
+				outlineEntriesAsRawMessages(branch).map((message) => message.id)
+			);
+		},
 	};
+}
+
+/**
+ * One message of a Pi session for a live write. The branch is read when the write
+ * runs, so the message, its position and what is in front of it belong together.
+ */
+export function createPiMessageSource(
+	db: Database,
+	sessionId: string,
+	readBranch: () => readonly unknown[] | undefined,
+	convert: (
+		branch: readonly unknown[],
+		ordinalOffset: number,
+	) => RawMessage | null,
+): ReadSingleMessage {
+	let branch: readonly unknown[] | undefined;
+	const read = (): RawMessage | null => {
+		branch = readBranch();
+		if (!branch) return null;
+		// The index files messages under stored ordinals; while those cannot be
+		// placed on this branch the message waits for a later index run.
+		const alignment = resolvePiOrdinalAlignment(db, sessionId, branch);
+		return isPiOrdinalAlignmentUnanchored(alignment)
+			? null
+			: convert(branch, alignment.offset);
+	};
+	const readBefore = (
+		_session: string,
+		message: RawMessage,
+		distance: number,
+	): RawMessageLeadIn | null =>
+		branch ? readPiMessagesBefore(branch, message, distance) : null;
+	return Object.assign(read, { readBefore });
 }

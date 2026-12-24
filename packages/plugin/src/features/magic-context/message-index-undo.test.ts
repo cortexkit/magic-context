@@ -300,22 +300,34 @@ describe("the kept part of an undo", () => {
         expect(found(db, "needle4")).toEqual([]);
     });
 
-    it.each([
-        ["no message in common", true],
-        ["a branch that cannot be read", false],
-    ])("rebuilds the whole index in bounded steps: %s", async (_, ready) => {
+    it("rebuilds the whole index when no message is in common", async () => {
         const before = history(250);
         const host = hostOf(before);
         indexMessagesAfterOrdinal(db, SESSION, before, 0);
         host.messages = before.map((entry) => message(`x-${entry.ordinal}`, entry.ordinal, "new"));
-        host.ready = ready;
         scheduleClearAndReindex(db, SESSION, host);
         await settled();
         expect(found(db, "shared")).toEqual([]);
-        expect(getLastIndexedOrdinal(db, SESSION)).toBe(ready ? 250 : 0);
+        expectIndexMatches(host.messages);
+    });
+
+    it("waits for a branch that cannot be read, and then keeps the common part", async () => {
+        const before = history(250);
+        const host = hostOf(before);
+        indexMessagesAfterOrdinal(db, SESSION, before, 0);
+        stampRows();
+        const rows = storedRows(180);
+        host.messages = before.slice(0, 180);
+        host.ready = false;
+        scheduleClearAndReindex(db, SESSION, host);
+        await settled();
+        // Nobody knows yet what is undone, so the search is closed and nothing is deleted.
+        expect(isMessageIndexSearchable(SESSION)).toBe(false);
+        expect(count("message_history_source")).toBe(250);
         host.ready = true;
         scheduleReconciliation(db, SESSION, host);
         await settled();
+        expect(storedRows()).toEqual(rows);
         expectIndexMatches(host.messages);
     });
 });
@@ -615,15 +627,26 @@ describe("an interrupted undo", () => {
         expectIndexMatches(host.messages);
     });
 
-    it("leaves the index alone when another store holds the session", async () => {
+    it("leaves the index alone when another store has nothing or less of the session", async () => {
+        const before = history(30);
+        indexMessagesAfterOrdinal(db, SESSION, before, 0);
+        for (const older of [[], before.slice(0, 12)]) {
+            restart();
+            scheduleReconciliation(db, SESSION, hostOf(older));
+            await settled();
+            expectIndexMatches(before);
+        }
+    });
+
+    it("follows a host that has another history of the session", async () => {
+        // An index whose end is not the host's could never take up a new message.
         const before = history(30);
         indexMessagesAfterOrdinal(db, SESSION, before, 0);
         restart();
-        scheduleReconciliation(db, SESSION, hostOf([]));
+        const other = [message("unrelated", 1, "else")];
+        scheduleReconciliation(db, SESSION, hostOf(other));
         await settled();
-        scheduleReconciliation(db, SESSION, hostOf([message("unrelated", 1, "else")]));
-        await settled();
-        expectIndexMatches(before);
+        expectIndexMatches(other);
     });
 
     it.each([

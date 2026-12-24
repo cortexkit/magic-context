@@ -37,7 +37,7 @@ import {
     scheduleReconciliation,
 } from "./message-index-async";
 import { createMessageIndexReconciler } from "./message-index-reconcile-client";
-import { sweepSearchTexts } from "./message-index-sweep";
+import { type SweepHost, sweepSearchTexts } from "./message-index-sweep";
 import {
     findKeptOrdinal,
     markMessagesUndone,
@@ -237,8 +237,8 @@ describe("rows of older versions", () => {
         expect(found("edited")).toEqual(["m-5"]);
     });
 
-    it("a search row that v0.49.160 left behind a recorded edit is replaced", async () => {
-        // A repair of v0.49.160 rewrote only its first page. For a later message it
+    it("a search row that v0.49.162 left behind a recorded edit is replaced", async () => {
+        // A repair of v0.49.162 rewrote only its first page. For a later message it
         // stored the new source, but kept the search row with the old text.
         indexSingleMessage(db, SESSION, edited(205));
         db.prepare(
@@ -254,7 +254,7 @@ describe("rows of older versions", () => {
     });
 
     /**
-     * Versions up to 0.49.160 added a second row when they wrote a message without a
+     * Versions up to 0.49.162 added a second row when they wrote a message without a
      * recorded source again, and mapped that one. Rows from before the map, like the
      * first one here, get their entry from the backfill.
      */
@@ -292,7 +292,7 @@ describe("rows of older versions", () => {
 
         it("leaves nothing behind an edit or an undo", async () => {
             expect(await indexSingleMessageOffThread(db, SESSION, edited(205))).toBe(true);
-            expect(found("secretword205 OR outdatedword")).toEqual([]);
+            expect([...found("secretword205"), ...found("outdatedword")]).toEqual([]);
             scheduleClearAndReindex(db, SESSION, hostWith([], 200), "m-201");
             await settled();
             expect(found("edited")).toEqual([]);
@@ -466,6 +466,16 @@ describe("the one-time comparison of stored texts", () => {
                 .get(messageIndexSweptKey(SESSION)) as { value: string } | null
         )?.value;
 
+    /** All steps of the comparison, without the pauses between them. */
+    function sweep(readMessage: SweepHost["readMessage"]) {
+        let repaired = 0;
+        for (;;) {
+            const step = sweepSearchTexts(db, SESSION, { readMessage });
+            repaired += step.repaired;
+            if (step.state !== "more") return { state: step.state, repaired };
+        }
+    }
+
     it("reads only the messages that differ, and only once per chat", async () => {
         outdate(5, 205);
         const reads: string[] = [];
@@ -476,7 +486,7 @@ describe("the one-time comparison of stored texts", () => {
             return readPage(session, after, limit, through);
         };
         await restart(host);
-        expect(found("secretword5 OR secretword205")).toEqual([]);
+        expect([...found("secretword5"), ...found("secretword205")]).toEqual([]);
         expect(found("edited").sort()).toEqual(["m-205", "m-5"]);
         // The first read compares the end of the index.
         expect(reads).toEqual([`${MESSAGES}+1`, "5+1", "205+1"]);
@@ -505,8 +515,10 @@ describe("the one-time comparison of stored texts", () => {
         indexMessagesAfterOrdinal(db, OTHER, messages, 0);
         const positions: string[] = [];
         for (let state = "more"; state === "more"; ) {
-            state = sweepSearchTexts(db, OTHER, () => {
-                throw new Error("nothing differs, so nothing may be read");
+            state = sweepSearchTexts(db, OTHER, {
+                readMessage: () => {
+                    throw new Error("nothing differs, so nothing may be read");
+                },
             }).state;
             positions.push(
                 (
@@ -527,21 +539,21 @@ describe("the one-time comparison of stored texts", () => {
         const never = () => {
             throw new Error("nothing differs, so nothing may be read");
         };
-        expect(sweepSearchTexts(db, SESSION, never).state).toBe("waiting");
+        expect(sweep(never).state).toBe("waiting");
         expect(progress()).toBeUndefined();
         db.exec("UPDATE message_fts_rowid_map_backfill_state SET completed = 1");
-        expect(sweepSearchTexts(db, SESSION, never)).toEqual({ state: "done", repaired: 0 });
+        expect(sweep(never)).toEqual({ state: "done", repaired: 0 });
     });
 
     it("removes outdated text of a message that the host no longer has", () => {
         outdate(205);
-        expect(sweepSearchTexts(db, SESSION, () => null).repaired).toBe(1);
+        expect(sweep(() => null).repaired).toBe(1);
         expect(found("secretword205")).toEqual([]);
     });
 
     it("does not put back a text that another process replaced meanwhile", () => {
         outdate(205);
-        sweepSearchTexts(db, SESSION, () => {
+        sweep(() => {
             indexSingleMessage(db, SESSION, message(205, "newest words", 3));
             return edited(205);
         });
@@ -596,7 +608,7 @@ describe("the one-time comparison of stored texts", () => {
             await worker.stop();
             raw.close();
         }
-        expect(found("secretword5 OR secretword205")).toEqual([]);
+        expect([...found("secretword5"), ...found("secretword205")]).toEqual([]);
         expect(progress()).toBe("done");
     });
 });

@@ -40,14 +40,14 @@ const deleteFtsRangeStatements = new WeakMap<Database, PreparedStatement>();
 const deleteIndexStatements = new WeakMap<Database, PreparedStatement>();
 const storedTextStatements = new WeakMap<Database, PreparedStatement>();
 const storedBytesStatements = new WeakMap<Database, PreparedStatement>();
+const searchRowIdStatements = new WeakMap<Database, PreparedStatement>();
+const sourceIdStatements = new WeakMap<Database, PreparedStatement>();
 const getMessageSourceStatements = new WeakMap<Database, PreparedStatement>();
 const upsertMessageSourceStatements = new WeakMap<Database, PreparedStatement>();
 const deleteMessageSourceStatements = new WeakMap<Database, PreparedStatement>();
 const deleteMessageSourceRangeStatements = new WeakMap<Database, PreparedStatement>();
-const deleteMessageFtsStatements = new WeakMap<Database, PreparedStatement>();
 const deleteFtsMapStatements = new WeakMap<Database, PreparedStatement>();
 const deleteFtsMapRangeStatements = new WeakMap<Database, PreparedStatement>();
-const deleteMessageFtsMapStatements = new WeakMap<Database, PreparedStatement>();
 /** Large documents are source-accounted but omitted from FTS to bound tokenization under the writer. */
 export const MESSAGE_INDEX_MAX_FTS_BYTES = 64 * 1024;
 const skipStatements = new WeakMap<Database, Map<string, PreparedStatement>>();
@@ -208,15 +208,48 @@ function getStoredBytesStatement(db: Database): PreparedStatement {
     let stmt = storedBytesStatements.get(db);
     if (!stmt) {
         stmt = db.prepare(
-            `SELECT coalesce(sum(length(CAST(content AS BLOB))),0) AS bytes
-             FROM message_history_fts WHERE rowid IN (
+            `SELECT length(CAST(content AS BLOB)) AS bytes
+             FROM message_history_fts WHERE rowid = (
                  SELECT fts_rowid FROM message_fts_rowid_map
-                 WHERE session_id = ? AND message_ordinal BETWEEN ? AND ?
+                 WHERE session_id = ? AND message_ordinal = ?
              )`,
         );
         storedBytesStatements.set(db, stmt);
     }
     return stmt;
+}
+
+/**
+ * The id of the message that the index has at a position. Messages indexed before
+ * their source was recorded are known by their search row only, and such a message
+ * without a text is not known at all.
+ */
+export function indexedIdAt(db: Database, sessionId: string, ordinal: number): string | undefined {
+    let source = sourceIdStatements.get(db);
+    if (!source) {
+        source = db.prepare(
+            `SELECT message_id AS id FROM message_history_source
+             WHERE session_id = ? AND message_ordinal = ? AND message_id != ''
+             ORDER BY rowid DESC LIMIT 1`,
+        );
+        sourceIdStatements.set(db, source);
+    }
+    let row = searchRowIdStatements.get(db);
+    if (!row) {
+        row = db.prepare(
+            `SELECT message_id AS id FROM message_history_fts
+             WHERE rowid = (
+                 SELECT fts_rowid FROM message_fts_rowid_map
+                 WHERE session_id = ? AND message_ordinal = ?
+             ) AND session_id = ?`,
+        );
+        searchRowIdStatements.set(db, row);
+    }
+    const known = (source.get(sessionId, ordinal) ?? row.get(sessionId, ordinal, sessionId)) as
+        | { id: string }
+        | null
+        | undefined;
+    return known?.id;
 }
 
 function getMessageSourceStatement(db: Database): PreparedStatement {
@@ -271,25 +304,6 @@ function getDeleteMessageSourceRangeStatement(db: Database): PreparedStatement {
     return stmt;
 }
 
-function getDeleteMessageFtsStatement(db: Database): PreparedStatement {
-    let stmt = deleteMessageFtsStatements.get(db);
-    if (!stmt) {
-        stmt = db.prepare(
-            `DELETE FROM message_history_fts
-             WHERE rowid IN (
-                 SELECT map.fts_rowid
-                 FROM message_history_source AS source
-                 JOIN message_fts_rowid_map AS map
-                   ON map.session_id = source.session_id
-                  AND map.message_ordinal = source.message_ordinal
-                 WHERE source.session_id = ? AND source.message_id = ?
-             )`,
-        );
-        deleteMessageFtsStatements.set(db, stmt);
-    }
-    return stmt;
-}
-
 function getDeleteFtsMapStatement(db: Database): PreparedStatement {
     let stmt = deleteFtsMapStatements.get(db);
     if (!stmt) {
@@ -306,23 +320,6 @@ function getDeleteFtsMapRangeStatement(db: Database): PreparedStatement {
             "DELETE FROM message_fts_rowid_map WHERE session_id = ? AND message_ordinal BETWEEN ? AND ?",
         );
         deleteFtsMapRangeStatements.set(db, stmt);
-    }
-    return stmt;
-}
-
-function getDeleteMessageFtsMapStatement(db: Database): PreparedStatement {
-    let stmt = deleteMessageFtsMapStatements.get(db);
-    if (!stmt) {
-        stmt = db.prepare(
-            `DELETE FROM message_fts_rowid_map
-             WHERE session_id = ?
-               AND message_ordinal = (
-                   SELECT message_ordinal
-                   FROM message_history_source
-                   WHERE session_id = ? AND message_id = ?
-               )`,
-        );
-        deleteMessageFtsMapStatements.set(db, stmt);
     }
     return stmt;
 }
@@ -605,8 +602,9 @@ function holdsSourceText(db: Database, sessionId: string, source: MessageIndexSo
     );
 }
 
-function getStoredBytes(db: Database, sessionId: string, from: number, through: number): number {
-    return (getStoredBytesStatement(db).get(sessionId, from, through) as { bytes: number }).bytes;
+function getStoredBytes(db: Database, sessionId: string, ordinal: number): number {
+    const row = getStoredBytesStatement(db).get(sessionId, ordinal) as { bytes: number } | null;
+    return row?.bytes ?? 0;
 }
 
 /**
@@ -622,15 +620,16 @@ export function getReplacedTextBytes(
     source: MessageIndexSource,
 ): number {
     if (isUnreachableSlot(source) || holdsSourceText(db, sessionId, source)) return 0;
-    return getStoredBytes(db, sessionId, source.ordinal, source.ordinal);
+    return getStoredBytes(db, sessionId, source.ordinal);
 }
 
 /**
- * Index one message at its position, which can have a row even behind the watermark:
- * a repair moves the watermark back, and the rows above it stay searchable until
- * they are passed again. Another edit up there may have failed unrecorded, because
- * only the lowest failed position is stored, so a row with a different text is
- * replaced here, or deleted when the message has no text to index any more.
+ * Index one message at its position, which has no other message. It can have a row of
+ * this one even behind the watermark: a repair moves the watermark back, and the rows
+ * above it stay searchable until they are passed again. Another edit up there may have
+ * failed unrecorded, because only the lowest failed position is stored, so a row with
+ * a different text is replaced here, or deleted when the message has no text to index
+ * any more.
  */
 export function indexMessageAtPosition(
     db: Database,
@@ -641,7 +640,7 @@ export function indexMessageAtPosition(
     const content = writeMessageSource(db, sessionId, source, now);
     if (isUnreachableSlot(source) || holdsSourceText(db, sessionId, { ...source, content }))
         return false;
-    if (getStoredBytes(db, sessionId, source.ordinal, source.ordinal) > 0)
+    if (getStoredBytes(db, sessionId, source.ordinal) > 0)
         deleteSearchRow(db, sessionId, source.ordinal);
     // Only user and assistant messages have content to index; see getIndexableContent.
     if (content.length === 0) return false;
@@ -703,8 +702,9 @@ export function isMessageIndexReconciledThrough(
  */
 export function clearIndexedMessagesInTransaction(db: Database, sessionId: string): void {
     deleteMessageIndexSkips(db, sessionId);
-    for (const key of [messageIndexUndoneKey(sessionId), messageIndexSweptKey(sessionId)])
-        skipStatement(db, "DELETE FROM schema_migrations_meta WHERE key=?").run(key);
+    skipStatement(db, "DELETE FROM schema_migrations_meta WHERE key=?").run(
+        messageIndexUndoneKey(sessionId),
+    );
     getDeleteFtsStatement(db).run(sessionId);
     deleteUnmappedMessageFtsRows(db, [sessionId]);
     getDeleteFtsMapStatement(db).run(sessionId);
@@ -760,6 +760,14 @@ export function getIndexableContent(role: string, parts: unknown[]): string {
     return "";
 }
 
+/**
+ * One live write. The index of a chat is a copy of one history, without a gap, from
+ * the first message to its end. So a live write either replaces the text of the same
+ * message at its position, or appends behind the end when `previousId`, the message in
+ * front of it on the host, is also the last one of the index. Everything else writes
+ * nothing. The dirty floor that was set before then stands for the message, and the
+ * next reconciliation compares the end of the index with the host.
+ */
 function indexSingleMessageInTransaction(
     db: Database,
     sessionId: string,
@@ -767,13 +775,15 @@ function indexSingleMessageInTransaction(
     now: number,
     mark: IndexMark,
     source: MessageIndexSource,
+    previousId: string | undefined,
 ): boolean {
     const undoneAfter = getUndoneIndexBoundary(db, sessionId);
     if (undoneAfter !== null && message.ordinal > undoneAfter) return false;
     const currentWatermark = getLastIndexedOrdinal(db, sessionId);
-    const dirtyFloor = getDirtyIndexFloor(db, sessionId);
+    const isSameMessage = indexedIdAt(db, sessionId, message.ordinal) === message.id;
 
     if (message.ordinal <= currentWatermark) {
+        if (!isSameMessage) return false;
         if (isIndexSourceCurrent(db, sessionId, source)) {
             recordIndexedMessageTime(db, sessionId, message.ordinal, message.createdAt);
             return false;
@@ -785,11 +795,6 @@ function indexSingleMessageInTransaction(
             return false;
         }
 
-        // A covered ordinal is a same-ID edit/redaction. Replace that one FTS
-        // document without moving the contiguous watermark. A message indexed before
-        // its source was recorded cannot be found by id, only by its position.
-        getDeleteMessageFtsStatement(db).run(sessionId, message.id);
-        getDeleteMessageFtsMapStatement(db).run(sessionId, sessionId, message.id);
         indexMessageAtPosition(db, sessionId, source, now);
         const behind = message.ordinal < currentWatermark ? message.ordinal + 1 : null;
         setIndexProgress(
@@ -802,15 +807,15 @@ function indexSingleMessageInTransaction(
         return true;
     }
 
-    // A live event may only extend the already-covered prefix by one ordinal.
-    // Out-of-order events leave their earliest missing ordinal dirty for the
-    // paged reconciler instead of moving the watermark across a hole.
-    if (
-        message.ordinal !== currentWatermark + 1 ||
-        (dirtyFloor !== null && dirtyFloor !== message.ordinal)
-    ) {
-        return false;
-    }
+    const dirtyFloor = getDirtyIndexFloor(db, sessionId);
+    const isBehindEnd =
+        message.ordinal === currentWatermark + 1 &&
+        (dirtyFloor === null || dirtyFloor === message.ordinal);
+    const isAppend =
+        currentWatermark === 0 ||
+        (previousId !== undefined && indexedIdAt(db, sessionId, currentWatermark) === previousId);
+    if (!isBehindEnd || !(isSameMessage || isAppend)) return false;
+    if (!isSameMessage && indexedIdAt(db, sessionId, message.ordinal) !== undefined) return false;
 
     const inserted = indexMessageAtPosition(db, sessionId, source, now);
 
@@ -831,6 +836,8 @@ export function indexSingleMessage(
     shouldCommit: () => boolean = () => true,
     preparedSource?: MessageIndexSource,
     placedMark?: IndexMark,
+    /** The host's message directly in front, read together with this one. */
+    previousId?: string,
 ): boolean {
     if (!shouldCommit()) return false;
     // Normalization and hashing never belong inside a SQLite write transaction.
@@ -861,6 +868,7 @@ export function indexSingleMessage(
             Date.now(),
             mark,
             source,
+            previousId,
         );
         if (!shouldCommit()) return false;
         db.exec("COMMIT");
@@ -885,6 +893,7 @@ export function indexMessagesAfterOrdinal(
     _lastIndexedOrdinal: number,
     finalWatermark: number = messages.length,
     floorBeforeRead?: IndexFloor,
+    predecessor?: PagePredecessor,
 ): number {
     return indexItemsAfterOrdinal(
         db,
@@ -894,6 +903,7 @@ export function indexMessagesAfterOrdinal(
         toMessageIndexSource,
         undefined,
         floorBeforeRead,
+        predecessor,
     );
 }
 
@@ -918,20 +928,29 @@ export interface MessageIndexPageFence {
     start: number;
     /** The floor as it was before the page was read from the host. */
     floor: IndexFloor;
-    maxBytes: number;
+    predecessor?: PagePredecessor;
     onCommit?(holdMs: number): void;
     onBegin?(): void;
-    onBytes?(bytes: number): void;
 }
 
-export class MessageIndexPageTooLarge extends Error {
-    constructor(readonly reason: "dirty-byte-limit" | "legacy-unmapped") {
-        super(reason);
-    }
-}
+/** Rows of the page have no entry in the rowid map yet, so they cannot be replaced. */
+export class MessageIndexPageUnmapped extends Error {}
 
 /** Another process changed the dirty floor after the page was read from the host. */
 export class MessageIndexPageOutdated extends Error {}
+
+/** The index has another message at a position of the page: the two histories differ there. */
+export class MessageIndexDiverged extends Error {
+    constructor(readonly ordinal: number) {
+        super(`the index has another message at ordinal ${ordinal}`);
+    }
+}
+
+/** The host's message at the position in front of a page. */
+export interface PagePredecessor {
+    ordinal: number;
+    id: string;
+}
 
 export function indexBoundedMessagePage(
     db: Database,
@@ -948,6 +967,7 @@ export function indexBoundedMessagePage(
         (source) => source,
         fence,
         fence.floor,
+        fence.predecessor,
     );
 }
 
@@ -959,6 +979,7 @@ function indexItemsAfterOrdinal<T extends { ordinal: number }>(
     toSource: (item: T) => MessageIndexSource,
     fence?: MessageIndexPageFence,
     floorBeforeRead?: IndexFloor,
+    predecessor?: PagePredecessor,
 ): number {
     const now = Date.now();
     let inserted = 0;
@@ -1002,26 +1023,20 @@ function indexItemsAfterOrdinal<T extends { ordinal: number }>(
             dirtyFloor <= Math.min(currentWatermark, finalWatermark) &&
             !messageFtsOrdinalRangeIsMapped(db, sessionId, dirtyFloor, currentWatermark)
         ) {
-            if (fence) throw new MessageIndexPageTooLarge("legacy-unmapped");
+            if (fence) throw new MessageIndexPageUnmapped("legacy-unmapped");
             db.exec("COMMIT");
             committed = true;
             logSlowWriteTransaction("message_index_reconcile", transactionStartedAt);
             return 0;
         }
 
-        if (dirtyFloor !== null && dirtyFloor <= finalWatermark) {
-            if (fence) {
-                const old = getStoredBytes(db, sessionId, dirtyFloor, finalWatermark);
-                let incoming = 0;
-                for (const source of sources.values())
-                    incoming += Buffer.byteLength(source.content);
-                if (old + incoming > fence.maxBytes)
-                    throw new MessageIndexPageTooLarge("dirty-byte-limit");
-                fence.onBytes?.(old + incoming);
-            }
-            // Rebuild only the portion represented by this source snapshot. A
-            // stale snapshot must never delete newer live rows beyond its end.
-            deleteIndexedOrdinalRange(db, sessionId, dirtyFloor, finalWatermark);
+        // The page may only go on with the history that is indexed already. Messages that
+        // another process indexed meanwhile are compared as well.
+        for (const { ordinal, id } of predecessor
+            ? [predecessor, ...sources.values()]
+            : sources.values()) {
+            const known = id === "" ? undefined : indexedIdAt(db, sessionId, ordinal);
+            if (known !== undefined && known !== id) throw new MessageIndexDiverged(ordinal);
         }
 
         const itemsByOrdinal = new Map<number, T>();

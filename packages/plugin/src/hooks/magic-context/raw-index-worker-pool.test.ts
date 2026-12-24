@@ -42,6 +42,7 @@ test("queued indexing does not spend its startup deadline before dispatch", asyn
                     role: "user",
                     parts: [{ type: "text", text: "queued source" }],
                 },
+                indexLeadIn: { previousId: "first", between: [] },
                 indexCoordination: coordination.buffer,
                 indexOwner: 2,
             },

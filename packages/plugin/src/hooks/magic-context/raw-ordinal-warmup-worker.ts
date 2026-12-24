@@ -161,24 +161,29 @@ serveWorkerJobs<RawOrdinalWarmupInput>(async (input, port) => {
             } else if (input.indexMessage) {
                 const { setHarness } = await import("../../shared/harness");
                 setHarness(input.harness ?? "opencode");
-                const [{ indexMessageInShortChunks }, { configureContextDatabasePragmas }] =
-                    await Promise.all([
-                        import("../../features/magic-context/message-index-bounded"),
-                        import("../../shared/sqlite-context-pragmas"),
-                    ]);
+                const [
+                    { indexMessageInShortChunks, liveWritesOf },
+                    { configureContextDatabasePragmas },
+                ] = await Promise.all([
+                    import("../../features/magic-context/message-index-bounded"),
+                    import("../../shared/sqlite-context-pragmas"),
+                ]);
                 configureContextDatabasePragmas(db);
                 const writer = db;
-                const message = input.indexMessage;
                 const cancellation = input.indexCancellation
                     ? new Int32Array(input.indexCancellation)
                     : undefined;
-                const result = await indexMessageInShortChunks(
-                    writer,
-                    input.sessionId,
-                    message,
-                    input,
-                    () => !cancellation || Atomics.load(cancellation, 0) === 0,
-                );
+                let result: Awaited<ReturnType<typeof indexMessageInShortChunks>> | undefined;
+                for (const write of liveWritesOf(input.indexMessage, input.indexLeadIn))
+                    result = await indexMessageInShortChunks(
+                        writer,
+                        input.sessionId,
+                        write.message,
+                        input,
+                        () => !cancellation || Atomics.load(cancellation, 0) === 0,
+                        write.previousId,
+                    );
+                if (!result) throw new Error("no message to index");
                 reply = {
                     kind: "indexed",
                     inserted: result.inserted,

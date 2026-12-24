@@ -128,16 +128,19 @@ test("OpenCode 2 indexes messages after the rebase and after an earlier reconcil
         expect(fullCounts).not.toHaveBeenCalled();
         expect(deltaCounts.mock.calls).toEqual([
             [sessionId, -1, 1],
-            // Once per process: nothing follows the last indexed message in the host.
-            [sessionId, 1, Number.MAX_SAFE_INTEGER],
+            // Each run counts what is new. The same small range gives the position of the
+            // last indexed message, which is compared with the host's.
+            [sessionId, 1, 1],
             [sessionId, 1, 3],
+            [sessionId, 1, 3],
+            [sessionId, 3, 4],
             [sessionId, 3, 4],
         ]);
         expect(pages.mock.calls.at(-1)?.[4]?.id).toBe("m-3");
         const pageCount = pages.mock.calls.length;
         await pass();
         expect(pages.mock.calls.length).toBe(pageCount);
-        expect(deltaCounts).toHaveBeenCalledTimes(4);
+        expect(deltaCounts).toHaveBeenCalledTimes(6);
 
         append(5, "checkpoint", "compaction");
         await pass();
