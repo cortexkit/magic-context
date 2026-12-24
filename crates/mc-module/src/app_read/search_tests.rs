@@ -523,8 +523,8 @@ async fn samples_v42() {
         json!({"field":"query"})
     );
 
-    // A phone's `context.search` is a `fed-phone:` exchange on ck-mc's
-    // management surface, relayed by Callosum (`PHONE_APP_METHODS`).
+    // Callosum relays a phone's request to this module's management surface.
+    // The caller's harness then starts with `fed-phone:`.
     let target = subc_protocol::RouteTarget::ManagementSurface {
         module_id: crate::MODULE_ID.into(),
     };
