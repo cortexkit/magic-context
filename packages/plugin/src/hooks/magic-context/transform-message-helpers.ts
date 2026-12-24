@@ -12,15 +12,18 @@ function isMeaningfulUserMessage(msg: MessageLike): boolean {
 }
 
 export function findSessionId(messages: MessageLike[]): string | null {
-    // Session ID is valid on any user message, including ignored ones
+    // Session ID is valid on any user message, including ignored ones. After a
+    // host checkpoint inside a long turn, the history head can cover the turn's
+    // only user message, and what is left names its session on other rows.
+    let other: string | null = null;
     for (let index = messages.length - 1; index >= 0; index -= 1) {
-        const message = messages[index];
-        if (message.info.role === "user" && typeof message.info.sessionID === "string") {
-            return message.info.sessionID;
-        }
+        const { role, sessionID } = messages[index].info;
+        if (typeof sessionID !== "string") continue;
+        if (role === "user") return sessionID;
+        other ??= sessionID;
     }
 
-    return null;
+    return other;
 }
 
 export function findLastUserMessageId(messages: MessageLike[]): string | null {
