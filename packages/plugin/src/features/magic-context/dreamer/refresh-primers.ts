@@ -94,8 +94,13 @@ export interface RefreshPrimersResult {
  * re-observed (lastObservedAt bumped) on every recurrence; sorting by that would
  * keep it permanently top-of-list and starve quiet primers. Promotion recency
  * must not drive refresh priority.
+ *
+ * Primers in `unsaved` come after all others, in the order of that set, which is the
+ * order of their latest try. That try left no saved answer, so they stay the oldest:
+ * without this, a few primers that never succeed would take every place of every run.
  */
-function primersNeedingRefresh(primers: Primer[]): Primer[] {
+function primersNeedingRefresh(primers: Primer[], unsaved: ReadonlySet<number>): Primer[] {
+    const waiting = [...unsaved];
     return primers
         .filter(
             (primer) =>
@@ -105,6 +110,7 @@ function primersNeedingRefresh(primers: Primer[]): Primer[] {
         )
         .sort(
             (a, b) =>
+                waiting.indexOf(a.id) - waiting.indexOf(b.id) ||
                 (a.answerRefreshedAt ?? 0) - (b.answerRefreshedAt ?? 0) ||
                 (a.lastObservedAt ?? a.createdAt) - (b.lastObservedAt ?? b.createdAt) ||
                 a.id - b.id,
@@ -190,42 +196,37 @@ export async function refreshPrimers(args: RefreshPrimersArgs): Promise<RefreshP
         args.projectIdentity,
         "refresh-primers",
     )?.taskStateJson;
-    const lastFailedIds = lastFailedPrimerIds(storedState);
-    const lastFailedSet = new Set(lastFailedIds);
-    // Primers that failed last time run after primers that did not fail last time, in
-    // their usual staleness order within each group. Without this, a primer whose
-    // answer was never written sorts first every night and can fail first forever.
-    const primers = primersNeedingRefresh(getActivePrimers(args.db, args.projectIdentity)).sort(
-        (a, b) => Number(lastFailedSet.has(a.id)) - Number(lastFailedSet.has(b.id)),
-    );
+    const activePrimers = getActivePrimers(args.db, args.projectIdentity);
+    // Primers whose latest try saved nothing, whether it failed or gave no usable answer,
+    // the one that has waited longest first.
+    const unsaved = new Set(storedUnsavedPrimerIds(storedState));
+    const hadUnsaved = unsaved.size > 0;
+    const primers = primersNeedingRefresh(activePrimers, unsaved);
     if (primers.length === 0) return result;
 
     const abortController = new AbortController();
-    let leaseLost = false;
-    const onManualShutdown = () => abortController.abort(args.manualShutdown?.reason);
-    args.manualShutdown?.addEventListener("abort", onManualShutdown, { once: true });
-    if (args.manualShutdown?.aborted) onManualShutdown();
+    const signal = args.manualShutdown
+        ? AbortSignal.any([args.manualShutdown, abortController.signal])
+        : abortController.signal;
     const heartbeat = startLeaseHeartbeat(
         args.db,
         args.holderId,
         args.leaseKey,
-        (reason) => {
-            leaseLost = true;
-            abortController.abort(new Error(reason));
-        },
+        (reason) => abortController.abort(new Error(reason)),
         args.leaseAcquisition,
     );
+    const throwIfRunOver = () => {
+        args.manualShutdown?.throwIfAborted();
+        if (abortController.signal.aborted || !ownsLease(args)) {
+            throw new Error("Dream lease lost during refresh-primers");
+        }
+    };
 
-    const failedIds: number[] = [];
     let firstError: unknown;
-    let tried = 0;
 
     try {
         for (let i = 0; i < primers.length; i += 1) {
-            if (args.manualShutdown?.aborted) args.manualShutdown.throwIfAborted();
-            if (leaseLost || abortController.signal.aborted || !ownsLease(args)) {
-                throw new Error("Dream lease lost during refresh-primers");
-            }
+            throwIfRunOver();
             const primer = primers[i];
             const remainingMs = Math.max(0, args.deadline - Date.now());
             if (remainingMs <= 0) break;
@@ -234,36 +235,34 @@ export async function refreshPrimers(args: RefreshPrimersArgs): Promise<RefreshP
             const primersRemaining = primers.length - i;
             const sliceMs = Math.max(1, Math.floor(remainingMs / primersRemaining));
 
-            tried += 1;
+            unsaved.delete(primer.id);
             try {
-                const refreshed = await refreshOnePrimer(
-                    args,
-                    primer,
-                    sliceMs,
-                    abortController.signal,
-                );
-                if (refreshed) result.refreshed += 1;
-                else result.skipped += 1;
+                const refreshed = await refreshOnePrimer(args, primer, sliceMs, signal);
+                if (refreshed) {
+                    result.refreshed += 1;
+                } else {
+                    result.skipped += 1;
+                    unsaved.add(primer.id);
+                }
             } catch (error) {
-                if (args.manualShutdown?.aborted) args.manualShutdown.throwIfAborted();
-                const leaseHeld = ownsLease(args);
-                if (!leaseHeld) throw new Error("Dream lease lost during refresh-primers");
-                if (leaseLost || abortController.signal.aborted || stopsWholeRun(error))
-                    throw error;
-                failedIds.push(primer.id);
+                throwIfRunOver();
+                if (stopsWholeRun(error)) throw error;
+                unsaved.add(primer.id);
                 result.failed += 1;
                 if (firstError === undefined) firstError = error;
             }
             args.onProgress?.(result.refreshed + result.skipped + result.failed);
         }
 
-        const taskStateJson = persistFailedPrimerIds(args, failedIds, lastFailedIds.length > 0);
+        const activeIds = new Set(activePrimers.map((primer) => primer.id));
+        const unsavedIds = [...unsaved].filter((id) => activeIds.has(id));
+        const taskStateJson = persistUnsavedPrimerIds(args, unsavedIds, hadUnsaved);
         log(
             `[dreamer] refresh-primers: refreshed=${result.refreshed} skipped=${result.skipped} failed=${result.failed}`,
         );
         // When nothing refreshed or was checked, fail the task with the first error
         // so run history and status surfaces keep showing what went wrong.
-        if (tried > 0 && result.refreshed + result.skipped === 0 && result.failed > 0) {
+        if (result.failed > 0 && result.refreshed + result.skipped === 0) {
             throw firstError;
         }
         return {
@@ -271,41 +270,31 @@ export async function refreshPrimers(args: RefreshPrimersArgs): Promise<RefreshP
             ...(taskStateJson !== undefined ? { taskStateJson } : {}),
         };
     } finally {
-        args.manualShutdown?.removeEventListener("abort", onManualShutdown);
         heartbeat.stop();
     }
 }
 
-function readTaskStateObject(raw: string | null | undefined): Record<string, unknown> {
-    if (!raw) return {};
+function storedUnsavedPrimerIds(raw: string | null | undefined): number[] {
+    if (!raw) return [];
     try {
-        const parsed: unknown = JSON.parse(raw);
-        return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
-            ? (parsed as Record<string, unknown>)
-            : {};
+        const ids: unknown = JSON.parse(raw)?.unsavedPrimerIds;
+        return Array.isArray(ids) ? ids.filter((id) => Number.isInteger(id)) : [];
     } catch {
-        return {};
+        return [];
     }
 }
 
-function lastFailedPrimerIds(raw: string | null | undefined): number[] {
-    const ids = readTaskStateObject(raw).failedPrimerIds;
-    if (!Array.isArray(ids)) return [];
-    return ids.filter((id): id is number => typeof id === "number" && Number.isInteger(id));
-}
-
-function persistFailedPrimerIds(
+function persistUnsavedPrimerIds(
     args: RefreshPrimersArgs,
-    failedIds: number[],
-    hadStoredFailures: boolean,
+    unsavedPrimerIds: number[],
+    hadStoredIds: boolean,
 ): string | undefined {
-    // Write only when there is failure order to record or old failure order to clear.
-    if (failedIds.length === 0 && !hadStoredFailures) return undefined;
-    const state = readTaskStateObject(
-        getTaskScheduleState(args.db, args.projectIdentity, "refresh-primers")?.taskStateJson,
+    // Write only when there are ids to record or stored ones to clear.
+    if (unsavedPrimerIds.length === 0 && !hadStoredIds) return undefined;
+    const taskStateJson = JSON.stringify({ unsavedPrimerIds });
+    runLeaseGuardedWrite(args.db, args.holderId, args.leaseKey, () =>
+        writeTaskStateJson(args.db, args.projectIdentity, "refresh-primers", taskStateJson),
     );
-    const taskStateJson = JSON.stringify({ ...state, failedPrimerIds: failedIds });
-    writeTaskStateJson(args.db, args.projectIdentity, "refresh-primers", taskStateJson);
     return taskStateJson;
 }
 
@@ -322,50 +311,25 @@ function ownsLease(args: RefreshPrimersArgs): boolean {
 }
 
 /**
- * Failures local to ONE primer that `classifyFailure` reports as non-transient only
- * because their text mentions neither timeout, network nor rate limit: spending this
- * child's token budget, returning no usable answer, or hitting the child's step cap.
+ * Failures that come from one primer's own investigation. `classifyFailure` can't tell
+ * them from lasting ones, because their text names no timeout, network or rate limit.
  */
-function isPerPrimerFailure(error: unknown): boolean {
-    if (error instanceof DreamTokenBudgetExceeded) return true;
-    if (
-        error instanceof Error &&
-        (error.name === "HiddenAgentStepLimit" || error.name === "SyntaxError")
-    ) {
-        return true;
-    }
-    const failureClass = shared.getPromptFailureDetail(error)?.failureClass;
-    if (
-        failureClass === "token_budget" ||
-        failureClass === "parse_failed" ||
-        failureClass === "empty_completion" ||
-        failureClass === "step_limit"
-    ) {
-        return true;
-    }
-    return /returned no (?:assistant )?output|returned no JSON|answer too large/i.test(
-        describeError(error).brief,
-    );
-}
+const OWN_FAILURES: ReadonlySet<string> = new Set([
+    "token_budget",
+    "step_limit",
+    "empty_completion",
+    "parse_failed",
+]);
 
 /**
- * Whether a failure ends the whole task at once instead of moving to the next primer.
- * Uses `classifyFailure`'s transient/non-transient sorting: non-transient failures
- * (sign-in refused, no model reachable, quota used up, host model refusal) would hit
- * every remaining primer the same way. Lease loss and run aborts also stop the run,
- * even though `classifyFailure` groups their wording with transient aborts.
+ * Whether a failure would hit every other primer the same way (sign-in refused, no such
+ * model, quota used up) or was an abort. It then ends the whole task.
  */
 function stopsWholeRun(error: unknown): boolean {
     if (error instanceof Error && error.name === "AbortError") return true;
-    const brief = describeError(error).brief;
-    if (
-        /lease_(?:lost|expired)|Dream lease (?:lost|unavailable)|prompt aborted by external signal/i.test(
-            brief,
-        )
-    ) {
-        return true;
-    }
-    return !classifyFailure(error).transient && !isPerPrimerFailure(error);
+    const failureClass = shared.getPromptFailureDetail(error)?.failureClass;
+    if (failureClass && OWN_FAILURES.has(failureClass)) return false;
+    return !classifyFailure(error).transient;
 }
 
 /**

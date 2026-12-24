@@ -4,6 +4,7 @@ import type { PluginContext } from "../../../plugin/types";
 import * as logger from "../../../shared/logger";
 import { Database } from "../../../shared/sqlite";
 import { toolLoopMessages } from "../../../v2/hidden-completion";
+import { HiddenAgentStepLimit } from "../../../v2/hooks/hidden-child";
 import { runMigrations } from "../migrations";
 import { initializeDatabase } from "../storage-db";
 import { createPrimer, getActivePrimers, insertPrimerCandidates } from "../storage-primers";
@@ -334,6 +335,8 @@ function makeCarrier(
                 info: {
                     role: "assistant",
                     finish: "stop",
+                    providerID: "fixture-provider",
+                    modelID: "answering-model",
                     ...(includeTokens
                         ? {
                               tokens: {
@@ -598,7 +601,7 @@ describe.each<CarrierKind>([
             expect(outcome.detail).toContain("failed=1");
             expect(outcome.schedulePatch?.taskStateJson).toBeTruthy();
             expect(
-                JSON.parse(outcome.schedulePatch?.taskStateJson ?? "{}").failedPrimerIds,
+                JSON.parse(outcome.schedulePatch?.taskStateJson ?? "{}").unsavedPrimerIds,
             ).toEqual([ids[0]]);
             expect(carrier.attempts.map((attempt) => attempt.question)).toEqual([q1, q2]);
 
@@ -704,8 +707,8 @@ describe.each<CarrierKind>([
             expect(outcome.detail).toBe("refresh-primers: refreshed=1 skipped=1 failed=3");
             expect(carrier.attempts.map((attempt) => attempt.question)).toEqual(questions);
             expect(
-                JSON.parse(outcome.schedulePatch?.taskStateJson ?? "{}").failedPrimerIds,
-            ).toEqual([ids[0], ids[1], ids[2]]);
+                JSON.parse(outcome.schedulePatch?.taskStateJson ?? "{}").unsavedPrimerIds,
+            ).toEqual([ids[0], ids[1], ids[2], ids[3]]);
             expect(invocationRows(db)).toHaveLength(5);
 
             const lines = logSpy.mock.calls.map((call) => String(call[0]));
@@ -794,7 +797,7 @@ describe.each<CarrierKind>([
             expect(
                 getFailingDreamTasks(db, ISOLATION_PROJECT).map((failure) => failure.task),
             ).toContain("refresh-primers");
-            expect(JSON.parse(schedule?.taskStateJson ?? "{}").failedPrimerIds).toEqual(ids);
+            expect(JSON.parse(schedule?.taskStateJson ?? "{}").unsavedPrimerIds).toEqual(ids);
         } finally {
             db.close();
         }
@@ -829,7 +832,7 @@ describe.each<CarrierKind>([
         }
     });
 
-    test("rule 5: over-budget child without readable messages records at least error.spent", async () => {
+    test("over-budget child without readable messages records at least error.spent", async () => {
         const db = freshIsolationDb();
         try {
             const q1 = "Unreadable over-budget child?";
@@ -853,7 +856,7 @@ describe.each<CarrierKind>([
         }
     });
 
-    test("rule 5: prefers the failed child's real usage numbers when they cover the spend", async () => {
+    test("prefers the failed child's real usage numbers when they cover the spend", async () => {
         const db = freshIsolationDb();
         try {
             const q1 = "Over-budget child with real cache usage?";
@@ -868,6 +871,7 @@ describe.each<CarrierKind>([
             expect(outcome.status).toBe("failed");
             const invocations = invocationRows(db);
             expect(invocations).toHaveLength(1);
+            expect(invocations[0].modelId).toBe("answering-model");
             expect(invocations[0].inputTokens).toBe(200_000);
             expect(invocations[0].cacheReadTokens).toBe(180_000);
             expect(invocations[0].outputTokens).toBe(7_000);
@@ -877,7 +881,7 @@ describe.each<CarrierKind>([
         }
     });
 
-    test("rule 2: sign-in refused stops the whole task at once without starting later primers", async () => {
+    test("sign-in refused stops the whole task at once without starting later primers", async () => {
         const db = freshIsolationDb();
         try {
             const questions = ["Auth primer 1?", "Auth primer 2?", "Auth primer 3?"];
@@ -904,7 +908,7 @@ describe.each<CarrierKind>([
         }
     });
 
-    test("rule 2: model unreachable or quota exhausted stops at once rather than repeating on every primer", async () => {
+    test("model unreachable or quota exhausted stops at once rather than repeating on every primer", async () => {
         for (const taskWideError of [
             new Error("Model not found: provider/does-not-exist"),
             new Error("insufficient_quota: account quota used up"),
@@ -929,7 +933,7 @@ describe.each<CarrierKind>([
         }
     });
 
-    test("rule 2: lease lost in the middle stops at once even when the child error looks per-primer", async () => {
+    test("lease lost in the middle stops at once even when the child error looks per-primer", async () => {
         const db = freshIsolationDb();
         try {
             const questions = ["Lease primer 1?", "Lease primer 2?", "Lease primer 3?"];
@@ -984,7 +988,7 @@ describe.each<CarrierKind>([
         }
     });
 
-    test("rule 2: run abort stops at once instead of failing only that primer", async () => {
+    test("run abort stops at once instead of failing only that primer", async () => {
         const db = freshIsolationDb();
         try {
             const questions = ["Aborted primer 1?", "Aborted primer 2?"];
@@ -1011,7 +1015,98 @@ describe.each<CarrierKind>([
         }
     });
 
-    test("rule 2: person stops the run / host shuts down (manualShutdown) stops at once and propagates abort", async () => {
+    test("a step limit and an empty answer fail only their own primer", async () => {
+        const db = freshIsolationDb();
+        try {
+            const questions = ["Too many steps?", "Nothing written?", "Fine?"];
+            seedIsolationPrimers(
+                db,
+                questions.map((question) => ({ question })),
+            );
+            const carrier = makeCarrier(kind, questions, (question) => {
+                if (question === questions[0]) {
+                    return { kind: "fail", error: new HiddenAgentStepLimit("dreamer", 30) };
+                }
+                return question === questions[1]
+                    ? { kind: "bad-answer", text: "" }
+                    : { kind: "refresh" };
+            });
+            const outcome = await runTaskOnce(db, makeTaskExecutor(carrier.args));
+            expect(outcome.detail).toBe("refresh-primers: refreshed=1 skipped=0 failed=2");
+        } finally {
+            db.close();
+        }
+    });
+
+    test("a lease lost between two primers starts no further child", async () => {
+        const db = freshIsolationDb();
+        try {
+            const questions = ["Before the loss?", "After the loss?"];
+            seedIsolationPrimers(
+                db,
+                questions.map((question) => ({ question })),
+            );
+            const carrier = makeCarrier(kind, questions, () => ({ kind: "refresh" }));
+            const run = refreshPrimers(
+                directRefreshArgs(carrier.args, db, {
+                    onProgress: () => releaseLease(db, "primer-holder", "primer-lease"),
+                }),
+            );
+            await expect(run).rejects.toThrow("Dream lease lost during refresh-primers");
+            expect(carrier.attempts).toHaveLength(1);
+        } finally {
+            db.close();
+        }
+    });
+
+    test("a lease lost during the last primer is the run's error, not the primer's", async () => {
+        const db = freshIsolationDb();
+        try {
+            const question = "Lost while this one ran?";
+            seedIsolationPrimers(db, [{ question }]);
+            const carrier = makeCarrier(kind, [question], () => ({
+                kind: "fail",
+                error: (sessionId: string) => new DreamTokenBudgetExceeded(sessionId, 12_000),
+                beforeThrow: () => releaseLease(db, "primer-holder", "primer-lease"),
+            }));
+            await expect(refreshPrimers(directRefreshArgs(carrier.args, db))).rejects.toThrow(
+                "Dream lease lost during refresh-primers",
+            );
+        } finally {
+            db.close();
+        }
+    });
+
+    test("a stop ends a child that never answers, and before the start it starts none", async () => {
+        const db = freshIsolationDb();
+        const shutdown = new AbortController();
+        const stopped = new Error("stopped by the person");
+        try {
+            const question = "Does this one ever answer?";
+            seedIsolationPrimers(db, [{ question }]);
+            const carrier = makeCarrier(kind, [question], () => ({
+                kind: "fail",
+                error: new Error("unreachable"),
+                beforeThrow: () => {
+                    shutdown.abort(stopped);
+                    return new Promise<void>(() => {});
+                },
+            }));
+            const executor = makeTaskExecutor(carrier.args, { manualShutdown: shutdown.signal });
+            await expect(runTaskOnce(db, executor)).rejects.toThrow("stopped by the person");
+            expect(carrier.attempts).toHaveLength(1);
+
+            const again = refreshPrimers(
+                directRefreshArgs(carrier.args, db, { manualShutdown: shutdown.signal }),
+            );
+            await expect(again).rejects.toThrow("stopped by the person");
+            expect(carrier.attempts).toHaveLength(1);
+        } finally {
+            db.close();
+        }
+    });
+
+    test("person stops the run / host shuts down (manualShutdown) stops at once and propagates abort", async () => {
         const db = freshIsolationDb();
         const shutdown = new AbortController();
         try {
@@ -1044,7 +1139,7 @@ describe.each<CarrierKind>([
     });
 });
 
-test("rule 3: an early primer failure leaves its unused time slice to the primers that follow", async () => {
+test("an early primer failure leaves its unused time slice to the primers that follow", async () => {
     const db = freshIsolationDb();
     try {
         const q1 = "Fast over-budget primer?";
@@ -1079,7 +1174,7 @@ test("rule 3: an early primer failure leaves its unused time slice to the primer
 });
 
 describe.each<CarrierKind>(["client", "hidden"])("refresh-primers failed ordering (%s)", (kind) => {
-    test("rule 6: last night's failed primer is tried last the next night, then returns to its normal place after succeeding", async () => {
+    test("last night's failed primer is tried last the next night, then returns to its normal place after succeeding", async () => {
         const db = freshIsolationDb();
         try {
             const qA = "Primer A about cache invalidation?";
@@ -1123,7 +1218,7 @@ describe.each<CarrierKind>(["client", "hidden"])("refresh-primers failed orderin
                 ISOLATION_PROJECT,
                 "refresh-primers",
             )?.taskStateJson;
-            expect(JSON.parse(stateAfterNight1 ?? "{}").failedPrimerIds).toEqual([idA]);
+            expect(JSON.parse(stateAfterNight1 ?? "{}").unsavedPrimerIds).toEqual([idA]);
             // Task state lives in the existing taskStateJson column (last_checked_commit), no new column.
             const columns = db.prepare("PRAGMA table_info(task_schedule_state)").all() as Array<{
                 name: string;
@@ -1151,10 +1246,11 @@ describe.each<CarrierKind>(["client", "hidden"])("refresh-primers failed orderin
                 ISOLATION_PROJECT,
                 "refresh-primers",
             )?.taskStateJson;
-            expect(JSON.parse(stateAfterNight2 ?? "{}").failedPrimerIds).toEqual([]);
+            // B and C were only checked in night 2, which saves no answer either.
+            expect(JSON.parse(stateAfterNight2 ?? "{}").unsavedPrimerIds).toEqual([idB, idC]);
 
             // Night 3: put A back at the front of the natural staleness order; with A
-            // cleared from failedPrimerIds it must run in that normal first position.
+            // cleared from unsavedPrimerIds it must run in that normal first position.
             db.prepare(
                 "UPDATE primers SET answer_refreshed_at = 1000, last_observed_at = ? WHERE id = ?",
             ).run(Date.now() + 20_000, idA);
@@ -1169,12 +1265,13 @@ describe.each<CarrierKind>(["client", "hidden"])("refresh-primers failed orderin
             // B and C refreshed on night 1 (answerRefreshedAt ~night1 > 1000), so A is
             // back to its normal first place rather than pinned to the end.
             expect(night3.attempted).toEqual([qA, qB, qC]);
+            expect(night3.outcome.schedulePatch?.taskStateJson).toBe('{"unsavedPrimerIds":[]}');
         } finally {
             db.close();
         }
     });
 
-    test("rule 6: failed ids persist in task_schedule_state even when refreshPrimers is called directly", async () => {
+    test("failed ids persist in task_schedule_state even when refreshPrimers is called directly", async () => {
         const db = freshIsolationDb();
         try {
             const qA = "Direct state A?";
@@ -1190,7 +1287,7 @@ describe.each<CarrierKind>(["client", "hidden"])("refresh-primers failed orderin
                           error: (sessionId: string) =>
                               new DreamTokenBudgetExceeded(sessionId, 12_000),
                       }
-                    : { kind: "check" },
+                    : { kind: "refresh" },
             );
             const night1 = await refreshPrimers(directRefreshArgs(night1Carrier.args, db));
             expect(night1.failed).toBe(1);
@@ -1208,6 +1305,58 @@ describe.each<CarrierKind>(["client", "hidden"])("refresh-primers failed orderin
             db.close();
         }
     });
+});
+
+test("primers that never succeed don't keep the others from their turn, and take turns among themselves", async () => {
+    const db = freshIsolationDb();
+    try {
+        const questions = [1, 2, 3, 4, 5, 6].map((n) => `Primer number ${n}?`);
+        const ids = seedIsolationPrimers(
+            db,
+            questions.map((question, index) => ({
+                question,
+                answer: `old ${index}`,
+                answerRefreshedAt: 1_000 + index,
+                lastObservedAt: 5_000,
+            })),
+        );
+        const last = questions[5];
+        const night = async () => {
+            db.prepare("UPDATE primers SET last_observed_at = ?").run(Date.now() + 10_000);
+            const carrier = makeCarrier("client", questions, (question) =>
+                question === last
+                    ? { kind: "refresh" }
+                    : {
+                          kind: "fail",
+                          error: (sessionId: string) =>
+                              new DreamTokenBudgetExceeded(sessionId, 12_000),
+                      },
+            );
+            await refreshPrimers(directRefreshArgs(carrier.args, db)).catch(() => {});
+            const stored = getTaskScheduleState(
+                db,
+                ISOLATION_PROJECT,
+                "refresh-primers",
+            )?.taskStateJson;
+            return {
+                tried: carrier.attempts.map((attempt) => questions.indexOf(attempt.question) + 1),
+                waiting: JSON.parse(stored ?? "{}").unsavedPrimerIds,
+            };
+        };
+
+        // Five run each night. All five of the first night fail.
+        expect((await night()).tried).toEqual([1, 2, 3, 4, 5]);
+        const second = await night();
+        expect(second.tried).toEqual([6, 1, 2, 3, 4]);
+        expect(second.waiting).toEqual([4, 0, 1, 2, 3].map((index) => ids[index]));
+        expect((await night()).tried).toEqual([6, 5, 1, 2, 3]);
+
+        // A primer that is gone leaves the list.
+        db.prepare("DELETE FROM primers WHERE id = ?").run(ids[0]);
+        expect((await night()).waiting).not.toContain(ids[0]);
+    } finally {
+        db.close();
+    }
 });
 
 test("Pi sync client transport: failed over-budget child records spend and the second primer still refreshes", async () => {
