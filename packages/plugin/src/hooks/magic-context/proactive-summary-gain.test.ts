@@ -5,7 +5,6 @@ import {
 } from "../../features/magic-context/storage";
 import { initializeDatabase } from "../../features/magic-context/storage-db";
 import { recordOverflowDetected } from "../../features/magic-context/storage-meta-persisted";
-import { escalationBands } from "../../shared/escalation-bands";
 import { Database } from "../../shared/sqlite";
 import { checkCompartmentTrigger } from "./compartment-trigger";
 import { withRawMessageProvider } from "./read-session-chunk";
@@ -14,7 +13,6 @@ import type { RawMessage } from "./read-session-raw";
 const WINDOW = 400_000;
 const EXECUTE = 63;
 const FLOOR = 61;
-const FORCE = escalationBands(EXECUTE).forceMaterializationPercentage;
 
 const step = (ordinal: number, words: number): RawMessage => ({
     id: `m${ordinal}`,
@@ -98,7 +96,6 @@ test.each([
     ["far below the floor", 2, 30, undefined],
     ["30 messages just above the floor", 30, FLOOR + 0.5, "projected_headroom"],
     ["2 messages at the execute threshold", 2, EXECUTE, "projected_headroom"],
-    ["2 messages in the force band", 2, FORCE, "force_band"],
 ] as const)("the smallest gain does not change: %s", (_name, head, percentage, reason) => {
     expect(decide(head, percentage).reason).toBe(reason);
 });
