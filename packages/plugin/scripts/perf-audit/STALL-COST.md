@@ -2,7 +2,7 @@
 
 Driver: `scripts/perf-audit/stall-cost.ts`. Both runs used the same driver on
 the same Linux build host, one after the other, in a throwaway root
-(`/tmp/magic-context/bg_189551472f6f1b31`, with `XDG_*`, `HOME`,
+(`/tmp/magic-context/bg_0000000000000001`, with `XDG_*`, `HOME`,
 `MAGIC_CONTEXT_STORAGE_DIR` and `OPENCODE_DB` pointed inside it). "Before" is
 `packages/plugin/src` at 9d26c87081, extracted with `git archive`; "after" is
 this branch, including the independently reviewed fixes. Every database the driver opened was
@@ -245,7 +245,7 @@ Named limitations:
 ## Measurements
 
 Driver: `scripts/perf-audit/stall-ordinal-real.ts`, Linux build host, throwaway
-root `/motor-home/tmp/magic-context/bg_c13b3d23ccad0f64/realistic` (removed
+root `/motor-home/tmp/magic-context/bg_000000000000000a/realistic` (removed
 after the run; the driver refuses live store paths and listed its open database
 files, all under the root). Fixture: OpenCode 1.18 schema, 4.9 GB
 `opencode.db`; one session of 150,000 messages with 3–5 KB message JSON and two

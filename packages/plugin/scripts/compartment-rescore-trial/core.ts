@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 
 export const MODEL = "google/antigravity-gemini-3.8-flash";
-export const SESSIONS = ["ses_331acff95fferWZOYF1pG0cjOn", "ses_227ce5788ffeRPA9THoPLOQreO"];
+export const SESSIONS = ["ses_example0000000000000000014", "ses_example0000000000000000012"];
 export const BANDS = [[1, 9], [10, 29], [30, 59], [60, 84], [85, 100]] as const;
 export type Row = {
     id: number; session_id: string; sequence: number; title: string;

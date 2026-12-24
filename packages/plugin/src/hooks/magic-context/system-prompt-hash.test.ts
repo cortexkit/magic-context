@@ -608,7 +608,7 @@ describe("system-prompt-hash drain semantics (Oracle review 2026-04-26 Finding A
     });
 });
 
-describe("system-prompt-hash token estimation (council audit bg_51106601 #2)", () => {
+describe("system-prompt-hash token estimation (council audit bg_00000003 #2)", () => {
     it("does not refresh systemPromptTokens when the system prompt hash is unchanged", async () => {
         useTempDataHome("sph-unchanged-token-skip-");
         const sessionId = "ses-unchanged-token-skip";

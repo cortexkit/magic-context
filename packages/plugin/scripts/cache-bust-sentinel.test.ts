@@ -246,7 +246,7 @@ describe("cache-bust attribution contract", () => {
     });
 
     test("reads fault, retry, fallback, and restart markers from the adapter log", () => {
-        const session = "ses_313660571ffeZTsf4koSJwk50Q";
+        const session = "ses_example0000000000000000013";
         const line = (at: string, body: string, id = session) =>
             `[${at}] [magic-context][${id}] ${body}`;
         const text = [

@@ -1040,7 +1040,7 @@ describe("analyze-cache-bust dump discovery", () => {
     test("joins slow AFT passes and wakes for an input-step epoch", () => {
         const dir = mkdtempSync(join(tmpdir(), "cache-aft-slow-pass-"));
         tempDirs.push(dir);
-        const session = "ses_313660571ffeZTsf4koSJwk50Q";
+        const session = "ses_example0000000000000000013";
         const requests = [
             ["2026-09-22T11:54:34.997Z", "baseline", 300_000],
             ["2026-09-22T11:54:40.313Z", "coverage fold", 10_000],
@@ -1762,7 +1762,7 @@ describe("analyze-cache-bust uncached input never counts as reuse", () => {
     };
 
     test("flags the 2026-10-17 Pi requests that read only the 47k head and wrote nothing", () => {
-        // Session 019de471, 14:04:44-14:10:34 UTC, exact usage numbers.
+        // Session 00000000, 14:04:44-14:10:34 UTC, exact usage numbers.
         const rows = anthropicSession("ses_missingBreakpoint", [
             ["2026-10-17T14:04:44.317Z", 2, 519_900, 506],
             ["2026-10-17T14:05:06.355Z", 474_229, 47_083, 0],

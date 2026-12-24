@@ -11,7 +11,7 @@ const host = new Database(join(root, "opencode.db"), { readonly: true });
 for (const table of ["credential", "account", "account_state", "control_account"]) {
     if (host.query("SELECT name FROM sqlite_master WHERE name=?").get(table)) throw new Error(`Unscrubbed ${table}`);
 }
-const sessions = ["ses_313660571ffeZTsf4koSJwk50Q", "ses_114f158ccffet7znXAgI7lc3Kp", "ses_331acff95fferWZOYF1pG0cjOn"];
+const sessions = ["ses_example0000000000000000013", "ses_example0000000000000000008", "ses_example0000000000000000014"];
 type Child = { id: string; time_created: number; title: string };
 type Part = { data: string; message_id: string };
 const manifest: unknown[] = [];

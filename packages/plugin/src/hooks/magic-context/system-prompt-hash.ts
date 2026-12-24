@@ -63,7 +63,7 @@ export function clearSystemPromptHashSession(
 
 /**
  * Detect OpenCode's three native hidden agents by stable signature lines from
- * their built-in prompts (see `~/Work/OSS/opencode/packages/opencode/src/agent/
+ * their built-in prompts (see `~/code/opencode/packages/opencode/src/agent/
  * prompt/{title,summary,compaction}.txt`).
  *
  * These agents:

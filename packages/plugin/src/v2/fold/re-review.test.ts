@@ -22,7 +22,7 @@ afterEach(() => {
     for (const root of roots.splice(0)) cleanupTestTempDir(root);
 });
 function root(): string {
-    const parent = join(tmpdir(), "magic-context", "bg_dc7e65375fa3cfb1");
+    const parent = join(tmpdir(), "magic-context", "bg_000000000000000e");
     mkdirSync(parent, { recursive: true });
     const dir = createTestTempDirFromPath(join(parent, "fold-re-review-"));
     roots.push(dir);

@@ -13,7 +13,7 @@ import {
 
 const MINUTE = 60_000;
 const at = (time: string) => Date.parse(`2026-11-11T${time}Z`);
-const session = "019de471-4fdc-762d-9286-624dfad0b5fe";
+const session = "00000000-0000-7000-8000-000000000001";
 const acceptedAt = at("19:06:21.803");
 const rewriteAt = at("19:06:47.106");
 const log = (when: number, body: string) =>

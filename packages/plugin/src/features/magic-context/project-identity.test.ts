@@ -507,12 +507,12 @@ it("cold git failure refuses both fallback APIs and pauses session memory", () =
 });
 
 it("recognizes Windows home spellings without filesystem access", () => {
-    __setProjectIdentityTestHooks({ homeDirectory: () => "C:\\Users\\Phoenix" });
+    __setProjectIdentityTestHooks({ homeDirectory: () => "C:\\Users\\example" });
     for (const directory of [
-        "c:/Users/Phoenix",
-        "C:\\Users\\Phoenix\\",
-        "\\\\?\\C:\\Users\\Phoenix",
-        "c:/users/phoenix/.",
+        "c:/Users/example",
+        "C:\\Users\\example\\",
+        "\\\\?\\C:\\Users\\example",
+        "c:/users/example/.",
     ]) {
         expect(isUserHomeDirectory(directory)).toBe(true);
         expect(() => resolveProjectIdentityStrict(directory)).toThrow(
@@ -523,5 +523,5 @@ it("recognizes Windows home spellings without filesystem access", () => {
             "Home project memory is disabled",
         );
     }
-    expect(isUserHomeDirectory("C:/Users/Phoenix/project")).toBe(false);
+    expect(isUserHomeDirectory("C:/Users/example/project")).toBe(false);
 });

@@ -1335,7 +1335,7 @@ describe("buildSidebarSnapshot — memory tokens fallback (bug #1)", () => {
                 projectPath: projectIdentity,
                 category: "ENVIRONMENT",
                 content:
-                    "OpenCode source lives at ~/Work/OSS/opencode (cloned for cross-reference, not a workspace package).",
+                    "OpenCode source lives at ~/code/opencode (cloned for cross-reference, not a workspace package).",
                 sourceSessionId: sessionId,
             });
 
@@ -1672,7 +1672,7 @@ describe("compaction-off sidebar RPC data", () => {
     });
 });
 
-describe("buildStatusDetail — history token reuse (council audit bg_51106601 #1)", () => {
+describe("buildStatusDetail — history token reuse (council audit bg_00000003 #1)", () => {
     test("sets historyBlockTokens from compartmentTokens only (facts retired in v2)", () => {
         const db = createTestDb();
         try {

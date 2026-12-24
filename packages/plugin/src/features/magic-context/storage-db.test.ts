@@ -1061,7 +1061,7 @@ describe("storage-db", () => {
                     return JSON.stringify({
                         ProcessId: 41001,
                         ParentProcessId: 8,
-                        CommandLine: "C:\\Users\\qiiks\\.bun\\bin\\omp.exe",
+                        CommandLine: "C:\\Users\\example\\.bun\\bin\\omp.exe",
                         CreationDate: "20260101120000.000000+000",
                     });
                 }) as typeof execFileSync,

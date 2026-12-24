@@ -49,12 +49,12 @@ test("p90 over ten passes, module climb over twenty, and quiet controls", async 
 test("a runner's unpaired step render lines count as passes with unknown module time and runner wait", async () => {
     writeFileSync(path, [
         step("ses_slowstep", 0, 13_500, 13_000),
-        step("019de471-4fdc-762d-9286-624dfad0b5fe", 1, 14_000, 200),
+        step("00000000-0000-7000-8000-000000000001", 1, 14_000, 200),
         ...Array.from({ length: 10 }, (_, i) => step("ses_quietstep", 2 + i, 123, 111)),
     ].join(""));
     const result = await run();
     expect(result.alerts.map((a) => `${a.sessionId}:${a.kind}`).sort()).toEqual([
-        "019de471-4fdc-762d-9286-624dfad0b5fe:single", "ses_slowstep:single",
+        "00000000-0000-7000-8000-000000000001:single", "ses_slowstep:single",
     ]);
     expect(result.alerts.find((a) => a.sessionId === "ses_slowstep")).toMatchObject({ moduleP50: null, runnerP50: 13_000, pluginP50: 500 });
     expect(formatAlerts(result.alerts)).toContain("worst pass 13.5 s: runner wait 13.0 s (not split), plugin 0.5 s");

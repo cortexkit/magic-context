@@ -11,7 +11,6 @@ import { describe, expect, it } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import { isolatedTestGitEnv } from "../../shared/test-git-env";
 import {
@@ -23,26 +22,24 @@ import {
     readOpencode1Excerpt,
 } from "./opencode1-to-model-messages.fixture";
 
-/** An OpenCode checkout holding the tag: OPENCODE_SOURCE_DIR, or ~/Work/OSS/opencode. */
+/** An OpenCode checkout holding the tag, named by OPENCODE_SOURCE_DIR. */
 function opencodeCheckout(): string | undefined {
-    const candidates = [process.env.OPENCODE_SOURCE_DIR, join(homedir(), "Work/OSS/opencode")];
-    for (const candidate of candidates) {
-        if (!candidate || !existsSync(join(candidate, ".git"))) continue;
-        try {
-            const commit = execFileSync(
-                "git",
-                ["-C", candidate, "rev-parse", `${OPENCODE1_TAG}^{commit}`],
-                {
-                    encoding: "utf8",
-                    env: isolatedTestGitEnv(),
-                    stdio: ["ignore", "pipe", "ignore"],
-                    windowsHide: true,
-                },
-            ).trim();
-            if (commit === OPENCODE1_COMMIT) return candidate;
-        } catch {
-            // Not a checkout holding the tag.
-        }
+    const candidate = process.env.OPENCODE_SOURCE_DIR;
+    if (!candidate || !existsSync(join(candidate, ".git"))) return undefined;
+    try {
+        const commit = execFileSync(
+            "git",
+            ["-C", candidate, "rev-parse", `${OPENCODE1_TAG}^{commit}`],
+            {
+                encoding: "utf8",
+                env: isolatedTestGitEnv(),
+                stdio: ["ignore", "pipe", "ignore"],
+                windowsHide: true,
+            },
+        ).trim();
+        if (commit === OPENCODE1_COMMIT) return candidate;
+    } catch {
+        // Not a checkout holding the tag.
     }
     return undefined;
 }

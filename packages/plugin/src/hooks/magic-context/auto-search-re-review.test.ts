@@ -24,7 +24,7 @@ import { clearAutoSearchTimeoutForSession } from "./auto-search-deadline";
 import { runAutoSearchHint } from "./auto-search-runner";
 import { persistAutoSearchDecision } from "./auto-search-worker-client";
 
-const root = join(tmpdir(), "magic-context", "bg_a0f7b373d3df719d");
+const root = join(tmpdir(), "magic-context", "bg_0000000000000007");
 mkdirSync(root, { recursive: true });
 const dbs: Database[] = [];
 const workers: Worker[] = [];

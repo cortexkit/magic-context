@@ -18,10 +18,10 @@ const fixture = (message: string, session: string) => {
 };
 const at = (time: string) => Date.parse(`2026-11-26T${time}Z`);
 const structured = (body: string) => `2026-11-26T14:50:32.940Z INFO  magic-context: ck-mc: session: ${body}`;
-const head = "ses_996f2ec3ef0b535d60baa17f4d05dec6";
-const uuid = "019de471-4fdc-762d-9286-624dfad0b5fe";
-const summarySession = "ses_126dd595aa34447d9216fba52636420d";
-const rewriteSession = "ses_331acff95fferWZOYF1pG0cjOn";
+const head = "ses_example0000000000000000000000002";
+const uuid = "00000000-0000-7000-8000-000000000001";
+const summarySession = "ses_example0000000000000000000000001";
+const rewriteSession = "ses_example0000000000000000014";
 
 test("structured setup records the harness and preset", () => {
     const line = fixture("setup", head);
@@ -71,7 +71,7 @@ test("structured stale readings are retained as evidence, not an accepted view",
 });
 
 test("structured ride evidence uses only the request and its causes explain a rewrite", () => {
-    const session = "alfonso:bg_7c59ae83a7681858";
+    const session = "alfonso:bg_0000000000000006";
     const request = structured(`the runner requested a ride session=${session} causes="[ChainReset]" request_tokens=Some(430000) last_prompt_tokens=650000 applied_view=Some(11)`);
     const unchanged = fixture("ride adds no rebuild permission; the current view stays", session);
     const decisions = [request, unchanged].flatMap((line) => parseRunnerDecision(line, session) ?? []);

@@ -171,7 +171,7 @@ test("review: replay retains native media provider bindings and info", async () 
     expect(JSON.stringify(replayed)).toBe(JSON.stringify([native]));
 });
 async function files() {
-    const parent = join(tmpdir(), "magic-context", "bg_6b144e0f20c9eadb");
+    const parent = join(tmpdir(), "magic-context", "bg_0000000000000003");
     const { mkdir } = await import("node:fs/promises");
     await mkdir(parent, { recursive: true });
     const root = createTestTempDirFromPath(join(parent, "snapshot-review-"));

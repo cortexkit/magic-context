@@ -10,7 +10,7 @@ import { Database } from "../../shared/sqlite";
 import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
 
 const repo = fileURLToPath(new URL("../../../../../", import.meta.url));
-const root = join(tmpdir(), "magic-context", "bg_a8d894f629e2c52f");
+const root = join(tmpdir(), "magic-context", "bg_0000000000000008");
 mkdirSync(root, { recursive: true });
 
 // No source loader or replacement worker: these children import the real build

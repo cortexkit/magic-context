@@ -22,7 +22,7 @@ const NOW = 1_790_765_900_000;
  * `compactionMarker` and the other 0.44 fields.
  */
 const V0426_DETAIL = {
-    sessionId: "ses_f0e0a60ebffeHorSVS4EaCi21f",
+    sessionId: "ses_example0000000000000000050",
     usagePercentage: 1.2512512512512513,
     inputTokens: 2400,
     contextLimit: 191808,

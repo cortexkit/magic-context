@@ -212,7 +212,7 @@ With the copied default module/daemon pair, ran:
 ```sh
 timeout 1800 bun packages/e2e-tests/scripts/pure-replay-differential.ts \
   ee9d82912cd8105322672a1f5dd1bbb7172a2f46 \
-  alfonso/task/bg_d9e9d2c11a15577e-perf-audit-rb-rust-mode-ts-bridge-and-opencode-1
+  alfonso/task/bg_000000000000000d-perf-audit-rb-rust-mode-ts-bridge-and-opencode-1
 ```
 
 Compared baseline with `7b131e8279f50f95c27664cb5a37ccb5e1a44ce4`, which has

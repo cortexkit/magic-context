@@ -3464,7 +3464,7 @@ describe("runCompartmentAgent", () => {
         expect(loadProtectedTailMeta(db, sessionId).priorBoundaryOrdinal).toBe(8);
     });
 
-    // Regression: production livelock (ses_157f877e2ffepme9doYf3RTnRx). In an
+    // Regression: production livelock (ses_example0000000000000000010). In an
     // active session the protected tail's newest message changes every turn, so
     // the trigger-time boundary snapshot fails validation on the "last ordinal
     // id changed" check by the time the historian runs — even though the eligible

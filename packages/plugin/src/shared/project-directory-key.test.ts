@@ -28,29 +28,21 @@ afterEach(() => {
 const WINDOWS_PAIRS: Array<[string, string, string]> = [
     [
         "drive-letter case",
-        "C:\\Users\\Amministratore\\Pictures\\TGroup",
-        "c:\\Users\\Amministratore\\Pictures\\TGroup",
+        "C:\\Users\\example\\Pictures\\TGroup",
+        "c:\\Users\\example\\Pictures\\TGroup",
     ],
-    [
-        "separators",
-        "C:\\Users\\Amministratore\\Pictures\\TGroup",
-        "C:/Users/Amministratore/Pictures/TGroup",
-    ],
+    ["separators", "C:\\Users\\example\\Pictures\\TGroup", "C:/Users/example/Pictures/TGroup"],
     [
         "trailing separator",
-        "C:\\Users\\Amministratore\\Pictures\\TGroup",
-        "C:\\Users\\Amministratore\\Pictures\\TGroup\\",
+        "C:\\Users\\example\\Pictures\\TGroup",
+        "C:\\Users\\example\\Pictures\\TGroup\\",
     ],
     [
         "long-path prefix",
-        "C:\\Users\\Amministratore\\Pictures\\TGroup",
-        "\\\\?\\C:\\Users\\Amministratore\\Pictures\\TGroup",
+        "C:\\Users\\example\\Pictures\\TGroup",
+        "\\\\?\\C:\\Users\\example\\Pictures\\TGroup",
     ],
-    [
-        "name case",
-        "C:\\Users\\Amministratore\\Pictures\\TGroup",
-        "C:\\USERS\\amministratore\\pictures\\tgroup",
-    ],
+    ["name case", "C:\\Users\\example\\Pictures\\TGroup", "C:\\USERS\\example\\pictures\\tgroup"],
     ["UNC long-path prefix", "\\\\server\\share\\TGroup", "\\\\?\\UNC\\server\\share\\TGroup"],
 ];
 
@@ -65,8 +57,8 @@ describe("one discovery directory per project directory", () => {
     test("Windows 8.3 short name resolves through the filesystem's realpath", () => {
         // realpathSync.native expands short names on Windows; this host cannot
         // create one, so the realpath is stood in for.
-        const long = "C:\\Users\\Amministratore\\Pictures\\Camera Roll\\VikStudio\\TGroup";
-        const short = "C:\\Users\\AMMINI~1\\Pictures\\CAMERA~1\\VikStudio\\TGroup";
+        const long = "C:\\Users\\example\\Pictures\\Camera Roll\\VikStudio\\TGroup";
+        const short = "C:\\Users\\EXAMPL~1\\Pictures\\CAMERA~1\\VikStudio\\TGroup";
         __setCanonicalDirectoryRealpathForTests((directory) => {
             if (directory === short || directory === long) return long;
             throw new Error("ENOENT");

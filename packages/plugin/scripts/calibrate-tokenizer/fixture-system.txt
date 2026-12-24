@@ -672,8 +672,8 @@ If the user's approach seems problematic:
 You are powered by the model named claude-opus-4-7. The exact model ID is anthropic/claude-opus-4-7
 Environment context you are running in:
 <env>
-  Working directory: /Users/ufukaltinok/Work/OSS/opencode-magic-context
-  Workspace root folder: /Users/ufukaltinok/Work/OSS/opencode-magic-context
+  Working directory: /Users/example-dev/Work/OSS/opencode-magic-context
+  Workspace root folder: /Users/example-dev/Work/OSS/opencode-magic-context
   Is directory a git repo: yes
   Platform: darwin
   Today's date: Sun Apr 26 2026
@@ -684,22 +684,22 @@ Use the skill tool to load a skill when a task matches its description.
   <skill>
     <name>agent-browser</name>
     <description>Browser automation CLI for AI agents. Use when the user needs to interact with websites, including navigating pages, filling forms, clicking buttons, taking screenshots, extracting data, testing web apps, or automating any browser task. Triggers include requests to "open a website", "fill out a form", "click a button", "take a screenshot", "scrape data from a page", "test this web app", "login to a site", "automate browser actions", or any task requiring programmatic web interaction.</description>
-    <location>file:///Users/ufukaltinok/.agents/skills/agent-browser/SKILL.md</location>
+    <location>file:///Users/example-dev/.agents/skills/agent-browser/SKILL.md</location>
   </skill>
   <skill>
     <name>gh</name>
     <description>Install and configure the GitHub CLI (gh) for AI agent environments where gh may not be pre-installed and git remotes use local proxies instead of github.com. Provides auto-install script with SHA256 verification and GITHUB_TOKEN auth with anonymous fallback. Use when gh command not found, shutil.which("gh") returns None, need GitHub API access (issues, PRs, releases, workflow runs), or repository operations fail with "failed to determine base repo" error. Documents required -R flag for all gh commands in proxy environments. Includes project management: GitHub Projects V2 (gh project), milestones (REST API), issue stories (lifecycle and templates), and label taxonomy management.</description>
-    <location>file:///Users/ufukaltinok/.agents/skills/github-workflows/references/gh/SKILL.md</location>
+    <location>file:///Users/example-dev/.agents/skills/github-workflows/references/gh/SKILL.md</location>
   </skill>
   <skill>
     <name>github-workflows</name>
     <description>Work with GitHub Actions CI/CD workflows - read live syntax, monitor runs, and debug failures. Use when writing, running, or debugging GitHub Actions workflows.</description>
-    <location>file:///Users/ufukaltinok/.agents/skills/github-workflows/SKILL.md</location>
+    <location>file:///Users/example-dev/.agents/skills/github-workflows/SKILL.md</location>
   </skill>
   <skill>
     <name>remotion-best-practices</name>
     <description>Best practices for Remotion - Video creation in React</description>
-    <location>file:///Users/ufukaltinok/Work/OSS/opencode-magic-context/.agents/skills/remotion-best-practices/SKILL.md</location>
+    <location>file:///Users/example-dev/Work/OSS/opencode-magic-context/.agents/skills/remotion-best-practices/SKILL.md</location>
   </skill>
 </available_skills>
 ## Magic Context
@@ -711,7 +711,7 @@ Syntax: "3-5", "1,2,9", or "1-5,8,12-15". Last 20 tags are protected.
 Use `ctx_note` for deferred intentions — things to tackle later, not right now. NOT for task tracking (use todos). Notes survive context compression and you'll be reminded at natural work boundaries (after commits, historian runs, todo completion).
 Use `ctx_memory` to manage cross-session project memories. Write new memories or delete stale ones. Memories persist across sessions and are automatically injected into new sessions.
 **Save to memory proactively**: If you spent multiple turns finding something (a file path, a DB location, a config pattern, a workaround), save it with `ctx_memory` so future sessions don't repeat the search. Examples:
-- Found a project's source code path after searching → `ctx_memory(action="write", category="ENVIRONMENT", content="OpenCode source is at ~/Work/OSS/opencode")`
+- Found a project's source code path after searching → `ctx_memory(action="write", category="ENVIRONMENT", content="OpenCode source is at /Users/example/demo")`
 - Discovered a non-obvious build/test command → `ctx_memory(action="write", category="WORKFLOW_RULES", content="Always use scripts/release.sh for releases")`
 - Learned a constraint the hard way → `ctx_memory(action="write", category="CONSTRAINTS", content="Dashboard Tauri build needs RGBA PNGs, not grayscale")`
 Use `ctx_search` to search across project memories, session facts, and conversation history from one query.

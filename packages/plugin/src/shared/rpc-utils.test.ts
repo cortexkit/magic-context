@@ -61,10 +61,10 @@ const WINDOWS_FOREIGN_PID = 41001;
 const PLUGIN_BUILD_MS = 1_700_000_000_000;
 const OLDER_THAN_PLUGIN_MS = PLUGIN_BUILD_MS - 60_000;
 const OMP_PI_ARC_COMMAND =
-    "C:\\Users\\qiiks\\.bun\\bin\\omp.exe C:\\Users\\qiiks\\AppData\\Roaming\\npm\\node_modules\\@oh-my-pi\\pi-coding-agent\\dist\\cli.js";
+    "C:\\Users\\example\\.bun\\bin\\omp.exe C:\\Users\\example\\AppData\\Roaming\\npm\\node_modules\\@oh-my-pi\\pi-coding-agent\\dist\\cli.js";
 const BUN_PI_CHILD_COMMAND =
-    "C:\\Users\\qiiks\\.bun\\bin\\bun.exe C:\\Users\\qiiks\\AppData\\Roaming\\npm\\node_modules\\@oh-my-pi\\pi-coding-agent\\dist\\cli.js";
-const BARE_OMP_COMMAND = "C:\\Users\\qiiks\\.bun\\bin\\omp.exe";
+    "C:\\Users\\example\\.bun\\bin\\bun.exe C:\\Users\\example\\AppData\\Roaming\\npm\\node_modules\\@oh-my-pi\\pi-coding-agent\\dist\\cli.js";
+const BARE_OMP_COMMAND = "C:\\Users\\example\\.bun\\bin\\omp.exe";
 
 function padWmi(value: number, width = 2): string {
     return String(value).padStart(width, "0");

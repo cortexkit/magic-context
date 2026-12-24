@@ -19,7 +19,7 @@
  *     re-inject the same part at the same anchor, idempotent via callID match.
  *
  * Wire shape verified against:
- *   - OpenCode source: ~/Work/OSS/opencode/packages/opencode/src/tool/todo.ts
+ *   - OpenCode source: ~/code/opencode/packages/opencode/src/tool/todo.ts
  *   - Production OpenCode DB sample: part where data LIKE '%"tool":"todowrite"%'
  */
 
@@ -81,7 +81,7 @@ export const TERMINAL_STATUSES: ReadonlySet<string> = new Set([
  * "done"; cancelled and custom-status todos still appear in the title's
  * active count.
  *
- * Source: ~/Work/OSS/opencode/packages/opencode/src/tool/todo.ts:47-52.
+ * Source: ~/code/opencode/packages/opencode/src/tool/todo.ts:47-52.
  */
 export const TITLE_DONE_STATUSES: ReadonlySet<string> = new Set([TODO_STATUS_COMPLETED]);
 
@@ -138,7 +138,7 @@ export function normalizeTodoStateJson(todos: unknown): string | null {
  *     (`MessageV2.toModelMessagesEffect`) only reads `part.state.*`,
  *     `part.callID`, `part.tool`, and `part.metadata` — none of the
  *     omitted fields participate in wire serialization. Verified against
- *     ~/Work/OSS/opencode/packages/opencode/src/session/message-v2.ts:851-884.
+ *     ~/code/opencode/packages/opencode/src/session/message-v2.ts:851-884.
  */
 export interface SyntheticTodoPart {
     type: "tool";
@@ -174,7 +174,7 @@ export function buildSyntheticTodoPart(stateJson: string): SyntheticTodoPart | n
     const activeCount = todos.filter((t) => !TITLE_DONE_STATUSES.has(t.status)).length;
 
     // Match OpenCode's todowrite output exactly: pretty-printed JSON of the full todos array.
-    // See ~/Work/OSS/opencode/packages/opencode/src/tool/todo.ts:46-52.
+    // See ~/code/opencode/packages/opencode/src/tool/todo.ts:46-52.
     const output = JSON.stringify(todos, null, 2);
 
     // `time.start === time.end` is a deliberate signal that this is synthetic.

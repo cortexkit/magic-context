@@ -1,6 +1,6 @@
 {
   "description": "Hermetic reduced shape, not a dump copy. 001861/001871 read and creation meters are incident evidence; 001851 primes the consecutive-short-read branch synthetically and 001881 models stabilization. Bodies are abbreviated; direct input is 4.",
-  "session": "ses_313660571ffeZTsf4koSJwk50Q",
+  "session": "ses_example0000000000000000013",
   "readings": [
     { "sequence": "001851", "at": "2026-09-11T15:32:39.000Z", "read": 500000, "creation": 803 },
     { "sequence": "001861", "at": "2026-09-11T15:33:39.000Z", "read": 492799, "creation": 803 },

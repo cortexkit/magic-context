@@ -50,7 +50,7 @@ let realpathForCanonicalDirectory: (directory: string) => string = (directory) =
  *
  * The filesystem's own answer comes first where the directory exists:
  * `realpathSync.native` resolves symlinks (macOS `/var` → `/private/var`),
- * junctions, and Windows 8.3 short names (`AMMINI~1` → the long name). The
+ * junctions, and Windows 8.3 short names (`EXAMPL~1` → the long name). The
  * result then goes through `projectDirectoryKey`, so drive-letter case,
  * separators, `\\?\` prefixes and trailing separators cannot make two
  * spellings of one directory differ. A directory that cannot be resolved (it

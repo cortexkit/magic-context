@@ -67,7 +67,9 @@ describe("hasShareabilitySensitiveText", () => {
     });
 
     test("flags Windows forward-slash home (sanitizePathString only rewrites backslash form)", () => {
-        expect(hasShareabilitySensitiveText("logs are under C:/Users/ufuk/AppData/mc")).toBe(true);
+        expect(hasShareabilitySensitiveText("logs are under C:/Users/example/AppData/mc")).toBe(
+            true,
+        );
     });
 
     test("flags ~/ rooted personal paths", () => {

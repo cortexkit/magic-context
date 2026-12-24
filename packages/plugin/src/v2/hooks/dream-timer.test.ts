@@ -860,18 +860,18 @@ describe("OpenCode 2 timer parent lookup", () => {
     test("finds the reporter's Windows session stored with forward slashes from a backslash location", () => {
         const path = createV2Store([
             {
-                id: "ses_003d66de0ffehWx8sGUHOvz6wx",
+                id: "ses_example0000000000000000001",
                 directory: "D:/coding/siac/wt/migracion-asincrona",
                 time_updated: 5,
             },
             {
-                id: "ses_f25830a8bffeSKtIB5Ja0MVb1v",
+                id: "ses_example0000000000000000051",
                 directory: "D:/coding/siac/wt/migracion-asincrona",
-                parent_id: "ses_003d66de0ffehWx8sGUHOvz6wx",
+                parent_id: "ses_example0000000000000000001",
                 time_updated: 9,
             },
             {
-                id: "ses_f2b9cb3bcffewuQTM25cxU0TH1",
+                id: "ses_example0000000000000000052",
                 directory: "D:/coding/siac/wt/notificaciones-pui",
                 time_updated: 9,
             },
@@ -886,7 +886,7 @@ describe("OpenCode 2 timer parent lookup", () => {
                     () => new V2StoreReader(path),
                     "D:\\coding\\siac\\wt\\migracion-asincrona",
                 ),
-            ).toBe("ses_003d66de0ffehWx8sGUHOvz6wx");
+            ).toBe("ses_example0000000000000000001");
         } finally {
             logSpy.mockRestore();
         }

@@ -8,7 +8,7 @@
 
 ## Background
 
-We analyzed the DCP plugin (`@tarquinen/opencode-dcp` at `/Users/ufukaltinok/work/OSS/opencode-dynamic-context-pruning`) and designed a superior magic context system. This document captures ALL design decisions.
+We analyzed the DCP plugin (`@tarquinen/opencode-dcp` at `/Users/example/work/OSS/opencode-dynamic-context-pruning`) and designed a superior magic context system. This document captures ALL design decisions.
 
 ### What exists today (dev branch)
 - `context-window-monitor.ts` — single nudge at 70% context usage (STAYS AS-IS)
@@ -445,7 +445,7 @@ Full council archive: `.sisyphus/athena/council-magic-context-design-audit-5aa28
 ---
 
 ## References
-- DCP plugin: `/Users/ufukaltinok/work/OSS/opencode-dynamic-context-pruning/`
+- DCP plugin: `/Users/example/work/OSS/opencode-dynamic-context-pruning/`
 - Prompt caching docs: https://platform.claude.com/docs/en/build-with-claude/prompt-caching
 - Current context-window-monitor: `src/hooks/context-window-monitor.ts`
 - Current compaction layers: `src/hooks/preemptive-compaction.ts`, `src/hooks/compaction-context-injector/`, `src/hooks/anthropic-context-window-limit-recovery/`

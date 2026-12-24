@@ -17,7 +17,7 @@ import * as storageGate from "./storage-gate";
 import type { SessionContext, V2Context } from "./types";
 
 test("re-review: a busy fold capture after successful transform never interrupts that turn", async () => {
-    const parent = join(tmpdir(), "magic-context", "bg_dc7e65375fa3cfb1");
+    const parent = join(tmpdir(), "magic-context", "bg_000000000000000e");
     mkdirSync(parent, { recursive: true });
     const dir = createTestTempDirFromPath(join(parent, "fold-context-"));
     const db = openDatabase(join(dir, "context.db"));

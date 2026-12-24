@@ -28,7 +28,7 @@ import * as search from "./auto-search-worker-client";
 import { persistAutoSearchDecision, searchAutoHint } from "./auto-search-worker-client";
 import { appendReminderToUserMessageById } from "./transform-message-helpers";
 
-const root = join(tmpdir(), "magic-context", "bg_a8d894f629e2c52f");
+const root = join(tmpdir(), "magic-context", "bg_0000000000000008");
 mkdirSync(root, { recursive: true });
 const connections: Database[] = [];
 function fixture() {

@@ -67,7 +67,7 @@ test("binds existing OpenCode 2 sessions to their project from session_v2", asyn
 
 test("OpenCode 2 backfill never binds Windows home spellings", async () => {
     setHarness("opencode2");
-    __setProjectIdentityTestHooks({ homeDirectory: () => "C:\\Users\\Phoenix" });
+    __setProjectIdentityTestHooks({ homeDirectory: () => "C:\\Users\\example" });
     const db = new Database(":memory:");
     cleanup.unshift(() => db.close());
     initializeDatabase(db);
@@ -77,8 +77,8 @@ test("OpenCode 2 backfill never binds Windows home spellings", async () => {
             after
                 ? []
                 : [
-                      { sessionId: "a", directory: "c:/Users/Phoenix" },
-                      { sessionId: "b", directory: "\\\\?\\C:\\Users\\Phoenix" },
+                      { sessionId: "a", directory: "c:/Users/example" },
+                      { sessionId: "b", directory: "\\\\?\\C:\\Users\\example" },
                   ],
         close: () => {},
     }));

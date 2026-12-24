@@ -9,8 +9,8 @@ import { dreamBudgetChildSessionId, normalizeError, runFailureSentinel } from ".
 const NOW = 2_000_000_000_000;
 const HOUR = 3_600_000;
 const PROJECT = "/fixture/project";
-const CHILDREN = ["ses_e3247cff8ffex5Zghx4fDip24A", "ses_e324513faffeXtFIkdMrhuJCGL"];
-const PARENTS = ["ses_12f72c654ffe94Fkze4RXRpXng", "ses_0d9602e50ffe0yxsEU1JrCXRVx"];
+const CHILDREN = ["ses_example0000000000000000018", "ses_example0000000000000000017"];
+const PARENTS = ["ses_example0000000000000000009", "ses_example0000000000000000006"];
 let root: string;
 let db: Database;
 

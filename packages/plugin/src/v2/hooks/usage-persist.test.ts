@@ -408,7 +408,7 @@ describe("persistV2UsageReading", () => {
     it("retains rejection-derived usage reading on a subsequent context pass with no new reply", () => {
         process.env.XDG_DATA_HOME = makeTempDir("v2-usage-persist-rejection-");
         const db = openDatabase();
-        const sessionID = "ses_f026cf502ffegwOeLMe8Oaw5l3";
+        const sessionID = "ses_example0000000000000000047";
         const contextUsageMap: TransformDeps["contextUsageMap"] = new Map();
         const draftModel = { providerID: "google", id: "probe-model" };
         // Rejection pressure is distinct from the cache clock: only a served
