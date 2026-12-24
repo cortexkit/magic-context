@@ -221,7 +221,7 @@ jobs:
       - name: Build, sign and notarize the macOS app
         id: app
         if: runner.os == 'macOS'
-        uses: &macos-module-app cortexkit/commons/.github/actions/macos-module-app@5db5f8b186f6927203b2654dcbf17cdd814d1a7e
+        uses: &macos-module-app cortexkit/commons/.github/actions/macos-module-app@260ca168caea30dab40578c5e002dce05ab8092c
         with:
           mode: build
           module-id: magic-context
