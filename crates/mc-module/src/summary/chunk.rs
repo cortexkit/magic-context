@@ -464,7 +464,7 @@ impl CountCache {
                 for entry in &entries[low..high] {
                     let key = (entry.ordinal, count_identity(entry));
                     let count = self.entry_counts.remove(&key).unwrap_or_else(|| {
-                        render_entry(entry, false).map(|(_, parts, _, _)| {
+                        render_entry(entry).map(|(_, parts, _, _)| {
                             #[cfg(test)]
                             {
                                 self.misses += 1;
@@ -629,7 +629,7 @@ fn build_counted(
             mid_turn: framed.is_some(),
         };
         let rendered = match &framed {
-            None => render_ordinary_entry(entry, per_message),
+            None => render_ordinary_entry(entry),
             Some(lines) if lines.is_empty() => None,
             Some(lines) => {
                 let parts = lines
@@ -921,12 +921,9 @@ pub fn blocks_sent<'a>(chunk: &'a Chunk, sent: &str) -> Vec<&'a PrintedBlock> {
 
 /// One message's role letter, line parts, commit hashes and whether it
 /// carries narrative (text rather than only tool calls). `None` for noise.
-pub(super) fn render_entry(
-    entry: &Entry,
-    verbatim: bool,
-) -> Option<(char, Vec<String>, Vec<String>, bool)> {
+pub(super) fn render_entry(entry: &Entry) -> Option<(char, Vec<String>, Vec<String>, bool)> {
     match render_frames(entry) {
-        None => render_ordinary_entry(entry, verbatim),
+        None => render_ordinary_entry(entry),
         Some(lines) => (!lines.is_empty()).then(|| {
             (
                 'U',
@@ -990,10 +987,7 @@ fn render_ordinary_siblings(entry: &Entry, parts: &[&Part], lines: &mut Vec<Fram
     }
 }
 
-fn render_ordinary_entry(
-    entry: &Entry,
-    verbatim: bool,
-) -> Option<(char, Vec<String>, Vec<String>, bool)> {
+fn render_ordinary_entry(entry: &Entry) -> Option<(char, Vec<String>, Vec<String>, bool)> {
     let _timing = crate::notice_cost_timing::span("trigger.render_entry");
     match entry.role {
         Role::User => render_user(entry, crate::neutral::carried_authored_parts(entry))
@@ -1028,16 +1022,20 @@ fn render_ordinary_entry(
                 return (!calls.is_empty())
                     .then(|| ('A', vec![calls.join(" / ")], Vec::new(), false));
             }
+            // Each text by itself: a commit word in one says nothing about a
+            // hash-like word in another.
+            let mut commits: Vec<String> = Vec::new();
+            for hash in texts.iter().flat_map(|(text, _)| commits_named_in(text)) {
+                if commits.len() < MAX_COMMITS_PER_BLOCK && !commits.contains(&hash) {
+                    commits.push(hash);
+                }
+            }
             let joined = texts
                 .into_iter()
                 .map(|(text, _)| text)
                 .collect::<Vec<_>>()
                 .join(" / ");
-            let (compacted, commits) = compact_text_for_summary(&joined);
-            // Evidence keeps the hashes in place; the line's prefix still
-            // lists them.
-            let text = if verbatim { joined } else { compacted };
-            Some(('A', vec![text], commits, true))
+            Some(('A', vec![joined], commits, true))
         }
         // A turn-scoped system entry carries module text, never the user's or
         // the model's words, so the summarizer leaves it out, as it does an
@@ -1241,57 +1239,27 @@ fn parse_ask_answer(body: &str) -> Option<(String, String)> {
     Some((question.to_owned(), answer.to_owned()))
 }
 
-/// Pull commit hashes out of assistant text that talks about committing,
-/// merging or rebasing: they move to the line's `commits:` list and leave the
-/// text.
-fn compact_text_for_summary(text: &str) -> (String, Vec<String>) {
-    let found: Vec<_> = if commit_verb_regex().is_match(text) {
-        commit_hash_regex()
-            .captures_iter(text)
-            .map(|capture| (capture.get(0).unwrap(), capture.get(1).unwrap()))
-            .filter(|(whole, hash)| {
-                names_a_commit(hash.as_str(), &text[..whole.start()], &text[whole.end()..])
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
+/// The commits an assistant text names, for the line's `commits:` list. They
+/// stay in the text too: it says which commit went where.
+fn commits_named_in(text: &str) -> Vec<String> {
+    if !commit_verb_regex().is_match(text) {
+        return Vec::new();
+    }
     let mut hashes = Vec::new();
-    for (_, hash) in &found {
+    for capture in commit_hash_regex().captures_iter(text) {
+        let (whole, hash) = (capture.get(0).unwrap(), capture.get(1).unwrap());
+        if !names_a_commit(hash.as_str(), &text[..whole.start()], &text[whole.end()..]) {
+            continue;
+        }
         let hash = hash.as_str().to_lowercase();
-        if hashes.len() < MAX_COMMITS_PER_BLOCK && !hashes.contains(&hash) {
+        if !hashes.contains(&hash) {
             hashes.push(hash);
         }
+        if hashes.len() == MAX_COMMITS_PER_BLOCK {
+            break;
+        }
     }
-    if hashes.is_empty() {
-        return (text.to_owned(), hashes);
-    }
-    let mut stripped = String::with_capacity(text.len());
-    let mut rest = 0;
-    for (whole, _) in &found {
-        stripped.push_str(&text[rest..whole.start()]);
-        rest = whole.end();
-    }
-    stripped.push_str(&text[rest..]);
-    for (pattern, replacement) in [
-        (r"\(\s*\)", ""),
-        (r"\s+,", ","),
-        (r",\s*,+", ", "),
-        (r"\s{2,}", " "),
-        (r"\s+([,.;:])", "$1"),
-    ] {
-        stripped = Regex::new(pattern)
-            .unwrap()
-            .replace_all(&stripped, replacement)
-            .into_owned();
-    }
-    let stripped = stripped.trim();
-    let text = if stripped.is_empty() {
-        text.to_owned()
-    } else {
-        stripped.to_owned()
-    };
-    (text, hashes)
+    hashes
 }
 
 /// Whether a hash-like word is a commit, going by the text around it. Hex in
@@ -1405,7 +1373,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(chunk.input, "Messages 1-1:\n\n[1] A: I'll check.");
-            assert!(render_entry(&assistant, false).unwrap().3);
+            assert!(render_entry(&assistant).unwrap().3);
         }
     }
 
@@ -1422,7 +1390,7 @@ mod tests {
         });
         let assistant = entry(1, Role::Assistant, false, calls.into());
         assert_eq!(
-            render_entry(&assistant, false).unwrap().1,
+            render_entry(&assistant).unwrap().1,
             ["TC: bash(done) / TC: bash(broken) (failed) / TC: bash(denied) (refused) / TC: bash(open) (no result)"]
         );
     }
@@ -1450,7 +1418,7 @@ mod tests {
                 call("say", json!({"text":"Another answer.","reply_to":18})),
             ],
         );
-        assert_eq!(render_entry(&assistant, false), Some(('A', vec![format!(
+        assert_eq!(render_entry(&assistant), Some(('A', vec![format!(
             "Before. / (to §17§ \"{}…\") Here is the fix. [media: {}…, https://example.test, artifact-2, diff-3, README.md] / After. / (to §18§) Another answer.",
             "x".repeat(60), "p".repeat(60)
         )], vec![], true)));
@@ -1460,62 +1428,89 @@ mod tests {
     fn person_facing_sent_without_any_other_words_prints_nothing() {
         let assistant = |parts| entry(1, Role::Assistant, false, parts);
         assert_eq!(
-            render_entry(&assistant(vec![text(" sent \n"), text(" ")]), false),
+            render_entry(&assistant(vec![text(" sent \n"), text(" ")])),
             None
         );
         assert_eq!(
-            render_entry(
-                &assistant(vec![text("sent"), text("The parcel arrived.")]),
-                false
-            ),
+            render_entry(&assistant(vec![text("sent"), text("The parcel arrived.")])),
             Some(('A', vec!["sent / The parcel arrived.".into()], vec![], true))
         );
     }
 
     #[test]
     fn only_a_hash_that_stands_alone_beside_a_commit_word_is_a_commit() {
-        let compact = |text: &str| {
-            let (text, hashes) = compact_text_for_summary(text);
-            (text, hashes.join(" "))
-        };
-        for (text, expected, hashes) in [
+        for (text, hashes) in [
             (
                 "Opened scratch/run-1a2b3c4/report.txt and committed 7654abc.",
-                "Opened scratch/run-1a2b3c4/report.txt and committed.",
                 "7654abc",
             ),
             (
                 "Merged (7654abc), `8765BCD` and 7654abc: done",
-                "Merged, and: done",
                 "7654abc 8765bcd",
             ),
-            ("已 commit 为7654abc。", "已 commit 为。", "7654abc"),
+            ("已 commit 为7654abc。", "7654abc"),
             (
                 "Moved 1234567 rows on 20261224, committed abc1234",
-                "Moved 1234567 rows on 20261224, committed",
                 "abc1234",
             ),
-        ] {
-            assert_eq!(compact(text), (expected.to_owned(), hashes.to_owned()));
-        }
-        for unchanged in [
+            (
+                "Merged a111111, a222222, a333333, a444444, a555555 and a666666",
+                "a111111 a222222 a333333 a444444 a555555",
+            ),
             // Without a commit word a bare hash is just a word.
-            "The value is abc1234.",
-            "Committed 7654abc..8765bcd to master",
-            "Committed logs/1a2b3c4 and 1a2b3c4/logs",
-            "Committed 1a2b3c4.log and run.1a2b3c4",
-            "Committed as fix-1a2b3c4 and 1a2b3c4-fix",
-            "Committed ses_1a2b3c4 and 1a2b3c4_ses",
-            "Committed repo@1a2b3c4 and 1a2b3c4@home",
-            "Committed the color #1a2b3c4d",
-            "Committed C:\\1a2b3c4 and 1a2b3c4\\logs",
+            ("The value is abc1234.", ""),
+            ("Committed 7654abc..8765bcd to master", ""),
+            ("Committed logs/1a2b3c4 and 1a2b3c4/logs", ""),
+            ("Committed 1a2b3c4.log and run.1a2b3c4", ""),
+            ("Committed as fix-1a2b3c4 and 1a2b3c4-fix", ""),
+            ("Committed ses_1a2b3c4 and 1a2b3c4_ses", ""),
+            ("Committed repo@1a2b3c4 and 1a2b3c4@home", ""),
+            ("Committed the color #1a2b3c4d", ""),
+            ("Committed C:\\1a2b3c4 and 1a2b3c4\\logs", ""),
         ] {
-            assert_eq!(compact(unchanged), (unchanged.to_owned(), String::new()));
+            assert_eq!(commits_named_in(text).join(" "), hashes, "{text}");
         }
     }
 
+    /// The hash stays in its sentence, and a commit word counts only for the
+    /// text it stands in.
     #[test]
-    fn person_facing_notify_only_speaks_on_send_and_compacts_commit_hashes() {
+    fn each_text_of_a_reply_names_its_own_commits() {
+        let reply = |texts: &[&str]| {
+            let parts = texts.iter().map(|it| text(it)).collect();
+            let (_, parts, commits, _) =
+                render_entry(&entry(1, Role::Assistant, false, parts)).unwrap();
+            (parts.join(" "), commits.join(" "))
+        };
+        assert_eq!(
+            reply(&[
+                "Committed 7654abc on main.",
+                "Merged 8765bcd and 7654abc on dev."
+            ]),
+            (
+                "Committed 7654abc on main. / Merged 8765bcd and 7654abc on dev.".into(),
+                "7654abc 8765bcd".into()
+            )
+        );
+        assert_eq!(
+            reply(&["Will commit later.", "Build ID: 7654abc."]),
+            (
+                "Will commit later. / Build ID: 7654abc.".into(),
+                String::new()
+            )
+        );
+        assert_eq!(
+            reply(&[
+                "Merged a111111, a222222 and a333333.",
+                "Merged a444444, a555555 and a666666."
+            ])
+            .1,
+            "a111111 a222222 a333333 a444444 a555555"
+        );
+    }
+
+    #[test]
+    fn person_facing_notify_only_speaks_on_send_and_names_commits() {
         let assistant = |part| entry(1, Role::Assistant, false, vec![part]);
         let sent = assistant(call(
             "notify",
@@ -1523,17 +1518,13 @@ mod tests {
             "body":"Committed 1a2b3c4.","severity":"urgent","key":"patch"}),
         ));
         assert_eq!(
-            render_entry(&sent, false),
+            render_entry(&sent),
             Some((
                 'A',
-                vec!["Patch ready Committed.".into()],
+                vec!["Patch ready Committed 1a2b3c4.".into()],
                 vec!["1a2b3c4".into()],
                 true
             ))
-        );
-        assert_eq!(
-            render_entry(&sent, true).unwrap().1,
-            ["Patch ready Committed 1a2b3c4."]
         );
         for (name, action, expected) in [
             ("notify", "list", "TC: notify(list)"),
@@ -1545,7 +1536,7 @@ mod tests {
                 json!({"action":action,"title":"Not dialogue","resolution":"Closed"}),
             ));
             assert_eq!(
-                render_entry(&ordinary, false),
+                render_entry(&ordinary),
                 Some(('A', vec![expected.into()], vec![], false))
             );
         }
@@ -1639,7 +1630,7 @@ mod tests {
         }
         let mut long = entry(1, Role::User, false, vec![text(&"é".repeat(2_000))]);
         long.speaks_for = Some(serde_json::from_value(json!({"agent_id":"lead-agent"})).unwrap());
-        let (role, lines, _, _) = render_entry(&long, true).unwrap();
+        let (role, lines, _, _) = render_entry(&long).unwrap();
         assert_eq!(role, 'R');
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].chars().count(), 1_500);
@@ -1696,10 +1687,7 @@ mod tests {
                                 .unwrap(),
                         );
                         if is_relayed_wake(&raw) {
-                            assert_eq!(
-                                render_entry(&attributed, false),
-                                render_entry(&wake, false)
-                            );
+                            assert_eq!(render_entry(&attributed), render_entry(&wake));
                         }
                         if expected.is_empty() {
                             assert!(chunk.is_none(), "{}", vector["name"]);
@@ -1871,13 +1859,12 @@ mod tests {
             .map(|block| block.start)
             .collect();
         assert_eq!(sent, [1, 2]);
-        // Merged lines are unchanged: a hidden message opens the next line,
-        // and assistant text loses its hash.
+        // In merged lines a hidden message opens the next line.
         let merged =
             build(&entries, 10_000, crate::count::Counter::for_model(None)).expect("a chunk");
         assert!(
             merged.input.ends_with(
-                "[1-2] U: Ship it. / Today. / And tag it.\n[3-4] A: commits: abc1234def Committed as the fix."
+                "[1-2] U: Ship it. / Today. / And tag it.\n[3-4] A: commits: abc1234def Committed abc1234def as the fix."
             ),
             "{}",
             merged.input
@@ -1991,7 +1978,7 @@ mod tests {
         let chunk = build(&entries, 10_000, crate::count::Counter::for_model(None)).unwrap();
         assert_eq!(
             chunk.input,
-            "Messages 1-6:\n\n[1] U: Fix the bug.\n[2-5] A: commits: abc1234 TC: read(src/a.rs) / TC: Build it — make / Committed with the fix.\n[6] U: U (answered \"Ship it?\"): Yes"
+            "Messages 1-6:\n\n[1] U: Fix the bug.\n[2-5] A: commits: abc1234 TC: read(src/a.rs) / TC: Build it — make / Committed abc1234 with the fix.\n[6] U: U (answered \"Ship it?\"): Yes"
         );
         let validation = &chunk.validation;
         assert_eq!((validation.start_index, validation.end_index), (1, 6));

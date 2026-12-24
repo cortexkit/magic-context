@@ -170,7 +170,7 @@ fn narrative(entries: &[Entry], ordinal: u64) -> bool {
         .iter()
         .find(|entry| entry.ordinal == ordinal)
         .unwrap();
-    render_entry(entry, true).unwrap().3
+    render_entry(entry).unwrap().3
 }
 
 #[test]

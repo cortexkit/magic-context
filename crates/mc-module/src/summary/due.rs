@@ -331,7 +331,7 @@ impl Window {
             let before = self.facts.last();
             let meaningful = trigger::is_meaningful_user(entry);
             let opens = meaningful || trigger::opens_tool_work(entry);
-            let rendered = chunk::render_entry(entry, false);
+            let rendered = chunk::render_entry(entry);
             let framed = crate::neutral::has_carried_host_frames(entry);
             let body = rendered
                 .as_ref()
