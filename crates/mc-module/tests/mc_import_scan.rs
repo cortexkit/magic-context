@@ -493,6 +493,9 @@ async fn one_table_with_a_chats_rows_is_enough_to_count_it() {
                ('two-tables', 'opencode', 1), ('tags-from', 'omp', 1), ('tags-from', 'opencode', 2);
              INSERT INTO session_projects (session_id, harness, project_path, updated_at) VALUES
                ('project-from', 'omp', 'p', 1), ('project-from', 'opencode', 'p', 2);
+             INSERT INTO notes (type, content, session_id, harness, created_at, updated_at) VALUES
+               ('session', 'of the chat', 'by-note', 'opencode', 1, 1),
+               ('smart', 'of the project', 'noted-for-the-project', 'opencode', 1, 1);
              INSERT INTO compartments
                (session_id, harness, sequence, start_message, end_message, title, content, created_at) VALUES
                ('by-summary', 'opencode', 1, 1, 3, 'one', 'one', 5),
@@ -504,7 +507,7 @@ async fn one_table_with_a_chats_rows_is_enough_to_count_it() {
         )
         .unwrap();
     let after = stores.page(&listing, None, None).await.opencode1_chats;
-    assert_eq!(after.unwrap() - before.unwrap(), 5);
+    assert_eq!(after.unwrap() - before.unwrap(), 6);
 }
 
 #[tokio::test]
