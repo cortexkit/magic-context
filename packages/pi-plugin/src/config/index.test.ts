@@ -85,6 +85,36 @@ afterEach(() => {
 });
 
 describe("loadPiConfig", () => {
+	it("defaults a still-invalid embedding block without changing other user settings", () => {
+		const cwd = makeTempRoot("mc-pi-cwd-");
+		const home = makeTempRoot("mc-pi-home-");
+		withHome(home);
+		writeUserConfig(
+			home,
+			JSON.stringify({
+				embedding: {
+					provider: "synapse",
+					fallback_provider: "openai-compatible",
+					endpoint: "https://sample-endpoint.invalid/v1",
+					model: " ",
+					dimensions: 0,
+				},
+				memory: { enabled: false, git_commit_indexing: { enabled: true, max_commits: 0 } },
+				compaction: { enabled: false },
+			}),
+		);
+		writeProjectConfig(cwd, JSON.stringify({ compaction: false }));
+		const loaded = loadPiConfigDetailed({ cwd });
+		expect(loaded.config.memory.enabled).toBe(false);
+		expect(loaded.config.compaction.enabled).toBe(false);
+		expect(loaded.config.memory.git_commit_indexing.enabled).toBe(true);
+		expect(loaded.config.embedding.provider).toBe("local");
+		expect(isCommitRetentionPaused(loaded.config.memory.git_commit_indexing)).toBe(true);
+		expect(isConfigLoadUntrusted(loaded)).toBe(true);
+		expect(loaded.recoveredTopLevelKeys.filter((key) => key === "embedding")).toHaveLength(1);
+		expect(loaded.recoveredFieldPaths.filter((path) => path === "embedding")).toHaveLength(1);
+	});
+
 	it("recovers a leading invalid symbol and returns a located file-parse warning", () => {
 		const cwd = makeTempRoot("mc-pi-cwd-");
 		const home = makeTempRoot("mc-pi-home-");

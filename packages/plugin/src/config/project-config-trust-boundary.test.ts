@@ -40,6 +40,36 @@ function loadUserAndProject(user: unknown, project: unknown) {
 }
 
 describe("project config cannot reset user settings with a wrong-typed parent block", () => {
+    it("keeps user settings and both trust checks after a later embedding error", () => {
+        const loaded = loadUserAndProject(
+            {
+                memory: { enabled: false, git_commit_indexing: { enabled: true, max_commits: 0 } },
+                compaction: { enabled: false },
+                embedding: {
+                    provider: "synapse",
+                    fallback_provider: "openai-compatible",
+                    endpoint: "https://sample-endpoint.invalid/v1",
+                    model: " ",
+                    dimensions: 0,
+                },
+            },
+            { compaction: false, memory: { git_commit_indexing: { max_commits: "invalid" } } },
+        );
+        expect(loaded.config.memory.enabled).toBe(false);
+        expect(loaded.config.compaction.enabled).toBe(false);
+        expect(loaded.config.memory.git_commit_indexing.enabled).toBe(true);
+        expect(isCommitRetentionPaused(loaded.config.memory.git_commit_indexing)).toBe(true);
+        expect(isConfigLoadUntrusted(loaded)).toBe(true);
+        expect(loaded.recoveredFieldPaths).toContain("embedding");
+        expect(loaded.recoveredFieldPaths.filter((path) => path === "compaction")).toHaveLength(1);
+        expect(
+            loaded.recoveredFieldPaths.filter(
+                (path) => path === "memory.git_commit_indexing.max_commits",
+            ),
+        ).toHaveLength(1);
+        expect(loaded.loadOutcome).toBe("schema-recovery");
+    });
+
     it("pauses retention eviction for a recovered commit cap without making memory untrusted", () => {
         const loaded = loadUserAndProject(
             { memory: { git_commit_indexing: { enabled: true, max_commits: 0 } } },
