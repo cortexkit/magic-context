@@ -1230,12 +1230,46 @@ function sameReplayMessages(
     return true;
 }
 
+/** The tag fields the measurement reads. A change in any other field changes nothing in it. */
+type ReplayTag = Pick<
+    TagEntry,
+    "tagNumber" | "messageId" | "type" | "status" | "toolOwnerMessageId" | "toolName"
+>;
+
+function replayTag(tag: ReplayTag): ReplayTag {
+    return {
+        tagNumber: tag.tagNumber,
+        messageId: tag.messageId,
+        type: tag.type,
+        status: tag.status,
+        toolOwnerMessageId: tag.toolOwnerMessageId,
+        toolName: tag.toolName,
+    };
+}
+
+function sameReplayTags(before: readonly ReplayTag[], after: readonly ReplayTag[]): boolean {
+    return (
+        before.length === after.length &&
+        before.every((left, index) => {
+            const right = after[index];
+            return (
+                left.tagNumber === right.tagNumber &&
+                left.messageId === right.messageId &&
+                left.type === right.type &&
+                left.status === right.status &&
+                left.toolOwnerMessageId === right.toolOwnerMessageId &&
+                left.toolName === right.toolName
+            );
+        })
+    );
+}
+
 interface BaselineMeasurementMemo {
     sessionId?: string;
     opencode2: boolean;
     hash: TextProofHash | null;
     messages: readonly MessageLike[];
-    tags: readonly TagEntry[];
+    tags: readonly ReplayTag[];
     protectedTagNumbers: ReadonlySet<number>;
     pendingDropTagNumbers: ReadonlySet<number>;
     measured: ReplayMeasurement;
@@ -1412,7 +1446,7 @@ export function refreshTailHygieneBaseline(
         !input.cacheBusting &&
         cached &&
         sameReplayMessages(cached.messages, input.messages, projectPart, hash) &&
-        sameReplayValue(cached.tags, input.tags, hash) &&
+        sameReplayTags(cached.tags, input.tags) &&
         sameNumbers(cached.protectedTagNumbers, input.protectedTagNumbers) &&
         sameNumbers(cached.pendingDropTagNumbers, pendingDropTagNumbers);
     const rawMeasured = hit ? cached.measured : measureWithReplay(input, cached, hash);
@@ -1461,7 +1495,8 @@ export function refreshTailHygieneBaseline(
                             parts: replaySnapshotParts(message.parts, projectPart, hash),
                         },
               ),
-              tags: structuredClone(input.tags),
+              // The tests count this call to see whether a snapshot was made again.
+              tags: structuredClone(input.tags.map(replayTag)),
               protectedTagNumbers: new Set(input.protectedTagNumbers),
               pendingDropTagNumbers: new Set(pendingDropTagNumbers),
               measured: rawMeasured,
