@@ -22,6 +22,17 @@ pub(crate) fn internet_config() -> Option<rustls::ClientConfig> {
     Some(config)
 }
 
+/// The proxy from the environment or from the computer's network settings, asked
+/// for each new connection. This computer and private addresses go direct, so a
+/// local embedding service never needs it. A proxy that doesn't answer fails the
+/// request: a direct connection would bypass what the network's owner has set.
+pub(crate) fn computer_proxy() -> reqwest::Proxy {
+    reqwest::Proxy::custom(|url| {
+        let (host, port) = (url.host_str()?, url.port_or_known_default()?);
+        Some(cortexkit_tls::proxy::for_target(url.scheme(), host, port)?.url())
+    })
+}
+
 #[cfg(test)]
 #[path = "tls_tests.rs"]
 mod tests;

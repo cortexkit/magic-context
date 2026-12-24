@@ -119,6 +119,84 @@ async fn an_issuer_only_the_computer_knows_is_accepted_and_an_unknown_one_is_not
     }
 }
 
+/// The variables belong to the whole process, so the requests run in one of
+/// their own.
+#[tokio::test]
+async fn remote_endpoints_take_the_computers_proxy_and_local_ones_do_not() {
+    use std::io::{BufRead, BufReader, Write};
+
+    const LOCAL: &str = "MC_TEST_LOCAL_ENDPOINT";
+    if let Ok(local) = std::env::var(LOCAL) {
+        for endpoint in [
+            "http://embedding.invalid",
+            "https://embedding.invalid",
+            &local,
+        ] {
+            let client = crate::embedding::client_for(endpoint).unwrap();
+            let answer = client.get(format!("{endpoint}/v1")).send().await;
+            println!("answered: {}", answer.is_ok());
+        }
+        return;
+    }
+
+    // Answers each request and keeps its first line.
+    fn server(answer: &'static str) -> (String, std::sync::mpsc::Receiver<String>) {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (send, asked) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for socket in listener.incoming() {
+                let mut socket = socket.unwrap();
+                let mut lines = BufReader::new(socket.try_clone().unwrap()).lines();
+                let _ = send.send(lines.next().unwrap().unwrap());
+                while lines
+                    .next()
+                    .is_some_and(|line| line.is_ok_and(|line| !line.is_empty()))
+                {}
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 {answer}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                );
+            }
+        });
+        (url, asked)
+    }
+    let (proxy, through_proxy) = server("403 Forbidden");
+    let (local, direct) = server("200 OK");
+
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    for name in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"] {
+        child.env_remove(name).env_remove(name.to_lowercase());
+    }
+    let child = child
+        .args([
+            "--exact",
+            "tls::tests::remote_endpoints_take_the_computers_proxy_and_local_ones_do_not",
+            "--nocapture",
+        ])
+        .env(LOCAL, &local)
+        .env("ALL_PROXY", &proxy)
+        .output()
+        .unwrap();
+    let output = String::from_utf8_lossy(&child.stdout);
+    let answers: Vec<_> = output
+        .lines()
+        .filter_map(|line| line.split_once("answered: "))
+        .map(|(_, answer)| answer)
+        .collect();
+    // The refused `https` request never goes round the proxy. Over `http` the
+    // proxy's refusal is an ordinary response.
+    assert_eq!(answers, ["true", "false", "true"], "{output}");
+    assert_eq!(
+        through_proxy.try_iter().collect::<Vec<_>>(),
+        [
+            "GET http://embedding.invalid/v1 HTTP/1.1",
+            "CONNECT embedding.invalid:443 HTTP/1.1"
+        ]
+    );
+    assert_eq!(direct.try_iter().collect::<Vec<_>>(), ["GET /v1 HTTP/1.1"]);
+}
+
 #[tokio::test]
 async fn nats_client_builds_tls_with_both_providers_linked() {
     use cortexkit_bus_nats::{ConnectConfig, NatsConnection};

@@ -50,7 +50,7 @@ subc-core = { git = "https://github.com/cortexkit/subconscious", rev = "ccf63353
 
 
 # The compaction contract (compaction-provider/v2, compaction-runner/v1).
-cortexkit-role-compaction = "=0.5.6"
+cortexkit-role-compaction = "=0.5.7"
 # Applies views and checks them against the provider rules; runners use the
 # same library, so both sides render a view the same way.
 cortexkit-compaction-view = "=0.7.0"

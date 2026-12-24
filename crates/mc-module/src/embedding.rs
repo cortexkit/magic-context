@@ -767,8 +767,8 @@ impl RequestFailure {
 }
 
 /// The HTTP client for one endpoint, built on first use and kept for the
-/// life of the process: no redirects, no proxy, and a timeout set on each
-/// request. Settings build a new [`Provider`] for every session and every
+/// life of the process: no redirects, the computer's proxy, and a timeout set
+/// on each request. Settings build a new [`Provider`] for every session and every
 /// transform pass, so the client is kept per endpoint, as the endpoint's
 /// [`Circuit`] (which stops requests after repeated failures) is. Requests
 /// then reuse its open connections instead of paying a new TCP and TLS
@@ -787,7 +787,7 @@ pub(crate) fn client_for(endpoint: &str) -> Option<reqwest::Client> {
     let client = reqwest::Client::builder()
         .use_preconfigured_tls(crate::tls::internet_config()?)
         .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
+        .proxy(crate::tls::computer_proxy())
         .build()
         .ok()?;
     clients.insert(key.to_owned(), client.clone());
