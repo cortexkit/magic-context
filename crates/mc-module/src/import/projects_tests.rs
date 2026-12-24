@@ -995,7 +995,7 @@ async fn measure_twenty_five_thousand_chats_and_two_hundred_projects() {
     let body = "A memory with an ordinary length. ".repeat(12);
     for (n, (key, _)) in keys.iter().cycle().take(PROJECTS * 250).enumerate() {
         memory(&store, key, &format!("{body}{n}"), "active", None);
-        if n % 25 == 0 {
+        if n.is_multiple_of(25) {
             note(&store, key, "smart", "pending");
         }
     }
@@ -1003,7 +1003,7 @@ async fn measure_twenty_five_thousand_chats_and_two_hundred_projects() {
     for n in 0..CHATS {
         let (key, folder) = &keys[n % PROJECTS];
         // Half of the chats ran in folders that are gone, newer than the rest.
-        let (at, used) = if n / PROJECTS % 2 == 0 {
+        let (at, used) = if (n / PROJECTS).is_multiple_of(2) {
             (format!("{folder}-gone-{n}"), NOW + n as i64)
         } else {
             (folder.clone(), n as i64)
