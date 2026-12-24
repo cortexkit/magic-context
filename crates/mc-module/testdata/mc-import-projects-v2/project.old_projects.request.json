@@ -1,0 +1,12 @@
+{
+  "method": "import.project",
+  "params": {
+    "import_id": "import-old-projects",
+    "project_id": "pj-old-projects",
+    "folders": [],
+    "old_projects": [
+      "dir:675ef6e47e0e",
+      "dir:2b0699dfcc20"
+    ]
+  }
+}

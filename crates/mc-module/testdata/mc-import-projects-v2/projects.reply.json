@@ -10,16 +10,26 @@
     },
     "projects": [
       {
+        "id": "git:5dd1e9f0bd6f4800131f7c6887d174ffceac99d6",
         "folder": "/home/anna/maple",
         "folders": [
           "/home/anna/maple-fix",
-          "/home/anna/maple"
+          "/media/anna/usb-disk/maple",
+          "/home/anna/maple",
+          "relative/maple-worktree"
+        ],
+        "missing_folders": [
+          "/home/anna/maple-fix"
+        ],
+        "unreachable_folders": [
+          "/media/anna/usb-disk/maple"
         ],
         "memories": 812,
         "notes": 14,
         "last_used_ms": 1766000000000
       },
       {
+        "id": "dir:31a188a521fe",
         "folder": "/home/anna/recipes",
         "folders": [
           "/home/anna/recipes"
@@ -29,9 +39,10 @@
         "last_used_ms": 1765913600000
       }
     ],
+    "projects_without_folder": [],
     "without_folder": {
-      "memories": 40,
-      "notes": 2
+      "memories": 0,
+      "notes": 0
     }
   }
 }

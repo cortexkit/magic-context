@@ -174,10 +174,16 @@ async fn import_admission_and_store_split_over_the_real_wire() {
     // Without a listing no chat names a folder, so the memory stands apart.
     let projects: Value =
         serde_json::from_slice(&call(desktop, IMPORT_PROJECTS, &json!({})).await.unwrap()).unwrap();
+    let folder_key = {
+        let hash = format!("{:x}", md5::compute(stores.project.to_str().unwrap()));
+        format!("dir:{}", &hash[..12])
+    };
     assert_eq!(
         projects["result"],
         json!({"store":scan["result"]["store"], "listings":scan["result"]["listings"],
-            "projects":[], "without_folder":{"memories":1,"notes":0}})
+            "projects":[], "projects_without_folder":[{
+                "id":folder_key, "folders":[], "memories":1, "notes":0, "last_used_ms":0
+            }], "without_folder":{"memories":1,"notes":0}})
     );
     stores.unchanged();
 

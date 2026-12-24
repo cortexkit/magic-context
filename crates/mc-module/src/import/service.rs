@@ -621,4 +621,53 @@ mod tests {
             assert!(log.contains(field), "missing {field}: {log}");
         }
     }
+
+    #[test]
+    fn project_digest_and_encoding_leave_an_empty_old_projects_out() {
+        #[derive(Serialize)]
+        struct BeforeOldProjects<'a> {
+            import_id: &'a str,
+            project_id: &'a str,
+            folders: &'a [String],
+        }
+
+        let plain: ProjectParams = serde_json::from_value(serde_json::json!({
+            "import_id": "imp-1", "project_id": "pj-1", "folders": ["/a"]
+        }))
+        .unwrap();
+        assert!(plain.old_projects.is_empty());
+        let empty_explicit: ProjectParams = serde_json::from_value(serde_json::json!({
+            "import_id": "imp-1", "project_id": "pj-1", "folders": ["/a"], "old_projects": []
+        }))
+        .unwrap();
+        let before = BeforeOldProjects {
+            import_id: "imp-1",
+            project_id: "pj-1",
+            folders: &["/a".to_owned()],
+        };
+        let legacy_bytes = serde_json::to_vec(&(IMPORT_PROJECT, before)).unwrap();
+        let expected_digest = format!("{:x}", Sha256::digest(legacy_bytes));
+
+        let plain_req = WriteRequest::Project(plain.clone());
+        assert_eq!(plain_req.digest(), expected_digest);
+        assert_eq!(
+            WriteRequest::Project(empty_explicit).digest(),
+            expected_digest
+        );
+        let value = serde_json::to_value(&plain).unwrap();
+        assert!(value.get("old_projects").is_none(), "{value}");
+
+        let with_ids = ProjectParams {
+            old_projects: vec!["dir:abc".into()],
+            ..plain
+        };
+        assert_ne!(
+            WriteRequest::Project(with_ids.clone()).digest(),
+            expected_digest
+        );
+        assert_eq!(
+            serde_json::to_value(&with_ids).unwrap()["old_projects"],
+            serde_json::json!(["dir:abc"])
+        );
+    }
 }

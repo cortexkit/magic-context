@@ -154,6 +154,7 @@ impl Fixture {
             import_id: format!("knowledge-{index}"),
             project_id: format!("project-{index}"),
             folders: vec![self.folders[index].to_str().unwrap().into()],
+            old_projects: Vec::new(),
         })
     }
 
@@ -748,4 +749,67 @@ async fn report_import_limits_on_a_generated_100k_message_chat() {
             imported.summaries, longest_hold.as_secs_f64()*1000.0,
             snapshot_time.as_secs_f64()*1000.0, run_time.as_secs_f64()*1000.0);
     }
+}
+
+#[tokio::test]
+async fn projects_without_folder_ids_bring_memories_by_old_projects() {
+    let fixture = Fixture::new(105, 2);
+    // The fixture listings name `/work-a` and `/work-b`, which don't exist on
+    // disk, so neither project has an offered `folder`.
+    let listed: ProjectsReply = decode(&fixture.call(&Request::Projects(Default::default())).await);
+    assert!(listed.projects.is_empty(), "{listed:?}");
+    assert_eq!(listed.projects_without_folder.len(), 2);
+    assert_eq!(listed.without_folder.memories, 2);
+    let row_a = listed
+        .projects_without_folder
+        .iter()
+        .find(|row| row.folders.iter().any(|folder| folder == "/work-a"))
+        .expect("a row for /work-a")
+        .clone();
+    assert_eq!(row_a.memories, 1);
+    assert!(row_a
+        .missing_folders
+        .iter()
+        .all(|f| row_a.folders.contains(f)));
+    assert!(row_a
+        .unreachable_folders
+        .iter()
+        .all(|f| row_a.folders.contains(f)));
+    assert!(row_a
+        .missing_folders
+        .iter()
+        .all(|f| !row_a.unreachable_folders.contains(f)));
+
+    let by_id = Request::Project(ProjectParams {
+        import_id: "import-by-id".into(),
+        project_id: "project-by-id".into(),
+        folders: Vec::new(),
+        old_projects: vec![row_a.id.clone()],
+    });
+    let (first_bytes, first): (_, ProjectDone) = fixture.done(&by_id).await;
+    assert_eq!(first.memories, 1, "{first:?}");
+    // Repeating the same request replays the stored bytes.
+    assert_eq!(fixture.call(&by_id).await, first_bytes);
+
+    // Changing only `old_projects` under the same import and project ids is a
+    // request conflict.
+    let mut changed = by_id.clone();
+    if let Request::Project(params) = &mut changed {
+        params.old_projects.push("dir:000000000000".into());
+    }
+    let error = fixture
+        .service
+        .handle(Caller::Prefrontal, &serde_json::to_vec(&changed).unwrap())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "request_conflict");
+
+    // The copied project is no longer listed as having work left to bring,
+    // while the other one still is.
+    let after: ProjectsReply = decode(&fixture.call(&Request::Projects(Default::default())).await);
+    assert!(after.projects.is_empty());
+    assert_eq!(after.projects_without_folder.len(), 1);
+    assert_ne!(after.projects_without_folder[0].id, row_a.id);
+    assert_eq!(after.without_folder.memories, 1);
+    fixture.assert_snapshot_removed();
 }

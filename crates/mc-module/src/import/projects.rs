@@ -19,7 +19,7 @@ use rusqlite::{Connection, OpenFlags};
 use super::harness_map::stored_harnesses;
 use super::old_store::{self, OldStoreRead};
 use super::scan::{self, ChatFolder, Feeds, ListingPages};
-use super::wire::{LeftToBring, OldProject, ProjectsReply, StoreState};
+use super::wire::{LeftToBring, OldProject, OldProjectWithoutFolder, ProjectsReply, StoreState};
 use crate::context_db::ContextDb;
 use crate::legacy_projects::{is_legacy_key, key};
 
@@ -67,6 +67,7 @@ fn find(
         store: read.status(),
         listings: feeds.status(),
         projects: Vec::new(),
+        projects_without_folder: Vec::new(),
         without_folder: LeftToBring::default(),
         truncated: false,
     };
@@ -118,10 +119,14 @@ fn find(
         .map(|(key, counts)| (*key, *counts, chats.take(key)))
         .collect();
     let folders = find_folders(&used, git_key);
-    for ((_, counts, chats), folder) in used.into_iter().zip(folders) {
+    let mut without = Vec::new();
+    for ((key, counts, chats), folder) in used.into_iter().zip(folders) {
         match folder {
             Some(folder) => reply.projects.push(OldProject {
+                id: key.to_owned(),
                 folders: with_folder(chats.folders, &folder),
+                missing_folders: Vec::new(),
+                unreachable_folders: Vec::new(),
                 folder,
                 memories: counts.memories,
                 notes: counts.notes,
@@ -130,14 +135,37 @@ fn find(
             None => {
                 reply.without_folder.memories += counts.memories;
                 reply.without_folder.notes += counts.notes;
+                let mut folders = chats.folders;
+                folders.truncate(MAX_FOLDERS);
+                without.push(OldProjectWithoutFolder {
+                    id: key.to_owned(),
+                    folders,
+                    missing_folders: Vec::new(),
+                    unreachable_folders: Vec::new(),
+                    memories: counts.memories,
+                    notes: counts.notes,
+                    last_used_ms: chats.last_used_ms,
+                });
             }
         }
     }
     reply.projects.sort_unstable_by(|a, b| {
-        (Reverse(a.last_used_ms), &a.folder).cmp(&(Reverse(b.last_used_ms), &b.folder))
+        (Reverse(a.last_used_ms), &a.folder, &a.id).cmp(&(
+            Reverse(b.last_used_ms),
+            &b.folder,
+            &b.id,
+        ))
     });
-    reply.truncated = reply.projects.len() > MAX_PROJECTS;
+    without.sort_unstable_by(|a, b| {
+        (Reverse(a.last_used_ms), &a.id).cmp(&(Reverse(b.last_used_ms), &b.id))
+    });
+    let projects_cut = reply.projects.len() > MAX_PROJECTS;
+    let without_cut = without.len() > MAX_PROJECTS;
+    reply.truncated = projects_cut || without_cut;
     reply.projects.truncate(MAX_PROJECTS);
+    without.truncate(MAX_PROJECTS);
+    reply.projects_without_folder = without;
+    fill_folder_states(&mut reply, &folder_presence);
     Ok(reply)
 }
 
@@ -444,6 +472,197 @@ impl Search<'_> {
 /// computer.
 fn usable(folder: &Path) -> bool {
     folder.is_absolute() && !key::on_network(folder)
+}
+
+/// Where one folder of `folders` belongs in the reply's two lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Presence {
+    Missing,
+    Unreachable,
+    Neither,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Platform {
+    MacOs,
+    Linux,
+    Windows,
+}
+
+const HOST_PLATFORM: Platform = if cfg!(target_os = "macos") {
+    Platform::MacOs
+} else if cfg!(target_os = "windows") {
+    Platform::Windows
+} else {
+    Platform::Linux
+};
+
+fn real_stat(path: &Path) -> std::io::Result<bool> {
+    std::fs::metadata(path).map(|meta| meta.is_dir())
+}
+
+fn folder_presence(folder: &Path) -> Presence {
+    if !usable(folder) {
+        return Presence::Neither;
+    }
+    folder_presence_on(folder, HOST_PLATFORM, &real_stat)
+}
+
+fn folder_presence_on(
+    folder: &Path,
+    platform: Platform,
+    stat: &dyn Fn(&Path) -> std::io::Result<bool>,
+) -> Presence {
+    // `usable` is checked by the caller (`folder_presence`); keeping the
+    // platform as an argument lets tests exercise each OS's drive rules.
+    match stat(folder) {
+        Ok(true) => return Presence::Neither,
+        // A plain file where a folder once was: the drive is here, the folder isn't.
+        Ok(false) => return Presence::Missing,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) => {}
+        Err(_) => return Presence::Neither,
+    }
+    // Below `/mnt` an empty mount-point directory often stays after a drive
+    // unmounts, so a missing path there never proves anything about the drive.
+    if platform == Platform::Linux && below_mnt(folder) {
+        return Presence::Neither;
+    }
+    let Some(root) = drive_root(platform, folder) else {
+        return Presence::Missing;
+    };
+    if root == folder {
+        // The folder is its own mount root and we just saw it isn't there.
+        return Presence::Unreachable;
+    }
+    match stat(&root) {
+        Ok(_) => Presence::Missing,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Presence::Unreachable
+        }
+        Err(_) => Presence::Neither,
+    }
+}
+
+fn below_mnt(folder: &Path) -> bool {
+    use std::path::Component;
+    let mut parts = folder.components();
+    matches!(parts.next(), Some(Component::RootDir))
+        && matches!(parts.next(), Some(Component::Normal(name)) if name == "mnt")
+        && parts.next().is_some()
+}
+
+/// The removable-drive mount root `folder` lies in or under, by the rules of
+/// `platform`. Windows prefixes are read from the string so tests on other
+/// systems can pass `C:\...` paths.
+fn drive_root(platform: Platform, folder: &Path) -> Option<PathBuf> {
+    use std::path::Component::{Normal, RootDir};
+    let mut parts = folder.components();
+    match platform {
+        Platform::MacOs => {
+            if !matches!(parts.next(), Some(RootDir))
+                || !matches!(parts.next(), Some(Normal(v)) if v == "Volumes")
+            {
+                return None;
+            }
+            match parts.next() {
+                Some(Normal(name)) => Some(Path::new("/Volumes").join(name)),
+                _ => None,
+            }
+        }
+        Platform::Linux => {
+            if !matches!(parts.next(), Some(RootDir)) {
+                return None;
+            }
+            match parts.next() {
+                Some(Normal(top)) if top == "media" => {
+                    let user = parts.next();
+                    let name = parts.next();
+                    match (user, name) {
+                        (Some(Normal(user)), Some(Normal(name))) => {
+                            Some(Path::new("/media").join(user).join(name))
+                        }
+                        _ => None,
+                    }
+                }
+                Some(Normal(top)) if top == "run" => {
+                    if !matches!(parts.next(), Some(Normal(media)) if media == "media") {
+                        return None;
+                    }
+                    match (parts.next(), parts.next()) {
+                        (Some(Normal(user)), Some(Normal(name))) => {
+                            Some(Path::new("/run/media").join(user).join(name))
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        }
+        Platform::Windows => {
+            let text = folder.as_os_str().to_string_lossy();
+            let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
+            let bytes = text.as_bytes();
+            if bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && matches!(bytes[2], b'\\' | b'/')
+            {
+                Some(PathBuf::from(&text[..3]))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Fill `missing_folders` and `unreachable_folders` for the rows already cut
+/// to what the reply returns. Each distinct folder is looked at once.
+fn fill_folder_states(reply: &mut ProjectsReply, presence: &dyn Fn(&Path) -> Presence) {
+    let mut looked = HashMap::new();
+    for project in &mut reply.projects {
+        let (missing, unreachable) = fill_lists(&project.folders, &mut looked, presence);
+        project.missing_folders = missing;
+        project.unreachable_folders = unreachable;
+    }
+    for project in &mut reply.projects_without_folder {
+        let (missing, unreachable) = fill_lists(&project.folders, &mut looked, presence);
+        project.missing_folders = missing;
+        project.unreachable_folders = unreachable;
+    }
+}
+
+fn fill_lists(
+    folders: &[String],
+    looked: &mut HashMap<String, Presence>,
+    presence: &dyn Fn(&Path) -> Presence,
+) -> (Vec<String>, Vec<String>) {
+    let mut missing = Vec::new();
+    let mut unreachable = Vec::new();
+    for name in folders {
+        let state = match looked.get(name.as_str()) {
+            Some(state) => *state,
+            None => {
+                let state = presence(Path::new(name));
+                looked.insert(name.clone(), state);
+                state
+            }
+        };
+        match state {
+            Presence::Missing => missing.push(name.clone()),
+            Presence::Unreachable => unreachable.push(name.clone()),
+            Presence::Neither => {}
+        }
+    }
+    (missing, unreachable)
 }
 
 /// `folder` as a chat spells it, if one of them ran there. Git records real

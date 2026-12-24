@@ -1,0 +1,46 @@
+{
+  "result": {
+    "store": {
+      "state": "plugin",
+      "schema": 95
+    },
+    "listings": {
+      "thalamus": "ok",
+      "model_runner": "unavailable"
+    },
+    "projects": [
+      {
+        "id": "git:5dd1e9f0bd6f4800131f7c6887d174ffceac99d6",
+        "folder": "/home/anna/maple",
+        "folders": [
+          "/home/anna/maple-fix",
+          "/media/anna/usb-disk/maple",
+          "/home/anna/maple",
+          "relative/maple-worktree"
+        ],
+        "missing_folders": [
+          "/home/anna/maple-fix"
+        ],
+        "unreachable_folders": [
+          "/media/anna/usb-disk/maple"
+        ],
+        "memories": 812,
+        "notes": 14,
+        "last_used_ms": 1766000000000
+      }
+    ],
+    "projects_without_folder": [
+      {
+        "id": "dir:31a188a521fe",
+        "folders": [],
+        "memories": 0,
+        "notes": 1,
+        "last_used_ms": 0
+      }
+    ],
+    "without_folder": {
+      "memories": 0,
+      "notes": 1
+    }
+  }
+}

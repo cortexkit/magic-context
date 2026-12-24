@@ -159,6 +159,27 @@ pub struct ProjectParams {
     pub import_id: String,
     pub project_id: String,
     pub folders: Vec<String>,
+    /// Keys of more 0.49 projects to copy, as `import.projects` gives them in
+    /// `id`. Left out when empty so requests from before keep their digest.
+    #[serde(
+        default,
+        deserialize_with = "old_projects",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub old_projects: Vec<String>,
+}
+
+fn old_projects<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    let ids = Vec::<String>::deserialize(d)?;
+    if ids.len() > 50 {
+        return Err(de::Error::custom("old_projects has more than 50 ids"));
+    }
+    if ids.iter().any(|id| id.is_empty() || id.len() > 512) {
+        return Err(de::Error::custom(
+            "each old_projects id must be between 1 and 512 bytes",
+        ));
+    }
+    Ok(ids)
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -354,12 +375,18 @@ pub struct Imported {
 pub struct ProjectsReply {
     pub store: OldStore,
     pub listings: Listings,
-    /// The most recently used project first, at most 500.
+    /// The most recently used project with a folder first, at most 500.
     pub projects: Vec<OldProject>,
-    /// What is left in projects whose folder wasn't found.
+    /// Projects for which no folder was found, most recently used first (ties
+    /// by `id`), at most 500.
+    pub projects_without_folder: Vec<OldProjectWithoutFolder>,
+    /// What is left in all projects whose folder wasn't found, including any
+    /// beyond the 500 in `projects_without_folder`.
     pub without_folder: LeftToBring,
-    /// Present, and `true`, only when more projects had a folder than
-    /// `projects` can hold. Those left out are not in `without_folder`.
+    /// Present, and `true`, only when `projects` or `projects_without_folder`
+    /// held more than 500 projects. Projects past the cut in `projects` are
+    /// not counted in `without_folder`; those past the cut in
+    /// `projects_without_folder` still are.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
 }
@@ -368,6 +395,9 @@ pub struct ProjectsReply {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct OldProject {
+    /// The project's key in the 0.49 store. Callers pass it back in
+    /// `import.project`'s `old_projects` without reading it.
+    pub id: String,
     /// A folder that exists here and that `import.project` accepts for this
     /// project.
     pub folder: String,
@@ -375,6 +405,30 @@ pub struct OldProject {
     /// them, the most recently used first. Some may no longer exist. At most
     /// 50, and `folder` is always one of them.
     pub folders: Vec<String>,
+    /// The members of `folders` known to be gone on a drive that is here, in
+    /// the order of `folders`. Left out when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_folders: Vec<String>,
+    /// The members of `folders` on a drive that isn't connected, in the order
+    /// of `folders`. Never overlaps `missing_folders`. Left out when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreachable_folders: Vec<String>,
+    pub memories: u64,
+    pub notes: u64,
+    pub last_used_ms: i64,
+}
+
+/// One 0.49 project with rows left to bring for which no folder was found.
+/// Same fields as `OldProject` apart from `folder`.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct OldProjectWithoutFolder {
+    pub id: String,
+    pub folders: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_folders: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreachable_folders: Vec<String>,
     pub memories: u64,
     pub notes: u64,
     pub last_used_ms: i64,

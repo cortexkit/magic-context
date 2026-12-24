@@ -1,6 +1,7 @@
 //! `import.projects` against a synthetic 0.49 store, recorded listings and
 //! temporary repositories.
 
+use std::cell::RefCell;
 use std::sync::atomic::AtomicUsize;
 use std::time::{Duration, Instant};
 
@@ -9,7 +10,9 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use super::super::scan::Feed;
-use super::super::wire::{ListingStatus, ProjectParams, Reply};
+use super::super::wire::{
+    LeftToBring, ListingStatus, Listings, OldProjectWithoutFolder, OldStore, ProjectParams, Reply,
+};
 use super::*;
 use crate::legacy_projects::key::tests::{git, golden_repository};
 
@@ -218,9 +221,12 @@ async fn chats_in_a_worktree_and_a_subfolder_give_one_project_in_the_main_checko
     assert_eq!(
         reply.projects,
         [OldProject {
+            id: key.clone(),
             folder: text(&repo),
             // No chat ran in the main checkout, so it is added at the front.
             folders: vec![text(&repo), worktree, subfolder.clone()],
+            missing_folders: Vec::new(),
+            unreachable_folders: Vec::new(),
             memories: 2,
             notes: 0,
             last_used_ms: 30,
@@ -358,6 +364,19 @@ async fn a_folder_that_has_another_key_today_is_passed_over() {
     let reply = fixture.find().await;
     assert_eq!(folders(&reply), [text(&repo)]);
     assert_eq!(reply.without_folder, left(3, 0));
+    assert_eq!(
+        reply.projects_without_folder,
+        [OldProjectWithoutFolder {
+            id: path_key(&text(&became)),
+            folders: vec![text(&became)],
+            missing_folders: Vec::new(),
+            unreachable_folders: Vec::new(),
+            memories: 3,
+            notes: 0,
+            last_used_ms: 6,
+        }],
+        "a folder that is still there with another key is not named missing"
+    );
 }
 
 #[tokio::test]
@@ -479,6 +498,7 @@ async fn after_import_project_only_what_it_did_not_copy_is_left() {
         import_id: "import".into(),
         project_id: "pj-maple".into(),
         folders: vec![first.folder.clone()],
+        old_projects: Vec::new(),
     };
     let done = super::super::project::project(request, &fixture.old, fixture.module.clone())
         .await
@@ -531,8 +551,11 @@ async fn opencode_1_chats_are_found_in_a_database_the_listing_cannot_read() {
     assert_eq!(
         reply.projects,
         [OldProject {
+            id: key,
             folder: folder.clone(),
             folders: vec!["/gone/maple".into(), folder],
+            missing_folders: vec!["/gone/maple".into()],
+            unreachable_folders: Vec::new(),
             memories: 4,
             notes: 0,
             last_used_ms: 40,
@@ -581,6 +604,19 @@ async fn an_unavailable_listing_moves_its_projects_to_without_folder() {
     assert_eq!(reply.listings.model_runner, ListingStatus::Unavailable);
     assert_eq!(folders(&reply), [birch]);
     assert_eq!(reply.without_folder, left(2, 1));
+    assert_eq!(
+        reply.projects_without_folder,
+        [OldProjectWithoutFolder {
+            id: path_key(&maple),
+            folders: Vec::new(),
+            missing_folders: Vec::new(),
+            unreachable_folders: Vec::new(),
+            memories: 2,
+            notes: 1,
+            last_used_ms: 0,
+        }],
+        "maple's chat listing is unavailable, so no chat folder is known and no folder is called missing"
+    );
 }
 
 #[tokio::test]
@@ -633,6 +669,18 @@ async fn a_project_id_of_this_module_in_the_old_store_has_no_folder() {
     let reply = fixture.find().await;
     assert!(reply.projects.is_empty(), "{reply:?}");
     assert_eq!(reply.without_folder, left(2, 0));
+    assert_eq!(
+        reply.projects_without_folder,
+        [OldProjectWithoutFolder {
+            id: "pj-0000000000000001".into(),
+            folders: vec![folder.clone()],
+            missing_folders: Vec::new(),
+            unreachable_folders: Vec::new(),
+            memories: 2,
+            notes: 0,
+            last_used_ms: 5,
+        }]
+    );
 }
 
 #[tokio::test]
@@ -778,6 +826,7 @@ async fn beyond_five_hundred_projects_the_oldest_are_cut_and_the_reply_says_so()
     assert!(!folders(&reply).contains(&oldest.as_str()));
     assert_eq!(serde_json::to_value(&reply).unwrap()["truncated"], true);
     assert_eq!(reply.without_folder, left(0, 0), "it has a folder");
+    assert!(reply.projects_without_folder.is_empty());
 }
 
 #[tokio::test]
@@ -873,6 +922,7 @@ async fn at_most_fifty_folders_are_named_and_the_offered_one_is_among_them() {
     assert_eq!(named.len(), 50);
     assert_eq!(named[0], main, "added at the front");
     assert_eq!(named[1..], gone[..49]);
+    assert_eq!(reply.projects[0].missing_folders, gone[..49]);
 }
 
 #[tokio::test]
@@ -910,12 +960,14 @@ async fn neither_old_store_is_written_or_given_files_beside_it() {
     assert_eq!((bytes(), names()), before);
 }
 
-/// The replies recorded in `testdata/mc-import-projects-v1`, made by the
+/// The replies recorded in `testdata/mc-import-projects-v2`, made by the
 /// serving code. The folders are real ones below a temporary folder, which
 /// the recorded text calls `/home/anna`.
 #[cfg(unix)]
 #[tokio::test]
 async fn recorded_samples_match_the_serving_code() {
+    const CANONICAL_UNREACHABLE: &str = "/media/anna/usb-disk/maple";
+
     let (mut fixture, store) = Fixture::with_store();
     let maple = fixture.root.join("maple");
     golden_repository(&maple);
@@ -923,8 +975,19 @@ async fn recorded_samples_match_the_serving_code() {
         &maple,
         &["worktree", "add", "-q", "../maple-fix", "-b", "fix"],
     );
+    let worktree = fixture.root.join("maple-fix");
+    std::fs::remove_dir_all(&worktree).unwrap();
+    // A drive path whose mount root is absent, so it is unreachable on this
+    // host. macOS names absent `/Volumes/<name>` volumes and Linux names
+    // absent `/media/<user>/<name>` mounts; the recorded text uses the Linux
+    // spelling for both so the sample is the same on either host.
+    let unreachable = if cfg!(target_os = "macos") {
+        "/Volumes/cortexkit-absent-usb/maple"
+    } else {
+        CANONICAL_UNREACHABLE
+    };
+    assert!(!Path::new(unreachable).exists());
     let recipes = fixture.folder("recipes");
-    let gone = text(&fixture.root.join("old-laptop/letters"));
     let git_key = git_key(&maple);
     let recipes_key = path_key(&recipes);
     memories(&store, &git_key, 812);
@@ -932,20 +995,27 @@ async fn recorded_samples_match_the_serving_code() {
         note(&store, &git_key, "smart", "pending");
     }
     note(&store, &recipes_key, "smart", "ready");
-    let maple = text(&maple);
-    let fix = text(&fixture.root.join("maple-fix"));
+    let maple_text = text(&maple);
+    let fix = text(&worktree);
     for (harness, session, key) in [
         ("opencode2", "ses_maple_fix", &git_key),
         ("opencode", "ses_maple", &git_key),
+        ("pi", "ses_maple_disk", &git_key),
+        ("pi", "ses_maple_rel", &git_key),
         ("omp", "recipes-chat", &recipes_key),
     ] {
         bind(&store, harness, session, key);
     }
     let opencode2 = vec![
         chat("ses_maple_fix", &fix, NOW),
-        chat("ses_maple", &maple, NOW - 60_000),
+        chat("ses_maple_disk", unreachable, NOW - 30_000),
+        chat("ses_maple", &maple_text, NOW - 60_000),
     ];
     fixture.opencode2("ok", opencode2.clone());
+    fixture.pi(vec![
+        chat("ses_maple_disk", unreachable, NOW - 30_000),
+        chat("ses_maple_rel", "relative/maple-worktree", NOW - 90_000),
+    ]);
     fixture.oh_my_pi(vec![chat("recipes-chat", &recipes, NOW - 86_400_000)]);
     let mut recorded = vec![("projects.reply.json", fixture.find().await)];
 
@@ -954,12 +1024,28 @@ async fn recorded_samples_match_the_serving_code() {
     recorded.push((name, fixture.find().await));
     fixture.pages.0.insert((Feed::OhMyPi, None), runner);
 
-    let gone_key = path_key(&gone);
+    // Fixed paths and keys so the recorded `id` values and folder strings
+    // don't depend on the temporary folder's random name.
+    let gone = "/home/anna/old-laptop/letters";
+    let relative = "relative/letters-worktree";
+    let gone_key = path_key(gone);
     memories(&store, &gone_key, 40);
+    memory(&store, &gone_key, "archived 0", "archived", None);
+    memory(&store, &gone_key, "archived 1", "archived", None);
     note(&store, &gone_key, "smart", "active");
     note(&store, &gone_key, "smart", "pending");
-    bind(&store, "pi", "letters", &gone_key);
-    fixture.pi(vec![chat("letters", &gone, NOW)]);
+    let unlisted_key = path_key("/home/anna/never-listed");
+    memories(&store, &unlisted_key, 3);
+    note(&store, &unlisted_key, "smart", "ready");
+    for session in ["letters", "letters-rel"] {
+        bind(&store, "pi", session, &gone_key);
+    }
+    fixture.pi(vec![
+        chat("ses_maple_disk", unreachable, NOW - 30_000),
+        chat("ses_maple_rel", "relative/maple-worktree", NOW - 90_000),
+        chat("letters", gone, NOW),
+        chat("letters-rel", relative, NOW - 10_000),
+    ]);
     let name = "projects.without_folder.reply.json";
     recorded.push((name, fixture.find().await));
 
@@ -973,30 +1059,66 @@ async fn recorded_samples_match_the_serving_code() {
     let name = "projects.store_unreadable.reply.json";
     recorded.push((name, empty.find().await));
 
-    let request = super::super::wire::Request::Projects(Default::default());
-    let mut files = vec![(
-        "projects.request.json",
-        format!("{}\n", serde_json::to_string_pretty(&request).unwrap()),
-    )];
+    let import_params = ProjectParams {
+        import_id: "import-old-projects".into(),
+        project_id: "pj-old-projects".into(),
+        folders: Vec::new(),
+        old_projects: vec![gone_key.clone(), unlisted_key.clone()],
+    };
+    let done =
+        super::super::project::project(import_params.clone(), &fixture.old, fixture.module.clone())
+            .await
+            .unwrap();
+
+    let projects_request = super::super::wire::Request::Projects(Default::default());
+    let project_request = super::super::wire::Request::Project(import_params);
+    let project_reply = super::super::wire::Reply {
+        result: super::super::wire::WorkReply::Done { done },
+    };
+    let mut files = vec![
+        (
+            "projects.request.json".to_owned(),
+            format!(
+                "{}\n",
+                serde_json::to_string_pretty(&projects_request).unwrap()
+            ),
+        ),
+        (
+            "project.old_projects.request.json".to_owned(),
+            format!(
+                "{}\n",
+                serde_json::to_string_pretty(&project_request).unwrap()
+            ),
+        ),
+        (
+            "project.old_projects.done.reply.json".to_owned(),
+            format!(
+                "{}\n",
+                serde_json::to_string_pretty(&project_reply).unwrap()
+            ),
+        ),
+    ];
     for (name, result) in recorded {
         let text = serde_json::to_string_pretty(&Reply { result }).unwrap();
         let text = text.replace(fixture.root.to_str().unwrap(), "/home/anna");
-        files.push((name, format!("{text}\n")));
+        let text = text.replace(&recipes_key, &path_key("/home/anna/recipes"));
+        let text = text.replace(unreachable, CANONICAL_UNREACHABLE);
+        files.push((name.to_owned(), format!("{text}\n")));
     }
     files.sort();
     let sums = files
         .iter()
         .map(|(name, text)| format!("{:x}  {name}\n", Sha256::digest(text)))
         .collect();
-    files.push(("SHA256SUMS", sums));
+    files.push(("SHA256SUMS".to_owned(), sums));
 
     let update = std::env::var_os("MC_UPDATE_IMPORT_PROJECTS_SAMPLES").is_some();
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/mc-import-projects-v1");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/mc-import-projects-v2");
     for (name, text) in files {
         if update {
-            std::fs::write(dir.join(name), &text).unwrap();
+            std::fs::write(dir.join(&name), &text).unwrap();
         }
-        let recorded = std::fs::read_to_string(dir.join(name)).unwrap_or_default();
+        let recorded = std::fs::read_to_string(dir.join(&name)).unwrap_or_default();
         assert_eq!(recorded, text, "{name}");
     }
 }
@@ -1078,5 +1200,690 @@ async fn measure_twenty_five_thousand_chats_and_two_hundred_projects() {
             started.elapsed()
         );
         assert_eq!(reply.projects.len(), PROJECTS);
+    }
+}
+
+#[tokio::test]
+async fn a_missing_worktree_and_a_file_folder_are_named_in_missing_folders() {
+    let (mut fixture, store) = Fixture::with_store();
+    let repo = fixture.repository("maple");
+    git(
+        &repo,
+        &["worktree", "add", "-q", "../maple-fix", "-b", "fix"],
+    );
+    let worktree = fixture.root.join("maple-fix");
+    std::fs::remove_dir_all(&worktree).unwrap();
+    let worktree = text(&worktree);
+    // A chat's old folder path now holds a regular file, not a folder.
+    let file_path = fixture.root.join("now-a-file");
+    std::fs::write(&file_path, b"file").unwrap();
+    let file_path = text(&file_path);
+    let key = git_key(&repo);
+    memories(&store, &key, 2);
+    for session in ["wt", "file", "main"] {
+        bind(&store, "pi", session, &key);
+    }
+    fixture.pi(vec![
+        chat("wt", &worktree, 30),
+        chat("file", &file_path, 20),
+        chat("main", &text(&repo), 10),
+    ]);
+
+    let reply = fixture.find().await;
+    assert_eq!(reply.projects.len(), 1);
+    let row = &reply.projects[0];
+    assert_eq!(row.id, key);
+    assert_eq!(row.folder, text(&repo));
+    assert_eq!(
+        row.folders,
+        [worktree.clone(), file_path.clone(), text(&repo)]
+    );
+    assert_eq!(row.missing_folders, [worktree, file_path]);
+    assert!(row.unreachable_folders.is_empty());
+    let json = serde_json::to_value(&reply).unwrap();
+    assert!(json["projects"][0].get("unreachable_folders").is_none());
+    assert!(json["projects"][0].get("missing_folders").is_some());
+}
+
+#[tokio::test]
+async fn projects_without_folder_rows_carry_ids_and_are_ordered_by_use_then_id() {
+    let (mut fixture, store) = Fixture::with_store();
+    // Three projects whose chat folders are all gone; two share last use.
+    let mut gone_keys: Vec<(String, String)> = ["alpha", "beta", "gamma"]
+        .into_iter()
+        .map(|name| {
+            let path = fixture.root.join(format!("gone-{name}"));
+            (path_key(&text(&path)), text(&path))
+        })
+        .collect();
+    gone_keys.sort();
+    let used = [40, 40, 70];
+    let mut chats = vec![];
+    for ((key, folder), last) in gone_keys.iter().zip(used) {
+        memories(&store, key, 2);
+        note(&store, key, "smart", "pending");
+        bind(&store, "pi", folder, key);
+        chats.push(chat(folder, folder, last));
+    }
+    // A fourth project has memories and notes but no known chat at all.
+    let quiet_key = path_key(&text(&fixture.root.join("no-chat")));
+    memories(&store, &quiet_key, 5);
+    fixture.pi(chats);
+
+    let reply = fixture.find().await;
+    assert!(reply.projects.is_empty());
+    assert!(!reply.truncated);
+    assert_eq!(
+        reply.projects_without_folder,
+        [
+            OldProjectWithoutFolder {
+                id: gone_keys[2].0.clone(),
+                folders: vec![gone_keys[2].1.clone()],
+                missing_folders: vec![gone_keys[2].1.clone()],
+                unreachable_folders: Vec::new(),
+                memories: 2,
+                notes: 1,
+                last_used_ms: 70,
+            },
+            OldProjectWithoutFolder {
+                id: gone_keys[0].0.clone(),
+                folders: vec![gone_keys[0].1.clone()],
+                missing_folders: vec![gone_keys[0].1.clone()],
+                unreachable_folders: Vec::new(),
+                memories: 2,
+                notes: 1,
+                last_used_ms: 40,
+            },
+            OldProjectWithoutFolder {
+                id: gone_keys[1].0.clone(),
+                folders: vec![gone_keys[1].1.clone()],
+                missing_folders: vec![gone_keys[1].1.clone()],
+                unreachable_folders: Vec::new(),
+                memories: 2,
+                notes: 1,
+                last_used_ms: 40,
+            },
+            OldProjectWithoutFolder {
+                id: quiet_key,
+                folders: Vec::new(),
+                missing_folders: Vec::new(),
+                unreachable_folders: Vec::new(),
+                memories: 5,
+                notes: 0,
+                last_used_ms: 0,
+            },
+        ]
+    );
+    // `without_folder` still sums exactly these projects.
+    assert_eq!(reply.without_folder, left(11, 3));
+    let json = serde_json::to_value(&reply).unwrap();
+    for row in json["projects_without_folder"].as_array().unwrap() {
+        assert!(row.get("folder").is_none(), "{row}");
+    }
+    assert!(json["projects_without_folder"][0]
+        .get("unreachable_folders")
+        .is_none());
+    assert!(json["projects_without_folder"][3]
+        .get("missing_folders")
+        .is_none());
+
+    // When nothing is left without a folder the list is still written as [].
+    store
+        .execute_batch("DELETE FROM memories; DELETE FROM notes;")
+        .unwrap();
+    let empty = fixture.find().await;
+    assert_eq!(
+        serde_json::to_value(&empty).unwrap()["projects_without_folder"],
+        json!([])
+    );
+}
+
+#[tokio::test]
+async fn projects_without_folder_lists_at_most_fifty_chat_folders() {
+    let (mut fixture, store) = Fixture::with_store();
+    let key = path_key(&text(&fixture.root.join("gone-project")));
+    memories(&store, &key, 1);
+    let gone: Vec<String> = (0..60)
+        .map(|n| text(&fixture.root.join(format!("gone-{n:02}"))))
+        .collect();
+    let mut chats = vec![];
+    for (n, folder) in gone.iter().enumerate() {
+        bind(&store, "pi", folder, &key);
+        chats.push(chat(folder, folder, 1_000 - n as i64));
+    }
+    fixture.pi(chats);
+
+    let reply = fixture.find().await;
+    let row = &reply.projects_without_folder[0];
+    assert_eq!(row.folders, gone[..50]);
+    assert_eq!(row.missing_folders, gone[..50]);
+}
+
+#[tokio::test]
+async fn truncated_is_true_when_either_list_is_cut_and_without_folder_sums_past_the_cut() {
+    let (mut fixture, store) = Fixture::with_store();
+    let mut chats = vec![];
+    store.execute_batch("BEGIN").unwrap();
+    // 500 projects with a real folder and 500 without one.
+    for n in 0..MAX_PROJECTS {
+        let folder = fixture.folder(&format!("here-{n:03}"));
+        memories(&store, &path_key(&folder), 1);
+        bind(&store, "pi", &folder, &path_key(&folder));
+        chats.push(chat(&folder, &folder, 10_000 + n as i64));
+
+        let gone = text(&fixture.root.join(format!("gone-{n:03}")));
+        let key = path_key(&gone);
+        memory(&store, &key, "m", "active", None);
+        note(&store, &key, "smart", "pending");
+        bind(&store, "pi", &gone, &key);
+        chats.push(chat(&gone, &gone, n as i64));
+    }
+    store.execute_batch("COMMIT").unwrap();
+    fixture.pi(chats.clone());
+
+    let reply = fixture.find().await;
+    assert_eq!(reply.projects.len(), MAX_PROJECTS);
+    assert_eq!(reply.projects_without_folder.len(), MAX_PROJECTS);
+    assert!(!reply.truncated);
+    assert_eq!(reply.without_folder, left(500, 500));
+
+    // One more project without a folder cuts `projects_without_folder` only,
+    // and `without_folder` still counts the one past the cut.
+    let extra_gone = text(&fixture.root.join("gone-extra"));
+    memories(&store, &path_key(&extra_gone), 7);
+    bind(&store, "pi", &extra_gone, &path_key(&extra_gone));
+    chats.push(chat(&extra_gone, &extra_gone, -1));
+    fixture.pi(chats.clone());
+    let reply = fixture.find().await;
+    assert_eq!(reply.projects.len(), MAX_PROJECTS);
+    assert_eq!(reply.projects_without_folder.len(), MAX_PROJECTS);
+    assert!(reply.truncated);
+    assert_eq!(reply.without_folder, left(507, 500));
+
+    // Now 501 projects have a folder too, while the oldest is still only
+    // counted in `without_folder`.
+    let extra_here = fixture.folder("here-extra");
+    memories(&store, &path_key(&extra_here), 3);
+    bind(&store, "pi", &extra_here, &path_key(&extra_here));
+    chats.push(chat(&extra_here, &extra_here, -2));
+    fixture.pi(chats);
+    let reply = fixture.find().await;
+    assert_eq!(reply.projects.len(), MAX_PROJECTS);
+    assert_eq!(reply.projects_without_folder.len(), MAX_PROJECTS);
+    assert!(reply.truncated);
+    assert_eq!(reply.without_folder, left(507, 500));
+}
+
+#[test]
+fn folder_states_look_at_each_distinct_folder_once_and_keep_folders_order() {
+    let mut reply = ProjectsReply {
+        store: OldStore {
+            state: StoreState::Plugin,
+            schema: Some(95),
+        },
+        listings: Listings {
+            thalamus: ListingStatus::Ok,
+            model_runner: ListingStatus::Ok,
+        },
+        projects: vec![OldProject {
+            id: "dir:1".into(),
+            folder: "/here/main".into(),
+            folders: vec![
+                "/gone/a".into(),
+                "/here/main".into(),
+                "/mnt/x".into(),
+                "/gone/b".into(),
+            ],
+            missing_folders: vec!["stale".into()],
+            unreachable_folders: vec!["stale".into()],
+            memories: 1,
+            notes: 0,
+            last_used_ms: 2,
+        }],
+        projects_without_folder: vec![OldProjectWithoutFolder {
+            id: "dir:2".into(),
+            folders: vec!["/gone/b".into(), "/unreach/v".into(), "/gone/a".into()],
+            missing_folders: Vec::new(),
+            unreachable_folders: Vec::new(),
+            memories: 1,
+            notes: 0,
+            last_used_ms: 1,
+        }],
+        without_folder: LeftToBring {
+            memories: 1,
+            notes: 0,
+        },
+        truncated: false,
+    };
+    let calls: Mutex<Vec<String>> = Mutex::default();
+    fill_folder_states(&mut reply, &|path: &Path| {
+        let name = path.to_str().unwrap().to_owned();
+        calls.lock().unwrap().push(name.clone());
+        match name.as_str() {
+            "/gone/a" | "/gone/b" => Presence::Missing,
+            "/unreach/v" => Presence::Unreachable,
+            _ => Presence::Neither,
+        }
+    });
+
+    assert_eq!(reply.projects[0].missing_folders, ["/gone/a", "/gone/b"]);
+    assert!(reply.projects[0].unreachable_folders.is_empty());
+    assert_eq!(
+        reply.projects_without_folder[0].missing_folders,
+        ["/gone/b", "/gone/a"]
+    );
+    assert_eq!(
+        reply.projects_without_folder[0].unreachable_folders,
+        ["/unreach/v"]
+    );
+    let calls = calls.into_inner().unwrap();
+    let distinct: BTreeSet<_> = calls.iter().collect();
+    assert_eq!(
+        calls.len(),
+        distinct.len(),
+        "a folder was looked at twice: {calls:?}"
+    );
+    assert_eq!(distinct.len(), 5);
+}
+
+#[test]
+fn relative_and_network_paths_are_in_neither_folder_list() {
+    let mut reply = ProjectsReply {
+        store: OldStore {
+            state: StoreState::Plugin,
+            schema: Some(95),
+        },
+        listings: Listings {
+            thalamus: ListingStatus::Ok,
+            model_runner: ListingStatus::Ok,
+        },
+        projects: Vec::new(),
+        projects_without_folder: vec![OldProjectWithoutFolder {
+            id: "dir:x".into(),
+            folders: vec![
+                "surely-missing-relative-folder-9271".into(),
+                "//nonexistent-host.invalid/share".into(),
+            ],
+            missing_folders: Vec::new(),
+            unreachable_folders: Vec::new(),
+            memories: 1,
+            notes: 0,
+            last_used_ms: 1,
+        }],
+        without_folder: LeftToBring {
+            memories: 1,
+            notes: 0,
+        },
+        truncated: false,
+    };
+    fill_folder_states(&mut reply, &folder_presence);
+    assert_eq!(
+        reply.projects_without_folder[0].folders,
+        [
+            "surely-missing-relative-folder-9271",
+            "//nonexistent-host.invalid/share"
+        ]
+    );
+    assert!(reply.projects_without_folder[0].missing_folders.is_empty());
+    assert!(reply.projects_without_folder[0]
+        .unreachable_folders
+        .is_empty());
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Entry {
+    Dir,
+    File,
+    Missing,
+    NotDir,
+    Denied,
+}
+
+fn fake_stat<'a>(
+    tree: &'a HashMap<String, Entry>,
+    calls: &'a RefCell<Vec<String>>,
+) -> impl Fn(&Path) -> std::io::Result<bool> + 'a {
+    move |path| {
+        let name = path.to_str().unwrap().to_owned();
+        calls.borrow_mut().push(name.clone());
+        match tree.get(&name).copied().unwrap_or(Entry::Missing) {
+            Entry::Dir => Ok(true),
+            Entry::File => Ok(false),
+            Entry::Missing => Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+            Entry::NotDir => Err(std::io::Error::from(std::io::ErrorKind::NotADirectory)),
+            Entry::Denied => Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+        }
+    }
+}
+
+fn tree(entries: &[(&str, Entry)]) -> HashMap<String, Entry> {
+    entries
+        .iter()
+        .map(|(path, entry)| ((*path).to_owned(), *entry))
+        .collect()
+}
+
+#[test]
+fn macos_drive_rules_separate_missing_from_unreachable_and_unknown() {
+    use Presence::{Missing, Neither, Unreachable};
+    let cases = [
+        ("/Volumes/usb/work", tree(&[]), Unreachable, 2),
+        (
+            "/Volumes/usb/work",
+            tree(&[("/Volumes/usb", Entry::Dir)]),
+            Missing,
+            2,
+        ),
+        // A mount root that is a plain file still means the drive is here.
+        (
+            "/Volumes/usb/work",
+            tree(&[("/Volumes/usb", Entry::File)]),
+            Missing,
+            2,
+        ),
+        // A `NotDir` error on the mount root means it cannot exist there.
+        (
+            "/Volumes/usb/work",
+            tree(&[("/Volumes/usb", Entry::NotDir)]),
+            Unreachable,
+            2,
+        ),
+        ("/Volumes/usb", tree(&[]), Unreachable, 1),
+        // `/Volumes` itself is not a `/Volumes/<name>` volume root.
+        ("/Volumes", tree(&[]), Missing, 1),
+        ("/home/anna/work", tree(&[]), Missing, 1),
+        (
+            "/Volumes/usb/work",
+            tree(&[("/Volumes/usb/work", Entry::Dir)]),
+            Neither,
+            1,
+        ),
+        (
+            "/Volumes/usb/work",
+            tree(&[("/Volumes/usb/work", Entry::File)]),
+            Missing,
+            1,
+        ),
+    ];
+    for (path, entries, expected, looks) in cases {
+        let calls = RefCell::new(Vec::new());
+        let got = folder_presence_on(
+            Path::new(path),
+            Platform::MacOs,
+            &fake_stat(&entries, &calls),
+        );
+        assert_eq!(got, expected, "macOS {path} in {entries:?}");
+        assert_eq!(
+            calls.borrow().len(),
+            looks,
+            "looks for {path}: {:?}",
+            calls.borrow()
+        );
+    }
+
+    // Permission errors never name a folder missing or unreachable. When the
+    // folder itself can't be checked the mount root isn't even looked at.
+    let calls = RefCell::new(Vec::new());
+    let entries = tree(&[("/Volumes/usb/work", Entry::Denied)]);
+    assert_eq!(
+        folder_presence_on(
+            Path::new("/Volumes/usb/work"),
+            Platform::MacOs,
+            &fake_stat(&entries, &calls)
+        ),
+        Neither
+    );
+    assert_eq!(*calls.borrow(), vec!["/Volumes/usb/work".to_owned()]);
+
+    // When the mount root can't be checked either, the drive is uncertain.
+    let calls = RefCell::new(Vec::new());
+    let entries = tree(&[("/Volumes/usb", Entry::Denied)]);
+    assert_eq!(
+        folder_presence_on(
+            Path::new("/Volumes/usb/work"),
+            Platform::MacOs,
+            &fake_stat(&entries, &calls)
+        ),
+        Neither
+    );
+    assert_eq!(
+        *calls.borrow(),
+        vec!["/Volumes/usb/work".to_owned(), "/Volumes/usb".to_owned()]
+    );
+    // A non-directory on the way to the folder: the folder isn't there, and
+    // if its mount root can't be checked either, the drive is uncertain.
+    let entries = tree(&[
+        ("/Volumes/usb", Entry::Denied),
+        ("/Volumes/usb/work", Entry::NotDir),
+    ]);
+    let calls = RefCell::new(Vec::new());
+    assert_eq!(
+        folder_presence_on(
+            Path::new("/Volumes/usb/work"),
+            Platform::MacOs,
+            &fake_stat(&entries, &calls)
+        ),
+        Neither
+    );
+    assert_eq!(
+        *calls.borrow(),
+        vec!["/Volumes/usb/work".to_owned(), "/Volumes/usb".to_owned()]
+    );
+    let entries = tree(&[
+        ("/Volumes/usb", Entry::Dir),
+        ("/Volumes/usb/work", Entry::NotDir),
+    ]);
+    assert_eq!(
+        folder_presence_on(
+            Path::new("/Volumes/usb/work"),
+            Platform::MacOs,
+            &fake_stat(&entries, &RefCell::new(Vec::new()))
+        ),
+        Missing
+    );
+}
+
+#[test]
+fn linux_drive_rules_separate_missing_from_unreachable_mnt_and_unknown() {
+    use Presence::{Missing, Neither, Unreachable};
+    for mount in ["/media/anna/usb", "/run/media/anna/usb"] {
+        let root = mount;
+        let under = format!("{mount}/work");
+        assert_eq!(
+            folder_presence_on(
+                Path::new(&under),
+                Platform::Linux,
+                &fake_stat(&tree(&[]), &RefCell::new(Vec::new()))
+            ),
+            Unreachable
+        );
+        let entries = tree(&[(root, Entry::Dir)]);
+        assert_eq!(
+            folder_presence_on(
+                Path::new(&under),
+                Platform::Linux,
+                &fake_stat(&entries, &RefCell::new(Vec::new()))
+            ),
+            Missing
+        );
+        assert_eq!(
+            folder_presence_on(
+                Path::new(mount),
+                Platform::Linux,
+                &fake_stat(&tree(&[]), &RefCell::new(Vec::new()))
+            ),
+            Unreachable
+        );
+    }
+
+    for path in [
+        // Above the `<user>/<name>` mount point level, not below a mount root.
+        "/media/anna",
+        "/run/media/anna",
+        "/media",
+        "/home/anna/work",
+    ] {
+        assert_eq!(
+            folder_presence_on(
+                Path::new(path),
+                Platform::Linux,
+                &fake_stat(&tree(&[]), &RefCell::new(Vec::new()))
+            ),
+            Missing,
+            "{path}"
+        );
+    }
+
+    // Below `/mnt` a mount point directory can stay after a drive unmounts, so
+    // nothing is named and the mount directory itself is not probed further.
+    for path in ["/mnt/usb/work", "/mnt/usb", "/mnt/a/b/c"] {
+        let calls = RefCell::new(Vec::new());
+        assert_eq!(
+            folder_presence_on(
+                Path::new(path),
+                Platform::Linux,
+                &fake_stat(&tree(&[]), &calls)
+            ),
+            Neither
+        );
+        assert_eq!(*calls.borrow(), vec![path.to_owned()]);
+    }
+
+    for entries in [
+        tree(&[("/media/anna/usb/work", Entry::Denied)]),
+        tree(&[("/media/anna/usb", Entry::Denied)]),
+    ] {
+        assert_eq!(
+            folder_presence_on(
+                Path::new("/media/anna/usb/work"),
+                Platform::Linux,
+                &fake_stat(&entries, &RefCell::new(Vec::new()))
+            ),
+            Neither
+        );
+    }
+}
+
+#[test]
+fn windows_drive_rules_work_by_path_spelling_on_any_host() {
+    use Presence::{Missing, Neither, Unreachable};
+    for (path, root_text, root_prefix) in [
+        (r"C:\work\sub", r"C:\", r"C:\"),
+        ("C:/work/sub", "C:/", "C:/"),
+        (r"\\?\C:\work\sub", r"C:\", r"C:\"),
+        (r"c:\work", r"c:\", r"c:\"),
+    ] {
+        let calls = RefCell::new(Vec::new());
+        assert_eq!(
+            folder_presence_on(
+                Path::new(path),
+                Platform::Windows,
+                &fake_stat(&tree(&[]), &calls)
+            ),
+            Unreachable,
+            "{path}"
+        );
+        assert_eq!(
+            *calls.borrow(),
+            vec![path.to_owned(), root_prefix.to_owned()]
+        );
+        let entries = tree(&[(root_text, Entry::Dir)]);
+        assert_eq!(
+            folder_presence_on(
+                Path::new(path),
+                Platform::Windows,
+                &fake_stat(&entries, &RefCell::new(Vec::new()))
+            ),
+            Missing
+        );
+    }
+
+    // Drive root itself missing is looked at only once.
+    let calls = RefCell::new(Vec::new());
+    assert_eq!(
+        folder_presence_on(
+            Path::new(r"D:\"),
+            Platform::Windows,
+            &fake_stat(&tree(&[]), &calls)
+        ),
+        Unreachable
+    );
+    assert_eq!(*calls.borrow(), vec![r"D:\".to_owned()]);
+
+    assert_eq!(
+        folder_presence_on(
+            Path::new(r"C:\work\sub"),
+            Platform::Windows,
+            &fake_stat(&tree(&[(r"C:\", Entry::File)]), &RefCell::new(Vec::new()))
+        ),
+        Missing
+    );
+    for entries in [
+        tree(&[(r"C:\work\sub", Entry::Denied)]),
+        tree(&[(r"C:\", Entry::Denied)]),
+    ] {
+        assert_eq!(
+            folder_presence_on(
+                Path::new(r"C:\work\sub"),
+                Platform::Windows,
+                &fake_stat(&entries, &RefCell::new(Vec::new()))
+            ),
+            Neither
+        );
+    }
+    let calls = RefCell::new(Vec::new());
+    assert_eq!(
+        folder_presence_on(
+            Path::new(r"C:\work\sub"),
+            Platform::Windows,
+            &fake_stat(&tree(&[(r"C:\work\sub", Entry::Denied)]), &calls)
+        ),
+        Neither
+    );
+    assert_eq!(*calls.borrow(), vec![r"C:\work\sub".to_owned()]);
+    let calls = RefCell::new(Vec::new());
+    assert_eq!(
+        folder_presence_on(
+            Path::new(r"C:\work\sub"),
+            Platform::Windows,
+            &fake_stat(&tree(&[(r"C:\", Entry::Denied)]), &calls)
+        ),
+        Neither
+    );
+    assert_eq!(
+        *calls.borrow(),
+        vec![r"C:\work\sub".to_owned(), r"C:\".to_owned()]
+    );
+}
+
+#[test]
+fn real_disk_folders_files_and_permission_errors_have_the_right_presence() {
+    let dir = tempfile::tempdir().unwrap();
+    let here = dir.path().join("here");
+    std::fs::create_dir(&here).unwrap();
+    let gone = dir.path().join("gone");
+    let file = dir.path().join("file");
+    std::fs::write(&file, b"plain file").unwrap();
+    let under_file = file.join("child");
+
+    assert_eq!(folder_presence(&here), Presence::Neither);
+    assert_eq!(folder_presence(&file), Presence::Missing);
+    assert_eq!(folder_presence(&under_file), Presence::Missing);
+    assert_eq!(folder_presence(&gone), Presence::Missing);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        let child = locked.join("inside");
+        std::fs::create_dir(&child).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root (or a privileged runner) can still read the folder; only check
+        // the permission rule when the lock actually blocks us.
+        if std::fs::read_dir(&locked).is_err() {
+            assert_eq!(folder_presence(&child), Presence::Neither);
+        }
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 }

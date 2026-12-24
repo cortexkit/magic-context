@@ -1,0 +1,69 @@
+{
+  "result": {
+    "store": {
+      "state": "plugin",
+      "schema": 95
+    },
+    "listings": {
+      "thalamus": "ok",
+      "model_runner": "ok"
+    },
+    "projects": [
+      {
+        "id": "git:5dd1e9f0bd6f4800131f7c6887d174ffceac99d6",
+        "folder": "/home/anna/maple",
+        "folders": [
+          "/home/anna/maple-fix",
+          "/media/anna/usb-disk/maple",
+          "/home/anna/maple",
+          "relative/maple-worktree"
+        ],
+        "missing_folders": [
+          "/home/anna/maple-fix"
+        ],
+        "unreachable_folders": [
+          "/media/anna/usb-disk/maple"
+        ],
+        "memories": 812,
+        "notes": 14,
+        "last_used_ms": 1766000000000
+      },
+      {
+        "id": "dir:31a188a521fe",
+        "folder": "/home/anna/recipes",
+        "folders": [
+          "/home/anna/recipes"
+        ],
+        "memories": 0,
+        "notes": 1,
+        "last_used_ms": 1765913600000
+      }
+    ],
+    "projects_without_folder": [
+      {
+        "id": "dir:675ef6e47e0e",
+        "folders": [
+          "/home/anna/old-laptop/letters",
+          "relative/letters-worktree"
+        ],
+        "missing_folders": [
+          "/home/anna/old-laptop/letters"
+        ],
+        "memories": 40,
+        "notes": 2,
+        "last_used_ms": 1766000000000
+      },
+      {
+        "id": "dir:2b0699dfcc20",
+        "folders": [],
+        "memories": 3,
+        "notes": 1,
+        "last_used_ms": 0
+      }
+    ],
+    "without_folder": {
+      "memories": 43,
+      "notes": 3
+    }
+  }
+}

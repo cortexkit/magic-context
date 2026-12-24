@@ -52,7 +52,10 @@ fn project_blocking(
     let Some(snapshot) = snapshot::take(old_store_path, module).map_err(wire_refusal)? else {
         return Ok(done);
     };
-    let keys = resolve_keys(&params.folders, git_key)?;
+    // Folder keys and `old_projects` ids are both keys of the 0.49 store, so
+    // a set merges them and copies a project named both ways only once.
+    let mut keys = resolve_keys(&params.folders, git_key)?;
+    keys.extend(params.old_projects.iter().cloned());
     module
         .with_connection(|conn| {
             with_snapshot(conn, &snapshot, |conn| {
@@ -562,6 +565,7 @@ mod tests {
             project_id: "pj-project".into(),
             import_id: "first".into(),
             folders: vec![folder.display().to_string()],
+            old_projects: Vec::new(),
         }
     }
 

@@ -14,11 +14,11 @@ fn directory() -> PathBuf {
 
 /// `import.projects` came later and has a folder of its own.
 fn projects_directory() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata/mc-import-projects-v1")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata/mc-import-projects-v2")
 }
 
 fn sample(name: &str) -> String {
-    let directory = if name.starts_with("projects.") {
+    let directory = if name.starts_with("projects.") || name.starts_with("project.old_projects.") {
         projects_directory()
     } else {
         directory()
@@ -43,6 +43,9 @@ const PROJECTS_REPLIES: &[&str] = &[
     "projects.store_unreadable.reply.json",
     "projects.empty.reply.json",
 ];
+
+const PROJECT_BY_ID_REQUEST: &str = "project.old_projects.request.json";
+const PROJECT_BY_ID_REPLY: &str = "project.old_projects.done.reply.json";
 
 const REPLIES: &[&str] = &[
     "scan.reply.json",
@@ -104,8 +107,36 @@ fn import_samples_round_trip_through_the_wire_types() {
         let reply = round_trip::<Reply<ProjectsReply>>(name).result;
         for project in reply.projects {
             assert!(project.folders.contains(&project.folder), "{name}");
+            assert!(project
+                .missing_folders
+                .iter()
+                .chain(&project.unreachable_folders)
+                .all(|folder| project.folders.contains(folder)));
+            assert!(project
+                .missing_folders
+                .iter()
+                .all(|folder| !project.unreachable_folders.contains(folder)));
+        }
+        for project in reply.projects_without_folder {
+            assert!(project
+                .missing_folders
+                .iter()
+                .chain(&project.unreachable_folders)
+                .all(|folder| project.folders.contains(folder)));
+            assert!(project
+                .missing_folders
+                .iter()
+                .all(|folder| !project.unreachable_folders.contains(folder)));
         }
     }
+    let Request::Project(by_id) = round_trip::<Request>(PROJECT_BY_ID_REQUEST) else {
+        panic!("{PROJECT_BY_ID_REQUEST} must be an import.project request");
+    };
+    assert!(by_id.folders.is_empty() && !by_id.old_projects.is_empty());
+    assert!(matches!(
+        round_trip::<Reply<ProjectReply>>(PROJECT_BY_ID_REPLY).result,
+        WorkReply::Done { .. }
+    ));
     round_trip::<Reply<CheckReply>>("check.reply.json");
     assert!(matches!(
         round_trip::<Reply<ProjectReply>>("project.running.reply.json").result,
@@ -163,11 +194,15 @@ fn import_samples_manifest_covers_exactly_the_contract_samples() {
     }
     assert_manifest(&directory(), &expected);
 
-    let expected = ["projects.request.json"]
-        .iter()
-        .chain(PROJECTS_REPLIES)
-        .map(|name| (*name).to_owned())
-        .collect();
+    let expected = [
+        "projects.request.json",
+        PROJECT_BY_ID_REQUEST,
+        PROJECT_BY_ID_REPLY,
+    ]
+    .iter()
+    .chain(PROJECTS_REPLIES)
+    .map(|name| (*name).to_owned())
+    .collect();
     assert_manifest(&projects_directory(), &expected);
 }
 

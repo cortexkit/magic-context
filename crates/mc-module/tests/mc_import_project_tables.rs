@@ -63,6 +63,7 @@ fn request(id: &str, owner: &str, folders: &[&Path]) -> ProjectParams {
             .iter()
             .map(|path| path.to_str().unwrap().to_owned())
             .collect(),
+        old_projects: Vec::new(),
     }
 }
 
@@ -507,4 +508,72 @@ mod interruption {
         );
         assert_eq!(f.value::<String>("SELECT decision FROM mc_import_decisions WHERE import_id = 'new-id' AND table_name = 'project_key_files'"), "skip");
     }
+}
+
+#[tokio::test]
+async fn old_projects_copy_tables_and_bookkeeping_with_empty_folders() {
+    let f = Fixture::new(SCHEMA_105);
+    let (_folder, key) = f.folder("project-by-id");
+    knowledge(&f, &key);
+    key_file(&f.old, &key, "guide.md", "Guide body");
+    f.old
+        .execute(
+            "INSERT INTO memory_journal (project_path, decision_key, operation, receipt_json, applied_at)
+             VALUES (?1, 'decision-1', 'review', '{}', 9)",
+            params![key],
+        )
+        .unwrap();
+
+    let params = ProjectParams {
+        import_id: "by-id".into(),
+        project_id: "pj-by-id".into(),
+        folders: Vec::new(),
+        old_projects: vec![key.clone()],
+    };
+    let first = project(
+        params.clone(),
+        &f.dir.path().join("context.db"),
+        f.module.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!((first.notes, first.primers, first.commits), (1, 2, 2));
+    assert_eq!(
+        f.value::<i64>("SELECT count(*) FROM notes WHERE project_path = 'pj-by-id'"),
+        1
+    );
+    assert_eq!(
+        f.value::<String>(
+            "SELECT content FROM project_key_files WHERE project_path = 'pj-by-id' AND path = 'guide.md'"
+        ),
+        "Guide body"
+    );
+    assert_eq!(
+        f.value::<i64>(
+            "SELECT count(*) FROM memory_journal WHERE project_path = 'pj-by-id' AND decision_key = 'decision-1@pj-by-id'"
+        ),
+        1
+    );
+
+    // A repeat under a new import id sees the rows as already present, and an
+    // id plus its own folder never copies twice in one request.
+    let mut repeat = params;
+    repeat.import_id = "by-id-again".into();
+    repeat.folders = vec![_folder.to_str().unwrap().to_owned()];
+    let second = project(repeat, &f.dir.path().join("context.db"), f.module.clone())
+        .await
+        .unwrap();
+    assert_eq!((second.notes, second.primers, second.commits), (0, 0, 0));
+    assert_eq!(
+        (
+            second.already_present.notes,
+            second.already_present.primers,
+            second.already_present.commits
+        ),
+        (1, 2, 2)
+    );
+    assert_eq!(
+        f.value::<i64>("SELECT count(*) FROM notes WHERE project_path = 'pj-by-id'"),
+        1
+    );
 }

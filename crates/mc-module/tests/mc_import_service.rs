@@ -31,7 +31,7 @@ use subc_protocol::{
 use tokio::sync::Semaphore;
 
 const SCAN: &[u8] = include_bytes!("../testdata/mc-import-v1/scan.request.json");
-const PROJECTS: &[u8] = include_bytes!("../testdata/mc-import-projects-v1/projects.request.json");
+const PROJECTS: &[u8] = include_bytes!("../testdata/mc-import-projects-v2/projects.request.json");
 const CHECK: &[u8] = include_bytes!("../testdata/mc-import-v1/check.request.json");
 const PROJECT: &[u8] = include_bytes!("../testdata/mc-import-v1/project.request.json");
 const RUN: &[u8] = include_bytes!("../testdata/mc-import-v1/run.request.json");
@@ -274,7 +274,7 @@ impl Backend for Fixture {
 
     async fn projects(&self) -> Result<ProjectsReply, Refusal> {
         let mut reply = parse::<Reply<ProjectsReply>>(include_bytes!(
-            "../testdata/mc-import-projects-v1/projects.reply.json"
+            "../testdata/mc-import-projects-v2/projects.reply.json"
         ))
         .result;
         reply.without_folder.memories = 1 + self.listed_projects.fetch_add(1, SeqCst);
@@ -698,4 +698,153 @@ async fn two_operations_run_past_wait_and_repeats_attach_without_taking_a_slot()
     assert_eq!(fixture.projects.load(SeqCst), 1);
     assert_eq!(fixture.runs.load(SeqCst), 1);
     assert_eq!(fixture.reply_count(), 2);
+}
+
+#[tokio::test]
+async fn old_projects_bounds_are_checked_at_decode_before_backend_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(dir.path(), false);
+    let service = Service::new(fixture.clone());
+
+    let valid = vec![
+        PROJECT.to_vec(),
+        change(PROJECT, "old_projects", json!([])),
+        change(
+            PROJECT,
+            "old_projects",
+            json!((0..50).map(|n| format!("dir:{n:012x}")).collect::<Vec<_>>()),
+        ),
+        change(PROJECT, "old_projects", json!(["a".repeat(512)])),
+        change(PROJECT, "old_projects", json!(["é".repeat(256)])),
+    ];
+    let valid_count = valid.len() as u64;
+    for (n, body) in valid.into_iter().enumerate() {
+        let body = change(&body, "import_id", json!(format!("valid-{n}")));
+        let reply = service
+            .handle(Caller::Prefrontal, &body)
+            .await
+            .unwrap_or_else(|error| panic!("valid case {n} refused: {error:?}"));
+        assert!(parse::<Value>(&reply)["result"].get("done").is_some());
+    }
+    let ran_for_valid = fixture.projects.load(SeqCst);
+    assert_eq!(ran_for_valid, valid_count);
+    let replies_after_valid = fixture.reply_count();
+
+    let mut invalid = vec![
+        change(
+            PROJECT,
+            "old_projects",
+            json!((0..51).map(|n| format!("dir:{n:012x}")).collect::<Vec<_>>()),
+        ),
+        change(PROJECT, "old_projects", json!([""])),
+        change(PROJECT, "old_projects", json!(["ok", ""])),
+        change(PROJECT, "old_projects", json!(["a".repeat(513)])),
+        change(PROJECT, "old_projects", json!(["é".repeat(257)])),
+        change(PROJECT, "old_projects", json!([123])),
+        change(PROJECT, "old_projects", Value::Null),
+        change(PROJECT, "old_projects", json!({"id": "dir:1"})),
+    ];
+    let mut no_folders: Value = parse(PROJECT);
+    no_folders["params"]
+        .as_object_mut()
+        .unwrap()
+        .remove("folders");
+    no_folders["params"]["old_projects"] = json!(["dir:1"]);
+    invalid.push(serde_json::to_vec(&no_folders).unwrap());
+
+    for body in invalid {
+        let refusal = service
+            .handle(Caller::Prefrontal, &body)
+            .await
+            .expect_err("invalid old_projects accepted");
+        assert_eq!(
+            refusal.code,
+            "invalid_params",
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(refusal.detail.unwrap()["field"], "params");
+    }
+    assert_eq!(fixture.projects.load(SeqCst), ran_for_valid);
+    assert_eq!(fixture.reply_count(), replies_after_valid);
+}
+
+#[tokio::test]
+async fn project_replays_with_old_projects_and_conflicts_when_they_differ() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(dir.path(), false);
+    let service = Service::new(fixture.clone());
+
+    // `old_projects: []` serializes away, so it repeats a request from before
+    // without running work or conflicting.
+    let first = service.handle(Caller::Prefrontal, PROJECT).await.unwrap();
+    assert_eq!(
+        service
+            .handle(
+                Caller::Prefrontal,
+                &change(PROJECT, "old_projects", json!([])),
+            )
+            .await
+            .unwrap(),
+        first
+    );
+    assert_eq!(fixture.projects.load(SeqCst), 1);
+
+    for different in [
+        change(PROJECT, "old_projects", json!(["dir:1"])),
+        change(PROJECT, "folders", json!([])),
+    ] {
+        let error = service
+            .handle(Caller::Prefrontal, &different)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "request_conflict");
+    }
+    assert_eq!(fixture.projects.load(SeqCst), 1);
+
+    // With ids and empty folders the service still stores and replays.
+    let with_ids = change(PROJECT, "import_id", json!("import-with-ids"));
+    let with_ids = change(&with_ids, "folders", json!([]));
+    let with_ids = change(&with_ids, "old_projects", json!(["dir:a", "dir:b"]));
+    let reply = service.handle(Caller::Prefrontal, &with_ids).await.unwrap();
+    assert_eq!(fixture.projects.load(SeqCst), 2);
+    assert_eq!(
+        service.handle(Caller::Prefrontal, &with_ids).await.unwrap(),
+        reply
+    );
+    let swapped = change(&with_ids, "old_projects", json!(["dir:b", "dir:a"]));
+    assert_eq!(
+        service
+            .handle(Caller::Prefrontal, &swapped)
+            .await
+            .unwrap_err()
+            .code,
+        "request_conflict"
+    );
+    assert_eq!(fixture.projects.load(SeqCst), 2);
+}
+
+#[tokio::test]
+async fn a_project_request_with_empty_folders_and_no_ids_is_still_accepted() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(dir.path(), false);
+    let service = Service::new(fixture.clone());
+    let body = change(PROJECT, "folders", json!([]));
+    let reply = service.handle(Caller::Prefrontal, &body).await.unwrap();
+    assert!(parse::<Value>(&reply)["result"].get("done").is_some());
+    assert_eq!(fixture.reply_count(), 1);
+    // Repeating the same body replays; adding an id later conflicts.
+    assert_eq!(
+        service.handle(Caller::Prefrontal, &body).await.unwrap(),
+        reply
+    );
+    let added = change(&body, "old_projects", json!(["dir:a"]));
+    assert_eq!(
+        service
+            .handle(Caller::Prefrontal, &added)
+            .await
+            .unwrap_err()
+            .code,
+        "request_conflict"
+    );
 }

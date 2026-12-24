@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use mc_module::context_db::ContextDb;
 use mc_module::import::project::project;
-use mc_module::import::wire::ProjectParams;
+use mc_module::import::wire::{ProjectDone, ProjectParams};
 use rusqlite::{params, Connection};
 use sha2::{Digest, Sha256};
 
@@ -74,6 +74,7 @@ fn request(id: &str, project_id: &str, folders: &[&Path]) -> ProjectParams {
             .iter()
             .map(|folder| folder.to_str().unwrap().to_owned())
             .collect(),
+        old_projects: Vec::new(),
     }
 }
 
@@ -493,4 +494,281 @@ async fn origins_roll_back_with_rows_and_resume_counts_committed_batches() {
         f.value::<i64>("SELECT count(*) FROM mc_import_origins"),
         101
     );
+}
+
+#[tokio::test]
+async fn old_projects_with_empty_folders_copy_all_memories_notes_and_children_once() {
+    let f = Fixture::new();
+    let old = f.legacy(SCHEMA_105);
+    let (a, key_a) = f.folder("a");
+    let (_b, key_b) = f.folder("b");
+    legacy_memory(&old, 1, &key_a, "Active A", "ha");
+    legacy_memory(&old, 2, &key_a, "Archived A", "aa");
+    old.execute("UPDATE memories SET status = 'archived' WHERE id = 2", [])
+        .unwrap();
+    legacy_memory(&old, 3, &key_a, "Expired A", "ea");
+    old.execute("UPDATE memories SET expires_at = 1 WHERE id = 3", [])
+        .unwrap();
+    legacy_memory(&old, 10, &key_b, "Memory B", "hb");
+    old.execute(
+        "INSERT INTO notes (id, project_path, type, status, content, created_at, updated_at)
+         VALUES (100, ?1, 'smart', 'dismissed', 'Dismissed note still copied', 1, 1),
+                (101, ?1, 'session', 'active', 'Session note left out', 1, 1)",
+        params![key_a],
+    )
+    .unwrap();
+    old.execute(
+        "INSERT INTO primers (project_path, question, answer, created_at, updated_at)
+         VALUES (?1, 'How to build?', 'With cargo.', 1, 1)",
+        params![key_a],
+    )
+    .unwrap();
+
+    let mut params = request("by-id", "pj-target", &[]);
+    params.old_projects = vec![key_a.clone(), key_a.clone()];
+    let done = project(params, &f.old, f.module.clone()).await.unwrap();
+    // `import.project` copies every project memory of the id, even archived
+    // or expired ones, and every non-session note, even dismissed ones.
+    assert_eq!(done.memories, 3, "{done:?}");
+    assert_eq!(done.notes, 1);
+    assert_eq!(done.primers, 1);
+    assert_eq!(done.already_present.memories, 0);
+    assert_eq!(
+        f.value::<i64>("SELECT count(*) FROM memories WHERE level = 'project'"),
+        3
+    );
+    assert_eq!(
+        f.value::<i64>("SELECT count(*) FROM notes WHERE project_path = 'pj-target'"),
+        1
+    );
+    assert_eq!(
+        f.value::<i64>(
+            "SELECT count(*) FROM memories WHERE owner_id = 'pj-target' AND content = 'Memory B'"
+        ),
+        0
+    );
+
+    // An id and a folder that lead to the same old project copy it once.
+    let mixed = ProjectParams {
+        import_id: "mixed".into(),
+        project_id: "pj-mixed".into(),
+        folders: vec![a.to_str().unwrap().to_owned()],
+        old_projects: vec![key_a.clone(), key_a.clone()],
+    };
+    let mixed_done = project(mixed, &f.old, f.module.clone()).await.unwrap();
+    assert_eq!(
+        (mixed_done.memories, mixed_done.already_present.memories),
+        (3, 0)
+    );
+    assert_eq!(
+        f.value::<i64>("SELECT count(*) FROM memories WHERE owner_id = 'pj-mixed'"),
+        3
+    );
+    f.assert_detached();
+}
+
+#[tokio::test]
+async fn old_projects_unknown_ids_copy_nothing_and_are_not_errors() {
+    let f = Fixture::new();
+    let old = f.legacy(SCHEMA_105);
+    let (_a, key_a) = f.folder("a");
+    legacy_memory(&old, 1, &key_a, "A", "a");
+
+    let mut params = request("unknown-only", "pj-target", &[]);
+    params.old_projects = vec![
+        "dir:000000000000".into(),
+        "git:0000000000000000000000000000000000000000".into(),
+    ];
+    let done = project(params.clone(), &f.old, f.module.clone())
+        .await
+        .unwrap();
+    assert_eq!(done.memories, 0);
+    assert_eq!(done.notes, 0);
+    assert_eq!(
+        f.value::<i64>("SELECT count(*) FROM mc_import_origins WHERE namespace = 'pj-target'"),
+        0
+    );
+
+    // Mixed with a known id, the unknown one simply adds nothing.
+    params.import_id = "unknown-and-known".into();
+    params.old_projects.push(key_a);
+    let mixed = project(params, &f.old, f.module.clone()).await.unwrap();
+    assert_eq!((mixed.memories, mixed.already_present.memories), (1, 0));
+    f.assert_detached();
+}
+
+#[tokio::test]
+async fn old_projects_still_refuse_a_missing_folder_and_copy_nothing() {
+    let f = Fixture::new();
+    let old = f.legacy(SCHEMA_105);
+    let (_a, key_a) = f.folder("a");
+    legacy_memory(&old, 1, &key_a, "A", "a");
+    let missing = f.dir.path().join("not-there");
+
+    let mut params = request("with-missing", "pj-target", &[&missing]);
+    params.old_projects = vec![key_a];
+    let error = project(params, &f.old, f.module.clone()).await.unwrap_err();
+    assert_eq!(error.code, "folder_key_unavailable");
+    assert_eq!(f.value::<i64>("SELECT count(*) FROM mc_import_origins"), 0);
+    assert_eq!(f.value::<i64>("SELECT count(*) FROM memories"), 0);
+    f.assert_detached();
+}
+
+#[tokio::test]
+async fn old_projects_repeat_import_id_and_later_import_id_match_folder_behaviour() {
+    let f = Fixture::new();
+    let old = f.legacy(SCHEMA_105);
+    let (_a, key_a) = f.folder("a");
+    legacy_memory(&old, 1, &key_a, "A1", "a1");
+    legacy_memory(&old, 2, &key_a, "A2", "a2");
+    user_memory(&old, "User fact");
+
+    let mut params = request("same-import", "pj-target", &[]);
+    params.old_projects = vec![key_a.clone()];
+    let first = project(params.clone(), &f.old, f.module.clone())
+        .await
+        .unwrap();
+    assert_eq!((first.memories, first.user_memories), (2, 1));
+    let rows_after_first = f.value::<i64>("SELECT count(*) FROM memories");
+    let repeat = project(params.clone(), &f.old, f.module.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&repeat).unwrap(),
+        serde_json::to_value(&first).unwrap(),
+        "same import_id repeats the same outcome"
+    );
+    assert_eq!(
+        f.value::<i64>("SELECT count(*) FROM memories"),
+        rows_after_first
+    );
+
+    params.import_id = "later-import".into();
+    let later = project(params, &f.old, f.module.clone()).await.unwrap();
+    assert_eq!(
+        (
+            later.memories,
+            later.already_present.memories,
+            later.user_memories,
+            later.already_present.user_memories
+        ),
+        (0, 2, 0, 1)
+    );
+    assert_eq!(
+        f.value::<i64>("SELECT count(*) FROM memories"),
+        rows_after_first
+    );
+    f.assert_detached();
+}
+
+#[tokio::test]
+async fn importing_the_same_old_project_into_two_projects_matches_folder_imports() {
+    async fn scenario(by_id: bool) -> (Vec<ProjectDone>, Vec<String>) {
+        let f = Fixture::new();
+        let old = f.legacy(SCHEMA_105);
+        let (a, key_a) = f.folder("a");
+        legacy_memory(&old, 1, &key_a, "A1", "a1");
+        legacy_memory(&old, 2, &key_a, "A2", "a2");
+        old.execute(
+            "INSERT INTO notes (project_path, type, status, content, created_at, updated_at)
+             VALUES (?1, 'smart', 'active', 'Note A', 1, 1)",
+            params![key_a],
+        )
+        .unwrap();
+        user_memory(&old, "Shared user fact");
+
+        let mut dones = Vec::new();
+        for (n, dest) in ["pj-first", "pj-second"].into_iter().enumerate() {
+            let folders: Vec<&Path> = if by_id { Vec::new() } else { vec![a.as_path()] };
+            let mut params = request(&format!("import-{n}"), dest, &folders);
+            if by_id {
+                params.old_projects = vec![key_a.clone()];
+            }
+            dones.push(project(params, &f.old, f.module.clone()).await.unwrap());
+        }
+        let rows = f.module.with_connection(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT owner_id || ':' || content FROM memories WHERE level = 'project' ORDER BY owner_id, content")
+                .unwrap();
+            stmt.query_map([], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        });
+        f.assert_detached();
+        (dones, rows)
+    }
+
+    let (folder_dones, folder_rows) = scenario(false).await;
+    let (id_dones, id_rows) = scenario(true).await;
+    assert_eq!(
+        folder_rows.len(),
+        4,
+        "two copies per destination project: {folder_rows:?}"
+    );
+    assert_eq!(id_rows, folder_rows);
+    assert_eq!(
+        serde_json::to_value(&id_dones).unwrap(),
+        serde_json::to_value(&folder_dones).unwrap()
+    );
+    assert_eq!(
+        (
+            id_dones[1].user_memories,
+            id_dones[1].already_present.user_memories
+        ),
+        (0, 1)
+    );
+}
+
+#[tokio::test]
+async fn neither_folders_nor_ids_copies_only_user_memories() {
+    let f = Fixture::new();
+    // No old store at all: nothing is done and nothing is refused.
+    let mut params = request("no-store", "pj-none", &[]);
+    let absent = project(params.clone(), &f.old, f.module.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        (absent.memories, absent.notes, absent.user_memories),
+        (0, 0, 0)
+    );
+
+    let old = f.legacy(SCHEMA_105);
+    let (_a, key_a) = f.folder("a");
+    legacy_memory(&old, 1, &key_a, "Project memory", "pm");
+    old.execute(
+        "INSERT INTO notes (project_path, type, status, content, created_at, updated_at)
+         VALUES (?1, 'smart', 'active', 'Project note', 1, 1)",
+        params![key_a],
+    )
+    .unwrap();
+    user_memory(&old, "User one");
+    user_memory(&old, "User two");
+
+    params.import_id = "neither".into();
+    let done = project(params, &f.old, f.module.clone()).await.unwrap();
+    assert_eq!(
+        (done.memories, done.notes, done.primers, done.commits),
+        (0, 0, 0, 0)
+    );
+    assert_eq!(done.user_memories, 2);
+    assert_eq!(
+        f.value::<i64>("SELECT count(*) FROM memories WHERE level = 'project'"),
+        0
+    );
+    assert_eq!(
+        f.value::<i64>(
+            "SELECT count(*) FROM memories WHERE level = 'global' AND owner_id = 'self'"
+        ),
+        2
+    );
+    assert_eq!(f.value::<i64>("SELECT count(*) FROM notes"), 0);
+    // Derived-state decisions for this (project_id, import_id) are recorded,
+    // as for any `import.project` against a present store.
+    assert!(
+        f.value::<i64>(
+            "SELECT count(*) FROM mc_import_decisions WHERE namespace = 'pj-none' AND import_id = 'neither'"
+        ) > 0
+    );
+    f.assert_detached();
 }
