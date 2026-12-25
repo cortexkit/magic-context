@@ -232,6 +232,31 @@ fn one_runs_proposals_about_one_surviving_memory_are_all_offered() {
     assert_eq!(offered(&mut f, 10, 0), numbers.into_iter().collect());
 }
 
+/// Without a receipt nobody knows whether proposals were judged together, and
+/// accepting one then closes the others.
+#[test]
+fn proposals_of_an_unknown_run_count_as_judged_apart() {
+    let mut f = Fixture::new();
+    let numbers = night(
+        &f,
+        "night",
+        10,
+        &[
+            text(1, "rewrite", "One text."),
+            merge_with_text(2, 1, "Another text."),
+        ],
+    );
+    f.db()
+        .with_connection(|conn| {
+            conn.execute("DELETE FROM keeper_receipts", [])
+                .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    assert_eq!(offered(&mut f, 10, 1), [numbers[1]].into());
+    answer(&mut f, &accept_call(2, numbers[1])).unwrap();
+    assert_eq!(f.status(numbers[0]), "superseded");
+}
+
 /// The promise of every list: whoever accepts all of it is never refused.
 #[test]
 fn everything_a_list_offers_can_be_accepted_in_any_order() {
