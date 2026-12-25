@@ -96,6 +96,7 @@ export function createSessionHooks(args: {
 export async function createSessionHooksAsync(args: {
     ctx: PluginContext;
     pluginConfig: MagicContextPluginConfig;
+    historianDisposalSignal?: AbortSignal;
     liveConfigReader?: LiveConfigReader<MagicContextPluginConfig>;
     liveSessionState: LiveSessionState;
     rustModeModuleClient?: RustModeModuleClient;
@@ -118,6 +119,7 @@ export async function createSessionHooksAsync(args: {
     const compactionHandler = createCompactionHandler();
     const hookResult = await createMagicContextHookAsync({
         client: ctx.client,
+        historianDisposalSignal: args.historianDisposalSignal,
         directory: ctx.directory,
         tagger,
         scheduler,

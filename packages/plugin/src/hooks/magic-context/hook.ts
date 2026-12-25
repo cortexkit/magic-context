@@ -128,6 +128,7 @@ const DREAM_SCHEDULE_CHECK_INTERVAL_MS = 60 * 60 * 1000;
 // so each hook instance has independent dream-schedule tracking across projects.
 
 export interface MagicContextDeps {
+    historianDisposalSignal?: AbortSignal;
     client: PluginContext["client"];
     directory: string;
     tagger: Tagger;
@@ -536,6 +537,7 @@ export function createMagicContextHook(deps: MagicContextDeps) {
         const { contextLimit, modelKey } = window;
         return {
             ...buildManagedRecompCtx(sessionId),
+            historianDisposalSignal: deps.historianDisposalSignal,
             memoryInjectionBudgetTokens: deps.config.memory?.injection_budget_tokens,
             contextLimit,
             executeThresholdPercentage: resolveExecuteThresholdDetail(

@@ -85,11 +85,13 @@ export function registerActiveCompartmentRun(
     sessionId: string,
     promise: Promise<void>,
     kind: ActiveCompartmentRun["kind"] = "other",
+    historianForeground?: AbortController,
 ): ActiveCompartmentRun {
     const activeRun: ActiveCompartmentRun = {
         promise: Promise.resolve(),
         published: false,
         kind,
+        historianForeground,
         startedAt: Date.now(),
     };
     const wrapped = promise.finally(() => {

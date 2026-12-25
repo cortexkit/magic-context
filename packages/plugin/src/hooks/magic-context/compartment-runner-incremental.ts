@@ -542,7 +542,12 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
         let inputs = answer && "historianStart" in answer ? answer.historianStart : undefined;
         const stale = inputs && inputs.stamp !== readHistorianSummaryStamp(db, sessionId);
         if (answer && (!inputs || stale)) {
-            sessionLog(sessionId, "historian start worker fallback");
+            const reason = stale
+                ? "summaries changed"
+                : "failure" in answer
+                  ? answer.failure
+                  : "unexpected worker reply";
+            sessionLog(sessionId, `historian start worker fallback: ${reason}`);
         }
         if (offThread && (stale || (!inputs && (answer || memoryProjectPath)))) {
             inputs = readHistorianStartInputs(db, sessionId, query);

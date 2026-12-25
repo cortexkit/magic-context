@@ -1519,6 +1519,7 @@ export function registerRpcHandlers(
         liveSessionState: LiveSessionState;
         rustModeModuleClient?: RustModeModuleClient;
         hiddenCompletionExecutor?: HiddenCompletionExecutor;
+        historianDisposalSignal?: AbortSignal;
         compactionMarkerStrategy?: ManagedRecompContext["compactionMarkerStrategy"];
         /** Install the host's history source even before a reopened session's first pass. */
         prepareHistorySession?: (sessionId: string) => void;
@@ -1920,6 +1921,7 @@ export function registerRpcHandlers(
         const { contextLimit, modelKey } = window;
         const ctx = {
             ...(await buildManagedCtx(db)),
+            historianDisposalSignal: args.historianDisposalSignal,
             memoryInjectionBudgetTokens: config.memory?.injection_budget_tokens,
             contextLimit,
             executeThresholdPercentage: resolveExecuteThresholdDetail(

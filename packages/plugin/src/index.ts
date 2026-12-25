@@ -367,6 +367,7 @@ const server: Plugin = async (ctx) => {
             createSessionHooksAsync({
                 ctx,
                 pluginConfig,
+                historianDisposalSignal: autoUpdateAbort.signal,
                 liveConfigReader,
                 liveSessionState,
                 rustModeModuleClient,
@@ -668,6 +669,7 @@ const server: Plugin = async (ctx) => {
             directory: ctx.directory,
             config: pluginConfig,
             client: ctx.client,
+            historianDisposalSignal: autoUpdateAbort.signal,
             liveSessionState,
             rustModeModuleClient,
             storageDir,

@@ -28,6 +28,7 @@ import { getActiveCompartmentRun, startCompartmentAgent } from "./compartment-ru
 import { runCompartmentAgent } from "./compartment-runner-incremental";
 import type { HiddenCompletionExecutor } from "./compartment-runner-types";
 import { isHostUnservedRow, snapTerminalCompartmentToServedRow } from "./host-served-rows";
+import { createLiveSessionState } from "./live-session-state";
 import * as boundary from "./protected-tail-boundary";
 import {
     type ProtectedTailBoundarySnapshot,
@@ -49,6 +50,8 @@ import {
     setBoundedRawMessageProvider,
 } from "./read-session-chunk";
 import { computeRawRangeFingerprint } from "./read-session-true-raw-tokens";
+import { runCompartmentPhase } from "./transform-compartment-phase";
+import { runManagedWrapup } from "./wrapup-orchestrator";
 
 async function withLargeV2History(
     check: (setup: {
@@ -953,13 +956,15 @@ it.each([
     "undo",
     "first send",
     "repair send",
+    "busy editor",
 ] as const)("historian start uses current inputs: %s", async (mode) => {
     await withLargeV2History(
         async ({ db, raw, directory, snapshot, historian }) => {
             const own = "git:own";
             const peer = "git:peer";
             const sharedText = "Use the shared guide for all review decisions.";
-            const privateCase = mode === "first send" || mode === "repair send";
+            const privateCase =
+                mode === "first send" || mode === "repair send" || mode === "busy editor";
             if (privateCase) {
                 db.exec(`INSERT INTO workspaces (id, name, share_categories, created_at, updated_at)
                     VALUES (1, 'review', '["CONSTRAINTS"]', 1, 1);
@@ -1033,10 +1038,23 @@ it.each([
                 },
             );
             if (mode === "undo") for (let i = 0; i < 3; i++) historian.defer(SESSION);
-            const prepare = spyOn(db, "prepare");
             const prompts: string[] = [];
             let opens = 0;
+            let start = 1;
             let end = 0;
+            let busyReads = 0;
+            const nativePrepare = db.prepare.bind(db);
+            const prepare = spyOn(db, "prepare").mockImplementation((sql) => {
+                if (
+                    mode === "busy editor" &&
+                    opens === 2 &&
+                    /FROM memories\b[\s\S]*\bAND id IN \(/i.test(sql)
+                ) {
+                    busyReads++;
+                    throw new Error("SQLITE_BUSY");
+                }
+                return nativePrepare(sql);
+            });
             const executor: HiddenCompletionExecutor = {
                 capabilities: { tools: false, harness: "opencode2" },
                 open: async () => {
@@ -1062,13 +1080,20 @@ it.each([
                     if (Array.isArray(body.parts)) prompts.push(body.parts[0]?.text ?? "");
                 },
                 collect: async () => ({
-                    text: mode === "repair send" ? `Invalid draft: ${sharedText}` : "",
+                    text:
+                        mode === "busy editor"
+                            ? `<output><compartment start="${start}" end="${end}" title="Review notes"><p1>Preserved draft.</p1></compartment><unprocessed_from>${end + 1}</unprocessed_from></output>`
+                            : mode === "repair send"
+                              ? `Invalid draft: ${sharedText}`
+                              : "",
                     lengthCapped: false,
                     usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
                 }),
                 close: async () => {},
             };
             try {
+                const holder = mode === "busy editor" ? "busy-editor-test" : undefined;
+                if (holder) expect(acquireCompartmentLease(db, SESSION, holder)).not.toBeNull();
                 await runCompartmentAgent({
                     client: undefined,
                     db,
@@ -1076,12 +1101,16 @@ it.each([
                     sessionId: SESSION,
                     boundarySnapshot: snapshot,
                     historianChunkTokens: 20_000,
+                    historianTwoPass: mode === "busy editor",
                     memoryProjectPath: own,
                     forceDrainQuota: true,
+                    forceKeepLastCompartment: mode === "busy editor",
+                    compartmentLeaseHolderId: holder,
                     hiddenCompletionExecutor: executor,
                     historianForeground: foreground.signal,
                     historianDisposalSignal: disposal.signal,
                     onChunkSelected: (chunk) => {
+                        start = chunk.start;
                         end = chunk.end;
                     },
                 });
@@ -1116,10 +1145,128 @@ it.each([
                     expect(prompts[0]).toContain(sharedText);
                     expect(prompts).toHaveLength(1);
                 }
+                if (mode === "busy editor") {
+                    expect(busyReads).toBeGreaterThan(0);
+                    expect(prompts).toHaveLength(1);
+                    expect(prompts[0]).toContain(sharedText);
+                    const rows = getCompartments(db, SESSION);
+                    expect(rows.map((row) => row.title)).toEqual(["Review notes"]);
+                    expect(rows[0]?.content ?? "").toContain("Preserved draft.");
+                }
             } finally {
                 prepare.mockRestore();
                 worker.mockRestore();
                 validation.mockRestore();
+            }
+        },
+        17,
+        240,
+        true,
+    );
+});
+
+it("a foreground join releases a wrapup startup read", async () => {
+    await withLargeV2History(
+        async ({ db, directory }) => {
+            const { promise: waiting, resolve: markWaiting } = Promise.withResolvers<void>();
+            const { promise: unblocked, resolve: release } = Promise.withResolvers<{
+                failure: "stopped";
+                detail: string;
+            }>();
+            const original = warmup.runSessionWarmupWorker;
+            let aborted = false;
+            const worker = spyOn(warmup, "runSessionWarmupWorker").mockImplementation(
+                async (input, options) => {
+                    if (!input.historianStart) return original(input, options);
+                    options.signal?.addEventListener(
+                        "abort",
+                        () => {
+                            aborted = true;
+                            release({ failure: "stopped", detail: "foreground join" });
+                        },
+                        { once: true },
+                    );
+                    markWaiting();
+                    return unblocked;
+                },
+            );
+            const memory = "Retain this rule in the synchronous fallback.";
+            insertMemory(db, {
+                projectPath: "git:wrapup",
+                category: "CONSTRAINTS",
+                content: memory,
+            });
+            const prompts: string[] = [];
+            const executor: HiddenCompletionExecutor = {
+                capabilities: { tools: false, harness: "opencode2" },
+                open: async () => ({ id: "wrapup-child" }),
+                attempt: async (_, { body }) => {
+                    if (Array.isArray(body.parts)) prompts.push(body.parts[0]?.text ?? "");
+                },
+                collect: async () => ({
+                    text: "",
+                    lengthCapped: false,
+                    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+                }),
+                close: async () => {},
+            };
+            const run = runManagedWrapup(
+                {
+                    db,
+                    directory,
+                    client: undefined as never,
+                    liveSessionState: createLiveSessionState(),
+                    historianChunkTokens: 20_000,
+                    contextLimit: 128_000,
+                    executeThresholdPercentage: 65,
+                    memoryEnabled: true,
+                    autoPromote: false,
+                    fallbackModels: [],
+                    runMigration: false,
+                    userMemoriesEnabled: false,
+                    getNotificationParams: () => ({}),
+                    hiddenCompletionExecutor: executor,
+                    runCompartmentAgentForWrapup: (deps) =>
+                        runCompartmentAgent({ ...deps, memoryProjectPath: "git:wrapup" }),
+                },
+                SESSION,
+                { messagesToKeep: 2 },
+            );
+            try {
+                await Promise.race([
+                    waiting,
+                    run.then((result) => {
+                        throw new Error(result);
+                    }),
+                ]);
+                const result = await runCompartmentPhase({
+                    canRunCompartments: true,
+                    fullFeatureMode: true,
+                    sessionMeta: { compartmentInProgress: true },
+                    contextUsage: { percentage: 97 },
+                    boundaryContextLimit: 128_000,
+                    boundaryExecuteThresholdPercentage: 65,
+                    boundaryUsage: { percentage: 97, inputTokens: 124_000 },
+                    boundaryUsageSource: "live",
+                    db,
+                    sessionId: SESSION,
+                    resolvedSessionId: SESSION,
+                    historianChunkTokens: 20_000,
+                    historianTimeoutMs: 1_000,
+                    skipAwaitForThisPass: true,
+                    compartmentDirectory: directory,
+                    messages: [],
+                    coveredInstructions: [],
+                    pendingCompartmentInjection: null,
+                    deferredHistoryRefreshSessions: new Set(),
+                });
+                expect(aborted).toBe(true);
+                expect(result.historianJoinTimedOut).not.toBe(true);
+                expect(prompts[0]).toContain(memory);
+            } finally {
+                release({ failure: "stopped", detail: "fixture cleanup" });
+                await run;
+                worker.mockRestore();
             }
         },
         17,

@@ -122,8 +122,9 @@ export function createHistorianMemoryFence(
         let current: ReturnType<typeof readCurrentForeignMemories> = [];
         try {
             current = readCurrentForeignMemories(db, projectPath, ids);
-        } catch {
+        } catch (error) {
             // An unreadable store cannot confirm that a peer row is still shared.
+            if (carriesPriorText) throw error;
         }
         const byId = new Map(current.map((row) => [row.id, row]));
         const visible = rows.filter((row) => {

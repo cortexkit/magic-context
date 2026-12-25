@@ -5698,6 +5698,7 @@ async function setupContext(
         directory,
         config,
         client: undefined,
+        historianDisposalSignal: shutdownSignal,
         liveSessionState: rpcLiveSessionState,
         getDatabase: () => {
             try {

@@ -39,6 +39,7 @@ import { setRecompStarting, setRecompTerminal } from "./recomp-orchestrator";
 import { sendStatusNotification } from "./send-session-notification";
 
 export interface ManagedWrapupContext extends ManagedRecompContext {
+    historianDisposalSignal?: AbortSignal;
     memoryInjectionBudgetTokens?: number;
     contextLimit: number;
     executeThresholdPercentage: number;
@@ -226,8 +227,11 @@ async function runOneWrapupIteration(args: {
         }, COMPARTMENT_LEASE_RENEWAL_MS),
     );
     const runCompartmentAgentForWrapup = ctx.runCompartmentAgentForWrapup ?? runCompartmentAgent;
+    const foreground = new AbortController();
     const runnerPromise = runCompartmentAgentForWrapup({
         client: ctx.client,
+        historianForeground: foreground.signal,
+        historianDisposalSignal: ctx.historianDisposalSignal,
         hiddenCompletionExecutor: ctx.hiddenCompletionExecutor,
         compactionMarkerStrategy: ctx.compactionMarkerStrategy,
         db: ctx.db,
@@ -277,7 +281,9 @@ async function runOneWrapupIteration(args: {
     // The registry keeps its own derived copy of the run for other waiters. A runner
     // failure reaches this function through the await below, so the copy must not
     // also surface as an unhandled rejection.
-    registerActiveCompartmentRun(sessionId, runnerPromise, "wrapup").promise.catch(() => {});
+    registerActiveCompartmentRun(sessionId, runnerPromise, "wrapup", foreground).promise.catch(
+        () => {},
+    );
     try {
         await runnerPromise;
         return { ran: true };
