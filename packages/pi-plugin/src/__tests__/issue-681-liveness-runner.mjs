@@ -77,6 +77,7 @@ const sandbox = {
 	log() {},
 	legacyTui: { Text: class {} },
 	piManagedSignature: () => "synthetic-signature",
+	piOmpEncodesGlyphs: () => false,
 	preparePiDispatch: (messages) => ({ messages, structure: {} }),
 	// The served check keeps only numbers per message; its own test proves a
 	// committed request stays collectable (served-check.test.ts).
