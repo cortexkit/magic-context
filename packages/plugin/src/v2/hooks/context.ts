@@ -458,6 +458,8 @@ export function bindKeptInstructionCoordinates(
     incoming: V2Message | undefined,
     reader: Pick<V2StoreReader, "instructionRowsThrough" | "latestSequence" | "sequencesForIds">,
     sessionID: string,
+    /** Rows that cannot be among `messages`, although one with the same text can. */
+    absent: (row: { type: string; id: string; seq: number }) => boolean = () => false,
 ): ReturnType<V2StoreReader["instructionRowsThrough"]> {
     const rows = reader.instructionRowsThrough(sessionID, reader.latestSequence(sessionID));
     const visible = (message: V2Message) => message !== incoming && !effortPart(message);
@@ -484,6 +486,7 @@ export function bindKeptInstructionCoordinates(
         if (!pending.length) return;
         const candidates = rows.filter(
             (row) =>
+                !absent(row) &&
                 (previous === undefined || row.seq > previous) &&
                 (next === undefined || row.seq < next),
         );
@@ -3540,8 +3543,11 @@ async function setupContext(
         reader: V2StoreReader,
         messages: V2Message[],
         leftOut?: InstructionsLeftOut,
+        /** What the checkpoint record retires, when the caller already read it. */
+        known?: Awaited<ReturnType<NativeFoldReplay["instructionRetirement"]>>,
     ) => {
-        const recorded = await nativeFoldReplay?.instructionRetirement(sessionID, reader);
+        const recorded =
+            known ?? (await nativeFoldReplay?.instructionRetirement(sessionID, reader));
         if (!recorded) return messages;
         if (db) {
             const folded = new Map<string, number>();
@@ -4751,12 +4757,19 @@ async function setupContext(
                             "fallback",
                         );
                 }
+                // The host sends no row from before its checkpoint, and restoring left
+                // out the ones the checkpoint record retired.
+                const recorded = await nativeFoldReplay?.instructionRetirement(
+                    draft.sessionID,
+                    reader,
+                );
                 instructionRows = new Map(
                     bindKeptInstructionCoordinates(
                         draft.messages,
                         incoming || undefined,
                         reader,
                         draft.sessionID,
+                        (row) => !!cut && row.seq < cut.seq && recorded?.(row) === true,
                     ).map((row) => [row.id, row]),
                 );
                 draft.messages = await retireInstructionMessages(
@@ -4764,6 +4777,7 @@ async function setupContext(
                     reader,
                     draft.messages,
                     legacyInstructions?.leftOut,
+                    recorded,
                 );
                 messageTimes = readTimes(reader, draft.messages);
                 if (

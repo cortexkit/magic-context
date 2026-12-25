@@ -343,6 +343,27 @@ test("an instruction row the summary covers is not sent again as a second copy o
     expect(problems).toEqual([]);
 }, 60000);
 
+test("a covered instruction row is not taken for a retired newer row with the same text, so it stays out after the next fold", async () => {
+    const problems = await runFuzzSession({
+        seed: 20269,
+        signed: true,
+        ops: [
+            { op: "fold", kept: 0 },
+            { op: "instruction", catalog: 1 },
+            { op: "pass", hot: false },
+            { op: "instruction", catalog: 0 },
+            { op: "compartment", back: 1 },
+            { op: "instruction", catalog: 1 },
+            { op: "instruction", catalog: 0 },
+            { op: "native", manual: true, recent: false },
+            { op: "pass", hot: false },
+            { op: "native", manual: false, recent: false },
+            { op: "pass", hot: false },
+        ],
+    });
+    expect(problems).toEqual([]);
+}, 60000);
+
 test("an instruction row one manual fold left out stays out after the next one, once the summary covers it", async () => {
     const problems = await runFuzzSession({
         seed: 1782,
