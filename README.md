@@ -46,7 +46,7 @@ Magic Context gives them one. It is the **hippocampus** for coding agents, the p
 
 - **Capture.** As the historian compresses your history, it lifts the durable knowledge (decisions, constraints, conventions) into project memory. You get a memory system for free, from work you are already doing.
 - **Consolidate.** Overnight, dreamer agents do what sleep does for you: verify memories against the codebase, curate duplicates and stale entries, and promote what recurs.
-- **Recall.** The right memories surface automatically every turn, and the agent can search across memories, past conversations, and git history on demand. Across sessions, and across OpenCode, Pi, and OMP.
+- **Recall.** The right memories surface automatically every turn, and the agent can search across memories, past conversations, and git history on demand. Across sessions, and across OpenCode, Pi, OMP, and Antigravity.
 
 Two promises: your agent **never stops to manage its context** (no compaction pauses, no broken flow) and it **never forgets**.
 
@@ -60,7 +60,7 @@ Run one session per project and keep it going for weeks, months, or years. It re
 npx @cortexkit/magic-context@latest setup
 ```
 
-Auto-detects which harnesses you have installed (OpenCode, Pi, OMP, or any combination) and configures each one: it registers the plugin, turns off the host's built-in compaction, helps you pick models for the historian and dreamer, and resolves conflicts with other context-management plugins. Restart the harness afterwards to load Magic Context. Target a specific harness with `--harness opencode`, `--harness pi`, or `--harness omp`.
+Auto-detects which harnesses you have installed (OpenCode, Pi, OMP, Antigravity, or any combination) and configures each one: it registers the plugin, turns off the host's built-in compaction, helps you pick models for the historian and dreamer, and resolves conflicts with other context-management plugins. Restart the harness afterwards to load Magic Context. Target a specific harness with `--harness opencode`, `--harness pi`, `--harness omp`, or `--harness antigravity`.
 
 Run `npx @cortexkit/magic-context@latest --help` to list the CLI commands. Add `--help` or `-h` to any command or subcommand to see its options without running it. Unknown or mistyped options stop the command before it does any work.
 
@@ -93,6 +93,7 @@ Then create `magic-context.jsonc` with the OpenCode historian setting:
 - **Required:** `historian.opencode.model` must be a real `provider/model-id`. Without it, the plugin loads but historian runs fail, older history is not summarized, and repeated failures show a `Magic Context — history comparting needs attention` notice.
 - **Optional:** the `dreamer` model/disable block. Omit it to leave periodic memory consolidation off.
 - **Optional:** `embedding`. Omit it to use the local `Xenova/all-MiniLM-L6-v2`; turning embeddings off removes semantic/embedding-backed search, but keyword search and context management continue.
+- **One model for every harness:** set user-level `default_model` (with optional `fallback_models`, `api_key_env`, and `apply_to`) in `~/.config/cortexkit/magic-context.jsonc`. Explicit `historian.<harness>` or `dreamer.<harness>` models override it; see [Global default model](./CONFIGURATION.md#global-default-model).
 
 ### Flat model-config migration (before/after)
 
@@ -137,9 +138,11 @@ User-level config is `~/.config/cortexkit/magic-context.jsonc` on macOS/Linux an
 
 **Oh My Pi (OMP):** `npx @cortexkit/magic-context@latest setup --harness omp` (requires OMP `>= 17.1.7`). Setup installs the Pi-compatible extension through `omp plugin`, disables OMP native compaction and automatic memory, and honors OMP profiles, `PI_CODING_AGENT_DIR`, and initialized XDG layouts.
 
+**Antigravity:** Magic Context also ships as an Antigravity plugin in `packages/antigravity-plugin` (`@cortexkit/antigravity-magic-context`). Configure it with `npx @cortexkit/magic-context@latest setup --harness antigravity`; it installs into `~/.gemini/config/plugins/magic-context/` and writes `historian.antigravity` / `dreamer.antigravity` blocks into the shared user config.
+
 **Troubleshooting:** `npx @cortexkit/magic-context@latest doctor` auto-detects your harnesses, checks host-specific conflicts, verifies plugin registration and database integrity, and fixes what it can. Add `--issue` to file a ready-to-submit bug report.
 
-Works the same on a brand-new or a long-running project: install, restart the harness, and Magic Context captures context from that point forward. It does not backfill OpenCode, Pi, or OMP sessions from before it was installed.
+Works the same on a brand-new or a long-running project: install, restart the harness, and Magic Context captures context from that point forward. It does not backfill OpenCode, Pi, OMP, or Antigravity sessions from before it was installed.
 
 <details>
 <summary><strong>Compatibility with other context-management plugins</strong></summary>

@@ -16,6 +16,11 @@ import { configDefault, configSchemaNode, defaultLabel, defaultPlaceholder } fro
 import type { DreamTaskConfig, DreamTaskModelConfig } from "./DreamerTasksField";
 import DreamerTasksField from "./DreamerTasksField";
 import { resolveProbeDimensions } from "./embedding-probe-dimensions";
+import {
+  applyGlobalModelToConfig,
+  extractProviderPrefixes,
+  filterModelsByProvider,
+} from "./global-model";
 import HarnessModelFields, { type Harness, modelCatalogForHarness } from "./HarnessModelFields";
 import HelpPopover from "./HelpPopover";
 import { LANGUAGE_OPTIONS } from "./languages";
@@ -428,6 +433,103 @@ function ConfigForm(props: {
   const handleFieldChange = (key: string, value: unknown) => {
     const updated = setNestedValue(formData(), key, value);
     setFormData(updated);
+  };
+
+  const globalModelRecord = () => {
+    const value = getNestedValue(formData(), "default_model");
+    return value && typeof value === "object" && !Array.isArray(value)
+      ? (value as Record<string, unknown>)
+      : {};
+  };
+  const globalModelProvider = () => {
+    const value = globalModelRecord().provider;
+    return typeof value === "string" ? value : "";
+  };
+  const globalModelValue = () => {
+    const value = globalModelRecord().model;
+    return typeof value === "string" ? value : "";
+  };
+  const globalModelApiKeyEnv = () => {
+    const value = globalModelRecord().api_key_env;
+    return typeof value === "string" ? value : "";
+  };
+  const globalModelFallbacks = () => {
+    const value = globalModelRecord().fallback_models;
+    return Array.isArray(value)
+      ? value.filter((entry): entry is string => typeof entry === "string")
+      : [];
+  };
+  const globalModelApplyTo = (): ("historian" | "dreamer")[] => {
+    const value = globalModelRecord().apply_to;
+    if (!Array.isArray(value)) return ["historian", "dreamer"];
+    return value.filter(
+      (entry): entry is "historian" | "dreamer" => entry === "historian" || entry === "dreamer",
+    );
+  };
+  const updateGlobalModel = (patch: Record<string, unknown>) => {
+    const next: Record<string, unknown> = { ...globalModelRecord(), ...patch };
+    for (const key of Object.keys(next)) {
+      const value = next[key];
+      if (
+        value === undefined ||
+        value === "" ||
+        (Array.isArray(value) && value.length === 0 && key !== "apply_to")
+      ) {
+        delete next[key];
+      }
+    }
+    handleFieldChange("default_model", Object.keys(next).length > 0 ? next : undefined);
+  };
+  const allKnownModels = () => [
+    ...new Set(
+      (["opencode", "pi", "omp", "antigravity"] as const).flatMap((harness) =>
+        modelsForHarness(harness),
+      ),
+    ),
+  ];
+  const globalProviderPrefixes = () => extractProviderPrefixes(allKnownModels());
+  const globalFilteredModels = () =>
+    filterModelsByProvider(allKnownModels(), globalModelProvider());
+  const [globalFallbacksDraft, setGlobalFallbacksDraft] = createSignal<string | null>(null);
+  createEffect(() => {
+    parsedState();
+    setGlobalFallbacksDraft(null);
+  });
+  const globalFallbacksText = () => globalFallbacksDraft() ?? globalModelFallbacks().join(", ");
+  const toggleGlobalApplyTo = (agent: "historian" | "dreamer", checked: boolean) => {
+    const current = globalModelApplyTo();
+    const next = (["historian", "dreamer"] as const).filter((entry) =>
+      entry === agent ? checked : current.includes(entry),
+    );
+    updateGlobalModel({ apply_to: [...next] });
+  };
+  const applyGlobalModelToAllHarnesses = () => {
+    const model = globalModelValue().trim();
+    const applyTo = globalModelApplyTo();
+    if (!model || applyTo.length === 0) return;
+    const fallbackModels = globalModelFallbacks()
+      .map((entry) => entry.trim())
+      .filter((entry) => entry.length > 0);
+    const provider = globalModelProvider().trim();
+    const apiKeyEnv = globalModelApiKeyEnv().trim();
+    const defaultModel: Record<string, unknown> = {
+      ...globalModelRecord(),
+      model,
+      apply_to: applyTo,
+    };
+    if (provider) defaultModel.provider = provider;
+    else delete defaultModel.provider;
+    if (apiKeyEnv) defaultModel.api_key_env = apiKeyEnv;
+    else delete defaultModel.api_key_env;
+    if (fallbackModels.length > 0) defaultModel.fallback_models = fallbackModels;
+    else delete defaultModel.fallback_models;
+
+    const updatedHarnesses = applyGlobalModelToConfig(formData(), {
+      model,
+      fallbackModels,
+      applyTo,
+    });
+    setFormData(setNestedValue(updatedHarnesses, "default_model", defaultModel));
   };
 
   const handlePerModelChange = (patch: PerModelValues) => {
@@ -1065,6 +1167,7 @@ function ConfigForm(props: {
                                   props.modelCatalogs.opencode,
                                   props.modelCatalogs.pi,
                                   props.modelCatalogs.omp,
+                                  props.modelCatalogs.antigravity ?? [],
                                 ].flat(),
                               ),
                             ]}
@@ -1192,8 +1295,147 @@ function ConfigForm(props: {
 
               {/* Only model choices switch with the background harness tabs. */}
               <div class="config-card full-width" hidden={activeSection() !== "Background models"}>
+                <Show when={isUserScope()}>
+                  <div class="config-agent-card global-model-card">
+                    <div class="global-model-header">
+                      <h3>Global Model & Provider</h3>
+                      <span class="config-field-key">default_model</span>
+                    </div>
+                    <span class="config-field-desc">
+                      Pick one provider/model once for Historian & Dreamer across every harness.
+                    </span>
+                    <div class="config-field">
+                      <div class="config-field-header">
+                        <span class="config-field-label">Provider</span>
+                        <span class="config-field-key">default_model.provider</span>
+                      </div>
+                      <span class="config-field-desc">
+                        Filter model suggestions to one provider prefix.
+                      </span>
+                      <select
+                        class="config-input"
+                        aria-label="Default model provider"
+                        value={globalModelProvider()}
+                        onChange={(e) => updateGlobalModel({ provider: e.currentTarget.value })}
+                      >
+                        <option value="">All providers</option>
+                        <For each={globalProviderPrefixes()}>
+                          {(provider) => <option value={provider}>{provider}</option>}
+                        </For>
+                      </select>
+                    </div>
+                    <div class="config-field">
+                      <div class="config-field-header">
+                        <span class="config-field-label">Model</span>
+                        <span class="config-field-key">default_model.model</span>
+                      </div>
+                      <span class="config-field-desc">
+                        Provider/model ID or bare Antigravity model ID.
+                      </span>
+                      <input
+                        class="config-input"
+                        type="text"
+                        list="global-default-model-options"
+                        aria-label="Default model"
+                        placeholder="e.g. anthropic/claude-sonnet or gemini-4-carbon-low"
+                        value={globalModelValue()}
+                        onInput={(e) => updateGlobalModel({ model: e.currentTarget.value })}
+                      />
+                      <datalist id="global-default-model-options">
+                        <For each={globalFilteredModels()}>
+                          {(model) => <option value={model} />}
+                        </For>
+                      </datalist>
+                    </div>
+                    <div class="config-field">
+                      <div class="config-field-header">
+                        <span class="config-field-label">API Key env var</span>
+                        <span class="config-field-key">default_model.api_key_env</span>
+                      </div>
+                      <span class="config-field-desc">
+                        Environment variable name only — never paste a raw API key.
+                      </span>
+                      <input
+                        class="config-input"
+                        type="text"
+                        aria-label="Default model API key environment variable"
+                        placeholder="e.g. OPENCODE_API_KEY"
+                        value={globalModelApiKeyEnv()}
+                        onInput={(e) => updateGlobalModel({ api_key_env: e.currentTarget.value })}
+                      />
+                    </div>
+                    <div class="config-field">
+                      <div class="config-field-header">
+                        <span class="config-field-label">Apply to</span>
+                        <span class="config-field-key">default_model.apply_to</span>
+                      </div>
+                      <span class="config-field-desc">
+                        Background agents that receive this default model.
+                      </span>
+                      <fieldset
+                        class="global-model-apply-to"
+                        aria-label="Apply default model to agents"
+                      >
+                        <For each={["historian", "dreamer"] as const}>
+                          {(agent) => (
+                            <label class="global-model-checkbox">
+                              <input
+                                type="checkbox"
+                                checked={globalModelApplyTo().includes(agent)}
+                                onChange={(e) =>
+                                  toggleGlobalApplyTo(agent, e.currentTarget.checked)
+                                }
+                              />
+                              <span>{agent === "historian" ? "Historian" : "Dreamer"}</span>
+                            </label>
+                          )}
+                        </For>
+                      </fieldset>
+                    </div>
+                    <div class="config-field">
+                      <div class="config-field-header">
+                        <span class="config-field-label">Fallback models</span>
+                        <span class="config-field-key">default_model.fallback_models</span>
+                      </div>
+                      <span class="config-field-desc">
+                        Optional comma-separated fallback model IDs.
+                      </span>
+                      <input
+                        class="config-input"
+                        type="text"
+                        aria-label="Default model fallback models"
+                        placeholder="provider/model-a, provider/model-b"
+                        value={globalFallbacksText()}
+                        onInput={(e) => {
+                          const raw = e.currentTarget.value;
+                          setGlobalFallbacksDraft(raw);
+                          const entries = raw
+                            .split(",")
+                            .map((entry) => entry.trim())
+                            .filter((entry) => entry.length > 0);
+                          updateGlobalModel({ fallback_models: entries });
+                        }}
+                        onBlur={() => setGlobalFallbacksDraft(null)}
+                      />
+                    </div>
+                    <div class="global-model-actions">
+                      <button
+                        type="button"
+                        class="btn primary sm"
+                        disabled={!globalModelValue().trim() || globalModelApplyTo().length === 0}
+                        onClick={applyGlobalModelToAllHarnesses}
+                      >
+                        Apply to all harnesses
+                      </button>
+                      <span class="config-field-desc">
+                        Populates OpenCode, Pi, OMP, and Antigravity blocks for the selected agents
+                        while keeping their existing qualifiers and task overrides.
+                      </span>
+                    </div>
+                  </div>
+                </Show>
                 <div class="tab-pills">
-                  <For each={["opencode", "pi", "omp"] as const}>
+                  <For each={["opencode", "pi", "omp", "antigravity"] as const}>
                     {(harness) => (
                       <button
                         type="button"
@@ -1201,7 +1443,13 @@ function ConfigForm(props: {
                         aria-pressed={backgroundHarness() === harness}
                         onClick={() => setBackgroundHarness(harness)}
                       >
-                        {harness === "opencode" ? "OpenCode" : harness === "pi" ? "Pi" : "OMP"}
+                        {harness === "opencode"
+                          ? "OpenCode"
+                          : harness === "pi"
+                            ? "Pi"
+                            : harness === "omp"
+                              ? "OMP"
+                              : "Antigravity"}
                       </button>
                     )}
                   </For>
@@ -1325,6 +1573,14 @@ function ConfigForm(props: {
                         onClick={() => setDreamerHarness("omp")}
                       >
                         OMP
+                      </button>
+                      <button
+                        type="button"
+                        class={`tab-pill ${dreamerHarness() === "antigravity" ? "active" : ""}`}
+                        aria-pressed={dreamerHarness() === "antigravity"}
+                        onClick={() => setDreamerHarness("antigravity")}
+                      >
+                        Antigravity
                       </button>
                     </div>
                     <p class="config-table-note">

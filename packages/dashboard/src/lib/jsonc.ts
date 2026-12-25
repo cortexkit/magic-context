@@ -76,7 +76,7 @@ export function formatJsonc(value: unknown): string {
 export function patchDreamerTasksJsonc(
   text: string,
   tasks: Record<string, unknown>,
-  harness?: "opencode" | "pi" | "omp",
+  harness?: "opencode" | "pi" | "omp" | "antigravity",
   modelTasks?: Record<string, unknown>,
 ): string {
   const root = parseRoot(text);

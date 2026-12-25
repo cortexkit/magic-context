@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
+use crate::antigravity_sessions;
 use crate::broca_wal;
 use crate::external_cache_sessions;
 use crate::pi_sessions;
@@ -895,6 +896,7 @@ pub enum Harness {
     Opencode2,
     Pi,
     Omp,
+    Antigravity,
     Broca,
     ClaudeCode,
     Codex,
@@ -907,6 +909,7 @@ impl Harness {
             Self::Opencode2 => "opencode2",
             Self::Pi => "pi",
             Self::Omp => "omp",
+            Self::Antigravity => "antigravity",
             Self::Broca => "broca",
             Self::ClaudeCode => "claude_code",
             Self::Codex => "codex",
@@ -916,7 +919,7 @@ impl Harness {
     fn has_magic_context_plugin_state(self) -> bool {
         matches!(
             self,
-            Self::Opencode | Self::Opencode2 | Self::Pi | Self::Omp
+            Self::Opencode | Self::Opencode2 | Self::Pi | Self::Omp | Self::Antigravity
         )
     }
 
@@ -962,6 +965,7 @@ impl std::str::FromStr for Harness {
             "opencode2" => Ok(Self::Opencode2),
             "pi" => Ok(Self::Pi),
             "omp" => Ok(Self::Omp),
+            "antigravity" | "agy" => Ok(Self::Antigravity),
             "broca" => Ok(Self::Broca),
             "claude_code" | "claude-code" | "claudecode" | "cc" => Ok(Self::ClaudeCode),
             "codex" => Ok(Self::Codex),
@@ -2235,6 +2239,53 @@ fn load_raw_pi_compatible_cache_events(
     all_rows
 }
 
+/// Load Antigravity PLANNER_RESPONSE cache readings from transcript JSONL files.
+pub fn load_raw_antigravity_cache_events(
+    limit: usize,
+    since_timestamp: Option<i64>,
+) -> Vec<RawDbCacheEvent> {
+    let mut all_rows = Vec::new();
+    for meta in antigravity_sessions::scan_antigravity_session_dir() {
+        let Some(detail) =
+            antigravity_sessions::read_antigravity_session_detail(&meta.transcript_path)
+        else {
+            continue;
+        };
+        let mut session_rows: Vec<RawDbCacheEvent> = detail
+            .cache_events
+            .iter()
+            .filter(|event| {
+                event.input_tokens > 0 || event.cache_read_tokens > 0 || event.output_tokens > 0
+            })
+            .filter(|event| !since_timestamp.is_some_and(|since| event.timestamp_ms <= since))
+            .map(|event| RawDbCacheEvent {
+                harness: Harness::Antigravity,
+                message_id: event.message_id.clone(),
+                session_id: meta.session_id.clone(),
+                timestamp: event.timestamp_ms,
+                input_tokens: event.input_tokens,
+                cache_read: event.cache_read_tokens,
+                cache_write: 0,
+                cache_reported: true,
+                total_tokens: event.total_tokens,
+                agent: None,
+                finish: event.finish.clone(),
+                native_turn_id: None,
+                context_limit: None,
+                provider: None,
+                model: event.model.clone(),
+                broca: None,
+            })
+            .collect();
+        session_rows.sort_by_key(|row| std::cmp::Reverse(row.timestamp));
+        session_rows.truncate(limit);
+        all_rows.extend(session_rows);
+    }
+    all_rows.sort_by_key(|row| std::cmp::Reverse(row.timestamp));
+    all_rows.truncate(limit.saturating_mul(10));
+    all_rows
+}
+
 fn load_raw_claude_code_cache_events(
     limit: usize,
     since_timestamp: Option<i64>,
@@ -2830,6 +2881,43 @@ fn build_db_cache_events_with_overrides(
             }
         }
     }
+    let mut antigravity_true_first: HashSet<(Harness, String)> = HashSet::new();
+    let antigravity_sessions_in_window: Vec<String> = earliest_ts_in_window
+        .iter()
+        .filter(|((h, _), _)| *h == Harness::Antigravity)
+        .map(|((_, sid), _)| sid.clone())
+        .collect();
+    if !antigravity_sessions_in_window.is_empty() {
+        let antigravity_paths: HashMap<String, std::path::PathBuf> =
+            antigravity_sessions::scan_antigravity_session_dir()
+                .into_iter()
+                .map(|meta| (meta.session_id, meta.transcript_path))
+                .collect();
+        for sid in antigravity_sessions_in_window {
+            let Some(path) = antigravity_paths.get(&sid) else {
+                continue;
+            };
+            let Some(detail) = antigravity_sessions::read_antigravity_session_detail(path) else {
+                continue;
+            };
+            let db_earliest = detail
+                .cache_events
+                .iter()
+                .filter(|event| {
+                    event.input_tokens > 0 || event.cache_read_tokens > 0 || event.output_tokens > 0
+                })
+                .map(|event| event.timestamp_ms)
+                .min();
+            let key = (Harness::Antigravity, sid);
+            if let (Some(db_earliest), Some(window_earliest)) =
+                (db_earliest, earliest_ts_in_window.get(&key))
+            {
+                if *window_earliest <= db_earliest {
+                    antigravity_true_first.insert(key);
+                }
+            }
+        }
+    }
     let mut jsonl_true_first: HashSet<(Harness, String)> = HashSet::new();
     for (harness, first_lookup) in [
         (
@@ -2867,6 +2955,7 @@ fn build_db_cache_events_with_overrides(
     let true_first_sessions: HashSet<(Harness, String)> = true_first_sessions
         .into_iter()
         .chain(pi_true_first)
+        .chain(antigravity_true_first)
         .chain(jsonl_true_first)
         .chain(broca_true_first)
         .collect();
@@ -3318,6 +3407,7 @@ pub fn get_cache_events_from_db(limit: usize, since_timestamp: Option<i64>) -> V
         since_timestamp.unwrap_or_else(|| now_millis().saturating_sub(MERGED_TIMELINE_LOOKBACK_MS));
     let mut rows = load_raw_db_cache_events(limit, Some(floor)).unwrap_or_default();
     rows.extend(load_raw_pi_cache_events(limit, Some(floor)));
+    rows.extend(load_raw_antigravity_cache_events(limit, Some(floor)));
     let (claude_rows, codex_rows) = load_raw_external_cache_events_parallel(limit, Some(floor));
     rows.extend(claude_rows);
     rows.extend(codex_rows);
@@ -4346,6 +4436,12 @@ pub fn load_cache_session_titles(
             }
         }
     }
+    for meta in antigravity_sessions::scan_antigravity_session_dir() {
+        let key = (Harness::Antigravity, meta.session_id.clone());
+        if keys.contains(&key) {
+            titles.insert(key, meta.title);
+        }
+    }
     for meta in external_cache_sessions::scan_claude_code_session_dir() {
         let key = (Harness::ClaudeCode, meta.session_id.clone());
         if keys.contains(&key) {
@@ -4371,6 +4467,7 @@ pub fn load_cache_subagent_flags(
         Harness::Opencode2,
         Harness::Pi,
         Harness::Omp,
+        Harness::Antigravity,
     ] {
         if keys.iter().any(|(h, _)| *h == harness) {
             for (session_id, is_subagent) in load_subagent_map_for_harness(harness) {
@@ -4400,6 +4497,7 @@ pub fn get_session_cache_stats_from_db(
             Harness::Opencode2,
             Harness::Pi,
             Harness::Omp,
+            Harness::Antigravity,
         ] {
             if harness_filter.is_none_or(|filter| filter == harness) {
                 pre_cap_subagent_flags.extend(
@@ -4430,6 +4528,7 @@ pub fn get_session_cache_stats_from_db(
         (mut sessions, opencode_activity_note),
         pi_sessions,
         omp_sessions,
+        antigravity_sessions_meta,
         claude_sessions,
         codex_sessions,
     ) = std::thread::scope(|scope| {
@@ -4460,6 +4559,13 @@ pub fn get_session_cache_stats_from_db(
                 Vec::new()
             }
         });
+        let antigravity = scope.spawn(|| {
+            if includes_harness(Harness::Antigravity) {
+                antigravity_sessions::scan_antigravity_cache_session_dir()
+            } else {
+                Vec::new()
+            }
+        });
         let claude = scope.spawn(|| {
             if includes_harness(Harness::ClaudeCode) {
                 external_cache_sessions::scan_claude_code_session_dir()
@@ -4478,6 +4584,7 @@ pub fn get_session_cache_stats_from_db(
             opencode.join().unwrap_or_default(),
             pi.join().unwrap_or_default(),
             omp.join().unwrap_or_default(),
+            antigravity.join().unwrap_or_default(),
             claude.join().unwrap_or_default(),
             codex.join().unwrap_or_default(),
         )
@@ -4497,6 +4604,16 @@ pub fn get_session_cache_stats_from_db(
         last_activity_ms: meta.modified,
         title: Some(clean_pi_title(meta.session_name, &meta.first_message)),
     }));
+    sessions.extend(
+        antigravity_sessions_meta
+            .into_iter()
+            .map(|meta| CacheSessionListEntry {
+                harness: Harness::Antigravity,
+                session_id: meta.session_id,
+                last_activity_ms: meta.updated_at_ms,
+                title: Some(meta.title),
+            }),
+    );
     sessions.extend(
         claude_sessions
             .into_iter()
@@ -4612,6 +4729,9 @@ pub fn get_session_cache_events(
         Harness::Pi | Harness::Omp => {
             get_pi_session_cache_events(harness, session_id, limit, since_timestamp)
         }
+        Harness::Antigravity => {
+            get_antigravity_session_cache_events(session_id, limit, since_timestamp)
+        }
         Harness::ClaudeCode => {
             get_claude_code_session_cache_events(session_id, limit, since_timestamp)
         }
@@ -4659,6 +4779,9 @@ pub fn get_session_cache_events_by_turn_count(
         }
         Harness::Pi | Harness::Omp => {
             get_pi_session_cache_events(harness, session_id, Some(max_events), None)
+        }
+        Harness::Antigravity => {
+            get_antigravity_session_cache_events(session_id, Some(max_events), None)
         }
         Harness::ClaudeCode => {
             get_claude_code_session_cache_events(session_id, Some(max_events), None)
@@ -4843,6 +4966,56 @@ fn get_pi_session_cache_events(
             if let Some(n) = limit {
                 if n > 0 && rows.len() > n {
                     let start = rows.len() - n;
+                    rows.drain(..start);
+                }
+            }
+        }
+    }
+    build_db_cache_events(rows, false)
+}
+
+fn get_antigravity_session_cache_events(
+    session_id: &str,
+    limit: Option<usize>,
+    since_timestamp: Option<i64>,
+) -> Vec<DbCacheEvent> {
+    let Some(path) = antigravity_sessions::find_antigravity_session_path(session_id) else {
+        return Vec::new();
+    };
+    let Some(detail) = antigravity_sessions::read_antigravity_session_detail(&path) else {
+        return Vec::new();
+    };
+    let mut rows: Vec<RawDbCacheEvent> = detail
+        .cache_events
+        .iter()
+        .filter(|event| {
+            event.input_tokens > 0 || event.cache_read_tokens > 0 || event.output_tokens > 0
+        })
+        .map(|event| RawDbCacheEvent {
+            harness: Harness::Antigravity,
+            message_id: event.message_id.clone(),
+            session_id: session_id.to_string(),
+            timestamp: event.timestamp_ms,
+            input_tokens: event.input_tokens,
+            cache_read: event.cache_read_tokens,
+            cache_write: 0,
+            cache_reported: true,
+            total_tokens: event.total_tokens,
+            agent: None,
+            finish: event.finish.clone(),
+            native_turn_id: None,
+            context_limit: None,
+            provider: None,
+            model: event.model.clone(),
+            broca: None,
+        })
+        .collect();
+    match since_timestamp {
+        Some(since) => rows.retain(|event| event.timestamp >= since),
+        None => {
+            if let Some(limit) = limit {
+                if limit > 0 && rows.len() > limit {
+                    let start = rows.len() - limit;
                     rows.drain(..start);
                 }
             }
@@ -5216,6 +5389,15 @@ fn mapped_session_directories(
             }
         }
     }
+    for meta in antigravity_sessions::scan_antigravity_session_dir() {
+        if meta.cwd.is_empty() {
+            continue;
+        }
+        let identity = lookup_session_identity(identities, Harness::Antigravity, &meta.session_id);
+        if !identity.is_empty() {
+            dirs.push((identity, meta.cwd));
+        }
+    }
 
     dirs
 }
@@ -5358,6 +5540,22 @@ fn enumerate_projects_filtered(project_paths_filter: Option<&HashSet<String>>) -
             entry.1 = entry.1.saturating_add(1);
         }
     }
+    for meta in antigravity_sessions::scan_antigravity_session_dir() {
+        if let Some(allowed_paths) = project_paths_filter {
+            if !allowed_paths.contains(&meta.cwd) {
+                continue;
+            }
+        }
+        let identity =
+            lookup_session_identity(&session_identities, Harness::Antigravity, &meta.session_id);
+        if identity.is_empty() {
+            continue;
+        }
+        let entry = pi_counts
+            .entry((Harness::Antigravity, identity))
+            .or_insert((meta.cwd, 0));
+        entry.1 = entry.1.saturating_add(1);
+    }
     if let Some(allowed_paths) = project_paths_filter {
         for project_path in allowed_paths {
             let Some(identity) = identity_by_dir.get(project_path).cloned() else {
@@ -5372,7 +5570,9 @@ fn enumerate_projects_filtered(project_paths_filter: Option<&HashSet<String>>) -
 
     for ((harness, identity), (cwd, count)) in pi_counts {
         let entry = groups.entry(identity).or_default();
-        entry.pi_path = Some(cwd);
+        if !cwd.is_empty() || entry.pi_path.is_none() {
+            entry.pi_path = Some(cwd);
+        }
         entry.harnesses.insert(harness);
         entry.session_count = entry.session_count.saturating_add(count);
     }
@@ -7616,11 +7816,49 @@ pub fn list_omp_sessions(filter: &SessionFilter) -> Vec<SessionRow> {
     list_pi_compatible_sessions(filter, Harness::Omp, pi_sessions::scan_omp_session_dir())
 }
 
+pub fn list_antigravity_sessions(filter: &SessionFilter) -> Vec<SessionRow> {
+    if filter
+        .harness
+        .is_some_and(|wanted| wanted != Harness::Antigravity)
+    {
+        return Vec::new();
+    }
+    let subagent_map = load_subagent_map_for_harness(Harness::Antigravity);
+    let session_identities = load_session_identity_map();
+    antigravity_sessions::scan_antigravity_session_dir()
+        .into_iter()
+        .map(|meta| {
+            let project_identity = lookup_session_identity(
+                &session_identities,
+                Harness::Antigravity,
+                &meta.session_id,
+            );
+            let is_subagent = subagent_map.get(&meta.session_id).copied().unwrap_or(false);
+            let project_display = if meta.cwd.is_empty() {
+                String::new()
+            } else {
+                basename(&meta.cwd)
+            };
+            SessionRow {
+                harness: Harness::Antigravity,
+                session_id: meta.session_id,
+                title: meta.title,
+                project_identity,
+                project_display,
+                last_activity_ms: meta.updated_at_ms,
+                is_subagent,
+            }
+        })
+        .filter(|row| session_matches_filter(row, filter))
+        .collect()
+}
+
 pub fn list_all_sessions(filter: SessionFilter) -> Vec<SessionRow> {
     let mut rows = Vec::new();
     rows.extend(list_opencode_sessions(&filter));
     rows.extend(list_pi_sessions(&filter));
     rows.extend(list_omp_sessions(&filter));
+    rows.extend(list_antigravity_sessions(&filter));
     rows.sort_by_key(|row| std::cmp::Reverse(row.last_activity_ms));
     rows
 }
@@ -7844,6 +8082,7 @@ pub fn get_session_detail(
     match harness {
         Harness::Opencode | Harness::Opencode2 => get_opencode_session_detail(conn, session_id),
         Harness::Pi | Harness::Omp => Ok(get_pi_session_detail(conn, harness, session_id)),
+        Harness::Antigravity => Ok(get_antigravity_session_detail(conn, session_id)),
         Harness::ClaudeCode | Harness::Codex | Harness::Broca => Ok(None),
     }
 }
@@ -7883,6 +8122,20 @@ pub fn get_session_messages(
                     timestamp_ms: message.timestamp_ms,
                     role: message.role.clone(),
                     text_preview: message.text_preview.clone(),
+                })
+                .collect())
+        }
+        Harness::Antigravity => {
+            let Some(path) = antigravity_sessions::find_antigravity_session_path(session_id) else {
+                return Ok(Vec::new());
+            };
+            Ok(antigravity_sessions::read_antigravity_messages(&path)
+                .into_iter()
+                .map(|message| SessionMessageRow {
+                    message_id: message.entry_id,
+                    timestamp_ms: message.timestamp_ms,
+                    role: message.role,
+                    text_preview: message.text_preview,
                 })
                 .collect())
         }
@@ -8140,6 +8393,91 @@ fn find_pi_session_path_for_harness(
         .into_iter()
         .find(|meta| meta.session_id == session_id)
         .map(|meta| meta.jsonl_path)
+}
+
+fn get_antigravity_session_detail(
+    conn: Option<&Connection>,
+    session_id: &str,
+) -> Option<SessionDetail> {
+    let path = antigravity_sessions::find_antigravity_session_path(session_id)?;
+    let detail = antigravity_sessions::read_antigravity_session_detail(&path)?;
+    let messages_count = detail.messages.len() as i64;
+    let cache_events_count = detail
+        .cache_events
+        .iter()
+        .filter(|event| {
+            event.input_tokens > 0 || event.cache_read_tokens > 0 || event.output_tokens > 0
+        })
+        .count() as i64;
+
+    let mut compartments = conn
+        .and_then(|c| get_compartments(c, session_id).ok())
+        .unwrap_or_default();
+    let boundary_ids: Vec<String> = compartments
+        .iter()
+        .flat_map(|compartment| {
+            [
+                compartment.start_message_id.as_deref(),
+                compartment.end_message_id.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .map(str::to_owned)
+        })
+        .collect();
+    let entry_times = antigravity_sessions::read_antigravity_entry_times(&path, &boundary_ids);
+    for compartment in &mut compartments {
+        compartment.start_time = compartment
+            .start_message_id
+            .as_ref()
+            .and_then(|id| entry_times.get(id).copied());
+        compartment.end_time = compartment
+            .end_message_id
+            .as_ref()
+            .and_then(|id| entry_times.get(id).copied());
+    }
+    let facts = conn
+        .and_then(|c| get_session_facts(c, session_id).ok())
+        .unwrap_or_default();
+    let notes = conn
+        .and_then(|c| get_session_notes(c, session_id).ok())
+        .unwrap_or_default();
+    let meta = conn
+        .and_then(|c| get_session_meta(c, session_id).ok())
+        .flatten();
+    let historian_runs = conn
+        .map(|c| count_historian_runs(c, session_id))
+        .unwrap_or(0);
+    let token_breakdown = conn
+        .and_then(|c| get_context_token_breakdown(c, session_id).ok())
+        .flatten();
+    let session_identities = load_session_identity_map();
+    let project_identity =
+        lookup_session_identity(&session_identities, Harness::Antigravity, session_id);
+    let project_display = if detail.meta.cwd.is_empty() {
+        String::new()
+    } else {
+        basename(&detail.meta.cwd)
+    };
+    Some(SessionDetail {
+        harness: Harness::Antigravity,
+        session_id: detail.meta.session_id.clone(),
+        title: detail.meta.title.clone(),
+        project_identity,
+        project_display,
+        project_path: (!detail.meta.cwd.is_empty()).then_some(detail.meta.cwd.clone()),
+        opencode_session_json: None,
+        pi_jsonl_path: Some(detail.meta.transcript_path.to_string_lossy().to_string()),
+        messages_count,
+        cache_events_count,
+        historian_runs,
+        compartments,
+        facts,
+        notes,
+        meta,
+        token_breakdown,
+        pi_compaction_entries: Vec::new(),
+    })
 }
 
 pub fn get_pi_session_detail(
@@ -10188,6 +10526,119 @@ mod representative_dir_tests {
         // Two non-main dirs (neither has a .git): the shorter (closer to root) wins.
         assert!(dir_is_better_representative("/a/repo", "/a/repo/subdir"));
         assert!(!dir_is_better_representative("/a/repo/subdir", "/a/repo"));
+    }
+}
+
+#[cfg(test)]
+mod antigravity_harness_tests {
+    use super::*;
+    use rusqlite::Connection;
+    use std::fs;
+
+    #[test]
+    fn parses_antigravity_harness_aliases_and_reports_state() {
+        assert_eq!(
+            "antigravity".parse::<Harness>().expect("antigravity"),
+            Harness::Antigravity
+        );
+        assert_eq!("agy".parse::<Harness>().expect("agy"), Harness::Antigravity);
+        assert_eq!(Harness::Antigravity.as_str(), "antigravity");
+        assert!(Harness::Antigravity.has_magic_context_plugin_state());
+        assert!(!Harness::Antigravity.mc_state_lives_in_store());
+        assert_eq!(
+            serde_json::to_string(&Harness::Antigravity).expect("serialize"),
+            "\"antigravity\""
+        );
+    }
+
+    #[test]
+    fn lists_antigravity_sessions_and_services_messages_detail_and_cache_events() {
+        let mut env = crate::test_env::EnvGuard::new();
+        let data_home = tempfile::tempdir().expect("data home");
+        let brain_root = tempfile::tempdir().expect("brain root");
+        env.set("XDG_DATA_HOME", data_home.path());
+        env.remove("MAGIC_CONTEXT_STORAGE_DIR");
+        env.remove("OPENCODE_DB");
+        crate::antigravity_sessions::clear_caches_for_tests();
+        crate::antigravity_sessions::set_test_root_for_tests(brain_root.path().to_path_buf());
+
+        let db_path = data_home
+            .path()
+            .join("cortexkit")
+            .join("magic-context")
+            .join("context.db");
+        fs::create_dir_all(db_path.parent().expect("db parent")).expect("create db dir");
+        let conn = Connection::open(&db_path).expect("open context db");
+        conn.execute_batch(
+            "CREATE TABLE session_projects (
+                session_id TEXT NOT NULL,
+                harness TEXT NOT NULL,
+                project_path TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (session_id, harness)
+            );
+            INSERT INTO session_projects (session_id, harness, project_path, updated_at)
+            VALUES ('conv-1', 'antigravity', 'git:agy-project', 1000);",
+        )
+        .expect("seed session_projects");
+
+        let transcript_dir = brain_root
+            .path()
+            .join("conv-1")
+            .join(".system_generated")
+            .join("logs");
+        fs::create_dir_all(&transcript_dir).expect("transcript dir");
+        fs::write(
+            transcript_dir.join("transcript.jsonl"),
+            [
+                r#"{"step_index":0,"type":"USER_INPUT","created_at":"2026-01-01T00:00:00.000Z","content":"<USER_REQUEST>Hello Antigravity</USER_REQUEST>"}"#,
+                r#"{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-01-01T00:00:05.000Z","model":"gemini-4-carbon-low","response":"Hello back.","input_tokens":100,"cache_read_tokens":25,"output_tokens":12}"#,
+            ]
+            .join("\n"),
+        )
+        .expect("write transcript");
+
+        let rows = list_all_sessions(SessionFilter {
+            harness: Some(Harness::Antigravity),
+            ..SessionFilter::default()
+        });
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].harness, Harness::Antigravity);
+        assert_eq!(rows[0].session_id, "conv-1");
+        assert_eq!(rows[0].title, "Hello Antigravity");
+        assert_eq!(rows[0].project_identity, "git:agy-project");
+
+        let messages = get_session_messages(Harness::Antigravity, "conv-1").expect("messages");
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].role, "user");
+        assert_eq!(messages[1].text_preview, "Hello back.");
+
+        let detail =
+            get_session_detail(None, Harness::Antigravity, "conv-1").expect("detail result");
+        let detail = detail.expect("detail present");
+        assert_eq!(detail.harness, Harness::Antigravity);
+        assert_eq!(detail.messages_count, 2);
+        assert_eq!(detail.cache_events_count, 1);
+        assert_eq!(detail.project_identity, "git:agy-project");
+
+        let events = get_session_cache_events(Harness::Antigravity, "conv-1", Some(10), None);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].harness, Harness::Antigravity);
+        assert_eq!(events[0].input_tokens, 100);
+        assert_eq!(events[0].cache_read, 25);
+        assert_eq!(events[0].total_tokens, 137);
+        assert_eq!(events[0].model.as_deref(), Some("gemini-4-carbon-low"));
+
+        let stats = get_session_cache_stats_from_db(10, false, false, Some(Harness::Antigravity));
+        assert!(stats.iter().any(|row| {
+            row.harness == Harness::Antigravity
+                && row.session_id == "conv-1"
+                && row.managed
+                && row.title.as_deref() == Some("Hello Antigravity")
+        }));
+
+        drop(conn);
+        crate::antigravity_sessions::clear_caches_for_tests();
     }
 }
 

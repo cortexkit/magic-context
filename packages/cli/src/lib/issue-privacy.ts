@@ -126,7 +126,8 @@ const PROJECT_KEY = /^(?:project|project_?id|projectKey|rootCommit|root_commit|r
 const VERSION_KEY = /(?:version|cached|latest|spec)$/i;
 const MODEL_KEY =
     /^(?:model|models|provider|providerID|modelID|fallback_provider|fallback_model|fallback_models|fallbackModel|fallbackModelId|model_chain)$/i;
-const VERSION = /^(?:(?:opencode|pi|omp)\s+)?v?\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/;
+const VERSION =
+    /^(?:(?:opencode|pi|omp|antigravity|agy)\s+)?v?\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/;
 const KNOWN_ERROR_CLASSES = new Set([
     "Error",
     "TypeError",
@@ -394,6 +395,7 @@ export class IssuePrivacy {
         const labels = [
             "compaction.enabled",
             "memory.backend",
+            "@cortexkit/antigravity-magic-context",
             "@cortexkit/pi-magic-context",
             "native compaction",
             "memory backend",

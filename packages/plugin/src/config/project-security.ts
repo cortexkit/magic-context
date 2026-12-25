@@ -25,6 +25,9 @@ const HARNESS_KEYS = PER_HARNESS_MODEL_KEYS;
  *  time, so leaving them would let a cloned repo force extra spend. */
 const HISTORIAN_USER_ONLY_FIELDS = [
     ...PER_HARNESS_MIGRATION_INVENTORY.historian.migrated_execution,
+    // Antigravity's per-block reasoning effort qualifier merges onto the user's
+    // historian model at resolve time; a project must not force extra reasoning spend.
+    "effort",
     // `runner` chooses which process and which provider account runs the hidden
     // historian completion. A cloned repo redirecting it would move that spend and
     // that prompt text somewhere the user never agreed to.
@@ -369,6 +372,13 @@ function makeProjectThresholdWarning(field: string, reason: string): string {
  */
 export function stripUnsafeProjectConfigFields(projectRaw: Record<string, unknown>): string[] {
     const warnings: string[] = [];
+
+    if ("default_model" in projectRaw) {
+        delete projectRaw.default_model;
+        warnings.push(
+            "Removed default_model from project config: global default model selection is user-level only.",
+        );
+    }
 
     if ("profiles" in projectRaw) {
         delete projectRaw.profiles;

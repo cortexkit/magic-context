@@ -26,6 +26,7 @@ import {
     runV22BackfillCommands,
     type V22BackfillCommandArgs,
 } from "../lib/v22-backfill-commands";
+import { runAntigravityDoctor } from "./doctor-antigravity";
 import { diagnoseIdentitySplits } from "./doctor-identity-splits";
 import { runDoctor as runOmpDoctor } from "./doctor-omp";
 import { runDoctor as runOpenCodeDoctor } from "./doctor-opencode";
@@ -164,6 +165,13 @@ export async function dispatchDoctor(
         }
         case "omp":
             return runOmpDoctor({
+                force: options.force,
+                fix: options.fix,
+                issue: options.issue,
+                report: options.report,
+            });
+        case "antigravity":
+            return runAntigravityDoctor({
                 force: options.force,
                 fix: options.fix,
                 issue: options.issue,

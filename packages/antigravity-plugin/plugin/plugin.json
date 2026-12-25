@@ -1,0 +1,21 @@
+{
+  "name": "magic-context",
+  "displayName": "Magic Context",
+  "version": "0.49.169",
+  "description": "The hippocampus for coding agents: shared cross-session project memory, unified semantic search, background historian, and dreamer maintenance synced with OpenCode and Pi.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "CortexKit",
+    "url": "https://github.com/cortexkit/magic-context"
+  },
+  "homepage": "https://docs.cortexkit.io/magic-context",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/cortexkit/magic-context"
+  },
+  "suggestedPrompts": [
+    "/ctx-status — inspect Magic Context database, project memories, and historian status",
+    "Search Magic Context for architectural decisions and past conversations in this repo",
+    "/ctx-dream — run Dreamer memory verification and curation against the codebase"
+  ]
+}

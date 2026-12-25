@@ -322,7 +322,7 @@ let warnedProtectedTagsDeprecation = false;
 export { formatProtectedTokensBelowMinWarning } from "./recover-schema-config";
 
 /** The blocks `resolveHistorianModel` and `resolveDreamerTaskModel` actually read. */
-const MODEL_HARNESS_BLOCKS = ["opencode", "pi", "omp"] as const;
+const MODEL_HARNESS_BLOCKS = ["opencode", "pi", "omp", "antigravity"] as const;
 
 /**
  * Warn when an agent's model is configured somewhere the resolver never looks.
@@ -354,7 +354,7 @@ export function misplacedAgentModelWarnings(rawConfig: Record<string, unknown>):
         });
         if (harnessWithModel) continue;
         warnings.push(
-            `${agent}.model is not read: the ${agent} model is resolved per harness, so it has to be ${agent}.opencode.model (OpenCode 1 and 2), ${agent}.pi.model, or ${agent}.omp.model. As written the ${agent} resolves to no models and never runs.`,
+            `${agent}.model is not read: the ${agent} model is resolved per harness, so it has to be ${agent}.opencode.model (OpenCode 1 and 2), ${agent}.pi.model, ${agent}.omp.model, or ${agent}.antigravity.model. As written the ${agent} resolves to no models and never runs.`,
         );
     }
     return warnings;

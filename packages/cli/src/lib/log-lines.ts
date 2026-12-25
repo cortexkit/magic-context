@@ -18,6 +18,8 @@ export type LogGrammar = "fleet-r2" | "fleet-r1" | "legacy";
 export type DetectedLogGrammar = LogGrammar | "mixed" | "unknown";
 /** `opencode2` is the OpenCode 2 plugin, which logs under its own temp subtree. */
 export type LogHarness = "opencode" | "opencode2" | "pi" | "omp";
+/** Harnesses the CLI reads logs for, including Antigravity. */
+export type MagicContextLogHarness = LogHarness | "antigravity";
 
 export interface LogLineRecord {
     ts: string;
@@ -467,7 +469,7 @@ function chosenLogPath(options: LogPathOptions): string | undefined {
 }
 
 export function getMagicContextLogPaths(
-    harness: LogHarness,
+    harness: MagicContextLogHarness,
     options: LogPathOptions = {},
 ): string[] {
     const override = chosenLogPath(options);
@@ -513,7 +515,7 @@ export function inspectLogFile(path: string): LogFileInspection {
 }
 
 export function inspectMagicContextLogs(
-    harness: LogHarness,
+    harness: MagicContextLogHarness,
     options: LogPathOptions = {},
 ): LogFileInspection[] {
     // The file the user chose is read whoever wrote it, for example a container.

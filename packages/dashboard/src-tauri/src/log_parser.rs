@@ -16,6 +16,7 @@ pub enum Harness {
     Opencode2,
     Pi,
     Omp,
+    Antigravity,
 }
 
 impl Harness {
@@ -25,6 +26,7 @@ impl Harness {
             Harness::Opencode2 => "opencode2",
             Harness::Pi => "pi",
             Harness::Omp => "omp",
+            Harness::Antigravity => "antigravity",
         }
     }
 }
@@ -37,6 +39,7 @@ impl Harness {
 ///   - OpenCode 2 → `${tmpdir}/opencode2/magic-context/magic-context.log`
 ///   - Pi       → `${tmpdir}/pi/magic-context/magic-context.log`
 ///   - OMP      → `${tmpdir}/omp/magic-context/magic-context.log`
+///   - Antigravity → `${tmpdir}/antigravity/magic-context/magic-context.log`
 ///
 /// Mirrors the resolution done in TypeScript at
 /// `packages/plugin/src/shared/data-path.ts:getMagicContextLogPath`. Kept
@@ -99,6 +102,7 @@ pub fn resolve_log_paths() -> Vec<PathBuf> {
         Harness::Opencode2,
         Harness::Pi,
         Harness::Omp,
+        Harness::Antigravity,
     ] {
         let path = resolve_log_path_from_temp_dir(&std::env::temp_dir(), harness);
         if !paths.contains(&path) {
@@ -116,6 +120,7 @@ pub fn resolve_log_paths() -> Vec<PathBuf> {
             "magic-context.opencode2.log",
             "magic-context.pi.log",
             "magic-context.omp.log",
+            "magic-context.antigravity.log",
             "magic-context.log",
         ] {
             let path = logs.join(name);
@@ -1510,6 +1515,15 @@ mod tests {
     }
 
     #[test]
+    fn resolve_antigravity_log_path_from_temp_dir() {
+        let tmpdir = Path::new("/var/folders/example/T");
+        assert_eq!(
+            resolve_log_path_from_temp_dir(tmpdir, Harness::Antigravity),
+            tmpdir.join("antigravity/magic-context/magic-context.log")
+        );
+    }
+
+    #[test]
     fn resolve_log_path_for_uses_harness_fallback_when_env_unset() {
         let mut env = crate::test_env::EnvGuard::new();
         env.remove("MAGIC_CONTEXT_LOG_PATH");
@@ -1525,6 +1539,13 @@ mod tests {
             resolve_log_path_for(Harness::Pi),
             std::env::temp_dir()
                 .join("pi")
+                .join("magic-context")
+                .join("magic-context.log")
+        );
+        assert_eq!(
+            resolve_log_path_for(Harness::Antigravity),
+            std::env::temp_dir()
+                .join("antigravity")
                 .join("magic-context")
                 .join("magic-context.log")
         );
@@ -1547,6 +1568,10 @@ mod tests {
             resolve_log_path_from_temp_dir(tmpdir, Harness::Omp),
             tmpdir.join("omp/magic-context/magic-context.log")
         );
+        assert_eq!(
+            resolve_log_path_from_temp_dir(tmpdir, Harness::Antigravity),
+            tmpdir.join("antigravity/magic-context/magic-context.log")
+        );
     }
 
     #[cfg(target_os = "windows")]
@@ -1566,6 +1591,10 @@ mod tests {
             resolve_log_path_from_temp_dir(tmpdir, Harness::Omp),
             tmpdir.join("omp/magic-context/magic-context.log")
         );
+        assert_eq!(
+            resolve_log_path_from_temp_dir(tmpdir, Harness::Antigravity),
+            tmpdir.join("antigravity/magic-context/magic-context.log")
+        );
     }
 
     #[test]
@@ -1579,9 +1608,16 @@ mod tests {
             Harness::Opencode2,
             Harness::Pi,
             Harness::Omp,
+            Harness::Antigravity,
         ] {
             assert!(paths.contains(&resolve_log_path_for(harness)));
         }
+        assert!(paths
+            .iter()
+            .any(|path| path.ends_with("antigravity/magic-context/magic-context.log")));
+        assert!(paths
+            .iter()
+            .any(|path| path.ends_with("logs/magic-context.antigravity.log")));
         assert!(paths
             .iter()
             .any(|path| path.ends_with("opencode2/magic-context/magic-context.log")));

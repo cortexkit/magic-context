@@ -25,6 +25,8 @@ export const RENDERED_PREFIXES: readonly string[] = [
   "allow_home_project",
   "language",
   "toast_duration_ms",
+  // Global background model defaults
+  "default_model",
   // Memory & search
   "mural.enabled",
   // Context window (defaults and compact PerModelTable)
@@ -41,10 +43,16 @@ export const RENDERED_PREFIXES: readonly string[] = [
   "historian_timeout_ms",
   // Background models: only execution fields, not arbitrary agent metadata.
   ...["historian", "dreamer"].flatMap((agent) =>
-    ["opencode", "pi", "omp"].flatMap((harness) =>
-      ["model", "fallback_models", harness === "opencode" ? "variant" : "thinking_level"].map(
-        (field) => `${agent}.${harness}.${field}`,
-      ),
+    ["opencode", "pi", "omp", "antigravity"].flatMap((harness) =>
+      [
+        "model",
+        "fallback_models",
+        harness === "opencode"
+          ? "variant"
+          : harness === "antigravity"
+            ? "effort"
+            : "thinking_level",
+      ].map((field) => `${agent}.${harness}.${field}`),
     ),
   ),
   "commit_cluster_trigger",
@@ -55,7 +63,7 @@ export const RENDERED_PREFIXES: readonly string[] = [
   "dreamer.tasks.promote-primers.promotion_threshold",
   // These are schema map leaves. The table edits model/qualifier entries only;
   // task fallback_models and timeout_minutes remain available in Raw JSONC.
-  ...["opencode", "pi", "omp"].map((harness) => `dreamer.${harness}.tasks`),
+  ...["opencode", "pi", "omp", "antigravity"].map((harness) => `dreamer.${harness}.tasks`),
   // Only the embedding controls actually present in the form.
   "embedding.provider",
   "embedding.local_dtype",

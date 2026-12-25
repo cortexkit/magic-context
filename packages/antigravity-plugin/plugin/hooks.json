@@ -1,0 +1,25 @@
+{
+  "magic-context": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "./scripts/run-hook.sh SessionStart",
+        "timeout": 15
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "./scripts/run-hook.sh PreInvocation",
+        "timeout": 10
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "./scripts/run-hook.sh Stop",
+        "timeout": 15
+      }
+    ]
+  }
+}

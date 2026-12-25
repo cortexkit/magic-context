@@ -288,6 +288,27 @@ export function getOmpUserConfigPath(): string {
 }
 
 // ============================================================================
+// Antigravity paths
+// ============================================================================
+
+/** Antigravity's per-user config dir; overridable via ANTIGRAVITY_CONFIG_DIR. */
+export function getAntigravityConfigDir(): string {
+    const envDir = process.env.ANTIGRAVITY_CONFIG_DIR?.trim();
+    if (envDir) return envDir;
+    return join(envFirstHomeDir(), ".gemini", "config");
+}
+
+/** Antigravity's plugins directory (`<configDir>/plugins`). */
+export function getAntigravityPluginsDir(): string {
+    return join(getAntigravityConfigDir(), "plugins");
+}
+
+/** Magic Context's Antigravity plugin directory (`<pluginsDir>/magic-context`). */
+export function getAntigravityMagicContextPluginDir(): string {
+    return join(getAntigravityPluginsDir(), "magic-context");
+}
+
+// ============================================================================
 // Plugin / shared paths
 // ============================================================================
 

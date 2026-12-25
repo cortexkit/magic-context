@@ -1074,6 +1074,7 @@ export default function DreamerPanel(props: DreamerPanelProps = {}) {
             opencodeModels={modelCatalogs()?.opencode ?? []}
             piModels={modelCatalogs()?.pi ?? []}
             ompModels={modelCatalogs()?.omp ?? []}
+            antigravityModels={modelCatalogs()?.antigravity ?? []}
             onClose={() => setConfigProject(null)}
             onSaved={() => refetchDreamerProjects()}
           />

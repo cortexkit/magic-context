@@ -39,6 +39,7 @@ export function loadCachedModelCatalogs(storage: Pick<Storage, "getItem">): Mode
       opencode: Array.isArray(catalogs.opencode) ? catalogs.opencode : [],
       pi: Array.isArray(catalogs.pi) ? catalogs.pi : [],
       omp: Array.isArray(catalogs.omp) ? catalogs.omp : [],
+      ...(Array.isArray(catalogs.antigravity) ? { antigravity: catalogs.antigravity } : {}),
       ...(catalogs.opencodeVariants ? { opencodeVariants: catalogs.opencodeVariants } : {}),
     };
   } catch {
@@ -51,10 +52,17 @@ export function retainLoadedCatalogs(
   fresh: ModelCatalogs,
   storage: Pick<Storage, "setItem">,
 ): ModelCatalogs {
+  const freshAntigravity = fresh.antigravity ?? [];
+  const previousAntigravity = previous.antigravity ?? [];
   const merged: ModelCatalogs = {
     opencode: fresh.opencode.length ? fresh.opencode : previous.opencode,
     pi: fresh.pi.length ? fresh.pi : previous.pi,
     omp: fresh.omp.length ? fresh.omp : previous.omp,
+    ...(freshAntigravity.length
+      ? { antigravity: freshAntigravity }
+      : previousAntigravity.length
+        ? { antigravity: previousAntigravity }
+        : {}),
     ...(fresh.opencodeVariants || previous.opencodeVariants
       ? {
           opencodeVariants: fresh.opencode.length
@@ -64,7 +72,12 @@ export function retainLoadedCatalogs(
       : {}),
   };
   // Empty discovery is transient, not an authoritative removal of a provider's models.
-  if (merged.opencode.length || merged.pi.length || merged.omp.length) {
+  if (
+    merged.opencode.length ||
+    merged.pi.length ||
+    merged.omp.length ||
+    (merged.antigravity?.length ?? 0) > 0
+  ) {
     try {
       storage.setItem(MODEL_CATALOGS_CACHE_KEY, JSON.stringify(merged));
     } catch {

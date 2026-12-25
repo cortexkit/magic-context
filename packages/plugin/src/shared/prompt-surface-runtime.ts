@@ -115,7 +115,7 @@ function resolveUserConfigDirectory(options: CreatePromptSurfaceRuntimeOptions):
     const shared = locateConfigFile(sharedBase);
     if (shared.exists) return dirname(shared.path);
 
-    if (options.harness) {
+    if (options.harness && options.harness !== "antigravity") {
         const legacy = resolveLegacyConfigSourcesForHarness(
             options.directory ?? process.cwd(),
             options.harness === "omp"

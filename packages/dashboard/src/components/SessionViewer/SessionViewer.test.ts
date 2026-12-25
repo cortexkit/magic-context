@@ -11,6 +11,11 @@ describe("Sessions harness filter", () => {
     expect(parseStoredHarnessFilter("opencode")).toBe("opencode");
   });
 
+  test("offers and restores the Antigravity harness filter", () => {
+    expect(sessionHarnessOptions).toContainEqual({ value: "antigravity", label: "Antigravity" });
+    expect(parseStoredHarnessFilter("antigravity")).toBe("antigravity");
+  });
+
   test("falls back to all for an unknown or empty saved value", () => {
     expect(parseStoredHarnessFilter("")).toBe("all");
     expect(parseStoredHarnessFilter("future-harness")).toBe("all");

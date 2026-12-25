@@ -1,0 +1,49 @@
+{
+	"name": "@cortexkit/antigravity-magic-context",
+	"version": "0.49.169",
+	"type": "module",
+	"description": "Google Antigravity plugin for Magic Context — shared cross-session memory, semantic search, background historian, and dreamer consolidation",
+	"license": "MIT",
+	"author": "cortexkit",
+	"keywords": [
+		"antigravity",
+		"google-antigravity",
+		"agy",
+		"magic-context",
+		"cortexkit",
+		"memory",
+		"context",
+		"mcp"
+	],
+	"repository": {
+		"type": "git",
+		"url": "https://github.com/cortexkit/magic-context",
+		"directory": "packages/antigravity-plugin"
+	},
+	"scripts": {
+		"build": "bun ../../scripts/check-bun.mjs && bun scripts/build-plugin.ts",
+		"typecheck": "tsc --noEmit",
+		"test": "bun ../../scripts/check-bun.mjs && MC_SLOW_TESTS=0 bun test --timeout 30000",
+		"lint": "bun ../../scripts/check-bun.mjs && biome check src",
+		"lint:fix": "biome check --write src"
+	},
+	"dependencies": {
+		"@modelcontextprotocol/ext-apps": "^2.2.0",
+		"ai-tokenizer": "^1.0.6",
+		"comment-json": "^5.0.0",
+		"onnxruntime-web": "1.26.0-dev.20260416-b7804b056c",
+		"zod": "^4.6.6"
+	},
+	"optionalDependencies": {
+		"onnxruntime-node": "1.30.0",
+		"sharp": "^0.35.0"
+	},
+	"devDependencies": {
+		"@biomejs/biome": "^2.5.1",
+		"@huggingface/transformers": "^4.3.0",
+		"@types/better-sqlite3": "^7.6.13",
+		"@types/bun": "^1.3.10",
+		"@types/node": "^22.20.0",
+		"typescript": "^5.8.0"
+	}
+}

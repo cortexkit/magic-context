@@ -849,9 +849,17 @@ const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 /// Run a binary with args, bounded by [`PROBE_TIMEOUT`]. `kill_on_drop` reaps
 /// the child when the future is dropped on timeout so orphans do not accumulate.
 async fn run_bounded_binary(program: &str, args: &[&str]) -> Option<String> {
+    run_bounded_binary_with_timeout(program, args, PROBE_TIMEOUT).await
+}
+
+async fn run_bounded_binary_with_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> Option<String> {
     let mut command = tokio::process::Command::new(program);
     command.args(args).no_window().kill_on_drop(true);
-    run_bounded_command(command, PROBE_TIMEOUT)
+    run_bounded_command(command, timeout)
         .await
         .map(|stdout| String::from_utf8_lossy(&stdout).into_owned())
 }
@@ -1071,6 +1079,8 @@ pub struct ModelCatalogs {
     pub opencode: Vec<String>,
     pub pi: Vec<String>,
     pub omp: Vec<String>,
+    #[serde(default)]
+    pub antigravity: Vec<String>,
     #[serde(rename = "opencodeError", skip_serializing_if = "Option::is_none")]
     pub opencode_error: Option<String>,
     #[serde(
@@ -1401,7 +1411,7 @@ async fn probe_opencode_v2_catalog(
                 opencode_probe_command(bin, &["--version"], cwd),
                 OPENCODE_API_STDOUT_LIMIT,
                 deadline,
-                &mut *cancel.lock().await,
+                *cancel.lock().await,
             )
             .await
         },
@@ -1410,7 +1420,7 @@ async fn probe_opencode_v2_catalog(
                 opencode_v2_catalog_command(bin, cwd)?,
                 OPENCODE_API_STDOUT_LIMIT,
                 deadline,
-                &mut *cancel.lock().await,
+                *cancel.lock().await,
             )
             .await
         },
@@ -1693,7 +1703,7 @@ pub async fn get_model_catalogs(state: State<'_, AppState>) -> Result<ModelCatal
 }
 
 pub(crate) async fn load_model_catalogs(state: &AppState) -> ModelCatalogs {
-    let (opencode, pi, omp) = tokio::join!(
+    let (opencode, pi, omp, antigravity) = tokio::join!(
         discover_opencode_models_with(opencode_probe_dir(), |cwd| async move {
             state
                 .opencode_enrichment
@@ -1705,7 +1715,8 @@ pub(crate) async fn load_model_catalogs(state: &AppState) -> ModelCatalogs {
                 .await
         }),
         discover_pi_models(),
-        get_available_omp_models()
+        get_available_omp_models(),
+        discover_antigravity_models()
     );
     let (catalog, request, error) = match opencode {
         Ok((catalog, request)) => (catalog, request, None),
@@ -1715,6 +1726,7 @@ pub(crate) async fn load_model_catalogs(state: &AppState) -> ModelCatalogs {
         opencode: catalog.models,
         pi,
         omp,
+        antigravity,
         opencode_error: error,
         opencode_variants: catalog.variants,
         opencode_enrichment: request,
@@ -1954,6 +1966,107 @@ async fn discover_pi_models() -> Vec<String> {
         }
     }
 
+    Vec::new()
+}
+
+/// Parse `agy models` output into model IDs.
+///
+/// Antigravity prints tab-separated `<id>\t<display name>` lines after a
+/// status line (for example `Fetching available models...`). Bare IDs such as
+/// `gemini-4-carbon-low` and provider-prefixed IDs such as
+/// `companion/ocgo-deepseek-v4.1-flash-low` are both valid. Deduplicates while
+/// preserving the binary's order.
+pub fn parse_antigravity_models_output(text: &str) -> Vec<String> {
+    let mut models = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for raw_line in strip_ansi_pi_output(text).lines() {
+        let mut line = raw_line.trim().to_string();
+        if line.starts_with('•') || line.starts_with('*') || line.starts_with('-') {
+            line = line
+                .trim_start_matches(['•', '*', '-'])
+                .trim_start()
+                .to_string();
+        }
+        if line.is_empty() {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with("fetching ")
+            || lower.starts_with("loading")
+            || lower.starts_with("available ")
+            || lower.starts_with("error")
+            || lower.starts_with("warning")
+            || lower.starts_with("usage:")
+        {
+            continue;
+        }
+        let Some(token) = line.split_whitespace().next() else {
+            continue;
+        };
+        let token = token.trim_matches(',').trim();
+        if token.is_empty() || token.ends_with("...") {
+            continue;
+        }
+        let valid = token
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_alphanumeric())
+            && token.chars().all(|ch| {
+                ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-' | ':' | '/' | '@')
+            });
+        if !valid {
+            continue;
+        }
+        if seen.insert(token.to_string()) {
+            models.push(token.to_string());
+        }
+    }
+    models
+}
+
+const ANTIGRAVITY_MODELS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
+async fn discover_antigravity_models() -> Vec<String> {
+    let mut candidates = Vec::new();
+    if let Ok(configured) = std::env::var("AGY_BIN") {
+        let configured = configured.trim().to_string();
+        if !configured.is_empty() {
+            candidates.push(configured);
+        }
+    }
+    if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+        let home = home.trim();
+        if !home.is_empty() {
+            let bin_name = if cfg!(target_os = "windows") {
+                "agy.exe"
+            } else {
+                "agy"
+            };
+            candidates.push(format!("{home}/.local/bin/{bin_name}"));
+        }
+    }
+    if cfg!(target_os = "windows") {
+        candidates.push("C:\\Program Files\\Antigravity\\agy.exe".to_string());
+    } else {
+        candidates.push("/opt/homebrew/bin/agy".to_string());
+        candidates.push("/usr/local/bin/agy".to_string());
+    }
+    candidates.push("agy".to_string());
+
+    let mut seen = std::collections::HashSet::new();
+    for bin in candidates {
+        if !seen.insert(bin.clone()) {
+            continue;
+        }
+        if let Some(text) =
+            run_bounded_binary_with_timeout(&bin, &["models"], ANTIGRAVITY_MODELS_TIMEOUT).await
+        {
+            let models = parse_antigravity_models_output(&text);
+            if !models.is_empty() {
+                return models;
+            }
+        }
+    }
     Vec::new()
 }
 
@@ -2732,6 +2845,10 @@ mod tests {
                 "shared/model".to_string(),
             ],
             omp: vec!["opencode-zen/gpt-5".to_string(), "shared/model".to_string()],
+            antigravity: vec![
+                "gemini-4-carbon-low".to_string(),
+                "shared/model".to_string(),
+            ],
             opencode_error: None,
             opencode_variants: Default::default(),
             opencode_enrichment: None,
@@ -2744,12 +2861,14 @@ mod tests {
                 "opencode": ["openai/gpt-5", "shared/model"],
                 "pi": ["anthropic/claude-sonnet", "shared/model"],
                 "omp": ["opencode-zen/gpt-5", "shared/model"],
+                "antigravity": ["gemini-4-carbon-low", "shared/model"],
             })
         );
         let unavailable = ModelCatalogs {
             opencode: vec![],
             pi: vec![],
             omp: vec![],
+            antigravity: vec![],
             opencode_error: Some("Couldn't load models from OpenCode (timed out after 45s)".into()),
             opencode_variants: Default::default(),
             opencode_enrichment: None,
@@ -2758,6 +2877,25 @@ mod tests {
         assert_eq!(
             value["opencodeError"].as_str(),
             unavailable.opencode_error.as_deref()
+        );
+    }
+
+    #[test]
+    fn parses_antigravity_models_output_preserving_order_and_deduplicating() {
+        let raw = "\x1b[33mFetching available models...\x1b[0m\n\
+                   gemini-4-carbon-low\tGemini Carbon (Low)\n\
+                   companion/ocgo-deepseek-v4.1-flash-low\tDeepSeek (Low)\n\
+                   gemini-4-carbon-low\tGemini Carbon (Low) duplicate\n\
+                   \n\
+                   claude-opus-5-5-high Claude Opus 5.5 (High)\n\
+                   Loading models...\n";
+        assert_eq!(
+            super::parse_antigravity_models_output(raw),
+            vec![
+                "gemini-4-carbon-low".to_string(),
+                "companion/ocgo-deepseek-v4.1-flash-low".to_string(),
+                "claude-opus-5-5-high".to_string(),
+            ]
         );
     }
 

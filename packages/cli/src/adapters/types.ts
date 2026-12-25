@@ -12,7 +12,12 @@
  * structures; async work lives in the command layer.
  */
 
-export const HARNESS_NAMES = { opencode: "OpenCode", pi: "Pi", omp: "Oh My Pi" } as const;
+export const HARNESS_NAMES = {
+    opencode: "OpenCode",
+    pi: "Pi",
+    omp: "Oh My Pi",
+    antigravity: "Antigravity",
+} as const;
 export type HarnessKind = keyof typeof HARNESS_NAMES;
 
 export function isHarnessKind(value: string): value is HarnessKind {

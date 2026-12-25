@@ -6,10 +6,18 @@ import {
   modelEntryWithQualifier,
   modelId,
   modelQualifier,
+  qualifierKeyForHarness,
+  qualifierLabelForHarness,
   record,
 } from "./harness-model-data";
 
-export type { Harness, ModelEntry, OpenCodeModelEntry, PiModelEntry } from "./harness-model-data";
+export type {
+  AntigravityModelEntry,
+  Harness,
+  ModelEntry,
+  OpenCodeModelEntry,
+  PiModelEntry,
+} from "./harness-model-data";
 export {
   fallbackEntries,
   modelCatalogForHarness,
@@ -33,7 +41,7 @@ function QualifierControl(props: {
   model?: string;
   variants?: Record<string, string[]>;
 }) {
-  const qualifier = () => (props.harness === "opencode" ? "variant" : "thinking_level");
+  const qualifier = () => qualifierKeyForHarness(props.harness);
 
   return (
     <div class="config-field">
@@ -67,8 +75,8 @@ interface HarnessModelFieldsProps {
 
 export default function HarnessModelFields(props: HarnessModelFieldsProps) {
   const block = () => record(props.value);
-  const qualifierKey = () => (props.harness === "opencode" ? "variant" : "thinking_level");
-  const label = () => (props.harness === "opencode" ? "Variant" : "Thinking level");
+  const qualifierKey = () => qualifierKeyForHarness(props.harness);
+  const label = () => qualifierLabelForHarness(props.harness);
   const updateBlock = (patch: Record<string, unknown>) => {
     const next = { ...block(), ...patch };
     for (const key of Object.keys(next)) {

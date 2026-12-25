@@ -318,6 +318,94 @@
                 },
                 "additionalProperties": false,
                 "description": "Strict profile-only OMP model-selection block."
+              },
+              "antigravity": {
+                "type": "object",
+                "properties": {
+                  "model": {
+                    "description": "Primary Antigravity model entry.",
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "model": {
+                            "type": "string",
+                            "description": "Antigravity model ID (for example, gemini-4-carbon-low or companion/ocgo-deepseek-v4.1-flash-low)."
+                          },
+                          "effort": {
+                            "description": "Antigravity reasoning effort level for this entry.",
+                            "type": "string",
+                            "enum": [
+                              "none",
+                              "low",
+                              "medium",
+                              "high",
+                              "xhigh",
+                              "max"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "model"
+                        ],
+                        "additionalProperties": false
+                      }
+                    ]
+                  },
+                  "fallback_models": {
+                    "description": "Ordered fallback Antigravity model entries.",
+                    "type": "array",
+                    "items": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "model": {
+                              "type": "string",
+                              "description": "Antigravity model ID (for example, gemini-4-carbon-low or companion/ocgo-deepseek-v4.1-flash-low)."
+                            },
+                            "effort": {
+                              "description": "Antigravity reasoning effort level for this entry.",
+                              "type": "string",
+                              "enum": [
+                                "none",
+                                "low",
+                                "medium",
+                                "high",
+                                "xhigh",
+                                "max"
+                              ]
+                            }
+                          },
+                          "required": [
+                            "model"
+                          ],
+                          "additionalProperties": false
+                        }
+                      ]
+                    }
+                  },
+                  "effort": {
+                    "description": "Antigravity reasoning effort for the primary model entry.",
+                    "type": "string",
+                    "enum": [
+                      "none",
+                      "low",
+                      "medium",
+                      "high",
+                      "xhigh",
+                      "max"
+                    ]
+                  }
+                },
+                "additionalProperties": false,
+                "description": "Strict profile-only Antigravity model-selection block."
               }
             },
             "additionalProperties": false
@@ -576,6 +664,94 @@
                 },
                 "additionalProperties": false,
                 "description": "Strict profile-only OMP model-selection block."
+              },
+              "antigravity": {
+                "type": "object",
+                "properties": {
+                  "model": {
+                    "description": "Primary Antigravity model entry.",
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "model": {
+                            "type": "string",
+                            "description": "Antigravity model ID (for example, gemini-4-carbon-low or companion/ocgo-deepseek-v4.1-flash-low)."
+                          },
+                          "effort": {
+                            "description": "Antigravity reasoning effort level for this entry.",
+                            "type": "string",
+                            "enum": [
+                              "none",
+                              "low",
+                              "medium",
+                              "high",
+                              "xhigh",
+                              "max"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "model"
+                        ],
+                        "additionalProperties": false
+                      }
+                    ]
+                  },
+                  "fallback_models": {
+                    "description": "Ordered fallback Antigravity model entries.",
+                    "type": "array",
+                    "items": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "model": {
+                              "type": "string",
+                              "description": "Antigravity model ID (for example, gemini-4-carbon-low or companion/ocgo-deepseek-v4.1-flash-low)."
+                            },
+                            "effort": {
+                              "description": "Antigravity reasoning effort level for this entry.",
+                              "type": "string",
+                              "enum": [
+                                "none",
+                                "low",
+                                "medium",
+                                "high",
+                                "xhigh",
+                                "max"
+                              ]
+                            }
+                          },
+                          "required": [
+                            "model"
+                          ],
+                          "additionalProperties": false
+                        }
+                      ]
+                    }
+                  },
+                  "effort": {
+                    "description": "Antigravity reasoning effort for the primary model entry.",
+                    "type": "string",
+                    "enum": [
+                      "none",
+                      "low",
+                      "medium",
+                      "high",
+                      "xhigh",
+                      "max"
+                    ]
+                  }
+                },
+                "additionalProperties": false,
+                "description": "Strict profile-only Antigravity model-selection block."
               }
             },
             "additionalProperties": false
@@ -584,6 +760,51 @@
         "additionalProperties": false,
         "description": "User-owned model-selection overlay. Only historian/dreamer harness model blocks are allowed."
       }
+    },
+    "default_model": {
+      "description": "USER-LEVEL ONLY global default model/provider for Historian and Dreamer across every harness when a harness-specific block omits its own model.",
+      "type": "object",
+      "properties": {
+        "model": {
+          "description": "Default model for Historian and Dreamer across all harnesses whenever a harness block does not set its own explicit model.",
+          "type": "string",
+          "minLength": 1
+        },
+        "provider": {
+          "description": "Optional provider filter/default used by the dashboard UI when selecting a shared model across harnesses.",
+          "type": "string",
+          "minLength": 1
+        },
+        "api_key_env": {
+          "description": "Optional environment variable name holding the provider API key (never paste a raw secret value).",
+          "type": "string",
+          "pattern": "^[A-Z_][A-Z0-9_]*$"
+        },
+        "fallback_models": {
+          "description": "Ordered fallback model IDs used when the primary default_model fails.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "apply_to": {
+          "default": [
+            "historian",
+            "dreamer"
+          ],
+          "description": "Which background agents inherit default_model (default: historian and dreamer).",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "historian",
+              "dreamer"
+            ]
+          }
+        }
+      },
+      "additionalProperties": false
     },
     "historian": {
       "description": "Historian metadata plus independent strict OpenCode, Pi, and OMP execution blocks. Retained metadata stays at historian; model, fallback_models, variant, and thinking_level belong only in historian.opencode, historian.pi, or historian.omp.",
@@ -989,6 +1210,94 @@
           },
           "additionalProperties": false,
           "description": "Strict OMP model-resolution block. It accepts no OpenCode vocabulary."
+        },
+        "antigravity": {
+          "type": "object",
+          "properties": {
+            "model": {
+              "description": "Primary historian Antigravity model entry (bare model ID or provider/model ID from `agy models`).",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "model": {
+                      "type": "string",
+                      "description": "Antigravity model ID (for example, gemini-4-carbon-low or companion/ocgo-deepseek-v4.1-flash-low)."
+                    },
+                    "effort": {
+                      "description": "Antigravity reasoning effort level for this entry.",
+                      "type": "string",
+                      "enum": [
+                        "none",
+                        "low",
+                        "medium",
+                        "high",
+                        "xhigh",
+                        "max"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "model"
+                  ],
+                  "additionalProperties": false
+                }
+              ]
+            },
+            "fallback_models": {
+              "description": "Ordered historian fallback Antigravity entries.",
+              "type": "array",
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "model": {
+                        "type": "string",
+                        "description": "Antigravity model ID (for example, gemini-4-carbon-low or companion/ocgo-deepseek-v4.1-flash-low)."
+                      },
+                      "effort": {
+                        "description": "Antigravity reasoning effort level for this entry.",
+                        "type": "string",
+                        "enum": [
+                          "none",
+                          "low",
+                          "medium",
+                          "high",
+                          "xhigh",
+                          "max"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "model"
+                    ],
+                    "additionalProperties": false
+                  }
+                ]
+              }
+            },
+            "effort": {
+              "description": "Antigravity reasoning effort for the primary entry when it declares none.",
+              "type": "string",
+              "enum": [
+                "none",
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "description": "Strict Antigravity model-resolution block."
         },
         "runner": {
           "description": "Which side runs the historian completion in Rust transform mode: \"host\" queues it for this process to run on the configured historian model, \"broca\" routes it to the Broca module. When unset the harness decides: OpenCode 1 and OpenCode 2 use \"host\", Claude Code (through the Thalamus gateway, which has no host to run a completion) uses \"broca\". User-level config only — it decides whose provider account pays for the call.",
@@ -1635,6 +1944,193 @@
           },
           "additionalProperties": false,
           "description": "Strict OMP dreamer model-resolution block. It accepts no OpenCode vocabulary."
+        },
+        "antigravity": {
+          "type": "object",
+          "properties": {
+            "model": {
+              "description": "Primary Antigravity model entry.",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "model": {
+                      "type": "string",
+                      "description": "Antigravity model ID (for example, gemini-4-carbon-low or companion/ocgo-deepseek-v4.1-flash-low)."
+                    },
+                    "effort": {
+                      "description": "Antigravity reasoning effort level for this entry.",
+                      "type": "string",
+                      "enum": [
+                        "none",
+                        "low",
+                        "medium",
+                        "high",
+                        "xhigh",
+                        "max"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "model"
+                  ],
+                  "additionalProperties": false
+                }
+              ]
+            },
+            "fallback_models": {
+              "description": "Ordered fallback Antigravity entries.",
+              "type": "array",
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "model": {
+                        "type": "string",
+                        "description": "Antigravity model ID (for example, gemini-4-carbon-low or companion/ocgo-deepseek-v4.1-flash-low)."
+                      },
+                      "effort": {
+                        "description": "Antigravity reasoning effort level for this entry.",
+                        "type": "string",
+                        "enum": [
+                          "none",
+                          "low",
+                          "medium",
+                          "high",
+                          "xhigh",
+                          "max"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "model"
+                    ],
+                    "additionalProperties": false
+                  }
+                ]
+              }
+            },
+            "effort": {
+              "description": "Antigravity reasoning effort for the primary entry when it declares none.",
+              "type": "string",
+              "enum": [
+                "none",
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max"
+              ]
+            },
+            "tasks": {
+              "description": "Antigravity task execution overrides. Each named task accepts only model, fallback_models, effort, and timeout_minutes.",
+              "type": "object",
+              "propertyNames": {
+                "type": "string"
+              },
+              "additionalProperties": {
+                "type": "object",
+                "properties": {
+                  "model": {
+                    "description": "Antigravity model entry for this task.",
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "model": {
+                            "type": "string",
+                            "description": "Antigravity model ID (for example, gemini-4-carbon-low or companion/ocgo-deepseek-v4.1-flash-low)."
+                          },
+                          "effort": {
+                            "description": "Antigravity reasoning effort level for this entry.",
+                            "type": "string",
+                            "enum": [
+                              "none",
+                              "low",
+                              "medium",
+                              "high",
+                              "xhigh",
+                              "max"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "model"
+                        ],
+                        "additionalProperties": false
+                      }
+                    ]
+                  },
+                  "fallback_models": {
+                    "description": "Ordered Antigravity fallback entries for this task.",
+                    "type": "array",
+                    "items": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "model": {
+                              "type": "string",
+                              "description": "Antigravity model ID (for example, gemini-4-carbon-low or companion/ocgo-deepseek-v4.1-flash-low)."
+                            },
+                            "effort": {
+                              "description": "Antigravity reasoning effort level for this entry.",
+                              "type": "string",
+                              "enum": [
+                                "none",
+                                "low",
+                                "medium",
+                                "high",
+                                "xhigh",
+                                "max"
+                              ]
+                            }
+                          },
+                          "required": [
+                            "model"
+                          ],
+                          "additionalProperties": false
+                        }
+                      ]
+                    }
+                  },
+                  "effort": {
+                    "description": "Antigravity reasoning effort for this task's primary entry when it declares none.",
+                    "type": "string",
+                    "enum": [
+                      "none",
+                      "low",
+                      "medium",
+                      "high",
+                      "xhigh",
+                      "max"
+                    ]
+                  },
+                  "timeout_minutes": {
+                    "description": "Minutes allowed for this task before it is aborted.",
+                    "type": "number",
+                    "minimum": 5
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          },
+          "additionalProperties": false,
+          "description": "Strict Antigravity dreamer model-resolution block."
         },
         "tasks": {
           "default": {
