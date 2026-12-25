@@ -28,6 +28,7 @@ import {
     shouldBypassFailClosedBlock,
 } from "../../features/magic-context/fail-closed-block";
 import {
+    primeOpenCodeProjectIdentity,
     resolveProjectIdentityForSession,
     setHomeProjectPermission,
 } from "../../features/magic-context/memory/project-identity";
@@ -1427,6 +1428,11 @@ export async function registerContext(context: V2Context) {
         }
     };
     try {
+        await primeOpenCodeProjectIdentity(
+            context.location.directory,
+            config.allow_home_project,
+            shutdown.signal,
+        );
         await setupContext(
             context,
             config,

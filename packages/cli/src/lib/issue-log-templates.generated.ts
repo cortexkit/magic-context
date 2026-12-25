@@ -3561,7 +3561,6 @@ const TEMPLATE_DATA = [
 "type",
 "utf8",
 "dir:\x01",
-"git:\x01",
 "gh"
 ];
 export const ISSUE_LOG_TEMPLATES: readonly SourceLogTemplate[] = /* @__PURE__ */ TEMPLATE_DATA.map((encoded) => {
@@ -4052,7 +4051,6 @@ const SOURCE_FILE_DATA = [
 "1a:.ts",
 "11:routing.ts",
 "r:free-tier-notice-host.ts",
-"r:hooks/create-session-hooks.ts",
 "r:messages-transform.ts",
 "r:native-compaction-guard.ts",
 "r:provider-refusal-v1.ts",
@@ -4182,7 +4180,6 @@ const SOURCE_FILE_DATA = [
 "x:e.ts",
 "u:ynthetic-admission.ts",
 "t:tools.ts",
-"u:ransform-features.ts",
 "t:update-check.ts",
 "u:sage-persist.ts",
 "z:reading.ts",

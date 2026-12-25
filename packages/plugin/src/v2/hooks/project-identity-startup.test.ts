@@ -15,7 +15,9 @@ import { registerContext } from "./context";
 
 const oldIdentity = "git:1111111";
 const newIdentity = "git:2222222";
-const unixTest = test.skipIf(process.platform === "win32");
+function unixTest(name: string, run: () => Promise<void>) {
+    test.skipIf(process.platform === "win32")(name, run, 15_000);
+}
 
 async function fixture() {
     const host = await oc2ContextFixture(167, { registerContextHook: false });
@@ -127,7 +129,7 @@ unixTest("two slow Git startups do not block the main thread", async () => {
     } finally {
         await f.close();
     }
-}, 15_000);
+});
 
 unixTest("a Git timeout keeps the stored session identity", async () => {
     const f = await fixture();
@@ -154,7 +156,7 @@ unixTest("a Git timeout keeps the stored session identity", async () => {
     } finally {
         await f.close();
     }
-}, 10_000);
+});
 
 unixTest("startup identity matches sync Git and fallbacks", async () => {
     const f = await fixture();
@@ -187,7 +189,8 @@ unixTest("startup identity matches sync Git and fallbacks", async () => {
         f.git(repo, "update-ref", "HEAD", merged);
         f.git(repo, "worktree", "add", "-q", "--detach", worktree);
         const dirs = [repo, subfolder, worktree, unborn, plain];
-        const identities = () => dirs.map((directory) => resolveProjectIdentityForSession(directory));
+        const identities = () =>
+            dirs.map((directory) => resolveProjectIdentityForSession(directory));
         const before = identities();
         expect(before.slice(0, 3)).toEqual(Array(3).fill(`git:${[first, other].sort()[0]}`));
         expect(before[3]).toStartWith("dir:");
@@ -195,10 +198,17 @@ unixTest("startup identity matches sync Git and fallbacks", async () => {
         __resetProjectIdentityForTests();
         for (const directory of dirs) await f.start(directory);
         expect(identities()).toEqual(before);
+
+        const missingGit = f.repo(1, "0");
+        process.env.PATH = missingGit;
+        expect(resolveProjectIdentityForSession(missingGit)).toBeUndefined();
+        __resetProjectIdentityForTests();
+        await f.start(missingGit);
+        expect(resolveProjectIdentityForSession(missingGit)).toBeUndefined();
     } finally {
         await f.close();
     }
-}, 10_000);
+});
 
 test.skipIf(process.platform === "win32" || process.env.UP_IDENTITY_BENCH !== "1")(
     "bench: twenty locations with 300 ms Git",

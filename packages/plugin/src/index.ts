@@ -24,6 +24,7 @@ import {
     getLastHookInitFailure,
 } from "./features/magic-context/fail-closed-block";
 import {
+    primeOpenCodeProjectIdentity,
     resolveProjectIdentityForSession,
     setHomeProjectPermission,
 } from "./features/magic-context/memory/project-identity";
@@ -342,6 +343,13 @@ const server: Plugin = async (ctx) => {
         }
     }
     conflictMs = performance.now() - conflictStartedAt;
+    if (pluginConfig.enabled) {
+        await primeOpenCodeProjectIdentity(
+            ctx.directory,
+            pluginConfig.allow_home_project,
+            autoUpdateAbort.signal,
+        );
+    }
 
     const liveSessionState = createLiveSessionState();
     const rustModeModuleTransport =

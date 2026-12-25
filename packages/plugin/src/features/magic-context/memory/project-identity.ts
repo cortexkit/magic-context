@@ -12,11 +12,12 @@
  * worktrees and clones of the same repository.
  */
 
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import { log } from "../../../shared/logger";
 import {
     projectDirectoryKey,
@@ -25,11 +26,7 @@ import {
 } from "./project-identity-cache";
 import { isUnbornHeadOnDisk } from "./unborn-head";
 
-// execFileSync is intentional here (audit #19): this runs once per unique directory per process
-// lifetime when git is healthy, and successful git identities are cached in identityCache. The
-// ~10-50ms block on first call is acceptable vs threading async through all callers of
-// resolveProjectIdentity. Transient git failures are cooled down below so a slow/broken git probe
-// cannot stall every transform pass.
+const execFileAsync = promisify(execFile);
 const GIT_TIMEOUT_MS = 5_000;
 const TRANSIENT_FAILURE_COOLDOWN_MS = 5 * 60 * 1000;
 const identityCache = new Map<string, string>();
@@ -48,6 +45,8 @@ const directoryFallbackCache = new Map<string, string>();
 // After the cooldown expires, the next call re-probes so the cache refreshes
 // when the user fixes git or the slow disk recovers.
 const transientFailureCooldown = new Map<string, number>();
+const asyncIdentityDirectories = new Set<string>();
+const activeIdentityRefreshes = new Set<string>();
 const dubiousOwnershipFallbackDirectories = new Set<string>();
 const dubiousOwnershipLoggedDirectories = new Set<string>();
 const dubiousOwnershipWarnedDirectories = new Set<string>();
@@ -239,28 +238,75 @@ function isGitTimeoutError(error: unknown): boolean {
     );
 }
 
-function hasUnbornHead(directory: string): boolean {
-    const options = {
-        cwd: directory,
-        encoding: "utf8" as const,
-        env: { ...process.env, LC_ALL: "C", LANG: "C" },
-        stdio: ["ignore", "pipe", "pipe"] as ["ignore", "pipe", "pipe"],
-        timeout: gitTimeoutMs,
-        windowsHide: true,
-    };
+type IdentityProbe<T> = Generator<{ directory: string; args: string[] }, T, string>;
+
+function* gitIdentityRead(directory: string, ...args: string[]): IdentityProbe<string> {
+    return yield { directory, args };
+}
+
+function runIdentityProbe<T>(probe: IdentityProbe<T>): T {
+    let step = probe.next();
+    while (!step.done) {
+        const { args, directory } = step.value;
+        let output: string;
+        try {
+            output = execFileSyncForIdentity("git", args, {
+                cwd: directory,
+                encoding: "utf8",
+                env: { ...process.env, LC_ALL: "C", LANG: "C" },
+                stdio: ["ignore", "pipe", "pipe"],
+                timeout: gitTimeoutMs,
+                windowsHide: true,
+            });
+        } catch (error) {
+            step = probe.throw(error);
+            continue;
+        }
+        step = probe.next(output);
+    }
+    return step.value;
+}
+
+async function runIdentityProbeAsync<T>(probe: IdentityProbe<T>, signal?: AbortSignal): Promise<T> {
+    signal?.throwIfAborted();
+    let step = probe.next();
+    while (!step.done) {
+        const { args, directory } = step.value;
+        let output: string;
+        try {
+            ({ stdout: output } = await execFileAsync("git", args, {
+                cwd: directory,
+                encoding: "utf8",
+                env: { ...process.env, LC_ALL: "C", LANG: "C" },
+                timeout: gitTimeoutMs,
+                windowsHide: true,
+                signal,
+            }));
+        } catch (error) {
+            signal?.throwIfAborted();
+            step = probe.throw(error);
+            continue;
+        }
+        signal?.throwIfAborted();
+        step = probe.next(output);
+    }
+    return step.value;
+}
+
+function* hasUnbornHead(directory: string): IdentityProbe<boolean> {
     try {
-        execFileSyncForIdentity("git", ["rev-parse", "--git-dir"], options);
+        yield* gitIdentityRead(directory, "rev-parse", "--git-dir");
         // --quiet distinguishes a missing HEAD (exit 1, no stderr) from access/runtime failures.
         try {
-            execFileSyncForIdentity("git", ["rev-parse", "--verify", "--quiet", "HEAD"], options);
+            yield* gitIdentityRead(directory, "rev-parse", "--verify", "--quiet", "HEAD");
             return false;
         } catch (error) {
             return (
                 !isGitTimeoutError(error) &&
                 typeof error === "object" &&
                 error !== null &&
-                "status" in error &&
-                error.status === 1 &&
+                (("status" in error && error.status === 1) ||
+                    ("code" in error && error.code === 1)) &&
                 getErrorStderr(error) === ""
             );
         }
@@ -345,6 +391,14 @@ export function resolveProjectIdentityStrict(
     allowHomeProject = homeProjectPermission,
     options: { cache?: boolean } = {},
 ): string {
+    return runIdentityProbe(probeStrictIdentity(directory, allowHomeProject, options));
+}
+
+function* probeStrictIdentity(
+    directory: string,
+    allowHomeProject: boolean,
+    options: { cache?: boolean } = {},
+): IdentityProbe<string> {
     assertProjectAllowed(directory, allowHomeProject);
     const canonical = path.resolve(directory);
     const cached = options.cache === false ? undefined : identityCache.get(canonical);
@@ -376,17 +430,10 @@ export function resolveProjectIdentityStrict(
 
     let output: string;
     try {
-        output = execFileSyncForIdentity("git", ["rev-list", "--max-parents=0", "HEAD"], {
-            cwd: canonical,
-            encoding: "utf8",
-            env: { ...process.env, LC_ALL: "C", LANG: "C" },
-            stdio: ["ignore", "pipe", "pipe"],
-            timeout: gitTimeoutMs,
-            windowsHide: true,
-        }) as string;
+        output = yield* gitIdentityRead(canonical, "rev-list", "--max-parents=0", "HEAD");
     } catch (error) {
         const classified = classifyGitError(error, directory);
-        if (classified.errorClass === "not_git_repo" && hasUnbornHead(canonical)) {
+        if (classified.errorClass === "not_git_repo" && (yield* hasUnbornHead(canonical))) {
             throw new ProjectIdentityError(
                 "no_commits",
                 directory,
@@ -560,6 +607,14 @@ export function resolveProjectIdentity(
     directory: string,
     allowHomeProject = homeProjectPermission,
 ): string {
+    return runIdentityProbe(probeProjectIdentity(directory, allowHomeProject, true));
+}
+
+function* probeProjectIdentity(
+    directory: string,
+    allowHomeProject: boolean,
+    allowRefresh: boolean,
+): IdentityProbe<string> {
     assertProjectAllowed(directory, allowHomeProject);
     const canonical = path.resolve(directory);
     const cachedFallback = directoryFallbackCache.get(canonical);
@@ -572,6 +627,21 @@ export function resolveProjectIdentity(
             return cachedFallback;
         }
         directoryFallbackCache.delete(canonical);
+    }
+
+    if (allowRefresh && asyncIdentityDirectories.has(canonical)) {
+        const cooldown = transientFailureCooldown.get(canonical);
+        const refreshing = activeIdentityRefreshes.has(canonical);
+        if (
+            (refreshing || (cooldown !== undefined && nowMs() >= cooldown)) &&
+            hasGitDir(canonical)
+        ) {
+            const known = nearestLastKnownGitIdentity(canonical)?.identity;
+            if (known !== undefined) {
+                if (!refreshing) refreshIdentity(directory, canonical, allowHomeProject);
+                return known;
+            }
+        }
     }
 
     if (getActiveCooldown(canonical) !== undefined) {
@@ -590,7 +660,7 @@ export function resolveProjectIdentity(
     }
 
     try {
-        return resolveProjectIdentityStrict(directory, allowHomeProject);
+        return yield* probeStrictIdentity(directory, allowHomeProject);
     } catch (error) {
         if (error instanceof ProjectIdentityError && shouldUseDirectoryFallback(error)) {
             // Do not cache unborn fallbacks: the first commit must switch the identity to git:.
@@ -614,12 +684,27 @@ export function resolveProjectIdentity(
     }
 }
 
+function refreshIdentity(directory: string, canonical: string, allowHomeProject: boolean): void {
+    activeIdentityRefreshes.add(canonical);
+    void runIdentityProbeAsync(probeProjectIdentity(directory, allowHomeProject, false))
+        .catch(() => undefined)
+        .finally(() => activeIdentityRefreshes.delete(canonical));
+}
+
 export function resolveProjectIdentityOrFallback(
     directory: string,
     allowHomeProject = homeProjectPermission,
 ): string {
+    return runIdentityProbe(probeIdentityOrFallback(directory, allowHomeProject, true));
+}
+
+function* probeIdentityOrFallback(
+    directory: string,
+    allowHomeProject: boolean,
+    allowRefresh: boolean,
+): IdentityProbe<string> {
     try {
-        return resolveProjectIdentity(directory, allowHomeProject);
+        return yield* probeProjectIdentity(directory, allowHomeProject, allowRefresh);
     } catch (error) {
         const canonical = path.resolve(directory);
         if (
@@ -736,6 +821,23 @@ export function resolveProjectIdentityForSession(
     directory: string,
     allowHomeProject = homeProjectPermission,
 ): string | undefined {
+    return runIdentityProbe(probeSessionIdentity(directory, allowHomeProject, false));
+}
+
+/** Fill the session cache before OpenCode registers the synchronous consumers. */
+export async function primeOpenCodeProjectIdentity(
+    directory: string,
+    allowHomeProject: boolean,
+    signal?: AbortSignal,
+): Promise<void> {
+    await runIdentityProbeAsync(probeSessionIdentity(directory, allowHomeProject, true), signal);
+}
+
+function* probeSessionIdentity(
+    directory: string,
+    allowHomeProject: boolean,
+    startup: boolean,
+): IdentityProbe<string | undefined> {
     const resolvedDirectory = path.resolve(directory);
     const cacheKey = `${allowHomeProject ? "1" : "0"}\0${resolvedDirectory}`;
     const cached = sessionIdentityCache.get(cacheKey);
@@ -764,11 +866,9 @@ export function resolveProjectIdentityForSession(
     if (!allowHomeProject && (isUserHomeDirectory(directory) || inheritsHomeRepository)) {
         identity = undefined;
     } else {
+        const target = isUserHomeDirectory(directory) ? canonicalUserHomeDirectory() : directory;
         try {
-            identity = resolveProjectIdentityOrFallback(
-                isUserHomeDirectory(directory) ? canonicalUserHomeDirectory() : directory,
-                allowHomeProject,
-            );
+            identity = yield* probeIdentityOrFallback(target, allowHomeProject, !startup);
         } catch (error) {
             if (!(error instanceof ProjectIdentityError)) throw error;
             const reason =
@@ -783,7 +883,10 @@ export function resolveProjectIdentityForSession(
             }
             identity = undefined;
         }
+        if (startup) asyncIdentityDirectories.add(path.resolve(target));
     }
+    const pinned = sessionIdentityCache.get(cacheKey)?.identity;
+    if (pinned?.startsWith("git:")) return pinned;
     if (identity !== undefined) pausedIdentityReasons.delete(resolvedDirectory);
 
     // Successful git identities are immutable. Directory/home fallbacks are
@@ -923,6 +1026,8 @@ export function __resetProjectIdentityForTests(): void {
     lastKnownGitIdentityCache.clear();
     directoryFallbackCache.clear();
     transientFailureCooldown.clear();
+    asyncIdentityDirectories.clear();
+    activeIdentityRefreshes.clear();
     dubiousOwnershipFallbackDirectories.clear();
     dubiousOwnershipLoggedDirectories.clear();
     dubiousOwnershipWarnedDirectories.clear();
