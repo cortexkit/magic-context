@@ -557,3 +557,92 @@ describe("tagTranscript tool aggregation", () => {
         expect(Math.max(...updatesForTag.map((u) => u.byteSize))).toBeGreaterThan(512);
     });
 });
+
+describe("tagTranscript with stored tags only", () => {
+    const build = (withNewRows: boolean) => {
+        const rows: [id: string, role: string, parts: TestPart[]][] = [
+            [
+                "answer",
+                "assistant",
+                [
+                    new TestPart("text", undefined, "first"),
+                    new TestPart("text", undefined, "second"),
+                    new TestPart("tool_use", "call-1", '{"file":"a"}'),
+                    new TestPart("tool_use", undefined, '{"file":"b"}'),
+                ],
+            ],
+            ["result", "user", [new TestPart("tool_result", "call-1", "body")]],
+        ];
+        if (withNewRows) {
+            rows[0][2].push(new TestPart("text", undefined, "third"));
+            rows.push(
+                [
+                    "new-answer",
+                    "assistant",
+                    [
+                        new TestPart("text", undefined, "new text"),
+                        new TestPart("tool_use", "call-2", '{"file":"c"}'),
+                        new TestPart("tool_use", undefined, '{"file":"d"}'),
+                    ],
+                ],
+                [
+                    "new-result",
+                    "user",
+                    [
+                        new TestPart("tool_result", "call-2", "new body"),
+                        new TestPart("tool_result", "call-2", "more of it"),
+                    ],
+                ],
+            );
+        }
+        const transcript: Transcript = {
+            harness: "pi",
+            messages: rows.map(([id, role, parts]) => ({ info: { id, role }, parts })),
+            commit() {},
+        };
+        const texts = () => rows.flatMap(([, , parts]) => parts.map((part) => part.getText()));
+        return { transcript, texts };
+    };
+
+    it("sends stored numbers, from memory or the database, and gives out none", () => {
+        const db = new Database(":memory:");
+        initializeDatabase(db);
+        runMigrations(db);
+        const sessionId = "stored-only";
+        const tagger = createTagger();
+        const own = build(false);
+        const ownTargets = tagTranscript(sessionId, own.transcript, tagger, db).targets;
+        const stored = () =>
+            ["tags", "source_contents", "session_meta"].map((table) =>
+                db.prepare(`SELECT * FROM ${table}`).all(),
+            );
+        const before = stored();
+        const assignments = [...tagger.getAssignments(sessionId)];
+
+        for (const reader of [tagger, createTagger()]) {
+            const beside = build(true);
+            const { targets } = tagTranscript(sessionId, beside.transcript, reader, db, {
+                storedTagsOnly: true,
+            });
+            expect(beside.texts()).toEqual([
+                ...own.texts().slice(0, 4),
+                "third",
+                own.texts()[4],
+                "new text",
+                '{"file":"c"}',
+                '{"file":"d"}',
+                "new body",
+                "more of it",
+            ]);
+            expect([...targets.keys()]).toEqual([...ownTargets.keys()]);
+            expect(stored()).toEqual(before);
+        }
+        expect([...tagger.getAssignments(sessionId)]).toEqual(assignments);
+        expect(own.texts()[4]).toMatch(/^§\d+§ body$/);
+
+        const later = build(true);
+        const { targets } = tagTranscript(sessionId, later.transcript, tagger, db);
+        expect(targets.size).toBe(ownTargets.size + 4);
+        db.close();
+    });
+});

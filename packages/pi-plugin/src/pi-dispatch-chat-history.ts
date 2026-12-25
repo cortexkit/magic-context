@@ -44,7 +44,8 @@ function object(value: unknown): Record<string, unknown> | undefined {
 /**
  * Whether the host leaves a user or developer message out because it has no
  * nonblank text and no media (audio and video a model cannot take leave a
- * note). In particular, a compaction summary with blocks: [] has no wrapper.
+ * note). An empty compaction summary with blocks: [] is such a message; one
+ * without blocks is not, because the host puts it into a text of its own.
  */
 export function piOmitsBlankUser(
 	message: Record<string, unknown> | undefined,

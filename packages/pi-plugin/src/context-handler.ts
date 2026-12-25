@@ -7137,7 +7137,8 @@ export function registerPiContextHandler(
 			// Replace the reuse window only after a successful pass. Bound it to the
 			// latest raw context input, which can include entries the branch APIs no
 			// longer expose, rather than accumulating every id seen in the session.
-			if (strictEntryIds) {
+			// A side turn numbers nothing, so it adds nothing to that window.
+			if (strictEntryIds && !budget.sideTurn) {
 				assertCurrentPass();
 				recordSuccessfulTaggedMessageIds(
 					sessionId,
@@ -8407,7 +8408,8 @@ export function registerPiContextHandler(
 					lkgProviderKey ?? undefined,
 					ctx.model?.id,
 				);
-			publishFinalRequestAccounting();
+			// The reminders and the work totals describe the session's own requests.
+			if (!budget.sideTurn) publishFinalRequestAccounting();
 			// The system prompt hook of this same request reads whether the history
 			// head (m[0]/m[1]) is held, to keep the date frozen in front of kept
 			// signed thinking. It is
@@ -12455,6 +12457,9 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 				args.db,
 				{
 					skipPrefixInjection: !ctxReduceCallable,
+					// A side turn sends the session's messages with the numbers the
+					// session's own requests gave them and numbers nothing itself.
+					storedTagsOnly: args.sideTurn === true,
 					// A tag-only literal retained at save time stays inert after a provider switch.
 					preserveTagOnlyAssistantText: PI_PRESERVE_TAG_ONLY_ASSISTANT_TEXT,
 					entryFingerprintByMessageId,
@@ -14602,10 +14607,11 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 					}
 				: undefined,
 		});
-		updateSessionMeta(args.db, args.sessionId, {
-			conversationTokens: counts.conversation,
-			toolCallTokens: counts.toolCall,
-		});
+		if (!args.sideTurn)
+			updateSessionMeta(args.db, args.sessionId, {
+				conversationTokens: counts.conversation,
+				toolCallTokens: counts.toolCall,
+			});
 		logTransformTiming(args.sessionId, "tokenAccounting", tTokenAccounting);
 	} catch (err) {
 		sessionLog(

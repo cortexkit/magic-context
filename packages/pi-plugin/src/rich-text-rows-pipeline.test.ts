@@ -517,7 +517,8 @@ describe("release of thinking produced before rich rows were settled", () => {
 				expect(releases(order)).toEqual([true]);
 				const row = side.find((message) => message.timestamp === at(1));
 				expect(row && "richText" in row).toBe(false);
-				expect(textOf(row as Message)).toMatch(/^§\d+§ ASK/);
+				// No main pass has numbered this row, and a side turn numbers nothing.
+				expect(textOf(row as Message)).toMatch(/^ASK/);
 			} finally {
 				order.mockRestore();
 			}

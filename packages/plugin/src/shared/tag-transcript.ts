@@ -55,7 +55,7 @@ import {
     updateTagInputTokenCount,
     updateTagTokenCount,
 } from "../features/magic-context/storage-tags";
-import { makeToolCompositeKey, type Tagger } from "../features/magic-context/tagger";
+import { findStoredTag, makeToolCompositeKey, type Tagger } from "../features/magic-context/tagger";
 import type { TagEntry } from "../features/magic-context/types";
 import { droppedInputMarker } from "../hooks/magic-context/dropped-input-guard";
 import { applyEditMarkerToInput } from "../hooks/magic-context/edit-marker";
@@ -89,6 +89,14 @@ export interface TagTranscriptOptions {
      * because the availability verdict is frozen per session.
      */
     skipPrefixInjection?: boolean;
+    /**
+     * Give no part a new number: a part that has none is left as it is, without
+     * a prefix, a target or a stored row. Set for a request that runs beside the
+     * session's own (an Oh My Pi side turn). Its additional messages never join
+     * the session, and numbers stored for them would count among the session's
+     * newest tool results and be offered to the agent for dropping.
+     */
+    storedTagsOnly?: boolean;
     /**
      * Pi-only: map of messageId → raw-message fingerprint. When a NEW message
      * text tag is created, its fingerprint is persisted on the tag row so a
@@ -367,6 +375,10 @@ export function tagTranscript(
 ): TagTranscriptResult {
     const skipPrefixInjection = options.skipPrefixInjection === true;
     const targets = new Map<number, TagTarget>();
+    /** Whether a part must stay as it is because it has no number of its own. */
+    const leaveUntagged = (id: string, ownerMsgId?: string) =>
+        options.storedTagsOnly === true &&
+        findStoredTag(tagger, db, sessionId, id, ownerMsgId) === undefined;
     const timing: TagTranscriptTiming | undefined = options.onTiming
         ? { identity: 0, prefix: 0, targets: 0, tokenCounting: 0 }
         : undefined;
@@ -427,12 +439,17 @@ export function tagTranscript(
                     textOrdinal += 1;
                     continue;
                 }
+                const contentId =
+                    contentDerivedTextIds?.[textOrdinal] ?? `${messageId}:p${textOrdinal}`;
+                if (leaveUntagged(contentId)) {
+                    textOrdinal += 1;
+                    continue;
+                }
                 tagTextPart({
                     sessionId,
                     message,
                     messageId,
-                    contentId:
-                        contentDerivedTextIds?.[textOrdinal] ?? `${messageId}:p${textOrdinal}`,
+                    contentId,
                     msgIndex,
                     textOrdinal,
                     part,
@@ -464,6 +481,8 @@ export function tagTranscript(
                 const callId = part.id;
                 if (typeof callId !== "string" || callId.length === 0) {
                     activeToolResultRun = undefined;
+                    const locator = `${messageId}:t${partIndex}`;
+                    if (leaveUntagged(locator, locator)) continue;
                     // No stable callId to aggregate on. Tag independently.
                     tagToolPart({
                         sessionId,
@@ -613,6 +632,9 @@ export function tagTranscript(
                     continue;
                 }
 
+                // A result reaches this point only when its call was not seen or was
+                // itself left untagged, so it is left untagged with it.
+                if (leaveUntagged(callId, messageId)) continue;
                 const reusableTagId = reuseIdentity
                     ? tagger.getToolTag(sessionId, callId, messageId)
                     : undefined;

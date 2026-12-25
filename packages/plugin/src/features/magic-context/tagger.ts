@@ -178,6 +178,31 @@ export interface Tagger {
     getHeapStats?(): TaggerHeapStats;
 }
 
+/**
+ * The number a text or tool part already has, from memory or else the
+ * database. Unlike the assign methods it never makes or claims a number and
+ * writes nothing. `ownerMsgId` is given for a tool part only.
+ */
+export function findStoredTag(
+    tagger: Pick<Tagger, "getTag" | "getToolTag">,
+    db: Database,
+    sessionId: string,
+    messageId: string,
+    ownerMsgId?: string,
+): number | undefined {
+    if (ownerMsgId === undefined)
+        return (
+            tagger.getTag(sessionId, messageId, "message") ??
+            getAssignableTagNumberByMessageId(db, sessionId, messageId) ??
+            undefined
+        );
+    return (
+        tagger.getToolTag(sessionId, messageId, ownerMsgId) ??
+        getToolTagNumberByOwner(db, sessionId, messageId, ownerMsgId) ??
+        undefined
+    );
+}
+
 const GET_COUNTER_SQL = `SELECT counter FROM session_meta WHERE session_id = ?`;
 const GET_TAGS_VERSION_SQL = `SELECT
     (SELECT tags_version FROM session_meta WHERE session_id = ?) AS tags_version,

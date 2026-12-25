@@ -592,7 +592,7 @@ async function unaffectedShape(omp: boolean, native: boolean): Promise<Passes> {
 		await pass("1 first render", 0, base);
 		await pass("2 defer", 0, base);
 		await pass("3 defer again", 0, base);
-		if (omp)
+		if (omp) {
 			await pass("4 side turn", 0, [
 				...base,
 				{
@@ -604,6 +604,20 @@ async function unaffectedShape(omp: boolean, native: boolean): Promise<Passes> {
 				},
 				{ ...(userMessage("side q", 901) as Message), attribution: "agent" },
 			]);
+			// 0.49.95 gave the side question the session's next number and stored it.
+			// It goes out without one now. With that number put back, the request
+			// has to be the recorded one, so nothing else in it may have changed.
+			const key = `unaffected|${shape}|main|4 side turn`;
+			const question = out[key].at(-1) as Message;
+			expect(question.content).toBe("side q");
+			const newest = Math.max(
+				...getTagsBySession(db, sessionId).map((tag) => tag.tagNumber),
+			);
+			out[key] = [
+				...out[key].slice(0, -1),
+				{ ...question, content: `§${newest + 1}§ side q` },
+			];
+		}
 		// Drops of large calls outside the newest calls are removed (`full`).
 		const tools = getTagsBySession(db, sessionId)
 			.filter((tag) => tag.type === "tool")

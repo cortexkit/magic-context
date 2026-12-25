@@ -1,6 +1,7 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { getProtectionWindowForSession } from "@magic-context/core/features/magic-context/protection-window";
 import { registerPiGuardedContext } from "./__tests__/dispatch-probe";
 import {
 	fixture,
@@ -8,6 +9,7 @@ import {
 	router,
 	runCleanups,
 } from "./__tests__/kept-call-fixture";
+import { getPiChannel1Baseline } from "./ctx-reduce-nudge-pi";
 import { isOmpSideContext } from "./omp-request-kind";
 import { __setPiHarnessKindForTesting } from "./pi-harness-kind";
 import { assistantMessage, fakeContext, userMessage } from "./test-utils.test";
@@ -219,77 +221,142 @@ for (const [name, reminder] of Object.entries(sides))
 				expect(h.refusals).toEqual([]);
 				expect(h.aborts).toBe(0);
 			});
-
-		test("leaves the tags and state of the main turn, and its next request, as they were", async () => {
-			const history = [
-				userMessage("build the parser", 1),
-				{
-					...assistantMessage("", 2, {
-						api: router.api,
-						provider: router.provider,
-						model: router.id,
-						stopReason: "toolUse",
-					} as never),
-					content: [
-						{
-							type: "toolCall",
-							id: "call_1",
-							name: "read",
-							arguments: { path: "a.ts" },
-						},
-					],
-				},
-				{
-					role: "toolResult",
-					toolCallId: "call_1",
-					toolName: "read",
-					content: block("file body"),
-					isError: false,
-					timestamp: 3,
-				},
-			] as Message[];
-			const f = fixture(`side-store-${name}`, history, router, {}, true);
-			const rows = (table: string) =>
-				(f.db.prepare(`SELECT * FROM ${table}`).all() as Message[]).map((row) =>
-					JSON.stringify(row),
-				);
-			const meta = () =>
-				Object.fromEntries(
-					Object.entries(
-						f.db.prepare("SELECT * FROM session_meta").get() as Message,
-					).map(([key, value]) => [key, JSON.stringify(value)]),
-				);
-			const request = await f.pass(0);
-			const tags = rows("tags");
-			const state = meta();
-			const asked = await f.pass(
-				0,
-				[...history, developer(block(reminder)), question()],
-				router,
-				undefined,
-				// The host keeps the reminder and the question out of the session.
-				{ onBranch: (message) => message.attribution !== "agent" },
-			);
-			expect(JSON.stringify(asked)).toContain("what does the parser do?");
-			// The question gets a tag of its own behind those of the session. It
-			// moves the counters below; everything else stays.
-			expect(rows("tags").slice(0, tags.length)).toEqual(tags);
-			expect(rows("tags")).toHaveLength(tags.length + 1);
-			const after = meta();
-			expect(
-				Object.keys(after).filter((key) => after[key] !== state[key]),
-			).toEqual(expect.arrayContaining(["conversation_tokens", "counter"]));
-			for (const key of [
-				"conversation_tokens",
-				"counter",
-				"tags_version",
-				// Written by the fixture in front of every pass.
-				"last_response_time",
-			]) {
-				delete after[key];
-				delete state[key];
-			}
-			expect(after).toEqual(state);
-			expect(await f.pass(0)).toEqual(request);
-		});
 	});
+
+describe("what a side turn stores", () => {
+	const words = (name: string) =>
+		Array.from({ length: 900 }, (_, index) => `${name}${index}`).join(" ");
+	const MINUTE = 60_000;
+	const START = Date.UTC(2026, 0, 5, 9);
+	const reply = (at: number, content: Message[]) =>
+		({
+			...assistantMessage("", START + at * MINUTE, {
+				api: router.api,
+				provider: router.provider,
+				model: router.id,
+				stopReason: "toolUse",
+			} as never),
+			content,
+		}) as Message;
+	const lookup = (id: string, at: number): Message[] => [
+		reply(at, [
+			{ type: "toolCall", id, name: "read", arguments: { path: `${id}.ts` } },
+		]),
+		{
+			role: "toolResult",
+			toolCallId: id,
+			toolName: "read",
+			content: block(words(id)),
+			isError: false,
+			timestamp: START + at * MINUTE + 1,
+		},
+	];
+	const typed = (text: string, at: number) =>
+		userMessage(text, START + at * MINUTE) as unknown as Message;
+	const asked = (text: string, at: number) =>
+		question({ content: block(text), timestamp: START + at * MINUTE });
+
+	const history = [
+		typed("build the parser", 1),
+		...[1, 2, 3, 4].flatMap((step) => lookup(`main_${step}`, step + 1)),
+	];
+	const next = [...history, ...lookup("main_5", 60), typed("and be quick", 90)];
+	// The main turn is streaming this answer, so it has not been sent yet.
+	const streaming = reply(8, block("the parser now"));
+	const first = [asked("what does it read?", 40), ...lookup("side_1", 41)];
+	const second = [
+		...lookup("side_2", 42),
+		...lookup("side_3", 43),
+		...lookup("side_4", 44),
+		reply(45, block("it reads tokens")),
+		asked("which ones?", 50),
+	];
+	const third = [reply(51, block("all of them")), asked("thanks", 52)];
+	// None of these is an entry of the session.
+	const sideRows = new Set(
+		[streaming, ...first, ...second, ...third].map(
+			(message) => message.timestamp,
+		),
+	);
+	const reminded = developer(block(sides["that may read"]), {
+		timestamp: START + 39 * MINUTE,
+	});
+
+	const run = async (asides: Message[][], temporalAwareness: boolean) => {
+		setSystemTime(new Date(START + 100 * MINUTE));
+		const session = "side-turn-store";
+		const f = fixture(
+			session,
+			history,
+			router,
+			{ injection: { injectionBudgetTokens: 10_000, temporalAwareness } },
+			true,
+		);
+		const onBranch = (message: Message) =>
+			message.role !== "developer" && !sideRows.has(message.timestamp);
+		const send = (messages: Message[]) =>
+			f.pass(0, messages, router, undefined, { onBranch });
+		await send(history);
+		const sent = await send(history);
+		const requests: Message[][] = [];
+		for (const aside of asides) requests.push(await send(aside));
+		const between = getPiChannel1Baseline(session)?.oldestReclaimableToolTags;
+		const request = await send(next);
+		const tables = (
+			f.db
+				.prepare(
+					// The search index fills in the background and reads the session's own
+					// entries, not the request.
+					"SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'message_%' AND name NOT LIKE '%_fts%' AND name NOT LIKE 'sqlite_stat%' ORDER BY name",
+				)
+				.all() as { name: string }[]
+		).map(({ name }) => [
+			name,
+			JSON.stringify(f.db.prepare(`SELECT * FROM "${name}"`).all()),
+		]);
+		const state = {
+			request,
+			between,
+			tables: Object.fromEntries(tables),
+			offered: getPiChannel1Baseline(session)?.oldestReclaimableToolTags,
+			protected: [
+				...getProtectionWindowForSession(f.db, session).protectedTagNumbers,
+			],
+			numbers: f.db
+				.prepare("SELECT tag_number, message_id FROM tags ORDER BY tag_number")
+				.all() as { tag_number: number; message_id: string }[],
+		};
+		runCleanups();
+		return { state, sent, requests };
+	};
+	afterEach(() => setSystemTime());
+
+	for (const temporalAwareness of [false, true])
+		test(`is nothing, ${temporalAwareness ? "with" : "without"} time markers`, async () => {
+			const asides = [
+				[...history, streaming, reminded, ...first.slice(0, 1)],
+				[...history, streaming, reminded, ...first, ...second],
+				[...history, streaming, reminded, ...first, ...second, ...third],
+			];
+			const plain = await run([], temporalAwareness);
+			const { state, sent, requests } = await run(asides, temporalAwareness);
+			expect(state).toEqual(plain.state);
+			// The comparison is about something: numbers, a list and a protection.
+			expect(state.numbers.map((row) => row.message_id)).toContain("main_5");
+			expect(state.protected).toHaveLength(3);
+			expect(state.offered?.length).toBeGreaterThan(0);
+
+			for (const [index, request] of requests.entries()) {
+				// The conversation goes out exactly as the main turn sent it, for the
+				// provider's cache, and everything behind it without a number.
+				expect(request.slice(0, sent.length)).toEqual(sent);
+				const behind = request.slice(sent.length);
+				expect(behind).toHaveLength(asides[index].length - history.length);
+				expect(JSON.stringify(behind)).not.toContain("§");
+				expect(JSON.stringify(behind)).toContain("what does it read?");
+			}
+			expect(JSON.stringify(sent)).toContain("§5§ ");
+			// A later question of the same aside repeats the earlier rows.
+			expect(requests[2].slice(0, requests[1].length)).toEqual(requests[1]);
+		});
+});
