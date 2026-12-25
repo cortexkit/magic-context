@@ -300,6 +300,25 @@ async fn reoffer_review_a_session_whose_runner_never_held_a_view_gets_no_offer()
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// The same session set up without a saved state, as after a move that
+/// brought its summaries alone: the view that showed them may be lost, so
+/// its Setup offers one. A chat without summaries has none to show again.
+#[tokio::test]
+async fn a_chat_without_a_saved_state_gets_an_offer_only_for_its_summaries() {
+    for (summaries, offers) in [(true, 1), (false, 0)] {
+        let dir = scratch("reoffer-arrived");
+        let (mut session, client, settings) = with_summaries(&dir);
+        if !summaries {
+            session.summaries.replace(Vec::new());
+        }
+        session.arrived_without_state();
+        set_up(&mut session, &client, &settings, None).await;
+        assert_eq!(offered_count(&client), offers, "summaries: {summaries}");
+        drop(session);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
 /// The samples' session and summaries, through messages 10 and 18, with no
 /// view built yet.
 fn with_summaries(dir: &std::path::Path) -> (Session, Client, Settings) {

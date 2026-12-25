@@ -184,3 +184,21 @@ async fn a_second_turns_wait_hides_the_cause_only_while_it_lasts() {
         assert_eq!(paused["cause"]["message"], SENTENCE);
     }
 }
+
+/// The refusal's own wait showed the cause; a second turn's wait that takes
+/// its place is for something else.
+#[tokio::test]
+async fn a_second_turns_wait_in_place_of_the_refusals_own_has_no_cause() {
+    let (mut session, _, _) = ready();
+    let mut detail = untimed();
+    detail["reset_at_ms"] = json!(now_ms() + 20 * 60_000);
+    refused(&mut session, 0, no_route(SENTENCE, detail)).await;
+    assert_eq!(row(&mut session)["cause"]["message"], SENTENCE);
+    session.account_refused(AccountWait {
+        cause: crate::summary::account_wait::Cause::RunnerCapacity,
+        ..refusal(SendKind::TurnTwo)
+    });
+    let waiting = row(&mut session);
+    assert_eq!(waiting["on"], "capacity");
+    assert!(waiting.get("cause").is_none(), "{waiting}");
+}

@@ -189,6 +189,19 @@ mod tests {
     }
 
     #[test]
+    fn a_run_that_ended_while_its_chat_was_stopped_still_names_the_refusal() {
+        use crate::summary::run::SummaryError;
+
+        let error = refusal("no_route", "m", json!({"reason": "no_available_model"}));
+        let refusal = NoModel::of_refusal(&error).unwrap();
+        let stopped = SummaryError::SessionStopped(Box::new(SummaryError::NoModel {
+            error: error.to_string(),
+            refusal: refusal.clone(),
+        }));
+        assert_eq!(stopped.no_model(), Some(&refusal));
+    }
+
+    #[test]
     fn a_long_message_is_cut_at_300_characters_and_never_inside_one() {
         // Three bytes a character: a cut by bytes would keep 100 of them, or
         // split one.
@@ -197,6 +210,8 @@ mod tests {
         assert_eq!(cut, format!("{}…", "語".repeat(299)));
         let full = "語".repeat(300);
         assert_eq!(message(&full), Some(full));
+        let spaced = format!("{} {}", "a".repeat(298), "b".repeat(9));
+        assert_eq!(message(&spaced), Some(format!("{}…", "a".repeat(298))));
     }
 
     #[test]
