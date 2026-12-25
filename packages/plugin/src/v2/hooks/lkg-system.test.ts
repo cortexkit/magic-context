@@ -44,6 +44,10 @@ test("LKG system replay restores detached served bytes only for the same input a
     ).toBeUndefined();
     expect(replay.restore("session", structuredClone(captured), input, target)).toBeDefined();
     expect(replay.restore("session", { ...slot(), capturedAt: 2 }, input, target)).toBeUndefined();
+    // Only the saved text differs, even at the same length.
+    expect(
+        replay.restore("session", { ...slot(), jsonPrefix: "{}" }, input, target),
+    ).toBeUndefined();
     expect(new V2LkgSystemReplay().restore("session", captured, input, target)).toBeUndefined();
     expect(replay.restore("session", undefined, input, target)).toBeUndefined();
 });
