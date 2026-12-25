@@ -26,7 +26,7 @@ use crate::historian_validate::{
     ChunkLine, HistorianChunk, MessageRange, StoredCompartmentRange, ValidateOptions,
 };
 
-const MAX_COMMITS_PER_BLOCK: usize = 5;
+pub(crate) const MAX_COMMITS_PER_BLOCK: usize = 5;
 const SYSTEM_DIRECTIVE_PREFIX: &str = "[SYSTEM DIRECTIVE: MAGIC-CONTEXT";
 const OMO_INTERNAL_INITIATOR_MARKER: &str = "<!-- OMO_INTERNAL_INITIATOR -->";
 
@@ -2219,15 +2219,14 @@ fn commit_verb_regex() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"(?i-u)\b(?:commit(?:ted|ting|s)?|cherry-?pick(?:ed|ing|s)?|merge[ds]?|merging|rebas(?:e|ed|es|ing))\b").unwrap())
 }
 
-fn merge_commit_hashes(existing: &[String], next: &[String]) -> Vec<String> {
+pub(crate) fn merge_commit_hashes(existing: &[String], next: &[String]) -> Vec<String> {
     let mut merged = existing.to_vec();
     for hash in next {
-        if merged.contains(hash) {
-            continue;
-        }
-        merged.push(hash.clone());
         if merged.len() >= MAX_COMMITS_PER_BLOCK {
             break;
+        }
+        if !merged.contains(hash) {
+            merged.push(hash.clone());
         }
     }
     merged
@@ -2836,6 +2835,23 @@ A: Done; no hashes.</p1><p2>Keep 128.68 s.</p2><p3>Done.</p3><p4/></compartment>
             hashes("Committed 7654abc in parser and 7654abc in tests."),
             vec!["7654abc".to_string()]
         );
+    }
+
+    /// A block collects the commits of several messages. Its label is full at
+    /// five, also when one message alone named five.
+    #[test]
+    fn a_full_commit_label_takes_no_sixth() {
+        let hashes = |ids: &[&str]| ids.iter().map(|id| (*id).to_string()).collect::<Vec<_>>();
+        let five = hashes(&["abc0001", "abc0002", "abc0003", "abc0004", "abc0005"]);
+        assert_eq!(merge_commit_hashes(&five, &hashes(&["abc0006"])), five);
+        assert_eq!(
+            merge_commit_hashes(
+                &five[..3],
+                &hashes(&["abc0003", "abc0004", "abc0005", "abc0006"])
+            ),
+            five
+        );
+        assert_eq!(merge_commit_hashes(&five[..2], &[]), five[..2]);
     }
 
     #[test]

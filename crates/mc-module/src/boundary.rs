@@ -17,7 +17,7 @@ use regex::Regex;
 use serde_json::Value;
 
 use crate::historian::HistorianNoFireCause;
-use crate::historian_chunk::extract_commit_hashes;
+use crate::historian_chunk::{extract_commit_hashes, merge_commit_hashes};
 use crate::scheduler::escalation_bands;
 use crate::selection::SelKind;
 
@@ -48,7 +48,6 @@ const DEFAULT_MIN_COMMIT_CLUSTERS_FOR_TRIGGER: usize = 3;
 const TAIL_SIZE_TRIGGER_MULTIPLIER: f64 = 3.0;
 const FORCE80_CAP_TIER_PERCENTAGE: f64 = 80.0;
 const BLOCK_UNTIL_DONE_PERCENTAGE: f64 = 95.0;
-const MAX_COMMITS_PER_BLOCK: usize = 5;
 
 const SYSTEM_DIRECTIVE_PREFIX: &str = "[SYSTEM DIRECTIVE: MAGIC-CONTEXT";
 const OMO_INTERNAL_INITIATOR_MARKER: &str = "<!-- OMO_INTERNAL_INITIATOR -->";
@@ -2033,23 +2032,6 @@ fn format_block(block: &ChunkBlock) -> String {
     )
 }
 
-fn merge_commit_hashes(existing: &[String], next: &[String]) -> Vec<String> {
-    if next.is_empty() {
-        return existing.to_vec();
-    }
-    let mut merged = existing.to_vec();
-    for hash in next {
-        if merged.contains(hash) {
-            continue;
-        }
-        merged.push(hash.clone());
-        if merged.len() >= MAX_COMMITS_PER_BLOCK {
-            break;
-        }
-    }
-    merged
-}
-
 fn system_reminder_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(?is)<system-reminder>[\s\S]*?</system-reminder>").unwrap())
@@ -2671,7 +2653,7 @@ mod tests {
         assert_const(
             &constants,
             "MAX_COMMITS_PER_BLOCK",
-            MAX_COMMITS_PER_BLOCK as f64,
+            crate::historian_chunk::MAX_COMMITS_PER_BLOCK as f64,
         );
     }
 
