@@ -13,8 +13,13 @@ import {
     appendCompartments,
     getCompartments,
 } from "../../features/magic-context/compartment-storage";
+import {
+    insertMemory,
+    setMemoryClassification,
+} from "../../features/magic-context/memory/storage-memory";
 import * as logger from "../../shared/logger";
 import { Database } from "../../shared/sqlite";
+import { createCtxMemoryTools } from "../../tools/ctx-memory/tools";
 import { createV2RawMessageProvider, createV2RawMessageReader } from "../../v2/hooks/store";
 import { V2StoreReader, V2StoreReaderPool } from "../../v2/store-reader";
 import { getActiveCompartmentRun, startCompartmentAgent } from "./compartment-runner";
@@ -932,6 +937,113 @@ it("bounds a worker reply before transferring it", async () => {
         expect(rowsRead()).toBe(0);
     }, 707);
 });
+
+it.each(["worker", "fallback", "undo", "first send", "repair send"] as const)(
+    "historian start uses current inputs: %s",
+    async (mode) => {
+        await withLargeV2History(async ({ db, raw, directory, snapshot, historian }) => {
+            const own = "git:own";
+            const peer = "git:peer";
+            const sharedText = "Use the shared guide for all review decisions.";
+            const privateCase = mode === "first send" || mode === "repair send";
+            if (privateCase) {
+                db.exec(`INSERT INTO workspaces (id, name, share_categories, created_at, updated_at)
+                    VALUES (1, 'review', '["CONSTRAINTS"]', 1, 1);
+                    INSERT INTO workspace_members (workspace_id, project_path, display_name, display_path, added_at)
+                    VALUES (1, 'git:own', 'Own', '/own', 1), (1, 'git:peer', 'Peer', '/peer', 1);`);
+            }
+            const memory = insertMemory(db, {
+                projectPath: privateCase ? peer : own,
+                category: "CONSTRAINTS",
+                content: sharedText,
+            });
+            setMemoryClassification(db, memory.id, { shareable: true, importance: 90 });
+            const messages = readRawSessionMessageRange(SESSION, 1, 1);
+            if (mode === "worker") {
+                appendCompartments(db, SESSION, [{
+                    sequence: 1, startMessage: 1, endMessage: 1,
+                    startMessageId: messages[0].id, endMessageId: messages[0].id,
+                    title: "Earlier history", content: "This paragraph is already summarized.",
+                }]);
+            }
+            const read = warmup.runSessionWarmupWorker;
+            let undo = false;
+            const worker = spyOn(warmup, "runSessionWarmupWorker").mockImplementation(
+                async (input, options) => {
+                    if ("historianStart" in input && mode === "fallback") {
+                        return { failure: "worker-error", detail: "fixture worker stopped" };
+                    }
+                    if ("historianStart" in input && mode === "undo" && !undo) {
+                        undo = true;
+                        raw.prepare("DELETE FROM session_message WHERE seq >= ?").run(
+                            snapshot.eligibleEndOrdinal - 5,
+                        );
+                    }
+                    return read(input, options);
+                },
+            );
+            if (mode === "undo") for (let i = 0; i < 3; i++) historian.defer(SESSION);
+            const prepare = spyOn(db, "prepare");
+            const prompts: string[] = [];
+            let opens = 0;
+            let end = 0;
+            const executor: HiddenCompletionExecutor = {
+                capabilities: { tools: false, harness: "opencode2" },
+                open: async () => {
+                    opens++;
+                    if ((mode === "first send" && opens === 1) || (mode === "repair send" && opens === 2)) {
+                        const { ctx_memory } = createCtxMemoryTools({ db, resolveProjectPath: () => peer });
+                        const result = await ctx_memory.execute(
+                            { action: "update", ids: [memory.id], content: "Private replacement." },
+                            { sessionID: "peer-edit", agent: "general", directory } as never,
+                        );
+                        expect(result).not.toContain("Error");
+                    }
+                    return { id: "historian-child" };
+                },
+                attempt: async (_, { body }) => {
+                    if (Array.isArray(body.parts)) prompts.push(body.parts[0]?.text ?? "");
+                },
+                collect: async () => ({
+                    text: mode === "repair send" ? `Invalid draft: ${sharedText}` : "",
+                    lengthCapped: false,
+                    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+                }),
+                close: async () => {},
+            };
+            try {
+                await runCompartmentAgent({
+                    client: undefined, db, directory, sessionId: SESSION,
+                    boundarySnapshot: snapshot, historianChunkTokens: 20_000,
+                    memoryProjectPath: own, forceDrainQuota: true,
+                    hiddenCompletionExecutor: executor,
+                    onChunkSelected: (chunk) => { end = chunk.end; },
+                });
+                const reads = prepare.mock.calls.filter(([sql]) =>
+                    /SELECT\s+(?:\*|[^;]*\bcontent\b)[^;]*\bFROM\s+(?:compartments|memories)\b/i.test(sql),
+                );
+                if (mode === "worker") expect(reads).toHaveLength(0);
+                if (mode === "fallback") expect(prompts[0]).toContain(sharedText);
+                if (mode === "undo") {
+                    expect(undo).toBe(true);
+                    expect(end).toBeLessThan(snapshot.eligibleEndOrdinal - 5);
+                }
+                if (mode === "first send") {
+                    expect(prompts).toHaveLength(1);
+                    expect(prompts[0]?.includes(sharedText)).toBe(false);
+                }
+                if (mode === "repair send") {
+                    expect(opens).toBe(2);
+                    expect(prompts[0]).toContain(sharedText);
+                    expect(prompts).toHaveLength(1);
+                }
+            } finally {
+                prepare.mockRestore();
+                worker.mockRestore();
+            }
+        }, 17);
+    },
+);
 
 it("reads on the serving thread once after three no-progress worker deferrals", async () => {
     await withLargeV2History(async ({ db, directory, snapshot, rowsRead, clearRows }) => {
