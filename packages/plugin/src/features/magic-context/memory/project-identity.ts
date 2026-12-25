@@ -695,16 +695,15 @@ export function resolveProjectIdentityOrFallback(
     directory: string,
     allowHomeProject = homeProjectPermission,
 ): string {
-    return runIdentityProbe(probeIdentityOrFallback(directory, allowHomeProject, true));
+    return runIdentityProbe(probeIdentityOrFallback(directory, allowHomeProject));
 }
 
 function* probeIdentityOrFallback(
     directory: string,
     allowHomeProject: boolean,
-    allowRefresh: boolean,
 ): IdentityProbe<string> {
     try {
-        return yield* probeProjectIdentity(directory, allowHomeProject, allowRefresh);
+        return yield* probeProjectIdentity(directory, allowHomeProject, true);
     } catch (error) {
         const canonical = path.resolve(directory);
         if (
@@ -830,7 +829,17 @@ export async function primeOpenCodeProjectIdentity(
     allowHomeProject: boolean,
     signal?: AbortSignal,
 ): Promise<void> {
-    await runIdentityProbeAsync(probeSessionIdentity(directory, allowHomeProject, true), signal);
+    try {
+        await runIdentityProbeAsync(
+            probeSessionIdentity(directory, allowHomeProject, true),
+            signal,
+        );
+    } catch {
+        signal?.throwIfAborted();
+        // Not fatal here: the first synchronous lookup meets the same fault, at a place
+        // where the host's setup already decides what it means. An error from this early
+        // step would keep the whole plugin from loading instead.
+    }
 }
 
 function* probeSessionIdentity(
@@ -868,7 +877,7 @@ function* probeSessionIdentity(
     } else {
         const target = isUserHomeDirectory(directory) ? canonicalUserHomeDirectory() : directory;
         try {
-            identity = yield* probeIdentityOrFallback(target, allowHomeProject, !startup);
+            identity = yield* probeIdentityOrFallback(target, allowHomeProject);
         } catch (error) {
             if (!(error instanceof ProjectIdentityError)) throw error;
             const reason =
@@ -885,6 +894,8 @@ function* probeSessionIdentity(
         }
         if (startup) asyncIdentityDirectories.add(path.resolve(target));
     }
+    // A lookup from elsewhere may have finished while this one waited for git. Sessions
+    // already use its answer, and a running session never changes its identity.
     const pinned = sessionIdentityCache.get(cacheKey)?.identity;
     if (pinned?.startsWith("git:")) return pinned;
     if (identity !== undefined) pausedIdentityReasons.delete(resolvedDirectory);

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import type { execFileSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, realpathSync, rmSync } from "node:fs";
+import { appendFileSync, mkdirSync, realpathSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createTestTempDirFromPath } from "../../../shared/test-temp-dir";
@@ -10,6 +10,7 @@ import {
     __setProjectIdentityTestHooks,
     describeUnresolvedProjectIdentity,
     isLinkedGitWorktree,
+    primeOpenCodeProjectIdentity,
     resolveProjectIdentity,
     resolveProjectIdentityForSession,
 } from "./project-identity";
@@ -221,6 +222,71 @@ describe("resolveProjectIdentity directory fallback", () => {
             });
 
             expect(resolveProjectIdentity(subdir)).toBe(parentIdentity);
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    });
+});
+
+describe("the early lookup at OpenCode's start", () => {
+    test("an empty repository that only git can recognize keeps its directory identity", async () => {
+        const dir = tempDir();
+        try {
+            execFileSync("git", ["init", "-q", dir], { windowsHide: true });
+            // Any mention of another ref storage makes the plugin ask git instead of
+            // reading the files, and git answers with exit code 1 that HEAD has no commit.
+            appendFileSync(join(dir, ".git", "config"), "# refstorage\n");
+            await primeOpenCodeProjectIdentity(dir, false);
+            // Read as a git failure, it would pause this project's memory for five minutes.
+            expect(resolveProjectIdentityForSession(dir)).toBe(
+                `dir:${createHash("md5").update(dir, "utf8").digest("hex").slice(0, 12)}`,
+            );
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    });
+
+    test("a lookup that finished during the wait stays the session's identity", async () => {
+        const dir = tempDir();
+        try {
+            const git = (...args: string[]) =>
+                execFileSync(
+                    "git",
+                    ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", ...args],
+                    { cwd: dir, encoding: "utf8", windowsHide: true },
+                ).trim();
+            git("init", "-q");
+            git("commit", "-qm", "first", "--allow-empty");
+            __setProjectIdentityTestHooks({ execFileSync: returningRootCommit("abc1234") });
+            const start = primeOpenCodeProjectIdentity(dir, false);
+            expect(resolveProjectIdentityForSession(dir)).toBe("git:abc1234");
+            await start;
+            expect(resolveProjectIdentityForSession(dir)).toBe("git:abc1234");
+            // The wait itself did bring git's own answer.
+            expect(resolveProjectIdentity(dir)).toBe(`git:${git("rev-parse", "HEAD")}`);
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    });
+
+    test("an unexpected fault is left to the lookup that follows", async () => {
+        __setProjectIdentityTestHooks({
+            homeDirectory: () => {
+                throw new Error("no home directory");
+            },
+        });
+        await primeOpenCodeProjectIdentity(tmpdir(), false);
+        expect(() => resolveProjectIdentityForSession(tmpdir())).toThrow("no home directory");
+    });
+
+    test("a stop during the start ends it", async () => {
+        const dir = tempDir();
+        try {
+            mkdirSync(join(dir, ".git"));
+            const stop = new AbortController();
+            const start = primeOpenCodeProjectIdentity(dir, false, stop.signal);
+            stop.abort(new Error("reloading"));
+            await expect(start).rejects.toThrow("reloading");
         } finally {
             rmSync(dir, { recursive: true, force: true });
         }

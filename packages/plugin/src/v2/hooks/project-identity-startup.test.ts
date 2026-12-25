@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
     __resetProjectIdentityForTests,
@@ -41,6 +41,7 @@ if [ "$1" = rev-list ]; then
     echo 1 >> .identity-calls
     if [ -f .identity-error ]; then
         cat .identity-error >&2
+        : > .identity-failed
         exit 128
     fi
     sleep "$(cat .identity-delay)"
@@ -141,17 +142,36 @@ unixTest("a Git timeout keeps the stored session identity", async () => {
         await f.start(dir);
         expect(f.calls(dir)).toBe(1);
         expect(resolveProjectIdentityForSession(dir)).toBe(oldIdentity);
+        // Git isn't asked again for a while after a failed try, however often we look.
+        expect(resolveProjectIdentity(dir)).toBe(oldIdentity);
+        await Bun.sleep(100);
+        expect(f.calls(dir)).toBe(1);
+
+        const until = async (done: () => boolean) => {
+            const deadline = performance.now() + 2_000;
+            while (!done() && performance.now() < deadline) await Bun.sleep(25);
+        };
         writeFileSync(join(dir, ".identity-delay"), "0.04");
         writeFileSync(join(dir, ".identity-roots"), "2222222\n");
+        const error = join(dir, ".identity-error");
+        writeFileSync(error, "fatal: still broken\n");
         now += 300_001;
         expect(resolveProjectIdentity(dir)).toBe(oldIdentity);
         expect(resolveProjectIdentity(dir)).toBe(oldIdentity);
-        const deadline = performance.now() + 2_000;
-        do {
-            await Bun.sleep(25);
-        } while (resolveProjectIdentity(dir) !== newIdentity && performance.now() < deadline);
-        expect(resolveProjectIdentity(dir)).toBe(newIdentity);
+        await until(() => existsSync(join(dir, ".identity-failed")));
         expect(f.calls(dir)).toBe(2);
+
+        // A refresh that failed waits like the first try, then another one follows.
+        rmSync(error);
+        now += 300_001;
+        // The lookup that starts it doesn't wait for git.
+        expect(resolveProjectIdentity(dir)).toBe(oldIdentity);
+        await until(() => {
+            now += 300_001;
+            return resolveProjectIdentity(dir) === newIdentity;
+        });
+        expect(resolveProjectIdentity(dir)).toBe(newIdentity);
+        expect(f.calls(dir)).toBe(3);
         expect(resolveProjectIdentityForSession(dir)).toBe(oldIdentity);
     } finally {
         await f.close();
