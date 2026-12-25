@@ -10,8 +10,7 @@ const GIT_DELAY_SECONDS = 3;
 export function slowProjectGit(workdir: string, root: string, commitMessage: string) {
     const realGit = Bun.which("git");
     if (!realGit) throw new Error("Git is required for the project identity test");
-    const git = (...args: string[]) => execFileSync(realGit, args, {
-        cwd: workdir,
+    const git = (...args: string[]) => execFileSync(realGit, ["-C", workdir, ...args], {
         encoding: "utf8",
         env: {
             HOME: root,
