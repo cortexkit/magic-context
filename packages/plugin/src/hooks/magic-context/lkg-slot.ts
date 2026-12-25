@@ -46,9 +46,11 @@ export interface LkgEntryNote {
      */
     entryLegacyContentDigests?: (string | null)[];
     anchorIndex: number;
+    /** The host changed a later saved row, so the replay ends the saved copy at `anchorIndex`. */
+    shortened?: boolean;
 }
 
-const POSITIONAL_SYSTEM_KEY = "\0mc-system:";
+export const POSITIONAL_SYSTEM_KEY = "\0mc-system:";
 
 /**
  * Identity used only to match a last-good replay against the current input.
@@ -83,6 +85,13 @@ class MagicContextLkgHeapHolder {
 const lkgHeapHolder = new MagicContextLkgHeapHolder();
 const pendingCaptureGenerations = new Map<string, { generation: number; pending: number }>();
 let totalBytes = 0;
+/**
+ * The input row a replay keeps at least of the copy saved at `capturedAt` when
+ * the host has changed a later row since. Without a floor the copy replays whole
+ * or not at all. Kept apart from the slots so that a copy evicted from memory
+ * and loaded again keeps it.
+ */
+export const lkgReplayFloors = new BoundedSessionMap<[capturedAt: number, floor?: number]>(1_000);
 const hydrationPassBySession = new BoundedSessionMap<number>(1_000);
 const hydrationAttemptBySession = new BoundedSessionMap<number>(1_000);
 
@@ -853,6 +862,20 @@ export function dropSlot(sessionId: string, reason?: string): void {
     if (pass !== undefined) hydrationAttemptBySession.set(sessionId, pass);
 }
 
+/** How many of the saved input rows the host still sends unchanged, counted from the start. */
+export function unchangedLkgInputRows(
+    slot: LkgSlot,
+    ids: readonly string[],
+    digests: readonly (string | null)[],
+    legacyDigests = digests,
+): number {
+    const changed = slot.inputContentDigests.findIndex((digest, index) => {
+        const current = isLegacyLkgDigest(digest) ? legacyDigests : digests;
+        return slot.inputIdSeq[index] !== ids[index] || digest !== current[index];
+    });
+    return changed < 0 ? slot.inputContentDigests.length : changed;
+}
+
 export function noteEntry(sessionId: string, input: MessageLike[]): LkgEntryNote | null {
     const slot = getSlot(sessionId);
     if (!slot) return null;
@@ -863,13 +886,17 @@ export function noteEntry(sessionId: string, input: MessageLike[]): LkgEntryNote
     const entryInputIds = messages.map(
         (message, index) => lkgInputIdentity(message.info?.id, message.info?.role, index) ?? "",
     );
-    const anchorIndex = entryInputIds.indexOf(slot.lastInputMessageId);
-    if (anchorIndex < 0) return null;
     // Digest the whole input, not only the prefix the slot needs: the entry
     // projection later in this pass reads the same messages from the same
     // cache, and a cache stored with only the prefix would make it flatten and
     // hash every message after the anchor again.
     const digests = sharedLkgEntryDigests.digests(sessionId, messages).digests;
+    const [capturedAt, floor = Infinity] = lkgReplayFloors.peek(sessionId) ?? [];
+    const unchanged = unchangedLkgInputRows(slot, entryInputIds, digests);
+    const shortened =
+        capturedAt === slot.capturedAt && unchanged > floor && unchanged < slot.inputIdSeq.length;
+    const anchorIndex = shortened ? unchanged - 1 : entryInputIds.indexOf(slot.lastInputMessageId);
+    if (anchorIndex < 0) return null;
     const entryContentDigests: string[] = [];
     for (let index = 0; index <= anchorIndex; index += 1) {
         const digest = digests[index];
@@ -888,6 +915,7 @@ export function noteEntry(sessionId: string, input: MessageLike[]): LkgEntryNote
         entryContentDigests,
         ...(entryLegacyContentDigests ? { entryLegacyContentDigests } : {}),
         anchorIndex,
+        shortened,
     };
 }
 
@@ -1245,6 +1273,7 @@ export function resetLkgSlotsForTest(): void {
     }
     lkgDigestsComputed = 0;
     lkgHeapHolder.entries.clear();
+    lkgReplayFloors.clear();
     slotDropListeners.clear();
     pendingCaptureGenerations.clear();
     totalBytes = 0;

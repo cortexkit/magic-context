@@ -11,15 +11,17 @@ import {
     captureSlot,
     dropSlot,
     getSlot,
-    isLegacyLkgDigest,
     LkgEntryDigestCache,
     type LkgEntryDigestStats,
     type LkgEntryNote,
     type LkgSlot,
     lkgContentDigest,
     lkgInputIdentity,
+    lkgReplayFloors,
     noteEntry,
+    POSITIONAL_SYSTEM_KEY,
     sharedLkgEntryDigests,
+    unchangedLkgInputRows,
 } from "./lkg-slot";
 import { assertOpenAiCompatAdjacency } from "./openai-compat-adjacency";
 import { providerVisibleMessage } from "./provider-visible-parts";
@@ -172,8 +174,13 @@ function projectEntryWithDigests(
 }
 
 export interface LkgCaptureInput {
-    /** Certify the complete returned array, not just an early stable anchor. */
-    completeOutput?: boolean;
+    /**
+     * Save the complete returned array, not just an early stable anchor. A
+     * `changeable` copy may lose its end: when the host has changed a row behind
+     * that anchor, the replay ends the copy before the row and sends the host's
+     * rows from there. Any other change to a saved row prevents the replay.
+     */
+    completeOutput?: boolean | "changeable";
     sessionId: string;
     input: LkgEntryProjection[] | MessageLike[];
     output: MessageLike[];
@@ -322,6 +329,27 @@ function outputMessageIsPostAnchor(
     return linkedIndex === undefined ? null : linkedIndex > anchorIndex;
 }
 
+/**
+ * The last input row in front of the first row the request still carries, or
+ * -1 when it carries none. Summaries in the history head stand for those rows,
+ * and in a long turn they can reach past the newest user message. The saved
+ * prefix has to end after them: a replay appends every input row behind its
+ * end, so a prefix ending at the user message would send the summarized rows
+ * again. Restored instruction rows have no id and do not count as carried.
+ */
+function lastCoveredInputIndex(
+    output: MessageLike[],
+    inputIndexById: ReadonlyMap<string, number>,
+): number {
+    let firstKept = Number.POSITIVE_INFINITY;
+    for (const message of output) {
+        const id = messageId(message);
+        const index = id === null ? undefined : inputIndexById.get(id);
+        if (index !== undefined) firstKept = Math.min(firstKept, index);
+    }
+    return Number.isFinite(firstKept) ? firstKept - 1 : -1;
+}
+
 function canCountWithoutToJSON(value: object): boolean {
     try {
         return !("toJSON" in value);
@@ -340,7 +368,7 @@ function canCountWithoutToJSON(value: object): boolean {
 export function buildLkgPrefix(
     input: LkgEntryProjection[] | MessageLike[],
     output: MessageLike[],
-    completeOutput = false,
+    completeOutput: LkgCaptureInput["completeOutput"] = false,
 ): {
     anchorIndex: number;
     anchorMessageId: string;
@@ -348,10 +376,14 @@ export function buildLkgPrefix(
     inputContentDigests: string[];
     jsonPrefix: string;
     prefixCount: number | undefined;
+    /** For a `changeable` copy, the input row it must keep at least. */
+    replayFloor?: number;
 } | null {
     const projected = asEntryProjection(input);
+    let whole = completeOutput === true;
+    let replayFloor: number | undefined;
     let anchorIndex =
-        completeOutput && projected.length > 0 ? projected.length - 1 : findLkgAnchor(projected);
+        whole && projected.length > 0 ? projected.length - 1 : findLkgAnchor(projected);
     if (anchorIndex === null) return null;
     const ids = projected.map((message, index) =>
         lkgInputIdentity(message.id, message.role, index),
@@ -361,7 +393,8 @@ export function buildLkgPrefix(
     if (new Set(validIds).size !== validIds.length) return null;
     const inputIndexById = new Map(validIds.map((id, index) => [id, index]));
     const systemIndices = new Map<MessageLike, number>();
-    if (!completeOutput) {
+    if (!whole) {
+        anchorIndex = Math.max(anchorIndex, lastCoveredInputIndex(output, inputIndexById));
         const inputSystems = projected.flatMap((message, index) =>
             message.id === null && message.role === "system" && !isCoveredInstructionRow(message)
                 ? [{ message, index }]
@@ -412,6 +445,11 @@ export function buildLkgPrefix(
         // Include validated retirements after the ordinary anchor; otherwise a
         // saved-prefix replay would restore those retired system rows from its pristine tail.
         if (retirementExtensionValid) anchorIndex = retirementAnchor;
+        if (retirementExtensionValid && completeOutput) {
+            whole = true;
+            replayFloor = anchorIndex;
+            anchorIndex = projected.length - 1;
+        }
     }
     const anchorMessageId = validIds[anchorIndex];
     const inputContentDigests = projected
@@ -421,7 +459,7 @@ export function buildLkgPrefix(
     const prefix: MessageLike[] = [];
     let canCountFromArray = canCountWithoutToJSON(prefix);
     for (const message of output) {
-        const postAnchor = completeOutput
+        const postAnchor = whole
             ? false
             : outputMessageIsPostAnchor(message, inputIndexById, anchorIndex, systemIndices);
         if (postAnchor === null) return null;
@@ -464,6 +502,7 @@ export function buildLkgPrefix(
         inputContentDigests: inputContentDigests as string[],
         jsonPrefix,
         prefixCount: canCountFromArray ? prefix.length : undefined,
+        replayFloor,
     };
 }
 
@@ -481,6 +520,7 @@ export function captureLkgSlot(args: LkgCaptureInput): boolean {
         capturedAt: args.capturedAt ?? Date.now(),
     };
     const captured = captureSlot(args.sessionId, slot);
+    if (captured) lkgReplayFloors.set(args.sessionId, [slot.capturedAt, built.replayFloor]);
     if (captured)
         noteCapturedLkgRequest({
             sessionId: args.sessionId,
@@ -520,14 +560,29 @@ function entryIdsAreValid(slot: LkgSlot, entryIds: string[]): boolean {
  * digest of the same message; with none to compare, it does not match.
  */
 function entryContentIsValid(slot: LkgSlot, entry: LkgEntryNote): boolean {
-    return (
-        entry.entryContentDigests.length >= slot.inputContentDigests.length &&
-        slot.inputContentDigests.every((digest, index) =>
-            isLegacyLkgDigest(digest)
-                ? entry.entryLegacyContentDigests?.[index] === digest
-                : entry.entryContentDigests[index] === digest,
-        )
-    );
+    const { entryInputIds: ids, entryContentDigests: digests } = entry;
+    const unchanged = unchangedLkgInputRows(slot, ids, digests, entry.entryLegacyContentDigests);
+    return unchanged === slot.inputContentDigests.length;
+}
+
+/** The saved copy cut behind input row `last`. */
+function shortenedSlot(slot: LkgSlot, last: number): LkgSlot {
+    const prefix = JSON.parse(slot.jsonPrefix) as MessageLike[];
+    const laterRow = (message: MessageLike) =>
+        slot.inputIdSeq.indexOf(messageId(message) ?? "", last + 1);
+    const cut = prefix.findIndex((message) => laterRow(message) >= 0);
+    // Instruction rows have no id in the request, so the ones between the cut
+    // and the next row with an id are counted off.
+    const instructions = slot.inputIdSeq
+        .slice(last + 1, cut < 0 ? undefined : laterRow(prefix[cut]))
+        .filter((id) => id.startsWith(POSITIONAL_SYSTEM_KEY)).length;
+    return {
+        ...slot,
+        jsonPrefix: JSON.stringify(prefix.slice(0, (cut < 0 ? prefix.length : cut) - instructions)),
+        inputIdSeq: slot.inputIdSeq.slice(0, last + 1),
+        inputContentDigests: slot.inputContentDigests.slice(0, last + 1),
+        lastInputMessageId: slot.inputIdSeq[last],
+    };
 }
 
 function partCallIds(message: MessageLike): string[] {
@@ -727,7 +782,7 @@ export function replayLkg(args: {
     onStage?: (stage: LkgReplayStage) => void;
 }): { ok: true; messages: MessageLike[] } | { ok: false; reason: LkgValidationFailure } {
     if (args.onStage) observeReplayStage(args.onStage, "savedRequestLoad");
-    const slot = getSlot(args.sessionId);
+    let slot = getSlot(args.sessionId);
     if (!slot) return { ok: false, reason: "lkg_invalidated_reshape" };
     if (args.onStage) observeReplayStage(args.onStage, "identityCheck");
     const requestedModelKeys = canonicalLkgModelKeys(args.modelKey, args.providerKey);
@@ -740,6 +795,7 @@ export function replayLkg(args: {
         return { ok: false, reason: "lkg_model_mismatch" };
     }
     const entry = args.entry ?? noteEntry(args.sessionId, args.messages);
+    if (entry?.shortened) slot = shortenedSlot(slot, entry.anchorIndex);
     if (
         !entry ||
         entry.anchorIndex !== slot.inputIdSeq.length - 1 ||

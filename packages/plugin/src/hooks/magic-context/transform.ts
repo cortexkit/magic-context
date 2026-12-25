@@ -5069,7 +5069,9 @@ export function createTransform(deps: TransformDeps) {
         // message in the existing background callback. Recovery must retain every
         // returned message, including its already-served raw tail. Models whose
         // thinking signatures depend on earlier bytes also need complete arrays
-        // to reproduce those bytes after restart.
+        // to reproduce those bytes after restart. OpenCode 2 saves every request
+        // complete, because the rows of a running turn go out tagged and a replay
+        // that took them from the host would send them without their tags.
         //
         // Once captureLkgSlot below has taken this pass's output, the request is
         // decided: nothing after it may turn the pass into a refusal, or the
@@ -5086,7 +5088,8 @@ export function createTransform(deps: TransformDeps) {
                 completeOutput:
                     !!recovery.prefix ||
                     !!recoveryReleaseReason ||
-                    isPrefixBoundThinkingModel(resolvedProviderID, modelForBudget?.modelID),
+                    isPrefixBoundThinkingModel(resolvedProviderID, modelForBudget?.modelID) ||
+                    (deps.storeGeneration === "v2" && "changeable"),
                 sessionId,
                 input: lkgInput,
                 output: messages,
