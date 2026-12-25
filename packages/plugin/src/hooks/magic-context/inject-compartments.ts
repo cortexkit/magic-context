@@ -692,6 +692,8 @@ export function prepareCompartmentInjection(
             // Capture ids of memories actually rendered in the block. Stored in
             // session_meta.memory_block_ids as JSON so ctx_search can hard-filter
             // them out of search results (the agent already sees them in <session-history>).
+            // A request with the m[0]/m[1] pair does not carry this block. The writes of
+            // the pair own the ids then; ids from here would hide unsent memories.
             const renderedIds = memories.map((m) => m.id);
 
             // Snapshot so subsequent turns reuse the same block without cache bust.
@@ -702,9 +704,14 @@ export function prepareCompartmentInjection(
             // proceed with a one-turn cache miss than crash the user's prompt.
             // Issue: https://github.com/cortexkit/magic-context/issues/23
             try {
-                db.prepare(
-                    "UPDATE session_meta SET memory_block_cache = ?, memory_block_count = ?, memory_block_ids = ? WHERE session_id = ?",
-                ).run(memoryBlock ?? "", memoryCount, JSON.stringify(renderedIds), sessionId);
+                if (!servesHistoryPair)
+                    db.prepare(
+                        "UPDATE session_meta SET memory_block_cache = ?, memory_block_count = ?, memory_block_ids = ? WHERE session_id = ?",
+                    ).run(memoryBlock ?? "", memoryCount, JSON.stringify(renderedIds), sessionId);
+                else if (memoryBlock)
+                    db.prepare(
+                        "UPDATE session_meta SET memory_block_cache = ? WHERE session_id = ?",
+                    ).run(memoryBlock, sessionId);
             } catch (error) {
                 const code = (error as { code?: string } | null)?.code;
                 if (code === "SQLITE_BUSY") {
