@@ -445,6 +445,44 @@ fn a_moved_memory_that_duplicates_a_live_one_leaves_one_live_memory_with_its_his
     });
 }
 
+/// Two copies of one memory become one, which ends when the later of them
+/// would. Only a changed end counts as an edit of the memory.
+#[test]
+fn the_memory_that_stays_of_two_copies_ends_with_the_later_one() {
+    let (sooner, later) = (3_000_000_000_000_i64, 4_000_000_000_000_i64);
+    for (kept, moved, expected) in [
+        (Some(sooner), Some(later), Some(later)),
+        (Some(later), Some(sooner), Some(later)),
+        (Some(sooner), None, None),
+        (None, Some(later), None),
+    ] {
+        let (_dir, db) = store();
+        db.with_connection(|conn| {
+            let text = "The forms go to Dana by Friday.";
+            let survivor = memory(conn, "pj-a", text, "active");
+            let duplicate = memory(conn, KEY, text, "active");
+            for (id, end) in [(survivor, kept), (duplicate, moved)] {
+                conn.execute(
+                    "UPDATE memories SET expires_at = ?2 WHERE id = ?1",
+                    params![id, end],
+                )
+                .unwrap();
+            }
+            move_all(conn, "pj-a", pool::BATCH);
+            assert_eq!(live_with(conn, "pj-a", text), vec![survivor]);
+            let (end, updated): (Option<i64>, i64) = conn
+                .query_row(
+                    "SELECT expires_at, updated_at FROM memories WHERE id = ?1",
+                    [survivor],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(end, expected, "{kept:?}, {moved:?}");
+            assert_eq!(updated != 100, kept != expected, "{kept:?}, {moved:?}");
+        });
+    }
+}
+
 #[test]
 fn a_key_two_projects_claim_gives_each_its_own_copy_with_history() {
     let (_dir, db) = store();

@@ -258,6 +258,18 @@ fn absorb(
         "UPDATE memories SET safety_critical = ?1, importance = ?2 WHERE id = ?3",
         params![safety, importance, target],
     )?;
+    // Both rows are live memories with one text, so the one that stays ends
+    // when the later of the two would. A later end is an edit of the memory.
+    let ends = [survivor, source].map(|row| row.int("expires_at"));
+    let expiry = crate::memory_levels::Expiry::replacing(ends);
+    if expiry.at(now) != survivor.int("expires_at") {
+        expiry.write(conn, target)?;
+        run(
+            conn,
+            "UPDATE memories SET updated_at = ?1 WHERE id = ?2",
+            params![now, target],
+        )?;
+    }
     let has_cue = |row: &Row| row.text("mural_cue").is_some_and(|cue| !cue.is_empty());
     if has_cue(source)
         && (!has_cue(survivor)
