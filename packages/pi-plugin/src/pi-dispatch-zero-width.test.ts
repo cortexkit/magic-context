@@ -439,8 +439,9 @@ describe("a continued request", () => {
 			}
 		});
 
-		// The host breaks these rows on every endpoint once a tool takes its edit
-		// as such a payload. Goes red like the test above.
+		// An edit tool can take its edit as a text whose rows start like these. When
+		// a request offers such a tool, the host breaks the rows on every endpoint,
+		// the official one included. Goes red like the test above.
 		test(`${host.version}: a Codex tool result that quotes the head of an edit is sent`, async () => {
 			for (const row of ["@@:open", "@@:find", "@@:rep", "@@:after"]) {
 				const model = official("openai-codex-responses");
