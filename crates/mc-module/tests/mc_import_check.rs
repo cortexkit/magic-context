@@ -1,4 +1,10 @@
-use std::{fs, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    fs,
+    io::{Seek, SeekFrom, Write},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 
 use cortexkit_role_compaction::wire::Refusal;
 use mc_module::context_db::ContextDb;
@@ -146,6 +152,45 @@ async fn none_store_and_session_without_rows_both_give_zero() {
     drop(writer);
     assert!(stores.legacy_digests()[1].is_none());
     assert_reply(stores.call(params).await.unwrap(), 0, 0);
+}
+
+#[tokio::test]
+async fn the_check_does_not_walk_the_whole_store() {
+    let stores = Stores::new();
+    let writer = stores.legacy(95, true);
+    let params = request();
+    writer
+        .execute(
+            "INSERT INTO tags (session_id, harness, tag_number) VALUES (?1, 'opencode2', 32)",
+            [&params.source.session],
+        )
+        .unwrap();
+    let (page, page_size): (i64, i64) = writer
+        .query_row(
+            "SELECT rootpage, (SELECT page_size FROM pragma_page_size)
+               FROM sqlite_master WHERE type = 'table' AND name = 'notes'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    drop(writer);
+
+    // Damage a table the check has no use for: a walk over every page of the
+    // store finds it, and the check's own reads don't.
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .open(&stores.old)
+        .unwrap();
+    file.seek(SeekFrom::Start(((page - 1) * page_size) as u64))
+        .unwrap();
+    file.write_all(&vec![0xff; page_size as usize]).unwrap();
+    drop(file);
+    assert_reply(stores.call(params).await.unwrap(), 32, 0);
+
+    let walk = Connection::open(&stores.old)
+        .unwrap()
+        .query_row("PRAGMA quick_check", [], |row| row.get::<_, String>(0));
+    assert!(!walk.is_ok_and(|found| found == "ok"));
 }
 
 #[tokio::test]

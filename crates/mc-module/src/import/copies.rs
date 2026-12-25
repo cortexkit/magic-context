@@ -69,8 +69,8 @@ struct Kept {
     runtime: Option<Handle>,
 }
 
+/// The timer that removes an unused copy. The next use stops it.
 struct Idle {
-    expires: Instant,
     timer: tokio::task::JoinHandle<()>,
 }
 
@@ -285,18 +285,13 @@ impl Shared {
                 return;
             };
             let mut state = shared.lock();
-            if state
-                .kept
-                .as_ref()
-                .and_then(|kept| kept.idle.as_ref())
-                .is_some_and(|idle| idle.expires == expires)
-            {
+            if state.kept.as_ref().is_some_and(|kept| kept.idle.is_some()) {
                 let kept = state.kept.take();
                 // Removing a file of several gigabytes can take a while.
                 tokio::task::spawn_blocking(move || drop(kept));
             }
         });
-        kept.idle = Some(Idle { expires, timer });
+        kept.idle = Some(Idle { timer });
     }
 }
 

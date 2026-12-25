@@ -51,12 +51,16 @@ impl Copies {
         }
     }
 
+    fn at_each_preparation(&self, hook: impl Fn() + Send + Sync + 'static) {
+        *lock(&self.0.probe.hook) = Some(Box::new(hook));
+    }
+
     /// Hold every preparation until another operation waits for it. The wait
     /// ends after a while, so a rule that broke fails the count below it
     /// instead of hanging the test.
     fn hold_until_shared(&self) {
         let shared = Arc::downgrade(&self.0);
-        *lock(&self.0.probe.hook) = Some(Box::new(move || {
+        self.at_each_preparation(move || {
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
             while std::time::Instant::now() < deadline {
                 // The state and the leading operation hold the attempt too.
@@ -72,7 +76,7 @@ impl Copies {
                 }
                 std::thread::sleep(Duration::from_millis(1));
             }
-        }));
+        });
     }
 }
 
@@ -375,6 +379,9 @@ async fn another_import_sees_what_the_old_store_gained() {
         writer
             .execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
             .unwrap();
+        // The running plugin's WAL is there before the first copy already, so
+        // only its size and time tell of the later write.
+        remember(&writer, &old.folders[1], "written into the WAL");
         let writer = running.then_some(writer);
         let copies = Copies::default();
         let first = machine.project(&copies, "first", 0).await.unwrap();
@@ -390,11 +397,13 @@ async fn another_import_sees_what_the_old_store_gained() {
         assert_eq!(machine.memories(), ["learned later", "memory of project 0"]);
         assert_eq!(machine.copies_on_disk(), 1, "the outdated copy goes");
 
-        // A chat of another import reads the store as it is then, too.
-        old.remember(0, "learned last");
-        let chat = machine.chat(&copies, "third", 1, 2, first_view).await;
-        assert_eq!(chat.unwrap()["result"]["done"]["summaries"], 2);
-        assert_eq!(copies.preparations(), 3);
+        // The chats of other imports read the store as it is then, too.
+        for (chat, import) in ["third", "fourth"].into_iter().enumerate() {
+            old.remember(0, &format!("learned before the {import} import"));
+            let done = machine.chat(&copies, import, chat, 2, first_view).await;
+            assert_eq!(done.unwrap()["result"]["done"]["summaries"], 2);
+            assert_eq!(copies.preparations(), 3 + chat);
+        }
         drop(writer);
     }
 }
@@ -431,6 +440,41 @@ async fn one_import_keeps_its_copy_of_a_changing_store_for_fifteen_minutes() {
     drop(first);
     assert_eq!(machine.copies_on_disk(), 1);
     assert_eq!(count(&second), 1);
+}
+
+#[tokio::test]
+async fn a_write_during_a_preparation_counts_as_a_change() {
+    let old = Old::new();
+    let machine = old.module("module");
+    let copies = Copies::default();
+    let (path, folder, written) = (old.path(), old.folders[0].clone(), AtomicUsize::new(0));
+    copies.at_each_preparation(move || {
+        let writer = crate::retire::metadata::test_guard::open(&path).unwrap();
+        let text = format!(
+            "learned meanwhile {}",
+            written.fetch_add(1, Ordering::SeqCst)
+        );
+        remember(&writer, &folder, &text);
+    });
+    let _first = machine.take(&copies, "first");
+    let _second = machine.take(&copies, "second");
+    assert_eq!(copies.preparations(), 2);
+}
+
+#[tokio::test]
+async fn two_copies_never_need_room_at_the_same_time() {
+    let old = Old::new();
+    let machine = Arc::new(old.module("module"));
+    let copies = Copies::default();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    copies.at_each_preparation({
+        let (machine, seen) = (Arc::clone(&machine), Arc::clone(&seen));
+        move || lock(&seen).push(machine.copies_on_disk())
+    });
+    drop(machine.take(&copies, "first"));
+    old.remember(0, "learned later");
+    drop(machine.take(&copies, "second"));
+    assert_eq!(*lock(&seen), [0, 0]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -573,6 +617,19 @@ async fn the_copy_goes_with_its_owner_and_with_its_last_user() {
     assert_eq!(machine.copies_on_disk(), 1);
     assert!(used.open().is_ok());
     drop(used);
+    assert_eq!(machine.copies_on_disk(), 0);
+}
+
+#[test]
+fn without_a_runtime_for_the_timer_the_copy_goes_with_its_last_user() {
+    let old = Old::new();
+    let machine = old.module("module");
+    let copies = Copies::default();
+    let first = machine.take(&copies, "import");
+    let second = machine.take(&copies, "import");
+    drop(first);
+    assert_eq!(machine.copies_on_disk(), 1);
+    drop(second);
     assert_eq!(machine.copies_on_disk(), 0);
 }
 
