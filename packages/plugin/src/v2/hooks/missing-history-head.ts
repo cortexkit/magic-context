@@ -18,12 +18,12 @@ const taggable = (message: V2Message, finished: ReadonlySet<unknown>) =>
     );
 
 /**
- * Whether the last request of a session went out without the history head. Older releases skipped the whole shared transform
- * when the rows left after the summaries held no user message, so such a request
- * has two marks: no user message in front of its answer, and no tag on the
- * newest row it carried. The transform tags every row it serves, so a request
- * of this release never has the second mark, and neither does one the state was
- * already repaired on.
+ * Whether the last request of a session went out without the history head.
+ * Older releases skipped the whole shared transform when the rows left after the
+ * summaries held no user message, so such a request has two marks: no user
+ * message in front of its answer, and no tag on the newest row it carried. The
+ * transform tags every row it serves, so a request of this release never has the
+ * second mark, and neither does one the state was already repaired on.
  *
  * `messages` are the restored rows in order. What was written after the newest
  * answer (a new prompt) was in no request yet and does not count.
