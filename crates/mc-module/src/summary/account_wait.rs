@@ -150,12 +150,13 @@ pub struct AccountWait {
     pub send: SendKind,
     pub(crate) cause: Cause,
     /// Present only when a runner refused an account, not when routing or a person is waiting.
-    pub(crate) refusal: Option<RunnerAccountRefusal>,
+    /// Boxed, as `no_model` is, to keep the errors that carry a wait small.
+    pub(crate) refusal: Option<Box<RunnerAccountRefusal>>,
     /// An error ending that needs a person, with the runner's message.
     pub(crate) person_ending: Option<String>,
     /// Routing waits because it has no model for the summary, with what it
     /// told the person. Only the run that asked routing first sets it.
-    pub(crate) no_model: Option<NoModel>,
+    pub(crate) no_model: Option<Box<NoModel>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -163,9 +164,11 @@ pub(crate) struct RunnerAccountRefusal {
     credential_id: Option<String>,
 }
 
-fn runner_refusal(code: &str, credential_id: Option<&str>) -> Option<RunnerAccountRefusal> {
-    errors::is_account_wait(code).then(|| RunnerAccountRefusal {
-        credential_id: credential_id.map(str::to_owned),
+fn runner_refusal(code: &str, credential_id: Option<&str>) -> Option<Box<RunnerAccountRefusal>> {
+    errors::is_account_wait(code).then(|| {
+        Box::new(RunnerAccountRefusal {
+            credential_id: credential_id.map(str::to_owned),
+        })
     })
 }
 

@@ -472,7 +472,7 @@ async fn run_inner<C: RunnerClient + Router>(
                                 wait
                             };
                             return Err(SummaryError::AccountWait(AccountWait {
-                                no_model: NoModel::of_refusal(&error),
+                                no_model: NoModel::of_refusal(&error).map(Box::new),
                                 ..wait
                             }));
                         }
@@ -804,7 +804,7 @@ impl SummaryError {
     /// asked a model and then found no other ended because of that model.
     pub(crate) fn no_model(&self) -> Option<&NoModel> {
         match self.bookkeeping() {
-            Self::AccountWait(wait) => wait.no_model.as_ref(),
+            Self::AccountWait(wait) => wait.no_model.as_deref(),
             Self::NoModel { refusal, .. } => Some(refusal),
             _ => None,
         }

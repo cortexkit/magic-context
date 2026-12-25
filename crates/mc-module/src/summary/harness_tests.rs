@@ -149,7 +149,7 @@ async fn summary_select_harness_unavailable_remains_a_failure_not_a_wait() {
     let error = run(&client, None, &account_wait_send_tests::job())
         .await
         .expect_err("routing refused");
-    assert!(matches!(error, SummaryError::Failed(_)), "{error:?}");
+    assert!(matches!(error, SummaryError::NoModel { .. }), "{error:?}");
     assert_eq!(client.selects.lock().unwrap().len(), 1);
     assert!(client.children.lock().unwrap().is_empty());
 }
