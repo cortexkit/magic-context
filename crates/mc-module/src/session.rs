@@ -47,8 +47,24 @@ use crate::view_builder;
 /// destroy to the newest three summaries, which the session can summarize
 /// again if their messages turn out to exist. A session that would lose
 /// more is held instead: it forgets nothing until a later check finds the
-/// messages again ([`Session::hold_transcript_behind`]).
+/// messages again ([`Session::hold_transcript_behind`]). The one exception is
+/// a runner whose chat was restored from a slightly older copy
+/// ([`RESTORE_SPAN_MS`]).
 const IMPLICIT_FORGET_LIMIT: usize = 3;
+
+/// How long before the chat's newest summary, in milliseconds, another
+/// summary may have been written and still count as lost to a restore, when
+/// the runner no longer holds the messages both end on. A backup copies the
+/// databases and the runner's chats within minutes of each other, so a
+/// restore can only lose summaries written shortly before the newest one; a
+/// runner fault that loses more reaches summaries written long before it.
+/// What is forgotten here has to be paid for again, so this bounds the loss
+/// to the work of about an hour.
+const RESTORE_SPAN_MS: u64 = 60 * 60 * 1000;
+
+/// How many summaries' last messages one read asks for when ck-mc looks for
+/// the newest summary a restored chat still holds.
+const RESTORE_READ_BATCH: usize = 64;
 
 /// How many views offered in a row because the runner lost ck-mc's view may
 /// end refused or dropped, with no new message since each was built, before
@@ -796,9 +812,10 @@ enum SummaryCheck {
     ReadFailed {
         cut_refused: Option<crate::client::ClientError>,
     },
-    /// At most [`IMPLICIT_FORGET_LIMIT`] summaries failed. They cover the
-    /// messages from `forget_from` on, which a revert ck-mc did not hear
-    /// about may have removed, and may be forgotten.
+    /// At most [`IMPLICIT_FORGET_LIMIT`] summaries failed, or more that a
+    /// restore of the runner's chat explains ([`Session::lost_to_restore`]).
+    /// They cover the messages from `forget_from` on, which the transcript
+    /// no longer holds, and may be forgotten.
     Whole { forget_from: Option<u64> },
     /// More summaries failed than may be forgotten on that inference.
     Behind { failed: usize },

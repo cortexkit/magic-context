@@ -156,9 +156,10 @@ impl Session {
                 // reported: the inference is that a revert removed every
                 // message after the runner's newest entry. It may forget the
                 // summaries that end after that entry only within the bound
-                // Setup's check keeps (see `IMPLICIT_FORGET_LIMIT`); past it,
-                // they would all fail that check too, and the session is
-                // held instead. No read is needed to count them.
+                // Setup's check keeps (see `IMPLICIT_FORGET_LIMIT`); past it
+                // the session is held instead, and the next notice's check
+                // decides whether a restore explains the loss. No read is
+                // needed to count them.
                 let past = self
                     .summaries
                     .iter()

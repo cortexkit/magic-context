@@ -3,6 +3,14 @@
 //! the cut they allow.
 
 use super::*;
+use cortexkit_role_compaction::read::Entry;
+
+/// Whether `entries` hold the message `mid` at `ordinal`.
+fn holds(entries: &[Entry], mid: &str, ordinal: i64) -> bool {
+    entries
+        .iter()
+        .any(|entry| entry.mid == mid && entry.ordinal == ordinal as u64)
+}
 
 impl Session {
     /// Whether the session holds all its summaries: false while those of a
@@ -71,7 +79,9 @@ impl Session {
     /// trusts `mc.db`: reading starts where its summaries end, `m[0]` is
     /// rendered again ([`Session::adopt_stored_summaries`]), views not yet
     /// confirmed are dropped, and the next view moves the cut back, so the
-    /// summarizer covers those messages again.
+    /// summarizer covers those messages again. Drops the model asked for that
+    /// only those views carried are queued again: with the cut moved back
+    /// the runner sends their parts once more.
     pub(super) fn distrust_state_ahead_of_summaries(&mut self) {
         let (cut, covered) = (self.cut, self.summarized_through());
         if !self.adopt_stored_summaries() {
@@ -85,7 +95,9 @@ impl Session {
         );
         // Views saved before the restart may rest on those summaries too.
         // Setup reads back the one the runner applies before any is built.
-        self.unconfirmed.clear();
+        let discarded = std::mem::take(&mut self.unconfirmed);
+        self.restore_unconfirmed_stamps(&discarded, |_| true);
+        self.restore_unconfirmed_keep(&discarded);
         self.latest = None;
     }
 
@@ -329,8 +341,10 @@ impl Session {
     /// notice and ride while the session is held. Walks from the newest
     /// summary as a reported revert does, and permits forgetting the
     /// summaries that failed only while there are at most
-    /// [`IMPLICIT_FORGET_LIMIT`] of them. It reads at most one message more
-    /// than that limit.
+    /// [`IMPLICIT_FORGET_LIMIT`] of them, or while a restore of the runner's
+    /// chat explains them all ([`Session::lost_to_restore`]). It reads at
+    /// most one message more than that limit, unless the times of the
+    /// summaries read by then allow a restore.
     pub(super) async fn check_summaries<C: RunnerClient>(&self, client: &C) -> SummaryCheck {
         let walk = match self
             .walk_summaries(client, 1, false, Some(IMPLICIT_FORGET_LIMIT + 1))
@@ -347,11 +361,114 @@ impl Session {
             SummaryCheck::Whole {
                 forget_from: walk.invalid_from,
             }
+        } else if let Some(first) = self.lost_to_restore(client, walk.failed).await {
+            let from = self.summaries[first].start_message as u64;
+            tracing::warn!(
+                session = %self.key.session,
+                forgotten_count = self.summaries.len() - first,
+                from_ordinal = from,
+                "ck-mc: session: the runner's chat is an older copy that ends before the newest summaries, all written shortly before the last one; they are forgotten and the session goes on"
+            );
+            SummaryCheck::Whole {
+                forget_from: Some(from),
+            }
         } else {
             SummaryCheck::Behind {
                 failed: walk.failed,
             }
         }
+    }
+
+    /// Whether a restore explains that the transcript lacks the messages the
+    /// newest summaries end on: the runner's chat came from a slightly older
+    /// copy than `mc.db`. Returns the position of the oldest summary lost
+    /// that way, or `None` when only a runner fault, or a revert ck-mc did
+    /// not hear about, explains the loss; a read that fails or a summary
+    /// without the id to look up proves nothing and counts as `None` too.
+    ///
+    /// Both must hold: every lost summary was written within
+    /// [`RESTORE_SPAN_MS`] of the newest one, by the row's own time (one
+    /// without a time counts as old); and the transcript is this chat, since
+    /// the summary before the lost ones still ends on its message, or, when
+    /// all are lost, the first one starts on its message.
+    ///
+    /// The newest `failed` summaries are known to be lost. Their times come
+    /// first, so a loss they rule out costs no read.
+    async fn lost_to_restore<C: RunnerClient>(&self, client: &C, failed: usize) -> Option<usize> {
+        let summaries: &[SummaryIndex] = &self.summaries;
+        let newest = summaries.last()?.created_at;
+        let recent = |summary: &SummaryIndex| {
+            newest > 0
+                && summary.created_at > 0
+                && newest.abs_diff(summary.created_at) <= RESTORE_SPAN_MS
+        };
+        let mut lost = summaries.len() - failed;
+        if !summaries[lost..].iter().all(recent) {
+            return None;
+        }
+        while lost > 0 {
+            // The summaries that may be lost too, and the first one whose
+            // time says it can't be.
+            let batch = summaries[..lost]
+                .iter()
+                .rev()
+                .take(RESTORE_READ_BATCH)
+                .take_while(|summary| recent(summary))
+                .count()
+                .saturating_add(1)
+                .min(RESTORE_READ_BATCH)
+                .min(lost);
+            let read = &summaries[lost - batch..lost];
+            let ids = read
+                .iter()
+                .map(|summary| summary.end_message_id.clone())
+                .collect();
+            let held = self.entries_named(client, ids).await?;
+            for summary in read.iter().rev() {
+                if summary.end_message_id.is_empty() {
+                    return None;
+                }
+                if holds(&held, &summary.end_message_id, summary.end_message) {
+                    return Some(lost);
+                }
+                if !recent(summary) {
+                    return None;
+                }
+                lost -= 1;
+            }
+        }
+        let first = &summaries[0];
+        let held = self
+            .entries_named(client, vec![first.start_message_id.clone()])
+            .await?;
+        holds(&held, &first.start_message_id, first.start_message).then_some(0)
+    }
+
+    /// The messages with these ids that the runner holds, or `None` when the
+    /// read failed. Empty ids are left out.
+    async fn entries_named<C: RunnerClient>(
+        &self,
+        client: &C,
+        mut ids: Vec<String>,
+    ) -> Option<Vec<Entry>> {
+        ids.retain(|id| !id.is_empty());
+        if ids.is_empty() {
+            return Some(Vec::new());
+        }
+        let reader = self.read_wait.reader(client);
+        let read = crate::reads::named_detail(
+            &reader,
+            &self.key,
+            ids,
+            self.limits,
+            Detail::Compact,
+            |mids| Select::Mids { mids },
+        )
+        .await;
+        if !reader.skipped() {
+            self.count_read(read.as_ref().ok().map(Vec::len));
+        }
+        read.ok()
     }
 
     /// Walk the summaries that cover `from` or later, newest first, reading
@@ -426,9 +543,7 @@ impl Session {
                     });
                 }
             };
-            if entries.iter().any(|entry| {
-                entry.mid == summary.end_message_id && entry.ordinal == summary.end_message as u64
-            }) {
+            if holds(&entries, &summary.end_message_id, summary.end_message) {
                 break;
             }
             walk.invalid_from = Some(summary.start_message as u64);

@@ -827,7 +827,7 @@ impl Session {
     /// Put back into the queue the parts the agent asked to remove with
     /// `ctx_reduce` that the discarded views had taken off it, leaving parts
     /// queued since then untouched.
-    fn restore_unconfirmed_stamps(
+    pub(super) fn restore_unconfirmed_stamps(
         &mut self,
         discarded: &[Unconfirmed],
         restore: impl Fn(&lanes::PartKey) -> bool,
@@ -845,7 +845,7 @@ impl Session {
         }
     }
 
-    fn restore_unconfirmed_keep(&mut self, discarded: &[Unconfirmed]) {
+    pub(super) fn restore_unconfirmed_keep(&mut self, discarded: &[Unconfirmed]) {
         if self.pending_keep.is_none() {
             if let Some(before) = discarded
                 .iter()
@@ -969,6 +969,9 @@ impl Session {
         }
         if let Some(view) = &answer.view {
             self.reset_transcript_retry();
+            if own && view.version < self.version && self.shows_another_m0(view) {
+                self.baseline = None;
+            }
             self.version = self.version.max(view.version);
             // A different provider owns its cut and edits. Only its
             // version is a floor for our whole replacement.
@@ -980,6 +983,24 @@ impl Session {
         self.latest = answer.view.filter(|_| own);
         self.latest_unknown = false;
         self.app_adopt_head();
+    }
+
+    /// Whether `view` shows an `m[0]` other than the one the session's
+    /// baseline renders. A runner restored from a copy older than ck-mc's
+    /// saved state applies a view from before the last fold. Until the next
+    /// fold ck-mc keeps the `m[0]` the runner shows and puts in `m[1]` only
+    /// what is newer than the baseline, so the summaries that entered `m[0]`
+    /// with that fold would be shown nowhere while the cut hides their
+    /// messages. Without the baseline the next view renders the whole head.
+    fn shows_another_m0(&self, view: &View) -> bool {
+        let Some(baseline) = &self.baseline else {
+            return false;
+        };
+        let kept = crate::neutral::without_tag_notation(&baseline.m0);
+        view.edits.iter().any(|edit| {
+            matches!(&edit.op, EditOp::Insert { message, .. }
+                if message.id == head::M0_ID && message.texts != [kept.as_str()])
+        })
     }
 
     async fn rewind_unconfirmed_cut<C: RunnerClient>(

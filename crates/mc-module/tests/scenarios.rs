@@ -45,6 +45,8 @@ mod closed_switch;
 mod lifecycle_scenarios;
 #[path = "scenarios/one_summarizer.rs"]
 mod one_summarizer;
+#[path = "scenarios/restored_stores.rs"]
+mod restored_stores;
 #[path = "scenarios/signed_floor.rs"]
 mod signed_floor;
 #[path = "scenarios/size_refusal.rs"]

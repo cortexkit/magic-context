@@ -1,7 +1,9 @@
 //! With no revert reported, ck-mc forgets at most the newest three summaries
 //! whose last message the transcript no longer holds. A transcript that
 //! fails more of them holds the session instead, with every summary kept
-//! (see `IMPLICIT_FORGET_LIMIT`).
+//! (see `IMPLICIT_FORGET_LIMIT`), unless all of them were written shortly
+//! before the newest one and the transcript is still this chat, as after a
+//! restore of the runner's chat from a slightly older copy.
 
 use super::*;
 use crate::test_log::Capture;
@@ -10,6 +12,11 @@ use cortexkit_role_compaction::ride::RideCause;
 /// How many summaries the session has, each covering `SPAN` messages.
 const SUMMARIES: u64 = 20;
 const SPAN: u64 = 5;
+/// When the newest summary was written, and how far apart the others are
+/// unless a test says otherwise.
+const NEWEST_AT: i64 = 1_800_000_000_000;
+const DAY: i64 = 24 * 60 * 60 * 1000;
+const MINUTE: i64 = 60 * 1000;
 /// The transcript: the summarized messages, then ten more.
 const MESSAGES: u64 = SUMMARIES * SPAN + 10;
 /// The name the hold and its release are logged under.
@@ -139,6 +146,12 @@ impl Fixture {
     /// [`Fixture::new`] with `count` summaries, covering messages 1 to
     /// `count * SPAN`.
     async fn with_summaries(label: &str, count: u64) -> Self {
+        Self::written(label, count, |k| NEWEST_AT - (count - k) as i64 * DAY).await
+    }
+
+    /// [`Fixture::with_summaries`] with summary `k` (counting from 1)
+    /// written at `at(k)`.
+    async fn written(label: &str, count: u64, at: impl Fn(u64) -> i64) -> Self {
         let log = crate::test_log::capture();
         let (mut session, client, route, setup, settings) = fixture();
         let dir = scratch(label);
@@ -147,8 +160,8 @@ impl Fixture {
             let (start, end) = ((k - 1) * SPAN + 1, k * SPAN);
             db.with_connection(|conn| {
                 conn.execute(
-                    "INSERT INTO compartments (session_id, sequence, start_message, end_message, start_message_id, end_message_id, title, content, p1, created_at, harness) VALUES ('s1', ?1, ?2, ?3, ?4, ?5, 'work', 'what happened', 'what happened', 1, 'mock')",
-                    rusqlite::params![k as i64, start as i64, end as i64, format!("m{start}"), format!("m{end}")],
+                    "INSERT INTO compartments (session_id, sequence, start_message, end_message, start_message_id, end_message_id, title, content, p1, created_at, harness) VALUES ('s1', ?1, ?2, ?3, ?4, ?5, 'work', 'what happened', 'what happened', ?6, 'mock')",
+                    rusqlite::params![k as i64, start as i64, end as i64, format!("m{start}"), format!("m{end}"), at(k)],
                 )
                 .map_err(|error| error.to_string())
             })
@@ -552,5 +565,99 @@ async fn a_transcript_ending_before_the_cut_forgets_the_two_summaries_a_missed_r
     assert_eq!(fixture.session.summaries.len(), 18);
     assert_eq!(fixture.session.cut, Some(90));
     assert!(fixture.session.index_ready);
+    assert_eq!(hold_lines(&fixture.log, "ERROR"), 0);
+}
+
+/// The newest eight summaries (13 to 20) written a minute apart, the others
+/// a day apart.
+fn eight_recent(k: u64) -> i64 {
+    let before = (SUMMARIES - k) as i64;
+    NEWEST_AT - before * if k > 12 { MINUTE } else { DAY }
+}
+
+/// Setup against `entries` with summaries written as `at` says holds the
+/// session with its state unchanged. Returns how many reads it cost.
+async fn holds_every_summary(label: &str, at: impl Fn(u64) -> i64, entries: Vec<Entry>) -> usize {
+    let mut fixture = Fixture::written(label, SUMMARIES, at).await;
+    let kept = fixture.kept();
+    fixture.transcript(entries);
+    let reads = fixture.client.reads.lock().unwrap().len();
+    fixture.set_up().await;
+    assert_eq!(fixture.rows(), SUMMARIES as usize, "summary rows deleted");
+    assert_eq!(fixture.kept(), kept);
+    assert!(fixture.held(), "the session is not held");
+    let reads = fixture.client.reads.lock().unwrap().len() - reads;
+    reads
+}
+
+#[tokio::test]
+async fn a_setup_against_a_chat_restored_from_an_older_copy_forgets_eight_recent_summaries() {
+    let mut fixture = Fixture::written("restored-eight", SUMMARIES, eight_recent).await;
+    // The restored chat ends on message 60, where summary 12 does, and went
+    // on with new messages.
+    fixture.transcript(reverted_after(60, 65));
+    let reads = fixture.client.reads.lock().unwrap().len();
+    fixture.set_up().await;
+    let named = fixture.client.reads.lock().unwrap()[reads..]
+        .iter()
+        .filter(|read| matches!(read.select, Select::Mids { .. }))
+        .count();
+    assert_eq!(fixture.rows(), 12);
+    assert_eq!(fixture.session.summaries.len(), 12);
+    assert_eq!(fixture.session.cut, Some(60));
+    assert!(fixture.session.index_ready, "the session is not ready");
+    assert_eq!(hold_lines(&fixture.log, "ERROR"), 0);
+    // The first four one by one, as ever, and the others together.
+    assert!(named <= IMPLICIT_FORGET_LIMIT + 2, "{named} reads by id");
+}
+
+#[tokio::test]
+async fn a_setup_against_an_older_copy_with_one_old_summary_lost_holds() {
+    // Summary 14 of the eight lost was written two hours before the newest.
+    let old = |k| match k {
+        14 => NEWEST_AT - 120 * MINUTE,
+        k => eight_recent(k),
+    };
+    holds_every_summary("restored-one-old", old, reverted_after(60, 65)).await;
+}
+
+#[tokio::test]
+async fn a_setup_whose_first_failed_summaries_are_old_reads_no_further() {
+    let reads = holds_every_summary(
+        "restored-old-first",
+        |k| NEWEST_AT - (SUMMARIES - k) as i64 * DAY,
+        reverted_after(60, 65),
+    )
+    .await;
+    assert_eq!(reads, IMPLICIT_FORGET_LIMIT + 1);
+}
+
+#[tokio::test]
+async fn a_setup_against_an_unrelated_transcript_holds_however_recent_the_summaries() {
+    holds_every_summary("unrelated-eight-recent", eight_recent, unrelated()).await;
+    // Nor when no summary is old enough to prove anything.
+    let all_recent = |k| NEWEST_AT - (SUMMARIES - k) as i64 * MINUTE;
+    holds_every_summary("unrelated-all-recent", all_recent, unrelated()).await;
+}
+
+#[tokio::test]
+async fn a_setup_against_an_older_copy_with_an_undated_summary_lost_holds() {
+    let undated = |k| match k {
+        14 => 0,
+        k => eight_recent(k),
+    };
+    holds_every_summary("restored-undated", undated, reverted_after(60, 65)).await;
+}
+
+#[tokio::test]
+async fn a_setup_against_a_copy_from_before_every_summary_forgets_them_by_the_first_message() {
+    let all_recent = |k| NEWEST_AT - (SUMMARIES - k) as i64 * MINUTE;
+    let mut fixture = Fixture::written("restored-all", SUMMARIES, all_recent).await;
+    // Only messages 1 to 3 are left, before the end of summary 1.
+    fixture.transcript(reverted_after(3, 8));
+    fixture.set_up().await;
+    assert_eq!(fixture.rows(), 0);
+    assert_eq!(fixture.session.cut, None);
+    assert!(fixture.session.index_ready, "the session is not ready");
     assert_eq!(hold_lines(&fixture.log, "ERROR"), 0);
 }
