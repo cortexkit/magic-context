@@ -66,7 +66,7 @@ const PROMPTS = [
 
 for (const host of kiroHosts)
 	describe(`Kiro on Oh My Pi ${host.version}`, () => {
-		// Goes red without the rewriting in the prediction: the second and third
+		// Goes red when the check expects the icons themselves: the second and third
 		// prompt are refused, and with an icon in the history every later one.
 		test("one session with three prompts is sent", async () => {
 			const session = kiroSession(host, claude);
@@ -261,10 +261,16 @@ describe("rows another extension adds behind the plugin", () => {
 		// icon: the copy would pass as another extension's row.
 		test(`${api}: a copy of a session message is refused, with or without the notice`, async () => {
 			const old = user(`an old prompt with ${ICON} in it`);
-			for (const index of [2, 6]) {
-				const refusal = await run(api, at(index, old), undefined, [old]);
-				expect(refusal).toContain("reason=session-content");
-			}
+			// The host builds this one from the list, not from the content.
+			const rich = {
+				...user("not read"),
+				richText: [`old ${ICON} at `, { type: "image", n: 1, ref: 1 }, "."],
+			};
+			for (const row of [old, rich])
+				for (const index of [2, 6]) {
+					const refusal = await run(api, at(index, row), undefined, [row]);
+					expect(refusal).toContain("reason=session-content");
+				}
 		});
 	}
 });
