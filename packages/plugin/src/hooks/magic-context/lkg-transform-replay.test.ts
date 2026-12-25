@@ -18,6 +18,7 @@ import {
 import {
     captureSlot,
     getSlot,
+    legacyLkgContentDigest,
     lkgContentDigest,
     messageContentFields,
     noteEntry,
@@ -292,6 +293,66 @@ describe("LKG transform replay", () => {
             }),
         ).toEqual(replay);
         expect(stages).toEqual(["savedRequestLoad", "identityCheck", "replayRebuild"]);
+    });
+
+    /** A whole request saved in the middle of a turn, then the host changes its last row. */
+    function changedLastRow(sessionId: string) {
+        const input = [user("u0", 1), assistant("a1", 2, [{ type: "text", text: "one" }])];
+        input.push(assistant("a2", 3, [{ type: "text", text: "two" }]));
+        const request = { sessionId, modelKey: "test/model", providerKey: "test" };
+        captureLkgSlot({ ...request, input, output: input, completeOutput: "changeable" });
+        const messages = structuredClone(input);
+        messages[2] = assistant("a2", 3, [{ type: "text", text: "changed" }]);
+        return { messages, replay: () => replayLkg({ ...request, messages }) };
+    }
+
+    test("a changed row shortens only the copy that was saved as changeable", () => {
+        resetLkgSlotsForTest();
+        const own = changedLastRow("changed-row");
+        const replay = own.replay();
+        expect(replay.ok && replay.messages).toEqual(own.messages);
+        // Another process saved the same rows for a model that needs the whole
+        // request; this process loads that copy after dropping its own.
+        const foreign = getSlot("changed-row")!;
+        captureSlot("changed-row", { ...foreign, capturedAt: foreign.capturedAt + 1 });
+        expect(own.replay().ok).toBe(false);
+    });
+
+    test("another message in the place of a saved one shortens the copy before it", () => {
+        resetLkgSlotsForTest();
+        const { messages, replay } = changedLastRow("replaced-row");
+        messages[2] = assistant("a3", 3, [{ type: "text", text: "two" }]);
+        const note = noteEntry("replaced-row", messages);
+        expect(note).toMatchObject({ anchorIndex: 1, shortened: true });
+        const result = replay();
+        expect(result.ok && result.messages).toEqual(messages);
+    });
+
+    test("a copy saved with digests of the former format still replays, until a row changes", () => {
+        const input = [user("u0", 1), assistant("a1", 2, [{ type: "text", text: "one" }])];
+        const request = {
+            sessionId: "former-digests",
+            modelKey: "test/model",
+            providerKey: "test",
+        };
+        const messages = [...structuredClone(input), user("u1", 3)];
+        const save = () => {
+            resetLkgSlotsForTest();
+            captureLkgSlot({ ...request, input, output: input, completeOutput: true });
+            captureSlot(request.sessionId, {
+                ...getSlot(request.sessionId)!,
+                inputContentDigests: input.map((message) => legacyLkgContentDigest(message)!),
+            });
+        };
+        save();
+        const replay = replayLkg({ ...request, messages });
+        expect(replay.ok && replay.messages).toEqual(messages);
+        save();
+        messages[1] = assistant("a1", 2, [{ type: "text", text: "changed" }]);
+        expect(replayLkg({ ...request, messages })).toEqual({
+            ok: false,
+            reason: "lkg_content_mismatch",
+        });
     });
 
     test("projects only anchor fields without retaining message parts", () => {

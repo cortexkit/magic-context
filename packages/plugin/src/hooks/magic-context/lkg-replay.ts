@@ -560,8 +560,8 @@ function entryIdsAreValid(slot: LkgSlot, entryIds: string[]): boolean {
  * digest of the same message; with none to compare, it does not match.
  */
 function entryContentIsValid(slot: LkgSlot, entry: LkgEntryNote): boolean {
-    const { entryInputIds: ids, entryContentDigests: digests } = entry;
-    const unchanged = unchangedLkgInputRows(slot, ids, digests, entry.entryLegacyContentDigests);
+    const { entryContentDigests, entryLegacyContentDigests } = entry;
+    const unchanged = unchangedLkgInputRows(slot, entryContentDigests, entryLegacyContentDigests);
     return unchanged === slot.inputContentDigests.length;
 }
 

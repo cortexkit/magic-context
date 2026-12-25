@@ -5072,6 +5072,8 @@ export function createTransform(deps: TransformDeps) {
         // to reproduce those bytes after restart. OpenCode 2 saves every request
         // complete, because the rows of a running turn go out tagged and a replay
         // that took them from the host would send them without their tags.
+        // OpenCode 1 has the same gap. It is left out only because nothing has
+        // shown yet which rows its host changes in the middle of a turn.
         //
         // Once captureLkgSlot below has taken this pass's output, the request is
         // decided: nothing after it may turn the pass into a refusal, or the

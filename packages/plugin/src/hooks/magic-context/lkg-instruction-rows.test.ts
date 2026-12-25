@@ -129,6 +129,8 @@ test("LKG instruction rows: post-anchor retirements stay retired while the untou
         change(invalid);
         const fallback = buildLkgPrefix(input, invalid)!;
         expect(fallback.anchorIndex).toBe(0);
+        // Nor may a copy of the whole request hold it.
+        expect(buildLkgPrefix(input, invalid, "changeable")).toEqual(fallback);
         expect(fallback.jsonPrefix).toBe(JSON.stringify(output.slice(0, 1)));
         expect(
             captureLkgSlot({

@@ -196,14 +196,21 @@ function serializeSlotMetadata(slot: LkgSlot) {
     };
 }
 
-function slotFingerprint(slot: LkgSlot, metadata = serializeSlotMetadata(slot)): string {
+function slotFingerprint(
+    slot: LkgSlot,
+    prefixHash = layoutLkgPrefix(slot.jsonPrefix).hash,
+    metadata = serializeSlotMetadata(slot),
+): string {
     // capturedAt is the time of this capture, not part of the served request.
+    // The text is represented by the hash its slices are stored with, which a
+    // save needs anyway: serializing and hashing it here again is a second walk
+    // over megabytes on every step.
     // JSON strings contain no `LF` characters. This lets `LF` divide the fields.
     return createHash("sha256")
         .update(
             [
                 JSON.stringify([
-                    slot.jsonPrefix,
+                    prefixHash,
                     slot.lastInputMessageId,
                     slot.modelKey,
                     slot.providerKey,
@@ -240,12 +247,12 @@ function persistLkgSlot(
     // Prepare metadata before BEGIN so a different connection can get the write lock.
     // Callers must receive errors that occur before the write.
     const metadata = serializeSlotMetadata(slot);
-    const fingerprint = slotFingerprint(slot, metadata);
+    const layout = layoutLkgPrefix(slot.jsonPrefix);
+    const fingerprint = slotFingerprint(slot, layout.hash, metadata);
     if (!publishMetadata && persistedFingerprints.get(db)?.get(sessionId) === fingerprint) {
         const durable = loadPersistedLkgSlot(db, sessionId);
         if (durable && slotFingerprint(durable) === fingerprint) return "committed";
     }
-    const layout = layoutLkgPrefix(slot.jsonPrefix);
     try {
         const committed = db
             .transaction(() => {

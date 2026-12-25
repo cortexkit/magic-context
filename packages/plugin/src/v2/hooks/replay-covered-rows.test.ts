@@ -196,6 +196,62 @@ for (const [name, kept, change] of [
         }
     }, 60000);
 
+test("the host changed the first row behind the summary: the replay repeats the history head and sends the host's rows", async () => {
+    const s = await session(77306);
+    const { f } = s;
+    try {
+        f.compartment(4);
+        await s.request();
+        await s.step();
+        // The summary ends behind the newest user message.
+        f.compartment(f.rows.length - 1);
+        await s.step(900000);
+        const first = f.rows.at(-1)!.id;
+        const before = await s.step();
+        expect(ids(before)[HEAD_IDS.length]).toBe(first);
+        f.edit(first, "Changed by the host.");
+        s.failNext();
+        const after = await s.step();
+        expect(after.error).toBeUndefined();
+        expect(replayed(after)).toBe(true);
+        expect(messages(after).slice(0, 2)).toEqual(messages(before).slice(0, 2));
+        const host = after.input.map((message) => JSON.stringify(message));
+        const start = after.input.findIndex(({ id }) => id === first);
+        expect(messages(after).slice(2)).toEqual(host.slice(start));
+        expect(messages(after)[2]).toContain("Changed by the host.");
+    } finally {
+        await s.cleanup();
+    }
+}, 60000);
+
+test("the host changed an instruction row at the very end of the saved request: everything before it stays as sent", async () => {
+    const s = await session(77307, { tags: true });
+    const { f } = s;
+    try {
+        f.compartment(4);
+        await s.request();
+        f.user("One step, please.", 1000);
+        await s.request();
+        await s.step();
+        f.instruction("Today's date is now: Friday.");
+        const row = f.rows.at(-1)!.id;
+        const before = await s.request();
+        expect(messages(before).at(-1)).toContain("Friday");
+        f.edit(row, "Changed by the host.");
+        s.failNext();
+        const after = await s.step();
+        expect(after.error).toBeUndefined();
+        expect(replayed(after)).toBe(true);
+        const same = messages(before).length - 1;
+        expect(messages(after).slice(0, same)).toEqual(messages(before).slice(0, same));
+        // The changed row, then the new step and its tool result.
+        expect(messages(after)[same]).toContain("Changed by the host.");
+        expect(messages(after)).toHaveLength(same + 3);
+    } finally {
+        await s.cleanup();
+    }
+}, 60000);
+
 test("the host changed a row behind the newest user message on a model that binds thinking to its prefix: the turn is refused", async () => {
     const s = await session(77304, {
         tags: true,

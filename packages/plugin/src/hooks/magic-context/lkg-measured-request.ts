@@ -7,6 +7,7 @@ import {
     acknowledgeSystemPromptDelivery,
     clearSystemPromptDelivery,
 } from "./system-prompt-delivery";
+import { textProofHash } from "./text-proof";
 import type { MessageLike } from "./transform-operations";
 
 export type LkgRequestIdentity =
@@ -39,7 +40,13 @@ export function lkgProviderInputTotal(tokens?: {
         : Number.NaN;
 }
 
-function identity(slot: LkgSlot): string {
+/**
+ * Tells one saved copy from another within this process; never stored. The text
+ * can be megabytes and every step of a turn saves a copy, so Bun's fast hash
+ * stands in for it where it exists. The capture time and the digest of every
+ * input row are compared as well.
+ */
+export function lkgSlotIdentity(slot: LkgSlot): string {
     return createHash("sha256")
         .update(
             JSON.stringify([
@@ -52,7 +59,11 @@ function identity(slot: LkgSlot): string {
                 slot.inputContentDigests,
             ]),
         )
-        .update(slot.jsonPrefix)
+        .update(
+            textProofHash
+                ? `${slot.jsonPrefix.length}:${textProofHash.xxHash3(slot.jsonPrefix)}`
+                : slot.jsonPrefix,
+        )
         .digest("hex");
 }
 
@@ -125,7 +136,7 @@ export function noteCapturedLkgRequest(args: {
     }
     captures.set(args.sessionId, {
         request,
-        slot: identity(args.slot),
+        slot: lkgSlotIdentity(args.slot),
         prefixCount: args.prefixCount ?? (JSON.parse(args.slot.jsonPrefix) as unknown[]).length,
         envelope: envelope(
             request.modelKey,
@@ -205,7 +216,7 @@ export function measuredLkgPrefix(args: {
     if (
         !capture?.usage ||
         !args.slot ||
-        capture.slot !== identity(args.slot) ||
+        capture.slot !== lkgSlotIdentity(args.slot) ||
         capture.request.modelKey !== args.modelKey ||
         capture.envelope !==
             envelope(args.modelKey, args.systemPromptTokens, args.agentName, args.sessionId)

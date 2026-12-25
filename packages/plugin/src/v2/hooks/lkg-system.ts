@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { lkgSlotIdentity } from "../../hooks/magic-context/lkg-measured-request";
 import type { LkgSlot } from "../../hooks/magic-context/lkg-slot";
 import {
     clonePreservingInstances,
@@ -25,23 +26,6 @@ export interface V2LkgSystemReplayLimits {
 // messages. JSON also escapes lone surrogates before conversion to UTF-8.
 function requestDigest(value: unknown): string {
     return createHash("sha256").update(JSON.stringify(value)).digest("hex");
-}
-
-function identity(slot: LkgSlot): string {
-    return createHash("sha256")
-        .update(
-            JSON.stringify({
-                capturedAt: slot.capturedAt,
-                captureSequence: slot.captureSequence,
-                rowVersion: slot.rowVersion,
-                modelKey: slot.modelKey,
-                providerKey: slot.providerKey,
-                inputIdSeq: slot.inputIdSeq,
-                inputContentDigests: slot.inputContentDigests,
-            }),
-        )
-        .update(slot.jsonPrefix)
-        .digest("hex");
 }
 
 /**
@@ -120,7 +104,7 @@ export class V2LkgSystemReplay {
         // Drop the previous entry first: a capture that cannot be kept must
         // leave a replay miss, not the older request.
         this.removeSession(sessionId);
-        const slotDigest = identity(slot);
+        const slotDigest = lkgSlotIdentity(slot);
         const inputDigest = hostInputDigest(input);
         const servedDigest = containsHostInstance(served)
             ? `private:${this.nextPrivateServedKey++}`
@@ -177,7 +161,7 @@ export class V2LkgSystemReplay {
         // Slot reads return copies. Match their content identity, not object identity.
         // After restart, the system served with the snapshot is unknown. A
         // successful transform must capture the system and messages together again.
-        if (saved.slot !== identity(slot) || saved.inputDigest !== hostInputDigest(input))
+        if (saved.slot !== lkgSlotIdentity(slot) || saved.inputDigest !== hostInputDigest(input))
             return undefined;
         const shared = this.served.get(saved.servedDigest);
         if (!shared) {

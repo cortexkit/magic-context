@@ -862,17 +862,19 @@ export function dropSlot(sessionId: string, reason?: string): void {
     if (pass !== undefined) hydrationAttemptBySession.set(sessionId, pass);
 }
 
-/** How many of the saved input rows the host still sends unchanged, counted from the start. */
+/**
+ * How many of the saved input rows the host still sends unchanged, counted from
+ * the start. An OpenCode digest covers the message's id, so another message in
+ * the same place counts as changed. Pi's does not; its caller compares the ids.
+ */
 export function unchangedLkgInputRows(
     slot: LkgSlot,
-    ids: readonly string[],
     digests: readonly (string | null)[],
     legacyDigests = digests,
 ): number {
-    const changed = slot.inputContentDigests.findIndex((digest, index) => {
-        const current = isLegacyLkgDigest(digest) ? legacyDigests : digests;
-        return slot.inputIdSeq[index] !== ids[index] || digest !== current[index];
-    });
+    const changed = slot.inputContentDigests.findIndex(
+        (digest, index) => digest !== (isLegacyLkgDigest(digest) ? legacyDigests : digests)[index],
+    );
     return changed < 0 ? slot.inputContentDigests.length : changed;
 }
 
@@ -892,7 +894,7 @@ export function noteEntry(sessionId: string, input: MessageLike[]): LkgEntryNote
     // hash every message after the anchor again.
     const digests = sharedLkgEntryDigests.digests(sessionId, messages).digests;
     const [capturedAt, floor = Infinity] = lkgReplayFloors.peek(sessionId) ?? [];
-    const unchanged = unchangedLkgInputRows(slot, entryInputIds, digests);
+    const unchanged = unchangedLkgInputRows(slot, digests);
     const shortened =
         capturedAt === slot.capturedAt && unchanged > floor && unchanged < slot.inputIdSeq.length;
     const anchorIndex = shortened ? unchanged - 1 : entryInputIds.indexOf(slot.lastInputMessageId);
