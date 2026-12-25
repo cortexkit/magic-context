@@ -14,12 +14,18 @@ mod retire_tests;
 #[path = "wrapup_switch_view_tests.rs"]
 mod switch_view_tests;
 
+// Why a wrap-up has no model, on this file's fixture.
+#[path = "wrapup_no_model_tests.rs"]
+mod no_model_tests;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
     Failed,
     Empty,
     Account,
     RouteUnavailable,
+    /// Routing has no model and names no time to ask again.
+    NoModel,
     Publish,
     BlockedResult,
     HoldPublication,
@@ -84,14 +90,18 @@ impl Script {
     pub(super) fn route_wait(&self) -> Option<crate::routing::RouteError> {
         let reason = match self.mode() {
             Mode::Account => "quota_or_cooldown",
-            Mode::RouteUnavailable => "no_available_model",
+            Mode::RouteUnavailable | Mode::NoModel => "no_available_model",
             _ => return None,
         };
+        let mut detail = json!({"reason": reason});
+        if self.mode() != Mode::NoModel {
+            detail["reset_at_ms"] = json!(EPOCH + 12 * MS_PER_MINUTE);
+        }
         self.waits.lock().unwrap().push(self.at_ms());
         Some(crate::routing::RouteError {
             code: "no_route".into(),
             message: "fixture wait".into(),
-            detail: Some(json!({"reason": reason, "reset_at_ms": EPOCH + 12 * MS_PER_MINUTE})),
+            detail: Some(detail),
         })
     }
 }
@@ -291,7 +301,9 @@ async fn retry_hold(mode: Mode, delay: i64) {
         Mode::Failed => assert!(!before.is_empty()),
         Mode::Empty => assert_eq!(*f.script.empty_reads.lock().unwrap(), [0]),
         Mode::Account | Mode::RouteUnavailable => assert_eq!(*f.script.waits.lock().unwrap(), [0]),
-        Mode::Publish | Mode::BlockedResult | Mode::HoldPublication => unreachable!(),
+        Mode::NoModel | Mode::Publish | Mode::BlockedResult | Mode::HoldPublication => {
+            unreachable!()
+        }
     }
     assert!(before.iter().all(|at| *at == 0));
     let deadline = f.saved().wrapup_retry.unwrap().next().unwrap();

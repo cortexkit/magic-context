@@ -1,6 +1,7 @@
 use super::*;
 use crate::session::wrapup_retry::Retry;
 use crate::summary::account_wait::Party;
+use crate::summary::no_model::NoModel;
 use rusqlite::OptionalExtension;
 use std::time::{Duration, Instant};
 
@@ -20,6 +21,10 @@ pub struct Saved {
     #[serde(default, skip_serializing, rename = "pause_until_ms")]
     pub(crate) legacy_pause: Option<i64>,
     pub(crate) wrapup: Option<Wrapup>,
+    // Left out while there is none, so a checkpoint without it keeps its
+    // bytes; an older build ignores the member.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) no_model: Option<NoModel>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -156,23 +161,44 @@ impl Projection {
         self.retry.as_ref()?.next_attempt(now)
     }
 
+    fn paused(&self, now: i64) -> bool {
+        crate::session::wrapup_retry::paused(
+            self.saved.paused || self.saved.legacy_pause.is_some(),
+            self.retry.as_ref(),
+            now,
+        )
+    }
+
+    pub(crate) fn is_idle(&self, now: i64) -> bool {
+        !self.running && self.wait(now).is_none() && !self.paused(now)
+    }
+
     fn watch_row(&self, now: i64) -> Value {
         let mut row = if self.running {
             json!({"state":"running"})
         } else if let Some((party, until)) = self.wait(now) {
-            match party {
+            let mut row = match party {
                 Party::Account => json!({"state":"waiting","on":"account","until_ms":until}),
                 Party::Person => json!({"state":"waiting","on":"person"}),
                 Party::Capacity => json!({"state":"waiting","on":"capacity","until_ms":until}),
+            };
+            // An account or a person is the whole reason of its wait.
+            if let Some(no_model) = self
+                .saved
+                .no_model
+                .as_ref()
+                .filter(|no_model| party == Party::Capacity && no_model.waits)
+            {
+                row["cause"] = no_model.cause();
             }
-        } else if crate::session::wrapup_retry::paused(
-            self.saved.paused || self.saved.legacy_pause.is_some(),
-            self.retry.as_ref(),
-            now,
-        ) {
+            row
+        } else if self.paused(now) {
             let mut row = json!({"state":"paused"});
             if let Some(at_ms) = self.retry_time(now) {
                 row["until_ms"] = json!(at_ms);
+            }
+            if let Some(no_model) = &self.saved.no_model {
+                row["cause"] = no_model.cause();
             }
             row
         } else {
@@ -550,5 +576,7 @@ pub(super) fn status_now() -> i64 {
     crate::summary::account_wait::now_ms()
 }
 
+#[cfg(test)]
+mod cause_tests;
 #[cfg(test)]
 mod tests;

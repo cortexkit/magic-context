@@ -2,6 +2,7 @@ use super::user_commands::{number, outcome_unknown, wall_now, MAX_ANSWERS};
 use super::*;
 use crate::app_read::summarizer::{Ending, Projection, Wrapup};
 use crate::summary::account_wait::Party;
+use crate::summary::no_model::NoModel;
 use cortexkit_role_user_commands::{
     ErrorBody, Fact, FactValue, ModuleRunRequest, Preview, RunReply,
 };
@@ -462,6 +463,24 @@ impl Session {
         }
         saved.paused = paused;
         saved.legacy_pause = None;
+        // A refusal explains a pause or a wait. Once neither is left, or the
+        // chat has no summarizer, a later pause must not show the old reason.
+        if saved.no_model.is_some()
+            && (!self.features.summarizer
+                || self
+                    .summarizer_projection()
+                    .is_idle(crate::summary::account_wait::now_ms()))
+        {
+            self.set_no_model(None);
+        }
+    }
+
+    /// Record why the newest summary run had no model, or that it ended for
+    /// another reason.
+    pub(super) fn set_no_model(&mut self, no_model: Option<&NoModel>) {
+        if no_model.is_some() || self.summarizer_status.is_some() {
+            self.summarizer_status.get_or_insert_default().no_model = no_model.cloned();
+        }
     }
 
     pub(super) fn restore_wrapup_progress(&mut self, now: i64) {

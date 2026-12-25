@@ -77,10 +77,12 @@ async fn routing_account_wait_untimed_all_inadequate_and_permanent_reasons_still
         let error = run(&client, None, &job())
             .await
             .expect_err("routing refused");
+        // A failure, not a wait. It also says that routing had no model.
         assert!(
-            matches!(error, SummaryError::Failed(_)),
+            matches!(error, SummaryError::NoModel { .. }),
             "{reason}: {error:?}"
         );
+        assert!(error.to_string().starts_with("no_route: "), "{error}");
         assert_eq!(*client.selects.lock().unwrap(), 1);
         assert_eq!(*client.sends.lock().unwrap(), 0);
         assert!(client.reports.lock().unwrap().is_empty());

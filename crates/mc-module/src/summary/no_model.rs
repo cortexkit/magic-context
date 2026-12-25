@@ -1,0 +1,212 @@
+//! Why a chat's summary has no model, in the words the person reads.
+//!
+//! Routing refuses a summary for reasons only a person can change, such as a
+//! key the settings keep out of background work. Without the reason, the app
+//! can say no more than that a summary failed, and trying again never helps.
+
+use cortexkit_role_routing::errors::{NoRouteReason, RefusalCode};
+use serde_json::{json, Value};
+
+use crate::routing::RouteError;
+
+/// The longest message an app is given, in characters, the "…" of a cut one
+/// included.
+const MAX_MESSAGE_CHARS: usize = 300;
+
+/// Routing found no model for a summary. The summarizer's saved status keeps
+/// it until a later run ends otherwise.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NoModel {
+    /// Routing's own sentence. Absent when it sent none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
+    /// The summarizer's timed wait is the one this refusal named. A second
+    /// turn that is still running can replace that wait with one of its own,
+    /// for an account or a full runner, which this refusal doesn't explain.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) waits: bool,
+}
+
+impl NoModel {
+    /// What `error` says about a missing model; `None` when it says something
+    /// else.
+    ///
+    /// Of routing's refusals only `no_route` counts, with these reasons:
+    /// `no_available_model`, `harness_unavailable`, `missing_capability`,
+    /// `context_too_small` and `all_inadequate`. Each is about which models
+    /// there are and what they may be used for, so it lasts until someone
+    /// changes that, even when routing also names a time to ask again.
+    /// `quota_or_cooldown`, `accounts_blocked` and `concurrency_full` end by
+    /// themselves. A reason newer than the routing crate counts when routing
+    /// names no time at which it ends; a refusal without a reason says too
+    /// little to count.
+    ///
+    /// Every other code is left out: routing that is still starting, a
+    /// withdrawn model list, a request routing calls invalid, and the codes
+    /// this module makes up when routing can't be reached, whose messages are
+    /// internal error texts.
+    pub(crate) fn of_refusal(error: &RouteError) -> Option<Self> {
+        if RefusalCode::parse(&error.code) != RefusalCode::NoRoute {
+            return None;
+        }
+        let detail = error.detail.as_ref()?;
+        let lasts = match NoRouteReason::parse(detail.get("reason")?.as_str()?) {
+            NoRouteReason::NoAvailableModel
+            | NoRouteReason::HarnessUnavailable
+            | NoRouteReason::MissingCapability
+            | NoRouteReason::ContextTooSmall
+            | NoRouteReason::AllInadequate => true,
+            NoRouteReason::QuotaOrCooldown
+            | NoRouteReason::AccountsBlocked
+            | NoRouteReason::ConcurrencyFull => false,
+            _ => detail.get("reset_at_ms").and_then(Value::as_u64).is_none(),
+        };
+        lasts.then(|| Self {
+            message: one_line(&error.message),
+            waits: false,
+        })
+    }
+
+    /// The `cause` member of the summarizer's row.
+    pub(crate) fn cause(&self) -> Value {
+        let mut cause = json!({"code": "no_model"});
+        if let Some(message) = &self.message {
+            cause["message"] = json!(message);
+        }
+        cause
+    }
+}
+
+/// `text` as one line that an app can show as it is, or `None` when nothing
+/// of it is left. Characters that change the writing direction would reorder
+/// the app's own text around the message.
+fn one_line(text: &str) -> Option<String> {
+    let shown = |c: &char| {
+        !c.is_control()
+            && !matches!(
+                c,
+                '\u{061c}'
+                    | '\u{200e}'
+                    | '\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2066}'..='\u{2069}'
+            )
+    };
+    // Line breaks and tabs separate words, so they become a space first.
+    let line = text
+        .split_whitespace()
+        .map(|word| word.chars().filter(shown).collect::<String>())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if line.is_empty() {
+        return None;
+    }
+    if line.chars().count() <= MAX_MESSAGE_CHARS {
+        return Some(line);
+    }
+    let cut: String = line.chars().take(MAX_MESSAGE_CHARS - 1).collect();
+    Some(format!("{}…", cut.trim_end()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn refusal(code: &str, message: &str, detail: Value) -> RouteError {
+        RouteError {
+            code: code.into(),
+            message: message.into(),
+            detail: Some(detail),
+        }
+    }
+
+    fn message(text: &str) -> Option<String> {
+        NoModel::of_refusal(&refusal(
+            "no_route",
+            text,
+            json!({"reason": "no_available_model"}),
+        ))
+        .unwrap()
+        .message
+    }
+
+    #[test]
+    fn only_a_missing_model_that_waiting_does_not_bring_back_is_a_cause() {
+        let lasting = [
+            "no_available_model",
+            "harness_unavailable",
+            "missing_capability",
+            "context_too_small",
+            "all_inadequate",
+        ];
+        let passing = ["quota_or_cooldown", "accounts_blocked", "concurrency_full"];
+        for reason in NoRouteReason::KNOWN {
+            assert!(
+                lasting.contains(reason) != passing.contains(reason),
+                "{reason} is not decided"
+            );
+        }
+        for (reasons, counts) in [(&lasting[..], true), (&passing[..], false)] {
+            for reason in reasons {
+                for detail in [
+                    json!({"reason": reason}),
+                    json!({"reason": reason, "reset_at_ms": 5}),
+                ] {
+                    assert_eq!(
+                        NoModel::of_refusal(&refusal("no_route", "m", detail)).is_some(),
+                        counts,
+                        "{reason}"
+                    );
+                }
+            }
+        }
+        for (detail, counts) in [
+            (json!({"reason": "newer_reason"}), true),
+            (json!({"reason": "newer_reason", "reset_at_ms": 5}), false),
+            (json!({"reset_at_ms": 5}), false),
+            (json!({"reason": 1}), false),
+            (json!({}), false),
+            (Value::Null, false),
+        ] {
+            assert_eq!(
+                NoModel::of_refusal(&refusal("no_route", "m", detail.clone())).is_some(),
+                counts,
+                "{detail}"
+            );
+        }
+        for code in [
+            "routing_unavailable",
+            "routing_ambiguous",
+            "routing_not_ready",
+            "catalog_withdrawn",
+            "unknown_consumer",
+            "invalid_requirements",
+        ] {
+            let error = refusal(code, "m", json!({"reason": "no_available_model"}));
+            assert_eq!(NoModel::of_refusal(&error), None, "{code}");
+        }
+    }
+
+    #[test]
+    fn a_long_message_is_cut_at_300_characters_and_never_inside_one() {
+        // Three bytes a character: a cut by bytes would keep 100 of them, or
+        // split one.
+        let cut = message(&"語".repeat(400)).unwrap();
+        assert_eq!(cut.chars().count(), 300);
+        assert_eq!(cut, format!("{}…", "語".repeat(299)));
+        let full = "語".repeat(300);
+        assert_eq!(message(&full), Some(full));
+    }
+
+    #[test]
+    fn a_message_is_one_line_without_control_or_direction_characters() {
+        assert_eq!(
+            message("  first\r\n\tsecond\u{2028}third\u{0} \u{1b}[1mfo\u{7}urth\u{202e}\u{2066}\u{200f}! "),
+            Some("first second third [1mfourth!".into())
+        );
+        for empty in ["", " \n ", "\u{202e} \u{0}"] {
+            assert_eq!(message(empty), None, "{empty:?}");
+        }
+    }
+}

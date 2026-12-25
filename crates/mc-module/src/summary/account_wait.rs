@@ -28,6 +28,7 @@ use cortexkit_role_routing::select::{SelectAnswer, SelectRequest};
 use serde_json::Value;
 use tokio::time::{timeout_at, Instant};
 
+use super::no_model::NoModel;
 use super::run::CATALOG_WITHDRAWN;
 use crate::routing::{self, Router};
 
@@ -152,6 +153,9 @@ pub struct AccountWait {
     pub(crate) refusal: Option<RunnerAccountRefusal>,
     /// An error ending that needs a person, with the runner's message.
     pub(crate) person_ending: Option<String>,
+    /// Routing waits because it has no model for the summary, with what it
+    /// told the person. Only the run that asked routing first sets it.
+    pub(crate) no_model: Option<NoModel>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -241,6 +245,7 @@ impl AccountWait {
             refusal: None,
             cause,
             person_ending: None,
+            no_model: None,
         })
     }
 
@@ -300,6 +305,7 @@ impl AccountWait {
             refusal: None,
             cause,
             person_ending: None,
+            no_model: None,
         })
     }
 
@@ -327,6 +333,7 @@ impl AccountWait {
             refusal: runner_refusal(code, detail.get("credential_id").and_then(Value::as_str)),
             cause: Cause::runner_wait(code),
             person_ending: None,
+            no_model: None,
         })
     }
 
@@ -348,6 +355,7 @@ impl AccountWait {
             refusal: runner_refusal(&error.provider_code, None),
             cause: Cause::runner_wait(&error.provider_code),
             person_ending: None,
+            no_model: None,
         })
     }
 
@@ -369,6 +377,7 @@ impl AccountWait {
                     .as_ref()
                     .map_or_else(String::new, |error| error.message.clone())
             }),
+            no_model: None,
         })
     }
 
@@ -383,6 +392,7 @@ impl AccountWait {
             refusal: None,
             cause: Cause::RetryFloor,
             person_ending: None,
+            no_model: None,
         }
     }
 
@@ -435,6 +445,7 @@ impl AccountWait {
             refusal: runner_refusal(code, None),
             cause: Cause::runner_wait(code),
             person_ending: None,
+            no_model: None,
         })
     }
 }

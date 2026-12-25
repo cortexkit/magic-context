@@ -1,0 +1,42 @@
+{
+  "name": "paused.session-data.reply",
+  "request": {
+    "method": "session_data.read",
+    "params": {
+      "section": "summarizer",
+      "session": {
+        "harness": "opencode2",
+        "runner": "thalamus-harness",
+        "session": "s"
+      }
+    }
+  },
+  "response": {
+    "result": {
+      "as_of_ms": 1800000000000,
+      "op": "session_data.read",
+      "row": {
+        "summarizer": {
+          "cause": {
+            "code": "no_model",
+            "message": "The pay-per-use key for \"example-provider\" could take this job, but it is used only when a model is named; this can be allowed in the AI Model Routing settings."
+          },
+          "state": "paused",
+          "unsummarized_messages": 36,
+          "unsummarized_tokens": 41200,
+          "until_ms": 1800000060000,
+          "wrapup": {
+            "done_messages": 0,
+            "runs_done": 0,
+            "started_ms": 1799999998000,
+            "total_messages": 30
+          }
+        }
+      },
+      "schema": 1,
+      "section": "summarizer",
+      "state": "ready",
+      "version": "mca1:c9c1720aed03430efe95ad3106125aa92f9b95beebfc03bfdd3a826a95c236af"
+    }
+  }
+}

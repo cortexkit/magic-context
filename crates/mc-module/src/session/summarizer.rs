@@ -976,6 +976,13 @@ impl Session {
                 "ck-mc: session: summaries wait because the runner held back a request"
             );
         }
+        if let Some(no_model) = self
+            .summarizer_status
+            .as_mut()
+            .and_then(|status| status.no_model.as_mut())
+        {
+            no_model.waits = wait.no_model.is_some();
+        }
         self.account_wait = Some(crate::summary::account_wait::Waiting::new(
             wait,
             emergency_at,
@@ -1057,6 +1064,9 @@ impl Session {
             _ => {}
         }
         self.summarizing = false;
+        // The status names what the newest try met, so every ended run
+        // replaces it: with this run's refusal, or with nothing.
+        self.set_no_model(result.as_ref().err().and_then(run::SummaryError::no_model));
         let reservation = self.reservation.take();
         let RunStart { lift, emergency } = self.run_start.take().unwrap_or(RunStart {
             lift: None,

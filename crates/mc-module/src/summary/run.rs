@@ -26,6 +26,7 @@ use super::account_wait::{
     caller_next_ms, refusal_retry_after_secs, AccountWait, Reselect, SendKind, MAX_RETRY_HINT,
     UNTRUSTED_LIST_WAIT,
 };
+use super::no_model::NoModel;
 use super::two_pass::turn_one;
 use super::{chunk, fit};
 
@@ -470,7 +471,16 @@ async fn run_inner<C: RunnerClient + Router>(
                             } else {
                                 wait
                             };
-                            return Err(SummaryError::AccountWait(wait));
+                            return Err(SummaryError::AccountWait(AccountWait {
+                                no_model: NoModel::of_refusal(&error),
+                                ..wait
+                            }));
+                        }
+                        if let Some(refusal) = NoModel::of_refusal(&error) {
+                            return Err(SummaryError::NoModel {
+                                error: error.to_string(),
+                                refusal,
+                            });
                         }
                     }
                     // No route left after a failure: the failure is what to report.
@@ -721,6 +731,9 @@ pub enum SummaryError {
     SessionStopped(Box<SummaryError>),
     /// The run reached a wait after a send used the model.
     PaidThenWait { error: String, wait: AccountWait },
+    /// Routing had no model for the summary before any was asked, and named
+    /// no time to wait for. It counts as any other failure.
+    NoModel { error: String, refusal: NoModel },
     /// Any other failure, as text.
     Failed(String),
     /// The transcript read failed with a retry time. The wait is already logged.
@@ -754,6 +767,7 @@ impl std::fmt::Display for SummaryError {
             | Self::TranscriptReadWait(error)
             | Self::Uncertain(error)
             | Self::PaidThenWait { error, .. }
+            | Self::NoModel { error, .. }
             | Self::RetryableSend { error, .. } => f.write_str(error),
             Self::RunFailed(error) => error.fmt(f),
             Self::StoppedBeforeSend => f.write_str("the session stopped before the send"),
@@ -783,6 +797,16 @@ impl SummaryError {
         match self {
             Self::SessionStopped(error) => error,
             error => error,
+        }
+    }
+
+    /// Set when the run ended because routing had no model for it. A run that
+    /// asked a model and then found no other ended because of that model.
+    pub(crate) fn no_model(&self) -> Option<&NoModel> {
+        match self.bookkeeping() {
+            Self::AccountWait(wait) => wait.no_model.as_ref(),
+            Self::NoModel { refusal, .. } => Some(refusal),
+            _ => None,
         }
     }
 
@@ -947,6 +971,7 @@ impl From<SummaryError> for Failure {
             SummaryError::NeverRan(wait) => Self::NeverRan(wait),
             SummaryError::Failed(error)
             | SummaryError::TranscriptReadWait(error)
+            | SummaryError::NoModel { error, .. }
             | SummaryError::RetryableSend { error, .. } => Self::Failed(error),
             SummaryError::RunFailed(error) => Self::Failed(error.to_string()),
             SummaryError::Uncertain(error) => Self::Uncertain(error),
@@ -3231,6 +3256,7 @@ fn runner_wait(code: &str, send: SendKind, delay: Duration) -> AccountWait {
         refusal: None,
         cause: crate::summary::account_wait::Cause::RetryFloor,
         person_ending: None,
+        no_model: None,
     }
 }
 

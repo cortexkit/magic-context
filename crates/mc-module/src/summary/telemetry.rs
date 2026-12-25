@@ -353,6 +353,7 @@ impl Record {
                         if matches!(
                             error,
                             SummaryError::Failed(_)
+                                | SummaryError::NoModel { .. }
                                 | SummaryError::TranscriptReadWait(_)
                                 | SummaryError::RetryableSend { .. }
                                 | SummaryError::RunFailed(_)
@@ -495,6 +496,7 @@ pub(crate) fn summary_error_class(error: &SummaryError) -> &'static str {
         SummaryError::PackChanged => "pack_changed",
         SummaryError::RunFailed(_) | SummaryError::RetryableSend { .. } => "provider_error",
         SummaryError::Failed(message)
+        | SummaryError::NoModel { error: message, .. }
         | SummaryError::TranscriptReadWait(message)
         | SummaryError::PaidThenWait { error: message, .. } => {
             if message.starts_with("prompt_over_window:") {

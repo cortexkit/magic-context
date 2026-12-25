@@ -66,6 +66,7 @@ fn account_wait() -> AccountWait {
         refusal: None,
         cause: crate::summary::account_wait::Cause::AccountLimit,
         person_ending: None,
+        no_model: None,
         send: SendKind::TurnOne,
     }
 }

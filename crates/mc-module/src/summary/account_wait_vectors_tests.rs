@@ -98,6 +98,7 @@ fn account_wait_vectors_a_queued_send_refused_at_admission_waits_from_its_run_er
             send: SendKind::TurnTwo,
             cause: crate::summary::account_wait::Cause::AccountLimit,
             person_ending: None,
+            no_model: None,
             refusal: Some(RunnerAccountRefusal {
                 credential_id: None
             }),

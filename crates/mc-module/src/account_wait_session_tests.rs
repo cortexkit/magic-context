@@ -7,6 +7,10 @@ use crate::summary::account_wait::{now_ms, AccountWait, SendKind};
 use cortexkit_role_compaction::read::StepUsage;
 use serde_json::json;
 
+// Why a summary has no model, on this file's session.
+#[path = "summary_no_model_tests.rs"]
+mod no_model_tests;
+
 /// A head session at its execute threshold (20% of a 100,000-token usable
 /// window) with history worth a summary, and a queued drop on an early
 /// message.
@@ -69,6 +73,7 @@ fn refusal(send: SendKind) -> AccountWait {
         refusal: None,
         cause: crate::summary::account_wait::Cause::AccountLimit,
         person_ending: None,
+        no_model: None,
     }
 }
 

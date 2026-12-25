@@ -1250,6 +1250,7 @@ async fn run_inner<C: RunnerClient + Router>(
                 }
                 Err(
                     error @ (SummaryError::Failed(_)
+                    | SummaryError::NoModel { .. }
                     | SummaryError::TranscriptReadWait(_)
                     | SummaryError::RetryableSend { .. }
                     | SummaryError::StoppedBeforeSend

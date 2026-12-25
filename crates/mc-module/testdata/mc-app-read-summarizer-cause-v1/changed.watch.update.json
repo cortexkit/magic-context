@@ -1,0 +1,30 @@
+{
+  "name": "changed.watch.update",
+  "request": {
+    "method": "context.watch",
+    "params": {
+      "sessions": [
+        {
+          "harness": "opencode2",
+          "runner": "thalamus-harness",
+          "session": "s"
+        }
+      ]
+    }
+  },
+  "response": {
+    "result": {
+      "cursor": "abc:1",
+      "kind": "changes",
+      "op": "context.watch",
+      "schema": 1,
+      "sessions": [
+        {
+          "harness": "opencode2",
+          "runner": "thalamus-harness",
+          "session": "s"
+        }
+      ]
+    }
+  }
+}
