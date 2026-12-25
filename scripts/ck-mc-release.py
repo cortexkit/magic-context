@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check release source, probe the shipped ZIPs, and verify draft assets."""
+"""Check release source, probe the shipped ZIPs, and verify a tag's candidate and draft."""
 
 import argparse
 from collections import Counter
@@ -46,6 +46,7 @@ MODULE_PAGE_CHECKSUM = f"{MODULE_PAGE}.sha256"
 REQUIRES_CORE = "0.25.37"
 GLIBC_FLOOR = (2, 28)
 ROOT = Path(__file__).resolve().parents[1]
+RELEASE_WORKFLOW = ".github/workflows/ck-mc-release.yml"
 
 
 def release_tag(version):
@@ -56,7 +57,8 @@ def release_tag(version):
 
 def check_tag(version, tag):
     expected = release_tag(version)
-    if tag != expected:
+    # A rehearsal's tag goes through every step of a release but the last.
+    if tag not in (expected, f"ck-mc-rehearsal-{version}"):
         raise ValueError(f"tag {tag!r} does not match Cargo version {version} (expected {expected})")
 
 
@@ -303,19 +305,66 @@ def verify_draft(release, tag):
     require_names((asset["name"] for asset in release["assets"]), release_asset_names())
 
 
-def verify_remote_tag(repo, tag, revision):
-    def api(route):
-        return json.loads(subprocess.check_output(["gh", "api", f"repos/{repo}/{route}"], timeout=30))
+def github(repo, route):
+    return json.loads(subprocess.check_output(["gh", "api", f"repos/{repo}/{route}"], timeout=30))
 
-    target = api(f"git/ref/tags/{tag}")["object"]
-    # The cut script creates annotated tags, but GitHub also permits lightweight and nested tags.
+
+def verify_remote_tag(repo, tag, revision):
+    target = github(repo, f"git/ref/tags/{tag}")["object"]
+    # The publish script creates annotated tags, but GitHub also permits lightweight and nested tags.
     seen = set()
     while target["type"] == "tag" and target["sha"] not in seen:
         seen.add(target["sha"])
-        target = api(f"git/tags/{target['sha']}")["object"]
+        target = github(repo, f"git/tags/{target['sha']}")["object"]
     if target["type"] != "commit" or target["sha"] != revision:
         raise ValueError(f"tag {tag} no longer points at {revision}; leaving the release as a draft")
     print(f"Verified {tag} still points at {revision}")
+
+
+def checksum_lines(directory):
+    require_names((path.name for path in directory.iterdir()), release_asset_names())
+    return [f"{digest(directory / name)}  {name}" for name in sorted(release_asset_names())]
+
+
+def tag_message(version, run, directory):
+    """The text of the tag that publishes a candidate: the run that built it, and what its files are."""
+    release_tag(version)
+    if not re.fullmatch(r"[1-9][0-9]*", run):
+        raise ValueError(f"expected the number of a workflow run, got {run!r}")
+    return "\n".join([f"ck-mc {version}", "", f"Candidate-Run: {run}", "", *checksum_lines(directory)]) + "\n"
+
+
+def read_tag_message(message):
+    runs = re.findall(r"(?m)^Candidate-Run: ([1-9][0-9]*)$", message)
+    if len(runs) != 1:
+        raise ValueError("the tag doesn't name its candidate; create it with scripts/publish-ck-mc-release.sh")
+    lines = re.findall(r"(?m)^[0-9a-f]{64}  \S+$", message)
+    require_names((line.split("  ")[1] for line in lines), release_asset_names())
+    return runs[0], lines
+
+
+def candidate(repo, tag, revision):
+    """The run and the checksums that an annotated tag names, once GitHub confirms where the run's files come from."""
+    target = github(repo, f"git/ref/tags/{tag}")["object"]
+    if target["type"] != "tag":
+        raise ValueError(f"{tag} is no annotated tag, so it names no candidate")
+    annotated = github(repo, f"git/tags/{target['sha']}")
+    if annotated["object"]["type"] != "commit" or annotated["object"]["sha"] != revision:
+        raise ValueError(f"tag {tag} doesn't point at {revision}")
+    number, lines = read_tag_message(annotated["message"])
+    run = github(repo, f"actions/runs/{number}")
+    found = (run["head_sha"], run["path"].split("@")[0], run["event"], run["conclusion"])
+    if found != (revision, RELEASE_WORKFLOW, "workflow_dispatch", "success"):
+        raise ValueError(f"run {number} is no successful candidate build of {revision}: {found}")
+    return number, lines
+
+
+def verify_candidate(repo, tag, revision, directory):
+    _, lines = candidate(repo, tag, revision)
+    different = sorted(set(checksum_lines(directory)) ^ set(lines))
+    if different:
+        raise ValueError(f"the candidate's files are not those of the tag: {different}")
+    print(f"Verified that all {len(lines)} files are the ones {tag} names")
 
 
 def glibc_requirements(output):
@@ -365,6 +414,17 @@ def main():
     tag.add_argument("repo")
     tag.add_argument("tag")
     tag.add_argument("revision")
+    message = commands.add_parser("tag-message")
+    message.add_argument("version")
+    message.add_argument("run")
+    message.add_argument("directory", type=Path)
+    find = commands.add_parser("candidate-run")
+    check = commands.add_parser("verify-candidate")
+    for command in (find, check):
+        command.add_argument("repo")
+        command.add_argument("tag")
+        command.add_argument("revision")
+    check.add_argument("directory", type=Path)
     glibc = commands.add_parser("check-glibc")
     glibc.add_argument("binary", type=Path)
 
@@ -390,6 +450,12 @@ def main():
             verify_draft(json.loads(args.release.read_text(encoding="utf-8")), args.tag)
         elif args.command == "verify-remote-tag":
             verify_remote_tag(args.repo, args.tag, args.revision)
+        elif args.command == "tag-message":
+            print(tag_message(args.version, args.run, args.directory), end="")
+        elif args.command == "candidate-run":
+            print(candidate(args.repo, args.tag, args.revision)[0])
+        elif args.command == "verify-candidate":
+            verify_candidate(args.repo, args.tag, args.revision, args.directory)
         elif args.command == "check-glibc":
             check_glibc(args.binary)
     except (BadZipFile, KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError) as error:

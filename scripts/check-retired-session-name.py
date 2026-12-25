@@ -75,7 +75,7 @@ def allow_list():
     module("The converter test uses this Mac's real branch setting.",
            f"{OLD}-clean", ("src/config/convert_tests.rs", 1))
     allow("The release script must match the literal branch accepted by the tag workflow.",
-          f"{OLD}-clean", ("scripts/cut-ck-mc-release.sh", 1))
+          f"{OLD}-clean", ("scripts/cut-ck-mc-release.sh", 1), ("scripts/publish-ck-mc-release.sh", 1))
 
     # Only the reply lines that carried the old member are frozen by these tags.
     for version in range(5, 23):

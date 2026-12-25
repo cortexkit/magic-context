@@ -217,7 +217,6 @@ test("same-run artifact downloads retry transient failures and guard consumers",
     expect(ckRelease.jobs.assemble!.needs).toContain("build");
     expect(ckRelease.jobs.assemble!.needs).toContain("oldest-macos");
     expect(ckRelease.jobs["oldest-macos"]!["runs-on"]).toBe("macos-15");
-    expect(ckRelease.jobs.publish!.needs).toContain("assemble");
     for (const { workflow: current } of allWorkflowDocuments) {
         expect(Object.values(current.jobs).flatMap((job) => job.steps ?? []).filter((step) => step.uses?.startsWith("actions/download-artifact@"))).toEqual([]);
     }
@@ -235,11 +234,35 @@ test("same-run artifact downloads retry transient failures and guard consumers",
 
 });
 
-test("ck-mc signs and checks the macOS app ZIP on both tag pushes and rehearsals", () => {
+test("a ck-mc tag publishes the candidate it names and builds nothing", () => {
+    const release = allWorkflowDocuments.find(({ file }) => file === "ck-mc-release.yml")!.workflow;
+    const { verify, build, publish, ...afterBuild } = release.jobs;
+    expect(build!.if).toBe("github.event_name == 'workflow_dispatch'");
+    // Without a condition of its own, a job is skipped with the one it needs.
+    expect(Object.keys(afterBuild).sort()).toEqual(["assemble", "oldest-macos"]);
+    for (const job of Object.values(afterBuild)) {
+        expect(job.if).toBeUndefined();
+        expect(job.needs).toContain("build");
+    }
+    expect(publish!.if).toBe("github.event_name == 'push' && github.ref_type == 'tag'");
+    expect(publish!.needs as unknown).toBe("verify");
+    const source = verify!.steps.find((step) => step.run?.includes("ck-mc-release.py source"))!.run!;
+    expect(source).toMatch(/== push \]\]; then[\s\S]*candidate-run[\s\S]*else[\s\S]*verify-ck-mc/);
+    const commands = publish!.steps.map((step) => step.run ?? step.uses ?? "");
+    const fetched = commands.findIndex((command) => command.includes("--artifact-name ck-mc-release-assets --run-id"));
+    expect(commands[fetched]).toContain("verify-candidate");
+    expect(commands.findIndex((command) => command.includes("gh release create"))).toBeGreaterThan(fetched);
+    expect(commands.join("\n")).not.toMatch(/cargo|ck-mc-build|macos-module-app/);
+    // A rehearsal's tag must never reach the line that makes a release public.
+    expect(commands.at(-1)).toMatch(
+        /== ck-mc-rehearsal-\* \]\]; then\n\s*gh release delete[^\n]*\n[^\n]*\nelse\n\s*gh release edit [^\n]*--draft=false[^\n]*\nfi\s*$/,
+    );
+    expect(commands.join("\n").match(/--draft=false/g)).toHaveLength(1);
+});
+
+test("ck-mc signs and checks the macOS app ZIP of a candidate", () => {
     const release = allWorkflowDocuments.find(({ file }) => file === "ck-mc-release.yml")!.workflow;
     const build = release.jobs.build!;
-    expect(build.if).toBeUndefined();
-    expect(release.jobs.publish!.if).toBe("github.event_name == 'push' && github.ref_type == 'tag'");
     const steps = build.steps;
     const appAction = /^cortexkit\/commons\/\.github\/actions\/macos-module-app@[a-f0-9]{40}$/;
     const macOnly = "runner.os == 'macOS'";

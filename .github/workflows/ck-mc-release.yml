@@ -1,8 +1,14 @@
 name: Release ck-mc
 
+# Two steps, so that customers get the very files that were tried:
+# 1. A run by hand builds, signs and checks a candidate from one commit.
+# 2. A tag publishes that candidate. It builds nothing: its message names the
+#    run and the checksum of every file (scripts/publish-ck-mc-release.sh).
+# A tag `ck-mc-rehearsal-*` does all of step 2 up to a complete draft, which
+# only maintainers can see, and deletes the draft in place of publishing it.
 on:
   push:
-    tags: ['ck-mc-v*']
+    tags: ['ck-mc-v*', 'ck-mc-rehearsal-*']
   workflow_dispatch:
     inputs:
       release_branch:
@@ -27,6 +33,7 @@ jobs:
     outputs:
       revision: ${{ steps.source.outputs.revision }}
       version: ${{ steps.source.outputs.version }}
+      candidate: ${{ steps.source.outputs.candidate }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -41,22 +48,26 @@ jobs:
         run: |
           revision=$(git rev-parse --verify HEAD)
           test "$revision" = "$(git rev-parse --verify "${GITHUB_SHA}^{commit}")"
-          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-            test "$GITHUB_REF_TYPE" = tag
-            version=$(python3 scripts/ck-mc-release.py source --tag "$GITHUB_REF_NAME")
-          else
-            version=$(python3 scripts/ck-mc-release.py source)
-          fi
           git check-ref-format "refs/heads/$RELEASE_BRANCH"
           if ! git merge-base --is-ancestor "$revision" "refs/remotes/origin/$RELEASE_BRANCH"; then
             echo "::error::$revision has not landed on $RELEASE_BRANCH"
             exit 1
           fi
-          python3 scripts/ci-gate.py --branch "$RELEASE_BRANCH" verify-ck-mc "$revision"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            test "$GITHUB_REF_TYPE" = tag
+            version=$(python3 scripts/ck-mc-release.py source --tag "$GITHUB_REF_NAME")
+            # The candidate's own run required green tests of this commit.
+            candidate=$(python3 scripts/ck-mc-release.py candidate-run "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" "$revision")
+            printf 'candidate=%s\n' "$candidate" >> "$GITHUB_OUTPUT"
+          else
+            version=$(python3 scripts/ck-mc-release.py source)
+            python3 scripts/ci-gate.py --branch "$RELEASE_BRANCH" verify-ck-mc "$revision"
+          fi
           printf 'revision=%s\nversion=%s\n' "$revision" "$version" >> "$GITHUB_OUTPUT"
 
   build:
     name: Build and verify ${{ matrix.target }}
+    if: github.event_name == 'workflow_dispatch'
     needs: verify
     runs-on: ${{ matrix.runner }}
     # Builds, signs and packs, but runs no tests: `verify` has already required
@@ -377,46 +388,74 @@ jobs:
           compression-level: 0
           overwrite: true
           if-no-files-found: error
-      # Rehearsals check a round trip through Actions artifact storage. Only a
-      # tag push can create a GitHub Release and exercise its upload API.
+      # The tag publishes this artifact later, so check that it comes back whole.
       - name: Download the assembled artifact by immutable ID
         env:
           ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
         run: python3 scripts/download-ci-artifact.py --artifact-id "$ARTIFACT_ID" --path downloaded-assets --max-wait-minutes 2
       - name: Verify the assembled artifact round trip
         run: python3 scripts/ck-mc-release.py verify-assets release-assets downloaded-assets
+      # The tag writes this again. Here it shows early that the page and the
+      # manifest have what the text needs.
+      - name: Try the release's title and text
+        uses: &release-text cortexkit/commons/.github/actions/release-text@2821cae466d14a7bd470215ab79b33406ec1bfd3
+        with: &release-text-inputs
+          module-id: magic-context
+          module-name: Magic Context
+          version: ${{ needs.verify.outputs.version }}
+          page: release-assets/module-magic-context.md
+          manifest: release-assets/release-manifest.json
+          docs: https://docs.cortexkit.io/modules/magic-context
+          # A rehearsal may come before the page is public.
+          check-docs: ${{ startsWith(github.ref_name, 'ck-mc-rehearsal-') && 'false' || '' }}
+          first-version: 1.0.0-alpha0
+          changes: .cortexkit/release-notes/ck-mc-v${{ needs.verify.outputs.version }}.md
 
   publish:
-    name: Verify the uploaded draft and publish the prerelease
+    name: Publish the candidate that the tag names
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [verify, assemble]
+    needs: verify
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: write
       actions: read
+    env:
+      RELEASE_REVISION: ${{ needs.verify.outputs.revision }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@v5
         with:
           ref: ${{ needs.verify.outputs.revision }}
           persist-credentials: false
-      - name: Download the verified artifact by immutable ID
+      - name: Download the candidate's files and compare them with the tag's checksums
         env:
-          ARTIFACT_ID: ${{ needs.assemble.outputs.artifact-id }}
-          GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/download-ci-artifact.py --artifact-id "$ARTIFACT_ID" --path release-assets --max-wait-minutes 2
+          CANDIDATE_RUN: ${{ needs.verify.outputs.candidate }}
+        run: |
+          python3 scripts/download-ci-artifact.py --artifact-name ck-mc-release-assets --run-id "$CANDIDATE_RUN" --path release-assets --max-wait-minutes 5
+          python3 scripts/ck-mc-release.py verify-candidate "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" "$RELEASE_REVISION" release-assets
+      # Stops the release if the page that the text links to isn't public.
+      - name: Write the release's title and text
+        id: release-text
+        uses: *release-text
+        with: *release-text-inputs
       - name: Create a draft, verify remote bytes and tag, then publish
         shell: bash
         env:
-          RELEASE_REVISION: ${{ needs.verify.outputs.revision }}
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
+          TITLE: ${{ steps.release-text.outputs.title }}
+          TEXT_FILE: ${{ steps.release-text.outputs.text-file }}
         run: |
           gh release create "$GITHUB_REF_NAME" release-assets/* --draft --prerelease --latest=false --verify-tag \
-            --title "ck-mc ${GITHUB_REF_NAME#ck-mc-v}"
+            --title "$TITLE" --notes-file "$TEXT_FILE"
           gh release download "$GITHUB_REF_NAME" --pattern '*' --dir draft-assets
           python3 scripts/ck-mc-release.py verify-assets release-assets draft-assets
           gh release view "$GITHUB_REF_NAME" --json tagName,isDraft,isPrerelease,assets > draft.json
           python3 scripts/ck-mc-release.py verify-draft draft.json "$GITHUB_REF_NAME"
           python3 scripts/ck-mc-release.py verify-remote-tag "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" "$RELEASE_REVISION"
-          gh release edit "$GITHUB_REF_NAME" --draft=false --prerelease --latest=false
+          if [[ "$GITHUB_REF_NAME" == ck-mc-rehearsal-* ]]; then
+            gh release delete "$GITHUB_REF_NAME" --yes
+            echo "Rehearsed: the draft was complete, and it's deleted again."
+          else
+            gh release edit "$GITHUB_REF_NAME" --draft=false --prerelease --latest=false
+          fi

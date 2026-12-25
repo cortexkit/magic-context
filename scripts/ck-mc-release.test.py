@@ -70,6 +70,9 @@ class ReleaseTests(unittest.TestCase):
 
     def test_tag_equals_cargo_version_not_version_prefix(self):
         release.check_tag(VERSION, TAG)
+        release.check_tag(VERSION, f"ck-mc-rehearsal-{VERSION}")
+        with self.assertRaisesRegex(ValueError, "does not match Cargo version"):
+            release.check_tag(VERSION, "ck-mc-rehearsal-1.0.0-alpha2")
         with self.assertRaisesRegex(ValueError, "does not match Cargo version"):
             release.check_tag(VERSION, f"{TAG}0")
         with self.assertRaisesRegex(ValueError, "expected Cargo version"):
@@ -79,6 +82,8 @@ class ReleaseTests(unittest.TestCase):
         script = release.ROOT / "scripts/cut-ck-mc-release.sh"
         workflow = release.ROOT / ".github/workflows/ck-mc-release.yml"
         cut_branch = re.search(r"(?m)^release_branch=([^\s]+)$", script.read_text(encoding="utf-8"))
+        publish = release.ROOT / "scripts/publish-ck-mc-release.sh"
+        self.assertIn(f"\nrelease_branch={cut_branch[1]}\n", publish.read_text(encoding="utf-8"))
         tag_branch = re.search(r"RELEASE_BRANCH: \$\{\{ inputs\.release_branch \|\| '([^']+)' \}\}",
                                workflow.read_text(encoding="utf-8"))
         assert cut_branch, "missing cut script release branch"
@@ -224,6 +229,74 @@ esac
                         release.verify_remote_tag("cortexkit/magic-context", TAG, SHA)
                 self.assertEqual(api.call_args_list[0].args[0][-1], f"repos/cortexkit/magic-context/git/ref/tags/{TAG}")
                 self.assertEqual(api.call_args_list[1].args[0][-1], f"repos/cortexkit/magic-context/git/tags/{'b' * 40}")
+
+    def candidate_files(self):
+        files = self.root / "candidate"
+        files.mkdir()
+        for name in NAMES:
+            (files / name).write_text(f"{name}\n", encoding="utf-8")
+        return files
+
+    def answers(self, files, *, tag=None, annotated=None, run=None, message=None):
+        """What GitHub says about a tag that publishes `files`, with some of it changed."""
+        return [json.dumps(answer) for answer in (
+            {"object": dict({"type": "tag", "sha": "b" * 40}, **(tag or {}))},
+            {"object": dict({"type": "commit", "sha": SHA}, **(annotated or {})),
+             "message": message if message is not None else release.tag_message(VERSION, "42", files)},
+            dict({"head_sha": SHA, "path": ".github/workflows/ck-mc-release.yml", "event": "workflow_dispatch",
+                  "conclusion": "success"}, **(run or {})),
+        )]
+
+    def test_a_tag_publishes_only_the_files_it_names(self):
+        files = self.candidate_files()
+        repo = "cortexkit/magic-context"
+        with patch.object(release.subprocess, "check_output", side_effect=self.answers(files)) as api:
+            self.assertEqual(release.candidate(repo, TAG, SHA)[0], "42")
+        self.assertEqual([call.args[0][-1] for call in api.call_args_list], [
+            f"repos/{repo}/git/ref/tags/{TAG}", f"repos/{repo}/git/tags/{'b' * 40}", f"repos/{repo}/actions/runs/42"])
+        answers = self.answers(files)
+        with patch.object(release.subprocess, "check_output", side_effect=answers * 3):
+            release.verify_candidate(repo, TAG, SHA, files)
+            changed = files / "ck-mc-windows-arm64.zip"
+            changed.write_text("built a second time\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "are not those of the tag"):
+                release.verify_candidate(repo, TAG, SHA, files)
+            changed.unlink()
+            with self.assertRaisesRegex(ValueError, "wrong asset inventory"):
+                release.verify_candidate(repo, TAG, SHA, files)
+
+    def test_a_tag_needs_a_successful_candidate_run_of_its_own_commit(self):
+        files = self.candidate_files()
+        message = release.tag_message(VERSION, "42", files)
+        for change, reason in (
+            ({"run": {"head_sha": "c" * 40}}, "no successful candidate build"),
+            ({"run": {"path": ".github/workflows/ci.yml"}}, "no successful candidate build"),
+            ({"run": {"event": "push"}}, "no successful candidate build"),
+            ({"run": {"conclusion": "failure"}}, "no successful candidate build"),
+            ({"run": {"conclusion": None}}, "no successful candidate build"),
+            ({"annotated": {"sha": "c" * 40}}, "doesn't point at"),
+            ({"annotated": {"type": "tree"}}, "doesn't point at"),
+            ({"tag": {"type": "commit"}}, "no annotated tag"),
+            ({"message": f"ck-mc {VERSION}\n"}, "doesn't name its candidate"),
+            ({"message": message + "Candidate-Run: 43\n"}, "doesn't name its candidate"),
+            ({"message": message.replace("ck-mc-linux-x64.zip\n", "ck-mc-linux-x86.zip\n")}, "wrong asset inventory"),
+        ):
+            with self.subTest(change=change), \
+                 patch.object(release.subprocess, "check_output", side_effect=self.answers(files, **change)), \
+                 self.assertRaisesRegex(ValueError, reason):
+                release.candidate("cortexkit/magic-context", TAG, SHA)
+        # GitHub adds the workflow's ref to the path of some runs.
+        with patch.object(release.subprocess, "check_output", side_effect=self.answers(
+                files, run={"path": ".github/workflows/ck-mc-release.yml@refs/heads/train/check-next"})):
+            self.assertEqual(release.candidate("cortexkit/magic-context", TAG, SHA)[0], "42")
+
+    def test_the_tag_message_refuses_a_folder_or_run_that_is_not_a_candidate(self):
+        files = self.candidate_files()
+        with self.assertRaisesRegex(ValueError, "number of a workflow run"):
+            release.tag_message(VERSION, "latest", files)
+        (files / "notes.txt").write_text("mine\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "wrong asset inventory"):
+            release.tag_message(VERSION, "42", files)
 
     def test_glibc_floor_checks_requirements_not_definitions(self):
         defined = "  0x0010: Rev: 1  Flags: none  Index: 3  Cnt: 1  Name: GLIBC_2.38\n"

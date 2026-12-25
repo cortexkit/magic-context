@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Sets the version and waits for green tests of that commit on the release branch.
+# Publishes nothing: build a candidate from it, try it, then run publish-ck-mc-release.sh.
 # Run from a clean scratch checkout of the release branch. Requires Python 3.11+ and the GitHub CLI (gh).
 set -euo pipefail
 
@@ -48,5 +50,5 @@ python3 scripts/ci-gate.py --branch "$branch" --timeout "$timeout" --interval 12
 python3 scripts/ci-gate.py --branch "$branch" --timeout "$timeout" --interval 120 wait-smoke "$revision"
 python3 scripts/ci-gate.py --branch "$branch" verify-ck-mc "$revision"
 
-git tag -a -m "ck-mc $version" "$tag" "$revision"
-git push --no-follow-tags origin "refs/tags/$tag:refs/tags/$tag"
+echo "Green: $revision. Now build the candidate with a run of ck-mc-release.yml on $branch, try its files,"
+echo "and publish them with: scripts/publish-ck-mc-release.sh $version <run> <folder with its files>"
