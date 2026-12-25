@@ -6,16 +6,36 @@ import type { ContextEvent } from "@earendil-works/pi-coding-agent";
 const SIDE_REMINDER =
 	"<system-reminder>\nEphemeral side-channel turn; reuses current conversation context.\nTool catalog attached only to keep prompt cache warm; tools NOT available this turn.\nDo NOT emit tool calls; reply plain text only. Tool calls discarded without execution.\n</system-reminder>";
 
-function textContainsReminder(value: unknown): boolean {
-	if (typeof value === "string") return value.trim() === SIDE_REMINDER;
-	if (!Array.isArray(value)) return false;
-	return value.some((block) => {
-		if (!block || typeof block !== "object") return false;
-		const part = block as { text?: unknown; content?: unknown };
-		return typeof part.text === "string" && part.text.trim() === SIDE_REMINDER;
-	});
+// From 19.8.2 a side turn may run read-only tools and then sends this text
+// instead; from 19.8.12 that is the default for what a person types while the
+// agent works (steeringTarget "aside"). @oh-my-pi/pi-coding-agent
+// src/prompts/system/side-channel-read-tools.md, the same from 19.8.2 to
+// 19.8.14: `tools` is the list of tool names joined with ", ", and `rounds` is
+// named only when the caller limits the rounds of tool calls
+// (session/agent-session.ts #runEphemeralTurn, 19.8.14 :17670-17676). Only the
+// names and the number may differ, so a text that merely quotes the reminder is
+// none.
+const SIDE_READ_REMINDER =
+	/^<system-reminder>\nEphemeral side-channel turn; reuses current conversation context\.\nOnly these tools run this turn, read-only: [\w-]+(?:, [\w-]+)*\. Every other tool call is refused\.\nUse them only when the conversation context cannot answer(?:; at most [1-9]\d* rounds of calls)?, then reply plain text\.\n<\/system-reminder>$/;
+
+/** Whether a message's content is one of the two reminders and nothing else. */
+function isSideReminder(content: unknown): boolean {
+	// OMP sends one text block (#buildEphemeralSnapshot, 17.1.7 to 19.8.14).
+	const value =
+		Array.isArray(content) && content.length === 1
+			? record(content[0])?.text
+			: content;
+	if (typeof value !== "string") return false;
+	const text = value.trim();
+	return text === SIDE_REMINDER || SIDE_READ_REMINDER.test(text);
 }
 
+/**
+ * OMP runs the context hook once for each side turn, on the conversation, the
+ * reminder, earlier side messages if any, and the prompt (agent-session.ts
+ * #buildEphemeralSnapshot). The rounds of tool calls that follow extend the
+ * request built from that result and raise no context event.
+ */
 export function isOmpSideContext(event: ContextEvent): boolean {
 	const tail = event.messages.at(-1) as
 		| { role?: unknown; attribution?: unknown }
@@ -30,7 +50,7 @@ export function isOmpSideContext(event: ContextEvent): boolean {
 		return (
 			row.role === "developer" &&
 			row.attribution === "agent" &&
-			textContainsReminder(row.content)
+			isSideReminder(row.content)
 		);
 	});
 }

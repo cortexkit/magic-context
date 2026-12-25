@@ -76,13 +76,13 @@ const wireCall = {
 	],
 };
 const wireResult = { role: "tool", tool_call_id: "call", content: "output" };
-function harness(messages: unknown[]) {
+function harness(messages: unknown[], target: object = model) {
 	__setPiHarnessKindForTesting("omp");
 	const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
 	let current = messages;
 	let aborts = 0;
 	const refusals: string[] = [];
-	const ctx = { ...fakeContext(SESSION), model, abort: () => aborts++ };
+	const ctx = { ...fakeContext(SESSION), model: target, abort: () => aborts++ };
 	registerPiGuardedContext(
 		{
 			on: (name: string, handler: (event: unknown, ctx: unknown) => unknown) =>
@@ -365,4 +365,28 @@ test("issue 683 chat history: raw history still refuses with a valid normalizati
 	]);
 	expect(h.stops).toBe(1);
 	expect(h.refusals[0]).toContain("missing current receipt signature");
+});
+
+test("issue 1208: Mistral's assistant row behind a tool result is sent, and refused anywhere else", async () => {
+	const mistral = {
+		...model,
+		provider: "mistral",
+		id: "mistral-fixture",
+		compat: { requiresAssistantAfterToolResult: true },
+	};
+	const read = { ...result, content: [{ type: "text", text: "output" }] };
+	const steer = { ...userMessage("also say done", 4) };
+	const bridge = {
+		role: "assistant",
+		content: "I have processed the tool results.",
+	};
+	const h = harness([header, call, read, steer], mistral);
+	await h.prepare();
+	h.dispatch([header, wireCall, wireResult, bridge, steer]);
+	expect(h.refusals).toEqual([]);
+	expect(h.stops).toBe(0);
+	await h.prepare();
+	h.dispatch([header, wireCall, wireResult, steer, bridge]);
+	expect(h.stops).toBe(1);
+	expect(h.refusals[0]).toContain("row=3 expectedRows=5 actualRows=5");
 });

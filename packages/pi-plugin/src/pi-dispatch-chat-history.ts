@@ -3,6 +3,7 @@
  * Source citations below are in @oh-my-pi/pi-ai/src/providers/.
  */
 import { piOmitsTruncatedAssistant } from "./pi-dispatch-assistant-history";
+import { piChatWritesBridges } from "./pi-dispatch-chat-bridge";
 import { piChatToolAudio } from "./pi-dispatch-tool-media";
 import { piToolCallPairing } from "./pi-dispatch-tool-pairing";
 
@@ -18,11 +19,15 @@ export interface PiChatHistoryModel {
 export type PiChatHistoryStep =
 	| { kind: "source"; index: number }
 	| { kind: "note"; text: string }
+	/** The assistant row in front of a user message; see pi-dispatch-chat-bridge.ts. */
+	| { kind: "bridge" }
 	| {
 			kind: "images";
 			urls: readonly string[];
 			/** Set when audio stands among the images: the whole content of the row. */
 			content?: readonly unknown[];
+			/** The bridges the host writes here when it drops all of these images. */
+			bridgesWithoutMedia?: number;
 	  };
 
 const MAX_EXACT_UNITS = 32 * 1024 * 1024;
@@ -34,6 +39,31 @@ function object(value: unknown): Record<string, unknown> | undefined {
 	return value && typeof value === "object" && !Array.isArray(value)
 		? (value as Record<string, unknown>)
 		: undefined;
+}
+
+/**
+ * Whether the host leaves a user or developer message out because it has no
+ * nonblank text and no media (audio and video a model cannot take leave a
+ * note). In particular, a compaction summary with blocks: [] has no wrapper.
+ */
+export function piOmitsBlankUser(
+	message: Record<string, unknown> | undefined,
+): boolean {
+	if (message?.role !== "user" && message?.role !== "developer") return false;
+	const { content } = message;
+	if (typeof content === "string") return !content.trim();
+	return (
+		Array.isArray(content) &&
+		!content.some((value) => {
+			const block = object(value);
+			return (
+				["image", "audio", "video"].includes(String(block?.type)) ||
+				(block?.type === "text" &&
+					typeof block.text === "string" &&
+					block.text.trim())
+			);
+		})
+	);
 }
 
 function omitsAssistant(
@@ -181,17 +211,31 @@ export function piChatHistoryPlan(
 		transformed.push({ kind: "source", index });
 	}
 	const steps: PiChatHistoryStep[] = [];
+	const bridges = piChatWritesBridges(model);
+	// Whether the latest row the host wrote is a tool result. A message it leaves
+	// out does not change that. `droppable` is the media row standing in between,
+	// while the same would hold without it.
+	let behindResult = false;
+	let droppable: { bridgesWithoutMedia?: number } | undefined;
 	let images: string[] = [];
 	let media: unknown[] = [];
 	const flushImages = () => {
-		if (media.length)
-			steps.push({
+		if (media.length) {
+			const step: Extract<PiChatHistoryStep, { kind: "images" }> = {
 				kind: "images",
 				urls: images,
 				...(media.length > images.length
 					? { content: [{ type: "text", text: MEDIA_CAPTION }, ...media] }
 					: {}),
-			});
+			};
+			if (bridges) {
+				steps.push({ kind: "bridge" });
+				step.bridgesWithoutMedia = 0;
+				droppable = step;
+			}
+			steps.push(step);
+			behindResult = false;
+		}
 		images = [];
 		media = [];
 	};
@@ -200,7 +244,28 @@ export function piChatHistoryPlan(
 	for (const step of transformed) {
 		const message =
 			step.kind === "source" ? object(messages[step.index]) : undefined;
-		if (message?.role !== "toolResult") flushImages();
+		if (message?.role !== "toolResult") {
+			flushImages();
+			// Everything else in the plan, shell commands, summaries and notes on
+			// stale results included, reaches the converter as a user or developer
+			// message.
+			if (
+				bridges &&
+				message?.role !== "assistant" &&
+				message?.role !== "system"
+			) {
+				if (behindResult) steps.push({ kind: "bridge" });
+				else if (droppable?.bridgesWithoutMedia !== undefined)
+					droppable.bridgesWithoutMedia++;
+			}
+			if (!piOmitsBlankUser(message)) {
+				behindResult = false;
+				droppable = undefined;
+			}
+		} else {
+			behindResult = true;
+			droppable = undefined;
+		}
 		steps.push(step);
 		if (message?.role !== "toolResult" || !Array.isArray(message.content))
 			continue;
@@ -210,7 +275,6 @@ export function piChatHistoryPlan(
 				block?.type === "audio" &&
 				piChatToolAudio(block, model, ompHostVersion);
 			if (audio) {
-				if (compat.requiresAssistantAfterToolResult === true) return undefined;
 				media.push(audio);
 				continue;
 			}
@@ -219,7 +283,6 @@ export function piChatHistoryPlan(
 			// captioned user message after all those results. Its exact position binds
 			// the images to that result group, not to another turn or call.
 			// openai-completions.ts:2706-2779.
-			if (compat.requiresAssistantAfterToolResult === true) return undefined;
 			let url: string;
 			if (typeof block.url === "string") url = block.url;
 			else if (

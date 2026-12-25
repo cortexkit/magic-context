@@ -1,3 +1,7 @@
+import {
+	piIsChatBridge,
+	piWithSettledBridges,
+} from "./pi-dispatch-chat-bridge";
 import { piDateReminderText } from "./pi-dispatch-date-reminder";
 import { piGoogleConversation } from "./pi-dispatch-google";
 import type { PiDispatchAlignedRow } from "./pi-dispatch-structure";
@@ -299,7 +303,12 @@ export function piWithoutForeignRows(
 		const tagsPresent = [...needed].every(
 			([tag, count]) => present.get(tag) === count,
 		);
-		const limit = piPreparedDispatchRowLimit(evidence.prepared);
+		const { prepared } = evidence;
+		// The host writes a fixed assistant row of its own in front of a user
+		// message behind a tool result. Such a row is nobody's message, so neither
+		// side of this count has it, and it is settled anew for each removal below.
+		const bridges = prepared?.chatBridges === true;
+		const limit = piPreparedDispatchRowLimit(prepared);
 		// Ignore recognized control text conservatively for this count only. The
 		// original comparator still validates its exact role and legal position.
 		const withinSurplusBound =
@@ -317,14 +326,21 @@ export function piWithoutForeignRows(
 							const text = piForeignFirstText(
 								view.google ? row?.parts : row?.content,
 							);
-							return text !== "Continue." && !piDateReminderText(text);
+							return (
+								text !== "Continue." &&
+								!piDateReminderText(text) &&
+								!(bridges && piIsChatBridge(value))
+							);
 						}),
 					),
 				);
+		const countedLimit = withinSurplusBound
+			? limit
+			: piPreparedDispatchRowLimit(prepared, bridges);
 		if (
-			limit !== undefined &&
+			countedLimit !== undefined &&
 			counted !== undefined &&
-			counted - limit > PI_FOREIGN_MAX_ROWS
+			counted - countedLimit > PI_FOREIGN_MAX_ROWS
 		)
 			return {
 				...empty,
@@ -398,8 +414,10 @@ export function piWithoutForeignRows(
 			}
 			const positions = selected.map((row) => row.index).sort((a, b) => a - b);
 			const removed = new Set(positions);
-			const filtered = view.withRows(
-				view.rows.filter((_, index) => !removed.has(index)),
+			const filtered = piWithSettledBridges(
+				payload,
+				view.withRows(view.rows.filter((_, index) => !removed.has(index))),
+				bridges ? prepared?.chatMessages : undefined,
 			);
 			const alignment = matches(filtered);
 			if (!alignment) continue;

@@ -15,10 +15,16 @@ import {
 	piOmitsTruncatedAssistant,
 } from "./pi-dispatch-assistant-history";
 import {
+	PI_CHAT_BRIDGE_TEXT,
+	piChatWritesBridges,
+	piWithSettledBridges,
+} from "./pi-dispatch-chat-bridge";
+import {
 	type PiChatHistoryModel,
 	piChatApi,
 	piChatHistoryPlan,
 	piMatchesChatImages,
+	piOmitsBlankUser,
 } from "./pi-dispatch-chat-history";
 import {
 	PI_DATE_REMINDER_APIS,
@@ -102,6 +108,10 @@ interface MessageStructure {
 	exactImages?: readonly string[];
 	/** The whole content of a row the host writes for media in tool results. */
 	exactContent?: readonly unknown[];
+	/** Set on the assistant row the host writes itself; see pi-dispatch-chat-bridge.ts. */
+	bridge?: true;
+	/** On a row of tool images: the bridges that stand here when the host drops them all. */
+	bridgesWithoutMedia?: number;
 	/** The output of a tool result on the wire. */
 	wireResult?: unknown;
 	/** The messages the host sends inside this prepared tool result. */
@@ -151,6 +161,8 @@ interface PiAnthropicOptionalPlan {
 export interface PiPreparedStructure {
 	messages: readonly MessageStructure[];
 	chatMessages?: readonly MessageStructure[];
+	/** Set when `chatMessages` holds the host's bridge rows for this model. */
+	chatBridges?: true;
 	/** The rows of a Google request when images of tool results have rows of their own. */
 	googleMessages?: readonly MessageStructure[];
 	responsesMessages?: readonly MessageStructure[];
@@ -1043,8 +1055,7 @@ function buildPiPreparedStructure(
 			valid = false;
 			continue;
 		}
-		// These providers omit a user/developer row with no nonblank text or
-		// media (audio and video a model cannot take leave a note). In particular, a compaction summary with blocks: [] has no wrapper.
+		// These providers omit a blank user or developer row.
 		if (
 			[
 				"openai-completions",
@@ -1058,19 +1069,7 @@ function buildPiPreparedStructure(
 				"azure-openai-responses",
 				"openai-codex-responses",
 			].includes(model?.api ?? "") &&
-			(source?.role === "user" || source?.role === "developer") &&
-			(typeof source.content === "string"
-				? !source.content.trim()
-				: Array.isArray(source.content) &&
-					!source.content.some((value) => {
-						const block = object(value);
-						return (
-							["image", "audio", "video"].includes(String(block?.type)) ||
-							(block?.type === "text" &&
-								typeof block.text === "string" &&
-								block.text.trim())
-						);
-					}))
+			piOmitsBlankUser(source)
 		)
 			continue;
 		if (source?.role === "assistant") {
@@ -1398,6 +1397,19 @@ function buildPiPreparedStructure(
 			if (row?.role === "toolResult" && images) pendingToolImages.push(images);
 			return row ? [row] : [];
 		}
+		if (step.kind === "bridge") {
+			const bridge: MessageStructure = {
+				role: "assistant",
+				calls: [],
+				results: [],
+				bridge: true,
+			};
+			rowDiagnostics.set(
+				bridge,
+				piDispatchRowDiagnostic("assistant", PI_CHAT_BRIDGE_TEXT),
+			);
+			return [bridge];
+		}
 		const row: MessageStructure = {
 			role: "user",
 			calls: [],
@@ -1407,6 +1419,9 @@ function buildPiPreparedStructure(
 				: step.content
 					? { exactContent: step.content }
 					: { exactImages: step.urls }),
+			...(step.kind === "images" && step.bridgesWithoutMedia !== undefined
+				? { bridgesWithoutMedia: step.bridgesWithoutMedia }
+				: {}),
 		};
 		if (step.kind === "images" && imageBudget && pendingToolImages.length) {
 			imageBudget.rows.set(row, {
@@ -1457,6 +1472,9 @@ function buildPiPreparedStructure(
 				? { structuralSkipReason: "Chat history transform is not modeled" }
 				: {}),
 		...(chatMessages ? { chatMessages } : {}),
+		...(chatMessages && piChatWritesBridges(model)
+			? { chatBridges: true as const }
+			: {}),
 		...(responsesMessages ? { responsesMessages } : {}),
 		...(responsesPhaseUnreadable ? { responsesPhaseUnreadable: true } : {}),
 		// OMP 17.1.7 openai-shared.ts:1691-1719 chooses replay per request.
@@ -2083,6 +2101,13 @@ function trimPreparedImageRows(
 								),
 							}),
 				});
+			else if (row.bridgesWithoutMedia !== undefined) {
+				// Without the media row the tool results are the last thing the host
+				// wrote, so its bridges stand in front of the messages behind instead.
+				const bridge = projected.pop();
+				for (let n = 0; bridge && n < row.bridgesWithoutMedia; n++)
+					projected.push(bridge);
+			}
 		} else if (run.hoisted) {
 			projected.push({ ...row, ...dropped });
 			hoisted.push(...images);
@@ -2412,7 +2437,11 @@ export function piPreparedStructureMismatch(
 			return filtered === undefined
 				? mismatch
 				: preparedStructureMismatch(
-						filtered,
+						piWithSettledBridges(
+							payload,
+							filtered,
+							prepared.chatBridges && prepared.chatMessages,
+						),
 						prepared,
 						onImageTrim,
 						undefined,
@@ -2612,6 +2641,8 @@ function preparedStructureMismatch(
 			actual: MessageStructure,
 		): StructureComparison | undefined => {
 			if (actual.role !== expected.role) return "role";
+			if (expected.bridge && actual.wireContent !== PI_CHAT_BRIDGE_TEXT)
+				return "content";
 			if (expected.systemText !== undefined) {
 				const texts = expected.systemText;
 				const content = actual.wireContent;
@@ -2879,15 +2910,23 @@ export function piDispatchRowCount(
 	}
 }
 
-/** Conservative upper bound only: optional rows may disappear, never require a search. */
+/**
+ * Conservative upper bound only: optional rows may disappear, never require a
+ * search. `withoutBridges` leaves out the assistant rows the host writes itself
+ * between a tool result and a user message.
+ */
 export function piPreparedDispatchRowLimit(
 	prepared: PiPreparedStructure | undefined,
+	withoutBridges = false,
 ): number | undefined {
 	if (!prepared || prepared.structuralSkipReason) return undefined;
 	return Math.max(
 		piPreparedDispatchRowLimit(prepared.delegated) ?? 0,
 		prepared.messages.length,
-		prepared.chatMessages?.length ?? 0,
+		(withoutBridges
+			? prepared.chatMessages?.filter((row) => !row.bridge)
+			: prepared.chatMessages
+		)?.length ?? 0,
 		prepared.googleMessages?.length ?? 0,
 		prepared.responsesMessages?.length ?? 0,
 		...(prepared.responsesAlternatives ?? []).map((rows) => rows.length),
