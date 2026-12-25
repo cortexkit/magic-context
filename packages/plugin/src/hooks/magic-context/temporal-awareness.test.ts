@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 
 import {
+    collectTemporalCandidates,
     effectiveEndMs,
     formatDate,
     formatGap,
@@ -27,6 +28,27 @@ function makeAssistantMsg(createdMs: number, completedMs: number | undefined, te
         parts: [{ type: "text", text }],
     };
 }
+
+describe("collectTemporalCandidates", () => {
+    test("measures a prompt behind a session origin note from the message in front of the note", () => {
+        const hour = 3_600_000;
+        const user = (id: string, created: number) => ({
+            info: { id, role: "user", time: { created } },
+            parts: [{ type: "text", text: `Prompt ${id}` }],
+        });
+        const note = {
+            info: { role: "user", hostOriginNoteOwner: "u2" },
+            parts: [{ type: "text", text: "[From session ses_other]" }],
+        };
+        const candidates = collectTemporalCandidates([
+            user("u1", hour),
+            makeAssistantMsg(hour, hour, "done"),
+            note,
+            user("u2", 3 * hour),
+        ]);
+        expect(candidates.get("u2")).toBe("<!-- +2h -->\n");
+    });
+});
 
 describe("formatGap", () => {
     test("returns null below threshold", () => {

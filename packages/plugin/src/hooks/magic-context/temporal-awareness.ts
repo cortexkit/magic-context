@@ -17,6 +17,7 @@
  * per message and replays it, because compaction can remove the predecessor.
  */
 
+import { hostOriginNoteReplayID } from "./host-served-rows";
 import { hasMeaningfulUserText } from "./read-session-formatting";
 import { peelLeadingMcTagNotation } from "./tag-content-primitives";
 
@@ -175,7 +176,9 @@ export function collectTemporalCandidates(messages: unknown[]): Map<string, stri
                     : "",
             );
         }
-        prev = msg;
+        // OpenCode writes the note with the prompt behind it, and it carries no time:
+        // that prompt's gap runs from the message in front of the note.
+        if (!hostOriginNoteReplayID(msg.info)) prev = msg;
     }
     return candidates;
 }
