@@ -690,7 +690,7 @@ fn read_opencode1_sessions(
     sessions: &mut OpencodeSessions,
 ) -> rusqlite::Result<()> {
     let mut statement = conn.prepare(
-        "SELECT v1.id, v1.time_updated, v2.time_updated, coalesce(v1.parent_id != '', 0), v2.id IS NULL
+        "SELECT v1.id, v1.time_updated, v2.time_updated, coalesce(v1.parent_id != '', 0)
          FROM session v1 LEFT JOIN session_v2 v2 ON v2.id = v1.id",
     )?;
     // Break timestamp ties only when the latest message can be found from
@@ -712,9 +712,7 @@ fn read_opencode1_sessions(
             if row.get::<_, bool>(3)? {
                 sessions.children.insert(id.clone());
             }
-            if row.get::<_, bool>(4)? {
-                sessions.unconverted.insert(id);
-            }
+            sessions.unconverted.insert(id);
             continue;
         };
         let v1_updated: i64 = row.get(1)?;
