@@ -37,9 +37,13 @@ function object(value: unknown): Fields | undefined {
 }
 
 const GLYPH_CODEC_SINCE = [18, 0, 0] as const;
-/** Finds text the host changes, before the slower replacement runs. */
-const CHANGES =
-	/[\uE000-\uF8FF\u{F0000}-\u{10FFFD}]|⟦(?=(?:U[0-9a-fA-F]{4,6}|E)⟧)/u;
+/**
+ * Whether a text may hold something the host changes: a private-use character,
+ * the first half of one from the two upper planes, or an opening bracket. It
+ * runs over every text of a chat, most of which have none of these, and reads
+ * single code units because that is several times faster than whole characters.
+ */
+const MAY_CHANGE = /[\uDB80-\uDBFF\uE000-\uF8FF⟦]/;
 const REPLACED =
 	/([\uE000-\uF8FF\u{F0000}-\u{FFFFD}\u{100000}-\u{10FFFD}])|⟦(?=(?:U[0-9a-fA-F]{4,6}|E)⟧)/gu;
 /**
@@ -73,7 +77,7 @@ export function piOmpEncodesGlyphs(
 
 /** One text as the host sends it, without the notice (encodeGlyphText). */
 export function piEncodeGlyphText(text: string): string {
-	return CHANGES.test(text)
+	return MAY_CHANGE.test(text)
 		? text.replace(REPLACED, (_match, glyph?: string) =>
 				glyph === undefined
 					? "⟦E⟧"
@@ -374,7 +378,7 @@ export function piHoldsGlyphs(
 ): boolean {
 	let found = false;
 	const look: Change = (text) => {
-		found ||= CHANGES.test(text);
+		found ||= piEncodeGlyphText(text) !== text;
 		return text;
 	};
 	for (const value of messages) {
@@ -465,7 +469,10 @@ function* notices(value: unknown, depth = 0): Generator<string> {
 		return;
 	}
 	if (!value || typeof value !== "object" || depth > 64) return;
-	for (const item of Object.values(value)) yield* notices(item, depth + 1);
+	for (const [key, item] of Object.entries(value)) {
+		yield* notices(key, depth + 1);
+		yield* notices(item, depth + 1);
+	}
 }
 
 /**

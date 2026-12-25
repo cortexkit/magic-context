@@ -139,6 +139,14 @@
             "hosts": ["omp"]
         },
         {
+            "path": "tests/omp-rewritten-icons.test.ts",
+            "tier": "ts-only",
+            "invocation": { "ts": true, "rust": false },
+            "rationale": "Real OMP on Responses with a Claude model: the host rewrites icons in the prompts, in its rebuilt answers and in text that looks like such a token, and explains them once. Magic Context sends every prompt with these characters in the history, also after a restart. PID lsof verifies throwaway-store containment.",
+            "contract_refs": ["FOLD-UNDER-PRESSURE"],
+            "hosts": ["omp"]
+        },
+        {
             "path": "tests/omp-lifted-unsigned-text.test.ts",
             "tier": "ts-only",
             "invocation": { "ts": true, "rust": false },

@@ -1011,7 +1011,7 @@ function setReminderCwd(
  * put its notice about rewritten icons behind a message, the one that expects
  * the notice there.
  */
-export function piStructureForRequest(
+function piStructureForRequest(
 	payload: unknown,
 	prepared: PiPreparedStructure,
 ): PiPreparedStructure {

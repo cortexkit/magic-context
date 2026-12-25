@@ -225,6 +225,38 @@ describe("rows another extension adds behind the plugin", () => {
 			).toBeUndefined();
 		});
 
+		// Goes red when a text the host writes is bound without the notice behind
+		// it: next to the added row it is then taken for a copy of session content.
+		test(`${api}: such a row is accepted next to our own row with the notice`, async () => {
+			const model = glyphModel(api);
+			for (const row of [
+				user(`untagged words of ours ${ICON}`),
+				{
+					role: "bashExecution",
+					command: "ls",
+					output: ICON,
+					exitCode: 0,
+					cancelled: false,
+				},
+			]) {
+				const messages = stamp([
+					user("<session-history>\nplain\n</session-history>"),
+					user("§1§ first"),
+					answer(model, "plain answer"),
+					row,
+					answer(model, "second answer"),
+					user("§2§ last"),
+				]);
+				const session = guard(model, messages);
+				await session.pass(messages);
+				const sent = at(4, user("Hint of another extension"))(messages);
+				expect([
+					row.role,
+					session.send(await latest.request(sent, model)),
+				]).toEqual([row.role, undefined]);
+			}
+		});
+
 		// Goes red when session content is recognised only by its text with the
 		// icon: the copy would pass as another extension's row.
 		test(`${api}: a copy of a session message is refused, with or without the notice`, async () => {

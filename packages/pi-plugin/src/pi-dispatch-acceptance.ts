@@ -8,7 +8,6 @@ import {
 	type PiPreparedStructure,
 	piDispatchRowCount,
 	piPreparedStructureMismatch,
-	piStructureForRequest,
 } from "./pi-dispatch-structure";
 
 /** Existing provider matching remains authoritative before and after removing inserts. */
@@ -40,14 +39,9 @@ export function piCheckPreparedDispatch(
 		!prepared?.imageBudget
 			? Number(rowCounts[2])
 			: undefined;
-	// Rows are also bound to prepared messages by their text, which has to be
-	// the text this request carries.
-	const own = prepared && piStructureForRequest(payload, prepared);
 	const foreign = piWithoutForeignRows(
 		payload,
-		evidence && own !== prepared
-			? { ...evidence, prepared: own, tags: undefined, untagged: undefined }
-			: evidence,
+		evidence,
 		(prefix) => piDispatchRowCount(prefix, prepared),
 		(filtered) => {
 			onComparatorRun?.();

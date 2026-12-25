@@ -362,14 +362,15 @@ describe("where the notice about rewritten icons stands", () => {
 		stamp([
 			user("<session-history>\nplain\n</session-history>"),
 			user("§1§ plain"),
-			assistant(model, [text("answer"), call("call_1", { [ICON]: ICON })]),
-			result("call_1", `body ${ICON}`),
+			assistant(model, [text("answer"), call("call_1", { [ICON]: "plain" })]),
+			result("call_1", "body"),
 			result("gone", `orphan ${ICON}`),
 			user(`§2§ ${ICON}`),
 		]);
 
-	// Goes red when an argument is not counted as the first changed text: the
-	// orphan's note, whose text is compared, would then be expected to hold it.
+	// Goes red when an argument, or only its key, is not counted as the first
+	// changed text: the orphan's note, whose text is compared, would then be
+	// expected to hold the notice.
 	test("behind a tool-call argument, and in no compared text", async () => {
 		for (const api of ["openai-responses", "anthropic-messages"] as const) {
 			const model = glyphModel(api);
@@ -386,6 +387,112 @@ describe("where the notice about rewritten icons stands", () => {
 			);
 			expect(stale).toHaveLength(1);
 			expect(noticeCount(stale[0][0])).toBe(0);
+		}
+	});
+
+	// Goes red when the notice is missing behind a text the plugin knows only by
+	// its frame or its pieces, or stands behind the message's images there.
+	const chip = { type: "image", n: 1, ref: 1 };
+	const image = {
+		type: "image",
+		mimeType: "image/png",
+		data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl6n1IAAAAASUVORK5CYII=",
+	};
+	const mine = (customType: string, extra: Message = {}) =>
+		custom(`mine ${ICON}`, { customType, attribution: "user", ...extra });
+	const written: Record<string, Message> = {
+		"a shell run": {
+			role: "bashExecution",
+			command: "ls",
+			output: ICON,
+			exitCode: 1,
+			cancelled: false,
+			images: [image],
+		},
+		"a Python run": {
+			role: "pythonExecution",
+			code: `print("${ICON}")`,
+			output: "",
+			exitCode: 0,
+			cancelled: false,
+		},
+		"a branch summary": {
+			role: "branchSummary",
+			summary: `was ${ICON}`,
+			fromId: "a",
+		},
+		"mentioned files": {
+			role: "fileMention",
+			files: [
+				{ path: `/tmp/${ICON}`, content: "plain" },
+				{ path: "/tmp/plain", content: "plain" },
+			],
+		},
+		"a prompt from rich text": {
+			role: "user",
+			content: [text("not read"), image],
+			richText: [`look ${ICON} at `, chip, " there"],
+		},
+		"a guest's prompt": mine("collab-prompt", {
+			content: [text("mine"), text(ICON), image],
+		}),
+		"a skill prompt": mine("skill-prompt", {
+			content: [text(`mine ${ICON}`), text("more")],
+		}),
+		"a skill prompt during work": mine("skill-prompt", {
+			details: { steering: true },
+		}),
+		"a skill prompt with a chip": mine("skill-prompt", {
+			content: "body",
+			details: { args: "x", argsRichText: [`see ${ICON} `, chip] },
+		}),
+	};
+	for (const [name, row] of Object.entries(written))
+		test(`behind ${name}, in a row of its own and in a tool result`, async () => {
+			const input = { input: ["text", "image"] };
+			for (const model of [
+				glyphModel("kiro-api", input),
+				glyphModel("openai-completions", {
+					...input,
+					compat: {
+						supportsDeveloperRole: true,
+						foldUserAfterToolResult: true,
+					},
+				}),
+			]) {
+				const messages = stamp([
+					user("§1§ plain"),
+					assistant(model, [text("plain"), call("call_1")]),
+					result("call_1", "body"),
+					row,
+					user(`§2§ ${ICON}`),
+				]);
+				const { body, mismatch, unnoticed } = await compare(
+					latest,
+					messages,
+					model,
+				);
+				expect(noticeCount(body)).toBe(1);
+				expect([model.api, mismatch, unnoticed]).toEqual([
+					model.api,
+					undefined,
+					[],
+				]);
+			}
+		});
+	test("behind a summary at the start of the history", async () => {
+		const model = glyphModel("kiro-api");
+		for (const extra of [
+			{},
+			{ method: "handoff" },
+			{ blocks: [text(`block ${ICON}`)] },
+		]) {
+			const messages = stamp([
+				{ role: "compactionSummary", summary: `was ${ICON}`, ...extra },
+				user(`§1§ ${ICON}`),
+			]);
+			const { mismatch, unnoticed } = await compare(latest, messages, model);
+			expect([extra, mismatch, unnoticed]).toEqual([extra, undefined, []]);
 		}
 	});
 
@@ -714,6 +821,14 @@ describe("a continued Responses request", () => {
 	// Goes red when the new messages are encoded without the rewriting, or when
 	// the notice is expected there although an earlier text took it.
 	const cases: [string, Message[], Message[], GlyphRequest?, number?][] = [
+		// The quote must not be taken for a notice of this request.
+		[
+			"an earlier message has one, and the new one quotes the notice",
+			[user(`hi ${ICON}`)],
+			[user(`what is this?\n\n${PI_OMP_GLYPH_NOTICE}`)],
+			{},
+			1,
+		],
 		["the first icon is new", [user("hi")], [user(`new ${ICON}`)], {}, 1],
 		[
 			"an earlier message has one",
@@ -767,7 +882,7 @@ describe("a continued Responses request", () => {
 				JSON.stringify(delta).replace('"text":"', '"text":"FOREIGN '),
 			);
 			expect(check(expand(foreign), prepared)).toBeString();
-			if (notices) {
+			if (notices && !name.includes("quotes")) {
 				const without = JSON.parse(
 					JSON.stringify(delta).replace(
 						/<glyph-tokens>.*?<\/glyph-tokens>/,
