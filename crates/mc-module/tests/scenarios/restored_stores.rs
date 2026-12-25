@@ -533,7 +533,11 @@ async fn any_three_moments_of_one_chat_settle() {
             for (chat_name, chat) in moments {
                 let what =
                     format!("mc.db {knowledge_name}, sessions.db {state_name}, chat {chat_name}");
-                let mut runner = restore("restored-any-run", knowledge, state, chat).await;
+                // A folder of its own each time: Windows keeps the files that the
+                // run before still has open, and a new database beside another
+                // one's log reads as damaged.
+                let name = format!("restored-{knowledge_name}-{state_name}-{chat_name}");
+                let mut runner = restore(&name, knowledge, state, chat).await;
                 settles(&mut runner, &what).await;
             }
         }
