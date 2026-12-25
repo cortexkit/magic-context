@@ -27,7 +27,7 @@ export function withLiveDreamerOutputCap<T extends MagicContextConfig>(
                 ...run,
                 maxOutputTokens: dreamerRunConfig(boot, fresh()).dreamer?.maxTokens,
             }),
-        attempt: (handle, request) => executor.attempt(handle, request),
+        attempt: (handle, request, prepare) => executor.attempt(handle, request, prepare),
         collect: (handle, limit) => executor.collect(handle, limit),
         collectPartial: (handle, limit) =>
             executor.collectPartial?.(handle, limit) ?? executor.collect(handle, limit),

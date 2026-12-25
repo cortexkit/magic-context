@@ -735,13 +735,6 @@ async function runEditorPassOrFallback(args: {
     });
 
     if (!editorRun.ok || !editorRun.result) {
-        if (editorRun.refusal?.code === "historian_visibility_changed") {
-            return {
-                ok: false,
-                error: editorRun.refusal.message,
-                failureReason: editorRun.refusal.code,
-            };
-        }
         shared.sessionLog(args.parentSessionId, "historian two-pass: editor call failed", {
             error: editorRun.error,
         });

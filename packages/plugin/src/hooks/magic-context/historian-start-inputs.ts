@@ -117,6 +117,7 @@ export function createHistorianMemoryFence(
     const own = new Set(inputs.own);
     const ids = rows.filter((row) => !own.has(row.projectPath)).map((row) => row.id);
     if (ids.length === 0) return;
+    // The peer rows in the prompt that the model of the next send has seen.
     const sent = new Set<number>();
     return (carriesPriorText?: boolean) => {
         let current: ReturnType<typeof readCurrentForeignMemories> = [];
@@ -140,6 +141,9 @@ export function createHistorianMemoryFence(
                 true,
             );
         }
+        // A child without earlier text, such as a fallback model's, has seen
+        // nothing yet, whatever an earlier child was sent.
+        if (!carriesPriorText) sent.clear();
         for (const id of ids) if (visibleIds.has(id)) sent.add(id);
         return visible.length === rows.length
             ? fitted
@@ -164,8 +168,11 @@ export async function waitForHistorianStartInputs(
     ]);
     if (signal.aborted) return { failure: "stopped" } as const;
     let stop!: () => void;
-    const cancelled = new Promise<{ failure: "stopped" }>((resolve) => {
-        stop = () => resolve({ failure: "stopped" });
+    const cancelled = new Promise<{ failure: "stopped" | "no-result" }>((resolve) => {
+        stop = () =>
+            resolve({
+                failure: signal.reason?.name === "TimeoutError" ? "no-result" : "stopped",
+            });
         signal.addEventListener("abort", stop, { once: true });
     });
     try {

@@ -1363,6 +1363,10 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             telemetry.status = "noop";
             telemetry.failureReason = validatedPass.failureReason;
             retainDrainReservationForRetryThrottle = false;
+            sessionLog(
+                sessionId,
+                "historian run stopped because another project changed or hid a memory that the model had been sent; the next trigger will retry it",
+            );
             return;
         }
         // The check that runs right before each send can still refuse a prompt

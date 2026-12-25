@@ -414,6 +414,41 @@ describe("runManagedWrapup", () => {
         }
     });
 
+    it("tells each run it waits for that somebody is waiting", async () => {
+        const db = createDb();
+        try {
+            const sessionId = "ses-wrapup-tells-the-run";
+            // A run that settles only once it hears of the waiting wrapup.
+            const start = (after?: () => void) => {
+                const heard = new AbortController();
+                const settled = new Promise<void>((resolve) => {
+                    heard.signal.addEventListener("abort", () => {
+                        resolve();
+                        after?.();
+                    });
+                });
+                registerActiveCompartmentRun(sessionId, settled, "incremental", heard);
+                return heard.signal;
+            };
+            let second: AbortSignal | undefined;
+            const first = start(() => {
+                second = start();
+            });
+            const ctx = baseCtx(db);
+            ctx.runCompartmentAgentForWrapup = mock(async () => {});
+
+            await withProvider(sessionId, 8, () =>
+                runManagedWrapup(ctx, sessionId, { messagesToKeep: 2 }),
+            );
+
+            expect(first.aborted).toBe(true);
+            expect(second?.aborted).toBe(true);
+            expect(ctx.runCompartmentAgentForWrapup).toHaveBeenCalled();
+        } finally {
+            closeQuietly(db);
+        }
+    });
+
     it("succeeds with zero new compartments when an already-running historian covers the target", async () => {
         const db = createDb();
         const schedule = globalThis.setTimeout;

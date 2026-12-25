@@ -157,6 +157,7 @@ async function waitForExistingIncrementalRun(
     const active = getActiveCompartmentRun(sessionId);
     if (!active) return "ok";
     if (active.kind === "recomp" || active.kind === "wrapup") return "busy";
+    active.historianForeground?.abort();
     const outcome = await waitForActiveRunWithin(active.promise, maxWaitMs);
     if (outcome === "timeout") return "timeout";
     // The active runner records its own failure state; wrapup just resumes from
@@ -184,6 +185,7 @@ async function acquireCompartmentLeaseForWrapup(
         }
         if (active) {
             emitWrapupProgress(ctx, sessionId, { note: "Waiting for the active historian run…" });
+            active.historianForeground?.abort();
             const outcome = await waitForActiveRunWithin(active.promise, remainingMs());
             if (outcome === "timeout") {
                 sessionLog(sessionId, "wrapup: timed out waiting for the active historian run");

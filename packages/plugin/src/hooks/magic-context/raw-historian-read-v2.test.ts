@@ -957,14 +957,15 @@ it.each([
     "first send",
     "repair send",
     "busy editor",
+    "edited before the editor",
 ] as const)("historian start uses current inputs: %s", async (mode) => {
     await withLargeV2History(
         async ({ db, raw, directory, snapshot, historian }) => {
             const own = "git:own";
             const peer = "git:peer";
             const sharedText = "Use the shared guide for all review decisions.";
-            const privateCase =
-                mode === "first send" || mode === "repair send" || mode === "busy editor";
+            const twoPass = mode === "busy editor" || mode === "edited before the editor";
+            const privateCase = mode === "first send" || mode === "repair send" || twoPass;
             if (privateCase) {
                 db.exec(`INSERT INTO workspaces (id, name, share_categories, created_at, updated_at)
                     VALUES (1, 'review', '["CONSTRAINTS"]', 1, 1);
@@ -1061,7 +1062,8 @@ it.each([
                     opens++;
                     if (
                         (mode === "first send" && opens === 1) ||
-                        (mode === "repair send" && opens === 2)
+                        ((mode === "repair send" || mode === "edited before the editor") &&
+                            opens === 2)
                     ) {
                         const { ctx_memory } = createCtxMemoryTools({
                             db,
@@ -1080,19 +1082,18 @@ it.each([
                     if (Array.isArray(body.parts)) prompts.push(body.parts[0]?.text ?? "");
                 },
                 collect: async () => ({
-                    text:
-                        mode === "busy editor"
-                            ? `<output><compartment start="${start}" end="${end}" title="Review notes"><p1>Preserved draft.</p1></compartment><unprocessed_from>${end + 1}</unprocessed_from></output>`
-                            : mode === "repair send"
-                              ? `Invalid draft: ${sharedText}`
-                              : "",
+                    text: twoPass
+                        ? `<output><compartment start="${start}" end="${end}" title="Review notes"><p1>Preserved draft.</p1></compartment><unprocessed_from>${end + 1}</unprocessed_from></output>`
+                        : mode === "repair send"
+                          ? `Invalid draft: ${sharedText}`
+                          : "",
                     lengthCapped: false,
                     usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
                 }),
                 close: async () => {},
             };
             try {
-                const holder = mode === "busy editor" ? "busy-editor-test" : undefined;
+                const holder = twoPass ? "two-pass-test" : undefined;
                 if (holder) expect(acquireCompartmentLease(db, SESSION, holder)).not.toBeNull();
                 await runCompartmentAgent({
                     client: undefined,
@@ -1101,10 +1102,10 @@ it.each([
                     sessionId: SESSION,
                     boundarySnapshot: snapshot,
                     historianChunkTokens: 20_000,
-                    historianTwoPass: mode === "busy editor",
+                    historianTwoPass: twoPass,
                     memoryProjectPath: own,
                     forceDrainQuota: true,
-                    forceKeepLastCompartment: mode === "busy editor",
+                    forceKeepLastCompartment: twoPass,
                     compartmentLeaseHolderId: holder,
                     hiddenCompletionExecutor: executor,
                     historianForeground: foreground.signal,
@@ -1145,8 +1146,11 @@ it.each([
                     expect(prompts[0]).toContain(sharedText);
                     expect(prompts).toHaveLength(1);
                 }
-                if (mode === "busy editor") {
-                    expect(busyReads).toBeGreaterThan(0);
+                // Either way the editor isn't called, and the summary that was
+                // already paid for is stored.
+                if (twoPass) {
+                    expect(opens).toBe(2);
+                    expect(busyReads > 0).toBe(mode === "busy editor");
                     expect(prompts).toHaveLength(1);
                     expect(prompts[0]).toContain(sharedText);
                     const rows = getCompartments(db, SESSION);

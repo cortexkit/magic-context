@@ -346,6 +346,7 @@ const TEMPLATE_DATA = [
 "[magic-context] host stall profiler enabled: threshold \x01ms, sample interval \x01ms, clock calibration unavailable, setup \x01ms, reports in \x01",
 "tag snapshot refused: reason=untracked_write foreignRevision=\x01 current=\x01 durableWrites=\x01 ownWrites=\x01 fallback=missing projection=\x01 held=\x01\x025s",
 "tag snapshot refused: reason=untracked_write foreignRevision=\x01 current=\x01 durableWrites=\x01 ownWrites=\x01 fallback=present projection=\x01 held=\x01\x025s",
+"historian run stopped because another project changed or hid a memory that the model had been sent; the next trigger will retry it",
 "transform: the provider refused the last request for its size; running the emergency drop before waiting for the compartment agent",
 "prefix trim: boundary \x01; pass=priced; no in-pass trim applied (Refusing a prompt that names more than one Magic Context hidden run)",
 "compaction-marker drain: refusing ordinal \x01 because prefix trim through \x01 was not proven; preserving deferred history refresh signal\x021i",

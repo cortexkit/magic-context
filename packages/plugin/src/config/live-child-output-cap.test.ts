@@ -54,13 +54,13 @@ test("OpenCode 2 dreamer passes a fresh output cap to each hidden child", async 
     expect(received).toEqual([4096, 8192]);
 });
 
-test("OpenCode 2 dreamer output-cap wrapper forwards partial output reads", async () => {
+test("OpenCode 2 dreamer output-cap wrapper forwards partial output reads and the check before a send", async () => {
     const boot = MagicContextConfigSchema.parse({});
     const reads: Array<{ id: string; limit: number }> = [];
     const executor: HiddenCompletionExecutor = {
         capabilities: { tools: true, harness: "opencode2" },
         open: async () => ({ id: "child" }),
-        attempt: async () => {},
+        attempt: async (_handle, request, prepare) => prepare?.(request),
         collect: async () => {
             throw new Error("no settled completion");
         },
@@ -79,6 +79,11 @@ test("OpenCode 2 dreamer output-cap wrapper forwards partial output reads", asyn
         "unfinished manifest",
     );
     expect(reads).toEqual([{ id: "child", limit: 200 }]);
+    let checks = 0;
+    await wrapped.attempt({ id: "child" }, {} as never, () => {
+        checks++;
+    });
+    expect(checks).toBe(1);
 });
 
 test("OpenCode 1 historian keeps the sampled reserve and child output cap", () => {

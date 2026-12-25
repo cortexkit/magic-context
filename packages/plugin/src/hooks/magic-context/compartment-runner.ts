@@ -42,6 +42,10 @@ export interface ActiveCompartmentRun extends HistorianRunProgress {
     kind?: "incremental" | "recomp" | "wrapup" | "other";
     /** Budget already spent joining this run; later passes must not wait again. */
     inlineJoinTimedOutBudgetMs?: number;
+    /**
+     * Aborted when somebody starts to wait for this run. The run then reads its
+     * start inputs on the main thread instead of waiting for the worker.
+     */
     historianForeground?: AbortController;
     /** A settled run may still be referenced by a transform adopting its publication. */
     settled?: boolean;
