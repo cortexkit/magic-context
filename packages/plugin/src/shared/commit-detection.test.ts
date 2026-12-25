@@ -2,9 +2,8 @@
 
 import { describe, expect, it } from "bun:test";
 import {
-    COMMIT_HASH_TEST_PATTERN,
     COMMIT_VERB_PATTERN,
-    createCommitHashExtractPattern,
+    commitHashMentions,
     textMentionsRecentCommit,
 } from "./commit-detection";
 
@@ -38,26 +37,46 @@ describe("textMentionsRecentCommit", () => {
     });
 });
 
-describe("shared regex instances are stateless across calls", () => {
-    it("COMMIT_HASH_TEST_PATTERN.test is repeatable (non-global)", () => {
-        expect(COMMIT_HASH_TEST_PATTERN.test("abc1234")).toBe(true);
-        expect(COMMIT_HASH_TEST_PATTERN.test("abc1234")).toBe(true); // no lastIndex drift
+describe("commitHashMentions", () => {
+    it("keeps the action local to a part, not necessarily adjacent to the hash", () => {
+        const text = "Committed the parser fix and the tests, see 7654ABC.";
+        expect([...commitHashMentions(text)]).toEqual(["7654abc"]);
+        expect(textMentionsRecentCommit(text)).toBe(true);
+        expect([...commitHashMentions(text)]).toEqual(["7654abc"]);
     });
 
-    it("createCommitHashExtractPattern returns a fresh global regex each call", () => {
-        const a = createCommitHashExtractPattern();
-        const b = createCommitHashExtractPattern();
-        expect(a).not.toBe(b);
-        expect(a.global).toBe(true);
+    it("accepts punctuation but not extensions, ranges, or plain numbers", () => {
+        const text = "Committed (7654abc), `feedb4d`, [def5678] and 123456ABCDEF.";
+        expect([...commitHashMentions(text)]).toEqual([
+            "7654abc",
+            "feedb4d",
+            "def5678",
+            "123456abcdef",
+        ]);
+        for (const value of [
+            "1234567 tokens",
+            "20261224",
+            "7654abc.md",
+            "7654abc.*",
+            "7654abc.**/src",
+            "7654abc..8765bcd",
+            "7654abc...8765bcd",
+        ]) {
+            expect(textMentionsRecentCommit(`Committed ${value}`)).toBe(false);
+        }
+        expect(textMentionsRecentCommit("(Committed 7654abc.) Next.")).toBe(true);
+        expect(textMentionsRecentCommit("**Committed 7654abc.**")).toBe(true);
     });
-});
 
-describe("createCommitHashExtractPattern (historian extraction)", () => {
-    it("captures backtick-wrapped and bare hashes, deduped via matchAll", () => {
-        const text = "Committed `abc1234` and def5678, also abc1234 again";
-        const found = [...text.matchAll(createCommitHashExtractPattern())].map((m) =>
-            m[1]?.toLowerCase(),
-        );
-        expect(found).toEqual(["abc1234", "def5678", "abc1234"]);
+    it("does not split a decomposed accent from a name", () => {
+        expect(textMentionsRecentCommit("Committed é7654abc".normalize("NFD"))).toBe(false);
+        expect(textMentionsRecentCommit("Committed 7654abć/report".normalize("NFD"))).toBe(false);
+    });
+
+    it("does not match either end of a name or path", () => {
+        for (const join of ["x", "é", "中", "٣", "_", "-", "/", "\\", "@", "#", "."]) {
+            expect(textMentionsRecentCommit(`Committed ${join}7654abc`)).toBe(false);
+            expect(textMentionsRecentCommit(`Committed 7654abc${join}file`)).toBe(false);
+        }
     });
 });

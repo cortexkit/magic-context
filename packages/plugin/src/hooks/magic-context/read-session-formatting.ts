@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { countWithTokenSidecar } from "../../features/magic-context/token-count-sidecar";
-import { COMMIT_VERB_PATTERN, createCommitHashExtractPattern } from "../../shared/commit-detection";
+import { commitHashMentions } from "../../shared/commit-detection";
 import { OMO_INTERNAL_INITIATOR_MARKER } from "../../shared/internal-initiator-marker";
 import { log } from "../../shared/logger";
 import { isSystemDirective, removeSystemReminders } from "../../shared/system-directive";
@@ -700,45 +700,19 @@ export function formatBlock(block: ChunkBlock): string {
     return `${range} ${block.role}:${commitSuffix} ${block.parts.join(" / ")}`;
 }
 
-export function extractCommitHashes(text: string): string[] {
-    const hashes: string[] = [];
-    const seen = new Set<string>();
-    for (const match of text.matchAll(createCommitHashExtractPattern())) {
-        const hash = match[1]?.toLowerCase();
-        if (!hash || seen.has(hash)) continue;
-        seen.add(hash);
-        hashes.push(hash);
-        if (hashes.length >= MAX_COMMITS_PER_BLOCK) break;
+export function extractCommitHashes(textParts: readonly string[]): string[] {
+    const hashes = new Set<string>();
+    for (const text of textParts) {
+        for (const hash of commitHashMentions(text)) {
+            hashes.add(hash);
+            if (hashes.size === MAX_COMMITS_PER_BLOCK) return [...hashes];
+        }
     }
-    return hashes;
-}
-
-export function compactTextForSummary(
-    text: string,
-    role: string,
-): { text: string; commitHashes: string[] } {
-    const commitHashes = role === "assistant" ? extractCommitHashes(text) : [];
-    if (commitHashes.length === 0 || !COMMIT_VERB_PATTERN.test(text)) {
-        return { text, commitHashes };
-    }
-
-    const withoutHashes = text
-        .replace(createCommitHashExtractPattern(), "")
-        .replace(/\(\s*\)/g, "")
-        .replace(/\s+,/g, ",")
-        .replace(/,\s*,+/g, ", ")
-        .replace(/\s{2,}/g, " ")
-        .replace(/\s+([,.;:])/g, "$1")
-        .trim();
-
-    return {
-        text: withoutHashes.length > 0 ? withoutHashes : text,
-        commitHashes,
-    };
+    return [...hashes];
 }
 
 export function mergeCommitHashes(existing: string[], next: string[]): string[] {
-    if (next.length === 0) return existing;
+    if (next.length === 0 || existing.length >= MAX_COMMITS_PER_BLOCK) return existing;
     const merged = [...existing];
     for (const hash of next) {
         if (merged.includes(hash)) continue;

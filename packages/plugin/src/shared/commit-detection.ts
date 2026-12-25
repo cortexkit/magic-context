@@ -1,53 +1,26 @@
-// Canonical commit-detection patterns — the SINGLE source of truth shared by:
-//   - the historian commit-cluster trigger + summary hash extraction
-//     (read-session-formatting.ts),
-//   - the OpenCode note-nudge `commit_detected` boundary (tag-messages.ts),
-//   - the Pi note-nudge detector (detect-recent-commit.ts).
-//
-// These three previously each carried their own hash/verb regexes that had
-// drifted (hash length 6 vs 7; verb sets {hash, sha} vs {merge, rebas}). Keeping
-// them here stops that drift: change the patterns once and every site follows.
-//
-// All three sites look for a short git hash AND a commit-related word in the
-// SAME assistant text part — the pairing is what keeps false positives low.
+// Historian labels, commit clusters and both note reminders look for a mention
+// in ONE assistant text part. A mention is not proof of a successful git command.
 
-/** A short git hash: 7-12 hex chars (git's default abbreviated hash is 7).
- *  6 was too loose — more random-hex false positives. */
-const HASH_HEX = "[0-9a-f]{7,12}";
-
-/**
- * Boolean hash test. Non-global (stateless), so this single instance is safe to
- * reuse with `.test()` across call sites — only `/g` regexes carry `lastIndex`.
- */
-export const COMMIT_HASH_TEST_PATTERN = new RegExp(`\\b${HASH_HEX}\\b`, "i");
-
-/**
- * Commit-ACTION verbs, with common inflections, each fully word-boundary-anchored
- * (so they don't match e.g. "commitment"/"merger"). Non-global → safe to share.
- *
- * Scope decision: this is the commit-action set the OpenCode + Pi note-nudge
- * detectors used and pin in tests ("commit/cherry-pick/merge/rebase"). It does
- * NOT include the bare nouns "hash"/"sha" that the historian's old hint regex
- * carried — a parity test asserts "hash <hex>" alone must NOT count as a commit,
- * and those nouns only ever gated a cosmetic hash-strip in historian summaries
- * (never a trigger), so unifying to the action set is behavior-preserving where
- * it matters.
- */
+// Keep the existing action vocabulary: "hash" and "sha" alone are not actions.
 export const COMMIT_VERB_PATTERN =
     /\b(?:commit(?:ted|ting|s)?|cherry-?pick(?:ed|ing|s)?|merge[ds]?|merging|rebas(?:e|ed|es|ing))\b/i;
 
-/** True when a text part mentions a commit hash in a commit context. Used by the
- *  OpenCode + Pi note-nudge detectors. */
-export function textMentionsRecentCommit(text: string): boolean {
-    return COMMIT_HASH_TEST_PATTERN.test(text) && COMMIT_VERB_PATTERN.test(text);
+// Don't take a short hash out of a name or path. A sentence-final period may
+// precede closing quotes, brackets or Markdown bold markers.
+const SHORT_HASH = /(?<![\p{L}\p{M}\p{N}_./\\@#-])[0-9a-f]{7,12}(?![\p{L}\p{M}\p{N}_/\\@#-])/giu;
+const SENTENCE_END = /^\.[\p{Pe}\p{Pf}"'`]*(?:\*\*)?(?:\s|$)/u;
+
+export function* commitHashMentions(text: string): Generator<string> {
+    if (!COMMIT_VERB_PATTERN.test(text)) return;
+    for (const match of text.matchAll(SHORT_HASH)) {
+        const hash = match[0];
+        if (!/[a-f]/i.test(hash)) continue; // Counts and dates are more common than numeric hashes.
+        const end = match.index + hash.length;
+        if (text[end] === "." && !SENTENCE_END.test(text.slice(end))) continue;
+        yield hash.toLowerCase();
+    }
 }
 
-/**
- * Fresh `/g` capturing, backtick-aware hash pattern for the historian's
- * extract-and-strip path (matchAll + replace). Returned as a NEW instance per
- * call: a `/g` regex carries `lastIndex`, so handing out a fresh one is
- * bulletproof against accidental `.exec()` reuse across callers.
- */
-export function createCommitHashExtractPattern(): RegExp {
-    return new RegExp(`\`?\\b(${HASH_HEX})\\b\`?`, "gi");
+export function textMentionsRecentCommit(text: string): boolean {
+    return !commitHashMentions(text).next().done;
 }

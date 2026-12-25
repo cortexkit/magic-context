@@ -23,8 +23,8 @@ import {
 import {
     type ChunkBlock,
     compactRole,
-    compactTextForSummary,
     estimateTokens,
+    extractCommitHashes,
     extractTexts,
     extractToolCallSummaries,
     extractToolResultBodyTokens,
@@ -425,8 +425,9 @@ function renderChunkMessage(
 
     const normalize = (text: string) =>
         normalizeText(msg.role === "user" ? cleanUserText(text) : text);
-    const textParts = extractTexts(msg.parts).map(normalize).filter(Boolean);
-    const answerParts = msg.role === "user" ? extractTexts(msg.parts).flatMap(answerLineParts) : [];
+    const rawTexts = extractTexts(msg.parts);
+    const textParts = rawTexts.map(normalize).filter(Boolean);
+    const answerParts = msg.role === "user" ? rawTexts.flatMap(answerLineParts) : [];
     const allParts = expand
         ? msg.parts.flatMap((part) => {
               if (expandedResults?.has(part)) return [];
@@ -442,11 +443,14 @@ function renderChunkMessage(
               ...answerParts,
               ...(textParts.length === 0 ? extractToolCallSummaries(msg.parts) : []),
           ];
-    const compacted = compactTextForSummary(allParts.join(" / "), msg.role);
-    return compacted.text
+    // Tool previews and other parts cannot supply the missing half of a mention.
+    // Keep hashes inline: the block label alone loses which change went where.
+    const text = allParts.join(" / ");
+    return text
         ? {
-              ...compacted,
               role: compactRole(msg.role),
+              text,
+              commitHashes: msg.role === "assistant" ? extractCommitHashes(rawTexts) : [],
               hasNarrative: textParts.length > 0 || answerParts.length > 0,
           }
         : null;
