@@ -56,7 +56,13 @@ function approxTokens(body: Record<string, unknown>): number {
     return Math.floor(JSON.stringify(body).length / 4);
 }
 
+/**
+ * Each reply names a commit. Several stretches of work that end in commits start
+ * the historian long before the context is full, which cases A and D need: their
+ * usage stays far below every size threshold.
+ */
 function replyText(turn: number, targetBytes: number): string {
+    const commit = `Committed ${(0xa000000 + turn).toString(16)}.\n`;
     const records: string[] = [];
     let length = 0;
     for (let record = 0; length < targetBytes; record++) {
@@ -64,7 +70,7 @@ function replyText(turn: number, targetBytes: number): string {
         records.push(text);
         length += text.length;
     }
-    return records.join("").slice(0, targetBytes);
+    return (commit + records.join("")).slice(0, targetBytes);
 }
 
 interface TurnRecord {
