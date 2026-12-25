@@ -1,0 +1,12 @@
+{
+  "method": "import.prepare",
+  "params": {
+    "import_id": "import-example",
+    "request_key": "prepare-old",
+    "source": {
+      "harness": "opencode2",
+      "session": "ses_0a11b22c3ffeExample000003"
+    },
+    "tag_floor": 4821
+  }
+}

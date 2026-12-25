@@ -1,0 +1,6 @@
+{
+  "error": {
+    "code": "conversion_timed_out",
+    "message": "OpenCode didn't finish converting this chat within 15 minutes. The chat in OpenCode 1 is unchanged."
+  }
+}

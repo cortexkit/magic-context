@@ -664,8 +664,8 @@ fn converted_open_code_queue_can_name_an_inherited_tag() {
     Connection::open(&path)
         .unwrap()
         .execute_batch(
-            "CREATE TABLE message(id TEXT,session_id TEXT,time_created INTEGER);
-        INSERT INTO message VALUES ('old-a','old',10);",
+            "CREATE TABLE message(id TEXT,session_id TEXT,time_created INTEGER, data TEXT);
+        INSERT INTO message(id, session_id, time_created) VALUES ('old-a','old',10);",
         )
         .unwrap();
     let list = list(json!([

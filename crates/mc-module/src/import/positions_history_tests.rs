@@ -69,11 +69,13 @@ fn snapshot(harness: &str, summaries: &[Stored<'_>], recorded: &[(&str, i64)]) -
 fn opencode1(dir: &tempfile::TempDir, messages: &[&str]) -> std::path::PathBuf {
     let path = dir.path().join("opencode.db");
     let db = Connection::open(&path).unwrap();
-    db.execute_batch("CREATE TABLE message (id TEXT, session_id TEXT, time_created INTEGER);")
-        .unwrap();
+    db.execute_batch(
+        "CREATE TABLE message (id TEXT, session_id TEXT, time_created INTEGER, data TEXT);",
+    )
+    .unwrap();
     for (at, mid) in messages.iter().enumerate() {
         db.execute(
-            "INSERT INTO message VALUES (?1, ?2, ?3)",
+            "INSERT INTO message(id, session_id, time_created) VALUES (?1, ?2, ?3)",
             params![mid, SESSION, at as i64],
         )
         .unwrap();
@@ -132,8 +134,8 @@ fn assert_refused(result: Result<Mapped, Refusal>, cause: ListMismatchCause, tex
     }
 }
 
-// OpenCode 1 holds a compaction row `c` that OpenCode 2 dropped. The plugin's
-// numbering counts it, so from m3 on it is one ahead of the stored ordinals,
+// OpenCode 1 holds a row `c` that OpenCode 2 dropped, and nothing in the old
+// store says that it is a finished summary. The plugin's numbering counts it, so from m3 on it is one ahead of the stored ordinals,
 // which 0.49 recorded in the list's numbering.
 const V1: [&str; 6] = ["m1", "m2", "c", "m3", "m4", "m5"];
 const LISTED: [(&str, Option<u64>); 5] = [
@@ -342,4 +344,65 @@ fn an_opencode2_chat_whose_history_matches_the_list_keeps_identity() {
     let positions = build(&db, &source(), &list, None).unwrap();
     assert_eq!(positions.range("opencode2", 3, 4), Some((3, 4)));
     assert_eq!(positions.ordinal("opencode2", 4), Some(4));
+}
+
+/// The rows OpenCode 1 holds beside the person's and the agent's messages, and
+/// what the plugin's own rule says about each: only `summary: true` together
+/// with `finish: "stop"` has no number.
+#[test]
+fn only_a_finished_summary_of_the_old_store_has_no_number() {
+    let list = list(&LISTED);
+    let summaries: [Stored<'_>; 2] = [(0, 1, 2, "m1", "m2"), (1, 3, 5, "m3", "m5")];
+    for (data, has_number) in [
+        (
+            r#"{"role":"assistant","summary":true,"finish":"stop"}"#,
+            false,
+        ),
+        (
+            r#"{"role":"assistant","summary":true,"finish":"stop","error":{"name":"x"}}"#,
+            false,
+        ),
+        (
+            r#"{"role":"assistant","summary":true,"finish":"length"}"#,
+            true,
+        ),
+        (r#"{"role":"assistant","summary":true}"#, true),
+        (
+            r#"{"role":"assistant","summary":false,"finish":"stop"}"#,
+            true,
+        ),
+        (
+            r#"{"role":"user","summary":{"title":"t","diffs":[]},"finish":"stop"}"#,
+            true,
+        ),
+        (r#"{"role":"assistant","finish":"stop"}"#, true),
+        ("not json", true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let database = opencode1(&dir, &V1);
+        Connection::open(&database)
+            .unwrap()
+            .execute("UPDATE message SET data = ?1 WHERE id = 'c'", [data])
+            .unwrap();
+        // Nothing recorded the numbers: a chat nobody opened since 0.49 began
+        // to keep them.
+        let db = snapshot("opencode", &summaries, &[]);
+        let result = build(&db, &source(), &list, Some(&database));
+        if has_number {
+            assert_refused(
+                result.map(|positions| mapped(&positions)),
+                ListMismatchCause::OrdinalUnanchored,
+                "",
+            );
+            continue;
+        }
+        let positions = result.unwrap();
+        assert_eq!(
+            mapped(&positions),
+            [row(1, 2, "m1", "m2"), row(3, 5, "m3", "m5")],
+            "{data}"
+        );
+        // Also behind the last summary: a note's anchor, a search passage.
+        assert_eq!(positions.ordinal("opencode", 5), Some(5));
+    }
 }

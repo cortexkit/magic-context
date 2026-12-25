@@ -148,10 +148,15 @@ fn mixed_open_code_prefers_v2_payload_but_floor_spans_all_harnesses() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("opencode.db");
     let oc1 = Connection::open(&path).unwrap();
-    oc1.execute_batch("CREATE TABLE message (id TEXT, session_id TEXT, time_created INTEGER)")
-        .unwrap();
-    oc1.execute("INSERT INTO message VALUES ('m', ?1, 1)", [SESSION])
-        .unwrap();
+    oc1.execute_batch(
+        "CREATE TABLE message (id TEXT, session_id TEXT, time_created INTEGER, data TEXT)",
+    )
+    .unwrap();
+    oc1.execute(
+        "INSERT INTO message(id, session_id, time_created) VALUES ('m', ?1, 1)",
+        [SESSION],
+    )
+    .unwrap();
 
     let list = list(json!([
         {"mid":"m", "entry":1, "parts":[{"part":"a","kind":"text"},

@@ -1,0 +1,10 @@
+{
+  "error": {
+    "code": "not_enough_space",
+    "detail": {
+      "available_bytes": 150000000,
+      "needed_bytes": 200006924
+    },
+    "message": "Preparing this chat needs 0.2 GB of free disk space, and only 0.1 GB are free."
+  }
+}

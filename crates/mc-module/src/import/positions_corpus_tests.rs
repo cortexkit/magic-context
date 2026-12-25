@@ -125,8 +125,10 @@ fn the_corpus_chat_maps_every_summary_and_ordinal() {
     let opencode = dir.path().join("opencode.db");
     {
         let mut db = Connection::open(&opencode).unwrap();
-        db.execute_batch("CREATE TABLE message (id TEXT, session_id TEXT, time_created INTEGER);")
-            .unwrap();
+        db.execute_batch(
+            "CREATE TABLE message (id TEXT, session_id TEXT, time_created INTEGER, data TEXT);",
+        )
+        .unwrap();
         let tx = db.transaction().unwrap();
         let mut v1 = corpus
             .prepare("SELECT id, time_created FROM v1_message")
@@ -139,7 +141,7 @@ fn the_corpus_chat_maps_every_summary_and_ordinal() {
         for row in v1 {
             let (mid, time) = row.unwrap();
             tx.execute(
-                "INSERT INTO message VALUES (?1, ?2, ?3)",
+                "INSERT INTO message(id, session_id, time_created) VALUES (?1, ?2, ?3)",
                 params![mid, SESSION, time],
             )
             .unwrap();

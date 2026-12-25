@@ -1,0 +1,6 @@
+{
+  "error": {
+    "code": "conversion_failed",
+    "message": "This chat couldn't be converted from OpenCode 1. The chat in OpenCode 1 is unchanged."
+  }
+}

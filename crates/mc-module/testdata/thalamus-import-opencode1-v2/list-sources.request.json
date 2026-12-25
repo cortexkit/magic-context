@@ -1,0 +1,7 @@
+{
+  "method": "import.list_sources",
+  "params": {
+    "harness": "opencode2",
+    "limit": 3
+  }
+}

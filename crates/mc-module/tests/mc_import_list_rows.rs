@@ -29,7 +29,7 @@ macro_rules! thalamus_v2 {
 
 macro_rules! thalamus_opencode1 {
     ($name:literal) => {
-        include_bytes!(concat!("../testdata/thalamus-import-opencode1-v1/", $name))
+        include_bytes!(concat!("../testdata/thalamus-import-opencode1-v2/", $name))
     };
 }
 

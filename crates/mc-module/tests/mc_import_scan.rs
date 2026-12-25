@@ -526,7 +526,7 @@ async fn drill_marks_chats_that_continued_on_opencode1_as_unsupported() {
     host.execute_batch(
         "CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, time_updated INTEGER NOT NULL);
          CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, time_updated INTEGER NOT NULL);
-         CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created INTEGER NOT NULL);
+         CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created INTEGER NOT NULL, data TEXT);
          CREATE INDEX message_session_time_created_id_idx ON message (session_id, time_created, id);
          CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created INTEGER NOT NULL);
          CREATE INDEX session_message_session_time_created_id_idx ON session_message (session_id, time_created, id);
@@ -534,7 +534,7 @@ async fn drill_marks_chats_that_continued_on_opencode1_as_unsupported() {
            ('current', NULL, 50), ('unconverted', NULL, 90), ('tied', NULL, 50);
          INSERT INTO session_v2 VALUES ('stale', NULL, 50), ('also-stale-unlisted', NULL, 70),
            ('current', NULL, 50), ('tied', NULL, 50);
-         INSERT INTO message VALUES ('copied-stale', 'stale', 50), ('later-v1', 'stale', 60),
+         INSERT INTO message(id, session_id, time_created) VALUES ('copied-stale', 'stale', 50), ('later-v1', 'stale', 60),
            ('prior-id', 'current', 50), ('copied-tied', 'tied', 40), ('later-tied', 'tied', 50);
          INSERT INTO session_message VALUES ('copied-stale', 'stale', 50),
            ('converted-id', 'current', 50), ('copied-tied', 'tied', 40);",

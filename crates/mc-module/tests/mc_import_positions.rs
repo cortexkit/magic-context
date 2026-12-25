@@ -1,5 +1,6 @@
 use std::{fs, path::Path};
 
+use base64::{engine::general_purpose::STANDARD, Engine};
 use mc_module::import::{
     list::{ImportList, ListNewest},
     positions::{build, Positions},
@@ -316,10 +317,10 @@ fn pi_refuses_an_interior_marker_even_with_a_provenance_row_for_its_id() {
 
 fn v1_table(path: &Path) {
     let db = Connection::open(path).unwrap();
-    // Only the three allowable columns exist. Equal timestamps sort by id;
-    // insertion order and a second session must not influence the mapping.
+    // Equal timestamps sort by id; insertion order and a second session must
+    // not influence the mapping.
     db.execute_batch(
-        "CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER);",
+        "CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);",
     )
     .unwrap();
     for (id, session, time) in [
@@ -329,7 +330,7 @@ fn v1_table(path: &Path) {
         ("m3", SESSION, 11),
     ] {
         db.execute(
-            "INSERT INTO message VALUES (?1, ?2, ?3)",
+            "INSERT INTO message(id, session_id, time_created) VALUES (?1, ?2, ?3)",
             params![id, session, time],
         )
         .unwrap();
@@ -369,6 +370,69 @@ fn converted_opencode_reads_v1_order_and_merges_with_native_opencode2_ranges() {
         positions(&db, "opencode2", &list, Some(&database)),
         ListMismatchCause::MixedHistoryOverlap,
     );
+}
+
+/// A chat that only OpenCode 1 had, with the plugin's compaction marker on the
+/// second prompt. The marker's own summary message is in the old store only;
+/// the runner's list (recorded) leaves it out. The marked prompt has a number
+/// like every other, so summaries, tags and search passages on both sides of
+/// it stay on their messages.
+#[test]
+fn a_chat_with_the_plugins_marker_keeps_every_number() {
+    let reply: serde_json::Value = serde_json::from_str(include_str!(
+        "../testdata/thalamus-import-opencode1-v2/list-page.reply.json"
+    ))
+    .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(
+        &STANDARD
+            .decode(reply["data_base64"].as_str().unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    let list = list(serde_json::from_value(body["messages"].clone()).unwrap());
+    let mids: Vec<&str> = list.messages.iter().map(|row| row.mid.as_str()).collect();
+    let [first, answer, marked, last] = mids[..] else {
+        panic!("the recorded chat has four messages: {mids:?}");
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("opencode.db");
+    let old = Connection::open(&database).unwrap();
+    old.execute_batch(
+        "CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);",
+    )
+    .unwrap();
+    for (at, id, data) in [
+        (10, first, r#"{"role":"user"}"#),
+        (20, answer, r#"{"role":"assistant","finish":"stop"}"#),
+        (30, marked, r#"{"role":"user"}"#),
+        (
+            31,
+            "msg_marker_summary",
+            r#"{"role":"assistant","summary":true,"finish":"stop"}"#,
+        ),
+        (40, last, r#"{"role":"assistant","finish":"stop"}"#),
+    ] {
+        old.execute(
+            "INSERT INTO message VALUES (?1, ?2, ?3, ?4)",
+            params![id, SESSION, at, data],
+        )
+        .unwrap();
+    }
+    drop(old);
+
+    // The summary ends on the marked prompt, or on the answer after it.
+    for (end, end_id) in [(3, marked), (4, last)] {
+        let db = snapshot();
+        summary(&db, "opencode", 1, (1, first), (end, end_id));
+        let mapped = positions(&db, "opencode2", &list, Some(&database)).unwrap();
+        assert_eq!(bounds(&mapped), [(1, end, "opencode")]);
+        assert_eq!(mapped.cut(), Some((end as u64, end_id)));
+        for ordinal in 1..=4 {
+            assert_eq!(mapped.ordinal("opencode", ordinal), Some(ordinal));
+        }
+        assert_eq!(mapped.ordinal("opencode", 5), None);
+    }
 }
 
 #[test]
