@@ -102,7 +102,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum"] }
 # Asks the computer's own certificate list when the built-in one doesn't know
 # an issuer, and finds the proxy in the computer's network settings (`tls.rs`).
-cortexkit-tls = "=0.1.2"
+cortexkit-tls = "=0.1.3"
 # The module publishes its bus events itself, as Plexus does (`bus.rs`): a
 # NATS credential from ck-bus, a JetStream publish, the fleet's subject names.
 cortexkit-bus-nats = "=0.5.10"
@@ -168,10 +168,14 @@ webpki-roots = "1"
 # An authority that no list knows, for the TLS tests.
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
 
+[build-dependencies]
+cortexkit-windows-program-info = "=0.1.0"
+
 [target.'cfg(unix)'.dev-dependencies]
 cortexkit-doctor-conformance = "=0.4.1"
 
 [target.'cfg(windows)'.dev-dependencies]
+cortexkit-windows-program-info = "=0.1.0"
 # The thread protection test checks kernel access with SeDebugPrivilege disabled.
 windows-sys = { version = "=0.61.2", default-features = false, features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading"] }
 
