@@ -45,20 +45,23 @@ export function sessionOriginNoteOwner(
     return next.id;
 }
 
-/** Old checkpoints must not gain a note that the saved request did not carry. */
+/**
+ * Puts a note back in front of a row restored from the store, where only the origin in
+ * the row's metadata is kept. Releases before this one restored such rows without it.
+ * So a row that the saved request carried without its note stays without it. Any other
+ * row went out with its note, or has not been sent in this session yet (a new fork).
+ */
 export function restoreSessionOriginNotes(db: () => Database, session: string) {
     let ids: Set<string> | undefined;
     return (messages: V2Message[]): V2Message[] => {
         const owner = messages[0];
         if (owner?.role !== "user" || !owner.id) return messages;
         const sessionID = sessionOriginID(owner.metadata);
-        if (typeof sessionID !== "string" || !sessionID) return messages;
-        ids ??= new Set(
-            (getSlot(session)?.inputIdSeq ?? loadPersistedLkgInputIds(db(), session))?.filter(
-                (id) => id.startsWith(HOST_ORIGIN_NOTE_REPLAY_PREFIX),
-            ),
-        );
-        if (!ids.has(`${HOST_ORIGIN_NOTE_REPLAY_PREFIX}${owner.id}`)) return messages;
+        // OpenCode puts no note in front of a row whose origin is not a session id.
+        if (typeof sessionID !== "string" || !sessionID.startsWith("ses")) return messages;
+        ids ??= new Set(getSlot(session)?.inputIdSeq ?? loadPersistedLkgInputIds(db(), session));
+        if (ids.has(owner.id) && !ids.has(`${HOST_ORIGIN_NOTE_REPLAY_PREFIX}${owner.id}`))
+            return messages;
         return [
             {
                 role: "user",
