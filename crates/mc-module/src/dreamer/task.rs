@@ -308,6 +308,14 @@ pub(crate) trait Batch: TaskInput + Send {
     fn memory_ids(&self) -> Vec<i64> {
         Vec::new()
     }
+    /// The primer the batch answers. A primer's question stands alone, so
+    /// when its child fails the engine records that and goes on to the run's
+    /// other primers instead of ending the run. The run's record also names
+    /// each primer that got no new answer, which puts it behind the others
+    /// next time. The default names none.
+    fn primer_id(&self) -> Option<i64> {
+        None
+    }
 }
 
 /// A cue write belongs in the run's change list, but not its undo journal.

@@ -83,6 +83,10 @@ const LOCK_MS: i64 = run::RUN_TIMEOUT.as_millis() as i64 + 5 * 60_000;
 /// task starts within a minute of its slot.
 pub const TICK: std::time::Duration = std::time::Duration::from_secs(60);
 const NIGHTLY_ROUTING_REFUSAL_LIMIT: u8 = 10;
+/// When a primer's child fails without its model answering, only that primer
+/// may be affected, or the provider may be down for all of them. The next
+/// primer tells which: when this many in a row fail that way, the run ends.
+const SHARED_PRIMER_FAILURES_IN_A_ROW: usize = 2;
 
 /// What the engine reads from the person's settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2667,6 +2671,9 @@ impl Engine {
             demand.kind,
             (due.owner.level == "project").then_some(due.owner.owner_id.as_str()),
         );
+        let mut failed_primers = 0;
+        let mut first_primer_error = None;
+        let mut shared_failures = 0;
         for (index, batch) in batches.iter().enumerate() {
             // A later round may have learned that the project the run runs
             // with lost its pack: no further batch is sent.
@@ -2831,6 +2838,7 @@ impl Engine {
             // check above and the write; the gate then discards the answer.
             let written = match result {
                 Ok(reply) => {
+                    shared_failures = 0;
                     record_batch(end, &reply);
                     write(Some(&reply))
                 }
@@ -2918,6 +2926,38 @@ impl Engine {
                             continue;
                         }
                     }
+                    if let Some(primer) = batch.primer_id() {
+                        // A request the provider refused, a run that used up
+                        // its steps and an answer that can't be read say
+                        // nothing about the next primer.
+                        if request_specific || unusable_reply {
+                            shared_failures = 0;
+                        } else {
+                            shared_failures += 1;
+                        }
+                        let (input, output) = record_usage(end, usage.as_ref());
+                        end.batches.push(json!({
+                            "error": error, "unsaved_primer_id": primer,
+                            "input_tokens": input, "output_tokens": output,
+                        }));
+                        let kind = if unusable_reply {
+                            super::dropped::Kind::Unreadable
+                        } else {
+                            super::dropped::Kind::Deferred
+                        };
+                        end.dropped.push(kind.reason(format!(
+                            "primer {primer}: its run failed; the stored answer stays, and it is tried again after the others: {error}"
+                        )));
+                        if shared_failures < SHARED_PRIMER_FAILURES_IN_A_ROW {
+                            failed_primers += 1;
+                            first_primer_error.get_or_insert(error);
+                            continue;
+                        }
+                        end.outcome = "failed".into();
+                        end.failure_class = Some("model".into());
+                        end.error = Some(error);
+                        return;
+                    }
                     end.outcome = "failed".into();
                     end.failure_class = Some("model".into());
                     if usage.is_some() {
@@ -2954,6 +2994,11 @@ impl Engine {
                         if let Some(Value::Object(entry)) = end.batches.last_mut() {
                             entry.insert("cue_writes".into(), json!(cue_writes));
                         }
+                    }
+                    if let (0, Some(primer), Some(Value::Object(entry))) =
+                        (applied.applied, batch.primer_id(), end.batches.last_mut())
+                    {
+                        entry.insert("unsaved_primer_id".into(), json!(primer));
                     }
                     batch.after_commit(db);
                     if applied.applied > 0 && batch.changes_memories() {
@@ -3006,6 +3051,14 @@ impl Engine {
                     return;
                 }
             }
+        }
+        // Every primer's child failed, so the night did nothing: the schedule
+        // and the run list show it as failed, with the first reason. A child
+        // that answered, even with nothing to save, did work.
+        if let Some(error) = first_primer_error.filter(|_| failed_primers == batches.len()) {
+            end.outcome = "failed".into();
+            end.failure_class = Some("model".into());
+            end.error = Some(error);
         }
     }
 }
@@ -3367,6 +3420,10 @@ mod refused_tests;
 #[cfg(test)]
 #[path = "engine_planning_tests.rs"]
 mod planning_tests;
+
+#[cfg(test)]
+#[path = "engine_primer_tests.rs"]
+mod primer_tests;
 
 #[cfg(test)]
 #[path = "engine_retire_tests.rs"]

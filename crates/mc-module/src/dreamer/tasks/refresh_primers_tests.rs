@@ -174,11 +174,39 @@ fn a_run_refreshes_stale_primers_least_recently_refreshed_first_at_most_five() {
         },
     ];
     assert!(!stale(&primers[0]));
-    let chosen: Vec<i64> = select(&primers, PER_RUN)
+    let chosen: Vec<i64> = select(&primers, &HashMap::new(), PER_RUN)
         .iter()
         .map(|primer| primer.id)
         .collect();
     assert_eq!(chosen, vec![5, 4, 6, 2, 3]);
+}
+
+#[test]
+fn primers_whose_latest_try_saved_nothing_go_last_in_the_order_of_their_tries() {
+    let refreshed = |id: i64, at: Option<i64>| Primer {
+        last_observed_at: Some(1_000),
+        answer_refreshed_at: at,
+        ..primer(id)
+    };
+    let primers = vec![
+        refreshed(1, None),
+        refreshed(2, Some(100)),
+        refreshed(3, Some(200)),
+        // Tried without success at 400, then saved at 500.
+        refreshed(4, Some(500)),
+        refreshed(5, Some(600)),
+    ];
+    let tried = |ended_at: i64, place: usize| UnsavedTry { ended_at, place };
+    let unsaved = HashMap::from([(1, tried(700, 2)), (2, tried(700, 1)), (4, tried(400, 0))]);
+    let chosen = |limit: usize| -> Vec<i64> {
+        select(&primers, &unsaved, limit)
+            .iter()
+            .map(|primer| primer.id)
+            .collect()
+    };
+    assert_eq!(chosen(PER_RUN), vec![3, 4, 5, 2, 1]);
+    // The whole list is put in order before the run's few are taken.
+    assert_eq!(chosen(3), vec![3, 4, 5]);
 }
 
 // --- The message ---

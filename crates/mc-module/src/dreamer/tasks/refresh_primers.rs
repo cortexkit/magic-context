@@ -9,7 +9,8 @@
 //! run's planning write, committed through the engine's write gate before
 //! the primers to refresh are chosen. It then refreshes at most [`PER_RUN`] stale
 //! primers (an empty answer, never refreshed, or asked again since the last
-//! refresh), the least recently refreshed first, one child each. A child
+//! refresh), the least recently refreshed first and those whose latest try
+//! saved nothing last ([`select`]), one child each. A child
 //! reads the project's code with the read-only reader tools the run's plan
 //! gives it ([`crate::dreamer::run`]), oriented by the summary of the work in
 //! which the question last came up, and answers `{"answer": "..."}`.
@@ -18,8 +19,10 @@
 //! (the answer has no new evidence beyond the orientation), when the answer is
 //! empty, or when it is longer than [`MAX_ANSWER`]. A written answer is
 //! guarded by the primer's state as the run read it, so a primer changed
-//! meanwhile is not overwritten.
+//! meanwhile is not overwritten. A primer whose child fails counts for itself
+//! alone, and the run goes on with the others ([`Batch::primer_id`]).
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
@@ -28,6 +31,7 @@ use serde_json::Value;
 use crate::context_db::ContextDb;
 use crate::dreamer::dropped::{Dropped, Kind};
 use crate::dreamer::run::{TaskInput, TaskReply};
+use crate::dreamer::store::{self, UnsavedTry};
 use crate::dreamer::task::{
     task_prompts, AfterWrite, Applied, Batch, Owner, PlanningWrite, RunPlan, RunPlanning, Task,
     TaskContext,
@@ -74,7 +78,16 @@ pub(crate) fn stale(primer: &Primer) -> bool {
 /// then by id. A primer asked often is observed again on every recurrence,
 /// so ordering by observation first would keep it ahead of the quiet ones
 /// for good.
-pub(crate) fn select(primers: &[Primer], limit: usize) -> Vec<Primer> {
+///
+/// A primer whose latest try saved nothing (`unsaved`) keeps its old refresh
+/// time, so by that alone it would come first in every run, and a few that
+/// never succeed would keep all the others out. Those primers go behind the
+/// rest instead, in the order of their tries, so they take turns too.
+pub(super) fn select(
+    primers: &[Primer],
+    unsaved: &HashMap<i64, UnsavedTry>,
+    limit: usize,
+) -> Vec<Primer> {
     let mut chosen: Vec<Primer> = primers
         .iter()
         .filter(|primer| stale(primer))
@@ -82,6 +95,15 @@ pub(crate) fn select(primers: &[Primer], limit: usize) -> Vec<Primer> {
         .collect();
     chosen.sort_by_key(|primer| {
         (
+            // `None`, no such try since the last saved answer, sorts first.
+            unsaved
+                .get(&primer.id)
+                .filter(|tried| {
+                    primer
+                        .answer_refreshed_at
+                        .is_none_or(|saved| saved < tried.ended_at)
+                })
+                .map(|tried| tried.place),
             primer.answer_refreshed_at.unwrap_or(0),
             primer.last_observed_at.unwrap_or(primer.created_at),
             primer.id,
@@ -295,7 +317,11 @@ impl RefreshPrimers {
         let chosen = context
             .db
             .with_connection(|conn| {
-                let chosen = select(&promote::active_primers(conn, project)?, limit);
+                let chosen = select(
+                    &promote::active_primers(conn, project)?,
+                    &store::unsaved_primer_tries(conn, project, KIND)?,
+                    limit,
+                );
                 chosen
                     .into_iter()
                     .map(|primer| Ok((orientation(conn, &primer)?, primer)))
@@ -529,6 +555,10 @@ impl TaskInput for RefreshBatch {
 }
 
 impl Batch for RefreshBatch {
+    fn primer_id(&self) -> Option<i64> {
+        Some(self.primer.id)
+    }
+
     fn apply(&self, tx: &Transaction<'_>, reply: &TaskReply, _run: i64) -> Result<Applied, String> {
         let answer = parse_answer(&reply.text)?;
         self.write(tx, &answer, reply.has_tool_result, now_ms())

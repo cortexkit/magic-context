@@ -182,7 +182,9 @@ pub enum TaskError {
         /// A child returned an unusable answer and no fallback succeeded.
         /// Failures to start or reach a model don't count as answers.
         unusable_reply: bool,
-        /// Every route that ran explicitly rejected this particular request.
+        /// Every route that ran explicitly rejected this particular request,
+        /// or, for a task without a step cap, was still working on it at its
+        /// step limit.
         request_specific: bool,
     },
     /// The child's run reached its step cap ([`TaskInput::step_cap`]) and
@@ -982,6 +984,7 @@ async fn run_inner<C: RunnerClient + Router>(
             )
             .await;
             retain_usage(&mut usage, &mut reports, send_id.clone(), spent);
+            let mut step_limited = false;
             let sent = match (sent, cap) {
                 // A run that reached the task's step cap answers once more in
                 // the same child, and no other model is tried after it.
@@ -1048,7 +1051,10 @@ async fn run_inner<C: RunnerClient + Router>(
                 }
                 // Any other task takes a run stopped at its step limit as
                 // the failure it always was.
-                (Ok(ended), _) => ended.completed_with_id(),
+                (Ok(ended), _) => {
+                    step_limited = ended.step_capped;
+                    ended.completed_with_id()
+                }
                 (Err(error), _) => Err(error),
             };
             if let Err(error) = &sent {
@@ -1260,7 +1266,7 @@ async fn run_inner<C: RunnerClient + Router>(
                     let suffix = format!(" (child {})", child.session.session);
                     break Err(AttemptError::Failed {
                         error: format!("{error}{suffix}"),
-                        request_specific: request_refusal(&error),
+                        request_specific: step_limited || request_refusal(&error),
                     });
                 }
             }

@@ -530,6 +530,41 @@ pub(super) fn prior_request_failures(
     .collect()
 }
 
+/// A primer's latest try that saved no answer.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct UnsavedTry {
+    /// When the run that tried it ended.
+    pub ended_at: i64,
+    /// Its place among the project's tries that saved nothing, oldest first.
+    pub place: usize,
+}
+
+/// The latest try that saved no answer of each of `project`'s primers, by
+/// primer id, from the records of its ended runs of task kind `kind`. A
+/// primer's own row can't tell a failed try from no try at all, and a run
+/// that ended early still recorded the tries it made.
+pub(super) fn unsaved_primer_tries(
+    conn: &Connection,
+    project: &str,
+    kind: &str,
+) -> rusqlite::Result<std::collections::HashMap<i64, UnsavedTry>> {
+    let tries: Vec<(i64, i64)> = conn
+        .prepare(
+            "SELECT json_extract(b.value, '$.unsaved_primer_id') AS primer, r.ended_at
+               FROM dream_task_runs r, json_each(r.batches_json) b
+              WHERE r.level = 'project' AND r.owner_id = ?1 AND r.kind = ?2
+                AND r.ended_at IS NOT NULL AND primer IS NOT NULL
+              ORDER BY r.id, b.key",
+        )?
+        .query_map([project, kind], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(tries
+        .into_iter()
+        .enumerate()
+        .map(|(place, (primer, ended_at))| (primer, UnsavedTry { ended_at, place }))
+        .collect())
+}
+
 pub(super) enum Predecessor {
     Waiting(i64),
     Interrupted(i64),
