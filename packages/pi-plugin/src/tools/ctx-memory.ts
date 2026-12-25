@@ -57,6 +57,7 @@ import {
 	type Memory,
 	type MemoryCategory,
 	mergeMemoryStats,
+	resolveMergedExpiresAt,
 	saveEmbedding,
 	supersededMemory,
 	updateMemoryContent,
@@ -849,6 +850,7 @@ export function createCtxMemoryTool(
 				)
 					? "permanent"
 					: "active";
+				const mergedExpiresAt = resolveMergedExpiresAt(sourceMemories);
 
 				let canonicalMemory!: Memory;
 				let conflictId: number | undefined;
@@ -894,6 +896,7 @@ export function createCtxMemoryTool(
 								content,
 								sourceSessionId: sessionId,
 								sourceType: dreamerAllowed ? "dreamer" : "agent",
+								expiresAt: mergedExpiresAt,
 							});
 						}
 
@@ -904,6 +907,7 @@ export function createCtxMemoryTool(
 							mergedRetrievalCount,
 							mergedFrom,
 							mergedStatus,
+							mergedExpiresAt,
 						);
 
 						for (const memory of sourceMemories) {

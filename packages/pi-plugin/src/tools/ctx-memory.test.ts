@@ -2701,4 +2701,87 @@ describe("createCtxMemoryTool", () => {
 			}
 		});
 	});
+
+	describe("merge expiration date preservation (#1153)", () => {
+		const EARLIER_EXPIRY = 2_100_000_000_000;
+		const LATER_EXPIRY = 2_200_000_000_000;
+
+		const cases: Array<{
+			name: string;
+			expiries: [number | null, number | null];
+			expected: number | null;
+		}> = [
+			{
+				name: "same explicit expiry",
+				expiries: [EARLIER_EXPIRY, EARLIER_EXPIRY],
+				expected: EARLIER_EXPIRY,
+			},
+			{
+				name: "different expiry dates keeps the latest",
+				expiries: [EARLIER_EXPIRY, LATER_EXPIRY],
+				expected: LATER_EXPIRY,
+			},
+			{
+				name: "expiring + non-expiring clears expiry",
+				expiries: [EARLIER_EXPIRY, null],
+				expected: null,
+			},
+		];
+
+		for (const allowDreamerActions of [false, true]) {
+			const pathLabel = allowDreamerActions ? "dreamer" : "primary";
+			for (const reuseSourceText of [false, true]) {
+				const modeLabel = reuseSourceText ? "reuse source text" : "new text";
+				for (const testCase of cases) {
+					it(`${pathLabel} / ${modeLabel} / ${testCase.name}`, async () => {
+						const db = createTestDb();
+						try {
+							const ctx = fakeContext("ses-merge-expiry");
+							const identity = resolveProjectIdentity(ctx.cwd);
+							const firstContent = "Synthetic maintenance window 10";
+							const secondContent =
+								"Synthetic maintenance window 10 (same time)";
+							const first = insertMemory(db, {
+								projectPath: identity,
+								category: "ARCHITECTURE",
+								content: firstContent,
+								expiresAt: testCase.expiries[0],
+							});
+							const second = insertMemory(db, {
+								projectPath: identity,
+								category: "ARCHITECTURE",
+								content: secondContent,
+								expiresAt: testCase.expiries[1],
+							});
+							const tool = createCtxMemoryTool({
+								db,
+								embeddingEnabled: false,
+								allowDreamerActions,
+							});
+							const result = await tool.execute(
+								"call-merge-expiry",
+								{
+									action: "merge",
+									ids: [first.id, second.id],
+									category: "ARCHITECTURE",
+									content: reuseSourceText
+										? firstContent
+										: "Synthetic maintenance window 10 (confirmed)",
+								},
+								new AbortController().signal,
+								undefined,
+								ctx,
+							);
+							expect(result.isError).not.toBe(true);
+							const active = getMemoriesByProject(db, identity, ["active"]);
+							expect(active).toHaveLength(1);
+							expect(active[0]?.expiresAt).toBe(testCase.expected);
+						} finally {
+							closeQuietly(db);
+						}
+					});
+				}
+			}
+		}
+	});
 });

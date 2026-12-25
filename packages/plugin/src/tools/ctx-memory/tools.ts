@@ -23,6 +23,7 @@ import {
     type Memory,
     type MemoryCategory,
     mergeMemoryStats,
+    resolveMergedExpiresAt,
     saveEmbeddingIfHashMatches,
     supersededMemory,
     updateMemorySeenCount,
@@ -864,6 +865,7 @@ function createCtxMemoryTool(
                 const mergedStatus = sourceMemories.some((memory) => memory.status === "permanent")
                     ? "permanent"
                     : "active";
+                const mergedExpiresAt = resolveMergedExpiresAt(sourceMemories);
 
                 let mergeConflict: string | null = null;
                 const canonicalMemory = runImmediateTransaction(deps.db, () => {
@@ -894,6 +896,7 @@ function createCtxMemoryTool(
                                       toolContext.agent === DREAMER_AGENT
                                           ? "dreamer"
                                           : getSourceType(deps),
+                                  expiresAt: mergedExpiresAt,
                               }).memory;
                     const canonicalContentChanged =
                         nextCanonical.content !== content ||
@@ -915,6 +918,7 @@ function createCtxMemoryTool(
                         mergedRetrievalCount,
                         mergedFrom,
                         mergedStatus,
+                        mergedExpiresAt,
                     );
 
                     for (const memory of sourceMemories) {

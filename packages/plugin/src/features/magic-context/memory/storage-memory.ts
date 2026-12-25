@@ -490,7 +490,7 @@ function getMergeMemoryStatsStatement(db: Database): PreparedStatement {
     let stmt = mergeMemoryStatsStatements.get(db);
     if (!stmt) {
         stmt = db.prepare(
-            "UPDATE memories SET seen_count = ?, retrieval_count = ?, merged_from = ?, status = ?, updated_at = ? WHERE id = ?",
+            "UPDATE memories SET seen_count = ?, retrieval_count = ?, merged_from = ?, status = ?, expires_at = ?, updated_at = ? WHERE id = ?",
         );
         mergeMemoryStatsStatements.set(db, stmt);
     }
@@ -1195,6 +1195,24 @@ export function supersededMemory(db: Database, id: number, supersededById: numbe
     getSupersededMemoryStatement(db).run(supersededById, Date.now(), id);
 }
 
+export function resolveMergedExpiresAt(
+    sources: ReadonlyArray<Pick<Memory, "expiresAt">>,
+): number | null {
+    if (sources.length === 0) {
+        return null;
+    }
+    let latest: number | null = null;
+    for (const source of sources) {
+        if (source.expiresAt === null || source.expiresAt === undefined) {
+            return null;
+        }
+        if (latest === null || source.expiresAt > latest) {
+            latest = source.expiresAt;
+        }
+    }
+    return latest;
+}
+
 export function mergeMemoryStats(
     db: Database,
     id: number,
@@ -1202,6 +1220,7 @@ export function mergeMemoryStats(
     retrievalCount: number,
     mergedFrom: string,
     status: MemoryStatus,
+    expiresAt: number | null = null,
 ): void {
     assertTsMemoryIdWriteAllowed(db, id);
     getMergeMemoryStatsStatement(db).run(
@@ -1209,6 +1228,7 @@ export function mergeMemoryStats(
         retrievalCount,
         mergedFrom,
         status,
+        expiresAt,
         Date.now(),
         id,
     );
