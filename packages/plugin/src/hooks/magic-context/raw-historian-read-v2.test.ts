@@ -14,9 +14,11 @@ import {
     getCompartments,
 } from "../../features/magic-context/compartment-storage";
 import {
+    getMemoryById,
     insertMemory,
     setMemoryClassification,
 } from "../../features/magic-context/memory/storage-memory";
+import { closeDatabase, openDatabase } from "../../features/magic-context/storage-db";
 import * as logger from "../../shared/logger";
 import { Database } from "../../shared/sqlite";
 import { createCtxMemoryTools } from "../../tools/ctx-memory/tools";
@@ -26,6 +28,7 @@ import { getActiveCompartmentRun, startCompartmentAgent } from "./compartment-ru
 import { runCompartmentAgent } from "./compartment-runner-incremental";
 import type { HiddenCompletionExecutor } from "./compartment-runner-types";
 import { isHostUnservedRow, snapTerminalCompartmentToServedRow } from "./host-served-rows";
+import * as boundary from "./protected-tail-boundary";
 import {
     type ProtectedTailBoundarySnapshot,
     validateBoundarySnapshot,
@@ -61,11 +64,14 @@ async function withLargeV2History(
     }) => Promise<void>,
     seed?: number,
     count = 240,
+    registered = false,
 ) {
     const f = fixture();
     const path = join(f.dir, "host.db");
     const raw = new Database(path);
-    const db = contextStore(join(f.dir, "context.db"));
+    const dbPath = join(f.dir, "context.db");
+    const db = registered ? openDatabase(dbPath) : contextStore(dbPath);
+    if (!db) throw new Error("Could not open the fixture context store");
     const pool = new V2StoreReaderPool();
     const historian = createV2HistorianReader();
     const provider = createV2RawMessageProvider(
@@ -208,7 +214,8 @@ async function withLargeV2History(
         unregister();
         await historian.stop();
         pool.close();
-        db.close();
+        if (registered) await closeDatabase();
+        else db.close();
         raw.close();
         f.cleanup();
     }
@@ -938,10 +945,17 @@ it("bounds a worker reply before transferring it", async () => {
     }, 707);
 });
 
-it.each(["worker", "fallback", "undo", "first send", "repair send"] as const)(
-    "historian start uses current inputs: %s",
-    async (mode) => {
-        await withLargeV2History(async ({ db, raw, directory, snapshot, historian }) => {
+it.each([
+    "worker",
+    "fallback",
+    "foreground",
+    "disposal",
+    "undo",
+    "first send",
+    "repair send",
+] as const)("historian start uses current inputs: %s", async (mode) => {
+    await withLargeV2History(
+        async ({ db, raw, directory, snapshot, historian }) => {
             const own = "git:own";
             const peer = "git:peer";
             const sharedText = "Use the shared guide for all review decisions.";
@@ -960,16 +974,52 @@ it.each(["worker", "fallback", "undo", "first send", "repair send"] as const)(
             setMemoryClassification(db, memory.id, { shareable: true, importance: 90 });
             const messages = readRawSessionMessageRange(SESSION, 1, 1);
             if (mode === "worker") {
-                appendCompartments(db, SESSION, [{
-                    sequence: 1, startMessage: 1, endMessage: 1,
-                    startMessageId: messages[0].id, endMessageId: messages[0].id,
-                    title: "Earlier history", content: "This paragraph is already summarized.",
-                }]);
+                appendCompartments(db, SESSION, [
+                    {
+                        sequence: 1,
+                        startMessage: 1,
+                        endMessage: 1,
+                        startMessageId: messages[0].id,
+                        endMessageId: messages[0].id,
+                        title: "Earlier history",
+                        content: "This paragraph is already summarized.",
+                    },
+                ]);
             }
             const read = warmup.runSessionWarmupWorker;
+            const foreground = new AbortController();
+            const disposal = new AbortController();
+            let stopped = false;
             let undo = false;
+            let validationSawUndo = false;
+            const validate = boundary.validateBoundarySnapshot;
+            const validation = spyOn(boundary, "validateBoundarySnapshot").mockImplementation(
+                (args) => {
+                    validationSawUndo ||= undo;
+                    return validate(args);
+                },
+            );
             const worker = spyOn(warmup, "runSessionWarmupWorker").mockImplementation(
                 async (input, options) => {
+                    if (
+                        "historianStart" in input &&
+                        (mode === "foreground" || mode === "disposal")
+                    ) {
+                        const { signal } = options;
+                        return await new Promise((resolve) => {
+                            signal?.addEventListener(
+                                "abort",
+                                () => {
+                                    stopped = true;
+                                    resolve({ failure: "stopped", detail: "fixture cancellation" });
+                                },
+                                { once: true },
+                            );
+                            queueMicrotask(() =>
+                                (mode === "foreground" ? foreground : disposal).abort(),
+                            );
+                        });
+                    }
                     if ("historianStart" in input && mode === "fallback") {
                         return { failure: "worker-error", detail: "fixture worker stopped" };
                     }
@@ -991,13 +1041,20 @@ it.each(["worker", "fallback", "undo", "first send", "repair send"] as const)(
                 capabilities: { tools: false, harness: "opencode2" },
                 open: async () => {
                     opens++;
-                    if ((mode === "first send" && opens === 1) || (mode === "repair send" && opens === 2)) {
-                        const { ctx_memory } = createCtxMemoryTools({ db, resolveProjectPath: () => peer });
+                    if (
+                        (mode === "first send" && opens === 1) ||
+                        (mode === "repair send" && opens === 2)
+                    ) {
+                        const { ctx_memory } = createCtxMemoryTools({
+                            db,
+                            resolveProjectPath: () => peer,
+                        });
                         const result = await ctx_memory.execute(
                             { action: "update", ids: [memory.id], content: "Private replacement." },
                             { sessionID: "peer-edit", agent: "general", directory } as never,
                         );
                         expect(result).not.toContain("Error");
+                        expect(getMemoryById(db, memory.id)?.shareable).toBe(0);
                     }
                     return { id: "historian-child" };
                 },
@@ -1013,19 +1070,41 @@ it.each(["worker", "fallback", "undo", "first send", "repair send"] as const)(
             };
             try {
                 await runCompartmentAgent({
-                    client: undefined, db, directory, sessionId: SESSION,
-                    boundarySnapshot: snapshot, historianChunkTokens: 20_000,
-                    memoryProjectPath: own, forceDrainQuota: true,
+                    client: undefined,
+                    db,
+                    directory,
+                    sessionId: SESSION,
+                    boundarySnapshot: snapshot,
+                    historianChunkTokens: 20_000,
+                    memoryProjectPath: own,
+                    forceDrainQuota: true,
                     hiddenCompletionExecutor: executor,
-                    onChunkSelected: (chunk) => { end = chunk.end; },
+                    historianForeground: foreground.signal,
+                    historianDisposalSignal: disposal.signal,
+                    onChunkSelected: (chunk) => {
+                        end = chunk.end;
+                    },
                 });
                 const reads = prepare.mock.calls.filter(([sql]) =>
-                    /SELECT\s+(?:\*|[^;]*\bcontent\b)[^;]*\bFROM\s+(?:compartments|memories)\b/i.test(sql),
+                    /SELECT\s+(?:\*|[^;]*\bcontent\b)[^;]*\bFROM\s+(?:compartments|memories)\b/i.test(
+                        sql,
+                    ),
                 );
                 if (mode === "worker") expect(reads).toHaveLength(0);
-                if (mode === "fallback") expect(prompts[0]).toContain(sharedText);
+                if (mode === "fallback") expect(prompts[0]?.includes(sharedText)).toBe(true);
+                if (mode === "foreground") {
+                    expect(stopped).toBe(true);
+                    expect(prompts[0]).toContain(sharedText);
+                    expect(reads).toHaveLength(2);
+                }
+                if (mode === "disposal") {
+                    expect(stopped).toBe(true);
+                    expect(prompts).toHaveLength(0);
+                    expect(reads).toHaveLength(0);
+                }
                 if (mode === "undo") {
                     expect(undo).toBe(true);
+                    expect(validationSawUndo).toBe(true);
                     expect(end).toBeLessThan(snapshot.eligibleEndOrdinal - 5);
                 }
                 if (mode === "first send") {
@@ -1040,10 +1119,14 @@ it.each(["worker", "fallback", "undo", "first send", "repair send"] as const)(
             } finally {
                 prepare.mockRestore();
                 worker.mockRestore();
+                validation.mockRestore();
             }
-        }, 17);
-    },
-);
+        },
+        17,
+        240,
+        true,
+    );
+});
 
 it("reads on the serving thread once after three no-progress worker deferrals", async () => {
     await withLargeV2History(async ({ db, directory, snapshot, rowsRead, clearRows }) => {

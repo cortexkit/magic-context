@@ -3890,6 +3890,7 @@ async function setupContext(
             ),
             hiddenCompletionExecutor,
             isHistorianInstanceDisposed: isDisposed,
+            historianDisposalSignal: shutdownSignal,
             historianRunnable:
                 !compactionOff &&
                 hiddenCompletionExecutor !== undefined &&

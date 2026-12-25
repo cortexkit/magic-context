@@ -64,6 +64,7 @@ const MAPPER_STEP_CAP = buildHiddenAgentRegistrations({
 }).find((agent) => agent.id === "dreamer-memory-mapper")?.maxSteps;
 
 export interface PromptAsyncWaitOptions {
+    prepare?: (request: PromptArgs) => void;
     pollIntervalMs?: number;
     startGraceMs?: number;
     tokenBudget?: number;
@@ -436,6 +437,7 @@ export async function promptAsyncAndWaitForIdle(
     try {
         let sent: unknown;
         try {
+            options.prepare?.(request);
             sent = await session.promptAsync?.(request);
         } catch (error) {
             annotateSubagentInvocationError(error, {

@@ -836,9 +836,11 @@ export function getMemoriesByProjects(
     expiryCutoff: number = Date.now(),
     ownIdentities?: readonly string[],
     shareCategories?: readonly string[] | null,
+    ids?: readonly number[],
 ): Memory[] {
     const identities = uniqueValues(projectPaths);
-    if (identities.length === 0 || statuses.length === 0) return [];
+    if (identities.length === 0 || statuses.length === 0 || ids?.length === 0) return [];
+    const idFilter = ids ? `AND id IN (${sqlPlaceholders(ids)})` : "";
     const identitySet = new Set(identities);
     const ownSet = new Set(
         uniqueValues(ownIdentities ?? []).filter((identity) => identitySet.has(identity)),
@@ -851,7 +853,7 @@ export function getMemoriesByProjects(
         shareCategories === null ||
         shareCategories === undefined
     ) {
-        if (identities.length === 1) {
+        if (identities.length === 1 && !ids) {
             return getMemoriesByProject(db, identities[0], statuses, expiryCutoff);
         }
         const rows = db
@@ -861,9 +863,10 @@ export function getMemoriesByProjects(
                   WHERE project_path IN (${sqlPlaceholders(identities)})
                     AND status IN (${sqlPlaceholders(statuses)})
                     AND (expires_at IS NULL OR expires_at > ?)
+                    ${idFilter}
                   ORDER BY category ASC, updated_at DESC, id ASC`,
             )
-            .all(...identities, ...statuses, expiryCutoff)
+            .all(...identities, ...statuses, expiryCutoff, ...(ids ?? []))
             .filter(isMemoryRow);
         return rows.map(toMemory);
     }
@@ -903,9 +906,10 @@ export function getMemoriesByProjects(
             `SELECT ${getMemorySelectColumns(db)}
                FROM memories
               WHERE (${predicates.join(" OR ")})
+              ${idFilter}
               ORDER BY category ASC, updated_at DESC, id ASC`,
         )
-        .all(...params)
+        .all(...params, ...(ids ?? []))
         .filter(isMemoryRow);
     return rows.map(toMemory);
 }

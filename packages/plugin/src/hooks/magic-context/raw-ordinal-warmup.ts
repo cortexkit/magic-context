@@ -41,6 +41,7 @@ import {
 } from "./read-session-raw";
 
 export interface RawOrdinalWarmupInput {
+    historianStart?: import("./historian-start-inputs").HistorianStartQuery;
     v2ArchiveReader?: boolean;
     path: string;
     sessionId: string;
@@ -78,6 +79,7 @@ export interface RawOrdinalWarmupInput {
 }
 
 export type RawOrdinalWarmupReply =
+    | { kind: "historian"; inputs: import("./historian-start-inputs").HistorianStartInputs }
     | { kind: "accepted" }
     | { kind: "scan"; scan: RawSessionSummaryScan }
     | { kind: "tag-summary"; summary: TagOwnerSummary }
@@ -257,6 +259,7 @@ export function runSessionWarmupWorker(
                 finish({ inserted: reply.inserted, measurements: reply.measurements });
             else if (reply.kind === "exact-ordinal-ids") finish({ exactOrdinalIds: reply.ids });
             else if (reply.kind === "v2-historian") finish({ v2Historian: reply.payload });
+            else if (reply.kind === "historian") finish({ historianStart: reply.inputs });
             else if (reply.kind === "search-archive") finish({ searchArchive: reply.text });
             else if (reply.kind === "fts-rowid-backfill")
                 finish({ ftsRowidBackfill: true, checkpointFullfsync: reply.checkpointFullfsync });
@@ -274,6 +277,7 @@ export function runSessionWarmupWorker(
 }
 
 function rawWorkerJobKind(input: RawOrdinalWarmupInput): string {
+    if (input.historianStart) return "historian";
     if (input.v2HistorianRead) return "v2-historian";
     if (input.ftsRowidBackfill) return "fts-rowid-backfill";
     if (input.searchArchive) return "search-archive";
@@ -372,6 +376,7 @@ export function prewarmRawSessionOrdinalsForDb(
 }
 
 type WorkerResult =
+    | { historianStart: import("./historian-start-inputs").HistorianStartInputs }
     | { scan: RawSessionSummaryScan }
     | { summary: TagOwnerSummary }
     | { delta: TagOwnerDelta }

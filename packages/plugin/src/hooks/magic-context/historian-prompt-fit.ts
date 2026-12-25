@@ -145,6 +145,8 @@ export function withHistorianHintReserve(
 }
 
 export interface HistorianPromptFitArgs {
+    selectedReferences?: ReferenceCompartment[];
+    selectedMemories?: Memory[];
     window: HistorianProducerWindow;
     /**
      * The other models the same prompt may be sent to, in chain order (the
@@ -297,19 +299,17 @@ export function logSkippedHistorianWindow(
     );
 }
 
-export function fitHistorianPrompt(args: HistorianPromptFitArgs): HistorianPromptFit {
-    const requested = Math.max(0, Math.floor(args.requestedChunkTokens));
-    const seeds = selectSeeds(args.sessionId, args.chunkStart);
-    const references = selectSessionReferences(
-        args.sessionCompartments,
-        seeds,
-        args.sessionId,
-        args.chunkStart,
-    );
-    const memories = readEnabledProjectMemories(args.memoryEnabled, () => {
+export function selectHistorianPromptMemories(
+    args: Pick<
+        HistorianPromptFitArgs,
+        "sessionId" | "memoryEnabled" | "memoryProject" | "memories" | "memoryInjectionBudgetTokens"
+    >,
+    workspace?: ReturnType<typeof resolveWorkspaceRenderContext>,
+): Memory[] {
+    return readEnabledProjectMemories(args.memoryEnabled, () => {
         const project = args.memoryProject;
         const projectPath = project?.projectPath;
-        const workspace = project && resolveWorkspaceRenderContext(project);
+        workspace ??= project && resolveWorkspaceRenderContext(project);
         const rows = project
             ? projectPath && workspace
                 ? readM0ProjectMemories(project.db, projectPath, workspace)
@@ -330,6 +330,15 @@ export function fitHistorianPrompt(args: HistorianPromptFitArgs): HistorianPromp
         // main session's selector decides which facts fit its memory budget.
         return orderHistorianMemories(rows.filter((memory) => selectedIds.has(memory.id)));
     });
+}
+
+export function fitHistorianPrompt(args: HistorianPromptFitArgs): HistorianPromptFit {
+    const requested = Math.max(0, Math.floor(args.requestedChunkTokens));
+    const seeds = selectSeeds(args.sessionId, args.chunkStart);
+    const references =
+        args.selectedReferences ??
+        selectSessionReferences(args.sessionCompartments, seeds, args.sessionId, args.chunkStart);
+    const memories = args.selectedMemories ?? selectHistorianPromptMemories(args);
     const render = (refs: number, memoryCount: number, seedCount: number) => ({
         seedExamples: renderSeedExamplesBlock(seeds.slice(0, seedCount)),
         sessionReferences: renderSessionReferencesBlock(references, refs),

@@ -186,7 +186,7 @@ export function createV1HiddenCompletionExecutor(
     const hostErrors = new Map<string, unknown>();
     const runIdentities = new Map<string, import("./compartment-runner-types").HiddenRunIdentity>();
     return {
-        capabilities: { tools: true, harness: "opencode" },
+        capabilities: { tools: true, harness: "opencode", preparesAtDispatch: true },
         async open(run) {
             if (!client) throw new Error("Hidden completion client is unavailable");
             const response = await createChildSessionWithFence({
@@ -216,7 +216,7 @@ export function createV1HiddenCompletionExecutor(
                     : {}),
             };
         },
-        async attempt(handle, request) {
+        async attempt(handle, request, prepare) {
             if (!client) throw new Error("Hidden completion client is unavailable");
             // Dreamer fallbacks can reuse a child; a previous model's failure
             // must not poison collection after the next model succeeds.
@@ -245,6 +245,7 @@ export function createV1HiddenCompletionExecutor(
                 try {
                     await shared.promptAsyncAndWaitForIdle(client, request, {
                         modelConfigKey: handle.modelConfigKey,
+                        ...(prepare ? { prepare } : {}),
                     });
                 } catch (error) {
                     // A provider error the host recorded ends the historian's run. The
@@ -267,6 +268,7 @@ export function createV1HiddenCompletionExecutor(
                 }
                 return;
             }
+            prepare?.(request);
             await client.session.prompt(request as Parameters<typeof client.session.prompt>[0]);
         },
         async collect(handle, limit) {
@@ -350,18 +352,11 @@ export function historianReasoningBudgetDiagnostic(
     return `historian ran out of output budget while reasoning (length-capped at ${outputTokens} tokens, no text${tokens ? `; ${formatRunTokenLog(tokens)}` : ""}) — set historian.maxTokens or route historian.model to a low-reasoning lane/variant`;
 }
 
-/**
- * True for the refusal a disposed plugin instance gives to a run it cancels
- * (OpenCode 2 reloads the plugin on an update). It is a cancellation, not a
- * failure of the model that was running.
- */
-function isInstanceDisposal(
-    error: unknown,
-): error is HiddenCompletionRefusal & { code: "hidden_instance_disposed"; terminal: true } {
+function isHistorianCancellation(error: unknown): error is HiddenCompletionRefusal {
     return (
         error instanceof HiddenCompletionRefusal &&
         error.terminal &&
-        error.code === "hidden_instance_disposed"
+        (error.code === "hidden_instance_disposed" || error.code === "historian_visibility_changed")
     );
 }
 
@@ -508,6 +503,7 @@ export async function runValidatedHistorianPass(args: {
     parentSessionId: string;
     sessionDirectory: string;
     prompt: string;
+    preparePromptForSend?: (carriesPriorText?: boolean) => string;
     /** Use `write` to retain message-block cache markers for a later conversational turn. */
     cacheTail?: import("../../shared/historian-cache").HistorianCacheTail;
     chunk: HistorianValidationChunk;
@@ -602,15 +598,21 @@ export async function runValidatedHistorianPass(args: {
     }
 
     await args.callbacks?.onRepairRetry?.(firstValidation.error ?? "invalid compartment output");
-    const repairPrompt = buildHistorianRepairPrompt(
-        args.prompt,
-        firstRun.result,
-        firstValidation.error ?? "invalid compartment output",
-        args.language,
-    );
+    const draft = firstRun.result;
+    const buildRepair = (prompt: string) =>
+        buildHistorianRepairPrompt(
+            prompt,
+            draft,
+            firstValidation.error ?? "invalid compartment output",
+            args.language,
+        );
+    const repairPrompt = buildRepair(args.prompt);
+    const prepareSource = args.preparePromptForSend;
+    const prepareRepair = prepareSource && (() => buildRepair(prepareSource(true)));
     const repairRun = await runHistorianPrompt({
         ...args,
         prompt: repairPrompt,
+        preparePromptForSend: prepareRepair,
         dumpLabel: `${args.dumpLabelBase}-repair`,
         modelOverride: args.model,
         agentId: args.agentId,
@@ -626,6 +628,7 @@ export async function runValidatedHistorianPass(args: {
             ...args,
             dispatchPlan,
             prompt: repairPrompt,
+            preparePromptForSend: prepareRepair,
             error: repairRun.error ?? "historian repair run failed",
             failureReason: repairRun.failureReason ?? "provider_error",
             dumpPaths: [firstRun.dumpPath, repairRun.dumpPath],
@@ -659,6 +662,7 @@ export async function runValidatedHistorianPass(args: {
         ...args,
         dispatchPlan,
         prompt: repairPrompt,
+        preparePromptForSend: prepareRepair,
         error: repairValidation.error ?? "invalid compartment output",
         failureReason: repairValidation.error ?? "parse_failed",
         dumpPaths: [firstRun.dumpPath, repairRun.dumpPath],
@@ -698,6 +702,7 @@ async function runEditorPassOrFallback(args: {
     timeoutMs?: number;
     maxOutputTokens?: number;
     draftXml: string;
+    preparePromptForSend?: (carriesPriorText?: boolean) => string;
     language?: string;
     draftValidation: ValidatedHistorianPassResult;
     draftDumpPath?: string;
@@ -705,13 +710,21 @@ async function runEditorPassOrFallback(args: {
     model?: ModelInput;
 }): Promise<ValidatedHistorianPassResult> {
     shared.sessionLog(args.parentSessionId, "historian two-pass: running editor on draft");
+    const prompt = buildHistorianEditorPrompt(args.draftXml);
+    const prepareSource = args.preparePromptForSend;
     const editorRun = await runHistorianPrompt({
         client: args.client,
         hiddenCompletionExecutor: args.hiddenCompletionExecutor,
         db: args.db,
         parentSessionId: args.parentSessionId,
         sessionDirectory: args.sessionDirectory,
-        prompt: buildHistorianEditorPrompt(args.draftXml),
+        prompt,
+        preparePromptForSend:
+            prepareSource &&
+            (() => {
+                prepareSource(true);
+                return prompt;
+            }),
         timeoutMs: args.timeoutMs,
         maxOutputTokens: args.maxOutputTokens,
         language: args.language,
@@ -722,6 +735,13 @@ async function runEditorPassOrFallback(args: {
     });
 
     if (!editorRun.ok || !editorRun.result) {
+        if (editorRun.refusal?.code === "historian_visibility_changed") {
+            return {
+                ok: false,
+                error: editorRun.refusal.message,
+                failureReason: editorRun.refusal.code,
+            };
+        }
         shared.sessionLog(args.parentSessionId, "historian two-pass: editor call failed", {
             error: editorRun.error,
         });
@@ -758,6 +778,7 @@ async function runHistorianPrompt(args: {
     parentSessionId: string;
     sessionDirectory: string;
     prompt: string;
+    preparePromptForSend?: (carriesPriorText?: boolean) => string;
     timeoutMs?: number;
     maxOutputTokens?: number;
     dumpLabel?: string;
@@ -924,6 +945,7 @@ async function runHistorianPrompt(args: {
             };
         }
 
+        let sentOnChild = false;
         for (let retryIndex = 0; retryIndex <= MAX_HISTORIAN_RETRIES; retryIndex += 1) {
             try {
                 await shared.promptSyncWithModelSuggestionRetry(
@@ -953,6 +975,20 @@ async function runHistorianPrompt(args: {
                     {
                         transport: Object.assign(
                             (request: import("../../shared/model-suggestion-retry").PromptArgs) => {
+                                const source = args.preparePromptForSend;
+                                const prepare =
+                                    source &&
+                                    ((pending: typeof request) => {
+                                        const text = source(
+                                            sentOnChild &&
+                                                executor.capabilities.harness === "opencode",
+                                        );
+                                        pending.body = {
+                                            ...pending.body,
+                                            parts: [{ type: "text", text, synthetic: true }],
+                                        };
+                                        sentOnChild = true;
+                                    });
                                 const failure = historianPromptAdmissionFailure({
                                     model: request.body?.model,
                                     prompt,
@@ -962,6 +998,10 @@ async function runHistorianPrompt(args: {
                                 });
                                 if (failure) throw new Error(failure);
                                 logHistorianPromptSizes(parentSessionId, system, prompt);
+                                if (prepare && executor.capabilities.preparesAtDispatch) {
+                                    return executor.attempt(opened, request, prepare);
+                                }
+                                prepare?.(request);
                                 return executor.attempt(opened, request);
                             },
                             { childSessionId: opened.childSessionId },
@@ -986,7 +1026,7 @@ async function runHistorianPrompt(args: {
             } catch (error: unknown) {
                 hadUnsettledPrompt = true;
                 promptSettled = false;
-                if (isInstanceDisposal(error)) throw error;
+                if (isHistorianCancellation(error)) throw error;
                 const errorMsg = getErrorMessage(error);
                 shared.sessionLog(
                     parentSessionId,
@@ -1072,7 +1112,7 @@ async function runHistorianPrompt(args: {
         );
         return { ok: true, result, dumpPath, invocationId: invocationId ?? undefined };
     } catch (modelError: unknown) {
-        if (isInstanceDisposal(modelError)) {
+        if (isHistorianCancellation(modelError)) {
             recordInvocation({ status: "aborted", error: modelError });
             return {
                 ok: false,
@@ -1127,6 +1167,7 @@ async function runFallbackHistorianPass(args: {
     parentSessionId: string;
     sessionDirectory: string;
     prompt: string;
+    preparePromptForSend?: (carriesPriorText?: boolean) => string;
     chunk: {
         startIndex: number;
         endIndex: number;
@@ -1208,6 +1249,7 @@ async function runFallbackHistorianPass(args: {
             parentSessionId: args.parentSessionId,
             sessionDirectory: args.sessionDirectory,
             prompt: args.prompt,
+            preparePromptForSend: args.preparePromptForSend,
             timeoutMs: args.timeoutMs,
             maxOutputTokens: args.maxOutputTokens,
             language: args.language,

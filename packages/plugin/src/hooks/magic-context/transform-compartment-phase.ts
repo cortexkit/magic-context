@@ -113,6 +113,7 @@ export function historianJoinFailClosedMessage(input: {
 interface RunCompartmentPhaseArgs {
     hiddenCompletionExecutor?: HiddenCompletionExecutor;
     isHistorianInstanceDisposed?: () => boolean;
+    historianDisposalSignal?: AbortSignal;
     compactionMarkerStrategy?: HiddenCompartmentRunnerDeps["compactionMarkerStrategy"];
     canRunCompartments: boolean;
     fullFeatureMode: boolean;
@@ -426,6 +427,7 @@ async function runCompartmentPhaseImpl(args: RunCompartmentPhaseArgs): Promise<{
         reason: string,
         join: InlineJoinWindow = fullInlineJoinWindow(),
     ): Promise<"completed" | "timed_out"> {
+        activeRun.historianForeground?.abort();
         // Let a just-completed run settle before deciding whether its exhausted
         // foreground budget should leave this pass on the background-only path.
         await Promise.resolve();
@@ -506,6 +508,7 @@ async function runCompartmentPhaseImpl(args: RunCompartmentPhaseArgs): Promise<{
             client: args.client,
             hiddenCompletionExecutor: args.hiddenCompletionExecutor,
             isHistorianInstanceDisposed: args.isHistorianInstanceDisposed,
+            historianDisposalSignal: args.historianDisposalSignal,
             compactionMarkerStrategy: args.compactionMarkerStrategy,
             db: args.db,
             sessionId: args.sessionId,
@@ -743,6 +746,7 @@ async function runCompartmentPhaseImpl(args: RunCompartmentPhaseArgs): Promise<{
                     client: args.client,
                     hiddenCompletionExecutor: args.hiddenCompletionExecutor,
                     isHistorianInstanceDisposed: args.isHistorianInstanceDisposed,
+                    historianDisposalSignal: args.historianDisposalSignal,
                     compactionMarkerStrategy: args.compactionMarkerStrategy,
                     db: args.db,
                     sessionId: args.sessionId,

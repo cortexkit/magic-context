@@ -570,6 +570,7 @@ export interface TransformDeps {
     };
     hiddenCompletionExecutor?: import("./compartment-runner-types").HiddenCompletionExecutor;
     isHistorianInstanceDisposed?: () => boolean;
+    historianDisposalSignal?: AbortSignal;
     trackLastGoodForDispose?: boolean;
     /** Host marker lifecycle; omission preserves OpenCode 1 marker writes and replay. */
     compactionMarkerStrategy?: CompactionMarkerStrategy & {
@@ -2693,6 +2694,7 @@ export function createTransform(deps: TransformDeps) {
                     client: deps.client,
                     hiddenCompletionExecutor: deps.hiddenCompletionExecutor,
                     isHistorianInstanceDisposed: deps.isHistorianInstanceDisposed,
+                    historianDisposalSignal: deps.historianDisposalSignal,
                     compactionMarkerStrategy: deps.compactionMarkerStrategy,
                     db,
                     sessionId,
@@ -3553,6 +3555,7 @@ export function createTransform(deps: TransformDeps) {
         const compartmentPhase = await runCompartmentPhase({
             hiddenCompletionExecutor: deps.hiddenCompletionExecutor,
             isHistorianInstanceDisposed: deps.isHistorianInstanceDisposed,
+            historianDisposalSignal: deps.historianDisposalSignal,
             compactionMarkerStrategy: deps.compactionMarkerStrategy,
             canRunCompartments,
             fullFeatureMode,

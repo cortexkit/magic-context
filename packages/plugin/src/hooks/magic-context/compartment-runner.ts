@@ -42,6 +42,7 @@ export interface ActiveCompartmentRun extends HistorianRunProgress {
     kind?: "incremental" | "recomp" | "wrapup" | "other";
     /** Budget already spent joining this run; later passes must not wait again. */
     inlineJoinTimedOutBudgetMs?: number;
+    historianForeground?: AbortController;
     /** A settled run may still be referenced by a transform adopting its publication. */
     settled?: boolean;
     /**
@@ -203,6 +204,7 @@ function startBackgroundCompartmentAgent(
         promise: Promise.resolve(),
         published: false,
         kind: "incremental",
+        historianForeground: new AbortController(),
         startedAt: Date.now(),
     };
     // Track the real underlying promise — NOT a raced wrapper.
@@ -210,6 +212,7 @@ function startBackgroundCompartmentAgent(
     // actually completes, preventing duplicate runs even if an external await times out.
     const runnerDeps = withPublishedCallback({
         ...deps,
+        historianForeground: activeRun.historianForeground?.signal,
         compartmentLeaseHolderId: holderId,
         onChunkSelected: (chunk) => {
             activeRun.chunk = chunk;

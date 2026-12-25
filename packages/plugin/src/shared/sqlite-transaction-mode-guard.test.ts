@@ -19,6 +19,10 @@ import ts from "typescript";
  * block every writer for the length of the read.
  */
 const READ_ONLY_DEFERRED_TRANSACTIONS: Record<string, string> = {
+    "packages/plugin/src/hooks/magic-context/historian-start-inputs.ts#readHistorianStartInputs":
+        "Read the history revision and prompt inputs in one snapshot.",
+    "packages/plugin/src/hooks/magic-context/historian-start-inputs.ts#readCurrentForeignMemories":
+        "Read workspace policy and the selected peer rows in one snapshot.",
     "packages/plugin/src/v2/store-reader.ts#withOrdinalSequences":
         "pins data_version, ordinal seq anchors and the requested lookup to one snapshot on a read-only OpenCode 2 connection; never writes",
     "packages/plugin/src/v2/store-reader.ts#withReadSnapshot":

@@ -90,7 +90,21 @@ serveWorkerJobs<RawOrdinalWarmupInput>(async (input, port) => {
                     : new Database(input.path, { readonly: true });
             openConnections.add(db);
             db.exec("PRAGMA busy_timeout = 250");
-            if (input.ftsRowidBackfill) {
+            if (input.historianStart) {
+                const { readHistorianStartInputs } = await import("./historian-start-inputs");
+                if (input.historianStart.tokenEstimator !== undefined) {
+                    const { getTokenEstimatorFingerprint, preloadTokenizer } = await import(
+                        "./read-session-formatting"
+                    );
+                    await preloadTokenizer();
+                    if (getTokenEstimatorFingerprint() !== input.historianStart.tokenEstimator)
+                        throw new Error("Historian worker token estimator differs from the host");
+                }
+                reply = {
+                    kind: "historian",
+                    inputs: readHistorianStartInputs(db, input.sessionId, input.historianStart),
+                };
+            } else if (input.ftsRowidBackfill) {
                 const { runMessageFtsRowidMapBackfill } = await import(
                     "../../features/magic-context/message-fts-rowid-map"
                 );

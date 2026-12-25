@@ -50,6 +50,7 @@ import { recoverUnresolvedCompartments } from "../../features/magic-context/stor
 import { insertUserMemoryCandidates } from "../../features/magic-context/user-memory/storage-user-memory";
 import { unwrapSdkAnswer } from "../../shared";
 import { describeError } from "../../shared/error-message";
+import { getHarness } from "../../shared/harness";
 import { sessionLog } from "../../shared/logger";
 import {
     claimOpenCodeDbDiagnosticOnce,
@@ -108,6 +109,12 @@ import {
     logWeakTailFactPromotion,
     startHistorianPublishStage,
 } from "./historian-publish-stage-logger";
+import {
+    createHistorianMemoryFence,
+    readHistorianStartInputs,
+    readHistorianSummaryStamp,
+    waitForHistorianStartInputs,
+} from "./historian-start-inputs";
 import { snapTerminalCompartmentToServedRow } from "./host-served-rows";
 import { clearInjectionCache } from "./inject-compartments";
 import { onNoteTrigger } from "./note-nudger";
@@ -504,7 +511,44 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             }
             return;
         }
-        let priorCompartments = getCompartments(db, sessionId);
+        const harness = getHarness();
+        const offThread = harness === "opencode" || harness === "opencode2";
+        const resolveMemoryProjectPath = () =>
+            deps.memoryProjectPath === undefined
+                ? resolveProjectIdentity(directory ?? process.cwd())
+                : (deps.memoryProjectPath ?? undefined);
+        const memoryProjectPath =
+            offThread && deps.memoryEnabled !== false ? resolveMemoryProjectPath() : undefined;
+        const query = {
+            chunkStart: !hasRawMessageProvider(sessionId)
+                ? deps.boundarySnapshot?.offset
+                : undefined,
+            projectPath: memoryProjectPath,
+            memoryBudget: deps.memoryInjectionBudgetTokens,
+        };
+        const answer = offThread
+            ? await waitForHistorianStartInputs(
+                  db,
+                  sessionId,
+                  query,
+                  deps.historianForeground,
+                  deps.historianDisposalSignal,
+              )
+            : undefined;
+        if (deps.historianDisposalSignal?.aborted || deps.isHistorianInstanceDisposed?.()) {
+            recordDisposedRun();
+            return;
+        }
+        let inputs = answer && "historianStart" in answer ? answer.historianStart : undefined;
+        const stale = inputs && inputs.stamp !== readHistorianSummaryStamp(db, sessionId);
+        if (answer && (!inputs || stale)) {
+            sessionLog(sessionId, "historian start worker fallback");
+        }
+        if (offThread && (stale || (!inputs && (answer || memoryProjectPath)))) {
+            inputs = readHistorianStartInputs(db, sessionId, query);
+        }
+        let fullCompartments = inputs ? undefined : getCompartments(db, sessionId);
+        let priorCompartments = inputs?.ranges ?? fullCompartments ?? [];
         // v2: session facts are no longer read here — the unbounded existing_state
         // dump is gone. Facts dedup against <project-memory> in the prompt instead.
 
@@ -547,7 +591,8 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
                 reason: `historian pre-run check failed: ${existingValidationError}`,
             });
             if (recovery.rowsRewritten > 0) {
-                priorCompartments = getCompartments(db, sessionId);
+                fullCompartments = getCompartments(db, sessionId);
+                priorCompartments = fullCompartments;
                 existingValidationError = validateStoredCompartments(
                     priorCompartments,
                     nonNarrativeStoredGapRanges(db, sessionId, priorCompartments),
@@ -600,6 +645,12 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             }
             throw error;
         }
+
+        const selectedReferences =
+            !fullCompartments && inputs?.chunkStart === Math.max(1, offset)
+                ? inputs.references
+                : undefined;
+        fullCompartments ??= selectedReferences ? undefined : getCompartments(db, sessionId);
 
         const initialBoundary =
             deps.boundarySnapshot ??
@@ -806,7 +857,6 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
                     deps.historianContextLimit,
                     configuredFallbacks !== undefined,
                 );
-                const projectPath = resolveProjectIdentity(directory ?? process.cwd());
                 // Every configured attempt sends this same prompt, so size it for each
                 // of their windows too, resolved as their pre-send check resolves them.
                 const fallbackKeys = configuredFallbacks
@@ -837,13 +887,12 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
                     sessionId,
                     chunkStart: Math.max(1, offset),
                     lastOrdinal: eligibleEndOrdinal - 1,
-                    sessionCompartments: priorCompartments,
+                    sessionCompartments: fullCompartments ?? [],
+                    selectedReferences,
+                    selectedMemories: inputs?.memories,
                     memoryProject: {
                         db,
-                        projectPath:
-                            deps.memoryProjectPath === undefined
-                                ? projectPath
-                                : (deps.memoryProjectPath ?? undefined),
+                        projectPath: offThread ? memoryProjectPath : resolveMemoryProjectPath(),
                     },
                     memoryInjectionBudgetTokens: deps.memoryInjectionBudgetTokens,
                     memoryEnabled: deps.memoryEnabled !== false,
@@ -1200,14 +1249,32 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
         //     golden.
         // The prompt fit above rendered these blocks, trimmed if the producer
         // window needed room for the chunk.
-        const prompt = buildCompartmentAgentPrompt({
-            seedExamples: promptFit.seedExamples,
-            sessionReferences: promptFit.sessionReferences,
-            projectMemory: promptFit.projectMemory,
-            inputSource: `Messages ${chunk.startIndex}-${chunk.endIndex}:\n\n${chunkText}`,
-            memoryEnabled: deps.memoryEnabled !== false,
-            userObservationsRequested: deps.userObservationsRequested,
-        });
+        const buildPrompt = (projectMemory: string) =>
+            buildCompartmentAgentPrompt({
+                seedExamples: promptFit.seedExamples,
+                sessionReferences: promptFit.sessionReferences,
+                projectMemory,
+                inputSource: `Messages ${chunk.startIndex}-${chunk.endIndex}:\n\n${chunkText}`,
+                memoryEnabled: deps.memoryEnabled !== false,
+                userObservationsRequested: deps.userObservationsRequested,
+            });
+        const prompt = buildPrompt(promptFit.projectMemory);
+        const recheck =
+            inputs &&
+            memoryProjectPath &&
+            createHistorianMemoryFence(
+                db,
+                memoryProjectPath,
+                inputs,
+                promptFit.kept.memories,
+                promptFit.projectMemory,
+            );
+        const preparePromptForSend = recheck
+            ? (carriesPriorText?: boolean) => {
+                  const block = recheck(carriesPriorText);
+                  return block === promptFit.projectMemory ? prompt : buildPrompt(block);
+              }
+            : undefined;
 
         // Intentional: session.get failure is non-fatal — we fall back to deps.directory
         const parentSessionResponse = await client?.session
@@ -1253,6 +1320,7 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             }
         };
         const validatedPass = await runValidatedHistorianPass({
+            preparePromptForSend,
             client,
             hiddenCompletionExecutor: deps.hiddenCompletionExecutor,
             db,
@@ -1284,6 +1352,12 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
                 sessionId,
                 "historian run cancelled because the plugin instance was reloaded; the next trigger will retry it",
             );
+            return;
+        }
+        if (!validatedPass.ok && validatedPass.failureReason === "historian_visibility_changed") {
+            telemetry.status = "noop";
+            telemetry.failureReason = validatedPass.failureReason;
+            retainDrainReservationForRetryThrottle = false;
             return;
         }
         // The check that runs right before each send can still refuse a prompt

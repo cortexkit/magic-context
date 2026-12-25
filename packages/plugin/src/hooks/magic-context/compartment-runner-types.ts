@@ -66,6 +66,7 @@ export class HiddenCompletionRefusal extends Error {
             | "hidden_prompt_unrecognized"
             | "hidden_setup_timeout"
             | "hidden_instance_disposed"
+            | "historian_visibility_changed"
             | "unsupported_transport",
         message: string,
         readonly terminal = false,
@@ -121,9 +122,13 @@ export interface HiddenCompletion {
 }
 
 export interface HiddenCompletionExecutor {
-    readonly capabilities: { tools: boolean; harness: HarnessId };
+    readonly capabilities: { tools: boolean; harness: HarnessId; preparesAtDispatch?: true };
     open(run: HiddenRunIdentity): Promise<HiddenRunHandle>;
-    attempt(handle: HiddenRunHandle, request: PromptArgs): Promise<void>;
+    attempt(
+        handle: HiddenRunHandle,
+        request: PromptArgs,
+        prepare?: (request: PromptArgs) => void,
+    ): Promise<void>;
     /** Kept separate from prompt settlement so read failures never resend a historian prompt. */
     collect(handle: HiddenRunHandle, limit: number): Promise<HiddenCompletion>;
     /** Read an interrupted child's output without treating it as a settled completion. */
@@ -269,6 +274,8 @@ export type HiddenCompartmentRunnerDeps = CompartmentRunnerDeps<
 > & {
     /** OpenCode 2 can reload while a pending run has not yet started reading history. */
     isHistorianInstanceDisposed?: () => boolean;
+    historianDisposalSignal?: AbortSignal;
+    historianForeground?: AbortSignal;
 };
 
 export interface CandidateCompartment {

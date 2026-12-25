@@ -621,6 +621,7 @@ async function awaitAssistantRow(
 export const V2_HIDDEN_EXECUTOR_CAPABILITIES: HiddenCompletionExecutor["capabilities"] = {
     tools: true,
     harness: "opencode2",
+    preparesAtDispatch: true,
 };
 
 /**
@@ -644,7 +645,7 @@ export function createLateHiddenExecutor(
             return current()?.capabilities ?? V2_HIDDEN_EXECUTOR_CAPABILITIES;
         },
         open: (run) => wired().open(run),
-        attempt: (handle, request) => wired().attempt(handle, request),
+        attempt: (handle, request, prepare) => wired().attempt(handle, request, prepare),
         collect: (handle, limit) => wired().collect(handle, limit),
         collectPartial: (handle, limit) => {
             const executor = wired();
@@ -942,7 +943,7 @@ export async function createV2HiddenCompletionExecutor(
                 throw error;
             }
         },
-        async attempt(handle, request) {
+        async attempt(handle, request, prepare) {
             const startedAt = Date.now();
             const run = runs.get(handle);
             if (!run) throw new Error("Unknown hidden completion run");
@@ -1253,6 +1254,7 @@ export async function createV2HiddenCompletionExecutor(
                 await Promise.race([
                     work(() => {
                         refuseSliver();
+                        prepare?.(request);
                         dispatched = true;
                         return host.prompt({ sessionID: run.child.id, text: marker });
                     }),
