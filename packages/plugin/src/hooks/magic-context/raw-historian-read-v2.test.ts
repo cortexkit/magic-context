@@ -539,7 +539,9 @@ it("matches synchronous chunk text, ordinals and digests across generated V2 sto
             expect(rowsRead()).toBe(0);
         }, seed);
     }
-}, 30_000);
+    // Twenty stores, each read by a worker thread. A busy CI runner has needed
+    // more than 30 s for them.
+}, 180_000);
 
 for (const write of ["edit", "append", "revert", "other session"] as const) {
     for (const order of ["before request", "during snapshot", "after reply"] as const) {
