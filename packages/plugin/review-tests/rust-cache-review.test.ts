@@ -180,7 +180,7 @@ describe.skipIf(!currentBinary || !baseBinary || !baseAdapter)(
 );
 
 describe.skipIf(!currentBinary)("independent incident and release histories", () => {
-    test("raw ctx_reduce survives 15 minting passes and a naturally errored-tool seam then exposes tags once", async () => {
+    test("raw ctx_reduce survives 15 minting passes, the last with a failed call, and an authorized rebuild exposes tags once", async () => {
         const sid = "review-independent-incident";
         const fixture = await hostFixture(sid, currentBinary!);
         const input = [user(sid, "initial")];
@@ -217,12 +217,15 @@ describe.skipIf(!currentBinary)("independent incident and release histories", ()
         );
         const historical = blocks(await providerBody(await fixture.run(input)));
         input.push(user(sid, "after-error"));
-        const release = await fixture.run(input);
-        expect(decisions.getPending(sid)?.lkgFrozenReleaseReason).toStartWith("lkg_unsafe_seam;");
+        // A failed call has its result, so the saved request goes on behind it.
+        const continued = await fixture.run(input);
+        expect(decisions.getPending(sid)?.lkgFrozenReleaseReason).toBeUndefined();
         expect(fixture.response.prefix_bust_permitted).toBe(false);
-        expect(blocks(await providerBody(release)).slice(0, historical.length)).toEqual(historical);
-        expect(validateLkgSeam([], release, "anthropic")).toBe(true);
-        expect(validateAnthropicReasoningRuns(release)).toBe(true);
+        expect(blocks(await providerBody(continued)).slice(0, historical.length)).toEqual(
+            historical,
+        );
+        expect(validateLkgSeam([], continued, "anthropic")).toBe(true);
+        expect(validateAnthropicReasoningRuns(continued)).toBe(true);
         updateSessionMeta(fixture.db, sid, { systemPromptHash: "authorized-rebuild" });
         const rebuilt = await providerBody(await fixture.run(input));
         expect(fixture.response.prefix_bust_permitted).toBe(true);
