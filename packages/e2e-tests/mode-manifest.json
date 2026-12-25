@@ -1787,6 +1787,21 @@
             ]
         },
         {
+            "path": "tests/opencode2/slow-git-first-prompt.test.ts",
+            "tier": "ts-only",
+            "invocation": {
+                "ts": true,
+                "rust": false
+            },
+            "rationale": "OpenCode 2 manages the first prompt and stays responsive during slow startup Git, including after a plugin reload in a second project",
+            "contract_refs": [
+                "OC2-S1"
+            ],
+            "hosts": [
+                "opencode2"
+            ]
+        },
+        {
             "path": "tests/opencode2/hidden-child-native-remove.test.ts",
             "tier": "ts-only",
             "invocation": {
@@ -3089,6 +3104,21 @@
                     "reason": "OMP has no terminal session.deleted event, so durable rows survive reversible session switches",
                     "contract_ref": "packages/pi-plugin/PARITY.md#3-no-sessiondeleted-event--session_before_switch-is-reversible"
                 }
+            ]
+        },
+        {
+            "path": "tests/slow-git-first-prompt.test.ts",
+            "tier": "ts-only",
+            "invocation": {
+                "ts": true,
+                "rust": false
+            },
+            "rationale": "OpenCode 1 manages the first prompt and stays responsive during slow startup Git",
+            "contract_refs": [
+                "TS-HARNESS"
+            ],
+            "hosts": [
+                "opencode"
             ]
         },
         {

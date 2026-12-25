@@ -99,6 +99,8 @@ export interface SpawnOptions {
     mockModelID?: string;
     /** Port for opencode serve. Default: random available */
     port?: number;
+    /** Observe the bound address without waiting for plugin or provider readiness. */
+    onListening?: (host: Pick<SpawnedOpencode, "url" | "fetch">) => void;
     /** magic-context.jsonc overrides. Defaults keep most features on. */
     magicContextConfig?: Record<string, unknown>;
     /** Extra opencode.json provider/model config, merged with defaults. */
@@ -926,6 +928,7 @@ export async function spawnOpencode(opts: SpawnOptions): Promise<SpawnedOpencode
                 }
             }
             url = `http://127.0.0.1:${port}`;
+            resolvedOpts.onListening?.({ url, fetch: exit.fetch });
             await waitForReady(url, env.workdir, 300_000, {
                 expectedMagicContextState: resolvedOpts.expectedMagicContextState,
                 pluginLogPath,
