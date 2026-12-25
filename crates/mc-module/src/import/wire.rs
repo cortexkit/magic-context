@@ -340,6 +340,12 @@ pub struct ScanChat {
     /// it. OpenCode 1's own begin with `1.`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub writer_version: Option<String>,
+    /// The 0.49 projects the chat belonged to, to hand back in
+    /// `import.project`'s `old_projects` without reading them. A folder's own
+    /// key finds the project only while the folder has the Git history it had
+    /// then. Left out when the store names none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub old_projects: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]

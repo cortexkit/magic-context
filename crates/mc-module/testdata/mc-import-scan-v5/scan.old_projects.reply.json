@@ -1,0 +1,151 @@
+{
+  "result": {
+    "store": {
+      "state": "plugin",
+      "schema": 95
+    },
+    "listings": {
+      "thalamus": "ok",
+      "model_runner": "ok",
+      "harnesses": {
+        "opencode2": "ok",
+        "pi": "ok",
+        "oh-my-pi": "ok"
+      }
+    },
+    "opencode1_chats": null,
+    "chats": [
+      {
+        "harness": "opencode2",
+        "session": "oc-new",
+        "title": "New writer",
+        "folder": "/work",
+        "created_ms": 3,
+        "updated_ms": 95,
+        "messages": 12,
+        "subagent": "no",
+        "history": null,
+        "importable": true,
+        "reason": null,
+        "code": null,
+        "imported": null,
+        "writer_version": "2.4.5"
+      },
+      {
+        "harness": "oh-my-pi",
+        "session": "omp-chat",
+        "title": "",
+        "folder": "/omp",
+        "created_ms": 3,
+        "updated_ms": 80,
+        "messages": 8,
+        "subagent": "no",
+        "history": {
+          "summaries": 1,
+          "highest_tag": 0
+        },
+        "importable": true,
+        "reason": null,
+        "code": null,
+        "imported": null
+      },
+      {
+        "harness": "opencode2",
+        "session": "mixed",
+        "title": "Mixed history",
+        "folder": "/work",
+        "created_ms": 2,
+        "updated_ms": 80,
+        "messages": 9,
+        "subagent": "no",
+        "history": {
+          "summaries": 2,
+          "highest_tag": 50
+        },
+        "importable": true,
+        "reason": null,
+        "code": null,
+        "imported": null,
+        "writer_version": "2.4.5",
+        "old_projects": [
+          "git:3f1c0e9a7b5d42861c0fe3a97d5b8246e0c1a3f5",
+          "dir:8b1a9953c461"
+        ]
+      },
+      {
+        "harness": "pi",
+        "session": "pi-a",
+        "title": "Pi with a tag",
+        "folder": "/pi",
+        "created_ms": 8,
+        "updated_ms": 80,
+        "messages": 6,
+        "subagent": "no",
+        "history": {
+          "summaries": 0,
+          "highest_tag": 10
+        },
+        "importable": true,
+        "reason": null,
+        "code": null,
+        "imported": null,
+        "old_projects": [
+          "git:9d2e5c7a1b3f4680d9e2c5b7a1f34068c2d7e9b1"
+        ]
+      },
+      {
+        "harness": "pi",
+        "session": "pi-z",
+        "title": "Pi with a parent",
+        "folder": "/pi",
+        "created_ms": 7,
+        "updated_ms": 80,
+        "messages": 4,
+        "subagent": "maybe",
+        "history": null,
+        "importable": true,
+        "reason": null,
+        "code": null,
+        "imported": null
+      },
+      {
+        "harness": "oh-my-pi",
+        "session": "omp-bad",
+        "title": "",
+        "folder": "/omp",
+        "created_ms": 5,
+        "updated_ms": 70,
+        "messages": 3,
+        "subagent": "no",
+        "history": null,
+        "importable": false,
+        "reason": "unsupported",
+        "code": "blob_missing",
+        "imported": null
+      },
+      {
+        "harness": "opencode2",
+        "session": "oc-early",
+        "title": "Old writer",
+        "folder": "/work",
+        "created_ms": 1,
+        "updated_ms": 20,
+        "messages": 3,
+        "subagent": "no",
+        "history": {
+          "summaries": 0,
+          "highest_tag": 41
+        },
+        "importable": false,
+        "reason": "unsupported",
+        "code": "unproven_version",
+        "imported": null,
+        "writer_version": "2.3.8",
+        "old_projects": [
+          "git:3f1c0e9a7b5d42861c0fe3a97d5b8246e0c1a3f5"
+        ]
+      }
+    ],
+    "next": null
+  }
+}

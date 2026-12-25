@@ -17,6 +17,7 @@ use super::wire::{
     ScanCursor, ScanParams, ScanReason, ScanReply, StoreState, Subagent,
 };
 use crate::context_db::ContextDb;
+use crate::legacy_projects::is_legacy_key;
 
 /// A feed on one of the two management surfaces. Thalamus lists OpenCode 2
 /// and Pi separately, and one of them can fail while the other answers.
@@ -507,18 +508,27 @@ fn merge(
     let old = old_store::read_listing(old_store_path, module, |conn| {
         let subagents = proven_subagents(conn)?;
         let page = select(&providers, &positions, limit, &subagents, &opencode);
-        let history = page
+        // The plugin began to keep a chat's project with its schema 36.
+        let projects_kept = has_table(conn, "session_projects")?;
+        let facts = page
             .rows
             .iter()
-            .map(|(_, row)| read_history(conn, row))
+            .map(|(_, row)| {
+                let projects = if projects_kept {
+                    read_projects(conn, row)?
+                } else {
+                    Vec::new()
+                };
+                Ok((read_history(conn, row)?, projects))
+            })
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let opencode1_chats =
             opencode_count_proven.then(|| opencode1_count(&providers, &subagents, &opencode));
-        Ok((page, history, opencode1_chats))
+        Ok((page, facts, opencode1_chats))
     })
     .map_err(|old_store::Busy| busy())?;
     let mut store = old.status();
-    let (page, history, opencode1_chats) = match old {
+    let (page, facts, opencode1_chats) = match old {
         OldStoreRead::Plugin {
             value: Ok(result), ..
         } => result,
@@ -536,8 +546,8 @@ fn merge(
                 store.state = StoreState::Unreadable;
             }
             let page = select(&providers, &positions, limit, &HashSet::new(), &opencode);
-            let history = vec![None; page.rows.len()];
-            (page, history, opencode1_chats)
+            let facts = vec![Default::default(); page.rows.len()];
+            (page, facts, opencode1_chats)
         }
     };
 
@@ -552,7 +562,7 @@ fn merge(
             ))?;
             page.rows
                 .iter()
-                .zip(history)
+                .zip(facts)
                 .map(|((_, row), facts)| scan_chat(&mut records, row, facts, &opencode))
                 .collect::<rusqlite::Result<Vec<_>>>()
         })
@@ -801,6 +811,26 @@ fn read_history(conn: &Connection, listed: &Listed) -> rusqlite::Result<Option<H
     }))
 }
 
+/// The projects the plugin kept for the chat, that of the newer OpenCode first.
+/// A chat that ran in both versions can have two.
+fn read_projects(conn: &Connection, listed: &Listed) -> rusqlite::Result<Vec<String>> {
+    let mut kept = conn.prepare_cached(
+        "SELECT project_path FROM session_projects WHERE session_id = ?1 AND harness = ?2",
+    )?;
+    let mut projects = Vec::new();
+    for harness in stored_harnesses(&listed.harness).unwrap_or_default() {
+        let project: Option<String> = kept
+            .query_row([listed.chat.session.as_str(), harness], |row| row.get(0))
+            .optional()?;
+        if let Some(project) = project.filter(|project| is_legacy_key(project)) {
+            if !projects.contains(&project) {
+                projects.push(project);
+            }
+        }
+    }
+    Ok(projects)
+}
+
 // Only OpenCode knows which chats still exist to convert. The plugin may
 // retain history for deleted chats or have none for chats that still exist.
 fn opencode1_count(
@@ -832,7 +862,7 @@ fn opencode1_count(
 fn scan_chat(
     records: &mut rusqlite::Statement<'_>,
     listed: &Listed,
-    history: Option<History>,
+    (history, old_projects): (Option<History>, Vec<String>),
     opencode: &OpencodeSessions,
 ) -> rusqlite::Result<ScanChat> {
     let chat = &listed.chat;
@@ -897,6 +927,7 @@ fn scan_chat(
         code,
         imported,
         writer_version: chat.writer_version.clone(),
+        old_projects,
     })
 }
 

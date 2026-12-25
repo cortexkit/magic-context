@@ -1096,11 +1096,16 @@ async fn newer_activity_can_skip_an_unseen_chat_but_does_not_repeat_a_returned_c
     assert_eq!(sessions(&fresh), ["oc-new", "mixed", "oc-early"]);
 }
 
+fn recorded(name: &str, result: ScanReply) {
+    recorded_in("mc-import-scan-v4", name, result);
+}
+
 /// Compare `reply` with a recorded one, or record it with
 /// `MC_UPDATE_IMPORT_SCAN_SAMPLES=1`.
-fn recorded(name: &str, result: ScanReply) {
-    let folder =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/mc-import-scan-v4");
+fn recorded_in(set: &str, name: &str, result: ScanReply) {
+    let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("testdata")
+        .join(set);
     let mut text = serde_json::to_string_pretty(&Reply { result }).unwrap();
     text.push('\n');
     if std::env::var_os("MC_UPDATE_IMPORT_SCAN_SAMPLES").is_some() {
@@ -1118,6 +1123,81 @@ fn statuses(reply: &ScanReply) -> [ListingStatus; 5] {
         harnesses.pi,
         harnesses.oh_my_pi,
     ]
+}
+
+/// The folder of a chat may have another Git history today than it had in 0.49,
+/// so its own key no longer leads to the chat's memories. The store still says
+/// which project the chat had.
+#[tokio::test]
+async fn chats_name_the_projects_the_old_store_kept_for_them() {
+    const REPO: &str = "git:3f1c0e9a7b5d42861c0fe3a97d5b8246e0c1a3f5";
+    const BEFORE_GIT: &str = "dir:8b1a9953c461";
+    const PI: &str = "git:9d2e5c7a1b3f4680d9e2c5b7a1f34068c2d7e9b1";
+
+    let stores = Stores::new();
+    let legacy = stores.legacy(95);
+    populate_legacy(&legacy);
+    for (session, harness, project) in [
+        // Both versions of OpenCode ran it, and `git init` came in between.
+        ("mixed", "opencode", BEFORE_GIT),
+        ("mixed", "opencode2", REPO),
+        ("oc-early", "opencode", REPO),
+        ("oc-early", "opencode2", REPO),
+        ("pi-a", "pi", PI),
+        // Rows of another program's chat with the same id, and one that is no
+        // project key.
+        ("pi-z", "omp", PI),
+        ("omp-chat", "pi", PI),
+        ("oc-new", "opencode2", "/work"),
+    ] {
+        legacy
+            .execute(
+                "INSERT INTO session_projects (session_id, harness, project_path, updated_at)
+                 VALUES (?1, ?2, ?3, 1)",
+                [session, harness, project],
+            )
+            .unwrap();
+    }
+    let listing = Recorded::listings();
+    let reply = stores.page(&listing, None, None).await;
+    let projects: Vec<_> = reply
+        .chats
+        .iter()
+        .filter(|chat| !chat.old_projects.is_empty())
+        .map(|chat| {
+            let projects: Vec<_> = chat.old_projects.iter().map(String::as_str).collect();
+            (chat.session.as_str(), projects)
+        })
+        .collect();
+    assert_eq!(
+        projects,
+        [
+            ("mixed", vec![REPO, BEFORE_GIT]),
+            ("pi-a", vec![PI]),
+            ("oc-early", vec![REPO]),
+        ]
+    );
+    let wire = serde_json::to_value(chat(&reply, "oc-new")).unwrap();
+    assert!(wire.get("old_projects").is_none(), "{wire}");
+    recorded_in(
+        "mc-import-scan-v5",
+        "scan.old_projects.reply.json",
+        reply.clone(),
+    );
+
+    // A store from before the plugin kept a chat's project says nothing about
+    // it, and everything else as before.
+    legacy
+        .execute_batch("DROP TABLE session_projects;")
+        .unwrap();
+    let mut without = reply;
+    for chat in &mut without.chats {
+        chat.old_projects.clear();
+    }
+    assert_eq!(
+        serde_json::to_value(stores.page(&listing, None, None).await).unwrap(),
+        serde_json::to_value(without).unwrap()
+    );
 }
 
 /// A listing that fails takes nothing of the others with it, and shows its own

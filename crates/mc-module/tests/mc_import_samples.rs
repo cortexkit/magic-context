@@ -234,6 +234,17 @@ fn import_scan_samples_decode_to_the_wire_types() {
         }
         assert_manifest(&directory, &names);
     }
+
+    let directory = testdata.join("mc-import-scan-v5");
+    let name = "scan.old_projects.reply.json";
+    let text = fs::read_to_string(directory.join(name)).unwrap();
+    let reply: Reply<ScanReply> = serde_json::from_str(&text).unwrap();
+    assert!(reply
+        .result
+        .chats
+        .iter()
+        .any(|chat| chat.old_projects.len() == 2));
+    assert_manifest(&directory, &BTreeSet::from([name.to_owned()]));
 }
 
 fn assert_manifest(directory: &Path, expected: &BTreeSet<String>) {
