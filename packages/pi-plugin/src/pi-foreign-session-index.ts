@@ -6,6 +6,13 @@ import {
 	piIsDeveloperHistory,
 } from "./pi-dispatch-agent-history";
 import { piDateReminderText } from "./pi-dispatch-date-reminder";
+import {
+	piAppendGlyphNotice,
+	piEncodeGlyphText,
+	piGlyphEncodedMessages,
+	piGlyphNoticeBehind,
+	piWithoutGlyphNotice,
+} from "./pi-dispatch-glyph";
 import { piOmpSkillRow } from "./pi-dispatch-omp-user";
 import {
 	matchPiRichTextRow,
@@ -229,10 +236,16 @@ function richSessionForm(message: unknown): PiRichSessionForm | undefined {
 }
 
 function collectRichForm(evidence: PiForeignEvidence, message: unknown): void {
-	const form = richSessionForm(message);
-	if (!form) return;
-	evidence.richForms ??= [];
-	evidence.richForms.push(form);
+	if (!piUserRowFromRichText(message)) return;
+	for (const source of new Set([
+		message,
+		...piGlyphEncodedMessages([message]),
+	])) {
+		const form = richSessionForm(source);
+		if (!form) continue;
+		evidence.richForms ??= [];
+		evidence.richForms.push(form);
+	}
 }
 
 /**
@@ -340,7 +353,15 @@ function texts(
 			role,
 			fastText,
 			revision,
-			texts: [...new Set(piOmpSessionTexts(rendered).map(canonical))],
+			// A model that needs its icons rewritten gets the second form.
+			texts: [
+				...new Set(
+					piOmpSessionTexts(rendered).flatMap((text) => [
+						canonical(text),
+						canonical(piEncodeGlyphText(text)),
+					]),
+				),
+			],
 		};
 		index.seen.set(source, result);
 		index.expectedTexts.delete(source);
@@ -562,6 +583,8 @@ export function piForeignSessionContent(
 		)
 	)
 		return true;
+	// The notice the host can put behind a text does not make it another message.
+	text = piWithoutGlyphNotice(text);
 	const key = canonical(text);
 	// A session message the host sends from its rich text (Oh My Pi 19.4.2+)
 	// reaches the wire in a form its content does not hold.
@@ -597,7 +620,12 @@ export function piForeignExpectedTexts(
 	const rendering = texts(evidence.index, origin);
 	const prior = evidence.index.expectedTexts.get(row);
 	if (prior?.rendering === rendering) return prior.texts;
-	const values = piOmpRenderedTexts(origin).map(piForeignWireIdentity);
+	const notice = piGlyphNoticeBehind(row);
+	const values = piOmpRenderedTexts(origin)
+		.map((text) =>
+			notice === undefined ? text : piAppendGlyphNotice(text, notice),
+		)
+		.map(piForeignWireIdentity);
 	evidence.index.expectedTexts.set(row, { rendering, texts: values });
 	return values;
 }

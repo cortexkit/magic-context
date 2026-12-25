@@ -7,6 +7,12 @@ import {
 import { piEncodeChainTail, piTailHoldsImage } from "./pi-dispatch-chain-tail";
 import type { PiChatHistoryModel } from "./pi-dispatch-chat-history";
 import { piChainDateReminders } from "./pi-dispatch-date-reminder";
+import {
+	piGlyphEncodedMessages,
+	piGlyphNoticeInMessages,
+	piHoldsGlyphs,
+	piOmpEncodesGlyphs,
+} from "./pi-dispatch-glyph";
 import { piOmpVideoReferences } from "./pi-dispatch-omp-video";
 import { piOmpVoiceRows } from "./pi-dispatch-omp-voice";
 import {
@@ -46,8 +52,13 @@ export interface PiPreparedHistory {
 		index: number;
 		responseItems: readonly unknown[];
 		delta: readonly unknown[];
-		/** The same tail with a date reminder the host adds to it. */
-		withReminder: (reminder: string) => readonly unknown[] | undefined;
+		/** The same tail with a date reminder and a notice about icons the host adds to it. */
+		withHostText: (
+			reminder: string | undefined,
+			glyphNotice: string | undefined,
+		) => readonly unknown[] | undefined;
+		/** The tail holds the first message whose icons the host rewrites. */
+		firstGlyphs?: true;
 	};
 	/** Why the tail could not be encoded, when a rich-text user row is the cause. */
 	continuationRefusal?: string;
@@ -194,14 +205,20 @@ export function piPreparedHistory(
 			ompHostVersion,
 		);
 		if (richRefusal) prepared.continuationRefusal = richRefusal;
-		const encode = (reminder?: string) =>
+		const glyphs = piOmpEncodesGlyphs(model, ompHostVersion);
+		// Only the arguments of its calls are read from the continued message.
+		const continued = object(
+			glyphs ? piGlyphEncodedMessages([renamed[index]])[0] : renamed[index],
+		);
+		const encode = (reminder?: string, glyphNotice?: string) =>
 			piEncodeChainTail(
 				tail,
-				object(renamed[index]) ?? assistant,
+				continued ?? assistant,
 				response.responseItems,
 				model,
 				ompHostVersion,
 				reminder,
+				glyphNotice,
 			);
 		const delta = richRefusal ? undefined : encode();
 		if (delta)
@@ -209,7 +226,12 @@ export function piPreparedHistory(
 				index,
 				...response,
 				delta,
-				withReminder: encode,
+				withHostText: encode,
+				...(glyphs &&
+				!piHoldsGlyphs(messages.slice(0, index + 1), ompHostVersion) &&
+				piHoldsGlyphs(messages.slice(index + 1), ompHostVersion)
+					? { firstGlyphs: true as const }
+					: {}),
 			};
 	}
 	return prepared;
@@ -380,11 +402,23 @@ export function piExpandChainedRequest(
 	// predicted again with that reminder at the host's place for it, and compared
 	// exactly. The reminder stays in `input` below: the provider holds it from now
 	// on, so the next continuation must be expanded with it.
-	const mismatch = piChainDeltaMismatch(continuation.delta, chained.delta);
+	const glyphNotice = continuation.firstGlyphs
+		? piGlyphNoticeInMessages(payload, anchor.input)
+		: undefined;
+	const delta =
+		glyphNotice === undefined
+			? continuation.delta
+			: continuation.withHostText(undefined, glyphNotice);
+	if (!delta)
+		return {
+			refusal:
+				"prepared response or tail encoding cannot continue the recorded response",
+		};
+	const mismatch = piChainDeltaMismatch(delta, chained.delta);
 	if (
 		mismatch &&
 		!piChainDateReminders(chained.delta, pass.cwd).some((reminder) => {
-			const reminded = continuation.withReminder(reminder);
+			const reminded = continuation.withHostText(reminder, glyphNotice);
 			return reminded && !piChainDeltaMismatch(reminded, chained.delta);
 		})
 	)

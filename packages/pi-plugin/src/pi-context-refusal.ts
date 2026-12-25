@@ -64,6 +64,13 @@ import {
 	piProtectPreparedRows,
 } from "./pi-dispatch-foreign";
 import {
+	PI_OMP_GLYPH_NOTICE,
+	piEncodeGlyphText,
+	piGlyphEncodedMessages,
+	piOmpEncodesGlyphs,
+	piWithGlyphNotice,
+} from "./pi-dispatch-glyph";
+import {
 	piConversationFields as conversationFields,
 	piDispatchShape,
 	piHasManagedSignature,
@@ -1305,14 +1312,33 @@ export function registerPiGuardedContext(
 				);
 				if (prepared.messages !== result.messages)
 					result.messages = prepared.messages;
-				active.managedSignature = piManagedSignature(result.messages);
-				if (ctx.model?.api === "cursor-agent")
-					active.cursorRoots = piCursorManagedRoots(
-						result.messages,
-						active.managedSignature,
-						ctx.cwd,
-						ompVersion,
+				// Both of these read at most eight messages, and need them as the
+				// request carries them.
+				const glyphs =
+					fenceEnabled && piOmpEncodesGlyphs(ctx.model, ompVersion);
+				const managed = result.messages.slice(0, 8);
+				const head = glyphs ? piGlyphEncodedMessages(managed) : managed;
+				active.managedSignature = piManagedSignature(head);
+				if (ctx.model?.api === "cursor-agent") {
+					const cwd = glyphs ? piEncodeGlyphText(ctx.cwd) : ctx.cwd;
+					// The hash of a text does not tell whether the host's notice about
+					// rewritten icons stands behind it, so either form is expected.
+					active.cursorRoots = [
+						...new Set([
+							head,
+							glyphs
+								? piWithGlyphNotice(head, PI_OMP_GLYPH_NOTICE, ompVersion)
+								: head,
+						]),
+					].flatMap((messages) =>
+						piCursorManagedRoots(
+							messages,
+							active.managedSignature,
+							cwd,
+							ompVersion,
+						),
 					);
+				}
 				active.preparedStructure = prepared.structure;
 				if (active.foreignEvidence)
 					piProtectPreparedRows(

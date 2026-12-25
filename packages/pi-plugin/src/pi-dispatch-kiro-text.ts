@@ -94,7 +94,8 @@ export function piKiroLayoutFree(text: string): string {
  * `hostArea` allows any text in front of the first token: the converter puts
  * the system prompt there, and another extension may have changed it.
  * `secrets` binds each hidden-secret token to the text it stands for, across
- * all strings of one request.
+ * all strings of one request. `onHostArea` receives the text in front of the
+ * first token when the string matches.
  */
 export function matchPiKiroText(
 	wireText: string,
@@ -103,6 +104,7 @@ export function matchPiKiroText(
 		hostArea: boolean;
 		layoutFree: boolean;
 		secrets: Map<string, string>;
+		onHostArea?: (text: string) => void;
 	},
 ): PiKiroTextFailure | undefined {
 	const layout = options.layoutFree
@@ -262,7 +264,10 @@ export function matchPiKiroText(
 				)
 			: 0;
 		// Nothing of ours is in this message, so all of it is the host's area.
-		if (options.hostArea && first < 0) return undefined;
+		if (options.hostArea && first < 0) {
+			options.onHostArea?.(wire);
+			return undefined;
+		}
 		const nodes = chain(tokens.slice(first));
 		if (!options.hostArea) {
 			if (matchKiroNode(nodes, 0)) return undefined;
@@ -274,7 +279,10 @@ export function matchPiKiroText(
 					: layout("literal" in token ? token.literal : anchorOf(token));
 			let at = wire.indexOf(anchor);
 			for (let tried = 0; at >= 0 && tried < MAX_STARTS; tried++) {
-				if (matchKiroNode(nodes, at)) return undefined;
+				if (matchKiroNode(nodes, at)) {
+					options.onHostArea?.(wire.slice(0, at));
+					return undefined;
+				}
 				at = wire.indexOf(anchor, at + 1);
 			}
 			if (!failure)

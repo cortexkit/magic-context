@@ -9,6 +9,12 @@ import {
 import { piOmitsTruncatedAssistant } from "./pi-dispatch-assistant-history";
 import type { PiChatHistoryModel } from "./pi-dispatch-chat-history";
 import {
+	piAppendGlyphNotice,
+	piEncodeGlyphText,
+	piHoldsGlyphToken,
+	piOmpEncodesGlyphs,
+} from "./pi-dispatch-glyph";
+import {
 	piOmpFoldedHistory,
 	piOmpFoldsUserMessages,
 } from "./pi-dispatch-omp-fold";
@@ -278,6 +284,47 @@ function withReminder(
 }
 
 /**
+ * The rows with the icons in their texts rewritten as the host does before its
+ * provider encodes them, and with `notice` behind the first text that changes
+ * (pi-dispatch-glyph.ts). A text built from rich text is no plain string here,
+ * so the rows are changed here instead of the messages they came from.
+ */
+function glyphEncodedRows(
+	rows: Record<string, unknown>[],
+	notice: string | undefined,
+): Record<string, unknown>[] {
+	let pending = notice;
+	const encode = (value: TailText): TailText => {
+		let changed = false;
+		const encoded = mapText(value, (text) => {
+			const result = piEncodeGlyphText(text);
+			changed ||= piHoldsGlyphToken(result);
+			return result;
+		});
+		if (!changed || pending === undefined) return encoded;
+		const behind = piAppendGlyphNotice("", pending);
+		pending = undefined;
+		return typeof encoded === "string"
+			? encoded + behind
+			: new PiRichTextRowText([...encoded.tokens, { exact: behind }]);
+	};
+	return rows.map((row) => ({
+		...row,
+		content:
+			typeof row.content === "string"
+				? encode(row.content)
+				: Array.isArray(row.content)
+					? row.content.map((value) => {
+							const block = object(value);
+							return block?.type === "text" && isTailText(block.text)
+								? { ...block, text: encode(block.text) }
+								: value;
+						})
+					: row.content,
+	}));
+}
+
+/**
  * Encode only the appended user/developer messages and paired tool results.
  * Unlike the full-request structural fence, a stored-response continuation must
  * prove the complete delta content. If a host rewrite cannot be represented,
@@ -289,7 +336,8 @@ function withReminder(
  * gives them (piDeduplicatedToolCallIds). When the continued response reused a
  * call id, the delta starts with the items replayedTurnItems describes.
  *
- * `reminder` is the text of a date reminder the host adds to this tail.
+ * `reminder` is the text of a date reminder the host adds to this tail, and
+ * `glyphNotice` its notice about rewritten icons when the tail holds the first.
  */
 export function piEncodeChainTail(
 	messages: readonly unknown[],
@@ -298,6 +346,7 @@ export function piEncodeChainTail(
 	model: PiChatHistoryModel & { identity?: unknown },
 	ompHostVersion?: string,
 	reminder?: string,
+	glyphNotice?: string,
 ): unknown[] | undefined {
 	const harmony = object(model.identity)?.class === "gpt-oss";
 	const text = (value: string) => {
@@ -468,7 +517,10 @@ export function piEncodeChainTail(
 		rows.push(message);
 	}
 	const items: unknown[] = [...replayed.items];
-	const reminded = reminder === undefined ? rows : withReminder(rows, reminder);
+	const plain = reminder === undefined ? rows : withReminder(rows, reminder);
+	const reminded = piOmpEncodesGlyphs(model, ompHostVersion)
+		? glyphEncodedRows(plain, glyphNotice)
+		: plain;
 	// Only the custom API names of other extensions leave open whether the host
 	// folds, and a request of theirs never continues a stored response.
 	const history =

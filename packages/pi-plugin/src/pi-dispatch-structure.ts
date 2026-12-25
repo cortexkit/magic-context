@@ -34,6 +34,14 @@ import {
 } from "./pi-dispatch-date-reminder";
 import { piFoldedTextDiffers } from "./pi-dispatch-fold-text";
 import {
+	piEncodeGlyphText,
+	piGlyphEncodedMessages,
+	piGlyphNoticeInMessages,
+	piHoldsGlyphToken,
+	piOmpEncodesGlyphs,
+	piWithGlyphNotice,
+} from "./pi-dispatch-glyph";
+import {
 	type PiGoogleToolImages,
 	piGoogleConversation,
 	piGoogleNotesDroppedImage,
@@ -225,6 +233,16 @@ interface PiDateReminderPlan {
 const dateReminderPlans = new WeakMap<
 	PiPreparedStructure,
 	PiDateReminderPlan
+>();
+
+/**
+ * For a history with texts Oh My Pi rewrites (pi-dispatch-glyph.ts): the same
+ * structure with the host's notice behind the first of them. The notice's
+ * wording is known only from the request, so the structure in hand has none.
+ */
+const glyphNoticePlans = new WeakMap<
+	PiPreparedStructure,
+	(notice: string) => PiPreparedStructure | undefined
 >();
 
 const MAX_MESSAGES = 100_000;
@@ -962,11 +980,12 @@ export function preparePiDispatch<T>(
 		omp ? "omp" : "pi",
 		ompHostVersion,
 	);
-	const reminders = structure && dateReminderPlans.get(structure);
-	if (reminders) reminders.cwd = cwd;
-	const delegated =
-		structure?.delegated && dateReminderPlans.get(structure.delegated);
-	if (delegated) delegated.cwd = cwd;
+	setReminderCwd(
+		structure,
+		omp && cwd && piOmpEncodesGlyphs(model, ompHostVersion)
+			? piEncodeGlyphText(cwd)
+			: cwd,
+	);
 	// Read-only and independent of the turn structure, which may be unmodeled.
 	const nativeDrops = omp ? piNativeDropExpectations(output, model) : [];
 	return {
@@ -974,6 +993,46 @@ export function preparePiDispatch<T>(
 		structure,
 		...(nativeDrops.length ? { nativeDrops } : {}),
 	};
+}
+
+/** Name the session's folder, as the request spells it, for the date reminders of a structure. */
+function setReminderCwd(
+	structure: PiPreparedStructure | undefined,
+	cwd: string | undefined,
+): void {
+	for (const part of [structure, structure?.delegated]) {
+		const plan = part && dateReminderPlans.get(part);
+		if (plan) plan.cwd = cwd;
+	}
+}
+
+/**
+ * The structure to compare `payload` with: the prepared one, or, when Oh My Pi
+ * put its notice about rewritten icons behind a message, the one that expects
+ * the notice there.
+ */
+export function piStructureForRequest(
+	payload: unknown,
+	prepared: PiPreparedStructure,
+): PiPreparedStructure {
+	const plan = glyphNoticePlans.get(prepared);
+	if (!plan) return prepared;
+	const notice = piGlyphNoticeInMessages(payload);
+	if (notice === undefined) return prepared;
+	const noticed = plan(notice) ?? prepared;
+	for (const { kiro } of [prepared, noticed]) {
+		if (!kiro) continue;
+		// Kiro has no field for the system prompt: it stands in front of the first
+		// message's text. Once the messages match, the text in front of them shows
+		// whether the system prompt changed. Then it took the notice, and a message
+		// that has one as well must not match.
+		let system = "";
+		const mismatch = piKiroMismatch(payload, kiro, (text) => {
+			system = text;
+		});
+		if (!mismatch && piHoldsGlyphToken(system)) return prepared;
+	}
+	return noticed;
 }
 
 function buildPiPreparedStructure(
@@ -989,13 +1048,59 @@ function buildPiPreparedStructure(
 		if (source?.role === "user" || source?.role === "compactionSummary")
 			prepareUser?.(index, source);
 	}
+	const encoded =
+		host === "omp" && piOmpEncodesGlyphs(model, ompHostVersion)
+			? piGlyphEncodedMessages(messages)
+			: messages;
+	const build = (notice?: string) =>
+		buildEncodedStructure(
+			encoded,
+			model,
+			!!prepareUser,
+			host,
+			ompHostVersion,
+			notice,
+		);
+	const structure = build();
+	if (!structure || encoded === messages) return structure;
+	let last: { notice: string; structure?: PiPreparedStructure } | undefined;
+	glyphNoticePlans.set(structure, (notice) => {
+		// The host resends a request, and one request is read more than once.
+		if (last?.notice !== notice) {
+			last = { notice, structure: build(notice) };
+			setReminderCwd(last.structure, dateReminderPlans.get(structure)?.cwd);
+		}
+		return last.structure;
+	});
+	return structure;
+}
+
+/**
+ * `messages` hold the texts as the host sends them (piGlyphEncodedMessages);
+ * `glyphNotice` is what the host puts behind the first one it changed.
+ */
+function buildEncodedStructure(
+	messages: readonly unknown[],
+	model: PiChatHistoryModel | undefined,
+	keepGoing: boolean,
+	host: PiDispatchHost,
+	ompHostVersion: string | undefined,
+	glyphNotice: string | undefined,
+): PiPreparedStructure | undefined {
 	let projectedMessages = projectMissingToolResults(
 		model?.api && host === "omp"
-			? piAgentHistory(
-					piOmpVoiceRows(piOmpVideoReferences(messages, model), ompHostVersion),
-					model.api,
+			? piWithGlyphNotice(
+					piAgentHistory(
+						piOmpVoiceRows(
+							piOmpVideoReferences(messages, model),
+							ompHostVersion,
+						),
+						model.api,
+						ompHostVersion,
+						model,
+					),
+					glyphNotice,
 					ompHostVersion,
-					model,
 				)
 			: messages,
 		model,
@@ -1010,7 +1115,7 @@ function buildPiPreparedStructure(
 	if (folds === "always")
 		projectedMessages = piOmpFoldedHistory(projectedMessages, ompHostVersion);
 	else if (folds === "possible")
-		delegated = buildPiPreparedStructure(
+		delegated = buildEncodedStructure(
 			messages,
 			{
 				...model,
@@ -1020,9 +1125,10 @@ function buildPiPreparedStructure(
 					foldUserAfterToolResult: true,
 				},
 			},
-			undefined,
+			false,
 			host,
 			ompHostVersion,
+			glyphNotice,
 		);
 	const rows: MessageStructure[] = [];
 	const toolNames = new Map<string, string>();
@@ -1051,7 +1157,7 @@ function buildPiPreparedStructure(
 			continue;
 		const row = messageStructure(message);
 		if (!row) {
-			if (!prepareUser) return undefined;
+			if (!keepGoing) return undefined;
 			valid = false;
 			continue;
 		}
@@ -2322,6 +2428,7 @@ export function piPreparedStructureMismatch(
 	onAlignment?: (rows: readonly PiDispatchAlignedRow[]) => void,
 	onComparedRows?: ComparedRows,
 ): string | undefined {
+	if (prepared) prepared = piStructureForRequest(payload, prepared);
 	if (prepared?.delegated) {
 		const { delegated, ...own } = prepared;
 		const rest = [onImageTrim, onAlignment, onComparedRows] as const;

@@ -3,6 +3,7 @@ import {
 	piOmpMentionedMedia,
 } from "./pi-dispatch-agent-history";
 import type { PiChatHistoryModel } from "./pi-dispatch-chat-history";
+import { piGlyphNoticeBehind } from "./pi-dispatch-glyph";
 import {
 	matchPiKiroText,
 	type PiKiroTextFailure,
@@ -501,6 +502,10 @@ export function piOmpUserTokens(
 	ompHostVersion: string | undefined,
 ): UserContent {
 	const origin = object(Reflect.get(message, PI_HISTORY_ORIGIN)) ?? message;
+	// Stands behind the whole text of the message and in front of its media.
+	const notice = piGlyphNoticeBehind(message);
+	const glyphNotice: PiKiroToken[] =
+		notice === undefined ? [] : [{ literal: notice }];
 	if (staleResult) {
 		// transformMessages turns a result without its call into this user row.
 		const head = /^<stale-tool-result [^\n]*>/.exec(String(message.content));
@@ -526,6 +531,7 @@ export function piOmpUserTokens(
 					open: `<file path="${String(file?.path)}">`,
 					close: "</file>",
 				})),
+				...glyphNotice,
 				...media.tokens,
 			],
 			images: media.images,
@@ -548,7 +554,7 @@ export function piOmpUserTokens(
 			ompHostVersion,
 		);
 		return {
-			tokens: [...summaryTokens(origin), ...images.tokens],
+			tokens: [...summaryTokens(origin), ...glyphNotice, ...images.tokens],
 			images: images.images,
 		};
 	}
@@ -558,7 +564,7 @@ export function piOmpUserTokens(
 			ompHostVersion,
 		);
 		return {
-			tokens: [...executionTokens(origin), ...images.tokens],
+			tokens: [...executionTokens(origin), ...glyphNotice, ...images.tokens],
 			images: images.images,
 		};
 	}
@@ -586,17 +592,18 @@ export function piOmpUserTokens(
 					? [SYSTEM_NOTICE]
 					: []),
 				...texts,
+				...glyphNotice,
 				...blocks.tokens,
 			],
 			images: blocks.images,
 		};
 	}
-	const notice =
+	const hostNotice =
 		typeof origin.customType === "string" &&
 		HOST_NOTICE_TYPES.has(origin.customType) &&
 		typeof first === "string" &&
 		first.startsWith(SYSTEM_NOTICE.open);
-	if (steered || notice) {
+	if (steered || hostNotice) {
 		// The notice is host wording; the text behind it is ours.
 		const end = (first as string).indexOf(SYSTEM_NOTICE.close);
 		const blocks = media();
@@ -626,6 +633,7 @@ export function piOmpUserTokens(
 			tokens: [
 				{ any: [[], [SYSTEM_NOTICE]] },
 				...richTokens(rich),
+				...glyphNotice,
 				...blocks.tokens,
 			],
 			images: blocks.images,
@@ -635,6 +643,19 @@ export function piOmpUserTokens(
 		userCustom ? origin.content : content,
 		ompHostVersion,
 	);
+	if (glyphNotice.length && Array.isArray(origin.content)) {
+		// The host joins the texts of such a message into one.
+		const isText = (value: unknown) => object(value)?.type === "text";
+		body.tokens = [
+			...piOmpContentTokens(origin.content.filter(isText), ompHostVersion)
+				.tokens,
+			...glyphNotice,
+			...piOmpContentTokens(
+				origin.content.filter((value) => !isText(value)),
+				ompHostVersion,
+			).tokens,
+		];
+	} else body.tokens.push(...glyphNotice);
 	return {
 		// The host wraps some of these in a notice when they interrupt work.
 		tokens: userCustom
@@ -926,6 +947,7 @@ function compareKiroEntries(
 	planned: readonly (PlannedUser | PlannedAssistant)[],
 	actual: readonly KiroEntry[],
 	layoutFree: boolean,
+	onHostArea?: (text: string) => void,
 ): string | undefined {
 	const secrets = new Map<string, string>();
 	const refuse = (
@@ -1001,6 +1023,7 @@ function compareKiroEntries(
 					hostArea: index === 0,
 					layoutFree,
 					secrets,
+					onHostArea,
 				}) ??
 				// Every token can be optional, but then the filler is missing.
 				(index > 0 && !entry.content.trim()
@@ -1039,10 +1062,15 @@ function compareKiroEntries(
 			);
 }
 
-/** Undefined when the request carries exactly the planned conversation. */
+/**
+ * Undefined when the request carries exactly the planned conversation.
+ * `onHostArea` receives the text in front of the first message, which is the
+ * host's system prompt.
+ */
 export function piKiroMismatch(
 	payload: unknown,
 	plan: PiKiroPlan,
+	onHostArea?: (text: string) => void,
 ): string | undefined {
 	const request = readPiKiroRequest(payload);
 	if ("unreadable" in request)
@@ -1051,7 +1079,12 @@ export function piKiroMismatch(
 		return `comparison=exception; Kiro prepared history: unknown ${plan.unmodeled}`;
 	const { entries, layoutFree } = plan;
 	const compareKiroPlan = (keep: Parameters<typeof alternating>[1]) =>
-		compareKiroEntries(alternating(entries, keep), request.entries, layoutFree);
+		compareKiroEntries(
+			alternating(entries, keep),
+			request.entries,
+			layoutFree,
+			onHostArea,
+		);
 	const refusal = compareKiroPlan((uncertain) => uncertain === "sent");
 	if (refusal && entries.some((entry) => entry.uncertain)) {
 		// Judging by model name and host version can be wrong about every

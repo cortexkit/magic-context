@@ -50,6 +50,7 @@ const providers = [
 	{ version: "18.22.2", alias: "omp-pi-ai-18222" },
 	{ version: "19.8.6", alias: "omp-pi-ai-1986" },
 	{ version: "19.8.8", alias: "omp-pi-ai-1988" },
+	{ version: "19.8.14", alias: "omp-pi-ai-19814" },
 ] as const;
 await pinOmpLoggerFiles(root, [AGENT, ...providers.map(({ alias }) => alias)]);
 
@@ -82,6 +83,8 @@ export const kiroHosts = await Promise.all(
 			version,
 			streamKiro: (await import(`${path}src/providers/kiro/stream.ts`))
 				.streamKiro,
+			/** The host's own way to the provider, with everything it changes there. */
+			streamSimple: (await import(`${path}src/stream.ts`)).streamSimple,
 			withCredentialRedaction: (
 				await import(`${path}src/providers/transform-messages.ts`)
 			).withCredentialRedaction as
@@ -219,30 +222,35 @@ export function kiroSession(
 			let captured: KiroPayload | undefined;
 			let bodies = 0;
 			const run = () =>
-				host.streamKiro(model, context, {
-					apiKey: "ksk_fixture_not_a_key",
-					onPayload: async (payload: KiroPayload) => {
-						options.payload?.(payload);
-						captured = structuredClone(payload);
-						const before = JSON.stringify(payload);
-						const result = await runner.emitBeforeProviderRequest(
-							payload,
-							model,
-						);
-						// The check reads the request and must not touch it.
-						if (JSON.stringify(payload) !== before)
-							throw new Error("the payload was changed");
-						if (result !== payload && notices.length === 0)
-							throw new Error("the payload was replaced without a refusal");
-						return result;
+				// Only this way runs the host's rewriting of icons.
+				(model.requiresGlyphTokenization ? host.streamSimple : host.streamKiro)(
+					model,
+					context,
+					{
+						apiKey: "ksk_fixture_not_a_key",
+						onPayload: async (payload: KiroPayload) => {
+							options.payload?.(payload);
+							captured = structuredClone(payload);
+							const before = JSON.stringify(payload);
+							const result = await runner.emitBeforeProviderRequest(
+								payload,
+								model,
+							);
+							// The check reads the request and must not touch it.
+							if (JSON.stringify(payload) !== before)
+								throw new Error("the payload was changed");
+							if (result !== payload && notices.length === 0)
+								throw new Error("the payload was replaced without a refusal");
+							return result;
+						},
+						fetch: async (_url: string, init: { body: string }) => {
+							bodies++;
+							if (init.body !== JSON.stringify(captured))
+								throw new Error("another body was sent");
+							throw new Error("stopped before the network");
+						},
 					},
-					fetch: async (_url: string, init: { body: string }) => {
-						bodies++;
-						if (init.body !== JSON.stringify(captured))
-							throw new Error("another body was sent");
-						throw new Error("stopped before the network");
-					},
-				});
+				);
 			const stream =
 				options.credentialRedaction && host.withCredentialRedaction
 					? host.withCredentialRedaction(true, run)
