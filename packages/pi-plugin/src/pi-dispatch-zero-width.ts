@@ -21,12 +21,34 @@
 
 const SPACE = "\u200b";
 const BEHIND_VISIBLE = /([^\s\u200b])\u200b+/g;
+const MAX_DEPTH = 128;
 const JSON_STRING = /"(?:[^"\\]|\\.)*"/g;
 
-function holdsSpace(text: string): boolean {
-	return (
-		text.includes(SPACE) || text.includes("\\u200b") || text.includes("\\u200B")
-	);
+/** Whether `text` may hold such a space, as itself or as JSON spells it. */
+function mayHoldSpace(text: string): boolean {
+	return text.includes(SPACE) || text.includes("\\u200");
+}
+
+/**
+ * Whether anything in `value` may hold such a space. Nearly every request holds
+ * none, and this look is all it then costs, so it builds nothing.
+ */
+function anyMayHoldSpace(value: unknown, depth = 0): boolean {
+	if (typeof value === "string") return mayHoldSpace(value);
+	if (!value || typeof value !== "object" || depth > MAX_DEPTH) return false;
+	if (Array.isArray(value)) {
+		for (const item of value) if (anyMayHoldSpace(item, depth + 1)) return true;
+		return false;
+	}
+	if (ArrayBuffer.isView(value)) return false;
+	const source = value as Record<PropertyKey, unknown>;
+	for (const key in source)
+		if (mayHoldSpace(key) || anyMayHoldSpace(source[key], depth + 1))
+			return true;
+	// Symbols carry what the plugin itself notes on a prepared message.
+	for (const key of Object.getOwnPropertySymbols(source))
+		if (anyMayHoldSpace(source[key], depth + 1)) return true;
+	return false;
 }
 
 function isJson(text: string): boolean {
@@ -45,10 +67,10 @@ function isJson(text: string): boolean {
  * in front of a space counts as one and the spelling `\u200b` is found too.
  */
 function withoutMarkupSpaces(text: string): string {
-	if (!holdsSpace(text)) return text;
+	if (!mayHoldSpace(text)) return text;
 	if (!isJson(text)) return text.replace(BEHIND_VISIBLE, "$1");
 	return text.replace(JSON_STRING, (literal) => {
-		if (!holdsSpace(literal)) return literal;
+		if (!mayHoldSpace(literal)) return literal;
 		const value: string = JSON.parse(literal);
 		const plain = value.replace(BEHIND_VISIBLE, "$1");
 		return plain === value ? literal : JSON.stringify(plain);
@@ -67,7 +89,7 @@ function mapStrings(
 	depth = 0,
 ): unknown {
 	if (typeof value === "string") return change(value);
-	if (!value || typeof value !== "object" || depth > 128) return value;
+	if (!value || typeof value !== "object" || depth > MAX_DEPTH) return value;
 	if (Array.isArray(value)) {
 		let output: unknown[] | undefined;
 		for (const [index, item] of value.entries()) {
@@ -84,7 +106,6 @@ function mapStrings(
 	const source = value as Record<PropertyKey, unknown>;
 	let output: Record<PropertyKey, unknown> | undefined;
 	let renamed = false;
-	// Symbols carry what the plugin itself notes on a prepared message.
 	for (const key of Reflect.ownKeys(source)) {
 		const mapped = mapStrings(source[key], change, depth + 1);
 		if (typeof key === "string" && change(key) !== key) renamed = true;
@@ -109,7 +130,9 @@ function mapStrings(
  */
 export function piWithoutMarkupSpaces<T>(value: T): T {
 	try {
-		return mapStrings(value, withoutMarkupSpaces) as T;
+		return anyMayHoldSpace(value)
+			? (mapStrings(value, withoutMarkupSpaces) as T)
+			: value;
 	} catch {
 		// Whatever cannot be read here is refused by the check that needs it.
 		return value;

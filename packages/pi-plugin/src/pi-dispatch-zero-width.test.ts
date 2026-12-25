@@ -13,6 +13,8 @@ import {
 	customHostModel,
 	restoreOmpCustomHostEnvironment,
 } from "./__tests__/omp-custom-host";
+import { piNativeDropWireMismatch } from "./native-replay-pi";
+import { preparePiDispatch } from "./pi-dispatch-structure";
 import { piWithoutMarkupSpaces } from "./pi-dispatch-zero-width";
 
 // Oh My Pi breaks tags in a request with zero-width spaces. Its own code makes
@@ -206,61 +208,45 @@ for (const host of hosts)
 
 describe("what the check still refuses", () => {
 	const value = "the tag <think> is";
-	const cases: [string, (body: Body) => Body][] = [
+	const removed = [..."secret words"].join(SPACE);
+	const cases: [string, string][] = [
 		// Goes red when a text that differs in more than such spaces passes.
-		[
-			"removed text that comes back with zero-width spaces in it",
-			edit(
-				`orphan the tag`,
-				`orphan ${[..."secret words"].join(SPACE)} the tag`,
-			),
-		],
+		["removed text that comes back with spaces in it", ` ${removed} the`],
 		// Goes red when other characters that show nothing are left out, too.
-		["a zero-width non-joiner", edit("orphan the", "orphan\u200c the")],
-		["a soft hyphen", edit("orphan the", "or\u00adphan the")],
-		["a byte order mark", edit("orphan the", "orphan\ufeff the")],
-		["a visible character", edit("orphan the", "orphan the.")],
-		["a missing character", edit("orphan the", "orpan the")],
+		["a zero-width non-joiner", "\u200c the"],
+		["a soft hyphen", " t\u00adhe"],
+		["a byte order mark", "\ufeff the"],
+		["a visible character", ". the"],
+		["a missing character", " he"],
 	];
-	for (const [name, change] of cases)
+	for (const [name, changed] of cases)
 		test(name, async () => {
-			for (const api of ["anthropic-messages", "openai-responses"] as const) {
+			// The first text is compared on both APIs, the second on Kiro.
+			for (const [api, own] of [
+				["anthropic-messages", "orphan"],
+				["openai-responses", "orphan"],
+				["kiro-api", "background"],
+			] as const) {
 				const model = gateway(api);
 				const messages = conversation(model, value);
 				expect((await send(latest, model, messages)).refusal).toBeUndefined();
-				const { refusal } = await send(latest, model, messages, { change });
+				const { refusal } = await send(latest, model, messages, {
+					change: edit(`${own} the`, own + changed),
+				});
 				expect([api, refusal]).toEqual([api, expect.any(String)]);
 			}
 		});
-	expect(refusal === undefined || typeof refusal === "string").toBe(true);
-});
 
-test("the same on Kiro, in a prompt of the user", async () => {
-	const model = gateway("kiro-api");
-	for (const change of [
-		edit(
-			"background the tag",
-			`background ${[..."secret words"].join(SPACE)} the tag`,
-		),
-		edit("background the", "background\u200c the"),
-		edit("background the", "background the."),
-	])
-		expect(
-			(await send(latest, model, conversation(model, value), { change }))
-				.refusal,
-		).toBeString();
+	// Goes red when the identity of a repeated request is taken from the copy
+	// without the spaces.
+	test("a repeat with the spaces at other places", async () => {
+		const model = gateway("openai-responses");
+		const messages = conversation(model, value);
+		const { session, body } = await send(latest, model, messages);
+		expect(session.send(structuredClone(body))).toBeUndefined();
+		expect(session.send(edit(`<${SPACE}think>`, "<think>")(body))).toBeString();
+	});
 });
-
-// Goes red when the identity of a repeated request is taken from the copy
-// without the spaces.
-test("a repeat with the spaces at other places", async () => {
-	const model = gateway("openai-responses");
-	const messages = conversation(model, value);
-	const { session, body } = await send(latest, model, messages);
-	expect(session.send(structuredClone(body))).toBeUndefined();
-	expect(session.send(edit(`<${SPACE}think>`, "<think>")(body))).toBeString();
-});
-})
 
 // Goes red when every such space is left out of a text: the message would be an
 // empty one, for which the check expects no row.
@@ -283,15 +269,12 @@ test("a message that is nothing but such a space is still sent", async () => {
 // Goes red when the marker of a managed request keeps the spaces: a first text
 // without a tag of ours is found by its first characters.
 test("a first text that starts with a tag marks the request", async () => {
-	for (const api of APIS) {
-		const model = gateway(api);
-		const { refusal } = await send(
-			latest,
-			model,
-			stamp([user("<think> hello")]),
-		);
-		expect([api, refusal]).toEqual([api, undefined]);
-	}
+	for (const api of APIS)
+		for (const first of ["<think> hello", `<${SPACE}think> hello`]) {
+			const model = gateway(api);
+			const { refusal } = await send(latest, model, stamp([user(first)]));
+			expect([api, first, refusal]).toEqual([api, first, undefined]);
+		}
 });
 
 // Goes red when the check changes the request it reads.
@@ -382,8 +365,10 @@ describe("a continued request", () => {
 		later: string,
 		request?: GlyphRequest,
 		change: (delta: Body) => Body = (delta) => delta,
+		{ earlier = [], calls = [] }: { earlier?: Message[]; calls?: Body[] } = {},
 	) => {
-		const before = stamp([user("§1§ read it")]);
+		const before = stamp([...earlier, user("§1§ read it")]);
+		const time = before.length;
 		const reply = {
 			...answer(
 				model,
@@ -395,6 +380,7 @@ describe("a continued request", () => {
 						name: "read",
 						arguments: {},
 					},
+					...calls,
 				],
 				{
 					responseId: "resp_1",
@@ -406,13 +392,17 @@ describe("a continued request", () => {
 					},
 				},
 			),
-			timestamp: 2,
+			timestamp: time + 1,
 		};
 		const after = [
 			...before,
 			reply,
-			{ ...result("call_1|fc_1", later), timestamp: 3 },
-			{ ...user(`§2§ ${later}`), timestamp: 4 },
+			{ ...result("call_1|fc_1", later), timestamp: time + 2 },
+			...calls.map(({ id }) => ({
+				...result(id, later),
+				timestamp: time + 3,
+			})),
+			{ ...user(`§2§ ${later}`), timestamp: time + 4 },
 		];
 		const session = guardedRequests(host.version, model, after);
 		await session.pass(before);
@@ -468,6 +458,70 @@ describe("a continued request", () => {
 			}
 		});
 	}
+
+	// Goes red when a new message keeps a space it was saved with.
+	test("new messages that hold such a space already are sent", async () => {
+		for (const model of [
+			gateway("openai-responses"),
+			official("openai-codex-responses"),
+		]) {
+			const { refusal } = await run(latest, model, `a${SPACE}b <think>`);
+			expect(refusal).toBeUndefined();
+		}
+	});
+
+	// Goes red when the part of the conversation the provider holds already is
+	// compared with its spaces.
+	test("an earlier message with a tag is compared without the spaces", async () => {
+		const { refusal } = await run(
+			latest,
+			gateway("openai-responses"),
+			"plain",
+			undefined,
+			undefined,
+			{ earlier: [result("gone", "orphan <think>")] },
+		);
+		expect(refusal).toBeUndefined();
+	});
+
+	// The stored reply lacks a call that the message has, so the host writes the
+	// call out again in front of the new messages. Goes red when its arguments
+	// keep a space they were saved with.
+	test("a call the host adds to the stored reply is sent", async () => {
+		const { input, refusal } = await run(
+			latest,
+			gateway("openai-responses"),
+			"plain",
+			undefined,
+			undefined,
+			{
+				// The id was used before, so the host renames the new call.
+				earlier: [
+					user("§0§ first"),
+					answer(gateway("openai-responses"), [
+						{
+							type: "toolCall",
+							id: "call_1|fc_0",
+							name: "read",
+							arguments: {},
+						},
+					]),
+					result("call_1|fc_0", "plain"),
+				],
+				calls: [
+					{
+						type: "toolCall",
+						id: "call_2|fc_2",
+						name: "read",
+						arguments: { [`a${SPACE}b`]: `<${SPACE}think>` },
+					},
+				],
+			},
+		);
+		expect(input).toContain('"type":"function_call",');
+		expect(input).toContain("think>");
+		expect(refusal).toBeUndefined();
+	});
 
 	test("another added character is refused", async () => {
 		const model = gateway("openai-responses");
@@ -621,6 +675,55 @@ test("the host does nothing to a text but add these spaces", () => {
 			for (const { head } of host.dialect(name).markup)
 				expect([name, head]).toEqual([name, expect.stringMatching(/\S$/)]);
 	}
+});
+
+// Goes red when the text of a dropped reply is looked for with the spaces it was
+// saved with, which the request read by the check no longer has.
+test("a dropped reply that comes back in its stored form is refused", () => {
+	const model = gateway("openai-responses");
+	const stored = (value: string) => ({
+		type: "message",
+		role: "assistant",
+		id: "msg_1",
+		status: "completed",
+		content: [{ type: "output_text", text: value, annotations: [] }],
+	});
+	const { nativeDrops } = preparePiDispatch(
+		stamp([
+			user("§1§ hello"),
+			answer(
+				model,
+				[
+					{
+						...text("[dropped §3§]"),
+						textSignature: JSON.stringify({ v: 1, id: "msg_1" }),
+					},
+				],
+				{
+					providerPayload: {
+						type: "openaiResponsesHistory",
+						provider: model.provider,
+						dt: true,
+						items: [stored(`old${SPACE} words`)],
+					},
+				},
+			),
+			user("§4§ go on"),
+		]),
+		model as never,
+		true,
+		undefined,
+		latest.version,
+	);
+	const mismatch = (...texts: string[]) =>
+		piNativeDropWireMismatch(
+			piWithoutMarkupSpaces({ input: texts.map(stored) }),
+			nativeDrops,
+		);
+	expect(nativeDrops).toHaveLength(1);
+	expect(mismatch("[dropped §3§]")).toBeUndefined();
+	for (const back of ["old words", `old${SPACE} words`, `o${SPACE}ld words`])
+		expect(mismatch("[dropped §3§]", back)).toContain("native_drop");
 });
 
 test("values without such a space are not copied", () => {
