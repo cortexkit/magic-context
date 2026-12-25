@@ -14090,7 +14090,9 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 	// Recorded after the reclaim episode above: returning text reclaims nothing,
 	// but it does change bytes in front of any newer kept thinking.
 	for (const tag of restoredToolArcs) recordToolArcEdit(tag);
-	if (toolReclaimApplicationOpportunity) {
+	// How far back tool results are due is measured over the request. A side turn's
+	// own rows are in its request but never in the session's.
+	if (toolReclaimApplicationOpportunity && !args.sideTurn) {
 		advanceToolReclaimWatermarkByDistance(
 			args.db,
 			args.sessionId,

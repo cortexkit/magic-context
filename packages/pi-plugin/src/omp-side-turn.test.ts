@@ -292,7 +292,12 @@ describe("what a side turn stores", () => {
 	});
 
 	let runs = 0;
-	const run = async (asides: Message[][], temporalAwareness: boolean) => {
+	/** With `usage`, a drop is queued and the context that full, so a rebuild is due. */
+	const run = async (
+		asides: Message[][],
+		temporalAwareness: boolean,
+		usage = 0,
+	) => {
 		setSystemTime(new Date(START + 100 * MINUTE));
 		// The numbers served to a session outlive its fixture, so each run is
 		// another session.
@@ -333,14 +338,20 @@ describe("what a side turn stores", () => {
 				known: [...__test.getTaggedStableMessageIdsForTests(session)],
 			};
 		};
-		const send = (messages: Message[]) =>
-			f.pass(0, messages, router, undefined, { onBranch });
+		const send = (messages: Message[], percent = 0) =>
+			f.pass(percent, messages, router, undefined, { onBranch });
 		await send(history);
 		const sent = await send(history);
+		if (usage)
+			f.db
+				.prepare(
+					"INSERT INTO pending_ops (session_id, tag_id, operation, queued_at) VALUES (?, ?, 'drop', ?)",
+				)
+				.run(session, f.tag("main_1").tagNumber, Date.now());
 		const requests: Message[][] = [];
-		for (const aside of asides) requests.push(await send(aside));
+		for (const aside of asides) requests.push(await send(aside, usage));
 		const between = recorded();
-		const request = await send(next);
+		const request = await send(next, usage);
 		const state = {
 			request,
 			between,
@@ -395,4 +406,34 @@ describe("what a side turn stores", () => {
 			// A later question of the same aside repeats the earlier rows.
 			expect(requests[2].slice(0, requests[1].length)).toEqual(requests[1]);
 		});
+
+	test("is only what the next request would do as well, when a rebuild is due", async () => {
+		const aside = [
+			...history,
+			waiting,
+			streaming,
+			reminded,
+			...first,
+			...second,
+		];
+		const plain = await run([], false, 90);
+		const { state, sent, requests } = await run([aside], false, 90);
+		const outcome = ({ after, ...rest }: typeof state) => {
+			const [meta] = JSON.parse(after.tables.session_meta);
+			return {
+				request: rest.request,
+				numbers: rest.numbers,
+				offered: rest.offered,
+				protected: rest.protected,
+				tags: after.tables.tags,
+				// Up to this number, old tool results are due for dropping.
+				reclaimedThrough: meta.tool_reclaim_watermark,
+			};
+		};
+		expect(outcome(state)).toEqual(outcome(plain.state));
+		// The side turn did the rebuild: main_1 is gone from its request.
+		expect(JSON.stringify(sent)).toContain("main_1500");
+		expect(JSON.stringify(requests[0])).not.toContain("main_1500");
+		expect(state.between.tables.pending_ops).toBe("[]");
+	});
 });
