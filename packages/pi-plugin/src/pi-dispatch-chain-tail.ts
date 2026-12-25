@@ -288,8 +288,9 @@ function withReminder(
  * The rows with their texts as the check reads them: when `glyphs` is set, with
  * the icons rewritten as the host does before its provider encodes them and
  * `notice` behind the first text that changes (pi-dispatch-glyph.ts), and
- * without the spaces the host adds (pi-dispatch-zero-width.ts). A text built from rich text is no plain string here,
- * so the rows are changed here instead of the messages they came from.
+ * without the spaces the host adds (pi-dispatch-zero-width.ts). A text built
+ * from rich text is no plain string here, so the rows are changed here instead
+ * of the messages they came from.
  */
 function comparedRows(
 	rows: Record<string, unknown>[],
