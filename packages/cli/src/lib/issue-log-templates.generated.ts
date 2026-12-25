@@ -2810,6 +2810,7 @@ const TEMPLATE_DATA = [
 "ck-mc: session: counting memory retrievals failed",
 "ck-mc: session: loading its memory context failed",
 "ck-mc: turn two: gave up a stage (recovery_error)",
+"ck-mc: user command failed to look up its project",
 "compaction mode switch: stripping signed thinking",
 "compartment agent: tail prime failed (non-fatal):",
 "compartment phase: tail prime failed (non-fatal):",
