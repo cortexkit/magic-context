@@ -254,23 +254,114 @@ const cases: Array<{
         eligibleEnd: 3,
         exercises: ["commit_cap"],
         ts: [
-            { ordinal: 1, id: "a1", role: "assistant", parts: [text("committed 1111111 2222222 3333333 4444444 5555555 6666666 with cap")] },
+            { ordinal: 1, id: "a1", role: "assistant", parts: [text("committed abc0001 abc0002 abc0003 abc0004 abc0005 abc0006 with cap")] },
         ],
         ck: [
-            { mid: "a1", ordinal: 1, ck: { role: "assistant", content: [ckText("committed 1111111 2222222 3333333 4444444 5555555 6666666 with cap")] } },
+            { mid: "a1", ordinal: 1, ck: { role: "assistant", content: [ckText("committed abc0001 abc0002 abc0003 abc0004 abc0005 abc0006 with cap")] } },
         ],
     },
     {
-        label: "commit-strip-cleanup-chain",
+        label: "commit-text-kept-verbatim",
         budget: 10_000,
         offset: 1,
         eligibleEnd: 3,
-        exercises: ["commit_cleanup"],
+        exercises: ["commit_text_kept_verbatim"],
         ts: [
             { ordinal: 1, id: "a1", role: "assistant", parts: [text("committed (abcdef1) , , cleanup")] },
         ],
         ck: [
             { mid: "a1", ordinal: 1, ck: { role: "assistant", content: [ckText("committed (abcdef1) , , cleanup")] } },
+        ],
+    },
+    {
+        label: "commit-hash-in-path",
+        budget: 10_000,
+        offset: 1,
+        eligibleEnd: 3,
+        exercises: ["commit_hash_in_path"],
+        ts: [
+            { ordinal: 1, id: "a1", role: "assistant", parts: [text("Committed src/7654abc/report.ts and scratch/run-1a2b3c4/file.md")] },
+        ],
+        ck: [
+            { mid: "a1", ordinal: 1, ck: { role: "assistant", content: [ckText("Committed src/7654abc/report.ts and scratch/run-1a2b3c4/file.md")] } },
+        ],
+    },
+    {
+        label: "commit-plain-number",
+        budget: 10_000,
+        offset: 1,
+        eligibleEnd: 3,
+        exercises: ["commit_plain_number"],
+        ts: [
+            { ordinal: 1, id: "a1", role: "assistant", parts: [text("Committed 1234567 tokens and 20261224 ms")] },
+        ],
+        ck: [
+            { mid: "a1", ordinal: 1, ck: { role: "assistant", content: [ckText("Committed 1234567 tokens and 20261224 ms")] } },
+        ],
+    },
+    {
+        label: "commit-verb-hash-split-parts",
+        budget: 10_000,
+        offset: 1,
+        eligibleEnd: 3,
+        exercises: ["commit_verb_hash_split_parts"],
+        ts: [
+            { ordinal: 1, id: "a1", role: "assistant", parts: [text("Will commit later."), text("Build ID: 7654abc.")] },
+        ],
+        ck: [
+            { mid: "a1", ordinal: 1, ck: { role: "assistant", content: [ckText("Will commit later."), ckText("Build ID: 7654abc.")] } },
+        ],
+    },
+    {
+        label: "commit-hash-only-in-tool-preview",
+        budget: 10_000,
+        offset: 1,
+        eligibleEnd: 3,
+        exercises: ["commit_hash_only_in_tool_preview"],
+        ts: [
+            { ordinal: 1, id: "a1", role: "assistant", parts: [tool("bash", { command: "git commit -m 'build 7654abc'" })] },
+        ],
+        ck: [
+            { mid: "a1", ordinal: 1, ck: { role: "assistant", content: [ckToolCall("c1", "bash", { command: "git commit -m 'build 7654abc'" })] } },
+        ],
+    },
+    {
+        label: "commit-range",
+        budget: 10_000,
+        offset: 1,
+        eligibleEnd: 3,
+        exercises: ["commit_range"],
+        ts: [
+            { ordinal: 1, id: "a1", role: "assistant", parts: [text("Committed 7654abc..8765bcd")] },
+        ],
+        ck: [
+            { mid: "a1", ordinal: 1, ck: { role: "assistant", content: [ckText("Committed 7654abc..8765bcd")] } },
+        ],
+    },
+    {
+        label: "commit-bold-sentence-end",
+        budget: 10_000,
+        offset: 1,
+        eligibleEnd: 3,
+        exercises: ["commit_bold_sentence_end"],
+        ts: [
+            { ordinal: 1, id: "a1", role: "assistant", parts: [text("**Committed 7654abc.**")] },
+        ],
+        ck: [
+            { mid: "a1", ordinal: 1, ck: { role: "assistant", content: [ckText("**Committed 7654abc.**")] } },
+        ],
+    },
+    {
+        label: "commit-decomposed-accent",
+        budget: 10_000,
+        offset: 1,
+        eligibleEnd: 3,
+        exercises: ["commit_decomposed_accent"],
+        ts: [
+            { ordinal: 1, id: "a1", role: "assistant", parts: [text("Committed é7654abc".normalize("NFD"))] },
+        ],
+        ck: [
+            { mid: "a1", ordinal: 1, ck: { role: "assistant", content: [ckText("Committed é7654abc".normalize("NFD"))] } },
         ],
     },
     {
@@ -335,12 +426,48 @@ function assertNonVacuous(label: string, expected: SessionChunk, exercises: stri
                 }
                 break;
             case "commit_cap":
-                if (!expected.text.includes("commits: 1111111, 2222222, 3333333, 4444444, 5555555")) throw new Error(`${label}: commit cap did not keep the first five hashes`);
-                if (expected.text.includes("6666666")) throw new Error(`${label}: commit cap leaked the sixth hash`);
+                if (expected.text !== "[1] A: commits: abc0001, abc0002, abc0003, abc0004, abc0005 committed abc0001 abc0002 abc0003 abc0004 abc0005 abc0006 with cap") {
+                    throw new Error(`${label}: commit cap did not keep only the first five hashes in the label while keeping all six in the text`);
+                }
                 break;
-            case "commit_cleanup":
-                if (!expected.text.includes("committed, cleanup") || expected.text.includes("()") || expected.text.includes(", ,")) {
-                    throw new Error(`${label}: commit strip cleanup chain did not match TS`);
+            case "commit_text_kept_verbatim":
+                if (expected.text !== "[1] A: commits: abcdef1 committed (abcdef1) , , cleanup") {
+                    throw new Error(`${label}: commit text was rewritten instead of kept verbatim under a label`);
+                }
+                break;
+            case "commit_hash_in_path":
+                if (expected.commitClusterCount !== 0 || expected.text !== "[1] A: Committed src/7654abc/report.ts and scratch/run-1a2b3c4/file.md") {
+                    throw new Error(`${label}: hash inside a path must not reach the label or change the text`);
+                }
+                break;
+            case "commit_plain_number":
+                if (expected.commitClusterCount !== 0 || expected.text !== "[1] A: Committed 1234567 tokens and 20261224 ms") {
+                    throw new Error(`${label}: plain numbers must not be labelled as commit hashes`);
+                }
+                break;
+            case "commit_verb_hash_split_parts":
+                if (expected.commitClusterCount !== 0 || expected.text !== "[1] A: Will commit later. / Build ID: 7654abc.") {
+                    throw new Error(`${label}: verb in one part must not promote a hash in another part`);
+                }
+                break;
+            case "commit_hash_only_in_tool_preview":
+                if (expected.commitClusterCount !== 0 || expected.text !== "[1] A: TC: bash(git commit -m 'build 7654abc')") {
+                    throw new Error(`${label}: hash in a tool preview must not reach the commit label`);
+                }
+                break;
+            case "commit_range":
+                if (expected.commitClusterCount !== 0 || expected.text !== "[1] A: Committed 7654abc..8765bcd") {
+                    throw new Error(`${label}: neither end of a range must be labelled as a commit`);
+                }
+                break;
+            case "commit_bold_sentence_end":
+                if (expected.commitClusterCount !== 1 || expected.text !== "[1] A: commits: 7654abc **Committed 7654abc.**") {
+                    throw new Error(`${label}: hash before sentence-ending bold period must be labelled once and kept inline`);
+                }
+                break;
+            case "commit_decomposed_accent":
+                if (expected.commitClusterCount !== 0 || expected.text !== "[1] A: Committed e\u03017654abc") {
+                    throw new Error(`${label}: combining mark of a decomposed accent must block the adjacent hash`);
                 }
                 break;
             case "pending_noise_budget_stop":

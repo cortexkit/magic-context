@@ -719,9 +719,9 @@
         "startMessageId": "u1",
         "endMessageId": "a4",
         "messageCount": 4,
-        "tokenEstimate": 38,
+        "tokenEstimate": 44,
         "hasMore": false,
-        "text": "[1] U: go\n[2] A: commits: abcdef1 committed with fix\n[3] U: again\n[4] A: commits: abcdef2 commit with more",
+        "text": "[1] U: go\n[2] A: commits: abcdef1 committed abcdef1 with fix\n[3] U: again\n[4] A: commits: abcdef2 commit abcdef2 with more",
         "lines": [
           {
             "ordinal": 1,
@@ -744,7 +744,7 @@
         "toolOnlyRanges": [],
         "completedToolArcs": [],
         "toolResultBoundaries": [],
-        "inputSource": "Messages 1-4:\n\n[1] U: go\n[2] A: commits: abcdef1 committed with fix\n[3] U: again\n[4] A: commits: abcdef2 commit with more"
+        "inputSource": "Messages 1-4:\n\n[1] U: go\n[2] A: commits: abcdef1 committed abcdef1 with fix\n[3] U: again\n[4] A: commits: abcdef2 commit abcdef2 with more"
       }
     },
     {
@@ -1333,7 +1333,7 @@
           "parts": [
             {
               "type": "text",
-              "text": "committed 1111111 2222222 3333333 4444444 5555555 6666666 with cap"
+              "text": "committed abc0001 abc0002 abc0003 abc0004 abc0005 abc0006 with cap"
             }
           ]
         }
@@ -1348,7 +1348,7 @@
               {
                 "kind": {
                   "type": "text",
-                  "text": "committed 1111111 2222222 3333333 4444444 5555555 6666666 with cap"
+                  "text": "committed abc0001 abc0002 abc0003 abc0004 abc0005 abc0006 with cap"
                 }
               }
             ]
@@ -1361,9 +1361,9 @@
         "startMessageId": "a1",
         "endMessageId": "a1",
         "messageCount": 1,
-        "tokenEstimate": 28,
+        "tokenEstimate": 36,
         "hasMore": false,
-        "text": "[1] A: commits: 1111111, 2222222, 3333333, 4444444, 5555555 committed with cap",
+        "text": "[1] A: commits: abc0001, abc0002, abc0003, abc0004, abc0005 committed abc0001 abc0002 abc0003 abc0004 abc0005 abc0006 with cap",
         "lines": [
           {
             "ordinal": 1,
@@ -1374,16 +1374,16 @@
         "toolOnlyRanges": [],
         "completedToolArcs": [],
         "toolResultBoundaries": [],
-        "inputSource": "Messages 1-1:\n\n[1] A: commits: 1111111, 2222222, 3333333, 4444444, 5555555 committed with cap"
+        "inputSource": "Messages 1-1:\n\n[1] A: commits: abc0001, abc0002, abc0003, abc0004, abc0005 committed abc0001 abc0002 abc0003 abc0004 abc0005 abc0006 with cap"
       }
     },
     {
-      "label": "commit-strip-cleanup-chain",
+      "label": "commit-text-kept-verbatim",
       "budget": 10000,
       "offset": 1,
       "eligibleEnd": 3,
       "exercises": [
-        "commit_cleanup"
+        "commit_text_kept_verbatim"
       ],
       "ts": [
         {
@@ -1421,9 +1421,9 @@
         "startMessageId": "a1",
         "endMessageId": "a1",
         "messageCount": 1,
-        "tokenEstimate": 13,
+        "tokenEstimate": 18,
         "hasMore": false,
-        "text": "[1] A: commits: abcdef1 committed, cleanup",
+        "text": "[1] A: commits: abcdef1 committed (abcdef1) , , cleanup",
         "lines": [
           {
             "ordinal": 1,
@@ -1434,7 +1434,451 @@
         "toolOnlyRanges": [],
         "completedToolArcs": [],
         "toolResultBoundaries": [],
-        "inputSource": "Messages 1-1:\n\n[1] A: commits: abcdef1 committed, cleanup"
+        "inputSource": "Messages 1-1:\n\n[1] A: commits: abcdef1 committed (abcdef1) , , cleanup"
+      }
+    },
+    {
+      "label": "commit-hash-in-path",
+      "budget": 10000,
+      "offset": 1,
+      "eligibleEnd": 3,
+      "exercises": [
+        "commit_hash_in_path"
+      ],
+      "ts": [
+        {
+          "ordinal": 1,
+          "id": "a1",
+          "role": "assistant",
+          "parts": [
+            {
+              "type": "text",
+              "text": "Committed src/7654abc/report.ts and scratch/run-1a2b3c4/file.md"
+            }
+          ]
+        }
+      ],
+      "ck": [
+        {
+          "mid": "a1",
+          "ordinal": 1,
+          "ck": {
+            "role": "assistant",
+            "content": [
+              {
+                "kind": {
+                  "type": "text",
+                  "text": "Committed src/7654abc/report.ts and scratch/run-1a2b3c4/file.md"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "expected": {
+        "startIndex": 1,
+        "endIndex": 1,
+        "startMessageId": "a1",
+        "endMessageId": "a1",
+        "messageCount": 1,
+        "tokenEstimate": 32,
+        "hasMore": false,
+        "text": "[1] A: Committed src/7654abc/report.ts and scratch/run-1a2b3c4/file.md",
+        "lines": [
+          {
+            "ordinal": 1,
+            "messageId": "a1"
+          }
+        ],
+        "commitClusterCount": 0,
+        "toolOnlyRanges": [],
+        "completedToolArcs": [],
+        "toolResultBoundaries": [],
+        "inputSource": "Messages 1-1:\n\n[1] A: Committed src/7654abc/report.ts and scratch/run-1a2b3c4/file.md"
+      }
+    },
+    {
+      "label": "commit-plain-number",
+      "budget": 10000,
+      "offset": 1,
+      "eligibleEnd": 3,
+      "exercises": [
+        "commit_plain_number"
+      ],
+      "ts": [
+        {
+          "ordinal": 1,
+          "id": "a1",
+          "role": "assistant",
+          "parts": [
+            {
+              "type": "text",
+              "text": "Committed 1234567 tokens and 20261224 ms"
+            }
+          ]
+        }
+      ],
+      "ck": [
+        {
+          "mid": "a1",
+          "ordinal": 1,
+          "ck": {
+            "role": "assistant",
+            "content": [
+              {
+                "kind": {
+                  "type": "text",
+                  "text": "Committed 1234567 tokens and 20261224 ms"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "expected": {
+        "startIndex": 1,
+        "endIndex": 1,
+        "startMessageId": "a1",
+        "endMessageId": "a1",
+        "messageCount": 1,
+        "tokenEstimate": 16,
+        "hasMore": false,
+        "text": "[1] A: Committed 1234567 tokens and 20261224 ms",
+        "lines": [
+          {
+            "ordinal": 1,
+            "messageId": "a1"
+          }
+        ],
+        "commitClusterCount": 0,
+        "toolOnlyRanges": [],
+        "completedToolArcs": [],
+        "toolResultBoundaries": [],
+        "inputSource": "Messages 1-1:\n\n[1] A: Committed 1234567 tokens and 20261224 ms"
+      }
+    },
+    {
+      "label": "commit-verb-hash-split-parts",
+      "budget": 10000,
+      "offset": 1,
+      "eligibleEnd": 3,
+      "exercises": [
+        "commit_verb_hash_split_parts"
+      ],
+      "ts": [
+        {
+          "ordinal": 1,
+          "id": "a1",
+          "role": "assistant",
+          "parts": [
+            {
+              "type": "text",
+              "text": "Will commit later."
+            },
+            {
+              "type": "text",
+              "text": "Build ID: 7654abc."
+            }
+          ]
+        }
+      ],
+      "ck": [
+        {
+          "mid": "a1",
+          "ordinal": 1,
+          "ck": {
+            "role": "assistant",
+            "content": [
+              {
+                "kind": {
+                  "type": "text",
+                  "text": "Will commit later."
+                }
+              },
+              {
+                "kind": {
+                  "type": "text",
+                  "text": "Build ID: 7654abc."
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "expected": {
+        "startIndex": 1,
+        "endIndex": 1,
+        "startMessageId": "a1",
+        "endMessageId": "a1",
+        "messageCount": 1,
+        "tokenEstimate": 17,
+        "hasMore": false,
+        "text": "[1] A: Will commit later. / Build ID: 7654abc.",
+        "lines": [
+          {
+            "ordinal": 1,
+            "messageId": "a1"
+          }
+        ],
+        "commitClusterCount": 0,
+        "toolOnlyRanges": [],
+        "completedToolArcs": [],
+        "toolResultBoundaries": [],
+        "inputSource": "Messages 1-1:\n\n[1] A: Will commit later. / Build ID: 7654abc."
+      }
+    },
+    {
+      "label": "commit-hash-only-in-tool-preview",
+      "budget": 10000,
+      "offset": 1,
+      "eligibleEnd": 3,
+      "exercises": [
+        "commit_hash_only_in_tool_preview"
+      ],
+      "ts": [
+        {
+          "ordinal": 1,
+          "id": "a1",
+          "role": "assistant",
+          "parts": [
+            {
+              "type": "tool",
+              "tool": "bash",
+              "state": {
+                "input": {
+                  "command": "git commit -m 'build 7654abc'"
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "ck": [
+        {
+          "mid": "a1",
+          "ordinal": 1,
+          "ck": {
+            "role": "assistant",
+            "content": [
+              {
+                "kind": {
+                  "type": "tool_call",
+                  "id": "c1",
+                  "name": "bash",
+                  "input": {
+                    "command": "git commit -m 'build 7654abc'"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "expected": {
+        "startIndex": 1,
+        "endIndex": 1,
+        "startMessageId": "a1",
+        "endMessageId": "a1",
+        "messageCount": 1,
+        "tokenEstimate": 19,
+        "hasMore": false,
+        "text": "[1] A: TC: bash(git commit -m 'build 7654abc')",
+        "lines": [
+          {
+            "ordinal": 1,
+            "messageId": "a1"
+          }
+        ],
+        "commitClusterCount": 0,
+        "toolOnlyRanges": [
+          {
+            "start": 1,
+            "end": 1
+          }
+        ],
+        "completedToolArcs": [],
+        "toolResultBoundaries": [],
+        "inputSource": "Messages 1-1:\n\n[1] A: TC: bash(git commit -m 'build 7654abc')"
+      }
+    },
+    {
+      "label": "commit-range",
+      "budget": 10000,
+      "offset": 1,
+      "eligibleEnd": 3,
+      "exercises": [
+        "commit_range"
+      ],
+      "ts": [
+        {
+          "ordinal": 1,
+          "id": "a1",
+          "role": "assistant",
+          "parts": [
+            {
+              "type": "text",
+              "text": "Committed 7654abc..8765bcd"
+            }
+          ]
+        }
+      ],
+      "ck": [
+        {
+          "mid": "a1",
+          "ordinal": 1,
+          "ck": {
+            "role": "assistant",
+            "content": [
+              {
+                "kind": {
+                  "type": "text",
+                  "text": "Committed 7654abc..8765bcd"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "expected": {
+        "startIndex": 1,
+        "endIndex": 1,
+        "startMessageId": "a1",
+        "endMessageId": "a1",
+        "messageCount": 1,
+        "tokenEstimate": 15,
+        "hasMore": false,
+        "text": "[1] A: Committed 7654abc..8765bcd",
+        "lines": [
+          {
+            "ordinal": 1,
+            "messageId": "a1"
+          }
+        ],
+        "commitClusterCount": 0,
+        "toolOnlyRanges": [],
+        "completedToolArcs": [],
+        "toolResultBoundaries": [],
+        "inputSource": "Messages 1-1:\n\n[1] A: Committed 7654abc..8765bcd"
+      }
+    },
+    {
+      "label": "commit-bold-sentence-end",
+      "budget": 10000,
+      "offset": 1,
+      "eligibleEnd": 3,
+      "exercises": [
+        "commit_bold_sentence_end"
+      ],
+      "ts": [
+        {
+          "ordinal": 1,
+          "id": "a1",
+          "role": "assistant",
+          "parts": [
+            {
+              "type": "text",
+              "text": "**Committed 7654abc.**"
+            }
+          ]
+        }
+      ],
+      "ck": [
+        {
+          "mid": "a1",
+          "ordinal": 1,
+          "ck": {
+            "role": "assistant",
+            "content": [
+              {
+                "kind": {
+                  "type": "text",
+                  "text": "**Committed 7654abc.**"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "expected": {
+        "startIndex": 1,
+        "endIndex": 1,
+        "startMessageId": "a1",
+        "endMessageId": "a1",
+        "messageCount": 1,
+        "tokenEstimate": 17,
+        "hasMore": false,
+        "text": "[1] A: commits: 7654abc **Committed 7654abc.**",
+        "lines": [
+          {
+            "ordinal": 1,
+            "messageId": "a1"
+          }
+        ],
+        "commitClusterCount": 1,
+        "toolOnlyRanges": [],
+        "completedToolArcs": [],
+        "toolResultBoundaries": [],
+        "inputSource": "Messages 1-1:\n\n[1] A: commits: 7654abc **Committed 7654abc.**"
+      }
+    },
+    {
+      "label": "commit-decomposed-accent",
+      "budget": 10000,
+      "offset": 1,
+      "eligibleEnd": 3,
+      "exercises": [
+        "commit_decomposed_accent"
+      ],
+      "ts": [
+        {
+          "ordinal": 1,
+          "id": "a1",
+          "role": "assistant",
+          "parts": [
+            {
+              "type": "text",
+              "text": "Committed é7654abc"
+            }
+          ]
+        }
+      ],
+      "ck": [
+        {
+          "mid": "a1",
+          "ordinal": 1,
+          "ck": {
+            "role": "assistant",
+            "content": [
+              {
+                "kind": {
+                  "type": "text",
+                  "text": "Committed é7654abc"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "expected": {
+        "startIndex": 1,
+        "endIndex": 1,
+        "startMessageId": "a1",
+        "endMessageId": "a1",
+        "messageCount": 1,
+        "tokenEstimate": 13,
+        "hasMore": false,
+        "text": "[1] A: Committed é7654abc",
+        "lines": [
+          {
+            "ordinal": 1,
+            "messageId": "a1"
+          }
+        ],
+        "commitClusterCount": 0,
+        "toolOnlyRanges": [],
+        "completedToolArcs": [],
+        "toolResultBoundaries": [],
+        "inputSource": "Messages 1-1:\n\n[1] A: Committed é7654abc"
       }
     },
     {

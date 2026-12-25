@@ -125,12 +125,6 @@ pub struct HistorianResultBoundary {
     pub body_tokens: usize,
 }
 
-#[derive(Debug, Clone)]
-struct CompactedText {
-    text: String,
-    commit_hashes: Vec<String>,
-}
-
 #[derive(Debug)]
 struct Builder {
     budget: usize,
@@ -349,11 +343,19 @@ impl Builder {
         let meaningful_text = !text_parts.is_empty();
         let mut all_parts = self.render_parts(message, meaningful_text);
         all_parts.extend(answer_parts);
-        let compacted = compact_text_for_summary(&all_parts.join(" / "), message.role);
-        if compacted.text.is_empty() {
+        // Hashes stay inline in their sentence; only the block label lists them.
+        // Judge each original text part by itself so a verb in one part cannot
+        // promote a hash in another part or in a tool preview.
+        let text = all_parts.join(" / ");
+        if text.is_empty() {
             self.pending_noise_meta.push(meta);
             return true;
         }
+        let commit_hashes = if message.role == "assistant" {
+            extract_commit_hashes(&raw_text_parts(message))
+        } else {
+            Vec::new()
+        };
 
         let msg_has_narrative = !text_parts.is_empty();
         if let Some(current) = self
@@ -363,16 +365,15 @@ impl Builder {
         {
             current.end_ordinal = message.ordinal;
             self.last_appended_part_tokens =
-                estimate_tokens(&compacted.text) + usize::from(!current.parts.is_empty());
-            current.parts.push(compacted.text);
+                estimate_tokens(&text) + usize::from(!current.parts.is_empty());
+            current.parts.push(text);
             current.part_meta.push(ChunkPartMeta {
                 ordinal: message.ordinal,
                 tool_result_body_tokens: tool_result_body_tokens(message),
             });
             current.meta.append(&mut self.pending_noise_meta);
             current.meta.push(meta);
-            current.commit_hashes =
-                merge_commit_hashes(&current.commit_hashes, &compacted.commit_hashes);
+            current.commit_hashes = merge_commit_hashes(&current.commit_hashes, &commit_hashes);
             if msg_has_narrative {
                 current.is_tool_only = false;
             }
@@ -389,18 +390,18 @@ impl Builder {
             .unwrap_or(message.ordinal);
         let mut meta_list = std::mem::take(&mut self.pending_noise_meta);
         meta_list.push(meta);
-        self.last_appended_part_tokens = estimate_tokens(&compacted.text);
+        self.last_appended_part_tokens = estimate_tokens(&text);
         self.current_block = Some(ChunkBlock {
             role,
             start_ordinal: start,
             end_ordinal: message.ordinal,
-            parts: vec![compacted.text],
+            parts: vec![text],
             part_meta: vec![ChunkPartMeta {
                 ordinal: message.ordinal,
                 tool_result_body_tokens: tool_result_body_tokens(message),
             }],
             meta: meta_list,
-            commit_hashes: compacted.commit_hashes,
+            commit_hashes,
             is_tool_only: !msg_has_narrative,
         });
         true
@@ -1774,6 +1775,24 @@ fn text_parts(message: &FlatMessage<'_>) -> Vec<String> {
         .collect()
 }
 
+/// Non-blank text blocks trimmed but not joined, like `extractTexts` in
+/// read-session-formatting.ts. Commit labels use these instead of the rendered
+/// parts so tool previews and adjacent parts never supply half a mention.
+fn raw_text_parts(message: &FlatMessage<'_>) -> Vec<String> {
+    message
+        .blocks
+        .iter()
+        .filter_map(|block| match &block.wire_shape().kind {
+            CkKind::Text { .. } => {
+                let text = block.scalar_text()?;
+                let trimmed = text.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 fn media_placeholder(media: &crate::ck_wire::MediaBlock) -> String {
     let kind = match media.kind {
         crate::ck_wire::MediaKind::Image => "image",
@@ -2093,50 +2112,111 @@ fn format_block(block: &ChunkBlock) -> String {
     )
 }
 
-fn extract_commit_hashes(text: &str) -> Vec<String> {
-    let mut hashes = Vec::new();
-    for capture in commit_hash_extract_regex().captures_iter(text) {
-        let Some(hash) = capture.get(1).map(|value| value.as_str().to_lowercase()) else {
-            continue;
-        };
-        if hashes.contains(&hash) {
-            continue;
-        }
-        hashes.push(hash);
-        if hashes.len() >= MAX_COMMITS_PER_BLOCK {
-            break;
+/// Twin of `extractCommitHashes` in read-session-formatting.ts. Returns up to
+/// `MAX_COMMITS_PER_BLOCK` distinct lower-case hashes in first-seen order.
+pub(crate) fn extract_commit_hashes(text_parts: &[String]) -> Vec<String> {
+    let mut hashes: Vec<String> = Vec::new();
+    for text in text_parts {
+        for hash in commit_hash_mentions(text) {
+            if hashes.contains(&hash) {
+                continue;
+            }
+            hashes.push(hash);
+            if hashes.len() >= MAX_COMMITS_PER_BLOCK {
+                return hashes;
+            }
         }
     }
     hashes
 }
 
-fn compact_text_for_summary(text: &str, role: &str) -> CompactedText {
-    let commit_hashes = if role == "assistant" {
-        extract_commit_hashes(text)
-    } else {
-        Vec::new()
-    };
-    if commit_hashes.is_empty() || !commit_verb_regex().is_match(text) {
-        return CompactedText {
-            text: text.to_string(),
-            commit_hashes,
-        };
+/// Twin of `commitHashMentions` in shared/commit-detection.ts: a text part needs
+/// a commit verb of its own, and a hash must stand alone rather than sit inside a
+/// word, path, range or file extension.
+fn commit_hash_mentions(text: &str) -> Vec<String> {
+    if !commit_verb_regex().is_match(text) {
+        return Vec::new();
     }
-    let without_hashes = commit_hash_extract_regex().replace_all(text, "");
-    let without_hashes = empty_parens_regex().replace_all(&without_hashes, "");
-    let without_hashes = space_before_comma_regex().replace_all(&without_hashes, ",");
-    let without_hashes = repeated_comma_regex().replace_all(&without_hashes, ", ");
-    let without_hashes = repeated_space_regex().replace_all(&without_hashes, " ");
-    let without_hashes = space_before_punct_regex().replace_all(&without_hashes, "$1");
-    let trimmed = without_hashes.trim();
-    CompactedText {
-        text: if trimmed.is_empty() {
-            text.to_string()
-        } else {
-            trimmed.to_string()
-        },
-        commit_hashes,
+    let mut mentions = Vec::new();
+    // `regex` has no lookbehind or lookahead, so match candidate hex runs and
+    // check the neighbouring characters by hand. No two accepted hashes can
+    // overlap (each starts after a non-word boundary), so non-overlapping
+    // `find_iter` steps skip nothing the TypeScript `matchAll` could accept.
+    for candidate in short_hash_regex().find_iter(text) {
+        let start = candidate.start();
+        let end = candidate.end();
+        if let Some(before) = text[..start].chars().next_back() {
+            if is_hash_neighbour_letter_or_number(before)
+                || matches!(before, '_' | '.' | '/' | '\\' | '@' | '#' | '-')
+            {
+                continue;
+            }
+        }
+        if let Some(after) = text[end..].chars().next() {
+            if is_hash_neighbour_letter_or_number(after)
+                || matches!(after, '_' | '/' | '\\' | '@' | '#' | '-')
+            {
+                continue;
+            }
+        }
+        let hash = candidate.as_str();
+        // Decimal-only runs are counts or dates, not hashes.
+        if !hash
+            .bytes()
+            .any(|byte| matches!(byte, b'a'..=b'f' | b'A'..=b'F'))
+        {
+            continue;
+        }
+        // A period after a hash is allowed only at the end of a sentence, never
+        // before an extension, a path separator or another range dot.
+        if text.as_bytes().get(end) == Some(&b'.') && !sentence_end_regex().is_match(&text[end..]) {
+            continue;
+        }
+        mentions.push(hash.to_ascii_lowercase());
     }
+    mentions
+}
+
+fn is_hash_neighbour_letter_or_number(ch: char) -> bool {
+    let mut buf = [0u8; 4];
+    hash_neighbour_class_regex().is_match(ch.encode_utf8(&mut buf))
+}
+
+fn short_hash_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    // `[0-9a-f]{7,12}` with `/giu` in TypeScript: even with `/i` and `/u`, only
+    // ASCII hex characters fold into this set. Boundaries are checked by hand.
+    RE.get_or_init(|| Regex::new(r"[0-9a-fA-F]{7,12}").unwrap())
+}
+
+fn hash_neighbour_class_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    // Unicode general categories L (letter), M (mark, including decomposed
+    // accents) and N (number), matching `\p{L}\p{M}\p{N}` in the TypeScript rule.
+    RE.get_or_init(|| Regex::new(r"[\p{L}\p{M}\p{N}]").unwrap())
+}
+
+fn sentence_end_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    // Mirrors SENTENCE_END in shared/commit-detection.ts: `.` then closing
+    // punctuation (`Pe`), final quotes (`Pf`) or ASCII `'"` and backtick, optional
+    // `**`, then whitespace or end. JavaScript's `\s` includes U+FEFF and excludes
+    // U+0085, unlike Rust's `\s`, so spell that set out.
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"^\.[\p{Pe}\p{Pf}"'`]*(?:\*\*)?(?:[\t\n\x0b\x0c\r \x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}\x{feff}]|$)"#,
+        )
+        .unwrap()
+    })
+}
+
+fn commit_verb_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    // ASCII boundaries and case folding, as in COMMIT_VERB_PATTERN in
+    // shared/commit-detection.ts, which uses `/i` without `/u`: `ücommitted`
+    // still has a word boundary before `c`, but `rebaſed` and `cherry-picK` do not
+    // fold to `rebased` and `cherry-pick`.
+    RE.get_or_init(|| Regex::new(r"(?i-u)\b(?:commit(?:ted|ting|s)?|cherry-?pick(?:ed|ing|s)?|merge[ds]?|merging|rebas(?:e|ed|es|ing))\b").unwrap())
 }
 
 fn merge_commit_hashes(existing: &[String], next: &[String]) -> Vec<String> {
@@ -2170,45 +2250,6 @@ fn merge_tool_only_ranges(ranges: &[MessageRange]) -> Vec<MessageRange> {
 fn system_reminder_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(?is)<system-reminder>[\s\S]*?</system-reminder>").unwrap())
-}
-
-fn commit_hash_extract_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    // ASCII word boundaries and ASCII case folding, as in the TypeScript twin
-    // (shared/commit-detection.ts): JavaScript's `\b` and `/i` without the `u` flag.
-    // With Unicode boundaries a hash right after a letter such as `é` was not found.
-    RE.get_or_init(|| Regex::new(r"(?i-u)`?\b([0-9a-f]{7,12})\b`?").unwrap())
-}
-
-fn commit_verb_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    // ASCII boundaries and case folding, as in the TypeScript twin.
-    RE.get_or_init(|| Regex::new(r"(?i-u)\b(?:commit(?:ted|ting|s)?|cherry-?pick(?:ed|ing|s)?|merge[ds]?|merging|rebas(?:e|ed|es|ing))\b").unwrap())
-}
-
-fn empty_parens_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\(\s*\)").unwrap())
-}
-
-fn space_before_comma_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\s+,").unwrap())
-}
-
-fn repeated_comma_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r",\s*,+").unwrap())
-}
-
-fn repeated_space_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\s{2,}").unwrap())
-}
-
-fn space_before_punct_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\s+([,.;:])").unwrap())
 }
 
 #[cfg(test)]
@@ -2264,16 +2305,17 @@ mod tests {
         assert_eq!(chunk.text, format!("[1] A: TC: Room post rm_review: {body} / TC: PM reply to pm_42: {body} / Tail text."));
     }
 
-    /// The historian chunk follows the TypeScript formatter: ASCII word boundaries for
-    /// commit hashes and verbs, and key arguments truncated in UTF-16 units.
+    /// The historian chunk follows the TypeScript commit rule (Unicode neighbour
+    /// checks for hashes, ASCII `/i` and `\b` for commit verbs, hashes kept in the
+    /// sentence) and truncates key arguments in UTF-16 units.
     #[test]
     fn chunk_commit_patterns_and_key_arguments_follow_the_typescript_formatter() {
+        assert!(extract_commit_hashes(&["committed é1a2b3c4d".to_string()]).is_empty());
         assert_eq!(
-            extract_commit_hashes("committed é1a2b3c4d"),
+            extract_commit_hashes(&["ücommitted 1a2b3c4d".to_string()]),
             vec!["1a2b3c4d".to_string()]
         );
-        assert!(commit_verb_regex().is_match("ücommitted 1a2b3c4d"));
-        assert!(extract_commit_hashes("x1a2b3c4d").is_empty());
+        assert!(extract_commit_hashes(&["committed x1a2b3c4d".to_string()]).is_empty());
         assert_eq!(
             truncate_arg(&"😀".repeat(40)),
             format!("{}…", "😀".repeat(30))
@@ -2747,17 +2789,86 @@ A: Done; no hashes.</p1><p2>Keep 128.68 s.</p2><p3>Done.</p3><p4/></compartment>
         );
     }
 
-    /// Commit detection uses ASCII word boundaries and ASCII case folding, as JavaScript's
-    /// non-Unicode `\b` and `/i` do in the TypeScript twin.
+    /// Twin of `commitHashMentions` in shared/commit-detection.ts: hashes reject
+    /// Unicode letters, combining marks and numbers next to them, while commit
+    /// verbs keep JavaScript's ASCII-only `\b` and `/i` without `/u`.
     #[test]
-    fn commit_detection_uses_ascii_boundaries_like_typescript() {
+    fn commit_detection_uses_unicode_hash_neighbours_and_ascii_verb_folding() {
+        let hashes = |text: &str| extract_commit_hashes(&[text.to_string()]);
+        assert!(hashes("committed \u{e9}1a2b3c4d").is_empty());
+        assert!(hashes("committed 1a2b3c4d\u{e9}").is_empty());
+        // Decomposed `é` puts a combining mark (`\p{M}`) directly before or after the run.
+        assert!(hashes("Committed e\u{301}7654abc").is_empty());
+        assert!(hashes("Committed 7654abc\u{301}/report").is_empty());
+        assert_eq!(hashes("ücommitted 1a2b3c4d"), vec!["1a2b3c4d".to_string()]);
+        assert_eq!(hashes("Rebased 1a2b3c4d"), vec!["1a2b3c4d".to_string()]);
+        // `ſ` and `K` do not fold to `s` and `k` under `/i` without `/u`, so the verbs fail.
+        assert!(hashes("reba\u{17f}ed 1a2b3c4d").is_empty());
+        assert!(hashes("cherry-pic\u{212a} 1a2b3c4d").is_empty());
+        assert!(hashes("recommitted 1a2b3c4d").is_empty());
+
+        assert!(hashes("Committed src/7654abc/report.ts").is_empty());
+        assert!(hashes("Committed 1234567 tokens and 20261224").is_empty());
+        assert!(hashes("Committed 7654abc..8765bcd").is_empty());
+        assert!(hashes("Committed 7654abc...8765bcd").is_empty());
         assert_eq!(
-            extract_commit_hashes("committed \u{e9}1a2b3c4d"),
-            vec!["1a2b3c4d".to_string()]
+            hashes("**Committed 7654abc.**"),
+            vec!["7654abc".to_string()]
         );
-        assert!(!commit_verb_regex().is_match("reba\u{17f}ed 1a2b3c4d"));
-        assert!(!commit_verb_regex().is_match("cherry-pic\u{212a} 1a2b3c4d"));
-        assert!(commit_verb_regex().is_match("Rebased 1a2b3c4d"));
+        assert_eq!(
+            hashes("(Committed 7654abc.) Next."),
+            vec!["7654abc".to_string()]
+        );
+
+        assert!(extract_commit_hashes(&[
+            "Will commit later.".to_string(),
+            "Build ID: 7654abc.".to_string()
+        ])
+        .is_empty());
+        assert_eq!(
+            extract_commit_hashes(&[
+                "Committed 7654abc.".to_string(),
+                "Build ID: fedcba7.".to_string()
+            ]),
+            vec!["7654abc".to_string()]
+        );
+        assert_eq!(
+            hashes("Committed 7654abc in parser and 7654abc in tests."),
+            vec!["7654abc".to_string()]
+        );
+    }
+
+    #[test]
+    fn commit_labels_ignore_tool_previews_and_verbs_from_other_parts() {
+        let split_parts = vec![
+            msg(
+                "a1",
+                1,
+                "assistant",
+                vec![text("Will commit later."), text("Build ID: 7654abc.")],
+            ),
+            msg("u2", 2, "user", vec![text("go on")]),
+            msg(
+                "a3",
+                3,
+                "assistant",
+                vec![CkKind::ToolCall {
+                    id: "c1".to_string(),
+                    name: "bash".to_string(),
+                    input: json!({"command": "git commit -m 'build 7654abc'"}),
+                    provider_executed: false,
+                }],
+            ),
+        ];
+        let built = project_and_build(&split_parts, 1, 10_000, 4);
+        assert_eq!(built.commit_cluster_count, 0);
+        assert!(!built.text.contains("commits:"), "{}", built.text);
+        assert!(built.text.contains("Build ID: 7654abc."), "{}", built.text);
+        assert!(
+            built.text.contains("git commit -m 'build 7654abc'"),
+            "{}",
+            built.text
+        );
     }
 
     #[test]

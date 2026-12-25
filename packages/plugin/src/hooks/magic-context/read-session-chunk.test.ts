@@ -588,6 +588,12 @@ describe("readSessionChunk", () => {
                 `[1-2] A: commits: abc0001, abc0002, abc0003, abc0004, abc0005 ${first} / ${next}`,
             );
         });
+
+        it("lists a hash named twice in the same message once in the label", () => {
+            const body = "Committed 7654abc in parser and 7654abc in tests.";
+            expect(read([text(body)]).text).toBe(`[1] A: commits: 7654abc ${body}`);
+            expect(read([text(body)]).commitClusterCount).toBe(1);
+        });
     });
 
     describe("getProtectedTailStartOrdinal", () => {

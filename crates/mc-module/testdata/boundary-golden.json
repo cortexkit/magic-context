@@ -252,13 +252,13 @@
       "expected": {
         "formatted_blocks": [
           "[1] U: ship it 🚀",
-          "[2-3] A: commits: 4301a084, 7e80a1a7 Committed and merged into main. / Résumé complete; naïve café stays readable."
+          "[2-3] A: commits: 4301a084, 7e80a1a7 Committed `4301a084` and merged `7e80a1a7` into main. / Résumé complete; naïve café stays readable."
         ],
         "block_tokens": [
           10,
-          41
+          56
         ],
-        "tokens": 51,
+        "tokens": 66,
         "has_more": false,
         "message_count": 3,
         "commit_cluster_count": 1
