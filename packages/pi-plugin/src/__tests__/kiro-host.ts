@@ -133,12 +133,31 @@ interface SendOptions {
 	payload?: (payload: KiroPayload) => void;
 }
 
+/** Run `register` where the plugin finds this version of Oh My Pi running. */
+export function asOmp(version: string, register: () => void): void {
+	__setPiHarnessKindForTesting("omp");
+	const entry = join(root, `omp-${version}`);
+	mkdirSync(entry, { recursive: true });
+	writeFileSync(join(entry, "omp.js"), "// The running Oh My Pi entrypoint.");
+	writeFileSync(
+		join(entry, "package.json"),
+		JSON.stringify({ name: "@oh-my-pi/pi-coding-agent", version }),
+	);
+	const argv1 = process.argv[1];
+	process.argv[1] = join(entry, "omp.js");
+	try {
+		register();
+	} finally {
+		process.argv[1] = argv1;
+		rmSync(entry, { recursive: true, force: true });
+	}
+}
+
 /** One session of the plugin's dispatch check inside a published host. */
 export function kiroSession(
 	host: KiroHost,
 	model: Record<string, unknown> = kiroModel,
 ) {
-	__setPiHarnessKindForTesting("omp");
 	const notices: string[] = [];
 	const handlers = new Map<string, unknown[]>();
 	const errors: unknown[] = [];
@@ -151,30 +170,15 @@ export function kiroSession(
 		ui: { notify: (message: string) => notices.push(message) },
 	};
 	let prepared: Message[] = [];
-	const entry = join(root, `omp-${host.version}`);
-	mkdirSync(entry, { recursive: true });
-	writeFileSync(join(entry, "omp.js"), "// The running Oh My Pi entrypoint.");
-	writeFileSync(
-		join(entry, "package.json"),
-		JSON.stringify({
-			name: "@oh-my-pi/pi-coding-agent",
-			version: host.version,
-		}),
-	);
-	const argv1 = process.argv[1];
-	process.argv[1] = join(entry, "omp.js");
-	try {
+	asOmp(host.version, () =>
 		registerPiGuardedContext(
 			{
 				on: (name: string, handler: unknown) => handlers.set(name, [handler]),
 				appendEntry: () => {},
 			} as never,
 			async () => ({ messages: structuredClone(prepared) }) as never,
-		);
-	} finally {
-		process.argv[1] = argv1;
-		rmSync(entry, { recursive: true, force: true });
-	}
+		),
+	);
 	const runner = new ExtensionRunner(
 		[{ path: "magic-context", handlers }],
 		{},

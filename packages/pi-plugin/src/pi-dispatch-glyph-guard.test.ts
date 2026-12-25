@@ -1,0 +1,288 @@
+import { afterAll, describe, expect, test } from "bun:test";
+import { createRequire } from "node:module";
+import {
+	type GlyphRequest,
+	glyphHosts,
+	glyphModel,
+	toolsWith,
+} from "./__tests__/glyph-host";
+import {
+	asOmp,
+	kiroHosts,
+	kiroModel,
+	kiroSession,
+	restoreKiroHostEnvironment,
+} from "./__tests__/kiro-host";
+import {
+	type CustomHostApi,
+	type CustomHostModel,
+	restoreOmpCustomHostEnvironment,
+} from "./__tests__/omp-custom-host";
+import { registerPiGuardedContext } from "./pi-context-refusal";
+import { fakeContext } from "./test-utils.test";
+
+// The request check as Oh My Pi calls it, with requests in which the host
+// rewrote icons: the marker of a managed request, the comparison of the
+// messages, and rows that another extension adds.
+
+afterAll(() => {
+	restoreKiroHostEnvironment();
+	restoreOmpCustomHostEnvironment();
+});
+
+// biome-ignore lint/suspicious/noExplicitAny: foreign wire shape
+type Body = any;
+type Message = Record<string, unknown>;
+
+const ICON = String.fromCodePoint(0xf0297);
+const user = (value: string): Message => ({
+	role: "user",
+	content: [{ type: "text", text: value }],
+});
+const answer = (model: Record<string, unknown>, value: string): Message => ({
+	role: "assistant",
+	api: model.api,
+	provider: model.provider,
+	model: model.id,
+	stopReason: "stop",
+	usage: {},
+	content: [{ type: "text", text: value }],
+});
+const stamp = (messages: Message[]) =>
+	messages.map((message, index) => ({ ...message, timestamp: index + 1 }));
+
+const claude = {
+	...kiroModel,
+	id: "claude-sonnet-5.6",
+	identity: { class: "anthropic" },
+	requiresGlyphTokenization: true,
+};
+/** The three prompts of a live session on Kiro, the second and third with characters the host rewrites. */
+const PROMPTS = [
+	"control hello",
+	`icon ${String.fromCodePoint(0xf0297)} hello`,
+	`literal ${String.fromCodePoint(0x27e6)}Uf0297${String.fromCodePoint(0x27e7)} hello`,
+];
+
+for (const host of kiroHosts)
+	describe(`Kiro on Oh My Pi ${host.version}`, () => {
+		// Goes red without the rewriting in the prediction: the second and third
+		// prompt are refused, and with an icon in the history every later one.
+		test("one session with three prompts is sent", async () => {
+			const session = kiroSession(host, claude);
+			const history: Message[] = [];
+			for (const prompt of [...PROMPTS, PROMPTS[0]]) {
+				history.push(user(prompt));
+				await session.pass(stamp(history));
+				const { payload, sent } = await session.send();
+				expect(session.notices).toEqual([]);
+				expect(sent).toBe(true);
+				expect(JSON.stringify(payload)).not.toContain(ICON);
+				history.push(answer(claude, "Hello."));
+			}
+		});
+
+		// Goes red when the history head of this plugin is left out of the
+		// rewriting, or when the check stops reading the text around it.
+		test("the plugin's own history holds the first icon", async () => {
+			const messages = stamp([
+				user(
+					`<session-history>\n## 1-4 Prompt line\nThe prompt shows ${ICON} and ⟦Ue0a0⟧.\n</session-history>`,
+				),
+				user(
+					`<session-history-since>\n- memory with ${ICON}\n</session-history-since>`,
+				),
+				user("§1§ go on"),
+				answer(claude, `Done ${ICON}.`),
+				user("§2§ thanks"),
+			]);
+			const session = kiroSession(host, claude);
+			await session.pass(messages);
+			expect((await session.send()).sent).toBe(true);
+			// A repeat of the same request is accepted, and one with another text
+			// is not.
+			expect((await session.send()).sent).toBe(true);
+			const { sent } = await session.send({
+				payload: ({ conversationState: { history = [] } }) => {
+					const [{ userInputMessage: first }] = history;
+					first.content = first.content.replace("⟦Uf0297⟧", "⟦Uf0298⟧");
+				},
+			});
+			expect(sent).toBe(false);
+			expect(session.notices).toHaveLength(1);
+		});
+	});
+
+const require = createRequire(import.meta.url);
+const latest = glyphHosts[glyphHosts.length - 1];
+
+/** The check in one session of `latest`, called with finished requests. */
+function guard(model: Record<string, unknown>, entries: Message[] = []) {
+	type Handler = (event: unknown, ctx: unknown) => unknown;
+	const handlers = new Map<string, Handler>();
+	const refusals: string[] = [];
+	let prepared: Message[] = [];
+	const base = fakeContext(crypto.randomUUID());
+	const ctx = {
+		...base,
+		model,
+		abort: () => {},
+		sessionManager: {
+			...base.sessionManager,
+			getEntries: () =>
+				entries.map((message, index) => ({
+					type: "message",
+					id: `entry-${index}`,
+					message,
+				})),
+		},
+	};
+	asOmp(latest.version, () =>
+		registerPiGuardedContext(
+			{
+				on: (name: string, handler: Handler) => handlers.set(name, handler),
+				appendEntry: (_type: string, data: { message: string }) =>
+					refusals.push(data.message),
+			} as never,
+			async () => ({ messages: prepared }) as never,
+		),
+	);
+	return {
+		refusals,
+		async pass(messages: Message[]) {
+			prepared = messages;
+			await handlers.get("context")?.({ messages: entries.slice() }, ctx);
+		},
+		/** The reason the request was refused for, or undefined when it may be sent. */
+		send(payload: Body): string | undefined {
+			const before = refusals.length;
+			const replaced = handlers.get("before_provider_request")?.(
+				{ payload },
+				ctx,
+			);
+			return replaced === undefined
+				? undefined
+				: (refusals[before] ?? "refused");
+		},
+	};
+}
+
+describe("the marker of a managed request", () => {
+	// Goes red when the first text is searched for in the request with its icon.
+	test("is found behind an icon in the first text, which has no tag of ours", async () => {
+		for (const api of ["anthropic-messages", "openai-responses"] as const) {
+			const model = glyphModel(api);
+			const messages = stamp([user(`${ICON} hello`)]);
+			const session = guard(model);
+			await session.pass(messages);
+			expect(
+				session.send(await latest.request(messages, model)),
+			).toBeUndefined();
+		}
+	});
+});
+
+describe("rows another extension adds behind the plugin", () => {
+	const history = (model: CustomHostModel) =>
+		stamp([
+			user("<session-history>\nplain\n</session-history>"),
+			user("§1§ first"),
+			answer(model, `answer ${ICON}`),
+			user("untagged words of ours"),
+			answer(model, "second answer"),
+			user(`§2§ last ${ICON}`),
+		]);
+	const run = async (
+		api: CustomHostApi,
+		insert: (messages: Message[]) => Message[],
+		request?: GlyphRequest,
+		entries?: Message[],
+	) => {
+		const model = glyphModel(api);
+		const messages = history(model);
+		const session = guard(model, entries ?? messages);
+		await session.pass(messages);
+		return session.send(await latest.request(insert(messages), model, request));
+	};
+	const at = (index: number, row: Message) => (messages: Message[]) => [
+		...messages.slice(0, index),
+		{ ...row, timestamp: 99 },
+		...messages.slice(index),
+	];
+
+	for (const api of ["openai-responses", "anthropic-messages"] as const) {
+		// Goes red when the prepared rows are bound by their text with the icon,
+		// or when a notice behind the added row is expected behind one of ours.
+		test(`${api}: such a row is accepted, wherever its icon stands`, async () => {
+			const extra = user(`Hint of another extension ${ICON}`);
+			for (const index of [2, 6])
+				expect([index, await run(api, at(index, extra))]).toEqual([
+					index,
+					undefined,
+				]);
+			expect(
+				await run(api, at(2, extra), { tools: toolsWith(`Writes ${ICON}`) }),
+			).toBeUndefined();
+		});
+
+		// Goes red when session content is recognised only by its text with the
+		// icon: the copy would pass as another extension's row.
+		test(`${api}: a copy of a session message is refused, with or without the notice`, async () => {
+			const old = user(`an old prompt with ${ICON} in it`);
+			for (const index of [2, 6]) {
+				const refusal = await run(api, at(index, old), undefined, [old]);
+				expect(refusal).toContain("reason=session-content");
+			}
+		});
+	}
+});
+
+// Cursor's request names its messages by the hash of their text.
+describe("Cursor", async () => {
+	const root = require
+		.resolve("omp-pi-ai-19814/package.json")
+		.slice(0, -"package.json".length);
+	const { buildGrpcRequest } = await import(`${root}src/providers/cursor.ts`);
+	const { applyGlyphCodec } = await import(`${root}src/utils/glyph-codec.ts`);
+	const model = {
+		...claude,
+		api: "cursor-agent",
+		provider: "cursor",
+		id: "claude-sonnet-4.6",
+		input: ["text"],
+		compat: {},
+	};
+	const send = async (messages: Message[], system: string, own = messages) => {
+		const session = guard(model);
+		await session.pass(own);
+		let refusal: string | undefined = "no request";
+		const { context } = applyGlyphCodec({ messages, systemPrompt: [system] });
+		await buildGrpcRequest(
+			model,
+			context,
+			{
+				onPayload: async (payload: unknown) => {
+					refusal = session.send(payload);
+				},
+			},
+			{ conversationId: "fixture", blobStore: new Map() },
+		).catch(() => undefined);
+		return refusal;
+	};
+	const head = (value: string) =>
+		stamp([
+			user(`<session-history>\n${value}\n</session-history>`),
+			user("active user"),
+		]);
+
+	// Goes red when the head is hashed with its icon, or only without the notice
+	// or only with it.
+	test("the history head holds the first icon, or the system prompt does", async () => {
+		expect(await send(head("plain"), "plain")).toBeUndefined();
+		expect(await send(head(`shows ${ICON}`), "plain")).toBeUndefined();
+		expect(await send(head(`shows ${ICON}`), `Rules ${ICON}`)).toBeUndefined();
+		expect(
+			await send(head(`shows ${ICON}`), "plain", head("shows another")),
+		).toContain("Cursor root hash did not match");
+	});
+});

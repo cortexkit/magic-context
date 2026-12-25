@@ -676,18 +676,19 @@ describe("a continued Responses request", () => {
 		},
 	});
 	const continued = async (
-		before: Message[],
-		after: Message[],
+		earlier: Message[],
+		later: Message[],
 		request?: GlyphRequest,
 	) => {
-		const previous = stamp(before);
-		const current = stamp([...before, answer, ...after]);
+		const previous = stamp(earlier);
+		const current = stamp([...earlier, answer, ...later]);
 		const first = await latest.request(previous, model, request);
 		const second = await latest.request(current, model, request);
 		const delta = latest.delta(first, responseItems, second);
 		if (!delta) throw new Error("the host does not continue this request");
 		const response = piChainResponse(answer);
-		if (!response) throw new Error("no response to continue");
+		const before = piPreparedHistory(previous, model, latest.version);
+		if (!response || !before) throw new Error("no response to continue");
 		const expand = (items: readonly unknown[]) =>
 			piExpandChainedRequest(
 				{ ...second, input: items, previous_response_id: "resp_1" },
@@ -695,7 +696,7 @@ describe("a continued Responses request", () => {
 				{
 					...response,
 					input: first.input,
-					prepared: piPreparedHistory(previous, model, latest.version)!,
+					prepared: before,
 				},
 				piPreparedHistory(current, model, latest.version),
 				{ current: undefined, resend: false },
