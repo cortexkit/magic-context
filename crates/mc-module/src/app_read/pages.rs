@@ -236,7 +236,7 @@ impl Page {
 /// caller may leave out.
 pub(super) fn owner(
     p: &Map<String, Value>,
-    known: impl Fn(&str) -> bool,
+    known: impl Fn(&str) -> Result<bool, Refusal>,
 ) -> Result<(String, String), Refusal> {
     let level = string(p, "level")?;
     let owner = optional(p, "owner")?;
@@ -247,7 +247,7 @@ pub(super) fn owner(
         },
         "project" => {
             let owner = owner.ok_or_else(|| invalid("owner"))?;
-            if !known(owner) {
+            if !known(owner)? {
                 return Err(project_unknown());
             }
             Ok(("project".into(), owner.into()))

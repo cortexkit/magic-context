@@ -1227,6 +1227,44 @@ async fn notes_are_edited_dismissed_and_deleted_within_their_project() {
     assert_eq!(refused.detail.unwrap()["ids"], json!([theirs]));
 }
 
+/// An import brings a project's notes before a chat of the project is set up
+/// here. The person can already change them; the dreamer, which such a
+/// project doesn't have yet, still doesn't know it.
+#[tokio::test]
+async fn an_imported_projects_notes_can_be_changed_before_its_first_chat() {
+    let owner = Owner::new();
+    let conn = owner.conn();
+    let other = json!({"kind": "project", "project_id": OTHER});
+    let unknown = owner
+        .preview("note_dismiss", other.clone(), json!({"ids": "1"}))
+        .await
+        .unwrap_err();
+    assert_eq!(unknown.code, wire::UNKNOWN_SUBJECT);
+
+    let imported = note(&conn, OTHER, "From the old store.");
+    owner
+        .apply(
+            "note_dismiss",
+            other.clone(),
+            json!({"ids": imported.to_string()}),
+            "n1",
+        )
+        .await;
+    assert_eq!(
+        count(
+            &conn,
+            "SELECT COUNT(*) FROM notes WHERE status = 'dismissed' AND id = ?1",
+            imported
+        ),
+        1
+    );
+    let dreamer = owner
+        .preview("dreamer_run_now", other, json!({"task": "keeper"}))
+        .await
+        .unwrap_err();
+    assert_eq!(dreamer.code, wire::UNKNOWN_SUBJECT);
+}
+
 /// Show the module's dreamer the project, as a session's Setup does, with
 /// its schedule rows at a fixed due time so previews don't follow the clock.
 fn dreamer_sees_the_project(owner: &Owner) {

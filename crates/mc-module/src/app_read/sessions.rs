@@ -402,7 +402,7 @@ impl Replica {
     /// the project's notes, most recently updated first.
     pub(super) fn notes_page(&mut self, p: &Map<String, Value>) -> Result<Value, Refusal> {
         let project = string(p, "project")?;
-        if !self.apps.knows(project) {
+        if !self.knows_or_holds(project)? {
             return Err(pages::project_unknown());
         }
         let session = p

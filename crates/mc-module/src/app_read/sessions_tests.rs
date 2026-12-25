@@ -438,6 +438,38 @@ fn notes_page_shows_the_projects_notes_most_recently_updated_first() {
             .unwrap()["notes"],
         json!([])
     );
+    // An import brings a project's notes before a chat of it is set up here.
+    fixture
+        .context()
+        .execute(
+            "INSERT INTO notes(type, status, content, session_id, harness, project_path,
+               created_at, updated_at)
+             VALUES ('session', 'active', 'From the old store.', 's-old', 'opencode2',
+               'pj-imported', 5, 5)",
+            [],
+        )
+        .unwrap();
+    let imported = replica
+        .read("notes.page", &json!({"project":"pj-imported"}))
+        .unwrap();
+    assert_eq!(imported["notes"][0]["content"], "From the old store.");
+    // Alfonso shows an unknown project as one without notes, so a store that
+    // can't be read has to say so.
+    let mut failing = fixture.replica();
+    failing
+        .context
+        .as_ref()
+        .unwrap()
+        .execute_batch("CREATE TEMP TABLE notes (id INTEGER)")
+        .unwrap();
+    let mut closed = fixture.replica();
+    closed.context = None;
+    for replica in [&mut failing, &mut closed] {
+        let refused = replica
+            .read("notes.page", &json!({"project":"pj-imported"}))
+            .unwrap_err();
+        assert_eq!(refused.code, "store_unavailable");
+    }
     for (params, code) in [
         (json!({"project":"pj-never"}), "project_unknown"),
         (json!({"project":PROJECT,"type":"memo"}), "invalid_params"),

@@ -923,8 +923,8 @@ impl AppRead {
     /// Whether the project is one the app reads know: a session of it was
     /// set up with the module. The person's commands on a project use the
     /// same rule, so a project the reads answer `project_unknown` for is an
-    /// unknown subject to them. For the reads and commands on memories, a
-    /// project whose memories are in the store is known too.
+    /// unknown subject to them. For the reads and commands on memories and
+    /// notes, a project that has any in the store is known too.
     pub(crate) async fn knows_project(&self, project: &str) -> bool {
         let (tx, rx) = oneshot::channel();
         if self

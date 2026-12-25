@@ -247,15 +247,19 @@ impl Replica {
     }
 
     fn memory_owner(&self, p: &Map<String, Value>) -> Result<(String, String), Refusal> {
-        // Without a session here, a project can still have memories here:
-        // the person's computers share them.
-        pages::owner(p, |project| {
-            self.apps.knows(project)
-                || self
-                    .context
-                    .as_ref()
-                    .is_some_and(|conn| crate::memory_levels::holds_project(conn, project))
-        })
+        pages::owner(p, |project| self.knows_or_holds(project))
+    }
+
+    /// Whether a read of a project's memories or notes knows the project:
+    /// without a session here, it can still have some
+    /// ([`crate::memory_levels::holds_project`]). The apps show an unknown
+    /// project as one without any, so a store that can't be read is an error
+    /// and never "unknown".
+    pub(super) fn knows_or_holds(&self, project: &str) -> Result<bool, Refusal> {
+        if self.apps.knows(project) {
+            return Ok(true);
+        }
+        crate::memory_levels::holds_project(self.context()?, project).map_err(pages::store_error)
     }
 
     /// `memories.stats {level, owner?}`: counts over the whole owner.

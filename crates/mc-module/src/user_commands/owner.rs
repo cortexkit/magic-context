@@ -549,9 +549,7 @@ fn memory_owner(
     let (level, owner) = match subject {
         Subject::Computer {} => return Ok(crate::memory_writes::person::global()),
         Subject::Project { project_id } => {
-            if !project_known
-                && !db.with_connection(|conn| crate::memory_levels::holds_project(conn, project_id))
-            {
+            if !project_known && !holds(db, project_id)? {
                 return Err(unknown());
             }
             ("project", project_id.as_str())
@@ -582,7 +580,16 @@ fn memory_owner(
     })
 }
 
-/// The project a project command names, when the app reads know it.
+/// Whether the store holds memories or notes of the project.
+fn holds(db: &ContextDb, project: &str) -> Result<bool, ErrorBody> {
+    db.with_connection(|conn| crate::memory_levels::holds_project(conn, project))
+        .map_err(|error| {
+            tracing::warn!(%error, "ck-mc: user command failed to look up its project");
+            unavailable_error()
+        })
+}
+
+/// The project a project command names, when it's `project_known`.
 fn project_of(subject: &Subject, project_known: bool) -> Result<String, ErrorBody> {
     match subject {
         Subject::Project { project_id } if project_known => Ok(project_id.clone()),
@@ -610,12 +617,19 @@ fn plan<'a, C: crate::client::RunnerClient + crate::routing::Router + Send + Syn
     args: &Map<String, Value>,
 ) -> Result<Plan<'a>, ErrorBody> {
     let project = match id {
-        "dreamer_run_now"
-        | "dreamer_undo_run"
-        | "docs_proposal_dismiss"
-        | "note_edit"
-        | "note_dismiss"
-        | "note_delete" => Some(project_of(subject, context.project_known)?),
+        "dreamer_run_now" | "dreamer_undo_run" | "docs_proposal_dismiss" => {
+            Some(project_of(subject, context.project_known)?)
+        }
+        "note_edit" | "note_dismiss" | "note_delete" => {
+            let known = context.project_known
+                || match (subject, context.db) {
+                    (Subject::Project { project_id }, Some(db)) => holds(db, project_id)?,
+                    // Without the store nobody can tell: the plan below is
+                    // refused as unavailable.
+                    (_, store) => store.is_none(),
+                };
+            Some(project_of(subject, known)?)
+        }
         // A memory command's owner is looked up in the store, further down.
         _ => None,
     };

@@ -30,17 +30,20 @@ pub(crate) fn is_agent_staging_key(key: &str) -> bool {
     key.starts_with(AGENT_STAGE_PREFIX)
 }
 
-/// Whether the store holds a memory of the project, whatever its status. An
-/// agent's staged work is stored like a project's, but is none.
-pub(crate) fn holds_project(conn: &rusqlite::Connection, project: &str) -> bool {
-    !is_agent_staging_key(project)
-        && conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM memories WHERE level = 'project' AND owner_id = ?1)",
-                [project],
-                |row| row.get(0),
-            )
-            .unwrap_or(false)
+/// Whether the store holds a memory or a note of the project, whatever its
+/// status. An import brings both before a chat of the project is set up here,
+/// and the person's other computers share memories. An agent's staged work is
+/// stored like a project's, but is none.
+pub(crate) fn holds_project(conn: &rusqlite::Connection, project: &str) -> rusqlite::Result<bool> {
+    if is_agent_staging_key(project) {
+        return Ok(false);
+    }
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM memories WHERE level = 'project' AND owner_id = ?1)
+             OR EXISTS(SELECT 1 FROM notes WHERE project_path = ?1)",
+        [project],
+        |row| row.get(0),
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
