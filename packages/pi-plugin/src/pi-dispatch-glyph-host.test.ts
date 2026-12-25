@@ -442,6 +442,10 @@ describe("where the notice about rewritten icons stands", () => {
 		"a skill prompt during work": mine("skill-prompt", {
 			details: { steering: true },
 		}),
+		"a voice request": custom("say it", {
+			customType: "live-delegation",
+			details: { conversation: [{ role: "user", text: `spoke of ${ICON}` }] },
+		}),
 		"a skill prompt with a chip": mine("skill-prompt", {
 			content: "body",
 			details: { args: "x", argsRichText: [`see ${ICON} `, chip] },

@@ -211,18 +211,17 @@ function mapMessage(message: Fields, change: Change): Fields {
 		)
 			set("files", files);
 	}
-	// A skill prompt's rich text stands in its details; see piOmpSkillRichText.
+	// Some custom messages keep a part of their text in the details: a skill
+	// prompt its rich text (piOmpSkillRichText), and a voice request what was
+	// spoken before it (piOmpVoiceRows).
 	const details = object(message.details);
 	if (message.role === "custom" && details) {
-		const { argsRichText, bodyRichText } = details;
-		const args = mapValue(argsRichText, change);
-		const body = mapValue(bodyRichText, change);
-		if (args !== argsRichText || body !== bodyRichText)
-			set("details", {
-				...details,
-				...(args === undefined ? {} : { argsRichText: args }),
-				...(body === undefined ? {} : { bodyRichText: body }),
-			});
+		let mapped = details;
+		for (const key of ["bodyRichText", "argsRichText", "conversation"]) {
+			const value = mapValue(details[key], change);
+			if (value !== details[key]) mapped = { ...mapped, [key]: value };
+		}
+		set("details", mapped);
 	}
 	return output;
 }

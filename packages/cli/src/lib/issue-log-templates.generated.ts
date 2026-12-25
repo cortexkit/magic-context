@@ -3644,6 +3644,7 @@ const SOURCE_FILE_DATA = [
 "z:date-reminder.ts",
 "10:iagnostic.ts",
 "z:fold-text.ts",
+"z:glyph.ts",
 "z:identity.ts",
 "10:mage-budget.ts",
 "z:kiro-text.ts",
