@@ -111,7 +111,15 @@ export interface SessionSummary {
   is_subagent: boolean;
 }
 
-export type Harness = "opencode" | "opencode2" | "pi" | "omp" | "broca" | "claude_code" | "codex";
+export type Harness =
+  | "opencode"
+  | "opencode2"
+  | "pi"
+  | "omp"
+  | "antigravity"
+  | "broca"
+  | "claude_code"
+  | "codex";
 
 export interface SessionFilter {
   harness?: Harness;
@@ -565,6 +573,8 @@ export interface ModelCatalogs {
   opencode: string[];
   pi: string[];
   omp: string[];
+  /** Optional for older backends; absence means no Antigravity catalogs discovered. */
+  antigravity?: string[];
   opencodeError?: string | null;
   opencodeEnrichment?: string;
 }

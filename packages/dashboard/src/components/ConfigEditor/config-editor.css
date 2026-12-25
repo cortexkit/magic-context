@@ -562,6 +562,56 @@
   padding: 14px 0;
 }
 
+.global-model-card {
+  margin-bottom: 8px;
+}
+
+.global-model-header {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.global-model-header h3 {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.global-model-card > .config-field-desc {
+  padding-bottom: 10px;
+}
+
+.global-model-apply-to {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px;
+  min-height: 31px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.global-model-checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.global-model-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  padding-top: 4px;
+}
+
 .config-section-panel .model-chain-list {
   padding: 0;
   width: 100%;

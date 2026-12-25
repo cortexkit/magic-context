@@ -1,4 +1,4 @@
-export type ModelHarness = "opencode" | "pi" | "omp";
+export type ModelHarness = "opencode" | "pi" | "omp" | "antigravity";
 
 export interface ResolvedModelEntry {
     /** Canonical provider/model reference used for identity and model selection. */
@@ -41,6 +41,12 @@ function sourceHarness(container: ConfigRecord | undefined, harness: ModelHarnes
     return harness === "omp" && container?.omp == null ? "pi" : harness;
 }
 
+function qualifierKeyForHarness(harness: ModelHarness): "variant" | "thinking_level" | "effort" {
+    if (harness === "opencode") return "variant";
+    if (harness === "antigravity") return "effort";
+    return "thinking_level";
+}
+
 /**
  * Collapses the string and object spellings of a harness model entry into the
  * same model identity. Qualifiers stay separate because they alter an attempt,
@@ -60,9 +66,7 @@ export function normalizeModelEntry(
     const model = readString(objectEntry.model);
     if (!model) return undefined;
 
-    const qualifier = readString(
-        objectEntry[harness === "opencode" ? "variant" : "thinking_level"],
-    );
+    const qualifier = readString(objectEntry[qualifierKeyForHarness(harness)]);
     return qualifier ? { model, qualifier } : { model };
 }
 
@@ -86,13 +90,17 @@ export function splitProviderModel(
 /**
  * Whether a configured primary model can be dispatched on this harness. OMP
  * also accepts its `@role` selectors (expanded by its child CLI, not by a
- * provider registry) as a primary; no other host has a bare model form.
+ * provider registry) as a primary. Antigravity accepts both bare model IDs
+ * (e.g. `gemini-4-carbon-low`) and provider-prefixed IDs
+ * (e.g. `companion/ocgo-deepseek-v4.1-flash-low`).
  */
 export function isDispatchablePrimaryModel(model: string, harness: ModelHarness): boolean {
+    if (harness === "antigravity") return model.trim().length > 0;
     return splitProviderModel(model) !== undefined || (harness === "omp" && model.startsWith("@"));
 }
 
-function isValidModelReference(entry: ResolvedModelEntry): boolean {
+function isValidModelReference(entry: ResolvedModelEntry, harness: ModelHarness): boolean {
+    if (harness === "antigravity") return entry.model.trim().length > 0;
     return splitProviderModel(entry.model) !== undefined;
 }
 
@@ -113,7 +121,7 @@ export function resolveFallbackEntries(
     const resolved: ResolvedModelEntry[] = [];
     for (const value of values) {
         const entry = normalizeModelEntry(value, harness);
-        if (!entry || !isValidModelReference(entry)) continue;
+        if (!entry || !isValidModelReference(entry, harness)) continue;
         if (resolved.some((candidate) => sameAttempt(candidate, entry))) continue;
         resolved.push(entry);
     }
@@ -137,30 +145,71 @@ export interface ResolvedHistorianModel {
 }
 
 /**
+ * Resolve the user-level global `default_model` for a background agent and
+ * harness. Only dispatchable model references are returned; an invalid or
+ * inapplicable default yields an empty result rather than an invalid dispatch.
+ */
+export function resolveGlobalDefaultModel(
+    config: unknown,
+    agent: "historian" | "dreamer",
+    harness: ModelHarness,
+): ResolvedHistorianModel {
+    const defaults = asRecord(asRecord(config)?.default_model);
+    if (!defaults) return { fallbacks: [] };
+    const applyTo = Array.isArray(defaults.apply_to)
+        ? defaults.apply_to.filter((value): value is string => typeof value === "string")
+        : ["historian", "dreamer"];
+    if (!applyTo.includes(agent)) return { fallbacks: [] };
+    const model = readString(defaults.model);
+    if (!model || !isDispatchablePrimaryModel(model, harness)) return { fallbacks: [] };
+    const fallbacks = resolveFallbackEntries(defaults.fallback_models, harness).map((entry) => ({
+        ...entry,
+        sourceConfigKey: "default_model.fallback_models",
+    }));
+    return {
+        primary: {
+            model,
+            sourceConfigKey: "default_model.model",
+        },
+        fallbacks,
+    };
+}
+
+/**
  * Resolve historian model attempts from the selected harness block. OMP uses
- * its own block when present and falls back to Pi when it is absent.
+ * its own block when present and falls back to Pi when it is absent. When the
+ * harness block omits its own primary model, the user-level global
+ * `default_model` applies (and supplies fallbacks when the block has none).
  */
 export function resolveHistorianModel(
     config: unknown,
     harness: ModelHarness,
 ): ResolvedHistorianModel {
+    const defaults = resolveGlobalDefaultModel(config, "historian", harness);
     const historian = asRecord(asRecord(config)?.historian);
     const block = resolveHarnessBlock(historian, harness);
-    if (!block) return { fallbacks: [] };
+    if (!block) return defaults;
     const source = `historian.${sourceHarness(historian, harness)}`;
     const primary = resolvePrimaryEntry({
         entry: block.model,
-        defaultQualifier: block[harness === "opencode" ? "variant" : "thinking_level"],
+        defaultQualifier: block[qualifierKeyForHarness(harness)],
         harness,
     });
-    const fallbacks = resolveFallbackEntries(block.fallback_models, harness);
+    const blockHasFallbacks = hasOwn(block, "fallback_models");
+    const blockFallbacks = resolveFallbackEntries(block.fallback_models, harness).map((entry) => ({
+        ...entry,
+        sourceConfigKey: `${source}.fallback_models`,
+    }));
 
+    if (primary) {
+        return {
+            primary: { ...primary, sourceConfigKey: `${source}.model` },
+            fallbacks: blockHasFallbacks ? blockFallbacks : [],
+        };
+    }
     return {
-        primary: primary ? { ...primary, sourceConfigKey: `${source}.model` } : undefined,
-        fallbacks: fallbacks.map((entry) => ({
-            ...entry,
-            sourceConfigKey: `${source}.fallback_models`,
-        })),
+        primary: defaults.primary,
+        fallbacks: blockHasFallbacks ? blockFallbacks : defaults.fallbacks,
     };
 }
 
@@ -188,13 +237,15 @@ export function resolveDreamerTaskModel(args: {
     harness: ModelHarness;
     task: string;
 }): ResolvedDreamerTaskModel {
+    const defaults = resolveGlobalDefaultModel(args.config, "dreamer", args.harness);
     const dreamer = asRecord(asRecord(args.config)?.dreamer);
     const harnessBlock = resolveHarnessBlock(dreamer, args.harness);
     const taskBlock = asRecord(asRecord(harnessBlock?.tasks)?.[args.task]);
     const schedulingTask = asRecord(asRecord(dreamer?.tasks)?.[args.task]);
     if (!harnessBlock) {
         return {
-            fallbacks: [],
+            ...(defaults.primary ? { primary: defaults.primary } : {}),
+            fallbacks: defaults.fallbacks,
             schedule: readString(schedulingTask?.schedule),
             timeoutMinutes:
                 typeof taskBlock?.timeout_minutes === "number"
@@ -207,38 +258,53 @@ export function resolveDreamerTaskModel(args: {
         };
     }
 
-    const taskQualifier = taskBlock?.[args.harness === "opencode" ? "variant" : "thinking_level"];
+    const qualifierKey = qualifierKeyForHarness(args.harness);
+    const taskQualifier = taskBlock?.[qualifierKey];
     // A task override without its own qualifier borrows the harness default's
     // qualifier, whether written beside `model` or inside the default entry object.
     const harnessQualifier =
-        harnessBlock[args.harness === "opencode" ? "variant" : "thinking_level"] ??
+        harnessBlock[qualifierKey] ??
         normalizeModelEntry(harnessBlock.model, args.harness)?.qualifier;
     const taskHasModel = taskBlock !== undefined && hasOwn(taskBlock, "model");
     const taskHasFallbacks = taskBlock !== undefined && hasOwn(taskBlock, "fallback_models");
+    const harnessHasFallbacks = hasOwn(harnessBlock, "fallback_models");
     const primarySource = taskHasModel ? taskBlock?.model : harnessBlock.model;
     const fallbackSource = taskHasFallbacks
         ? taskBlock?.fallback_models
         : harnessBlock.fallback_models;
     const source = `dreamer.${sourceHarness(dreamer, args.harness)}`;
-    const primary = resolvePrimaryEntry({
+    const blockPrimary = resolvePrimaryEntry({
         entry: primarySource,
         defaultQualifier: taskQualifier ?? harnessQualifier,
         harness: args.harness,
     });
-    const fallbacks = resolveFallbackEntries(fallbackSource, args.harness);
+    const primary = blockPrimary
+        ? {
+              ...blockPrimary,
+              sourceConfigKey: taskHasModel
+                  ? `${source}.tasks.${args.task}.model`
+                  : `${source}.model`,
+          }
+        : defaults.primary;
     const primaryKey = taskHasModel ? `${source}.tasks.${args.task}.model` : `${source}.model`;
+    const explicitFallbacks = taskHasFallbacks || harnessHasFallbacks;
+    const fallbacks = explicitFallbacks
+        ? resolveFallbackEntries(fallbackSource, args.harness).map((entry) => ({
+              ...entry,
+              sourceConfigKey: taskHasFallbacks
+                  ? `${source}.tasks.${args.task}.fallback_models`
+                  : `${source}.fallback_models`,
+          }))
+        : blockPrimary
+          ? []
+          : defaults.fallbacks;
 
     return {
-        primary: primary ? { ...primary, sourceConfigKey: primaryKey } : undefined,
-        ...(primary && !isDispatchablePrimaryModel(primary.model, args.harness)
+        primary,
+        ...(blockPrimary && !isDispatchablePrimaryModel(blockPrimary.model, args.harness)
             ? { malformedPrimaryKey: primaryKey }
             : {}),
-        fallbacks: fallbacks.map((entry) => ({
-            ...entry,
-            sourceConfigKey: taskHasFallbacks
-                ? `${source}.tasks.${args.task}.fallback_models`
-                : `${source}.fallback_models`,
-        })),
+        fallbacks,
         schedule: readString(schedulingTask?.schedule),
         timeoutMinutes:
             typeof taskBlock?.timeout_minutes === "number" ? taskBlock.timeout_minutes : undefined,
@@ -285,7 +351,11 @@ function collectMalformedModelReferences(args: {
           : [fallbacks];
     entries.forEach((entry, index) => {
         const model = configuredModelText(entry);
-        if (!model || splitProviderModel(model)) return;
+        if (
+            !model ||
+            (args.harness === "antigravity" ? model.length > 0 : splitProviderModel(model))
+        )
+            return;
         args.found.push({
             configKey: Array.isArray(fallbacks)
                 ? `${args.prefix}.fallback_models[${index}]`
@@ -377,6 +447,7 @@ export function resolveOpenCodeAgentOverrides(agent: unknown): Record<string, un
         opencode,
         pi,
         omp,
+        antigravity: _antigravity,
         tasks,
         ...rest
     } = source;

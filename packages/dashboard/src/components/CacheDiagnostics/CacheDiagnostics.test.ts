@@ -121,6 +121,13 @@ describe("Broca cache sessions", () => {
     expect(cacheSessionVisible(unmanaged, "broca", true, true)).toBe(true);
   });
 
+  test("filter includes Antigravity and matches Antigravity sessions only", () => {
+    expect(cacheHarnessOptions).toContainEqual({ value: "antigravity", label: "Antigravity" });
+    const antigravityRow = { ...brocaRow, harness: "antigravity" as const };
+    expect(cacheSessionVisible(antigravityRow, "antigravity", false, true)).toBe(true);
+    expect(cacheSessionVisible(antigravityRow, "pi", false, true)).toBe(false);
+  });
+
   test("a run aggregate shows its own cached share and explains it", () => {
     const run = event({
       aggregate: true,

@@ -170,7 +170,89 @@ export const PER_HARNESS_MIGRATION_INVENTORY = {
 } as const;
 
 /** Harness keys that own independent hidden-agent model-selection blocks. */
-export const PER_HARNESS_MODEL_KEYS = ["opencode", "pi", "omp"] as const;
+export const PER_HARNESS_MODEL_KEYS = ["opencode", "pi", "omp", "antigravity"] as const;
+
+/** Valid reasoning effort levels for Antigravity subagents (`agy --effort`). */
+export const AntigravityEffortSchema = z
+    .enum(["none", "low", "medium", "high", "xhigh", "max"])
+    .optional();
+export type AntigravityEffort = z.infer<typeof AntigravityEffortSchema>;
+
+/** Antigravity entry objects permit `effort` (matching `agy --effort`). */
+const AntigravityEntryObjectSchema = z
+    .object({
+        model: z
+            .string()
+            .describe(
+                "Antigravity model ID (for example, gemini-4-carbon-low or companion/ocgo-deepseek-v4.1-flash-low).",
+            ),
+        effort: AntigravityEffortSchema.describe(
+            "Antigravity reasoning effort level for this entry.",
+        ),
+    })
+    .strict();
+export const AntigravityEntrySchema = z.union([z.string(), AntigravityEntryObjectSchema]);
+export type AntigravityEntry = z.infer<typeof AntigravityEntrySchema>;
+
+/** Strict model-resolution block used by historian.antigravity. */
+export const AntigravityHarnessBlockSchema = z
+    .object({
+        model: AntigravityEntrySchema.optional().describe(
+            "Primary historian Antigravity model entry (bare model ID or provider/model ID from `agy models`).",
+        ),
+        fallback_models: z
+            .array(AntigravityEntrySchema)
+            .optional()
+            .describe("Ordered historian fallback Antigravity entries."),
+        effort: AntigravityEffortSchema.describe(
+            "Antigravity reasoning effort for the primary entry when it declares none.",
+        ),
+    })
+    .strict()
+    .describe("Strict Antigravity model-resolution block.");
+export type AntigravityHarnessBlock = z.infer<typeof AntigravityHarnessBlockSchema>;
+
+/** Strict Antigravity-only execution override for one dreamer task. */
+export const AntigravityTaskExecutionSchema = z
+    .object({
+        model: AntigravityEntrySchema.optional().describe("Antigravity model entry for this task."),
+        fallback_models: z
+            .array(AntigravityEntrySchema)
+            .optional()
+            .describe("Ordered Antigravity fallback entries for this task."),
+        effort: AntigravityEffortSchema.describe(
+            "Antigravity reasoning effort for this task's primary entry when it declares none.",
+        ),
+        timeout_minutes: z
+            .number()
+            .min(5)
+            .optional()
+            .describe("Minutes allowed for this task before it is aborted."),
+    })
+    .strict();
+export type AntigravityTaskExecution = z.infer<typeof AntigravityTaskExecutionSchema>;
+
+/** Strict Antigravity harness block for dreamer execution and task overrides. */
+export const DreamerAntigravityHarnessBlockSchema = z
+    .object({
+        model: AntigravityEntrySchema.optional().describe("Primary Antigravity model entry."),
+        fallback_models: z
+            .array(AntigravityEntrySchema)
+            .optional()
+            .describe("Ordered fallback Antigravity entries."),
+        effort: AntigravityEffortSchema.describe(
+            "Antigravity reasoning effort for the primary entry when it declares none.",
+        ),
+        tasks: z
+            .record(z.string(), AntigravityTaskExecutionSchema)
+            .optional()
+            .describe(
+                "Antigravity task execution overrides. Each named task accepts only model, fallback_models, effort, and timeout_minutes.",
+            ),
+    })
+    .strict()
+    .describe("Strict Antigravity dreamer model-resolution block.");
+export type DreamerAntigravityHarnessBlock = z.infer<typeof DreamerAntigravityHarnessBlockSchema>;
 
 /** OpenCode entry objects permit `variant` and reject Pi-only `thinking_level`. */
 const OcEntryObjectSchema = z
@@ -446,11 +528,25 @@ const ProfileOmpModelBlockSchema = z
     })
     .strict()
     .describe("Strict profile-only OMP model-selection block.");
+const ProfileAntigravityModelBlockSchema = z
+    .object({
+        model: AntigravityEntrySchema.optional().describe("Primary Antigravity model entry."),
+        fallback_models: z
+            .array(AntigravityEntrySchema)
+            .optional()
+            .describe("Ordered fallback Antigravity model entries."),
+        effort: AntigravityEffortSchema.describe(
+            "Antigravity reasoning effort for the primary model entry.",
+        ),
+    })
+    .strict()
+    .describe("Strict profile-only Antigravity model-selection block.");
 const ProfileHistorianSchema = z
     .object({
         opencode: ProfileOpenCodeModelBlockSchema.optional(),
         pi: ProfilePiModelBlockSchema.optional(),
         omp: ProfileOmpModelBlockSchema.optional(),
+        antigravity: ProfileAntigravityModelBlockSchema.optional(),
     })
     .strict();
 const ProfileDreamerSchema = z
@@ -458,6 +554,7 @@ const ProfileDreamerSchema = z
         opencode: ProfileOpenCodeModelBlockSchema.optional(),
         pi: ProfilePiModelBlockSchema.optional(),
         omp: ProfileOmpModelBlockSchema.optional(),
+        antigravity: ProfileAntigravityModelBlockSchema.optional(),
     })
     .strict();
 
@@ -477,6 +574,52 @@ export const ConfigProfilesSchema = z.record(
     ConfigProfileSchema,
 );
 export type ConfigProfiles = z.infer<typeof ConfigProfilesSchema>;
+
+export const DefaultModelConfigSchema = z
+    .object({
+        model: z
+            .string()
+            .trim()
+            .min(1)
+            .optional()
+            .describe(
+                "Default model for Historian and Dreamer across all harnesses whenever a harness block does not set its own explicit model.",
+            ),
+        provider: z
+            .string()
+            .trim()
+            .min(1)
+            .optional()
+            .describe(
+                "Optional provider filter/default used by the dashboard UI when selecting a shared model across harnesses.",
+            ),
+        api_key_env: z
+            .string()
+            .trim()
+            .regex(
+                /^[A-Z_][A-Z0-9_]*$/,
+                "Use an environment variable name such as OPENAI_API_KEY (never a raw API key).",
+            )
+            .optional()
+            .describe(
+                "Optional environment variable name holding the provider API key (never paste a raw secret value).",
+            ),
+        fallback_models: z
+            .array(z.string().trim().min(1))
+            .optional()
+            .describe("Ordered fallback model IDs used when the primary default_model fails."),
+        apply_to: z
+            .array(z.enum(["historian", "dreamer"]))
+            .default(["historian", "dreamer"])
+            .describe(
+                "Which background agents inherit default_model (default: historian and dreamer).",
+            ),
+    })
+    .strict()
+    .describe(
+        "USER-LEVEL ONLY global default model/provider for Historian and Dreamer across every harness.",
+    );
+export type DefaultModelConfig = z.infer<typeof DefaultModelConfigSchema>;
 
 /** A 5-field cron expression, or "" to disable the task. */
 const CronScheduleSchema = z
@@ -673,6 +816,7 @@ export const DreamerConfigSchema = AgentMetadataSchema.omit({
     opencode: DreamerOpenCodeHarnessBlockSchema.optional(),
     pi: DreamerPiHarnessBlockSchema.optional(),
     omp: DreamerOmpHarnessBlockSchema.optional(),
+    antigravity: DreamerAntigravityHarnessBlockSchema.optional(),
     tasks: DreamTasksSchema.default(() => DreamTasksSchema.parse({})),
     inject_docs: z
         .boolean()
@@ -706,6 +850,7 @@ export const HistorianConfigSchema = AgentMetadataSchema.extend({
     opencode: OpenCodeHarnessBlockSchema.optional(),
     pi: PiHarnessBlockSchema.optional(),
     omp: OmpHarnessBlockSchema.optional(),
+    antigravity: AntigravityHarnessBlockSchema.optional(),
     runner: z
         .enum(["broca", "host"])
         .optional()
@@ -1271,6 +1416,9 @@ export const MagicContextConfigSchema = z
             ),
         profiles: ConfigProfilesSchema.optional().describe(
             "User-level named model profiles. A profile may contain only historian/dreamer model, fallback_models, OpenCode variant, and Pi/OMP thinking_level fields; task execution policy (including timeout_minutes) is excluded. Project configs may select a name but cannot define profiles.",
+        ),
+        default_model: DefaultModelConfigSchema.optional().describe(
+            "USER-LEVEL ONLY global default model/provider for Historian and Dreamer across every harness when a harness-specific block omits its own model.",
         ),
         historian: HistorianConfigSchema.describe(
             "Historian metadata plus independent strict OpenCode, Pi, and OMP execution blocks. Retained metadata stays at historian; model, fallback_models, variant, and thinking_level belong only in historian.opencode, historian.pi, or historian.omp.",

@@ -1,0 +1,27 @@
+{
+	"compilerOptions": {
+		"target": "ESNext",
+		"module": "ESNext",
+		"moduleResolution": "bundler",
+		"noEmit": true,
+		"sourceMap": true,
+		"strict": true,
+		"esModuleInterop": true,
+		"skipLibCheck": true,
+		"forceConsistentCasingInFileNames": true,
+		"resolveJsonModule": true,
+		"isolatedModules": true,
+		"lib": ["ES2022"],
+		"types": ["node", "bun"],
+		"baseUrl": ".",
+		"paths": {
+			"@magic-context/core/*": ["../plugin/src/*"],
+			"@cortexkit/retina-local-fs/*": [
+				"../retina-local-fs/dist/types/*",
+				"../retina-local-fs/src/*"
+			]
+		}
+	},
+	"include": ["src/**/*.ts", "scripts/**/*.ts"],
+	"exclude": ["node_modules", "dist"]
+}

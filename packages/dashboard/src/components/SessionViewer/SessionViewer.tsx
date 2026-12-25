@@ -1880,7 +1880,11 @@ export default function SessionViewer(props: SessionViewerProps = {}) {
                       <td>{sessionDetail()?.historian_runs ?? 0}</td>
                     </tr>
                     <Show
-                      when={sessionDetail()?.harness !== "pi" && sessionDetail()?.harness !== "omp"}
+                      when={
+                        sessionDetail()?.harness !== "pi" &&
+                        sessionDetail()?.harness !== "omp" &&
+                        sessionDetail()?.harness !== "antigravity"
+                      }
                     >
                       <tr>
                         <td>Subagent</td>

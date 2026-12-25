@@ -1,6 +1,6 @@
 # Configuration Reference
 
-`magic-context.jsonc` has shared top-level settings plus harness-specific model execution blocks. The schema is shared by the OpenCode plugin and the Pi-compatible extension used on both Pi and OMP.
+`magic-context.jsonc` has shared top-level settings plus harness-specific model execution blocks. The schema is shared by the OpenCode plugin, the Pi-compatible extension used on both Pi and OMP, and the Antigravity plugin (`packages/antigravity-plugin`).
 
 ### Configuration locations
 
@@ -77,7 +77,7 @@ Keys listed below apply from the next historian or dreamer run (or dream-timer t
 
 ### Per-harness model migration
 
-Historian and dreamer model execution live in independent `opencode`, `pi`, and `omp` blocks. On the first user-config read that finds the former flat model fields, Magic Context writes one exact-byte recovery copy at `<config>.pre-per-harness.bak` before rewriting the config. **Magic Context retains `<config>.pre-per-harness.bak` indefinitely and never garbage-collects it. You may delete it manually after you no longer need the recovery copy.**
+Historian and dreamer model execution live in independent `opencode`, `pi`, `omp`, and `antigravity` blocks. On the first user-config read that finds the former flat model fields, Magic Context writes one exact-byte recovery copy at `<config>.pre-per-harness.bak` before rewriting the config. **Magic Context retains `<config>.pre-per-harness.bak` indefinitely and never garbage-collects it. You may delete it manually after you no longer need the recovery copy.**
 
 Only model-resolution fields move. The migration inventory is explicit:
 
@@ -88,6 +88,30 @@ Only model-resolution fields move. The migration inventory is explicit:
 | `dreamer.tasks.<task>` | `schedule`, `promotion_threshold` | `model`, `fallback_models`, `variant`, `thinking_level`, `timeout_minutes` |
 
 There is no catch-all migration rule: fields not listed in this table are not moved by the per-harness migration. Existing users need no additional OMP migration: when an `omp` block is absent, OMP resolves the matching `pi` block.
+
+On Antigravity, configure `historian.antigravity` and `dreamer.antigravity` with `model`, `fallback_models`, and the optional `effort` qualifier (`none`, `low`, `medium`, `high`, `xhigh`, or `max`). Antigravity accepts both bare model IDs (for example `gemini-4-carbon-low`) and provider-prefixed IDs (for example `companion/ocgo-deepseek-v4.1-flash-low`); OpenCode, Pi, and OMP still require `provider/model`.
+
+### Global default model
+
+Set `default_model` in **user config** (`~/.config/cortexkit/magic-context.jsonc`) to choose one shared default model for Historian and Dreamer across every harness:
+
+```jsonc
+{
+  "default_model": {
+    "model": "google/gemini-4-carbon-low",
+    "provider": "google",
+    "api_key_env": "GEMINI_API_KEY",
+    "fallback_models": ["google/gemini-4-carbon-high"],
+    "apply_to": ["historian", "dreamer"]
+  }
+}
+```
+
+- **Precedence:** an explicit per-task `dreamer.<harness>.tasks.<task>.model`, then `dreamer.<harness>.model` (with OMP inheriting `dreamer.pi` when its own block is absent), then `default_model.model` when the harness block omits a model. The same order applies to Historian: `historian.<harness>.model`, then `default_model.model`.
+- **Fallbacks:** `default_model.fallback_models` supply the fallback chain when the selected harness/task block does not set its own.
+- **`apply_to`:** optional list of agents that inherit `default_model` (`"historian"`, `"dreamer"`); defaults to both when omitted.
+- **User-level only:** a project config's `default_model` is stripped with a warning so a cloned repository cannot redirect hidden-agent model spend or credential lookup. `api_key_env` must be an environment variable **name** (such as `OPENAI_API_KEY`), never a raw API key value.
+- **Harness compatibility:** bare model IDs in `default_model.model` (for example `gemini-4-carbon-low`) apply only on Antigravity. On OpenCode, Pi, and OMP use a `provider/model` reference; an invalid reference for the active harness is ignored rather than dispatched.
 
 ### Per-repository model profiles
 
@@ -132,10 +156,10 @@ Resolution is `user base → selected user profile → project config`; a projec
 
 Both plugins write to the same SQLite database at `~/.local/share/cortexkit/magic-context/context.db`. Tables are scoped by:
 
-- `harness` column (`'opencode'`, `'pi'`, or `'omp'`) for **session-scoped** data — OMP has its own first-class discriminator
+- `harness` column (`'opencode'`, `'opencode2'`, `'pi'`, `'omp'`, or `'antigravity'`) for **session-scoped** data — OMP and Antigravity have their own first-class discriminators
 - `project_path` (resolved git root) for **project-scoped** data — memories, embeddings, dreamer runs, key-file pins, smart notes
 
-Project memories therefore flow across OpenCode, Pi, and OMP, while per-session state remains scoped to the OpenCode, Pi, or OMP runtime.
+Project memories therefore flow across OpenCode, Pi, OMP, and Antigravity, while per-session state remains scoped to the OpenCode, Pi, OMP, or Antigravity runtime.
 
 > **OpenCode 2 hidden runs:** OpenCode 2.0.22 or newer is required. Each historian and Dreamer run gets a fresh child session on the resolved `historian.opencode` / `dreamer.opencode` model chain, preserving the calibrated prompt and keeping the user's model and token accounting untouched. Children are parented to the user's session when one exists and removed through the native session API when their run ends. On upgrade, recorded legacy children are removed in bounded, resumable boot batches.
 

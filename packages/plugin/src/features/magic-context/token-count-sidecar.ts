@@ -248,7 +248,9 @@ export function removeTokenCountSidecar(sessionId: string, harness?: string): vo
         // The folder may not have been created.
     }
     const owners =
-        harness === undefined ? (["opencode", "opencode2", "pi", "omp"] as const) : [harness];
+        harness === undefined
+            ? (["opencode", "opencode2", "pi", "omp", "antigravity"] as const)
+            : [harness];
     for (const owner of owners) {
         const path = sidecarPath(directory, sessionId, owner);
         const retired = countsByPath.get(path);

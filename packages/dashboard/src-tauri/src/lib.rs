@@ -1,3 +1,4 @@
+pub mod antigravity_sessions;
 pub mod broca_wal;
 pub mod commands;
 pub mod config;

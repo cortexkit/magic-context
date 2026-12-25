@@ -2,11 +2,14 @@ import { describe, expect, test } from "bun:test";
 import { parsePluginConfig } from "../config";
 
 import {
+    isDispatchablePrimaryModel,
     normalizeModelEntry,
     resolveDreamerTaskModel,
     resolveFallbackEntries,
+    resolveGlobalDefaultModel,
     resolveHistorianAgentOverrides,
     resolveHistorianModel,
+    resolveOpenCodeAgentOverrides,
 } from "./model-resolution";
 
 describe("model-resolution", () => {
@@ -382,5 +385,424 @@ describe("model-resolution", () => {
             primary: { model: "pi/cues", qualifier: "high" },
             fallbacks: [],
         });
+    });
+
+    test("resolves antigravity bare and provider-prefixed models with effort and fallbacks", () => {
+        const config = {
+            historian: {
+                antigravity: {
+                    model: "gemini-4-carbon-low",
+                    effort: "high",
+                    fallback_models: [
+                        "companion/ocgo-deepseek-v4.1-flash-low",
+                        { model: "gemini-4-carbon-low", effort: "max" },
+                        "companion/ocgo-deepseek-v4.1-flash-low",
+                    ],
+                },
+            },
+        };
+
+        expect(resolveHistorianModel(config, "antigravity")).toEqual({
+            primary: {
+                model: "gemini-4-carbon-low",
+                qualifier: "high",
+                sourceConfigKey: "historian.antigravity.model",
+            },
+            fallbacks: [
+                {
+                    model: "companion/ocgo-deepseek-v4.1-flash-low",
+                    sourceConfigKey: "historian.antigravity.fallback_models",
+                },
+                {
+                    model: "gemini-4-carbon-low",
+                    qualifier: "max",
+                    sourceConfigKey: "historian.antigravity.fallback_models",
+                },
+            ],
+        });
+
+        expect(
+            resolveHistorianModel(
+                parsePluginConfig({
+                    historian: { antigravity: { model: "gemini-4-carbon-low", effort: "high" } },
+                }),
+                "antigravity",
+            ).primary,
+        ).toEqual({
+            model: "gemini-4-carbon-low",
+            qualifier: "high",
+            sourceConfigKey: "historian.antigravity.model",
+        });
+
+        expect(
+            resolveHistorianModel(
+                {
+                    historian: {
+                        antigravity: {
+                            model: {
+                                model: "companion/ocgo-deepseek-v4.1-flash-low",
+                                effort: "low",
+                            },
+                            effort: "high",
+                        },
+                    },
+                },
+                "antigravity",
+            ).primary,
+        ).toEqual({
+            model: "companion/ocgo-deepseek-v4.1-flash-low",
+            qualifier: "low",
+            sourceConfigKey: "historian.antigravity.model",
+        });
+
+        expect(
+            resolveHistorianModel(
+                { historian: { antigravity: { model: "gemini-4-carbon-low" } } },
+                "antigravity",
+            ).primary,
+        ).toEqual({
+            model: "gemini-4-carbon-low",
+            sourceConfigKey: "historian.antigravity.model",
+        });
+    });
+
+    test("resolves antigravity dreamer task overrides and fallback_models", () => {
+        const config = {
+            dreamer: {
+                tasks: {
+                    verify: { schedule: "0 3 * * *" },
+                    curate: { schedule: "0 4 * * *", promotion_threshold: 2 },
+                },
+                antigravity: {
+                    model: "gemini-4-carbon-low",
+                    effort: "low",
+                    fallback_models: ["companion/ocgo-deepseek-v4.1-flash-low"],
+                    tasks: {
+                        verify: {
+                            model: "companion/ocgo-deepseek-v4.1-flash-low",
+                            fallback_models: [{ model: "gemini-4-carbon-low", effort: "max" }],
+                            timeout_minutes: 5,
+                        },
+                        "maintain-docs": {
+                            model: { model: "gemini-4-carbon-low", effort: "high" },
+                        },
+                        curate: {},
+                    },
+                },
+            },
+        };
+
+        expect(resolveDreamerTaskModel({ config, harness: "antigravity", task: "verify" })).toEqual(
+            {
+                primary: {
+                    model: "companion/ocgo-deepseek-v4.1-flash-low",
+                    qualifier: "low",
+                    sourceConfigKey: "dreamer.antigravity.tasks.verify.model",
+                },
+                fallbacks: [
+                    {
+                        model: "gemini-4-carbon-low",
+                        qualifier: "max",
+                        sourceConfigKey: "dreamer.antigravity.tasks.verify.fallback_models",
+                    },
+                ],
+                schedule: "0 3 * * *",
+                timeoutMinutes: 5,
+                promotionThreshold: undefined,
+            },
+        );
+
+        expect(
+            resolveDreamerTaskModel({ config, harness: "antigravity", task: "maintain-docs" }),
+        ).toMatchObject({
+            primary: {
+                model: "gemini-4-carbon-low",
+                qualifier: "high",
+                sourceConfigKey: "dreamer.antigravity.tasks.maintain-docs.model",
+            },
+            fallbacks: [
+                {
+                    model: "companion/ocgo-deepseek-v4.1-flash-low",
+                    sourceConfigKey: "dreamer.antigravity.fallback_models",
+                },
+            ],
+        });
+
+        expect(
+            resolveDreamerTaskModel({ config, harness: "antigravity", task: "curate" }),
+        ).toMatchObject({
+            primary: {
+                model: "gemini-4-carbon-low",
+                qualifier: "low",
+                sourceConfigKey: "dreamer.antigravity.model",
+            },
+            fallbacks: [
+                {
+                    model: "companion/ocgo-deepseek-v4.1-flash-low",
+                    sourceConfigKey: "dreamer.antigravity.fallback_models",
+                },
+            ],
+            schedule: "0 4 * * *",
+            promotionThreshold: 2,
+        });
+
+        const missingModel = resolveDreamerTaskModel({
+            config: { dreamer: { tasks: { verify: { schedule: "0 3 * * *" } } } },
+            harness: "antigravity",
+            task: "verify",
+        });
+        expect(missingModel.primary).toBeUndefined();
+        expect(missingModel.fallbacks).toEqual([]);
+        expect(missingModel.schedule).toBe("0 3 * * *");
+    });
+
+    test("resolveOpenCodeAgentOverrides strips antigravity while preserving non-model settings", () => {
+        const overrides = resolveOpenCodeAgentOverrides({
+            temperature: 0.2,
+            maxTokens: 16_000,
+            model: "top/ignored",
+            opencode: { model: "provider/primary", variant: "low" },
+            antigravity: {
+                model: "gemini-4-carbon-low",
+                effort: "high",
+                fallback_models: ["companion/ocgo-deepseek-v4.1-flash-low"],
+                tasks: { verify: { model: "companion/ocgo-deepseek-v4.1-flash-low" } },
+            },
+        });
+        expect(overrides).toEqual({
+            temperature: 0.2,
+            maxTokens: 16_000,
+            model: "provider/primary",
+            variant: "low",
+        });
+        expect(overrides).not.toHaveProperty("antigravity");
+    });
+
+    test("default_model applies across every harness when harness blocks omit model", () => {
+        const defaultPrimary = {
+            model: "google/gemini-4-carbon-low",
+            sourceConfigKey: "default_model.model",
+        };
+        const defaultFallbacks = [
+            {
+                model: "google/gemini-4-carbon-high",
+                sourceConfigKey: "default_model.fallback_models",
+            },
+        ];
+        const harnesses = ["opencode", "pi", "omp", "antigravity"] as const;
+        const config = {
+            default_model: {
+                model: "google/gemini-4-carbon-low",
+                provider: "google",
+                api_key_env: "GEMINI_API_KEY",
+                fallback_models: ["google/gemini-4-carbon-high"],
+            },
+            historian: { opencode: {}, pi: {}, omp: {}, antigravity: {} },
+            dreamer: {
+                tasks: { verify: { schedule: "0 3 * * *" } },
+                opencode: {},
+                pi: {},
+                omp: {},
+                antigravity: {},
+            },
+        };
+
+        for (const harness of harnesses) {
+            expect(resolveHistorianModel(config, harness)).toEqual({
+                primary: defaultPrimary,
+                fallbacks: defaultFallbacks,
+            });
+            expect(resolveDreamerTaskModel({ config, harness, task: "verify" })).toMatchObject({
+                primary: defaultPrimary,
+                fallbacks: defaultFallbacks,
+                schedule: "0 3 * * *",
+            });
+        }
+
+        // No harness blocks at all still inherit the global default.
+        const bare = { default_model: { model: "google/gemini-4-carbon-low" } };
+        for (const harness of harnesses) {
+            expect(resolveHistorianModel(bare, harness)).toEqual({
+                primary: defaultPrimary,
+                fallbacks: [],
+            });
+            expect(
+                resolveDreamerTaskModel({ config: bare, harness, task: "verify" }).primary,
+            ).toEqual(defaultPrimary);
+        }
+    });
+
+    test("explicit harness and dreamer-task models beat default_model", () => {
+        const config = {
+            default_model: {
+                model: "google/shared",
+                fallback_models: ["google/shared-fallback"],
+            },
+            historian: {
+                opencode: {
+                    model: "open/explicit",
+                    fallback_models: ["open/fallback"],
+                },
+                pi: { model: "pi/explicit" },
+            },
+            dreamer: {
+                tasks: {
+                    verify: { schedule: "0 3 * * *" },
+                    curate: { schedule: "0 4 * * *" },
+                },
+                opencode: {
+                    model: "open/dreamer",
+                    tasks: {
+                        verify: {
+                            model: "open/task",
+                            fallback_models: ["open/task-fallback"],
+                        },
+                    },
+                },
+                pi: { model: "pi/dreamer" },
+            },
+        };
+
+        expect(resolveHistorianModel(config, "opencode")).toEqual({
+            primary: { model: "open/explicit", sourceConfigKey: "historian.opencode.model" },
+            fallbacks: [
+                {
+                    model: "open/fallback",
+                    sourceConfigKey: "historian.opencode.fallback_models",
+                },
+            ],
+        });
+        expect(resolveHistorianModel(config, "pi")).toEqual({
+            primary: { model: "pi/explicit", sourceConfigKey: "historian.pi.model" },
+            fallbacks: [],
+        });
+        expect(resolveHistorianModel(config, "omp")).toEqual({
+            primary: { model: "pi/explicit", sourceConfigKey: "historian.pi.model" },
+            fallbacks: [],
+        });
+        expect(resolveHistorianModel(config, "antigravity")).toEqual({
+            primary: { model: "google/shared", sourceConfigKey: "default_model.model" },
+            fallbacks: [
+                {
+                    model: "google/shared-fallback",
+                    sourceConfigKey: "default_model.fallback_models",
+                },
+            ],
+        });
+
+        expect(
+            resolveDreamerTaskModel({ config, harness: "opencode", task: "verify" }),
+        ).toMatchObject({
+            primary: {
+                model: "open/task",
+                sourceConfigKey: "dreamer.opencode.tasks.verify.model",
+            },
+            fallbacks: [
+                {
+                    model: "open/task-fallback",
+                    sourceConfigKey: "dreamer.opencode.tasks.verify.fallback_models",
+                },
+            ],
+            schedule: "0 3 * * *",
+        });
+        expect(
+            resolveDreamerTaskModel({ config, harness: "opencode", task: "curate" }),
+        ).toMatchObject({
+            primary: { model: "open/dreamer", sourceConfigKey: "dreamer.opencode.model" },
+            fallbacks: [],
+            schedule: "0 4 * * *",
+        });
+        expect(resolveDreamerTaskModel({ config, harness: "omp", task: "verify" })).toMatchObject({
+            primary: { model: "pi/dreamer", sourceConfigKey: "dreamer.pi.model" },
+            fallbacks: [],
+        });
+        expect(
+            resolveDreamerTaskModel({ config, harness: "antigravity", task: "verify" }),
+        ).toMatchObject({
+            primary: { model: "google/shared", sourceConfigKey: "default_model.model" },
+            fallbacks: [
+                {
+                    model: "google/shared-fallback",
+                    sourceConfigKey: "default_model.fallback_models",
+                },
+            ],
+            schedule: "0 3 * * *",
+        });
+    });
+
+    test("default_model apply_to limits inheritance to the listed agents", () => {
+        const config = {
+            default_model: {
+                model: "google/shared",
+                fallback_models: ["google/shared-fallback"],
+                apply_to: ["dreamer"],
+            },
+        };
+        for (const harness of ["opencode", "pi", "omp", "antigravity"] as const) {
+            expect(resolveHistorianModel(config, harness)).toEqual({ fallbacks: [] });
+            expect(resolveGlobalDefaultModel(config, "historian", harness)).toEqual({
+                fallbacks: [],
+            });
+            expect(resolveDreamerTaskModel({ config, harness, task: "verify" })).toMatchObject({
+                primary: { model: "google/shared", sourceConfigKey: "default_model.model" },
+                fallbacks: [
+                    {
+                        model: "google/shared-fallback",
+                        sourceConfigKey: "default_model.fallback_models",
+                    },
+                ],
+            });
+        }
+    });
+
+    test("bare default_model model IDs dispatch only on Antigravity", () => {
+        const config = {
+            default_model: {
+                model: "gemini-4-carbon-low",
+                fallback_models: ["gemini-4-carbon-high"],
+            },
+        };
+        expect(isDispatchablePrimaryModel("gemini-4-carbon-low", "antigravity")).toBe(true);
+        expect(resolveHistorianModel(config, "antigravity")).toEqual({
+            primary: {
+                model: "gemini-4-carbon-low",
+                sourceConfigKey: "default_model.model",
+            },
+            fallbacks: [
+                {
+                    model: "gemini-4-carbon-high",
+                    sourceConfigKey: "default_model.fallback_models",
+                },
+            ],
+        });
+        expect(
+            resolveDreamerTaskModel({ config, harness: "antigravity", task: "verify" }),
+        ).toMatchObject({
+            primary: {
+                model: "gemini-4-carbon-low",
+                sourceConfigKey: "default_model.model",
+            },
+            fallbacks: [
+                {
+                    model: "gemini-4-carbon-high",
+                    sourceConfigKey: "default_model.fallback_models",
+                },
+            ],
+        });
+
+        for (const harness of ["opencode", "pi", "omp"] as const) {
+            expect(isDispatchablePrimaryModel("gemini-4-carbon-low", harness)).toBe(false);
+            expect(resolveHistorianModel(config, harness)).toEqual({ fallbacks: [] });
+            const dreamer = resolveDreamerTaskModel({
+                config,
+                harness,
+                task: "verify",
+            });
+            expect(dreamer.primary).toBeUndefined();
+            expect(dreamer.fallbacks).toEqual([]);
+            expect(resolveGlobalDefaultModel(config, "historian", harness)).toEqual({
+                fallbacks: [],
+            });
+        }
     });
 });

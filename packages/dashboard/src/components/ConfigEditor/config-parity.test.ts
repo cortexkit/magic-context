@@ -94,6 +94,34 @@ describe("ConfigEditor ⇄ schema parity", () => {
     expect(stale).toEqual([]);
   });
 
+  it("#given the Antigravity schema leaves #then the form classifies every one as rendered", () => {
+    for (const leaf of [
+      "historian.antigravity.model",
+      "historian.antigravity.fallback_models",
+      "historian.antigravity.effort",
+      "dreamer.antigravity.model",
+      "dreamer.antigravity.fallback_models",
+      "dreamer.antigravity.effort",
+      "dreamer.antigravity.tasks",
+    ]) {
+      expect(leaves).toContain(leaf);
+      expect(classify(leaf)).toBe("rendered");
+    }
+  });
+
+  it("#given the global default_model leaves #then the form classifies every one as rendered", () => {
+    for (const leaf of [
+      "default_model.model",
+      "default_model.provider",
+      "default_model.api_key_env",
+      "default_model.fallback_models",
+      "default_model.apply_to",
+    ]) {
+      expect(leaves).toContain(leaf);
+      expect(classify(leaf)).toBe("rendered");
+    }
+  });
+
   it("#given schema-deprecated ignored keys #then the form renders no control for them", () => {
     const deprecated = deprecatedSchemaPaths(loadSchema());
     expect(deprecated).toContain("protected_tags");

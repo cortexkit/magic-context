@@ -20,7 +20,7 @@
  * boot-time constant per plugin instance. Cross-harness leakage is a
  * correctness bug, not a feature.
  */
-export type HarnessId = "opencode" | "opencode2" | "pi" | "omp";
+export type HarnessId = "opencode" | "opencode2" | "pi" | "omp" | "antigravity";
 
 let currentHarness: HarnessId = "opencode";
 let harnessLocked = false;

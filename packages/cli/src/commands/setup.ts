@@ -13,6 +13,7 @@ import { offerDashboardInstall } from "../lib/dashboard-install";
 import { resolveAdaptersForCommand } from "../lib/harness-select";
 import { intro, log, note, outro } from "../lib/prompts";
 import { runDoctorStoreInit } from "./doctor-store";
+import { runSetup as runAntigravitySetup } from "./setup-antigravity";
 import { runSetup as runOmpSetup } from "./setup-omp";
 import { runSetup as runOpenCodeSetup } from "./setup-opencode";
 import { runSetup as runPiSetup } from "./setup-pi";
@@ -82,6 +83,8 @@ async function dispatchSetup(adapter: HarnessAdapter, dryRun: boolean): Promise<
             return runPiSetup({ dryRun });
         case "omp":
             return runOmpSetup({ dryRun });
+        case "antigravity":
+            return runAntigravitySetup({ dryRun });
     }
 }
 
@@ -110,6 +113,15 @@ function printNextSteps(adapter: HarnessAdapter): void {
             [
                 "Restart OMP (or run /reload-plugins) so Magic Context registers.",
                 "Verify with: npx @cortexkit/magic-context@latest doctor --harness omp",
+            ].join("\n"),
+            "Next steps",
+        );
+    }
+    if (adapter.kind === "antigravity") {
+        note(
+            [
+                "Restart Antigravity so the Magic Context plugin loads.",
+                "Verify with: npx @cortexkit/magic-context@latest doctor --harness antigravity",
             ].join("\n"),
             "Next steps",
         );

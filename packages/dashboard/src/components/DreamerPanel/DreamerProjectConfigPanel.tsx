@@ -33,6 +33,7 @@ export default function DreamerProjectConfigPanel(props: {
   opencodeModels: string[];
   piModels: string[];
   ompModels: string[];
+  antigravityModels: string[];
   onClose: () => void;
   onSaved: () => void;
 }) {
@@ -118,7 +119,7 @@ export default function DreamerProjectConfigPanel(props: {
     try {
       let nextConfig = patchDreamerTasksJsonc(configFile()?.content ?? "", effectiveTasks() ?? {});
       const overrides = modelTaskOverrides();
-      for (const target of ["opencode", "pi", "omp"] as const) {
+      for (const target of ["opencode", "pi", "omp", "antigravity"] as const) {
         if (hasOwn(overrides, target)) {
           nextConfig = patchDreamerTasksJsonc(
             nextConfig,
@@ -217,6 +218,13 @@ export default function DreamerProjectConfigPanel(props: {
                 >
                   OMP
                 </button>
+                <button
+                  type="button"
+                  class={`tab-pill ${harness() === "antigravity" ? "active" : ""}`}
+                  onClick={() => setHarness("antigravity")}
+                >
+                  Antigravity
+                </button>
               </div>
               <DreamerTasksField
                 value={effectiveTasks()}
@@ -235,7 +243,9 @@ export default function DreamerProjectConfigPanel(props: {
                     ? props.opencodeModels
                     : harness() === "omp"
                       ? props.ompModels
-                      : props.piModels
+                      : harness() === "antigravity"
+                        ? props.antigravityModels
+                        : props.piModels
                 }
               />
             </Show>

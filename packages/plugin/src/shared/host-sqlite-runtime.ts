@@ -5,7 +5,7 @@ const RECORDED = Symbol.for("magic-context.host-sqlite-runtime-recorded");
 
 export function recordHostSqliteRuntime(
     db: Database,
-    harness: "opencode" | "opencode2" | "pi" | "omp",
+    harness: "opencode" | "opencode2" | "pi" | "omp" | "antigravity",
     write = (line: string) => sessionLog("global", line),
 ): void {
     const processGlobals = globalThis as Record<symbol, unknown>;

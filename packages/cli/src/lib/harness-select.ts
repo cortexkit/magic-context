@@ -2,7 +2,7 @@
  * Harness selection logic for the unified Magic Context CLI.
  *
  * Resolves which adapter(s) a command should target based on:
- *   1. `--harness opencode|pi|omp` flag (hard override, no prompts)
+ *   1. `--harness opencode|pi|omp|antigravity` flag (hard override, no prompts)
  *   2. Auto-detect installed harnesses, prompting only when ambiguous
  *
  * Mirrors AFT's selection model — battle-tested cross-harness UX.
@@ -37,7 +37,7 @@ export interface ResolveOptions {
  * Resolve which adapter(s) to act on for the given command invocation.
  *
  * Decision tree:
- *   - `--harness opencode|pi|omp` → return that single adapter (hard override)
+ *   - `--harness opencode|pi|omp|antigravity` → return that single adapter (hard override)
  *   - 0 installed → prompt user to pick one (gives install hints)
  *   - 1 installed → use it silently
  *   - 2+ installed:
@@ -53,15 +53,15 @@ export async function resolveAdaptersForCommand(
     if (flag.kind === "invalid") {
         throw new Error(
             flag.value === null
-                ? "Missing value for --harness (expected opencode, pi, or omp)"
-                : `Invalid --harness value: ${flag.value} (expected opencode, pi, or omp)`,
+                ? "Missing value for --harness (expected opencode, pi, omp, or antigravity)"
+                : `Invalid --harness value: ${flag.value} (expected opencode, pi, omp, or antigravity)`,
         );
     }
 
     const installed = getInstalledAdapters();
 
     if (installed.length === 0) {
-        log.warn("No supported harness was detected on PATH (opencode, pi, omp).");
+        log.warn("No supported harness was detected on PATH (opencode, pi, omp, antigravity).");
         const pick = await selectOne(`Which harness do you want to ${options.verb}?`, [
             {
                 label: "OpenCode",
@@ -77,6 +77,11 @@ export async function resolveAdaptersForCommand(
                 label: "Oh My Pi (OMP)",
                 value: "omp",
                 hint: "@cortexkit/pi-magic-context",
+            },
+            {
+                label: "Antigravity",
+                value: "antigravity",
+                hint: "@cortexkit/antigravity-magic-context",
             },
         ]);
         return [getAdapter(pick as HarnessKind)];

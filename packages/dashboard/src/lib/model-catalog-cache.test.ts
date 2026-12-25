@@ -69,4 +69,29 @@ describe("model catalog cache", () => {
     expect(retained).toEqual(warm);
     expect(loadCachedModelCatalogs(storage)).toEqual(warm);
   });
+
+  it("preserves optional Antigravity catalogs across cache loads and refreshes", () => {
+    const entries = new Map<string, string>();
+    const storage = {
+      getItem: (key: string) => entries.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        entries.set(key, value);
+      },
+    };
+    const empty = { opencode: [], pi: [], omp: [] };
+    const withAntigravity = {
+      ...empty,
+      antigravity: ["gemini-4-carbon-low", "companion/ocgo-deepseek-v4.1-flash-low"],
+    };
+
+    retainLoadedCatalogs(empty, withAntigravity, storage);
+    expect(loadCachedModelCatalogs(storage)).toEqual(withAntigravity);
+
+    const retained = retainLoadedCatalogs(withAntigravity, empty, storage);
+    expect(retained.antigravity).toEqual([
+      "gemini-4-carbon-low",
+      "companion/ocgo-deepseek-v4.1-flash-low",
+    ]);
+    expect("antigravity" in loadCachedModelCatalogs({ getItem: () => null })).toBe(false);
+  });
 });

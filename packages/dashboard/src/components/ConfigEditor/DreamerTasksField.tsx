@@ -6,7 +6,12 @@ import { patchTaskConfig, scheduleSummary, toggledSchedule } from "./dreamer-sch
 import type { TaskMeta } from "./dreamer-task-data";
 import { TASKS } from "./dreamer-task-data";
 import type { Harness, ModelEntry } from "./harness-model-data";
-import { modelEntryWithModel, modelId } from "./harness-model-data";
+import {
+  modelEntryWithModel,
+  modelId,
+  qualifierKeyForHarness,
+  qualifierLabelForHarness,
+} from "./harness-model-data";
 
 export type { TaskMeta } from "./dreamer-task-data";
 export { TASKS } from "./dreamer-task-data";
@@ -21,6 +26,7 @@ export interface DreamTaskModelConfig {
   model?: ModelEntry;
   variant?: string;
   thinking_level?: string;
+  effort?: string;
   [key: string]: unknown;
 }
 
@@ -113,8 +119,8 @@ export default function DreamerTasksField(props: DreamerTasksFieldProps) {
     props.onModelTasksChange(Object.keys(next).length > 0 ? next : undefined);
   };
 
-  const qualifierLabel = () => (props.harness === "opencode" ? "Variant" : "Thinking level");
-  const qualifierKey = () => (props.harness === "opencode" ? "variant" : "thinking_level");
+  const qualifierLabel = () => qualifierLabelForHarness(props.harness);
+  const qualifierKey = () => qualifierKeyForHarness(props.harness);
 
   return (
     <div class="config-table-wrap" data-harness={props.harness}>

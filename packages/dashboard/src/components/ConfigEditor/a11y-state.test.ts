@@ -117,7 +117,7 @@ describe("Config page toggle-button groups", () => {
       ),
     ];
     const pillCount = [...editor.matchAll(/class=\{`tab-pill /g)].length;
-    expect(pillCount).toBe(6);
+    expect(pillCount).toBe(7);
     expect(pills).toHaveLength(pillCount);
     for (const [, activeWhen, pressedWhen] of pills) {
       expect(pressedWhen).toBe(activeWhen);

@@ -102,7 +102,7 @@ describe("config controls", () => {
   });
 
   it("uses fallback qualifiers for model IDs matching inherited object properties", () => {
-    for (const harness of ["opencode", "pi"] as const) {
+    for (const harness of ["opencode", "pi", "antigravity"] as const) {
       const { values, known } = qualifierOptions(harness, "constructor", {});
       expect(values).toContain("high");
       expect(known).toBe(false);
@@ -110,6 +110,25 @@ describe("config controls", () => {
     expect(qualifierOptions("opencode", "constructor", { constructor: ["deep"] })).toEqual({
       values: ["deep"],
       known: true,
+    });
+  });
+
+  it("Antigravity effort options come from the agy enum without OpenCode variants or Pi levels", () => {
+    expect(qualifierOptions("antigravity", "gemini-4-carbon-low")).toEqual({
+      values: ["none", "low", "medium", "high", "xhigh", "max"],
+      known: false,
+    });
+    expect(
+      qualifierOptions("antigravity", "companion/ocgo-deepseek-v4.1-flash-low", {
+        "companion/ocgo-deepseek-v4.1-flash-low": ["custom-variant"],
+      }),
+    ).toEqual({
+      values: ["none", "low", "medium", "high", "xhigh", "max"],
+      known: false,
+    });
+    expect(qualifierOptions("antigravity", "constructor", { constructor: ["deep"] })).toEqual({
+      values: ["none", "low", "medium", "high", "xhigh", "max"],
+      known: false,
     });
   });
 

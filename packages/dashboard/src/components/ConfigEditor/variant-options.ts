@@ -1,7 +1,7 @@
 import piLevels from "../../generated/pi-thinking-levels.json";
 import { canonicalModelIdToPi } from "../../lib/model-ids";
 import { ownRecordValue } from "../../lib/own-record-value";
-import type { Harness } from "./harness-model-data";
+import { ANTIGRAVITY_EFFORT_LEVELS, type Harness } from "./harness-model-data";
 
 const PI_LEVELS: Record<string, string[]> = Object.fromEntries(
   Object.entries(piLevels).flatMap(([levels, models]) =>
@@ -16,6 +16,9 @@ export function qualifierOptions(
   model: string | undefined,
   variants?: Record<string, string[]>,
 ): { values: string[]; known: boolean } {
+  if (harness === "antigravity") {
+    return { values: [...ANTIGRAVITY_EFFORT_LEVELS], known: false };
+  }
   const exact = model
     ? harness === "opencode"
       ? ownRecordValue(variants, model)

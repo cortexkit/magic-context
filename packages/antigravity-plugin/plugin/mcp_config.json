@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "magic-context": {
+      "command": "bash",
+      "args": [
+        "-c",
+        "exec \"${PLUGIN_ROOT}/scripts/run-mcp.sh\""
+      ]
+    }
+  }
+}

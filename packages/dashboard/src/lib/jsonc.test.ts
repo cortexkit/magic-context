@@ -109,6 +109,45 @@ describe("dashboard JSONC patching", () => {
     });
   });
 
+  it("patches Antigravity dreamer task entries while preserving its effort and sibling harnesses", () => {
+    const source = JSON.stringify({
+      dreamer: {
+        opencode: { model: "anthropic/opencode-dreamer" },
+        antigravity: {
+          model: "gemini-4-carbon-low",
+          effort: "high",
+          tasks: {
+            verify: { model: "companion/ocgo-deepseek-v4.1-flash-low", effort: "low" },
+          },
+        },
+        tasks: { verify: { schedule: "0 3 * * *" } },
+      },
+    });
+
+    const next = patchDreamerTasksJsonc(
+      source,
+      { verify: { schedule: "0 4 * * *" } },
+      "antigravity",
+      {
+        verify: {
+          model: { model: "companion/ocgo-deepseek-v4.1-flash-low", effort: "max" },
+        },
+      },
+    );
+    const dreamer = asRecord(asRecord(parse(next)).dreamer);
+
+    expect(dreamer.opencode).toEqual({ model: "anthropic/opencode-dreamer" });
+    expect(dreamer.antigravity).toEqual({
+      model: "gemini-4-carbon-low",
+      effort: "high",
+      tasks: {
+        verify: {
+          model: { model: "companion/ocgo-deepseek-v4.1-flash-low", effort: "max" },
+        },
+      },
+    });
+  });
+
   it("#given malformed JSONC #when parsing or patching #then the save path is refused", () => {
     const malformed = `{ "dreamer": { "tasks": `;
     expect(() => parseJsonc(malformed)).toThrow(/Config JSONC parse failed/);
