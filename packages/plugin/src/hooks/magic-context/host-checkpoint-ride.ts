@@ -92,8 +92,13 @@ export function servedHeadChanged(before: ServedHead, after: ServedHead): boolea
     return a === null || a !== servedHeadDigest(after);
 }
 
-/** The compaction hook records what its commit did, next to its `host_compaction` request. */
+/**
+ * The compaction hook records what its commit did, next to its `host_compaction`
+ * request. A record lives until a request carried its head, so a second
+ * /compact that changed nothing leaves an earlier change in place.
+ */
 export function noteHostCheckpointCommit(sessionId: string, commit: HostCheckpointCommit): void {
+    if (!commit.changed && commits.peek(sessionId)?.changed) return;
     commits.set(sessionId, commit);
 }
 

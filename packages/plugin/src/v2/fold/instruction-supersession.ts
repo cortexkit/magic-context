@@ -109,12 +109,6 @@ export function liveRetiredInstructionThrough(db: Database, sessionID: string): 
     return value.kind === "own" ? value.through : -1;
 }
 
-/** Whether the stored `seq` alone keeps a row retired, so no checkpoint record has to list it. */
-export function retiredByStoredSequence(db: Database, sessionID: string) {
-    const through = liveRetiredInstructionThrough(db, sessionID);
-    return (row: SupersessionRow) => isRetiredThrough(row, through);
-}
-
 function isRetiredThrough(row: SupersessionRow, through: number): boolean {
     return row.seq <= through && isMarkedInstructionUpdate(row);
 }

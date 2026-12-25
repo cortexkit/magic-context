@@ -104,6 +104,13 @@ describe("the compaction hook's record", () => {
             previousCoverage: 3,
         });
         servePass("t", { m0Text: "M0", m1Text: "M1" });
+        // A second /compact before any request: it found the new head in place.
+        noteHostCheckpointCommit("s", { changed: false, previousCoverage: 4 });
+        expect(hostCheckpointHeadChange("s", () => head("m0", "m1"))).toEqual({
+            changed: true,
+            source: "commit",
+            previousCoverage: 3,
+        });
         noteHostCheckpointCommit("t", { changed: false, previousCoverage: 3 });
         expect(changed("t", { m0Text: "DIFFERENT", m1Text: "M1" })).toBe(false);
     });

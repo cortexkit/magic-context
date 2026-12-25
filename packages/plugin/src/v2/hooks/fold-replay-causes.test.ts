@@ -1,5 +1,9 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { queuePendingOp } from "../../features/magic-context/storage-ops";
+import { owedHostCheckpointHead } from "../../features/magic-context/storage-unserved-rewrite";
+import * as channel2Cycle from "../../hooks/magic-context/channel2-cycle";
+import { setCoveredInstructionSupersessionEnabledForTests } from "../fold/instruction-supersession";
+import { stageManualBaseline } from "../fold/manual-baseline";
 import { replaceCodeModeCatalog } from "./__tests__/code-mode-catalog.fixture";
 import { runFuzzSession } from "./__tests__/fold-replay-fuzz";
 import { drainLastGoodSaves, oc2ContextFixture } from "./__tests__/oc2-context.fixture";
@@ -147,6 +151,166 @@ test("a restart between a manual fold and the next request keeps the rebuild que
         const last = await step(f);
         expect(permitted(last)).toBe(false);
     } finally {
+        await f.cleanup();
+    }
+}, 60000);
+
+/** A drop is queued, a newer summary is published, and /compact replaces the head. */
+async function compactedWithQueuedDrop(seed: number) {
+    const f = await oc2ContextFixture(seed, options);
+    try {
+        f.compartment(4);
+        await f.pass();
+        f.compartment(10);
+        const { tag } = f.db
+            .prepare("SELECT tag_number AS tag FROM tags WHERE session_id = ? AND message_id = ?")
+            .get(f.session, `${f.rows[13]!.id}:p0`) as { tag: number };
+        queuePendingOp(f.db, f.session, tag, "drop");
+        const before = await step(f);
+        await f.nativeFold(3, 0, "", "manual");
+        return { f, before };
+    } catch (error) {
+        await f.cleanup();
+        throw error;
+    }
+}
+const queuedDrops = (f: Fixture) =>
+    (
+        f.db
+            .prepare("SELECT COUNT(*) AS n FROM pending_ops WHERE session_id = ?")
+            .get(f.session) as { n: number }
+    ).n;
+
+for (const restarts of ["none", "between the two", "after both"] as const)
+    test(`a second /compact that changes no head keeps the rebuild the first one is owed (restart: ${restarts})`, async () => {
+        const { f, before } = await compactedWithQueuedDrop(77106);
+        const rearm = spyOn(channel2Cycle, "rearmChannel2AfterCoverageAdvancingHardFold");
+        try {
+            if (restarts === "between the two") await f.restart();
+            await f.nativeFold(3, 0, "", "manual");
+            if (restarts === "after both") await f.restart();
+            const after = await step(f);
+            expect(messages(after)[0]).not.toBe(messages(before)[0]);
+            expect(permitted(after)).toBe(true);
+            expect(queuedDrops(f)).toBe(0);
+            // The rebuild knows how far the head the provider had reached, so
+            // reminders start over for the newly summarized rows.
+            expect(rearm.mock.calls.at(-1)?.[0]).toMatchObject({
+                previousCoverage: 0,
+                currentCoverage: 1,
+            });
+            expectAppendOnly(after, await step(f));
+            await f.restart();
+            expectAppendOnly(after, await step(f));
+        } finally {
+            rearm.mockRestore();
+            await f.cleanup();
+        }
+    }, 60000);
+
+test("a head another process committed goes out with its rebuild, once", async () => {
+    const f = await oc2ContextFixture(77107, options);
+    try {
+        f.compartment(4);
+        await f.pass();
+        const before = await step(f);
+        // Only the store tells this process of a /compact another one answered.
+        stageManualBaseline(f.db, f.session, () => {
+            f.db
+                .prepare(
+                    "UPDATE session_meta SET cached_m0_bytes = CAST(REPLACE(CAST(cached_m0_bytes AS TEXT), 'Review history 0', 'Rewritten history') AS BLOB) WHERE session_id = ?",
+                )
+                .run(f.session);
+            return "";
+        }).commit();
+        f.compartment(10);
+        const { tag } = f.db
+            .prepare("SELECT tag_number AS tag FROM tags WHERE session_id = ? AND message_id = ?")
+            .get(f.session, `${f.rows[13]!.id}:p0`) as { tag: number };
+        queuePendingOp(f.db, f.session, tag, "drop");
+        const next = await step(f);
+        expect(messages(next)[0]).toContain("Rewritten history");
+        expect(messages(before)[0]).not.toContain("Rewritten history");
+        expect(permitted(next)).toBe(true);
+        expect(queuedDrops(f)).toBe(0);
+        expect(next.bytes).toContain("Review history 1");
+        expect(ids(next)).not.toContain(f.rows[10]!.id);
+        expect(ids(next)).toContain(f.rows[11]!.id);
+        expect(owedHostCheckpointHead(f.db, f.session)).toBeUndefined();
+        expectAppendOnly(next, await step(f));
+        await f.restart();
+        expectAppendOnly(next, await step(f));
+    } finally {
+        await f.cleanup();
+    }
+}, 60000);
+
+test("a summary published between a manual fold and a restart lands in the rebuild the fold is owed", async () => {
+    const { f } = await compactedWithQueuedDrop(77108);
+    try {
+        f.compartment(16);
+        await f.restart();
+        const after = await step(f);
+        expect(permitted(after)).toBe(true);
+        expect(after.bytes).toContain("Review history 2");
+        expect(ids(after)).not.toContain(f.rows[16]!.id);
+        expectAppendOnly(after, await step(f));
+    } finally {
+        await f.cleanup();
+    }
+}, 60000);
+
+test("a manual fold in a subagent, whose requests carry no head, starts no rebuild", async () => {
+    const f = await oc2ContextFixture(77109, options);
+    try {
+        f.raw
+            .prepare("UPDATE session_v2 SET parent_id = 'ses-fixture-parent' WHERE id = ?")
+            .run(f.session);
+        await f.pass();
+        f.compartment(4);
+        await f.nativeFold(3, 0, "", "manual");
+        await step(f);
+        expect(owedHostCheckpointHead(f.db, f.session)).toBeDefined();
+        const before = await step(f);
+        const after = await step(f);
+        expectAppendOnly(before, after);
+        expect(after.logs.join("\n")).not.toContain("host checkpoint head:");
+    } finally {
+        await f.cleanup();
+    }
+}, 60000);
+
+test("a manual fold that changes no head keeps the covered rows an older release still sends", async () => {
+    const f = await oc2ContextFixture(77110, options);
+    try {
+        const [first, second] = [0, 1].map((n) => replaceCodeModeCatalog([`CATALOG_${n}`]));
+        // That release left a retired row out only until a summary covered it.
+        setCoveredInstructionSupersessionEnabledForTests(false);
+        f.compartment(4);
+        f.instruction(first!, catalog);
+        await f.pass();
+        await f.nativeFold(3, 0, "");
+        await step(f);
+        // Changed and changed back: the next fold renders the same system prompt.
+        f.instruction(second!, catalog);
+        f.instruction(first!, catalog);
+        expect((await step(f, 900000)).bytes).not.toContain("CATALOG_1");
+        f.compartment(f.rows.length - 1);
+        // A changed system prompt renders every summary into the head, so the fold finds it current.
+        f.setSystem("Changed system prompt.");
+        await step(f);
+        await step(f);
+        const before = await step(f);
+        expect(before.bytes).toContain("CATALOG_1");
+        setCoveredInstructionSupersessionEnabledForTests(true);
+        await f.restart();
+        await f.nativeFold(3, 0, "", "manual");
+        expectAppendOnly(before, await step(f));
+        const rebuilt = await step(f, 900000);
+        expect(permitted(rebuilt)).toBe(true);
+        expect(rebuilt.bytes).not.toContain("CATALOG_1");
+    } finally {
+        setCoveredInstructionSupersessionEnabledForTests(true);
         await f.cleanup();
     }
 }, 60000);

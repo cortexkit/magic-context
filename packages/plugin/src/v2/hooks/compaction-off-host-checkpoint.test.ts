@@ -12,6 +12,7 @@
 import { expect, spyOn, test } from "bun:test";
 import { writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { recordReturningHead } from "../../features/magic-context/storage-unserved-rewrite";
 import { oc2ContextFixture } from "./__tests__/oc2-context.fixture";
 import * as payloadModule from "./payload";
 import { HEAD_IDS } from "./payload";
@@ -68,6 +69,32 @@ test("compaction off: the host's checkpoint and the rows after it are served unc
             JSON.stringify(served.input),
         );
         expect(JSON.stringify(served.draft.messages.filter(isHead))).toContain(DOCS);
+    } finally {
+        await f.cleanup();
+    }
+}, 60_000);
+
+test("compaction off: a head still owed from before the switch asks no pass for a rebuild", async () => {
+    const f = await oc2ContextFixture(9444, {
+        area: "compaction-off-checkpoint",
+        temporal: false,
+        configOverrides: OFF,
+    });
+    writeDocs();
+    try {
+        await f.pass();
+        // What a manual /compact with compaction on leaves behind before any request.
+        recordReturningHead(f.db, f.session);
+        f.respond();
+        const before = await f.pass();
+        writeFileSync(join(dirname(process.env.HOME as string), "ARCHITECTURE.md"), "# Changed\n");
+        f.respond();
+        const after = await f.pass();
+        expect(JSON.stringify(after.draft.messages.slice(0, before.draft.messages.length))).toBe(
+            JSON.stringify(before.draft.messages),
+        );
+        for (const { logs } of [before, after])
+            expect(logs.join("\n")).not.toContain("host checkpoint head:");
     } finally {
         await f.cleanup();
     }

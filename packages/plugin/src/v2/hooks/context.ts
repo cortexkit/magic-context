@@ -2168,8 +2168,6 @@ async function setupContext(
     const agents = new Map<string, string>();
     const sessionDirectories = new Map<string, string>();
     const historyRefreshSessions = new Set<string>();
-    // Sessions this process has looked up in resumeHostCheckpointRide.
-    const hostCheckpointRidesResumed = new Set<string>();
     registerSystemDateRefresh(historyRefreshSessions);
     const pendingMaterializationSessions = new Set<string>();
     const lastHeuristicsTurnId = new Map<string, string>();
@@ -3013,7 +3011,6 @@ async function setupContext(
                                 lastHeuristicsTurnId.delete(sessionID);
                                 restoredRows.forget(sessionID);
                                 generateReplay.forget(sessionID);
-                                hostCheckpointRidesResumed.delete(sessionID);
                                 dropSlot(sessionID, "session_deleted");
                                 systemPromptRefreshSessions.delete(sessionID);
                                 systemPrompt?.clearSession(sessionID);
@@ -3224,26 +3221,18 @@ async function setupContext(
      * it (see host-checkpoint-ride.ts).
      */
     const rideChangedHead = (sessionID: string, previousCoverage: number | null) => {
-        historyRefreshSessions.add(sessionID);
         noteHostCheckpointCommit(sessionID, { changed: true, previousCoverage });
         requestPendingMaterialization(pendingMaterializationSessions, sessionID, "host_compaction");
     };
     /**
-     * Ask again for the rebuild a changed head is owed when the process ended
-     * before a request carried it (a restart right after a manual /compact).
+     * Ask for the rebuild a changed head is still owed. Every pass asks the
+     * store, because this process may not know: it can have started after the
+     * manual /compact, or another process on the same store committed the head.
+     * A subagent's requests carry no head, so none of them could settle it.
      */
-    const resumeHostCheckpointRide = (sessionID: string) => {
-        if (hostCheckpointRidesResumed.has(sessionID)) return;
-        hostCheckpointRidesResumed.add(sessionID);
-        if (
-            hasPendingMaterializationOrigin(
-                pendingMaterializationSessions,
-                sessionID,
-                "host_compaction",
-            )
-        )
-            return;
-        const owed = owedHostCheckpointHead(storage.require(), sessionID);
+    const resumeHostCheckpointRide = (db: Database, sessionID: string) => {
+        if (storedSubagentMode(db, sessionID) === true) return;
+        const owed = owedHostCheckpointHead(db, sessionID);
         if (owed) rideChangedHead(sessionID, owed.previousCoverage);
     };
     const runCompaction = async (draft: SessionContext, recovery?: RunningLegacyRecovery) => {
@@ -4477,7 +4466,8 @@ async function setupContext(
             // A committed revert's lowering that could not be saved is tried
             // again before anything reads the stored value.
             retryRetiredInstructionLowering(db, draft.sessionID);
-            if (!rustModeModuleClient && !compactionOff) resumeHostCheckpointRide(draft.sessionID);
+            if (!rustModeModuleClient && !compactionOff)
+                resumeHostCheckpointRide(db, draft.sessionID);
             const reader = openStoreReader();
             let checkpoint: SessionContext["messages"][number] | undefined;
             let submitted: string | undefined;
@@ -4779,7 +4769,6 @@ async function setupContext(
                 if (
                     !rustModeModuleClient &&
                     !compactionOff &&
-                    localCut &&
                     lastRequestLackedHistoryHead(db, draft.sessionID, draft.messages)
                 ) {
                     sessionLog(
@@ -5881,7 +5870,6 @@ async function setupContext(
 
 import {
     clearPendingMaterialization,
-    hasPendingMaterializationOrigin,
     requestPendingMaterialization,
 } from "../../hooks/magic-context/pending-materialization";
 import {

@@ -3,7 +3,11 @@ import { clearCachedM0M1 } from "../../features/magic-context/storage-meta-share
 import { queuePendingOp } from "../../features/magic-context/storage-ops";
 import * as helpers from "../../hooks/magic-context/transform-message-helpers";
 import * as postprocess from "../../hooks/magic-context/transform-postprocess-phase";
-import { drainLastGoodSaves, oc2ContextFixture } from "./__tests__/oc2-context.fixture";
+import {
+    drainLastGoodSaves,
+    installTransientFailure,
+    oc2ContextFixture,
+} from "./__tests__/oc2-context.fixture";
 import * as channel2 from "./channel2";
 import * as missingHead from "./missing-history-head";
 import { HEAD_IDS } from "./payload";
@@ -181,50 +185,54 @@ for (const [model, bound] of [
     }, 60000);
 }
 
-for (const at of ["after it saved its tags", "after the transform"] as const)
-    for (const restart of [false, true])
-        test(`a pass refused ${at}${restart ? ", then a restart," : ""} is followed by the same request and no second rebuild`, async () => {
-            const bound = { provider: "anthropic", model: "claude-opus-5-5" };
-            const run = async (refuse: boolean) => {
-                const { f } = await updatedFixture(77203, thinking, bound);
-                try {
-                    answer(f);
-                    if (refuse) {
-                        const fail = () => {
-                            throw new Error("the pass ends here");
-                        };
-                        const spy =
-                            at === "after the transform"
-                                ? spyOn(channel2, "deliverPendingChannel2").mockImplementationOnce(
-                                      fail,
-                                  )
-                                : spyOn(
-                                      postprocess,
-                                      "runPostTransformPhase",
-                                  ).mockImplementationOnce(fail);
-                        try {
-                            expect((await f.attempt()).error).toBeDefined();
-                        } finally {
-                            spy.mockRestore();
-                        }
-                        if (restart) await f.restart();
+for (const [at, restart, model] of [
+    ["after it saved its tags", false, "claude-opus-5-5"],
+    ["after it saved its tags", true, "claude-opus-5-5"],
+    ["after it saved its tags", true, "claude-sonnet-4-5"],
+    ["after the transform", false, "claude-opus-5-5"],
+    ["after the transform", true, "claude-opus-5-5"],
+] as const)
+    test(`a pass refused ${at}${restart ? ", then a restart," : ""} is followed by the same request and no second rebuild (${model})`, async () => {
+        const bound = { provider: "anthropic", model };
+        const run = async (refuse: boolean) => {
+            const { f } = await updatedFixture(77203, thinking, bound);
+            try {
+                answer(f);
+                if (refuse) {
+                    const fail = () => {
+                        throw new Error("the pass ends here");
+                    };
+                    const spy =
+                        at === "after the transform"
+                            ? spyOn(channel2, "deliverPendingChannel2").mockImplementationOnce(fail)
+                            : spyOn(postprocess, "runPostTransformPhase").mockImplementationOnce(
+                                  fail,
+                              );
+                    try {
+                        expect((await f.attempt()).error).toBeDefined();
+                    } finally {
+                        spy.mockRestore();
                     }
-                    const first = await f.pass();
-                    await drainLastGoodSaves();
-                    const second = await step(f);
-                    return { first, second };
-                } finally {
-                    await f.cleanup();
+                    if (restart) await f.restart();
                 }
-            };
-            const expected = await run(false);
-            const actual = await run(true);
-            expect(hasHead(expected.first)).toBe(true);
-            expect(actual.first.bytes).toBe(expected.first.bytes);
-            expect(actual.first.bytes).not.toContain(thinking);
-            expectAppendOnly(actual.first, actual.second);
-            expect(actual.second.bytes).toBe(expected.second.bytes);
-        }, 60000);
+                const first = await f.pass();
+                await drainLastGoodSaves();
+                const second = await step(f);
+                return { first, second };
+            } finally {
+                await f.cleanup();
+            }
+        };
+        const expected = await run(false);
+        const actual = await run(true);
+        expect(hasHead(expected.first)).toBe(true);
+        expect(actual.first.bytes).toBe(expected.first.bytes);
+        // Once a pass went through the transform, its rebuild is paid for.
+        expect(permitted(actual.first)).toBe(at === "after it saved its tags");
+        if (model === "claude-opus-5-5") expect(actual.first.bytes).not.toContain(thinking);
+        expectAppendOnly(actual.first, actual.second);
+        expect(actual.second.bytes).toBe(expected.second.bytes);
+    }, 60000);
 
 test("a session with a user message behind the summaries sends the same bytes across the update", async () => {
     const f = await oc2ContextFixture(77204, options);
@@ -313,6 +321,68 @@ test("with compaction off no row is tagged and the head still replays unchanged"
     }
 }, 60000);
 
+test("a turn of tool steps without text is known by the tags of its calls, also behind an unfinished one", async () => {
+    const f = await oc2ContextFixture(77211, options);
+    const call = (status: "completed" | "running") =>
+        f.respondStored({
+            content: [
+                {
+                    type: "tool",
+                    id: `call-${f.rows.length}`,
+                    name: "read",
+                    state: {
+                        status,
+                        input: { path: "file" },
+                        ...(status === "completed"
+                            ? { content: [{ type: "text", text: "Contents" }] }
+                            : {}),
+                    },
+                },
+            ],
+            finish: "tool-calls",
+        });
+    try {
+        await foldInLongTurn(f);
+        await step(f);
+        call("completed");
+        const finished = await f.pass();
+        await drainLastGoodSaves();
+        await f.restart();
+        const known = await step(f);
+        expectAppendOnly(finished, known);
+        // The host was stopped inside this call; nothing tags it.
+        call("running");
+        const unfinished = await f.pass();
+        await drainLastGoodSaves();
+        await f.restart();
+        expectAppendOnly(unfinished, await step(f));
+    } finally {
+        await f.cleanup();
+    }
+}, 60000);
+
+test("a fold right after a request replayed from the last good one, whose new row has no tag, changes nothing", async () => {
+    const f = await oc2ContextFixture(77212, options);
+    const transient = installTransientFailure();
+    try {
+        f.compartment(4);
+        await f.pass();
+        await step(f);
+        f.compartment(f.rows.findLastIndex((row) => row.type === "user"));
+        await step(f, 900000);
+        await step(f);
+        transient.state.failNext = true;
+        const replayed = await step(f);
+        expect(log(replayed)).toContain("lkg_replay_served");
+        expect(hasHead(replayed)).toBe(true);
+        await f.nativeFold(3, 0, "");
+        expectAppendOnly(replayed, await step(f));
+    } finally {
+        transient.restore();
+        await f.cleanup();
+    }
+}, 60000);
+
 test("a request without tags counts as sent without the head only when nothing else explains it", async () => {
     const f = await oc2ContextFixture(77210, options);
     const row = (id: string, role: "user" | "assistant") => ({
@@ -333,6 +403,9 @@ test("a request without tags counts as sent without the head only when nothing e
         // A prompt the provider has not seen does not count, one it has seen does.
         expect(lacked(sent, reply, row("new", "user"))).toBe(true);
         expect(lacked(row("old", "user"), sent, reply)).toBe(false);
+        // Text that is only a copied tag mark gets no tag, so the row before it decides.
+        const mark = { ...sent, id: "mark", content: [{ type: "text", text: "§12§" }] };
+        expect(lacked(mark, reply)).toBe(false);
         // Nothing was sent since the fold.
         expect(lacked(reply)).toBe(false);
         const tagged = row(f.rows.findLast(({ type }) => type === "assistant")!.id, "assistant");

@@ -21,7 +21,6 @@ import {
     mergeInstructionsLeftOut,
     raisesInstructionsLeftOut,
     recordInstructionsLeftOut,
-    retiredByStoredSequence,
     retiredLiveInstructionIDs,
 } from "./instruction-supersession";
 import type { NativeFoldCache, NativeRowRecord } from "./memory-cache";
@@ -109,7 +108,7 @@ export function copyNativeInput(messages: readonly V2Message[]): V2Message[] {
         const source = original && (instructionRowSource(original) as StoreRow | undefined);
         const id = (original && nativeRowID(original)) ?? source?.id;
         if (id !== undefined) coordinates.set(copy, id);
-        const seq = (original && sequences.get(original)) ?? source?.seq;
+        const seq = original && sequences.get(original);
         if (seq !== undefined) sequences.set(copy, seq);
     });
     return copies;
@@ -592,16 +591,14 @@ export class NativeFoldReplay {
         const superseded = supersededInstructionIDs(instructions);
         const liveRetired = retiredLiveInstructionIDs(this.storage.db, sessionID);
         const alreadyLeftOut = instructionRetirement(previous);
-        const keptOut = retiredByStoredSequence(this.storage.db, sessionID);
         for (const instruction of [...instructions].reverse()) {
             const text = instruction.data.text ?? "";
-            // A row that only the previous record left out stays listed even once
-            // the summary covers it: covered rows are served unless something
-            // retires them. Beyond summary coverage, also retire a same-identity
+            // A row the previous record left out stays listed even once the summary
+            // covers it: covered rows are served unless something retires them. Beyond summary coverage, also retire a same-identity
             // replacement (the host's catalog notice) or content re-stated by
             // the fresh fold.
             if (
-                (alreadyLeftOut(instruction) && !keptOut(instruction)) ||
+                alreadyLeftOut(instruction) ||
                 (instruction.seq > floor.after &&
                     (liveRetired.has(instruction.id) ||
                         (headChanged &&
