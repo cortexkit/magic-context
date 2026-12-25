@@ -82,6 +82,17 @@ impl Fixture {
             .unwrap();
         seed(&mut old, &folders, i64::try_from(messages).unwrap());
 
+        let opencode = root.join("opencode.db");
+        Connection::open(&opencode)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, time_updated INTEGER NOT NULL);
+                 CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, time_updated INTEGER NOT NULL);
+                 INSERT INTO session VALUES ('only-oc1', NULL, 1);
+                 INSERT INTO session_v2 VALUES ('oc2-chat', NULL, 60);",
+            )
+            .unwrap();
+
         let engine = Arc::new(RunEngine {
             old_store_path: old_path,
             module: Arc::new(ContextDb::create_for_tests(&root.join("mc.db")).unwrap()),
@@ -93,7 +104,7 @@ impl Fixture {
         let backend = Arc::new(FixtureBackend {
             engine,
             folder: folders[0].clone(),
-            listings: Listings { messages },
+            listings: Listings { messages, opencode },
             list: sealed_list(messages, messages),
             list_reads: AtomicUsize::new(0),
         });
@@ -319,6 +330,7 @@ fn seed(old: &mut Connection, folders: &[PathBuf; 2], messages: i64) {
 
 struct Listings {
     messages: u64,
+    opencode: PathBuf,
 }
 
 #[async_trait::async_trait]
@@ -327,7 +339,7 @@ impl ListingPages for Listings {
         assert_eq!(after, None, "each fixture feed fits on one provider page");
         let body = match feed {
             Feed::Opencode2 => json!({
-                "source":{"state":"none","location":"/listing/opencode.db","skipped":0},
+                "source":{"state":"ok","location":self.opencode,"skipped":0},
                 "sessions":[{"session":CHAT,"title":"Archived work","folder":"/work-a",
                     "created_at_ms":1,"updated_at_ms":60,"message_count":self.messages,
                     "subagent":"no","writer_version":"2.4.5","supported":true,

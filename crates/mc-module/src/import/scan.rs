@@ -1,7 +1,7 @@
 //! Fresh listings and local history facts for `import.scan`.
 
 use std::cmp::{Ordering, Reverse};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -512,11 +512,8 @@ fn merge(
             .iter()
             .map(|(_, row)| read_history(conn, row))
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let opencode1_chats = if opencode_count_proven {
-            Some(opencode1_count(conn, &providers, &subagents, &opencode)?)
-        } else {
-            None
-        };
+        let opencode1_chats =
+            opencode_count_proven.then(|| opencode1_count(&providers, &subagents, &opencode));
         Ok((page, history, opencode1_chats))
     })
     .map_err(|old_store::Busy| busy())?;
@@ -529,8 +526,7 @@ fn merge(
             value: Err(error), ..
         } if is_busy(&error) => return Err(busy()),
         other => {
-            // With no 0.49 store there is no OpenCode 1 chat to convert,
-            // whatever the OpenCode 2 side answered.
+            // Without the old plugin store, there is no plugin migration to prepare.
             let opencode1_chats = matches!(&other, OldStoreRead::None).then_some(0);
             if let OldStoreRead::Plugin {
                 value: Err(error), ..
@@ -639,7 +635,7 @@ fn proven_subagents(conn: &Connection) -> rusqlite::Result<HashSet<String>> {
 
 #[derive(Default)]
 struct OpencodeSessions {
-    converted: HashSet<String>,
+    unconverted: HashSet<String>,
     children: HashSet<String>,
     continued_on_v1: HashSet<String>,
 }
@@ -647,22 +643,21 @@ struct OpencodeSessions {
 fn read_opencode_sessions(conn: &Connection) -> rusqlite::Result<OpencodeSessions> {
     let mut sessions = OpencodeSessions::default();
     if !has_table(conn, "session_v2")? {
-        // Nothing is converted yet. A child session is a subagent's.
-        sessions.children = conn
-            .prepare("SELECT id FROM session WHERE parent_id != ''")?
-            .query_map([], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
+        let mut v1 = conn.prepare("SELECT id, coalesce(parent_id != '', 0) FROM session")?;
+        let mut rows = v1.query([])?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            if row.get::<_, bool>(1)? {
+                sessions.children.insert(id.clone());
+            }
+            sessions.unconverted.insert(id);
+        }
         return Ok(sessions);
     }
-    let mut v2 = conn.prepare("SELECT id, coalesce(parent_id != '', 0) FROM session_v2")?;
-    let mut rows = v2.query([])?;
-    while let Some(row) = rows.next()? {
-        let id: String = row.get(0)?;
-        if row.get::<_, bool>(1)? {
-            sessions.children.insert(id.clone());
-        }
-        sessions.converted.insert(id);
-    }
+    sessions.children = conn
+        .prepare("SELECT id FROM session_v2 WHERE parent_id != ''")?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
 
     if has_table(conn, "session")? {
         read_opencode1_sessions(conn, &mut sessions)?;
@@ -695,7 +690,7 @@ fn read_opencode1_sessions(
     sessions: &mut OpencodeSessions,
 ) -> rusqlite::Result<()> {
     let mut statement = conn.prepare(
-        "SELECT v1.id, v1.time_updated, v2.time_updated, coalesce(v1.parent_id != '', 0)
+        "SELECT v1.id, v1.time_updated, v2.time_updated, coalesce(v1.parent_id != '', 0), v2.id IS NULL
          FROM session v1 LEFT JOIN session_v2 v2 ON v2.id = v1.id",
     )?;
     // Break timestamp ties only when the latest message can be found from
@@ -715,7 +710,10 @@ fn read_opencode1_sessions(
         let id: String = row.get(0)?;
         let Some(v2_updated) = row.get::<_, Option<i64>>(2)? else {
             if row.get::<_, bool>(3)? {
-                sessions.children.insert(id);
+                sessions.children.insert(id.clone());
+            }
+            if row.get::<_, bool>(4)? {
+                sessions.unconverted.insert(id);
             }
             continue;
         };
@@ -731,7 +729,6 @@ fn read_opencode1_sessions(
             _ => false,
         };
         if continued {
-            sessions.converted.remove(&id);
             sessions.continued_on_v1.insert(id);
         }
     }
@@ -806,104 +803,32 @@ fn read_history(conn: &Connection, listed: &Listed) -> rusqlite::Result<Option<H
     }))
 }
 
-// Only session-owned rows with a harness can establish which host held the
-// chat. Use columns present in schema 95 so the oldest store needs no upgrade.
-const SHORT_TABLES: [&str; 14] = [
-    "pending_ops",
-    "session_meta",
-    "session_projects",
-    "compression_depth",
-    "session_facts",
-    "recomp_compartments",
-    "recomp_facts",
-    "primer_candidates",
-    "compartment_events",
-    "subagent_invocations",
-    "historian_runs",
-    "transform_decisions",
-    "pending_session_cleanup",
-    "message_history_index",
-];
-
-/// The tables with a chat's text or a row for each of its messages, and the
-/// column that orders a chat's rows in an index. They hold gigabytes in an old
-/// store, so the scan only seeks in them. A chat goes from one host to another
-/// once, so its first and last row name every host it had.
-const LONG_TABLES: [(&str, &str); 5] = [
-    ("source_contents", "tag_id"),
-    ("tags", "tag_number"),
-    ("compartments", "sequence"),
-    ("compartment_chunk_embeddings", "rowid"),
-    ("message_history_source", "message_ordinal"),
-];
-
-/// The harness of a chat's first and of its last row.
-fn end_hosts(table: &str, order: &str) -> String {
-    let end = |direction: &str| {
-        format!(
-            "(SELECT harness FROM {table} WHERE session_id = ?1 ORDER BY {order} {direction} LIMIT 1)"
-        )
-    };
-    format!("SELECT {}, {}", end("ASC"), end("DESC"))
-}
-
-fn next_session(table: &str) -> String {
-    format!("SELECT min(session_id) FROM {table} WHERE session_id > ?1")
-}
-
+// Only OpenCode knows which chats still exist to convert. The plugin may
+// retain history for deleted chats or have none for chats that still exist.
 fn opencode1_count(
-    conn: &Connection,
     providers: &Providers,
     subagents: &HashSet<String>,
     opencode: &OpencodeSessions,
-) -> rusqlite::Result<u64> {
+) -> u64 {
+    if opencode.unconverted.is_empty() {
+        return 0;
+    }
     let named: HashSet<&str> = providers
         .iter()
         .flatten()
         .flatten()
         .map(|row| row.chat.session.as_str())
         .collect();
-    let candidate = |session: &str| {
-        !named.contains(session)
-            && !subagents.contains(session)
-            && !opencode.converted.contains(session)
-            && !opencode.continued_on_v1.contains(session)
-            && !opencode.children.contains(session)
-            && !background_holder(session)
-    };
-
-    // Whether every row seen so far names OpenCode 1.
-    let mut sessions: HashMap<String, bool> = HashMap::new();
-    let mut short = SHORT_TABLES
-        .map(|table| format!("SELECT session_id, harness FROM {table}"))
-        .join(" UNION ");
-    short.push_str(" UNION SELECT session_id, harness FROM notes WHERE type = 'session'");
-    let mut statement = conn.prepare(&short)?;
-    let mut rows = statement.query([])?;
-    while let Some(row) = rows.next()? {
-        let Some(session) = row.get::<_, Option<String>>(0)? else {
-            continue;
-        };
-        if candidate(&session) {
-            *sessions.entry(session).or_insert(true) &= row.get_ref(1)?.as_str()? == "opencode";
-        }
-    }
-    for (table, order) in LONG_TABLES {
-        let mut ends = conn.prepare(&end_hosts(table, order))?;
-        let mut next = conn.prepare(&next_session(table))?;
-        let mut last = String::new();
-        while let Some(session) = next.query_row([&last], |row| row.get::<_, Option<String>>(0))? {
-            if candidate(&session) && sessions.get(&session) != Some(&false) {
-                let only = ends.query_row([&session], |row| {
-                    Ok(row.get_ref(0)?.as_str()? == "opencode"
-                        && row.get_ref(1)?.as_str()? == "opencode")
-                })?;
-                sessions.insert(session.clone(), only);
-            }
-            last = session;
-        }
-    }
-    Ok(sessions.values().filter(|only| **only).count() as u64)
+    opencode
+        .unconverted
+        .iter()
+        .filter(|session| {
+            !named.contains(session.as_str())
+                && !subagents.contains(*session)
+                && !opencode.children.contains(*session)
+                && !background_holder(session)
+        })
+        .count() as u64
 }
 
 fn scan_chat(
@@ -1004,10 +929,8 @@ pub(super) fn internal(error: impl std::fmt::Display) -> Refusal {
 mod tests {
     use super::*;
 
-    /// An old store holds gigabytes in these tables. Reading one of them, or
-    /// all rows of a long chat, made the import page wait for half a minute.
     #[test]
-    fn long_tables_are_only_sought_in() {
+    fn highest_tag_uses_an_index_seek() {
         for schema in [
             include_str!("../../testdata/context-schema-95.sql"),
             include_str!("../../testdata/context-schema.sql"),
@@ -1015,26 +938,20 @@ mod tests {
             let conn = Connection::open_in_memory().unwrap();
             // Some of the file's own rows need a clock the tables don't have.
             let _ = conn.execute_batch(schema);
-            let mut questions = vec![HIGHEST_TAG.to_owned()];
-            for (table, order) in LONG_TABLES {
-                questions.extend([end_hosts(table, order), next_session(table)]);
-            }
-            for question in questions {
-                let plan: Vec<String> = conn
-                    .prepare(&format!("EXPLAIN QUERY PLAN {question}"))
-                    .unwrap()
-                    .query_map([""], |row| row.get(3))
-                    .unwrap()
-                    .collect::<rusqlite::Result<_>>()
-                    .unwrap();
-                assert!(plan.iter().any(|step| step.starts_with("SEARCH")));
-                for step in plan {
-                    assert!(
-                        !step.contains("TEMP B-TREE")
-                            && (!step.starts_with("SCAN") || step == "SCAN CONSTANT ROW"),
-                        "{question}: {step}"
-                    );
-                }
+            let plan: Vec<String> = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {HIGHEST_TAG}"))
+                .unwrap()
+                .query_map([""], |row| row.get(3))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert!(plan.iter().any(|step| step.starts_with("SEARCH")));
+            for step in plan {
+                assert!(
+                    !step.contains("TEMP B-TREE")
+                        && (!step.starts_with("SCAN") || step == "SCAN CONSTANT ROW"),
+                    "{HIGHEST_TAG}: {step}"
+                );
             }
         }
     }

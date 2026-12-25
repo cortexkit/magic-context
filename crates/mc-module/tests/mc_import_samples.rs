@@ -208,19 +208,32 @@ fn import_samples_manifest_covers_exactly_the_contract_samples() {
 
 #[test]
 fn import_scan_samples_decode_to_the_wire_types() {
-    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/mc-import-scan-v3");
-    let mut names = BTreeSet::new();
-    for name in [
+    let testdata = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
+    let common = [
         "scan.reply.json",
         "scan.opencode2_unavailable.reply.json",
         "scan.opencode1_only.reply.json",
+    ];
+    for (version, extra) in [
+        ("mc-import-scan-v3", None),
+        (
+            "mc-import-scan-v4",
+            Some("scan.opencode1_listed.reply.json"),
+        ),
     ] {
-        let text = fs::read_to_string(directory.join(name)).unwrap();
-        let reply: Reply<ScanReply> = serde_json::from_str(&text).unwrap();
-        assert!(reply.result.listings.harnesses.is_some(), "{name}");
-        names.insert(name.to_owned());
+        let directory = testdata.join(version);
+        let mut names = BTreeSet::new();
+        for name in common.into_iter().chain(extra) {
+            let text = fs::read_to_string(directory.join(name)).unwrap();
+            let reply: Reply<ScanReply> = serde_json::from_str(&text).unwrap();
+            assert!(
+                reply.result.listings.harnesses.is_some(),
+                "{version}/{name}"
+            );
+            names.insert(name.to_owned());
+        }
+        assert_manifest(&directory, &names);
     }
-    assert_manifest(&directory, &names);
 }
 
 fn assert_manifest(directory: &Path, expected: &BTreeSet<String>) {

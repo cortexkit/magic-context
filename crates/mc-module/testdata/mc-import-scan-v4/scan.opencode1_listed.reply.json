@@ -1,0 +1,78 @@
+{
+  "result": {
+    "store": {
+      "state": "plugin",
+      "schema": 105
+    },
+    "listings": {
+      "thalamus": "ok",
+      "model_runner": "ok",
+      "harnesses": {
+        "opencode2": "ok",
+        "pi": "ok",
+        "oh-my-pi": "ok"
+      }
+    },
+    "opencode1_chats": 0,
+    "chats": [
+      {
+        "harness": "opencode2",
+        "session": "ses_0a11b22c3ffeExample000001",
+        "title": "Review the example",
+        "folder": "/home/example/work/sample",
+        "created_ms": 1796723940000,
+        "updated_ms": 1796724000000,
+        "messages": 4,
+        "subagent": "no",
+        "history": {
+          "summaries": 0,
+          "highest_tag": 7
+        },
+        "importable": true,
+        "reason": null,
+        "code": null,
+        "imported": null,
+        "writer_version": "1.19.6"
+      },
+      {
+        "harness": "opencode2",
+        "session": "ses_0a11b22c3ffeExample000002",
+        "title": "user 0 of ses_0a11b22c3ffeExample000002",
+        "folder": "/home/example/work/sample",
+        "created_ms": 1796722940000,
+        "updated_ms": 1796723000000,
+        "messages": 4,
+        "subagent": "no",
+        "history": {
+          "summaries": 0,
+          "highest_tag": 7
+        },
+        "importable": true,
+        "reason": null,
+        "code": null,
+        "imported": null,
+        "writer_version": "1.2.21"
+      },
+      {
+        "harness": "opencode2",
+        "session": "ses_0a11b22c3ffeExample000003",
+        "title": "Before the first release",
+        "folder": "/home/example/work/sample",
+        "created_ms": 1759999940000,
+        "updated_ms": 1760000000000,
+        "messages": 4,
+        "subagent": "no",
+        "history": {
+          "summaries": 0,
+          "highest_tag": 7
+        },
+        "importable": false,
+        "reason": "unsupported",
+        "code": "unproven_version",
+        "imported": null,
+        "writer_version": "0.15.31"
+      }
+    ],
+    "next": null
+  }
+}

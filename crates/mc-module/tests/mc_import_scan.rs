@@ -284,15 +284,25 @@ async fn an_opencode_location_this_computer_cannot_use_leaves_the_count_unknown(
         stores.page(&listing, None, None).await.opencode1_chats,
         None
     );
+}
 
+#[tokio::test]
+async fn no_opencode_database_means_zero_even_with_old_plugin_rows() {
+    let stores = Stores::new();
+    stores.legacy(105).execute(
+        "INSERT INTO tags (session_id, harness, tag_number) VALUES ('unlisted-main', 'opencode', 1)",
+        [],
+    ).unwrap();
+    let path = stores.old.with_file_name("opencode.db");
+    let listing = drill_listing(&path, Vec::new());
     listing.set(
         Feed::Opencode2,
         None,
-        json!({"source":{"state":"none","location":"listing/opencode.db","skipped":0},"sessions":[],"next":null}),
+        json!({"source":{"state":"none","location":path,"skipped":0},"sessions":[],"next":null}),
     );
     assert_eq!(
         stores.page(&listing, None, None).await.opencode1_chats,
-        Some(1)
+        Some(0)
     );
 }
 
@@ -386,6 +396,106 @@ fn drill_chat(session: &str, title: &str, updated_at_ms: i64, messages: u64) -> 
         "updated_at_ms":updated_at_ms,"message_count":messages,"subagent":"no","supported":true})
 }
 
+fn host_v1(stores: &Stores, seed: &str) -> (PathBuf, Connection) {
+    let path = stores.old.with_file_name("opencode.db");
+    let host = Connection::open(&path).unwrap();
+    host.execute_batch(
+        "CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, time_updated INTEGER NOT NULL DEFAULT 1);",
+    ).unwrap();
+    host.execute_batch(seed).unwrap();
+    (path, host)
+}
+
+#[tokio::test]
+async fn deleted_opencode_chat_is_not_counted_from_plugin_history() {
+    let stores = Stores::new();
+    let legacy = stores.legacy(95);
+    legacy
+        .execute_batch(
+            "INSERT INTO tags (session_id, harness, tag_number) VALUES ('deleted', 'opencode', 1);",
+        )
+        .unwrap();
+    let (path, host) = host_v1(&stores, "INSERT INTO session (id) VALUES ('deleted');");
+    let listing = drill_listing(&path, Vec::new());
+    assert_eq!(
+        stores.page(&listing, None, None).await.opencode1_chats,
+        Some(1)
+    );
+
+    host.execute_batch("DELETE FROM session WHERE id = 'deleted';")
+        .unwrap();
+    assert_eq!(
+        stores.page(&listing, None, None).await.opencode1_chats,
+        Some(0)
+    );
+}
+
+#[tokio::test]
+async fn unlisted_opencode1_chat_counts_without_plugin_history() {
+    let stores = Stores::new();
+    let (path, _host) = host_v1(&stores, "INSERT INTO session (id) VALUES ('no-history');");
+    let listing = drill_listing(&path, Vec::new());
+    assert_eq!(
+        stores.page(&listing, None, None).await.opencode1_chats,
+        Some(0)
+    );
+
+    let _legacy = stores.legacy(95);
+    assert_eq!(
+        stores.page(&listing, None, None).await.opencode1_chats,
+        Some(1)
+    );
+}
+
+#[tokio::test]
+async fn opencode1_child_chat_does_not_count() {
+    let stores = Stores::new();
+    let _legacy = stores.legacy(95);
+    let (path, _host) = host_v1(
+        &stores,
+        "INSERT INTO session (id, parent_id) VALUES ('main', ''), ('child', 'main');",
+    );
+    let listing = drill_listing(&path, Vec::new());
+    assert_eq!(
+        stores.page(&listing, None, None).await.opencode1_chats,
+        Some(1)
+    );
+}
+
+#[tokio::test]
+async fn opencode1_parentless_chat_stops_counting_when_proven_a_subagent() {
+    let stores = Stores::new();
+    let legacy = stores.legacy(95);
+    let (path, _host) = host_v1(&stores, "INSERT INTO session (id) VALUES ('parentless');");
+    let listing = drill_listing(&path, Vec::new());
+    assert_eq!(
+        stores.page(&listing, None, None).await.opencode1_chats,
+        Some(1)
+    );
+
+    legacy.execute_batch(
+        "INSERT INTO session_meta (session_id, harness, is_subagent) VALUES ('parentless', 'opencode', -1);",
+    ).unwrap();
+    assert_eq!(
+        stores.page(&listing, None, None).await.opencode1_chats,
+        Some(0)
+    );
+}
+
+#[tokio::test]
+async fn unlisted_opencode1_background_holder_does_not_count() {
+    let stores = Stores::new();
+    let _legacy = stores.legacy(95);
+    let (path, host) = host_v1(&stores, "INSERT INTO session (id) VALUES ('ordinary');");
+    host.execute("INSERT INTO session (id) VALUES (?1)", [BACKGROUND_HOLDER])
+        .unwrap();
+    let listing = drill_listing(&path, Vec::new());
+    assert_eq!(
+        stores.page(&listing, None, None).await.opencode1_chats,
+        Some(1)
+    );
+}
+
 #[tokio::test]
 async fn unavailable_opencode2_listing_makes_opencode1_chats_unknown() {
     let stores = Stores::new();
@@ -428,7 +538,8 @@ async fn drill_counts_only_unconverted_main_chats() {
          CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, time_updated INTEGER NOT NULL DEFAULT 1);
          INSERT INTO session (id, parent_id) VALUES ('listed-main', NULL), ('unlisted-main', NULL),
            ('converted-child', 'listed-main'), ('listed-child', 'listed-main');
-         INSERT INTO session_v2 SELECT * FROM session;",
+          INSERT INTO session_v2 SELECT * FROM session;
+          INSERT INTO session (id) VALUES ('legacy-marked-child');",
     )
     .unwrap();
     let listing = drill_listing(
@@ -461,53 +572,6 @@ async fn drill_counts_only_unconverted_main_chats() {
     let partial = stores.page(&listing, None, None).await;
     assert_eq!(partial.opencode1_chats, Some(1));
     assert_eq!(sessions(&partial), ["listed-main"]);
-}
-
-/// Each table with text or a row per message can be the only one that knows a
-/// chat, and a chat that another host went on with is not OpenCode 1's.
-#[tokio::test]
-async fn one_table_with_a_chats_rows_is_enough_to_count_it() {
-    let stores = Stores::new();
-    let legacy = stores.legacy(95);
-    let listing = Recorded::default();
-    for (feed, location) in [
-        (Feed::Opencode2, "/listing/opencode.db"),
-        (Feed::Pi, "/listing/pi/sessions"),
-    ] {
-        listing.set(
-            feed,
-            None,
-            json!({"source":{"state":"none","location":location,"skipped":0},"sessions":[],"next":null}),
-        );
-    }
-    listing.set(Feed::OhMyPi, None, json!({"chats":[]}));
-    let before = stores.page(&listing, None, None).await.opencode1_chats;
-    legacy
-        .execute_batch(
-            "INSERT INTO source_contents (session_id, harness, tag_id) VALUES
-               ('by-source', 'opencode', 1), ('by-source', 'opencode', 2),
-               ('source-moved', 'opencode', 1), ('source-moved', 'opencode2', 2),
-               ('source-from', 'omp', 1), ('source-from', 'opencode', 2);
-             INSERT INTO tags (session_id, harness, tag_number) VALUES
-               ('by-tags', 'opencode', 1), ('tags-moved', 'opencode', 1), ('tags-moved', 'pi', 2),
-               ('two-tables', 'opencode', 1), ('tags-from', 'omp', 1), ('tags-from', 'opencode', 2);
-             INSERT INTO session_projects (session_id, harness, project_path, updated_at) VALUES
-               ('project-from', 'omp', 'p', 1), ('project-from', 'opencode', 'p', 2);
-             INSERT INTO notes (type, content, session_id, harness, created_at, updated_at) VALUES
-               ('session', 'of the chat', 'by-note', 'opencode', 1, 1),
-               ('smart', 'of the project', 'noted-for-the-project', 'opencode', 1, 1);
-             INSERT INTO compartments
-               (session_id, harness, sequence, start_message, end_message, title, content, created_at) VALUES
-               ('by-summary', 'opencode', 1, 1, 3, 'one', 'one', 5),
-               ('by-summary-too', 'opencode', 1, 1, 3, 'one', 'one', 5),
-               ('two-tables', 'opencode2', 1, 1, 3, 'one', 'one', 5);
-             INSERT INTO message_history_source
-               (session_id, harness, message_id, message_ordinal, source_version, normalized_content_hash, role, updated_at) VALUES
-               ('by-message', 'opencode', 'm1', 1, 'v', 'h', 'user', 1);",
-        )
-        .unwrap();
-    let after = stores.page(&listing, None, None).await.opencode1_chats;
-    assert_eq!(after.unwrap() - before.unwrap(), 6);
 }
 
 #[tokio::test]
@@ -701,10 +765,16 @@ async fn recorded_pages_merge_history_at_both_schemas_without_writes() {
         populate_legacy(&conn);
         conn.execute_batch("BEGIN IMMEDIATE; INSERT INTO tags (session_id, harness, tag_number) VALUES ('mixed', 'opencode', 999);").unwrap();
         let before = old_bytes(&stores);
+        // Rows for the same ID under Pi and OpenCode don't change what OpenCode holds.
+        let (path, _host) = host_v1(
+            &stores,
+            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, time_updated INTEGER NOT NULL);
+             INSERT INTO session (id) VALUES ('legacy-tags'), ('legacy-project-only'), ('mixed-not-listed');",
+        );
         let listing = Recorded::listings();
         for after in [None, Some("oc-tail")] {
             let mut page = listing.remove(Feed::Opencode2, after);
-            page["source"]["state"] = json!("none");
+            page["source"]["location"] = json!(path);
             listing.set(Feed::Opencode2, after, page);
         }
         let first = stores.page(&listing, None, Some(2)).await;
@@ -712,7 +782,7 @@ async fn recorded_pages_merge_history_at_both_schemas_without_writes() {
         assert_eq!(first.store.schema, Some(i64::from(schema)));
         assert_eq!(first.listings.thalamus, ListingStatus::Ok);
         assert_eq!(first.listings.model_runner, ListingStatus::Ok);
-        assert_eq!(first.opencode1_chats, Some(2));
+        assert_eq!(first.opencode1_chats, Some(3));
         assert_eq!(sessions(&first), ["oc-new", "omp-chat"]);
         assert!(chat(&first, "oc-new").history.is_none());
         let omp = chat(&first, "omp-chat");
@@ -740,7 +810,7 @@ async fn recorded_pages_merge_history_at_both_schemas_without_writes() {
 
         let last = stores.page(&listing, second.next, None).await;
         assert_eq!(sessions(&last), ["pi-z", "omp-bad", "oc-early"]);
-        assert_eq!(last.opencode1_chats, Some(2));
+        assert_eq!(last.opencode1_chats, Some(3));
         assert!(last.next.is_none());
         assert_eq!(chat(&last, "pi-z").subagent, Subagent::Maybe);
         assert!(chat(&last, "pi-z").history.is_none());
@@ -837,11 +907,11 @@ async fn opencode1_chat_proof_is_recomputed_for_each_page() {
     let stores = Stores::new();
     let legacy = stores.legacy(95);
     populate_legacy(&legacy);
-    let path = stores.old.with_file_name("opencode.db");
-    Connection::open(&path)
-        .unwrap()
-        .execute_batch("CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT)")
-        .unwrap();
+    let (path, host) = host_v1(
+        &stores,
+        "INSERT INTO session (id) VALUES ('legacy-tags'), ('legacy-project-only');",
+    );
+    drop(host);
     let listing = Recorded::listings();
     for after in [None, Some("oc-tail")] {
         let mut page = listing.remove(Feed::Opencode2, after);
@@ -1030,7 +1100,7 @@ async fn newer_activity_can_skip_an_unseen_chat_but_does_not_repeat_a_returned_c
 /// `MC_UPDATE_IMPORT_SCAN_SAMPLES=1`.
 fn recorded(name: &str, result: ScanReply) {
     let folder =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/mc-import-scan-v3");
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/mc-import-scan-v4");
     let mut text = serde_json::to_string_pretty(&Reply { result }).unwrap();
     text.push('\n');
     if std::env::var_os("MC_UPDATE_IMPORT_SCAN_SAMPLES").is_some() {
@@ -1228,12 +1298,6 @@ async fn a_store_that_only_opencode1_used_has_no_opencode2_chats() {
 async fn listed_opencode_1_chats_are_not_counted_as_left_out() {
     let reply = include_str!("../testdata/thalamus-import-opencode1-v1/list-sources.reply.json");
     let mut answer = serde_json::from_str::<Value>(reply).unwrap()["result"].take();
-    let listed: Vec<String> = answer["sessions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|chat| chat["session"].as_str().unwrap().to_owned())
-        .collect();
     let stores = Stores::new();
     let legacy = stores.legacy(105);
     let path = stores.old.with_file_name("opencode.db");
@@ -1243,10 +1307,16 @@ async fn listed_opencode_1_chats_are_not_counted_as_left_out() {
          CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, time_updated INTEGER);",
     )
     .unwrap();
-    for session in listed.iter().map(String::as_str).chain(["not-listed"]) {
+    let mut listed = Vec::new();
+    for chat in answer["sessions"].as_array().unwrap() {
+        let session = chat["session"].as_str().unwrap();
         host.execute(
-            "INSERT INTO session VALUES (?1, NULL, '/work', 1)",
-            [session],
+            "INSERT INTO session VALUES (?1, NULL, ?2, ?3)",
+            params![
+                session,
+                chat["folder"].as_str().unwrap(),
+                chat["updated_at_ms"].as_i64().unwrap()
+            ],
         )
         .unwrap();
         legacy
@@ -1255,7 +1325,11 @@ async fn listed_opencode_1_chats_are_not_counted_as_left_out() {
                 [session],
             )
             .unwrap();
+        listed.push(session.to_owned());
     }
+    legacy.execute_batch(
+        "INSERT INTO tags (session_id, harness, tag_number) VALUES ('not-listed', 'opencode', 7);",
+    ).unwrap();
     answer["source"]["location"] = json!(path);
     let listing = drill_listing(&path, Vec::new());
     listing.set(Feed::Opencode2, None, answer);
@@ -1263,7 +1337,7 @@ async fn listed_opencode_1_chats_are_not_counted_as_left_out() {
     let reply = stores.page(&listing, None, None).await;
     assert_eq!(statuses(&reply), [ListingStatus::Ok; 5]);
     assert_eq!(sessions(&reply), listed);
-    assert_eq!(reply.opencode1_chats, Some(1));
+    assert_eq!(reply.opencode1_chats, Some(0));
     let shown: Vec<_> = reply
         .chats
         .iter()
@@ -1283,6 +1357,25 @@ async fn listed_opencode_1_chats_are_not_counted_as_left_out() {
             (true, "1.2.21", None, Some(7)),
             (false, "0.15.31", Some("unproven_version"), Some(7)),
         ]
+    );
+    recorded("scan.opencode1_listed.reply.json", reply);
+
+    host.execute_batch("INSERT INTO session VALUES ('not-listed', NULL, '/work', 1);")
+        .unwrap();
+    assert_eq!(
+        stores.page(&listing, None, None).await.opencode1_chats,
+        Some(1)
+    );
+
+    listing.set(
+        Feed::Pi,
+        None,
+        json!({"source":{"state":"ok","location":"/listing/pi/sessions","skipped":0},
+               "sessions":[drill_chat("not-listed", "Listed by Pi", 1, 1)],"next":null}),
+    );
+    assert_eq!(
+        stores.page(&listing, None, None).await.opencode1_chats,
+        Some(0)
     );
 }
 
