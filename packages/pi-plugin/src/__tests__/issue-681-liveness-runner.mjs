@@ -77,6 +77,9 @@ const sandbox = {
 	log() {},
 	legacyTui: { Text: class {} },
 	piManagedSignature: () => "synthetic-signature",
+	// The texts hold no icon and no zero-width space, for which the real ones
+	// return what they are given.
+	piWithoutMarkupSpaces: (value) => value,
 	piOmpEncodesGlyphs: () => false,
 	preparePiDispatch: (messages) => ({ messages, structure: {} }),
 	// The served check keeps only numbers per message; its own test proves a

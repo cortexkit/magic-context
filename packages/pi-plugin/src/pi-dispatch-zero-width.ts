@@ -33,21 +33,29 @@ function mayHoldSpace(text: string): boolean {
  * Whether anything in `value` may hold such a space. Nearly every request holds
  * none, and this look is all it then costs, so it builds nothing.
  */
-function anyMayHoldSpace(value: unknown, depth = 0): boolean {
+function anyMayHoldSpace(
+	value: unknown,
+	depth: number,
+	skip?: string,
+): boolean {
 	if (typeof value === "string") return mayHoldSpace(value);
 	if (!value || typeof value !== "object" || depth > MAX_DEPTH) return false;
 	if (Array.isArray(value)) {
-		for (const item of value) if (anyMayHoldSpace(item, depth + 1)) return true;
+		for (const item of value)
+			if (anyMayHoldSpace(item, depth + 1, skip)) return true;
 		return false;
 	}
 	if (ArrayBuffer.isView(value)) return false;
 	const source = value as Record<PropertyKey, unknown>;
 	for (const key in source)
-		if (mayHoldSpace(key) || anyMayHoldSpace(source[key], depth + 1))
+		if (
+			key !== skip &&
+			(mayHoldSpace(key) || anyMayHoldSpace(source[key], depth + 1, skip))
+		)
 			return true;
 	// Symbols carry what the plugin itself notes on a prepared message.
 	for (const key of Object.getOwnPropertySymbols(source))
-		if (anyMayHoldSpace(source[key], depth + 1)) return true;
+		if (anyMayHoldSpace(source[key], depth + 1, skip)) return true;
 	return false;
 }
 
@@ -126,11 +134,12 @@ function mapStrings(
 /**
  * `value`, a prepared message, a request or a part of one, as the check reads
  * it: every text and key without the spaces the host adds. Returns `value`
- * itself when it holds none, and never changes it.
+ * itself when it holds none, and never changes it. `unread` names a field that
+ * nobody compares: it is not searched for such spaces.
  */
-export function piWithoutMarkupSpaces<T>(value: T): T {
+export function piWithoutMarkupSpaces<T>(value: T, unread?: string): T {
 	try {
-		return anyMayHoldSpace(value)
+		return anyMayHoldSpace(value, 0, unread)
 			? (mapStrings(value, withoutMarkupSpaces) as T)
 			: value;
 	} catch {

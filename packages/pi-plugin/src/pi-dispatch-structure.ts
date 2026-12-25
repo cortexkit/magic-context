@@ -1110,7 +1110,12 @@ function buildEncodedStructure(
 			: messages;
 	let projectedMessages = projectMissingToolResults(
 		// Oh My Pi breaks tags after it rewrote the icons, so this follows them.
-		piWithoutMarkupSpaces(history),
+		// Only the Responses APIs send the provider's copy of a reply, which can be
+		// large, so for the others it is not even read.
+		piWithoutMarkupSpaces(
+			history,
+			responsesLane(model?.api) ? undefined : "providerPayload",
+		),
 		model,
 		host,
 	);
