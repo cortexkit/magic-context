@@ -363,6 +363,14 @@
             "hosts": ["opencode2"]
         },
         {
+            "path": "tests/opencode2/session-origin-note.test.ts",
+            "tier": "ts-only",
+            "invocation": { "ts": true, "rust": false },
+            "rationale": "Real OpenCode 2.6+ where one session starts and prompts another with the host's own session tools (issue 1213): the prompted session's requests keep the host's origin note exactly once in front of each such prompt, its last good request is saved, and the conversation stays byte-identical over a host restart, /compact and in a fork. Host PID lsof proves throwaway-store containment.",
+            "contract_refs": ["OC2-S1"],
+            "hosts": ["opencode2"]
+        },
+        {
             "path": "tests/rust-tool-attachments.test.ts",
             "tier": "rust-only",
             "invocation": { "ts": false, "rust": true },
