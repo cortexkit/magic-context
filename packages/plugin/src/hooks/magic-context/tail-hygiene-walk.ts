@@ -22,6 +22,7 @@ import {
     rememberCurrentToolOutputCount,
 } from "./tail-hygiene-output-count";
 import {
+    LITERAL_TEXT_UNITS,
     matchesTextProof,
     retainText,
     TEXT_PROOF_BYTES,
@@ -1276,19 +1277,24 @@ interface BaselineMeasurementMemo {
     size: number;
 }
 
-/** Estimate retained heap bytes, counting literal strings and property names as UTF-16. */
-function snapshotValueBytes(value: unknown): number {
-    if (typeof value === "string") return 2 * value.length;
+/**
+ * Estimate the heap bytes a snapshot holds. Short strings are mostly ids and paths, which
+ * engines store with one byte for each character; longer ones are a person's text and may
+ * need two. `names` collects the property names already counted: objects share them.
+ */
+function snapshotValueBytes(value: unknown, names: Set<string>): number {
+    if (typeof value === "string")
+        return value.length <= LITERAL_TEXT_UNITS ? 16 + value.length : 2 * value.length;
     if (value === null || typeof value !== "object") return 0;
     if (value instanceof TextProof) return TEXT_PROOF_BYTES;
     if (Array.isArray(value)) {
         let bytes = 32 + 8 * value.length;
-        for (const child of value) bytes += snapshotValueBytes(child);
+        for (const child of value) bytes += snapshotValueBytes(child, names);
         return bytes;
     }
     if (value instanceof Set) {
         let bytes = 64 + 24 * value.size;
-        for (const child of value) bytes += snapshotValueBytes(child);
+        for (const child of value) bytes += snapshotValueBytes(child, names);
         return bytes;
     }
     const prototype = Object.getPrototypeOf(value);
@@ -1296,10 +1302,16 @@ function snapshotValueBytes(value: unknown): number {
     if (prototype !== Object.prototype && prototype !== null) return Infinity;
     let bytes = 32;
     for (const key of Object.keys(value)) {
-        bytes += 16 + 2 * key.length + snapshotValueBytes((value as Record<string, unknown>)[key]);
+        bytes += 8 + snapshotValueBytes((value as Record<string, unknown>)[key], names);
+        if (names.has(key)) continue;
+        names.add(key);
+        bytes += 2 * key.length;
     }
     return bytes;
 }
+
+/** One part of the baseline: an object with ten fields, whose strings the measurement holds. */
+const BASELINE_PART_BYTES = 32 + 8 * 10;
 
 // Keep one immutable message/tag snapshot for each session, bounded by an estimated 128 MiB.
 // Sessions send their requests in turn, so a limit below the number of active sessions
@@ -1326,7 +1338,8 @@ function retainBaselineMeasurement(
     memo: BaselineMeasurementMemo,
 ): void {
     const prior = baselineMeasurementMemo.get(key);
-    const size = prior?.memo === memo ? prior.size : memo.size + snapshotValueBytes(key);
+    const size =
+        prior?.memo === memo ? prior.size : memo.size + 32 + key.length * (8 + BASELINE_PART_BYTES);
     removeBaselineMeasurement(key);
     if (size > MAX_BASELINE_MEMO_SIZE) return;
     baselineMeasurementMemo.set(key, { memo, size });
@@ -1514,18 +1527,20 @@ export function refreshTailHygieneBaseline(
         });
         rawMeasured.toolOwners = owners;
         const { toolOwners, ...measurement } = rawMeasured;
+        const names = new Set<string>();
         memo.size =
             128 +
             2 * (input.sessionId?.length ?? 0) +
-            snapshotValueBytes(memo.messages) +
-            snapshotValueBytes(memo.tags) +
-            snapshotValueBytes(memo.protectedTagNumbers) +
-            snapshotValueBytes(memo.pendingDropTagNumbers) +
-            snapshotValueBytes(measurement) +
+            snapshotValueBytes(memo.messages, names) +
+            snapshotValueBytes(memo.tags, names) +
+            snapshotValueBytes(memo.protectedTagNumbers, names) +
+            snapshotValueBytes(memo.pendingDropTagNumbers, names) +
+            snapshotValueBytes(measurement, names) +
             64 +
             48 * toolOwners.size;
         // The owner keys are references into the message snapshots already counted above.
-        for (const identity of toolOwners.values()) memo.size += snapshotValueBytes(identity);
+        for (const identity of toolOwners.values())
+            memo.size += snapshotValueBytes(identity, names);
         if (!input.previous && input.sessionId !== undefined)
             clearTailHygieneSnapshot(input.sessionId);
     }

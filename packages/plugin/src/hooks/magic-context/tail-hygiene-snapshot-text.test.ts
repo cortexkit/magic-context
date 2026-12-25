@@ -214,14 +214,45 @@ test("an object that can hide data keeps no snapshot", () => {
     expect(getTailHygieneSnapshotBytesForTest(sessionId)).toBe(0);
 });
 
-test("a snapshot counts the description of each part in the measurement and in the baseline", () => {
-    const input = fixture();
-    input.messages[0].parts = Array.from({ length: 1000 }, () => ({ type: "text", text: "x" }));
-    const { baselineParts } = refreshTailHygieneBaseline(input);
-    expect(baselineParts.length).toBe(1000);
-    expect(getTailHygieneSnapshotBytesForTest(sessionId)).toBeGreaterThan(
-        2 * 2 * JSON.stringify(baselineParts).length,
-    );
+/** A session as agents make them: many tool calls with little text each. */
+function manyCalls(calls: number, outputLength: number) {
+    const messages = [];
+    const tags = [];
+    for (let i = 0; i < calls; i += 1) {
+        const id = `msg_${String(i).padStart(26, "0")}`;
+        const callID = `toolu_${String(i).padStart(24, "0")}`;
+        const input = { filePath: `/home/user/project/src/module/file-${i}.ts` };
+        const output = `${i} `.padEnd(outputLength, "a line of a file\n");
+        const state = { status: "completed", input, output };
+        messages.push({
+            info: { id, role: "assistant" },
+            parts: [{ type: "tool", callID, tool: "read", state }],
+        });
+        tags.push({
+            tagNumber: i + 1,
+            messageId: callID,
+            type: "tool" as const,
+            status: "active" as const,
+            dropMode: "full" as const,
+            toolName: "read",
+            inputByteSize: 50,
+            byteSize: outputLength,
+            reasoningByteSize: 0,
+            sessionId,
+            cavemanDepth: 0,
+            toolOwnerMessageId: id,
+        });
+    }
+    return { ...fixture(), messages, tags };
+}
+
+test("many small calls count with about what they hold", () => {
+    refreshTailHygieneBaseline(manyCalls(1000, 1000));
+    const each = getTailHygieneSnapshotBytesForTest(sessionId) / 1000;
+    // On Bun, clearing such snapshots freed at least 1,100 bytes for each call while the
+    // baseline, about 500 more, was still in use.
+    expect(each).toBeGreaterThan(1850);
+    expect(each).toBeLessThan(2050);
 });
 
 test("an input with a property named __proto__ is kept and compared like any other", () => {

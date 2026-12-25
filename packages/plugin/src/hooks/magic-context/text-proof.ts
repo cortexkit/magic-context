@@ -7,7 +7,7 @@ export const textProofHash: TextProofHash | null =
         ? Bun.hash
         : null;
 
-const LITERAL_TEXT_UNITS = 256;
+export const LITERAL_TEXT_UNITS = 256;
 export const TEXT_PROOF_BYTES = 144;
 const isWellFormed = (String.prototype as { isWellFormed?: () => boolean }).isWellFormed;
 
