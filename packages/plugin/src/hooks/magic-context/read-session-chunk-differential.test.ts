@@ -4,16 +4,16 @@ import expansions from "../../../../../crates/mc-module/testdata/historian-tool-
 import { readSessionChunk, withRawMessageProvider } from "./read-session-chunk";
 import type { RawMessage } from "./read-session-raw";
 
-// Captured by running the corpus below against the unmodified reader at master
-// d376a848a5de45f51fe1efdf9df4a77e8355a9fd. The seed reproduces the same inputs;
-// each digest covers complete serialized chunks, not just their rendered text.
+// Complete serialized chunks, originally captured at d376a848a5de45f51fe1efdf9df4a77e8355a9fd.
+// Only visibleEnded changes for #1197: restore "Committed abc1234." in assistant
+// text and adjust token estimates and subsequent tool-result offsets.
 const reference = {
-    visibleEnded: "a5c23476c9f336e415fd5c9d03d24f145440de3f8d5fe380a2861a07243d2ead",
+    visibleEnded: "591339c05989699ecf8608dac7092c1a718a7c8877fd261ad4433591b9e9325d",
     budgeted: "7fc52610561735f7c7b6d766f36147302871898ec03e44f98075a3d68ad0e268",
     fixture: "db81787ce0674b0f1177ab0609d96fc26036a4a87e101878aacf13ae24b927ef",
 };
 
-test("chunks without trailing filtered rows are byte-identical to master", () => {
+test("chunks without trailing filtered rows match the reference corpus", () => {
     let seed = 690;
     const random = (max: number) => {
         seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;

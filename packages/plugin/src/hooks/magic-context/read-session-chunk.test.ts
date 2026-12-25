@@ -521,9 +521,73 @@ describe("readSessionChunk", () => {
 
         const chunk = readSessionChunk("ses-commits", 10_000, 1);
 
-        expect(chunk.text).toContain("[2-3] A: commits: 4301a084, 7e80a1a7");
-        expect(chunk.text).not.toContain("`4301a084`");
-        expect(chunk.text).not.toContain("`7e80a1a7`");
+        expect(chunk.text).toContain("[2-3] A: commits: 4301a084, 7e80a1a7 Done.");
+        expect(chunk.text).toContain("`4301a084` on feat, cherry-picked `7e80a1a7` to integrate.");
+        expect(chunk.text).toContain("Build passes after commit `4301a084`.");
+        expect(chunk.commitClusterCount).toBe(1);
+    });
+
+    describe("commit mentions", () => {
+        const text = (value: string) => ({ type: "text", text: value });
+        function read(...messages: unknown[][]) {
+            const rows = messages.map((parts, i) => ({
+                ordinal: i + 1,
+                id: `m${i + 1}`,
+                role: "assistant",
+                parts,
+            }));
+            return withRawMessageProvider("mentions", { readMessages: () => rows }, () =>
+                readSessionChunk("mentions", 10_000, 1, undefined, {
+                    captureInputDigests: "rendered",
+                }),
+            );
+        }
+
+        it("labels only the commit without rewriting paths, numbers, ranges or calls", () => {
+            const path = "Opened scratch/run-1a2b3c4/report.txt";
+            expect(read([text(`${path}.`)]).text).toBe(`[1] A: ${path}.`);
+            const body = `${path} and committed 7654abc. Checked parse() and render(). 1234567 tokens; 20261224; 7654abc..8765bcd.`;
+            expect(read([text(body)]).text).toBe(`[1] A: commits: 7654abc ${body}`);
+        });
+
+        it("does not combine a verb with a hash from another part or tool preview", () => {
+            const split = read([text("Will commit later."), text("Build ID: 7654abc.")]);
+            expect(split.commitClusterCount).toBe(0);
+            expect(split.text).toBe("[1] A: Will commit later. / Build ID: 7654abc.");
+            const tool = read([
+                {
+                    type: "tool",
+                    tool: "bash",
+                    state: { input: { command: "git commit -m 'build 7654abc'" }, status: "error" },
+                },
+            ]);
+            expect(tool.commitClusterCount).toBe(0);
+            expect(tool.text).toContain("git commit -m 'build 7654abc'");
+            expect(read([text("See 7654abc.")]).commitClusterCount).toBe(0);
+        });
+
+        it("does not let a valid mention promote a build ID in the next part", () => {
+            const mixed = read([text("Committed 7654abc."), text("Build ID: fedcba7.")]);
+            expect(mixed.text).toBe(
+                "[1] A: commits: 7654abc Committed 7654abc. / Build ID: fedcba7.",
+            );
+            expect(mixed.commitClusterCount).toBe(1);
+        });
+
+        it("distinguishes which branch a commit belongs to even with identical labels", () => {
+            const main = read([text("Committed 7654abc on main. Committed on dev.")]);
+            const dev = read([text("Committed on main. Committed 7654abc on dev.")]);
+            expect(main.text).not.toBe(dev.text);
+            expect(main.inputDigests?.get(1)).not.toBe(dev.inputDigests?.get(1));
+        });
+
+        it("caps labels across merged messages, never the evidence in the text", () => {
+            const first = "Committed abc0001 abc0002 abc0003 abc0004 abc0005 abc0006.";
+            const next = "Merged abc0007.";
+            expect(read([text(first)], [text(next)]).text).toBe(
+                `[1-2] A: commits: abc0001, abc0002, abc0003, abc0004, abc0005 ${first} / ${next}`,
+            );
+        });
     });
 
     describe("getProtectedTailStartOrdinal", () => {
