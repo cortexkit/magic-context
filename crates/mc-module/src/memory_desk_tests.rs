@@ -915,9 +915,9 @@ async fn ctx_memory_saves_end_when_their_category_says() {
     assert_eq!((rows[2].0.as_str(), rows[2].3), ("PEOPLE", None));
 }
 
-/// An agent's merge into a new memory replaces its sources: the new memory
-/// ends with the last of them, and never when one of them never ends. A
-/// merge whose text one source already holds keeps that source as it is.
+/// An agent's merge replaces its sources: the memory it leaves ends with the
+/// last of them, and never when one of them never ends. That holds for a new
+/// memory and for a source that already holds the merged text and stays.
 #[tokio::test]
 async fn an_agents_merge_ends_with_the_last_of_its_sources() {
     let merged = |ends: [Option<i64>; 2], keep: bool| async move {
@@ -978,11 +978,12 @@ async fn an_agents_merge_ends_with_the_last_of_its_sources() {
         (3, Some(later))
     );
     assert_eq!(merged([Some(sooner), None], false).await, (3, None));
-    // The first source holds the merged text and survives with its own end.
+    // The first source holds the merged text and survives.
     assert_eq!(
         merged([Some(sooner), Some(later)], true).await,
-        (1, Some(sooner))
+        (1, Some(later))
     );
+    assert_eq!(merged([Some(sooner), None], true).await, (1, None));
 }
 
 /// A merge that names no category replaces its sources where they were

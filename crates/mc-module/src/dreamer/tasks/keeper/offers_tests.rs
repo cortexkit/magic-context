@@ -273,31 +273,29 @@ fn everything_a_list_offers_can_be_accepted_in_any_order() {
     let (early, middle, late) = (2_000_000_000_000, 3_000_000_000_000, 4_000_000_000_000_i64);
     // Each memory that others are merged into, its end, the ends of those
     // others, and the end it is left with.
-    let merges: [(i64, Option<i64>, &[(i64, Option<i64>)], Option<i64>); 6] = [
+    type Ended = (i64, Option<i64>);
+    let merges: [(Ended, &[Ended], Option<i64>); 6] = [
         // One run proposed the first two, another run the third.
         (
-            1,
-            Some(middle),
+            (1, Some(middle)),
             &[(2, Some(late)), (3, Some(early)), (13, Some(middle))],
             Some(late),
         ),
         // Three runs proposed one each.
         (
-            40,
-            Some(middle),
+            (40, Some(middle)),
             &[(41, Some(early)), (42, Some(late)), (43, Some(middle))],
             Some(late),
         ),
         (
-            44,
-            Some(late),
+            (44, Some(late)),
             &[(45, Some(middle)), (46, Some(early))],
             Some(late),
         ),
-        (47, Some(middle), &[(48, Some(late)), (49, None)], None),
-        (50, None, &[(51, Some(late)), (52, Some(early))], None),
+        ((47, Some(middle)), &[(48, Some(late)), (49, None)], None),
+        ((50, None), &[(51, Some(late)), (52, Some(early))], None),
         // The same run also gives it an end condition, without a date.
-        (4, Some(middle), &[(5, Some(late))], Some(late)),
+        ((4, Some(middle)), &[(5, Some(late))], Some(late)),
     ];
     // As listed, in reverse, and in each of the six orders of three merges.
     for order in 0..8 {
@@ -359,8 +357,8 @@ fn everything_a_list_offers_can_be_accepted_in_any_order() {
                 merge(43, 40),
             ],
         );
-        for (survivor, own, sources, _) in merges {
-            for (id, end) in [(survivor, own)].iter().chain(sources) {
+        for (own, sources, _) in merges {
+            for (id, end) in [own].iter().chain(sources) {
                 f.conn
                     .execute(
                         "UPDATE memories SET expires_at=?2 WHERE id=?1",
@@ -399,7 +397,7 @@ fn everything_a_list_offers_can_be_accepted_in_any_order() {
         for (_, number) in &listed {
             assert_eq!(f.status(*number), "accepted");
         }
-        for (survivor, _, _, expected) in merges {
+        for ((survivor, _), _, expected) in merges {
             let end: Option<i64> =
                 f.scalar("SELECT expires_at FROM memories WHERE id=?1", [survivor]);
             assert_eq!(end, expected, "order {order}, memory {survivor}");
