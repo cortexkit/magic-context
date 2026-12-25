@@ -52,7 +52,8 @@ type Row = {
     /** A user row's stored attachments (`files`), exactly as the host stores them. */
     files?: unknown[];
     /** A completed tool call this assistant row made, rendered as the host renders tool steps. */
-    tool?: { name: string; input: Record<string, unknown>; output: string };
+    /** `failed` stores the call as one that ended with `output` as its error. */
+    tool?: { name: string; input: Record<string, unknown>; output: string; failed?: boolean };
     /** The model's reasoning for this assistant row, stored before its text. */
     reasoning?: string;
     /** Further fields of an assistant row's stored data (`content`, `error`, `finish`). */
@@ -357,11 +358,25 @@ async function createOc2ContextFixture(
                                     type: "tool",
                                     id: `call-${row.id}`,
                                     name: row.tool.name,
-                                    state: {
-                                        status: "completed",
-                                        input: row.tool.input,
-                                        content: [{ type: "text", text: row.tool.output }],
-                                    },
+                                    // The host sends a failed call only when it ran.
+                                    ...(row.tool.failed
+                                        ? { time: { created: row.created, ran: row.created } }
+                                        : {}),
+                                    state: row.tool.failed
+                                        ? {
+                                              status: "error",
+                                              input: row.tool.input,
+                                              content: [],
+                                              error: {
+                                                  type: "tool.execution",
+                                                  message: row.tool.output,
+                                              },
+                                          }
+                                        : {
+                                              status: "completed",
+                                              input: row.tool.input,
+                                              content: [{ type: "text", text: row.tool.output }],
+                                          },
                                 },
                             ]
                           : []),
@@ -901,11 +916,7 @@ async function createOc2ContextFixture(
             return rows[rows.length - 1]!.id;
         },
         /** A tool step: an assistant row with a short note and one completed tool call. */
-        respondWithTool(
-            tool: { name: string; input: Record<string, unknown>; output: string },
-            inputTokens?: number,
-            reasoning?: string,
-        ) {
+        respondWithTool(tool: NonNullable<Row["tool"]>, inputTokens?: number, reasoning?: string) {
             addRow("assistant", `${seed}/step ${rows.length}`, 5000);
             rows[rows.length - 1]!.tool = tool;
             if (reasoning !== undefined) rows[rows.length - 1]!.reasoning = reasoning;

@@ -46,9 +46,14 @@ async function session(
         f,
         request,
         /** The next step of a running turn: the model answered, no user wrote anything. */
-        step(inputTokens = 10000) {
+        step(inputTokens = 10000, failed = false) {
             f.respondWithTool(
-                { name: "read", input: { path: `file ${f.rows.length}` }, output: "Contents" },
+                {
+                    name: "read",
+                    input: { path: `file ${f.rows.length}` },
+                    output: failed ? "No such file" : "Contents",
+                    failed,
+                },
                 inputTokens,
             );
             return request();
@@ -122,6 +127,50 @@ for (const summary of [false, true])
             await s.cleanup();
         }
     }, 60000);
+
+test("a step whose tool call failed is replayed like any other", async () => {
+    const s = await session(77308, { tags: true });
+    try {
+        s.f.compartment(4);
+        await s.request();
+        await s.step();
+        const before = await s.step(10000, true);
+        expect(messages(before).at(-1)).toContain("No such file");
+        s.failNext();
+        const after = await s.step();
+        expect(replayed(after)).toBe(true);
+        expectAppendOnly(before, after);
+        expectAppendOnly(after, await s.step());
+    } finally {
+        await s.cleanup();
+    }
+}, 60000);
+
+test("the host changed the row behind a failed step: the replay keeps the saved request up to that step", async () => {
+    const s = await session(77309, { tags: true });
+    const { f } = s;
+    try {
+        f.compartment(4);
+        await s.request();
+        f.user("Two steps, please.", 1000);
+        await s.request();
+        await s.step(10000, true);
+        const failed = f.rows.at(-1)!.id;
+        const before = await s.step();
+        f.edit(f.rows.at(-1)!.id, "Changed by the host.");
+        s.failNext();
+        const after = await s.step();
+        expect(after.error).toBeUndefined();
+        expect(replayed(after)).toBe(true);
+        // The failed step is an answer and its error.
+        const same = ids(before).indexOf(failed) + 2;
+        expect(messages(after).slice(0, same)).toEqual(messages(before).slice(0, same));
+        expect(messages(after)[same]).toContain("Changed by the host.");
+        expect(messages(after)).toHaveLength(same + 4);
+    } finally {
+        await s.cleanup();
+    }
+}, 60000);
 
 /** A turn of four steps is sent; then the host changes one of its rows and the database fails. */
 async function changedRow(

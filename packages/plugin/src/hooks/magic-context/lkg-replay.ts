@@ -105,6 +105,13 @@ export function createLkgEntryProjector(
     };
 }
 
+/** A failed call has ended as well: its error is the result the provider gets. */
+function toolCallHasEnded(state: unknown): boolean {
+    if (!state || typeof state !== "object") return false;
+    const status = (state as Record<string, unknown>).status;
+    return status === "completed" || status === "error";
+}
+
 function projectEntryWithDigests(
     messages: MessageLike[],
     digests: readonly (string | null)[],
@@ -133,12 +140,7 @@ function projectEntryWithDigests(
             if (!rawPart || typeof rawPart !== "object") continue;
             const part = rawPart as Record<string, unknown>;
             if (part.type !== "tool" || part.providerExecuted === true) continue;
-            const state = part.state;
-            const status =
-                state && typeof state === "object"
-                    ? (state as Record<string, unknown>).status
-                    : undefined;
-            if (status !== "completed") {
+            if (!toolCallHasEnded(part.state)) {
                 hasIncompleteTool = true;
                 break;
             }
@@ -624,16 +626,9 @@ function partIsAnthropicThinking(part: unknown): boolean {
 function partEndsAnthropicAssistantRun(part: unknown): boolean {
     if (!part || typeof part !== "object") return false;
     const value = part as Record<string, unknown>;
-    if (
-        value.type !== "tool" ||
-        value.providerExecuted === true ||
-        !value.state ||
-        typeof value.state !== "object"
-    ) {
-        return false;
-    }
-    const status = (value.state as Record<string, unknown>).status;
-    return status === "completed" || status === "error";
+    return (
+        value.type === "tool" && value.providerExecuted !== true && toolCallHasEnded(value.state)
+    );
 }
 
 function partIsOpenCodeStepMetadata(part: unknown): boolean {
@@ -695,13 +690,7 @@ export function validateLkgSeamBoundary(prefix: MessageLike[], tail: MessageLike
     return !messageParts(last).some((part) => {
         if (!part || typeof part !== "object") return false;
         const value = part as Record<string, unknown>;
-        if (value.type !== "tool") return false;
-        const state = value.state;
-        return (
-            !state ||
-            typeof state !== "object" ||
-            (state as Record<string, unknown>).status !== "completed"
-        );
+        return value.type === "tool" && !toolCallHasEnded(value.state);
     });
 }
 
