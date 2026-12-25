@@ -3,7 +3,7 @@
 	"packages/e2e-tests/mutations/goldens-dg-1.json": "97b848f3e70e0b97dfde97bbf1827c392419f77931caa9458ba477c0a12b0b36",
 	"packages/e2e-tests/mutations/goldens-dg-2.json": "39176f6e878c1dd53a030edc82047f973020d55f28084762fe4a772e258d7e3b",
 	"packages/e2e-tests/mutations/goldens-dg-3.json": "fd5ab0906b149e546a68a7b1c000df8d0f387cb8a2fa9564e4c25d6d521ce779",
-	"packages/plugin/src/index.ts": "3b70226daa65b580c4bbb6ac2c3b47b268a006a61eb9db8de067d808ffa89542",
+	"packages/plugin/src/index.ts": "6315dce5a185a962e84b6e253b4f3b4e255dc28eded6f2ad5f8a1c3839dcbf6f",
 	"packages/plugin/src/v2/server.ts": "2908911fc08d41e1e933ade910bf10c8076e11d60c41c92854fa36971feec6f2",
 	"packages/e2e-tests/src/opencode2-runner/host-rows.json": "1df2830e171e5ca5ee72c5510afd33b949694cab00d4876da68b02e4ac7a8dd0",
 	"packages/e2e-tests/src/opencode2-runner/payload-v1.json": "992fedba515632bccec56dab34a36f96d192a90ee06f1c33d68020bf7bb25091",
