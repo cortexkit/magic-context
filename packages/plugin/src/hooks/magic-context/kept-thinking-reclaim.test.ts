@@ -185,6 +185,24 @@ describe("OpenCode 1 subagent with nothing to drop", () => {
         expect(pass.strips).toBe(0);
     });
 
+    test("nor does it when a step opens with two thinking blocks, one of them redacted", async () => {
+        for (const metadata of [{ signature: "sig-2b" }, { redactedData: "opaque" }]) {
+            const messages = loop();
+            const text = "signature" in metadata ? "a second thought" : "";
+            messages[2].parts.splice(1, 0, {
+                type: "reasoning",
+                text,
+                metadata: { anthropic: metadata },
+            });
+            const pass = await serve(openDb(), 75, messages);
+            expect(pass.result.prefixMutationPermitted).toBe(true);
+            expect(pass.thinking).toBe(6);
+            expect(pass.served).toBe(pass.entry);
+            expect(pass.result.bustedThisPass).toBe(false);
+            db?.close();
+        }
+    });
+
     test("in the force band all thinking goes once, and the next pass serves the same bytes", async () => {
         const database = openDb();
         const first = await serve(database, 87, loop());
@@ -285,6 +303,30 @@ describe("how much kept thinking is worth removing", () => {
 });
 
 describe("passes that must leave kept thinking alone", () => {
+    test("one that only saves the exact parts of a choice an older version saved as a plain id", async () => {
+        const database = openDb();
+        getOrCreateSessionMeta(database, SESSION);
+        addMergedReasoningStrippedIds(database, SESSION, ["s2"]);
+        const before = await serve(database, 30, loop());
+        expect(before.thinking).toBe(4);
+        const rebuilding = await serve(database, 75, loop());
+        expect(getMergedReasoningStrippedIds(database, SESSION).size).toBe(2);
+        expect(rebuilding.served).toBe(before.served);
+        expect(rebuilding.strips).toBe(0);
+        expect(rebuilding.result.bustedThisPass).toBe(false);
+    });
+
+    test("but not one that also removes thinking for the first time", async () => {
+        const database = openDb();
+        getOrCreateSessionMeta(database, SESSION);
+        addMergedReasoningStrippedIds(database, SESSION, ["s2"]);
+        // Without the call of step 3, steps 3 and 4 are neighbours.
+        const pass = await serve(database, 75, loop({ droppedCall: 3 }));
+        expect(pass.neighbours).toHaveLength(1);
+        expect(pass.thinking).toBe(0);
+        expect(pass.strips).toBe(1);
+    });
+
     test("a held turn: the thinking of the turns before it stays, even in the force band", async () => {
         const messages = [...loop(), userMessage("u2"), shortStep()];
         const pass = await serve(openDb(), 87, messages, {

@@ -528,14 +528,14 @@ function planMergedAssistantReasoningStrip(
 ): MergedReasoningStripPlan[] {
     const plan: MergedReasoningStripPlan[] = [];
     let prevRole: string | undefined;
-    let keptReasoningInRun = false;
+    // Whether the run already sends something other than thinking.
+    let otherPartInRun = false;
 
     for (const message of messages) {
         const role = message.info.role;
 
         if (role !== "assistant") {
             prevRole = role;
-            keptReasoningInRun = false;
             continue;
         }
         if (runRule === "served" && assistantSendsNothing(message)) continue;
@@ -543,37 +543,33 @@ function planMergedAssistantReasoningStrip(
         const roleBehind = runRule === "served" && sendsToolResultMessage(message) ? "tool" : role;
 
         const firstInRun = prevRole !== "assistant";
-        if (firstInRun) keptReasoningInRun = false;
+        if (firstInRun) otherPartInRun = false;
+        prevRole = roleBehind;
 
-        if (
-            protectedMessages?.has(message) ||
-            message === mutationExemptMessage ||
-            frozenMessageIds?.has(message.info.id ?? "")
-        ) {
-            prevRole = roleBehind;
-            continue;
-        }
-
-        // Determine which reasoning/thinking part (if any) to KEEP for this
-        // run. Only eligible: the first assistant in a run, no reasoning
-        // kept yet, AND the first non-metadata content part is a
-        // reasoning/thinking/redacted_thinking part.
+        // Determine which thinking parts to KEEP: those in front of the run's
+        // first other part. A model can open its answer with several thinking
+        // blocks, and Anthropic accepts them all there. The `listed` rule keeps
+        // only the first of them, and only in the run's first message (see
+        // `AssistantRunRule` for why it must not change).
         //
         // Sentinels (from stripStructuralNoise and other in-place strips) are
         // `{type:"text", text:""}` and occupy positions previously held by
         // structural-noise parts. They are invisible on the wire (OpenCode's
-        // provider transform drops empty text) so the "first non-metadata" rule
-        // must treat them as equivalent to the structural parts they replaced
-        // — otherwise a reasoning part that would have been first-after-strip
-        // is wrongly considered non-first and gets neutralized, stripping the
-        // last thinking from a run that has one eligible to keep.
-        let keepIndex = -1;
-        if (firstInRun && !keptReasoningInRun) {
+        // provider transform drops empty text), so they must not count as the
+        // run's first other part — otherwise thinking that leads the served
+        // message is stripped for a part that is never sent.
+        const keep = new Set<number>();
+        if (runRule === "served" ? !otherPartInRun : firstInRun) {
             for (let i = 0; i < message.parts.length; i++) {
                 const part = message.parts[i];
                 if (!isRecord(part)) continue;
                 const partType = part.type as string;
-                if (REASONING_IGNORED_PART_TYPES.has(partType)) continue;
+                if (
+                    REASONING_IGNORED_PART_TYPES.has(partType) &&
+                    // OpenCode 2 sends a compaction part as a block of its own.
+                    (runRule === "listed" || partType !== "compaction")
+                )
+                    continue;
                 if (part.ignored === true) continue;
                 if (isSentinel(part)) continue;
                 // Anthropic has already accepted newest assistants with a leading
@@ -586,12 +582,21 @@ function planMergedAssistantReasoningStrip(
                 ) {
                     continue;
                 }
-                if (REASONING_PART_TYPES.has(partType)) {
-                    keepIndex = i;
+                if (!REASONING_PART_TYPES.has(partType)) {
+                    otherPartInRun = true;
+                    break;
                 }
-                break;
+                keep.add(i);
+                if (runRule === "listed") break;
             }
         }
+
+        if (
+            protectedMessages?.has(message) ||
+            message === mutationExemptMessage ||
+            frozenMessageIds?.has(message.info.id ?? "")
+        )
+            continue;
 
         const stripIndices: number[] = [];
         for (let i = 0; i < message.parts.length; i++) {
@@ -599,15 +604,9 @@ function planMergedAssistantReasoningStrip(
             if (!isRecord(part)) continue;
             if (!REASONING_PART_TYPES.has(part.type as string)) continue;
             if (part.cache_control !== undefined) continue;
-            if (i === keepIndex) {
-                keptReasoningInRun = true;
-                continue;
-            }
-            stripIndices.push(i);
+            if (!keep.has(i)) stripIndices.push(i);
         }
         if (stripIndices.length > 0) plan.push({ message, stripIndices });
-
-        prevRole = roleBehind;
     }
 
     return plan;
@@ -861,16 +860,12 @@ export function findMergedReasoningStripCandidateIds(
  *     through verbatim, again producing interleaved thinking.
  *
  * Both cases can coexist. The only layout opus-4.7 reliably accepts is:
- *   [thinking at index 0 (optional)] followed by text/tool_use only,
- * i.e. AT MOST ONE thinking block per consecutive assistant run, and that
- * thinking block must be the very first non-metadata part.
+ *   [thinking blocks (optional)] followed by text/tool_use only.
  *
  * Rule enforced here:
- *   - For each run of assistant messages (see `AssistantRunRule`), keep AT
- *     MOST ONE reasoning part.
- *   - That reasoning part must be the first non-metadata content part of
- *     the first assistant in the run. Otherwise strip all reasoning from
- *     the run.
+ *   - For each run of assistant messages (see `AssistantRunRule`), keep the
+ *     reasoning parts in front of the run's first other part that is sent,
+ *     and strip every reasoning part behind it.
  *   - Leave a supplied mutation-exempt assistant byte-identical. OpenCode
  *     uses this for the newest assistant because Anthropic requires its signed
  *     thinking and redacted-thinking blocks to be replayed unchanged.
@@ -879,7 +874,7 @@ export function findMergedReasoningStripCandidateIds(
  *
  * Trade-off: where a run does hold several messages, for example after a
  * dropped tool call left nothing between two steps, the model loses the
- * reasoning of every message but the first.
+ * reasoning of every message behind the first text or call.
  *
  * Upstream bug (track with smart note #38, remove this workaround when
  * fixed): @ai-sdk/anthropic's groupIntoBlocks +

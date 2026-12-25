@@ -37,6 +37,12 @@ const thinking = (name: string): Part => ({
     text: `thinking ${name}`,
     metadata: { anthropic: { signature: `sig-${name}` } },
 });
+/** How OpenCode 1 stores a thinking block whose text Anthropic keeps back. */
+const redacted = (): Part => ({
+    type: "reasoning",
+    text: "",
+    metadata: { anthropic: { redactedData: "opaque" } },
+});
 const call = (name: string, state: Part = {}, metadata?: Part): Part => ({
     type: "tool",
     callID: `call-${name}`,
@@ -208,6 +214,34 @@ describe("OpenCode 1: thinking in a tool loop", () => {
         expect([...result.decisions]).toEqual([]);
     });
 
+    for (const [how, second] of [
+        ["two thinking blocks", thinking("2b")],
+        ["a thinking block and a redacted one", redacted()],
+    ] as const)
+        test(`a step that opens with ${how} keeps both`, async () => {
+            const result = await afterNewChoice(
+                loop({
+                    2: [thinking("2a"), second, { type: "text", text: "step 2" }, call("2")],
+                }),
+            );
+            expect(result.acceptedBefore).toBe(true);
+            expect([...result.decisions]).toEqual([]);
+            expect(result.kept).toHaveLength(5);
+        });
+
+    test("neighbours: every block in front of the first text stays, also across messages", async () => {
+        const text = (value: string): Part => ({ type: "text", text: value });
+        const result = await afterNewChoice([
+            user(),
+            assistant("a", [thinking("a1"), thinking("a2")]),
+            assistant("b", [thinking("b1"), text("first"), thinking("b2")]),
+            assistant("c", [thinking("c1"), thinking("c2"), text("second")]),
+        ]);
+        expect(result.acceptedBefore).toBe(false);
+        expect(result.kept).toEqual(["a1", "a2", "b1"]);
+        expect(result.accepted).toBe(true);
+    });
+
     test("several thinking parts in one step: only the leading one stays", async () => {
         const result = await afterNewChoice(
             loop({
@@ -255,6 +289,14 @@ describe("OpenCode 1: choices an older version saved over a tool loop", () => {
             ["s3", [0, 2]],
         ]);
         expect(JSON.stringify(replay(interleaved(), saved))).toBe(JSON.stringify(before));
+    });
+
+    test("a plain id of a step that opens with two thinking blocks still keeps only the first", () => {
+        const messages = [
+            user(),
+            assistant("s1", [thinking("1a"), thinking("1b"), { type: "text", text: "one" }]),
+        ];
+        expect(keptThinking(replay(messages, new Set(["s1"])))).toEqual(["1a"]);
     });
 
     test("a choice saved with its parts ignores what lies between the messages", () => {

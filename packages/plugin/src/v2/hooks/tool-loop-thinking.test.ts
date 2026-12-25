@@ -4,11 +4,12 @@
 // message of its own, `adaptPayload` folds it into its call for the shared
 // transform, and commit() separates the two again. The tests read the request
 // after commit(), so the expected runs come from the host's own messages.
-import { beforeAll, describe, expect, test } from "bun:test";
+import { beforeAll, describe, expect, spyOn, test } from "bun:test";
 import {
     findMergedReasoningStripDecisions,
     stripReasoningFromMergedAssistants,
 } from "../../hooks/magic-context/strip-content";
+import * as restore from "../fold/restore";
 import {
     ISSUE_905_CONTEXT,
     type Issue905Run,
@@ -23,6 +24,12 @@ const thinking = (n: number): Part => ({
     type: "reasoning",
     text: `thinking ${n}`,
     providerMetadata: { anthropic: { signature: `sig-${n}` } },
+});
+/** How OpenCode 2 hands over a thinking block whose text Anthropic keeps back. */
+const redacted = (): Part => ({
+    type: "reasoning",
+    text: "",
+    providerMetadata: { anthropic: { redactedData: "opaque" } },
 });
 const call = (n: number, extra: Part = {}): Part => ({
     type: "tool-call",
@@ -175,6 +182,22 @@ describe("OpenCode 2: thinking in a tool loop", () => {
             expect(served.accepted).toBe(true);
         });
 
+    for (const [how, second] of [
+        ["two thinking blocks", thinking(5)],
+        ["a thinking block and a redacted one", redacted()],
+    ] as const)
+        test(`a step that opens with ${how} keeps both`, () => {
+            const draft = () => {
+                const [message, answer] = step(2);
+                message.content.splice(1, 0, structuredClone(second));
+                return draftOf({ 2: [message, answer] });
+            };
+            const served = serve(draft());
+            expect(served.acceptedBefore).toBe(true);
+            expect(served.decisions).toEqual([]);
+            expect(served.messages).toEqual(draft().messages);
+        });
+
     test("a compaction block of the provider stands in front of the next step's thinking", () => {
         const compaction = { type: "compaction", provider: "anthropic", text: "Summary so far." };
         const served = serve(draftOf({ 2: [{ role: "assistant", content: [compaction] }] }));
@@ -223,40 +246,60 @@ describe("a session that is almost only its own thinking, with nothing else to r
     let primary: Issue905Run;
     let localCount: Issue905Run;
     let lowThreshold: Issue905Run;
+    let twoBlocksPerStep: Issue905Run;
     beforeAll(async () => {
         subagent = await runIssue905Session(onlyThinking);
         primary = await runIssue905Session({ ...onlyThinking, seed: 1203, primary: true });
         localCount = await runIssue905Session({ ...onlyThinking, seed: 1204, reportUsage: false });
         // At the default 65% threshold, rebuilding passes begin well below the
         // force band: from 75% on, recent long thinking no longer holds them.
-        lowThreshold = await runIssue905Session({
+        const lowThresholdSession = {
             ...onlyThinking,
             seed: 1205,
             thinkingScale: 1.5,
             configOverrides: { execute_threshold_tokens: undefined },
+        };
+        lowThreshold = await runIssue905Session(lowThresholdSession);
+        // The same session, but every step opens with a second, redacted block.
+        // The fixture's block count leaves redacted ones out.
+        const original = restore.restoreRow;
+        const spy = spyOn(restore, "restoreRow").mockImplementation((...args) => {
+            const rendered = original(...args);
+            for (const message of rendered) {
+                const at = message.content.findIndex((part) => part.type === "reasoning");
+                if (at >= 0) message.content.splice(at + 1, 0, redacted());
+            }
+            return rendered;
         });
+        try {
+            twoBlocksPerStep = await runIssue905Session(lowThresholdSession);
+        } finally {
+            spy.mockRestore();
+        }
     }, 600_000);
 
     const strips = (run: Issue905Run) =>
         run.passes.filter((pass) => (pass.proactiveStripFroze ?? 0) > 0);
 
-    test("an execute pass below the force band has nothing to do: the served prefix and all thinking stay", () => {
-        const idle = lowThreshold.passes.filter(
-            (pass) =>
-                pass.decision === "execute" &&
-                pass.rewriteAllowed === true &&
-                pass.usageOfDeclared < 85,
-        );
-        expect(idle.length).toBeGreaterThanOrEqual(3);
-        for (const pass of idle) {
-            const before = lowThreshold.passes[pass.step - 2]!;
-            expect(pass.servedMessageDigests.slice(0, before.servedMessageDigests.length)).toEqual(
-                before.servedMessageDigests,
+    for (const blocks of [1, 2])
+        test(`an execute pass below the force band has nothing to do: the served prefix and all thinking stay (${blocks} per step)`, () => {
+            const run = blocks === 1 ? lowThreshold : twoBlocksPerStep;
+            const idle = run.passes.filter(
+                (pass) =>
+                    pass.decision === "execute" &&
+                    pass.rewriteAllowed === true &&
+                    pass.usageOfDeclared < 85,
             );
-            expect(pass.served.thinkingBlocks).toBe(before.served.thinkingBlocks + 1);
-            expect(pass.proactiveStripFroze).toBeNull();
-        }
-    });
+            expect(idle.length).toBeGreaterThanOrEqual(3);
+            for (const pass of idle) {
+                const before = run.passes[pass.step - 2]!;
+                expect(
+                    pass.servedMessageDigests.slice(0, before.servedMessageDigests.length),
+                ).toEqual(before.servedMessageDigests);
+                expect(pass.served.thinkingBlocks).toBe(before.served.thinkingBlocks + 1);
+                expect(pass.proactiveStripFroze).toBeNull();
+            }
+        });
 
     test("a subagent loses all thinking once per filled window, in the force band, and no other pass rewrites", () => {
         expect(strips(subagent).map((pass) => pass.step)).toEqual([18, 36]);

@@ -1241,6 +1241,25 @@ describe("strip-content", () => {
             });
         });
 
+        describe("#given a single assistant that opens with several thinking blocks", () => {
+            it("#then keeps them all, a redacted one included, and strips only what stands behind text", () => {
+                const a1 = message("m-a", "assistant", [
+                    { type: "thinking", thinking: "r1", signature: "s1" },
+                    { type: "redacted_thinking", data: "opaque" },
+                    { type: "text", text: "t1" },
+                    { type: "redacted_thinking", data: "later" },
+                ]);
+
+                expect(stripReasoningFromMergedAssistants([a1], "anthropic")).toBe(1);
+                expect(a1.parts.map((part) => (part as { type: string }).type)).toEqual([
+                    "thinking",
+                    "redacted_thinking",
+                    "text",
+                    "text",
+                ]);
+            });
+        });
+
         describe("#given a single assistant with many interleaved reasoning parts", () => {
             it("#then keeps only the first reasoning and sentinels the rest", () => {
                 const u = message("m-u", "user", [{ type: "text", text: "go" }]);
@@ -1410,6 +1429,7 @@ describe("strip-content", () => {
                 const u = message("m-u", "user", [{ type: "text", text: "hi" }]);
                 const a1 = message("m-a1", "assistant", [
                     { type: "reasoning", text: "first reasoning" },
+                    { type: "text", text: "first answer" },
                 ]);
                 const a2 = message("m-a2", "assistant", [
                     { type: "reasoning", text: "second reasoning" },

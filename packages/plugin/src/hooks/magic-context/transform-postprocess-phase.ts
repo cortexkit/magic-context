@@ -5507,10 +5507,16 @@ export async function runPostTransformPhase(
                         for (const id of getMergedReasoningStrippedIds(args.db, args.sessionId)) {
                             mergedReasoningStrippedIds.add(id);
                         }
-                        // The merged-reasoning strip keeps the first block of a run of
-                        // consecutive assistants and strips the later ones: a removal
-                        // from the middle of the history.
-                        recordFirstApplicationWireEdit(true);
+                        // Thinking goes from the middle of the history. A message
+                        // whose plain id an older version saved is no edit: every
+                        // replay already takes these parts out, and this pass only
+                        // records which ones they are.
+                        if (
+                            newlyDetectedIds.some(
+                                (id) => !id.startsWith(MERGED_REASONING_PARTS_PREFIX),
+                            )
+                        )
+                            recordFirstApplicationWireEdit(true);
                         if (newlyStrippedIds.length > 0) {
                             const committed = readFrozenMergedReasoningParts(
                                 mergedReasoningStrippedIds,
