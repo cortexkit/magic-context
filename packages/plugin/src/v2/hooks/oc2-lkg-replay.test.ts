@@ -264,7 +264,9 @@ type Envelope = {
  * first writer attempt, a writer wait that runs out, a failure inside the
  * transform). Each busy turn either serves a replay, which must hold exactly
  * the bytes of the saved request it came from, or refuses. A turn whose input
- * still matches the saved request must replay; any other turn must not.
+ * still matches the saved request must replay; any other turn must not. (The one
+ * exception, a changed row behind the newest user message, is not among these
+ * seeds; replay-covered-rows.test.ts covers it.)
  */
 async function runBusyDifferential(host: HostVersion, seeds: number[], steps: number) {
     const stats = {

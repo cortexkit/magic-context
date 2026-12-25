@@ -1046,8 +1046,9 @@ type Served = {
 };
 
 /**
- * The messages a saved request served through its anchor: everything it
- * served except the host messages that came after the anchor message.
+ * The messages a saved request served through its anchor, the last host message
+ * its saved copy holds: everything it served except the host messages after it.
+ * An ordinary copy holds the whole request.
  */
 export function savedPrefix(saved: Served, anchorId: string): V2Message[] {
     const anchor = saved.inputIds.indexOf(anchorId);

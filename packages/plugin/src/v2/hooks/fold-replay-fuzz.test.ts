@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test";
 import { generateFuzzSession, runFuzzSession } from "./__tests__/fold-replay-fuzz";
 
-// Random sessions with instruction rows, folds, summaries and restarts. The
-// seeds are fixed, so a failure names a session that shows it every time.
+// Random sessions with instruction rows, folds, summaries, restarts and database
+// errors. The seeds are fixed, so a failure names a session that shows it every
+// time.
 const FROM = 1;
 const PER_TEST = 5;
 for (let from = FROM; from < FROM + 4 * PER_TEST; from += PER_TEST)

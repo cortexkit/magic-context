@@ -1,5 +1,10 @@
+import type { SessionContext } from "../types";
 import { replaceCodeModeCatalog } from "./code-mode-catalog.fixture";
-import { drainLastGoodSaves, oc2ContextFixture } from "./oc2-context.fixture";
+import {
+    drainLastGoodSaves,
+    installTransientFailure,
+    oc2ContextFixture,
+} from "./oc2-context.fixture";
 
 /** One step of a generated OpenCode 2 session. `pass` answers the last request and builds the next. */
 export type FuzzOp =
@@ -16,10 +21,14 @@ export type FuzzOp =
     | { op: "native"; manual: boolean; recent: boolean }
     | { op: "restart" }
     | { op: "system" }
-    /** `hot`: the provider reported usage so high that the next pass must reduce the request. */
-    | { op: "pass"; hot: boolean };
+    /**
+     * `hot`: the provider reported usage so high that the next pass must reduce the request.
+     * `busy`: the pass fails with a database error, so the last good request is replayed.
+     */
+    | { op: "pass"; hot: boolean; busy?: boolean };
 
-export type FuzzSession = { seed: number; signed: boolean; ops: FuzzOp[] };
+/** `tags`: the agent may call ctx_reduce, so every row goes out with its §N§ tag. */
+export type FuzzSession = { seed: number; signed: boolean; tags?: boolean; ops: FuzzOp[] };
 export type FuzzProblem = { kind: string; pass: number; detail: string };
 
 const catalogs = [0, 1, 2].map((index) => replaceCodeModeCatalog([`CATALOG_${index}`]));
@@ -37,6 +46,9 @@ function random(seed: number) {
 
 export function generateFuzzSession(seed: number): FuzzSession {
     const next = random(seed);
+    // Drawn separately, so a seed keeps the steps it had without tags and database errors.
+    const separate = random(~seed);
+    const tags = separate() < 0.5;
     const pick = (n: number) => Math.floor(next() * n);
     const signed = next() < 0.6;
     const ops: FuzzOp[] = [];
@@ -62,9 +74,9 @@ export function generateFuzzSession(seed: number): FuzzSession {
         }
         const kind = next();
         if (kind >= 0.3 && kind < 0.36) ops.push({ op: "system" });
-        ops.push({ op: "pass", hot: kind < 0.3 });
+        ops.push({ op: "pass", hot: kind < 0.3, ...(separate() < 0.2 ? { busy: true } : {}) });
     }
-    return { seed, signed, ops };
+    return { seed, signed, tags, ops };
 }
 
 type Request = {
@@ -87,8 +99,9 @@ const group = (name: string) => name.replace(/^i.$/, "instruction").replace(/^[u
 
 /**
  * Run a session against the real context hook. A pass without rebuild
- * permission must repeat the last request byte for byte and only add to it, and
- * no pass may keep signed thinking behind bytes it changed.
+ * permission, and a request replayed after a database error, must repeat the
+ * last request byte for byte and only add to it. No pass may keep signed
+ * thinking behind bytes it changed.
  */
 export async function runFuzzSession(session: FuzzSession, trace?: (line: string) => void) {
     const provider = session.signed ? "anthropic" : "openai";
@@ -102,6 +115,11 @@ export async function runFuzzSession(session: FuzzSession, trace?: (line: string
         model,
         instructionEpochs: true,
     });
+    const transient = installTransientFailure();
+    const addTags = (draft: SessionContext) => {
+        if (session.tags)
+            draft.tools.ctx_reduce = { description: "Reduce context", input: { type: "object" } };
+    };
     const problems: FuzzProblem[] = [];
     let previous: Request | undefined;
     let reply = 0;
@@ -111,7 +129,7 @@ export async function runFuzzSession(session: FuzzSession, trace?: (line: string
     let line: string[] = [];
     try {
         f.compartment(4);
-        await f.pass();
+        await f.pass(addTags);
         await drainLastGoodSaves();
         for (const op of session.ops) {
             line.push(
@@ -171,11 +189,14 @@ export async function runFuzzSession(session: FuzzSession, trace?: (line: string
             else {
                 f.respond(1, op.hot ? 900000 : 10000);
                 let hostSystem = "";
+                transient.state.failNext = op.busy === true;
                 const result = await f.attempt((draft) => {
+                    addTags(draft);
                     hostSystem = JSON.stringify(draft.system);
                 });
                 // On a host, the last-good save runs long before the next step.
                 await drainLastGoodSaves();
+                transient.state.failNext = false;
                 const log = result.logs.join("\n");
                 const permitted = log.includes("rewrite permission: allowed=true");
                 const messages = result.draft.messages;
@@ -249,6 +270,7 @@ export async function runFuzzSession(session: FuzzSession, trace?: (line: string
             }
         }
     } finally {
+        transient.restore();
         await f.cleanup();
     }
     return problems;

@@ -43,6 +43,8 @@ A turn is refused before the provider with `session.interrupt`; the host records
 - **Blocking transform errors**: when the shared transform cannot prove a safe prompt (for example fail-closed storage), the hook interrupts and throws `V2ContextRefusal`. With compaction off, native compaction owns recovery and the pass passes the input through.
 - **Post-fold restore failure** and **compaction-fold failure**: if history around a host checkpoint cannot be restored, or the fold cannot be supplied, the turn is refused rather than sent with history missing.
 
+A turn that fails on a busy database is replayed from the last good request before it is refused. The replay sends that request exactly as it went out, then the rows written since, and never a row the history head already stands for. If the host has changed a row behind the newest user message in the meantime, the replay keeps the saved request up to that row and sends the host's rows from there. On a prefix-bound model such a change refuses the turn instead, as a change to any earlier row does on every model.
+
 ## Fold ownership
 
 ### Idle host checkpoints
