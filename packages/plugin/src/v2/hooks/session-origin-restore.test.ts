@@ -4,7 +4,15 @@ import {
     pruneStaleLkgSlots,
 } from "../../hooks/magic-context/lkg-persist";
 import * as models from "../../shared/models-dev-cache";
-import { drainLastGoodSaves, oc2ContextFixture } from "./__tests__/oc2-context.fixture";
+import { nativeFoldCache } from "../fold/memory-cache";
+import { NativeFoldReplay } from "../fold/native-replay";
+import { V2StoreReader } from "../store-reader";
+import { admittedRecord } from "./__tests__/legacy-record.fixture";
+import {
+    drainLastGoodSaves,
+    installBusyAdmission,
+    oc2ContextFixture,
+} from "./__tests__/oc2-context.fixture";
 import type { SessionContext, V2Message } from "./types";
 
 // OpenCode puts a note in front of a prompt from another session on every request, but
@@ -62,8 +70,12 @@ function expectNotesInPlace(pass: Pass, origins: Record<string, string>) {
 const permitted = (pass: Pass, allowed: boolean) =>
     expect(pass.logs.join("\n")).toContain(`rewrite permission: allowed=${allowed}`);
 
-async function withFixture(seed: number, run: (f: Fixture) => Promise<void>) {
-    const f = await oc2ContextFixture(seed, options);
+async function withFixture(
+    seed: number,
+    run: (f: Fixture) => Promise<void>,
+    more: Parameters<typeof oc2ContextFixture>[1] = {},
+) {
+    const f = await oc2ContextFixture(seed, { ...options, ...more });
     const limit = spyOn(models, "getSdkContextLimit").mockReturnValue(1_000_000);
     try {
         await run(f);
@@ -243,3 +255,168 @@ for (const copy of ["on disk", "in memory"] as const) {
         60000,
     );
 }
+
+test(
+    "a checkpoint keeps an effort change behind the prompt, not between note and prompt",
+    () =>
+        withFixture(17208, async (f) => {
+            const { origins, host } = await served(f);
+            const [first] = Object.keys(origins);
+            const switched = (draft: SessionContext) => {
+                host(draft);
+                const at = draft.messages.findIndex(({ id }) => id === first);
+                if (at >= 0)
+                    draft.messages.splice(at + 1, 0, {
+                        role: "system",
+                        content: [{ type: "effort", effort: "high" }],
+                    });
+            };
+            const before = await f.pass(switched);
+            expect(before.bytes).toContain('"effort":"high"');
+            await drainLastGoodSaves();
+            await f.nativeFold(3, 0, "", "manual");
+            expect((await f.pass(switched)).bytes).toBe(before.bytes);
+            await f.restart();
+            expect((await f.pass(switched)).bytes).toBe(before.bytes);
+        }),
+    60000,
+);
+
+test(
+    "notes stay when the restore from the cache fails and the rows are read again",
+    () =>
+        withFixture(17209, async (f) => {
+            const { host, before } = await served(f);
+            await f.nativeFold(3, 0, "", "manual");
+            const restore = spyOn(NativeFoldReplay.prototype, "restore").mockRejectedValue(
+                new Error("cache unavailable"),
+            );
+            try {
+                const after = await f.pass(host);
+                expect(after.logs.join("\n")).toContain("cache unavailable; restoring host rows");
+                expect(after.bytes).toBe(before.bytes);
+            } finally {
+                restore.mockRestore();
+            }
+        }),
+    60000,
+);
+
+test("notes stay in a replay for a busy database after the cached rows were dropped", async () => {
+    const events: unknown[] = [];
+    let wake = () => {};
+    await withFixture(
+        17210,
+        async (f) => {
+            const { host, before } = await served(f);
+            await f.nativeFold(3, 0, "", "manual");
+            expect((await f.pass(host)).bytes).toBe(before.bytes);
+            const invalidate = spyOn(NativeFoldReplay.prototype, "invalidate");
+            const busy = installBusyAdmission();
+            try {
+                events.push({
+                    type: "session.revert.cleared",
+                    data: { sessionID: f.session },
+                });
+                wake();
+                for (let n = 0; n < 200 && !invalidate.mock.calls.length; n++) await Bun.sleep(5);
+                expect(invalidate).toHaveBeenCalled();
+                busy.state.exhaustNext = true;
+                const replay = await f.attempt(host);
+                expect(replay.error, replay.logs.join("\n")).toBeUndefined();
+                expect(replay.logs.join("\n")).toContain("lkg_replay_served");
+                expect(
+                    JSON.stringify({
+                        system: replay.draft.system,
+                        messages: replay.draft.messages,
+                    }),
+                ).toBe(before.bytes);
+            } finally {
+                busy.restore();
+                invalidate.mockRestore();
+            }
+        },
+        {
+            eventStream: async function* ({ signal }) {
+                signal.addEventListener("abort", () => wake());
+                while (!signal.aborted) {
+                    while (events.length) yield events.shift();
+                    await new Promise<void>((resolve) => {
+                        wake = resolve;
+                    });
+                }
+            },
+        },
+    );
+}, 60000);
+
+test(
+    "upgrading an old kind of checkpoint keeps the notes",
+    () =>
+        withFixture(
+            17211,
+            async (f) => {
+                const [row] = uncoveredUsers(f);
+                const host = promptedFrom(f, { [row!.id]: "ses_upgrade" });
+                f.respond();
+                await f.pass(host);
+                await drainLastGoodSaves();
+                await f.nativeFold(2);
+                await f.restart();
+                f.setSystem("A changed system prompt rebuilds the request.");
+                const upgraded = await f.pass(host);
+                expect(upgraded.logs.join("\n")).toContain("upgrade-state HARD mode=source-repair");
+                expectNotesInPlace(upgraded, { [row!.id]: "ses_upgrade" });
+                expect((await f.pass(host)).bytes).toBe(upgraded.bytes);
+            },
+            { instructions: false },
+        ),
+    60000,
+);
+
+test(
+    "a note in front of the first row does not hide how many covered instructions a saved request held",
+    () =>
+        withFixture(17212, async (f) => {
+            await served(f);
+            await f.nativeFold(3, 0, "", "manual");
+            const record = await admittedRecord(f);
+            if (!record) throw new Error("expected a checkpoint record");
+            const open = () => new V2StoreReader(process.env.OPENCODE_DB!);
+            const replay = new NativeFoldReplay(nativeFoldCache(f.db), open, f.hostStorage, {
+                protocol: 3,
+            }) as unknown as {
+                savedRequestCarriedCovered(
+                    session: string,
+                    replayed: typeof record,
+                    reader: V2StoreReader,
+                ): boolean | undefined;
+            };
+            const reader = open();
+            try {
+                const first = uncoveredUsers(f)[1]!;
+                const uncovered = reader
+                    .instructionRowsThrough(f.session, first.seq - 1)
+                    .filter((row) => row.seq > record.replay.floor.after).length;
+                expect(uncovered).toBeGreaterThan(0);
+                for (const covered of [0, 1]) {
+                    const systems = Array.from(
+                        { length: uncovered + covered },
+                        (_, index) => `\0mc-system:${index}`,
+                    );
+                    const ids = [...systems, `\0mc-origin-note:${first.id}`, first.id];
+                    f.db
+                        .prepare(
+                            "UPDATE lkg_slots SET input_id_seq = ?, input_content_digests = ?, input_content_signatures = NULL, last_input_message_id = ? WHERE session_id = ?",
+                        )
+                        .run(JSON.stringify(ids), JSON.stringify(ids), first.id, f.session);
+                    expect(replay.savedRequestCarriedCovered(f.session, record, reader)).toBe(
+                        covered > 0,
+                    );
+                }
+            } finally {
+                reader.close();
+            }
+        }),
+    60000,
+);

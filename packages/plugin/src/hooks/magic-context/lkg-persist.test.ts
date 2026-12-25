@@ -5,11 +5,13 @@ import {
     LKG_SLOT_CHUNKS_DDL,
     LKG_SLOTS_DDL,
 } from "../../features/magic-context/migration-v94-write-split";
+import { setRustMarkerAdmissionFence } from "../../features/magic-context/storage-replay-document";
 import type { Database } from "../../shared/sqlite";
 import { createTestTempDir } from "../../shared/test-temp-dir";
 import {
     clearPersistedLkgSlot,
     drainStaleLkgSlots,
+    loadPersistedLkgInputIds,
     loadPersistedLkgSlot,
     pruneStaleLkgSlots,
     saveLkgSlotToDb,
@@ -33,6 +35,23 @@ const slot: LkgSlot = {
     providerKey: "provider",
     capturedAt: 1,
 };
+
+describe("the input ids of a saved request", () => {
+    it("are read without the request's text, and not at all while a history cut is fenced", () => {
+        const { db, raw } = fixture();
+        try {
+            expect(loadPersistedLkgInputIds(db, "ses")).toBeUndefined();
+            expect(saveLkgSlotToDb(db, "ses", slot)).toBe(true);
+            raw.exec("DELETE FROM lkg_slot_chunks");
+            expect(loadPersistedLkgInputIds(db, "ses")).toEqual(["m1"]);
+            raw.exec("INSERT INTO session_meta (session_id) VALUES ('ses')");
+            setRustMarkerAdmissionFence(db, "ses", true);
+            expect(loadPersistedLkgInputIds(db, "ses")).toBeUndefined();
+        } finally {
+            raw.close();
+        }
+    });
+});
 
 describe("LKG durable write discipline", () => {
     it("metadata preparation failure retains the durable request without publishing Pi metadata", () => {
