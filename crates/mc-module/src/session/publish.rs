@@ -969,7 +969,7 @@ impl Session {
         }
         if let Some(view) = &answer.view {
             self.reset_transcript_retry();
-            if own && view.version < self.version && self.shows_another_m0(view) {
+            if view.version < self.version && self.shows_another_m0(view) {
                 self.baseline = None;
             }
             self.version = self.version.max(view.version);

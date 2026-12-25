@@ -327,6 +327,79 @@ async fn a_chat_without_a_saved_state_gets_an_offer_only_for_its_summaries() {
     }
 }
 
+/// After a restore the runner may apply another view than ck-mc's saved
+/// state expects. An older one that shows another `m[0]` leaves out what the
+/// last fold moved into the baseline's, so the baseline goes and the next
+/// view renders the whole head. In every other case the baseline stays, since
+/// without it the next rebuild would render `m[0]` again for nothing: an
+/// older view with the same `m[0]` (compared as it's sent, where a tag such
+/// as the one below stands without its signs) and a newer view, whose
+/// `m[0]` shows at least what the baseline does.
+#[tokio::test]
+async fn only_an_older_view_with_another_head_costs_the_baseline() {
+    let dir = scratch("adopted-head");
+    let (session, client, _) = view_2_applied(&dir, transcript()).await;
+    let view_2 = session.latest.clone().unwrap();
+    for (version, shown, stays) in [
+        (1, "Another head.", false),
+        (1, "The head dropped 7.", true),
+        (3, "Another head.", true),
+    ] {
+        let mut restored = restarted(&session, &dir);
+        Arc::make_mut(restored.baseline.as_mut().unwrap()).m0 = "The head dropped §7§.".into();
+        let mut view = view_2.clone();
+        view.version = version;
+        for edit in &mut view.edits {
+            if let EditOp::Insert { message, .. } = &mut edit.op {
+                if message.id == crate::summary::head::M0_ID {
+                    message.texts = vec![shown.to_owned()];
+                }
+            }
+        }
+        runner_applies(&client, Some(&view));
+        restored.adopt_runner_view(&client).await;
+        assert_eq!(
+            restored.latest.as_ref().map(|view| view.version),
+            Some(version)
+        );
+        assert_eq!(
+            restored.baseline.is_some(),
+            stays,
+            "view {version} shows {shown:?}"
+        );
+    }
+    drop(session);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// `sessions.db` is newer than `mc.db`: the view that waits for the runner
+/// rests on a summary `mc.db` no longer has, so it's dropped. The parts the
+/// model asked to keep with `ctx_keep`, which only that view carried, are
+/// still owed.
+#[tokio::test]
+async fn a_waiting_view_dropped_after_a_restore_gives_back_the_parts_to_keep() {
+    let dir = scratch("restored-keeps");
+    let (mut session, client, settings) = view_2_applied(&dir, transcript()).await;
+    let view_3 = build_view_3(&mut session, &settings);
+    assert!(session.publish(&client, view_3).await);
+    let keep = std::collections::BTreeSet::from([(mid(19), "0".to_owned())]);
+    session.unconfirmed[0].before.pending_keep = Some(keep.clone());
+    session
+        .db
+        .as_ref()
+        .unwrap()
+        .with_connection(|conn| {
+            conn.execute("DELETE FROM compartments WHERE sequence = 2", [])
+                .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    let restored = restarted(&session, &dir);
+    assert!(restored.unconfirmed.is_empty(), "view 3 still waits");
+    assert_eq!(restored.pending_keep, Some(keep));
+    drop((session, restored));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// The samples' session and summaries, through messages 10 and 18, with no
 /// view built yet.
 fn with_summaries(dir: &std::path::Path) -> (Session, Client, Settings) {

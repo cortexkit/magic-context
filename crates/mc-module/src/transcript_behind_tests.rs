@@ -674,6 +674,22 @@ async fn a_setup_against_an_older_copy_with_a_summary_that_names_no_message_hold
     assert!(fixture.held(), "the session is not held");
 }
 
+/// The restored chat holds the messages the older summaries end on, but
+/// numbered differently. A summary's range counts the chat's own numbers, so
+/// it says nothing about this one.
+#[tokio::test]
+async fn a_setup_against_an_older_copy_with_other_numbers_holds() {
+    let shifted = reverted_after(60, 65)
+        .into_iter()
+        .skip(1)
+        .map(|mut entry| {
+            entry.ordinal -= 1;
+            entry
+        })
+        .collect();
+    holds_every_summary("restored-shifted", eight_recent, shifted).await;
+}
+
 #[tokio::test]
 async fn a_setup_against_a_copy_from_before_every_summary_forgets_them_by_the_first_message() {
     let all_recent = |k| NEWEST_AT - (SUMMARIES - k) as i64 * MINUTE;
