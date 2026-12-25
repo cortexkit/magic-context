@@ -82,7 +82,7 @@ fn a_catalog_without_a_code_reading_tool_or_not_the_presets_is_refused() {
 fn the_plan_names_the_chosen_reader() {
     let plan = plan(
         &[reader("cat", &["code.read/v1"])],
-        "code-reader",
+        &Reader::open("code-reader"),
         "magic-context",
         "r",
     )
@@ -102,7 +102,7 @@ fn the_plan_names_the_chosen_reader() {
 }
 
 mod choice {
-    use super::super::select_reader;
+    use super::super::{select_reader, Reader};
     use crate::dreamer::run::tests::{Client, Ends};
 
     const READS: &[(&str, &[&str])] = &[("read", &["code.read/v1"]), ("grep", &[])];
@@ -117,7 +117,10 @@ mod choice {
     #[tokio::test]
     async fn aft_is_chosen_when_it_is_the_tool_provider_that_reads_code() {
         let client = client(&["aft"]);
-        assert_eq!(select_reader(&client, "/work").await, Ok("aft".into()));
+        assert_eq!(
+            select_reader(&client, "/work").await,
+            Ok(Reader::open("aft"))
+        );
         // Asked which presets it serves first, then for its reader catalog.
         assert_eq!(
             *client.asked.lock().unwrap(),
@@ -130,7 +133,7 @@ mod choice {
         let client = client(&["code-reader"]);
         assert_eq!(
             select_reader(&client, "/work").await,
-            Ok("code-reader".into())
+            Ok(Reader::open("code-reader"))
         );
     }
 
@@ -145,7 +148,7 @@ mod choice {
         client.catalogs = vec![("code-reader", Ok(vec![("grep", &[][..])]))];
         assert_eq!(
             select_reader(&client, "/work").await,
-            Ok("zed-reader".into())
+            Ok(Reader::open("zed-reader"))
         );
         let asked: Vec<String> = client
             .asked
@@ -180,7 +183,7 @@ mod choice {
         client.catalogs = vec![("safe-reader", Ok(READS.to_vec()))];
         assert_eq!(
             select_reader(&client, "/work").await,
-            Ok("safe-reader".into())
+            Ok(Reader::open("safe-reader"))
         );
     }
 
@@ -206,7 +209,13 @@ fn the_plan_has_the_shape_runners_admit() {
         reader("read", &["prefrontal:x/v1", "code.read/v1"]),
         reader("grep", &[]),
     ];
-    let plan = plan(&tools, "aft", "magic-context", "You verify memories.").unwrap();
+    let plan = plan(
+        &tools,
+        &Reader::open("aft"),
+        "magic-context",
+        "You verify memories.",
+    )
+    .unwrap();
     assert_eq!(
         plan["composition"],
         json!({
@@ -240,7 +249,13 @@ fn the_plan_has_the_shape_runners_admit() {
 /// Thalamus and Broca both require.
 #[test]
 fn the_composition_names_exactly_the_items_providers() {
-    let plan = plan(&[reader("read", &[])], "aft", "magic-context", "system").unwrap();
+    let plan = plan(
+        &[reader("read", &[])],
+        &Reader::open("aft"),
+        "magic-context",
+        "system",
+    )
+    .unwrap();
     let named = |items: &Value| -> Vec<String> {
         items
             .as_array()
@@ -259,7 +274,7 @@ fn the_composition_names_exactly_the_items_providers() {
 fn a_tool_listed_twice_is_refused() {
     let error = plan(
         &[reader("read", &[]), reader("read", &[])],
-        "aft",
+        &Reader::open("aft"),
         "magic-context",
         "r",
     )
@@ -271,7 +286,7 @@ fn a_tool_listed_twice_is_refused() {
 /// sorted, so the plan doesn't depend on the id ck-mc runs under.
 #[test]
 fn providers_stay_sorted_whatever_the_module_id() {
-    let plan = plan(&[reader("read", &[])], "aft", "ab-mc", "r").unwrap();
+    let plan = plan(&[reader("read", &[])], &Reader::open("aft"), "ab-mc", "r").unwrap();
     let providers: Vec<&str> = plan["composition"]["providers"]
         .as_array()
         .unwrap()
@@ -300,7 +315,7 @@ fn write_plan_sample() {
     ];
     let plan = plan(
         &tools,
-        "aft",
+        &Reader::open("aft"),
         crate::MODULE_ID,
         "You check memories against the project's code. Read the files each memory names, then answer with one manifest.",
     )

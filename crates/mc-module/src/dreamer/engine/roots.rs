@@ -34,7 +34,7 @@ impl TaskRoots {
         client: &C,
         kind: &str,
         declaration: &Value,
-    ) -> Result<Option<String>, SkipReason> {
+    ) -> Result<Option<crate::dreamer::plan::Reader>, SkipReason> {
         self.check_evidence(declaration)?;
         match self {
             Self::One(root) => reader_for(client, kind, root).await,
@@ -113,7 +113,7 @@ impl Engine {
         run_id: i64,
         workspace: Option<&WorkspaceMembers>,
         locks: &[OwnerKey],
-        reader: Option<&str>,
+        reader: Option<&crate::dreamer::plan::Reader>,
         leases: &[Lease],
     ) -> RunEnd {
         let folders = match roots {
@@ -175,7 +175,7 @@ impl Engine {
                         run_id,
                         workspace,
                         locks,
-                        reader.as_deref(),
+                        reader.as_ref(),
                         leases,
                         &progress,
                     )

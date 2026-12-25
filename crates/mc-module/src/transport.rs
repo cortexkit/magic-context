@@ -49,6 +49,8 @@ use crate::dreamer::tasks::keeper::tools::{self as keeper_tools, ReadTiming as K
 
 #[path = "transport_catalog.rs"]
 mod catalog;
+#[path = "transport_child_tools.rs"]
+mod child_tools;
 #[path = "transport_codemode.rs"]
 mod codemode;
 #[path = "transport_project_removal.rs"]
@@ -855,7 +857,7 @@ impl SubcRunnerClient {
         if let Some(catalogs) = self
             .captured_catalogs
             .as_ref()
-            .filter(|_| method == cortexkit_role_tool_provider::ops::TOOL_CATALOG)
+            .filter(|_| role.0 == cortexkit_role_tool_provider::ROLE)
         {
             catalogs
                 .lock()
@@ -931,10 +933,6 @@ fn check_dispatch(check: Option<&crate::client::DispatchCheck>) -> Result<(), Cl
     }
     Ok(())
 }
-
-/// The host family a tool provider's bind identity names for a session a
-/// runner hosts.
-const RUNNER_HOST_FAMILY: &str = "runner";
 
 /// A request's body as `role` frames it. A tool provider reads every
 /// request, `tool.catalog` and `role.describe` included, as a tool call
@@ -1336,51 +1334,22 @@ impl RunnerClient for SubcRunnerClient {
         self.catalog_modules().await.map_err(ClientError::new)
     }
 
+    async fn provider_describe(
+        &self,
+        child: &Child,
+        provider: &str,
+    ) -> Result<cortexkit_role_tool_provider::describe::RoleDescribe, ClientError> {
+        self.describe_provider(child, provider).await
+    }
+
     async fn tool_catalog(
         &self,
         child: &Child,
         provider: &str,
-        preset: Option<&str>,
+        request: &cortexkit_role_tool_provider::catalog::CatalogRequest,
     ) -> Result<cortexkit_role_tool_provider::catalog::CatalogAnswer, ClientError> {
-        let root = child.project_root.as_deref().ok_or_else(|| {
-            ClientError::new("tool.catalog: the run has no project folder to read in")
-        })?;
-        let scope = self
-            .child_scopes
-            .for_child(root)
+        self.fetch_catalog(child, provider, request, call_error)
             .await
-            .map_err(|error| ClientError::new(format!("tool.catalog: child scope: {error}")))?;
-        // The same provider, preset, params and scope the runner fetches the
-        // plan's tool item with, for the child's session. A tool provider
-        // binds a route by host family, not by the runner's or ck-mc's module
-        // id, and a session a runner hosts binds as `runner` (AFT, the
-        // fleet's code-tools provider, refuses an unknown family with
-        // `config_divergence`). Unscoped, AFT has no project folder for the
-        // route and refuses the catalog (`project_required`). A request
-        // without a preset carries none, as the role requires.
-        let provider = SessionRef::new(
-            provider.to_owned(),
-            RUNNER_HOST_FAMILY.to_owned(),
-            child.session.session.clone(),
-        );
-        let mut request = json!({"params": {}});
-        if let Some(preset) = preset {
-            request["preset"] = json!(preset);
-        }
-        let reply = self
-            .call_raw(
-                &provider,
-                (
-                    cortexkit_role_tool_provider::ROLE,
-                    cortexkit_role_tool_provider::VERSION,
-                ),
-                cortexkit_role_tool_provider::ops::TOOL_CATALOG,
-                &request,
-                Some(scope),
-            )
-            .await?;
-        // A tool provider's answer is the bare object, never wrapped.
-        decode_tool_catalog(&reply)
     }
 
     async fn lab_tool_catalog(
@@ -1389,40 +1358,15 @@ impl RunnerClient for SubcRunnerClient {
         provider: &str,
         request: &cortexkit_role_tool_provider::catalog::CatalogRequest,
     ) -> Result<cortexkit_role_tool_provider::catalog::CatalogAnswer, ClientError> {
-        let root = child.project_root.as_deref().ok_or_else(|| {
-            ClientError::new("tool.catalog: the run has no project folder to read in")
-        })?;
-        let scope = self
-            .child_scopes
-            .for_child(root)
-            .await
-            .map_err(|error| ClientError::new(format!("tool.catalog: child scope: {error}")))?;
-        let provider = SessionRef::new(
-            provider.to_owned(),
-            RUNNER_HOST_FAMILY.to_owned(),
-            child.session.session.clone(),
-        );
         let map_error = if request.params.contains_key("default_root") {
             default_root_catalog_error
         } else {
             call_error
         };
-        let reply = self
-            .call_raw_with_error(
-                &provider,
-                (
-                    cortexkit_role_tool_provider::ROLE,
-                    cortexkit_role_tool_provider::VERSION,
-                ),
-                cortexkit_role_tool_provider::ops::TOOL_CATALOG,
-                request,
-                Some(scope),
-                map_error,
-                None,
-            )
-            .await?;
-        decode_tool_catalog(&reply)
+        self.fetch_catalog(child, provider, request, map_error)
+            .await
     }
+
     async fn read(
         &self,
         session: &SessionRef,

@@ -783,6 +783,28 @@ async fn sidekick_lab_uses_a_worker_scope_and_asks_aft_for_reader() {
 }
 
 #[tokio::test]
+async fn a_lab_asks_for_the_same_confined_reader_in_its_fetch_and_its_plan() {
+    let fixture = Fixture::new();
+    let mut spec = fixture.spec_value();
+    spec["tools"] = json!(["reader"]);
+    let client = fixture
+        .run_with(spec, Ends::LabTools(vec![]), |client| {
+            client.confining = vec!["aft"];
+        })
+        .await;
+    let confined = json!({"confine": "root"});
+    // The choice of the provider, then the child's own tools.
+    assert_eq!(
+        *client.reader_params.lock().unwrap(),
+        [confined.clone(), confined.clone()]
+    );
+    assert_eq!(
+        client.sends.lock().unwrap()[0].1.plan.as_ref().unwrap()["tool_items"][0],
+        json!({"provider": "aft", "preset": "reader", "params": confined})
+    );
+}
+
+#[tokio::test]
 async fn lab_single_checkout_is_the_read_and_git_root_without_a_folder_hint() {
     let fixture = Fixture::new();
     let checkout = fixture.root.join("code");

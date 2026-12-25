@@ -46,7 +46,11 @@ async fn paired_lab_catalog_leaves_plain_catalog_request_bytes_unchanged() {
     };
 
     client
-        .tool_catalog(&child, "aft", Some("reader"))
+        .tool_catalog(
+            &child,
+            "aft",
+            &CatalogRequest::default().with_preset("reader"),
+        )
         .await
         .unwrap();
     client
@@ -60,9 +64,15 @@ async fn paired_lab_catalog_leaves_plain_catalog_request_bytes_unchanged() {
         .await
         .unwrap();
     client
-        .tool_catalog(&child, "prefrontal", None)
+        .tool_catalog(&child, "prefrontal", &CatalogRequest::default())
         .await
         .unwrap();
+    let mut confined = CatalogRequest::default().with_preset("reader");
+    confined.params.insert("confine".into(), json!("root"));
+    client.tool_catalog(&child, "aft", &confined).await.unwrap();
+    // The recorder answers every request with a catalog. Read as a
+    // description, that is a failure and not a provider without capabilities.
+    client.provider_describe(&child, "aft").await.unwrap_err();
 
     let requests = requests.lock().unwrap();
     assert_eq!(
@@ -74,6 +84,11 @@ async fn paired_lab_catalog_leaves_plain_catalog_request_bytes_unchanged() {
         requests[2],
         br#"{"arguments":{"params":{}},"name":"tool.catalog"}"#
     );
+    assert_eq!(
+        requests[3],
+        br#"{"arguments":{"params":{"confine":"root"},"preset":"reader"},"name":"tool.catalog"}"#
+    );
+    assert_eq!(requests[4], br#"{"arguments":{},"name":"role.describe"}"#);
 }
 
 #[test]

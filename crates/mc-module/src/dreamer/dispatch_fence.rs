@@ -12,6 +12,7 @@ use cortexkit_role_routing::{
     select::{SelectAnswer, SelectRequest},
 };
 use cortexkit_role_tool_provider::catalog::{CatalogAnswer, CatalogRequest};
+use cortexkit_role_tool_provider::describe::RoleDescribe;
 use serde_json::Value;
 
 use crate::child_scopes::WorkerScope;
@@ -126,7 +127,8 @@ impl<C: RunnerClient> RunnerClient for DispatchClient<C> {
         fn child_plans(child: &Child) -> bool;
         fn end_worker_scope(scope: &WorkerScope) -> Result<(), ClientError>;
         fn tool_providers() -> Result<Vec<String>, ClientError>;
-        fn tool_catalog(child: &Child, provider: &str, preset: Option<&str>) -> Result<CatalogAnswer, ClientError>;
+        fn provider_describe(child: &Child, provider: &str) -> Result<RoleDescribe, ClientError>;
+        fn tool_catalog(child: &Child, provider: &str, request: &CatalogRequest) -> Result<CatalogAnswer, ClientError>;
         fn lab_tool_catalog(child: &Child, provider: &str, request: &CatalogRequest) -> Result<CatalogAnswer, ClientError>;
         fn child_session_retention(child: &Child) -> Option<SessionRetention>;
         fn read(session: &SessionRef, request: ReadRequest) -> Result<ReadPage, ClientError>;

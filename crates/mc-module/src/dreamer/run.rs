@@ -140,7 +140,7 @@ pub struct TaskRun<'a> {
     pub project_root: &'a str,
     /// The tool provider whose `reader` preset a code-reading child reads
     /// with; `None` for a task that reads no code.
-    pub reader: Option<&'a str>,
+    pub reader: Option<&'a super::plan::Reader>,
     /// Tokens this scheduled run of the task (one night's slot) can still
     /// spend before starting this batch.
     pub remaining_tokens: u64,
@@ -789,7 +789,7 @@ async fn run_inner<C: RunnerClient + Router>(
                     request_specific: false,
                 });
             };
-            match reader_plan(client, &first_child, reader, system).await {
+            match reader_plan(client, &first_child, reader, system, deadline).await {
                 Ok(plan) => Some(PlanRun {
                     plan,
                     max_steps: cap.map_or(job.demand.max_steps, |cap| {
@@ -1486,8 +1486,9 @@ enum ReaderPlan {
 async fn reader_plan<C: RunnerClient>(
     client: &C,
     child: &Child,
-    reader: &str,
+    reader: &super::plan::Reader,
     system: &str,
+    deadline: tokio::time::Instant,
 ) -> Result<serde_json::Map<String, serde_json::Value>, ReaderPlan> {
     if !client.child_plans(child).await {
         return Err(ReaderPlan::Runner(format!(
@@ -1495,11 +1496,11 @@ async fn reader_plan<C: RunnerClient>(
             child.session.runner
         )));
     }
-    let answer = client
-        .tool_catalog(child, reader, Some(super::plan::reader_preset()))
+    let answer = reader
+        .catalog(client, child, Some(deadline))
         .await
         .map_err(|error| ReaderPlan::Tools(format!("the code-reading tools: {error}")))?;
-    let tools = super::plan::reader_tools(reader, &answer).map_err(ReaderPlan::Tools)?;
+    let tools = super::plan::reader_tools(reader.provider(), &answer).map_err(ReaderPlan::Tools)?;
     match super::plan::plan(&tools, reader, crate::MODULE_ID, system).map_err(ReaderPlan::Tools)? {
         serde_json::Value::Object(plan) => Ok(plan),
         _ => unreachable!("a plan is an object"),

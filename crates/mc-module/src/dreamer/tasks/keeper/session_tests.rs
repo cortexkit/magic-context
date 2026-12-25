@@ -1,6 +1,6 @@
 use super::*;
 use crate::dreamer::git_path::canonicalize_for_git;
-use crate::dreamer::run::tests::{Client, Ends};
+use crate::dreamer::run::tests::{Client, Ends, AFT};
 
 #[path = "session_route_tests.rs"]
 mod session_route_tests;
@@ -145,7 +145,7 @@ async fn keeper_does_not_show_or_charge_a_newly_protected_planned_memory() {
     .unwrap();
 
     let client = client(&["p/a"], &[Ends::Reply("done")]);
-    let end = run_session(&client, db.clone(), pass, plan.key, "aft", options())
+    let end = run_session(&client, db.clone(), pass, plan.key, &AFT, options())
         .await
         .unwrap();
     assert!(end.started, "{:?}", end.result);
@@ -165,6 +165,46 @@ async fn keeper_does_not_show_or_charge_a_newly_protected_planned_memory() {
             .unwrap()
     });
     assert_eq!(charged, [2]);
+}
+
+/// The keeper's child reads repository text nobody checked. The tools the
+/// runner fetches from its plan must be the ones the keeper checked.
+#[tokio::test]
+async fn keeper_asks_for_the_same_confined_reader_in_its_fetch_and_its_plan() {
+    for (confining, params) in [
+        (vec!["aft"], json!({"confine": "root"})),
+        (vec![], json!({})),
+    ] {
+        let scratch = tempfile::tempdir().unwrap();
+        let pass = pass(scratch.path(), false).await;
+        let db = store(scratch.path());
+        memory(&db, 1, "project", &pass.project, "Current rule.");
+        let plan = reserve(&db, "confined", &pass.project, &pass.folder, day(10), [1])
+            .unwrap()
+            .remove(0);
+        let mut client = client(&["p/a"], &[Ends::Reply("done")]);
+        client.confining = confining;
+        let reader = crate::dreamer::plan::select_reader(&client, pass.folder.to_str().unwrap())
+            .await
+            .unwrap();
+        let end = run_session(&client, db, pass, plan.key, &reader, options())
+            .await
+            .unwrap();
+        end.result.unwrap().unwrap();
+        // The choice of the provider, then the child's own tools.
+        assert_eq!(
+            *client.reader_params.lock().unwrap(),
+            [params.clone(), params.clone()]
+        );
+        let sends = client.sends.lock().unwrap();
+        assert_eq!(
+            sends[0].1.plan.as_ref().unwrap()["tool_items"],
+            json!([
+                {"params": params, "preset": "reader", "provider": "aft"},
+                {"params": {}, "preset": "dreamer", "provider": crate::MODULE_ID},
+            ])
+        );
+    }
 }
 
 async fn wire_fixture(two: bool) {
@@ -229,7 +269,7 @@ async fn wire_fixture(two: bool) {
         db.clone(),
         pass.clone(),
         plan.key.clone(),
-        "aft",
+        &AFT,
         options(),
     )
     .await
@@ -436,7 +476,7 @@ async fn fallback_that_cannot_fit_does_not_split_or_lose_the_saved_merge() {
         db.clone(),
         pass.clone(),
         plan.key.clone(),
-        "aft",
+        &AFT,
         options(),
     )
     .await
@@ -527,7 +567,7 @@ async fn first_route_halves(resolved: bool) {
         db.clone(),
         pass.clone(),
         plan.key.clone(),
-        "aft",
+        &AFT,
         options(),
     )
     .await
@@ -590,16 +630,9 @@ async fn too_large_is_listed_once_until_the_revision_or_deferral_changes() {
         .remove(0);
     let mut client = client(&["p/a"], &[]);
     client.route_windows.insert("p/a", 1_000);
-    let end = run_session(
-        &client,
-        db.clone(),
-        pass.clone(),
-        plan.key,
-        "aft",
-        options(),
-    )
-    .await
-    .unwrap();
+    let end = run_session(&client, db.clone(), pass.clone(), plan.key, &AFT, options())
+        .await
+        .unwrap();
     assert!(!end.started);
     assert!(client.sends.lock().unwrap().is_empty());
     drop(db);
@@ -714,16 +747,9 @@ async fn account_wait_releases_an_unsent_plan_but_leaves_a_paid_submit_for_final
         .lock()
         .unwrap()
         .push_back(crate::dreamer::run::tests::long_account_limit());
-    let result = run_session(
-        &before,
-        db.clone(),
-        pass.clone(),
-        plan.key,
-        "aft",
-        options(),
-    )
-    .await
-    .unwrap();
+    let result = run_session(&before, db.clone(), pass.clone(), plan.key, &AFT, options())
+        .await
+        .unwrap();
     assert!(!result.started);
     assert!(matches!(
         result.result,
@@ -748,7 +774,7 @@ async fn account_wait_releases_an_unsent_plan_but_leaves_a_paid_submit_for_final
         db.clone(),
         pass.clone(),
         retry.key.clone(),
-        "aft",
+        &AFT,
         options(),
     )
     .await
@@ -800,7 +826,7 @@ async fn keeper_refund_retains_a_charge_detached_by_hard_deletion() {
         .lock()
         .unwrap()
         .push_back(crate::dreamer::run::tests::long_account_limit());
-    let end = run_session(&client, db.clone(), pass, plan.key, "aft", options())
+    let end = run_session(&client, db.clone(), pass, plan.key, &AFT, options())
         .await
         .unwrap();
     assert!(!end.started);
@@ -838,7 +864,7 @@ async fn refused_fallback_does_not_refund_an_accepted_send_with_unknown_usage() 
     refused.reason = Some(REASON_HOST_REFUSED.into());
     *client.send_replies.lock().unwrap() = [accepted, refused].into();
 
-    let end = run_session(&client, db.clone(), pass, plan.key, "aft", options())
+    let end = run_session(&client, db.clone(), pass, plan.key, &AFT, options())
         .await
         .unwrap();
     assert_eq!(client.sends.lock().unwrap().len(), 2);
@@ -881,7 +907,7 @@ async fn a_run_the_provider_refused_before_any_step_gives_its_slots_back() {
     refused.usage = Some(RunUsage::default());
     let client = client(&["p/a"], &[Ends::Result(Box::new(refused))]);
 
-    let end = run_session(&client, db.clone(), pass, plan.key, "aft", options())
+    let end = run_session(&client, db.clone(), pass, plan.key, &AFT, options())
         .await
         .unwrap();
     assert!(matches!(end.result, Some(Err(_))));
@@ -924,7 +950,7 @@ async fn fallback_sees_only_unjudged_memories_and_carried_facts() {
         db.clone(),
         pass.clone(),
         plan.key.clone(),
-        "aft",
+        &AFT,
         options(),
     )
     .await
@@ -1088,7 +1114,7 @@ async fn submit_normalization_accepts_history_refs_in_the_keeper() {
             &["p/a"],
             &[Ends::KeeperTools(calls, Box::new(Ends::Reply("done")))],
         );
-        let end = run_session(&client, db.clone(), pass, plan.key, "aft", options())
+        let end = run_session(&client, db.clone(), pass, plan.key, &AFT, options())
             .await
             .unwrap();
         end.result.unwrap().unwrap();
@@ -1179,7 +1205,7 @@ async fn keeper_counts_a_differently_written_ref_as_the_summary_it_names() {
         &["p/a"],
         &[Ends::KeeperTools(calls, Box::new(Ends::Reply("done")))],
     );
-    let end = run_session(&client, db.clone(), pass, plan.key, "aft", options())
+    let end = run_session(&client, db.clone(), pass, plan.key, &AFT, options())
         .await
         .unwrap();
     end.result.unwrap().unwrap();
@@ -1235,7 +1261,7 @@ async fn keeper_stores_a_long_check_as_one_shortened_line() {
             Box::new(Ends::Reply("done")),
         )],
     );
-    let end = run_session(&client, db.clone(), pass, plan.key, "aft", options())
+    let end = run_session(&client, db.clone(), pass, plan.key, &AFT, options())
         .await
         .unwrap();
     end.result.unwrap().unwrap();
@@ -1586,14 +1612,7 @@ async fn deadline_cancels_the_child_and_keeps_its_last_submit() {
             .contains("no longer current"));
     };
     let (end, ()) = tokio::join!(
-        run_session(
-            &client,
-            db.clone(),
-            pass.clone(),
-            plan.key,
-            "aft",
-            options()
-        ),
+        run_session(&client, db.clone(), pass.clone(), plan.key, &AFT, options()),
         submitted
     );
     let end = end.unwrap();

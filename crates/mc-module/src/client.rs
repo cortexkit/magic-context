@@ -216,16 +216,28 @@ pub trait RunnerClient: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Vec<subc_client_rs::CatalogEntry>, ClientError>> + Send {
         async { Ok(Vec::new()) }
     }
-    /// Module `provider`'s `tool.catalog` answer in the child's project
-    /// folder, for `preset` or, with `None`, for a request without one
-    /// (whose answer lists the presets the provider serves). Fetched under
-    /// the same scope the runner will fetch the plan's tool item under, so
-    /// the plan's composition lists exactly what the runner will get.
+    /// Module `provider`'s `role.describe` answer, asked under the child's
+    /// scope. An error says nothing about what the provider can do, so a
+    /// caller must not read it as a missing capability.
+    fn provider_describe(
+        &self,
+        _child: &Child,
+        _provider: &str,
+    ) -> impl Future<
+        Output = Result<cortexkit_role_tool_provider::describe::RoleDescribe, ClientError>,
+    > + Send {
+        async { Err(ClientError::new("no code-reading tools")) }
+    }
+    /// Module `provider`'s `tool.catalog` answer to `request` in the child's
+    /// project folder. The answer to a request without a preset lists the
+    /// presets the provider serves. Fetched under the same scope the runner
+    /// will fetch the plan's tool item under, so the plan's composition lists
+    /// exactly what the runner will get.
     fn tool_catalog(
         &self,
         _child: &Child,
         _provider: &str,
-        _preset: Option<&str>,
+        _request: &CatalogRequest,
     ) -> impl Future<
         Output = Result<cortexkit_role_tool_provider::catalog::CatalogAnswer, ClientError>,
     > + Send {

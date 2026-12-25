@@ -12,6 +12,7 @@ ck-mc reaches a runner only through published contracts, and no Magic Context po
 - **Step-transform provider**: the `pre_user` hook, which adds a time marker and a memory hint to a person's message before the runner stores it (`pre_user.rs`).
 - **Tool provider**: `tool.catalog` and `role.describe` declare the five tools (`ctx_reduce`, `ctx_expand`, `ctx_note`, `ctx_memory`, `ctx_search`) and the guidance text; the runner forwards the tool calls (`catalog.rs`).
 - **llm-runner** (`cortexkit-role-llm-runner`), called by ck-mc: `session.entries` to read messages it has not seen, `session.applied_view` and `session.apply_view` to learn and set the view outside a step, and `session.send` to run its summarizer in a child session on the same runner.
+- **Another tool provider's `reader` preset**, for the nightly tasks that read the project's code (`dreamer/plan.rs`): read and search tools only. When the provider can confine them to the project folder (`tool-catalog-confine-reader/v1` in its `role.describe`), both ck-mc's own request and the child's plan ask for that, and a refusal means the task has no reader, never an open one.
 - **Routing** (`routing/v1`): ck-mc never picks a model. It states what a run needs, and the routing provider answers a model (`routing.rs`).
 
 Two read-only services answer other modules without touching a session's work: app reads for the desktop and phone apps (`app_read/`: the context map, summaries, search, the reason for the last cache rewrite) and context reads for the speech module (`context_read/`).

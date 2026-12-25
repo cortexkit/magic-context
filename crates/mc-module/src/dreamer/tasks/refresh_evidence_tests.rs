@@ -45,7 +45,7 @@ async fn refresh(
         demand,
         run_id: "17",
         project_root: store.dir.path().to_str().unwrap(),
-        reader: Some("aft"),
+        reader: Some(&crate::dreamer::run::tests::AFT),
         remaining_tokens: u64::MAX,
         attribution: None,
     };

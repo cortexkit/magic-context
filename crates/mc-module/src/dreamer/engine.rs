@@ -1911,7 +1911,7 @@ impl Engine {
                         run_id,
                         members.as_deref(),
                         std::slice::from_ref(&due.owner),
-                        reader.as_deref(),
+                        reader.as_ref(),
                         &leases,
                     )
                     .await;
@@ -2324,7 +2324,7 @@ impl Engine {
                                 run_id,
                                 members.as_deref(),
                                 std::slice::from_ref(&due.owner),
-                                reader.as_deref(),
+                                reader.as_ref(),
                                 &leases,
                             )
                             .await;
@@ -2370,7 +2370,7 @@ impl Engine {
         run_id: i64,
         workspace: Option<&WorkspaceMembers>,
         locks: &[OwnerKey],
-        reader: Option<&str>,
+        reader: Option<&crate::dreamer::plan::Reader>,
         leases: &[Lease],
         progress: &RootProgress,
     ) -> RunEnd {
@@ -2607,7 +2607,7 @@ impl Engine {
         demand: &'static crate::routing::DreamDemand,
         run_id: i64,
         root: &str,
-        reader: Option<&str>,
+        reader: Option<&crate::dreamer::plan::Reader>,
         authority: (&str, u64),
         mut batches: Vec<Box<dyn Batch>>,
         leases: &[Lease],
@@ -3262,7 +3262,7 @@ async fn reader_for<C: RunnerClient>(
     client: &C,
     kind: &str,
     root: &str,
-) -> Result<Option<String>, SkipReason> {
+) -> Result<Option<super::plan::Reader>, SkipReason> {
     if kind == keeper::KIND || !demand(kind).is_some_and(|demand| demand.reads_code) {
         return Ok(None);
     }

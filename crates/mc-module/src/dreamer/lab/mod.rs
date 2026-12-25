@@ -32,9 +32,7 @@ use cortexkit_persona::{
 use cortexkit_role_compaction::setup::ModelRef;
 use cortexkit_role_llm_runner::service_tier::ServiceTier;
 use cortexkit_role_routing::select::SelectRequest;
-use cortexkit_role_tool_provider::catalog::{
-    self, composition_digest, CatalogAnswer, CatalogRequest, SystemTextItem,
-};
+use cortexkit_role_tool_provider::catalog::{self, composition_digest, CatalogAnswer};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
@@ -621,7 +619,7 @@ impl Lab {
             demand,
             run_id: &id,
             project_root: root,
-            reader: reader.as_deref(),
+            reader: reader.as_ref(),
             remaining_tokens: u64::MAX,
             attribution: Some(Attribution {
                 db: attribution_db,
@@ -661,7 +659,7 @@ impl Lab {
         self: &Arc<Self>,
         client: &C,
         child: &Child,
-        reader: Option<&str>,
+        reader: Option<&plan::Reader>,
         model: &ModelRef,
         window: Window,
         output_tokens: u64,
@@ -682,19 +680,17 @@ impl Lab {
         let mut providers = BTreeMap::new();
         let mut tool_items = Vec::new();
         if let Some(reader) = reader {
-            let preset = plan::reader_preset();
-            let catalog = if reader == AFT_PROVIDER {
-                let request = CatalogRequest::default()
-                    .with_preset(preset)
-                    .with_system_text(SystemTextItem::default().with_preset(preset));
-                client.lab_tool_catalog(child, reader, &request).await
+            let provider = reader.provider();
+            let catalog = if provider == AFT_PROVIDER {
+                reader.guided_catalog(client, child, Some(deadline)).await
             } else {
-                client.tool_catalog(child, reader, Some(preset)).await
+                reader.catalog(client, child, Some(deadline)).await
             }
             .map_err(|e| e.to_string())?;
-            let definitions = plan::reader_tools(reader, &catalog)?;
-            if reader == AFT_PROVIDER {
-                let (text, digests) = reader_guidance(reader, preset, &catalog, &definitions)?;
+            let definitions = plan::reader_tools(provider, &catalog)?;
+            if provider == AFT_PROVIDER {
+                let (text, digests) =
+                    reader_guidance(provider, plan::reader_preset(), &catalog, &definitions)?;
                 tool_guidance.insert(AFT_PROVIDER, text.to_owned());
                 tool_guidance_digests.insert(AFT_PROVIDER.into(), digests);
             }
@@ -704,8 +700,8 @@ impl Lab {
             for tool in &catalog.tools {
                 reader_tools.push(serde_json::to_value(tool).map_err(|e| e.to_string())?);
             }
-            providers.insert(reader, composition_tools(definitions));
-            tool_items.push(json!({"provider": reader, "preset": preset, "params":{}}));
+            providers.insert(provider, composition_tools(definitions));
+            tool_items.push(reader.item());
         }
         let mut sidekick_catalog = None;
         let checkout_paths = if self.spec.tools.contains(&Tool::Sidekick) {

@@ -25,9 +25,14 @@
 //! module-id order, which presets it serves, and one that lists `reader` is
 //! asked for that catalog. The first whose reader catalog reads code
 //! (`code.read/v1`) and offers nothing that changes the project is chosen.
-//! Without one, a task that reads code does not run.
+//! Without one, a task that reads code does not run. A provider that can
+//! confine its reader to the project folder is asked for that reader only
+//! ([`Reader`]).
 
 mod provider_wait;
+mod reader;
+
+pub use reader::Reader;
 
 use cortexkit_role_compaction::read::SessionRef;
 use cortexkit_role_tool_provider::catalog::{
@@ -90,7 +95,7 @@ pub(super) async fn sidekick_tool<C: RunnerClient>(
         .await?;
     }
     let listing = client
-        .tool_catalog(child, SIDEKICK_PROVIDER, None)
+        .tool_catalog(child, SIDEKICK_PROVIDER, &CatalogRequest::default())
         .await
         .map_err(|e| error(&format!("listing presets failed: {e}")))?;
     if !listing.lists_preset(SIDEKICK_PRESET) {
@@ -263,10 +268,15 @@ pub fn reader_tools(provider: &str, answer: &CatalogAnswer) -> Result<Vec<Reader
 /// that lists it, as the tool-provider role requires. Magic Context's own
 /// module is never asked: it serves the plan's text, not code. `Err` says
 /// what was missing, naming each provider asked and why it was passed over.
+///
+/// When a provider that can confine its reader fails, or one can't be asked
+/// whether it can, only another confined reader may take its place.
+/// Otherwise a brief outage would give the run's children tools that read
+/// any file on the computer.
 pub(crate) async fn select_reader<C: RunnerClient>(
     client: &C,
     root: &str,
-) -> Result<String, String> {
+) -> Result<Reader, String> {
     select_reader_before(client, root, None).await
 }
 
@@ -274,7 +284,7 @@ pub(super) async fn select_reader_before<C: RunnerClient>(
     client: &C,
     root: &str,
     deadline: Option<Instant>,
-) -> Result<String, String> {
+) -> Result<Reader, String> {
     let candidates = client.tool_providers().await.map_err(|error| {
         format!("no code-reading tools: listing the tool providers failed: {error}")
     })?;
@@ -282,11 +292,13 @@ pub(super) async fn select_reader_before<C: RunnerClient>(
         session: SessionRef::new(crate::MODULE_ID, SELECT_HARNESS, SELECT_SESSION),
         project_root: Some(root.to_owned()),
     };
-    match select_ready_reader(client, child, candidates).await {
+    match select_ready_reader(client, child, candidates, deadline).await {
         Ok(reader) => Ok(reader),
         Err(error) => {
             provider_wait::retry(client, None, deadline, error, |providers| async move {
-                select_ready_reader(client, child, providers).await.ok()
+                select_ready_reader(client, child, providers, deadline)
+                    .await
+                    .ok()
             })
             .await
         }
@@ -297,7 +309,8 @@ async fn select_ready_reader<C: RunnerClient>(
     client: &C,
     child: &Child,
     mut candidates: Vec<String>,
-) -> Result<String, String> {
+    deadline: Option<Instant>,
+) -> Result<Reader, String> {
     candidates.retain(|module| module != crate::MODULE_ID);
     candidates.sort();
     candidates.dedup();
@@ -308,8 +321,12 @@ async fn select_ready_reader<C: RunnerClient>(
         ));
     }
     let mut passed_over = Vec::new();
+    let mut only_confined = false;
     for candidate in candidates {
-        match client.tool_catalog(child, &candidate, None).await {
+        match client
+            .tool_catalog(child, &candidate, &CatalogRequest::default())
+            .await
+        {
             Ok(listing) if listing.lists_preset(reader_preset()) => {}
             Ok(_) => {
                 passed_over.push(format!("{candidate} serves no {} preset", reader_preset()));
@@ -320,12 +337,24 @@ async fn select_ready_reader<C: RunnerClient>(
                 continue;
             }
         }
-        match client
-            .tool_catalog(child, &candidate, Some(reader_preset()))
-            .await
-        {
+        let reader = match Reader::describe(client, child, &candidate).await {
+            Ok(reader) => reader,
+            Err(error) => {
+                only_confined = true;
+                passed_over.push(format!("{candidate}: {error}"));
+                continue;
+            }
+        };
+        if only_confined && !reader.is_confined() {
+            passed_over.push(format!(
+                "{candidate} can't confine its reader to the project folder"
+            ));
+            continue;
+        }
+        only_confined |= reader.is_confined();
+        match reader.catalog(client, child, deadline).await {
             Ok(answer) => match reader_tools(&candidate, &answer) {
-                Ok(_) => return Ok(candidate),
+                Ok(_) => return Ok(reader),
                 Err(refusal) => passed_over.push(refusal),
             },
             Err(error) => passed_over.push(format!("{candidate}: {error}")),
@@ -338,16 +367,16 @@ async fn select_ready_reader<C: RunnerClient>(
     ))
 }
 
-/// The plan for a child that reads with `tools` of module `reader` under
+/// The plan for a child that reads with `tools` of `reader` under
 /// `system`. `module_id` is Magic Context's own module, which serves that
 /// text.
 pub fn plan(
     tools: &[ReaderTool],
-    reader: &str,
+    reader: &Reader,
     module_id: &str,
     system: &str,
 ) -> Result<Value, String> {
-    let composition = composition(tools, reader, module_id)?;
+    let composition = composition(tools, reader.provider(), module_id)?;
     let digest = composition_digest(&composition).map_err(|error| error.to_string())?;
     Ok(json!({
         "composition": composition,
@@ -359,11 +388,7 @@ pub fn plan(
             "preset": crate::catalog::Preset::Dreamer.as_str(),
             "provider": module_id,
         }],
-        "tool_items": [{
-            "params": {},
-            "preset": reader_preset(),
-            "provider": reader,
-        }],
+        "tool_items": [reader.item()],
     }))
 }
 

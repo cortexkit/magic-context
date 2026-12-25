@@ -62,7 +62,7 @@ async fn a_reader_that_restarts_is_selected_when_it_returns() {
     ]);
     assert_eq!(
         select_reader(&client, "/work").await,
-        Ok("sample-reader".into())
+        Ok(Reader::open("sample-reader"))
     );
     assert_reads(&client, start, [0, 2, 4]);
     assert_eq!(
@@ -91,7 +91,7 @@ async fn a_starting_alternative_can_win_before_the_original_provider_returns() {
     client.no_reader_preset.push("not-a-reader");
     assert_eq!(
         select_reader(&client, "/work").await,
-        Ok("other-reader".into())
+        Ok(Reader::open("other-reader"))
     );
     assert_reads(&client, start, [0, 2]);
 }
@@ -103,7 +103,7 @@ async fn a_ready_reader_needs_no_lifecycle_check() {
     client.providers.push("ready-reader");
     assert_eq!(
         select_reader(&client, "/work").await,
-        Ok("ready-reader".into())
+        Ok(Reader::open("ready-reader"))
     );
     assert_reads(&client, start, []);
     assert_eq!(Instant::now(), start);

@@ -33,7 +33,7 @@ async fn keeper_mirror_serves_model_runner_catalog_and_tool_calls() {
     ));
     client.plans = vec!["broca"];
     client.before_child_send = Some(fetch_and_call);
-    let end = run_session(&client, db, pass.clone(), plan.key, "aft", options())
+    let end = run_session(&client, db, pass.clone(), plan.key, &AFT, options())
         .await
         .unwrap();
     assert!(end.started);

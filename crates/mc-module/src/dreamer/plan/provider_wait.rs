@@ -4,12 +4,43 @@ use cortexkit_role_tool_provider::PROVIDES;
 use subc_client_rs::CatalogEntry;
 use subc_control::CatalogState;
 use subc_protocol::manifest::ProviderRole;
-use tokio::time::{interval_at, timeout_at, Instant, MissedTickBehavior};
+use tokio::time::{interval_at, sleep, timeout_at, Instant, MissedTickBehavior};
 
-use crate::{agent_data::service::ready_participants, client::RunnerClient};
+use crate::{
+    agent_data::service::ready_participants,
+    client::{ClientError, RunnerClient},
+};
 
 const POLL: Duration = Duration::from_secs(2);
 const LIMIT: Duration = Duration::from_secs(120);
+/// How a provider refuses a confined reader while the store that holds its
+/// confinement rules is still opening. It ends by itself, and the daemon
+/// lists the provider as running meanwhile, so [`retry`] wouldn't wait for it.
+const CONFINE_UNAVAILABLE: &str = "confine_policy_unavailable";
+
+/// Repeat the same request while the provider can't confine yet. Any other
+/// answer, and the refusal left when the time is up, is the caller's.
+pub(super) async fn for_confinement<T, F>(
+    deadline: Option<Instant>,
+    mut ask: impl FnMut() -> F,
+) -> Result<T, ClientError>
+where
+    F: Future<Output = Result<T, ClientError>>,
+{
+    let limit = Instant::now() + LIMIT;
+    let end = deadline.map_or(limit, |deadline| deadline.min(limit));
+    loop {
+        match ask().await {
+            Err(error)
+                if error.code.as_deref() == Some(CONFINE_UNAVAILABLE)
+                    && Instant::now() + POLL < end =>
+            {
+                sleep(POLL).await;
+            }
+            answer => return answer,
+        }
+    }
+}
 
 /// A state check is only a reason to wait. Every retry still selects from
 /// providers that the daemon says are both ready and nonce-verified.

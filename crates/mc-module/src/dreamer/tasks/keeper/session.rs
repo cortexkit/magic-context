@@ -401,7 +401,7 @@ pub(crate) async fn run_session<C: RunnerClient + Router>(
     db: Arc<ContextDb>,
     pass: Arc<Pass>,
     key: Key,
-    reader: &str,
+    reader: &crate::dreamer::plan::Reader,
     options: SessionOptions,
 ) -> Result<SessionEnd, String> {
     run_session_with(client, db, pass, key, reader, options, None).await
@@ -412,7 +412,7 @@ pub(super) async fn run_session_with<C: RunnerClient + Router>(
     db: Arc<ContextDb>,
     pass: Arc<Pass>,
     key: Key,
-    reader: &str,
+    reader: &crate::dreamer::plan::Reader,
     options: SessionOptions,
     bench: Option<Arc<BenchSettings>>,
 ) -> Result<SessionEnd, String> {
@@ -544,7 +544,7 @@ impl Session {
         &self,
         client: &C,
         child: &Child,
-        reader: &str,
+        reader: &crate::dreamer::plan::Reader,
         route: Value,
         window: Window,
         output: u64,
@@ -560,7 +560,7 @@ impl Session {
             )
             .await?;
         }
-        let handoff = tools::reader_handoff(client, child, reader).await?;
+        let handoff = tools::reader_handoff(client, child, reader, self.deadline).await?;
         let history = self.db.with_connection(|conn| match &self.bench {
             Some(bench) => bench.history(conn, &self.pass.project),
             None => History::for_keeper(conn, &self.pass.project),

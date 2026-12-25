@@ -6,7 +6,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use cortexkit_role_compaction::read::SessionRef;
-use cortexkit_role_tool_provider::catalog::{composition_digest, CatalogRequest, SystemTextItem};
+use cortexkit_role_tool_provider::catalog::composition_digest;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::{json, Value};
 use tokio::time::Instant;
@@ -18,7 +18,7 @@ use crate::catalog::{self, Preset};
 use crate::client::{Child, RunnerClient};
 use crate::context_db::ContextDb;
 use crate::dreamer::lab::{self, facts, frozen, git, verdicts};
-use crate::dreamer::plan::{self, ReaderTool};
+use crate::dreamer::plan::{self, Reader, ReaderTool};
 use crate::dreamer::ChildRouteMiss;
 use crate::embedding::Provider;
 use crate::route::Route;
@@ -29,7 +29,7 @@ use crate::search::messages::Coverage;
 use crate::summary::run::PlanRun;
 
 pub(super) struct Handoff<'a> {
-    reader: &'a str,
+    reader: &'a Reader,
     tools: Vec<ReaderTool>,
     pub(super) guidance: String,
 }
@@ -37,26 +37,19 @@ pub(super) struct Handoff<'a> {
 pub(super) async fn reader_handoff<'a, C: RunnerClient>(
     client: &C,
     child: &Child,
-    reader: &'a str,
+    reader: &'a Reader,
+    deadline: Instant,
 ) -> Result<Handoff<'a>, String> {
-    let preset = plan::reader_preset();
-    let answer = if reader == lab::AFT_PROVIDER {
-        client
-            .lab_tool_catalog(
-                child,
-                reader,
-                &CatalogRequest::default()
-                    .with_preset(preset)
-                    .with_system_text(SystemTextItem::default().with_preset(preset)),
-            )
-            .await
+    let provider = reader.provider();
+    let answer = if provider == lab::AFT_PROVIDER {
+        reader.guided_catalog(client, child, Some(deadline)).await
     } else {
-        client.tool_catalog(child, reader, Some(preset)).await
+        reader.catalog(client, child, Some(deadline)).await
     }
     .map_err(display)?;
-    let tools = plan::reader_tools(reader, &answer)?;
-    let guidance = if reader == lab::AFT_PROVIDER {
-        lab::reader_guidance(reader, preset, &answer, &tools)?
+    let tools = plan::reader_tools(provider, &answer)?;
+    let guidance = if provider == lab::AFT_PROVIDER {
+        lab::reader_guidance(provider, plan::reader_preset(), &answer, &tools)?
             .0
             .into()
     } else {
@@ -78,7 +71,7 @@ impl Handoff<'_> {
                 capabilities: Vec::new(),
             })
             .collect();
-        if self.reader == crate::MODULE_ID
+        if self.reader.provider() == crate::MODULE_ID
             || self
                 .tools
                 .iter()
@@ -87,7 +80,10 @@ impl Handoff<'_> {
             return Err("the reader and keeper tool lists overlap".into());
         }
         let providers = BTreeMap::from([
-            (self.reader, lab::composition_tools(self.tools.clone())),
+            (
+                self.reader.provider(),
+                lab::composition_tools(self.tools.clone()),
+            ),
             (crate::MODULE_ID, lab::composition_tools(own)),
         ])
         .into_iter()
@@ -99,7 +95,7 @@ impl Handoff<'_> {
         let plan = json!({
             "composition":composition,"composition_digest":digest,"step_transform_items":[],
             "system_text_items":[{"provider":crate::MODULE_ID,"preset":preset,"params":{catalog::DREAMER_TEXT_PARAM:system}}],
-            "tool_items":[{"provider":self.reader,"preset":plan::reader_preset(),"params":{}},
+            "tool_items":[self.reader.item(),
                           {"provider":crate::MODULE_ID,"preset":preset,"params":{}}]
         });
         Ok(PlanRun {

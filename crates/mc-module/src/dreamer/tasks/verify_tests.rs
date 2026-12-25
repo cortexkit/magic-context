@@ -1072,6 +1072,8 @@ async fn a_broad_run_goes_through_the_engine_and_writes_what_the_reply_decides()
             "mc-dream:1.1:0.0"
         ]
     );
+    // One description of the reader's provider serves the whole run.
+    assert_eq!(*ran.client.described.lock().unwrap(), ["aft"]);
     {
         let sends = ran.client.sends.lock().unwrap();
         assert_eq!(sends[1].1.send_id, "mc-dream:1.0:0.0:reformat");

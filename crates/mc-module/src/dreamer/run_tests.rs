@@ -12,11 +12,13 @@ use cortexkit_role_routing::limits::{LimitFrom, LimitSource, ResolvedLimits};
 use cortexkit_role_routing::report::ReportRequest;
 use cortexkit_role_routing::select::{RouteRef, RunnerRef, SelectAnswer, SelectRequest};
 use cortexkit_role_tool_provider::catalog::CatalogRequest;
+use cortexkit_role_tool_provider::describe::RoleDescribe;
 use serde_json::json;
 
 use super::*;
 use crate::child_scopes::{ChildScopes, WorkerScope};
 use crate::client::ClientError;
+use crate::dreamer::plan::{select_reader, Reader};
 use crate::routing::DREAM_DEMANDS;
 use crate::runner_capabilities::SessionRetention;
 use crate::summary::run::send_and_wait_stepped;
@@ -29,6 +31,10 @@ pub(crate) mod dispatch_fence;
 mod run_error_policy_tests;
 #[path = "run_reformat_tests.rs"]
 mod run_reformat_tests;
+
+/// The usual reader, as chosen from a provider that can't confine it.
+pub(crate) static AFT: std::sync::LazyLock<Reader> =
+    std::sync::LazyLock::new(|| Reader::open("aft"));
 
 /// How the runner ends one run.
 #[derive(Clone)]
@@ -148,6 +154,17 @@ pub(crate) struct Client {
     pub(crate) catalogs: Vec<(&'static str, Catalog)>,
     /// Providers whose answer without a preset lists no `reader` preset.
     pub(crate) no_reader_preset: Vec<&'static str>,
+    /// Providers whose description says they can confine their reader.
+    pub(crate) confining: Vec<&'static str>,
+    /// Providers that refuse to describe themselves.
+    pub(crate) undescribed: Vec<&'static str>,
+    /// Each provider asked to describe itself.
+    pub(crate) described: Mutex<Vec<String>>,
+    /// What the next reader requests are refused with, before `catalog`
+    /// answers them.
+    pub(crate) reader_refusals: Mutex<VecDeque<ClientError>>,
+    /// The parameters of each reader request, refused ones included.
+    pub(crate) reader_params: Mutex<Vec<serde_json::Value>>,
     /// Each catalog request: the provider and the preset it asked for.
     pub(crate) asked: Mutex<Vec<(String, Option<String>)>>,
     /// Overrides for a lab's exact provider/preset requests, including errors.
@@ -217,6 +234,11 @@ impl Client {
             catalog: Err("no reader in this test"),
             catalogs: Vec::new(),
             no_reader_preset: Vec::new(),
+            confining: Vec::new(),
+            undescribed: Vec::new(),
+            described: Mutex::default(),
+            reader_refusals: Mutex::default(),
+            reader_params: Mutex::default(),
             asked: Mutex::default(),
             lab_catalogs: None,
             lab_sidekick_answer: None,
@@ -354,12 +376,29 @@ impl RunnerClient for Client {
             snapshots.front().cloned().unwrap_or_default()
         })
     }
+    async fn provider_describe(
+        &self,
+        _: &Child,
+        provider: &str,
+    ) -> Result<RoleDescribe, ClientError> {
+        self.described.lock().unwrap().push(provider.to_owned());
+        if self.undescribed.contains(&provider) {
+            return Err(ClientError::new("role.describe: no answer"));
+        }
+        let capabilities = if self.confining.contains(&provider) {
+            vec!["tool-catalog-confine-reader/v1".into()]
+        } else {
+            vec!["tool-views/v1".into()]
+        };
+        Ok(RoleDescribe::new(Vec::new(), "test").with_capabilities(capabilities))
+    }
     async fn tool_catalog(
         &self,
         child: &Child,
         provider: &str,
-        preset: Option<&str>,
+        request: &CatalogRequest,
     ) -> Result<cortexkit_role_tool_provider::catalog::CatalogAnswer, ClientError> {
+        let preset = request.preset.as_deref();
         if let Some(scopes) = &self.lab_scopes {
             scopes
                 .for_child(child.project_root.as_deref().unwrap())
@@ -370,6 +409,15 @@ impl RunnerClient for Client {
             .lock()
             .unwrap()
             .push((provider.to_owned(), preset.map(str::to_owned)));
+        if preset == Some("reader") {
+            self.reader_params
+                .lock()
+                .unwrap()
+                .push(json!(request.params));
+            if let Some(refusal) = self.reader_refusals.lock().unwrap().pop_front() {
+                return Err(refusal);
+            }
+        }
         if let Some(catalogs) = &self.lab_catalogs {
             self.lab_catalog_projects
                 .lock()
@@ -424,7 +472,7 @@ impl RunnerClient for Client {
             .lock()
             .unwrap()
             .push((provider.to_owned(), preset.to_owned()));
-        let mut answer = self.tool_catalog(child, provider, Some(preset)).await?;
+        let mut answer = self.tool_catalog(child, provider, request).await?;
         if provider == "prefrontal" {
             match &self.lab_sidekick_answer {
                 Some(Ok(bytes)) => return crate::transport::decode_tool_catalog(bytes),
@@ -1340,7 +1388,7 @@ fn verify() -> TaskRun<'static> {
             .unwrap(),
         run_id: "18",
         project_root: "/work/project",
-        reader: Some("aft"),
+        reader: Some(&AFT),
         remaining_tokens: u64::MAX,
         attribution: None,
     }
@@ -1378,6 +1426,103 @@ async fn a_code_reading_task_gets_the_reader_tools_through_a_plan() {
     assert!(request.runner_params.get("tools").is_none());
     assert_eq!(request.runner_params["stop_when"], json!({"max_steps": 60}));
     assert!(request.cache.is_none());
+}
+
+/// The runner fetches the plan's tool item by itself, so the item must ask
+/// for the reader Magic Context checked: confined for a provider that can,
+/// and as ever for one that can't.
+#[tokio::test(start_paused = true)]
+async fn a_code_reading_task_asks_for_the_same_confined_reader_in_its_fetch_and_its_plan() {
+    for (confining, params) in [
+        (vec!["aft"], json!({"confine": "root"})),
+        (vec![], json!({})),
+    ] {
+        let mut client = Client::new(&["p/a"], &[Ends::Reply("ok")]);
+        client.plans = vec!["ra"];
+        client.catalog = Ok(vec![("read", &["code.read/v1"])]);
+        client.confining = confining;
+        let reader = select_reader(&client, "/work/project").await.unwrap();
+        let job = TaskRun {
+            reader: Some(&reader),
+            ..verify()
+        };
+        run(&client, &job, &Task { fits: true }).await.unwrap();
+        // The choice of the provider, then the child's own tools.
+        assert_eq!(
+            *client.reader_params.lock().unwrap(),
+            [params.clone(), params.clone()]
+        );
+        let sends = client.sends.lock().unwrap();
+        assert_eq!(
+            sends[0].1.plan.as_ref().unwrap()["tool_items"],
+            json!([{"params": params, "preset": "reader", "provider": "aft"}])
+        );
+    }
+}
+
+/// A refusal between the choice and the child's own fetch leaves the child
+/// unsent; the same tools are never asked for without the confinement.
+#[tokio::test(start_paused = true)]
+async fn a_refused_confined_reader_fails_the_run_without_an_open_request() {
+    let mut client = Client::new(&["p/a", "p/b"], &[]);
+    client.plans = vec!["ra", "rb"];
+    client.catalog = Ok(vec![("read", &["code.read/v1"])]);
+    client.confining = vec!["aft"];
+    let reader = select_reader(&client, "/work/project").await.unwrap();
+    client
+        .reader_refusals
+        .lock()
+        .unwrap()
+        .push_back(ClientError::refused(
+            "confine_requires_scoped_worker",
+            "no scope",
+        ));
+    let job = TaskRun {
+        reader: Some(&reader),
+        ..verify()
+    };
+    let error = run(&client, &job, &Task { fits: true }).await.unwrap_err();
+    let TaskError::Failed { error, .. } = error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(
+        error,
+        "the code-reading tools: confine_requires_scoped_worker: no scope"
+    );
+    assert!(client.sends.lock().unwrap().is_empty());
+    assert_eq!(
+        *client.reader_params.lock().unwrap(),
+        [json!({"confine": "root"}), json!({"confine": "root"})]
+    );
+}
+
+/// A provider whose store is still opening can't confine yet. The run waits
+/// for it instead of failing.
+#[tokio::test(start_paused = true)]
+async fn a_run_waits_for_a_provider_that_cannot_confine_yet() {
+    let mut client = Client::new(&["p/a"], &[Ends::Reply("ok")]);
+    client.plans = vec!["ra"];
+    client.catalog = Ok(vec![("read", &["code.read/v1"])]);
+    client.confining = vec!["aft"];
+    let reader = select_reader(&client, "/work/project").await.unwrap();
+    client
+        .reader_refusals
+        .lock()
+        .unwrap()
+        .push_back(ClientError::refused(
+            "confine_policy_unavailable",
+            "opening",
+        ));
+    let job = TaskRun {
+        reader: Some(&reader),
+        ..verify()
+    };
+    let reply = run(&client, &job, &Task { fits: true }).await.unwrap();
+    assert_eq!(reply.text, "ok");
+    assert_eq!(
+        *client.reader_params.lock().unwrap(),
+        vec![json!({"confine": "root"}); 3]
+    );
 }
 
 /// A runner that takes no plan can't give the task tools: its model is
