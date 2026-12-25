@@ -28,7 +28,6 @@ import {
     sumTokensFromChildMessages,
     type TokenTotals,
 } from "../subagent-token-capture";
-import { classifyFailure } from "./classify-failure";
 import { readFailedChildMessages } from "./failed-invocation-evidence";
 import { runHiddenSingleShotPrompt } from "./hidden-single-shot";
 import {
@@ -222,7 +221,16 @@ export async function refreshPrimers(args: RefreshPrimersArgs): Promise<RefreshP
         }
     };
 
+    const activeIds = new Set(activePrimers.map((primer) => primer.id));
+    const saveUnsaved = () =>
+        persistUnsavedPrimerIds(
+            args,
+            [...unsaved].filter((id) => activeIds.has(id)),
+            hadUnsaved,
+        );
+
     let firstError: unknown;
+    let sharedFailuresInARow = 0;
 
     try {
         for (let i = 0; i < primers.length; i += 1) {
@@ -238,6 +246,7 @@ export async function refreshPrimers(args: RefreshPrimersArgs): Promise<RefreshP
             unsaved.delete(primer.id);
             try {
                 const refreshed = await refreshOnePrimer(args, primer, sliceMs, signal);
+                sharedFailuresInARow = 0;
                 if (refreshed) {
                     result.refreshed += 1;
                 } else {
@@ -246,17 +255,21 @@ export async function refreshPrimers(args: RefreshPrimersArgs): Promise<RefreshP
                 }
             } catch (error) {
                 throwIfRunOver();
-                if (stopsWholeRun(error)) throw error;
+                if (error instanceof Error && error.name === "AbortError") throw error;
                 unsaved.add(primer.id);
                 result.failed += 1;
                 if (firstError === undefined) firstError = error;
+                sharedFailuresInARow = isOwnFailure(error) ? 0 : sharedFailuresInARow + 1;
+                if (sharedFailuresInARow === MAX_SHARED_FAILURES_IN_A_ROW) {
+                    // Saved before the run ends, so the next one starts with other primers.
+                    saveUnsaved();
+                    throw error;
+                }
             }
             args.onProgress?.(result.refreshed + result.skipped + result.failed);
         }
 
-        const activeIds = new Set(activePrimers.map((primer) => primer.id));
-        const unsavedIds = [...unsaved].filter((id) => activeIds.has(id));
-        const taskStateJson = persistUnsavedPrimerIds(args, unsavedIds, hadUnsaved);
+        const taskStateJson = saveUnsaved();
         log(
             `[dreamer] refresh-primers: refreshed=${result.refreshed} skipped=${result.skipped} failed=${result.failed}`,
         );
@@ -311,25 +324,27 @@ function ownsLease(args: RefreshPrimersArgs): boolean {
 }
 
 /**
- * Failures that come from one primer's own investigation. `classifyFailure` can't tell
- * them from lasting ones, because their text names no timeout, network or rate limit.
+ * Failures that come from one primer's own investigation: the model answered, or was still
+ * at work when its time ran out.
  */
 const OWN_FAILURES: ReadonlySet<string> = new Set([
     "token_budget",
     "step_limit",
     "empty_completion",
     "parse_failed",
+    "provider_timeout",
 ]);
 
 /**
- * Whether a failure would hit every other primer the same way (sign-in refused, no such
- * model, quota used up) or was an abort. It then ends the whole task.
+ * Any other failure may be one primer's (its prompt is too long for the model) or would hit
+ * every primer (sign-in refused, no such model, quota used up). The provider's text doesn't
+ * tell them apart reliably, but the next primer does: the run ends when it fails as well.
  */
-function stopsWholeRun(error: unknown): boolean {
-    if (error instanceof Error && error.name === "AbortError") return true;
+const MAX_SHARED_FAILURES_IN_A_ROW = 2;
+
+function isOwnFailure(error: unknown): boolean {
     const failureClass = shared.getPromptFailureDetail(error)?.failureClass;
-    if (failureClass && OWN_FAILURES.has(failureClass)) return false;
-    return !classifyFailure(error).transient;
+    return failureClass !== undefined && OWN_FAILURES.has(failureClass);
 }
 
 /**
@@ -372,6 +387,7 @@ async function refreshOnePrimer(
     let promptSettled = false;
     const startedAt = Date.now();
     let failedCompletion: HiddenCompletion | undefined;
+    let completionRecorded = false;
     let budgetFinalized = false;
     const reportPromptTokens = (spent: number) => {
         const sessionId = hiddenSessionId ?? agentSessionId;
@@ -428,6 +444,7 @@ async function refreshOnePrimer(
                 status: "completed",
                 messages: run.completion.messages ?? [],
             });
+            completionRecorded = true;
             reportUsage(
                 run.completion.messages ?? [],
                 run.completion.usage.input +
@@ -495,6 +512,7 @@ async function refreshOnePrimer(
             status: "completed",
             messages: run.output,
         });
+        completionRecorded = true;
         reportUsage(run.output);
 
         const answer = run.validated.trim();
@@ -517,6 +535,8 @@ async function refreshOnePrimer(
             `[dreamer] refresh-primers failed (primer #${primer.id}): ${desc.brief}`,
             desc.stackHead ? { stackHead: desc.stackHead } : undefined,
         );
+        // The child finished and only saving its answer failed: its spend is recorded already.
+        if (completionRecorded) throw error;
         // Read back what the failed child already did before its teardown so its
         // invocation row and the run's token budget carry its real spend.
         const messages =

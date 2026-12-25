@@ -881,55 +881,118 @@ describe.each<CarrierKind>([
         }
     });
 
-    test("sign-in refused stops the whole task at once without starting later primers", async () => {
-        const db = freshIsolationDb();
-        try {
-            const questions = ["Auth primer 1?", "Auth primer 2?", "Auth primer 3?"];
-            seedIsolationPrimers(
-                db,
-                questions.map((question) => ({ question })),
-            );
-            const carrier = makeCarrier(kind, questions, () => ({
-                kind: "fail",
-                error: Object.assign(new Error("401 Unauthorized: invalid API key"), {
-                    statusCode: 401,
-                }),
-                usage: { input: 500, output: 0, cacheRead: 0, cacheWrite: 0 },
-            }));
-            const outcome = await runTaskOnce(db, makeTaskExecutor(carrier.args));
-            expect(outcome.status).toBe("failed");
-            expect(outcome.transient).toBe(false);
-            expect(outcome.error).toContain("401");
-            expect(carrier.attempts).toHaveLength(1);
-            expect(carrier.attempts[0].question).toBe(questions[0]);
-            expect(invocationRows(db)).toHaveLength(1);
-        } finally {
-            db.close();
-        }
-    });
-
-    test("model unreachable or quota exhausted stops at once rather than repeating on every primer", async () => {
-        for (const taskWideError of [
-            new Error("Model not found: provider/does-not-exist"),
-            new Error("insufficient_quota: account quota used up"),
-        ]) {
+    test("a refused sign-in, a missing model or used-up quota ends the run at the second primer", async () => {
+        for (const [message, transient] of [
+            ["401 Unauthorized: invalid API key", false],
+            ["Model not found: provider/does-not-exist", false],
+            ["insufficient_quota: account quota used up", false],
+            // "please" is no lost lease.
+            ["Your credit balance is too low. Please purchase credits.", false],
+            ["503 Service Unavailable: provider overloaded", true],
+        ] as const) {
             const db = freshIsolationDb();
             try {
-                const questions = ["Wide primer 1?", "Wide primer 2?"];
-                seedIsolationPrimers(
+                const questions = ["Wide primer 1?", "Wide primer 2?", "Wide primer 3?"];
+                const ids = seedIsolationPrimers(
                     db,
                     questions.map((question) => ({ question })),
                 );
                 const carrier = makeCarrier(kind, questions, () => ({
                     kind: "fail",
-                    error: taskWideError,
+                    error: new Error(message),
+                    usage: { input: 500, output: 0, cacheRead: 0, cacheWrite: 0 },
                 }));
                 const outcome = await runTaskOnce(db, makeTaskExecutor(carrier.args));
                 expect(outcome.status).toBe("failed");
-                expect(carrier.attempts).toHaveLength(1);
+                expect(outcome.transient).toBe(transient);
+                expect(outcome.error).toContain(message.slice(0, 20));
+                expect(carrier.attempts.map(({ question }) => question)).toEqual(
+                    questions.slice(0, 2),
+                );
+                expect(invocationRows(db)).toHaveLength(2);
+                // The next run starts with the primer this one didn't reach.
+                const state = getTaskScheduleState(db, ISOLATION_PROJECT, "refresh-primers");
+                expect(JSON.parse(state?.taskStateJson ?? "{}").unsavedPrimerIds).toEqual(
+                    ids.slice(0, 2),
+                );
             } finally {
                 db.close();
             }
+        }
+    });
+
+    test("a primer whose prompt is too long for the model keeps no other from its turn", async () => {
+        const db = freshIsolationDb();
+        try {
+            const questions = ["Too long?", "Second?", "Too long as well?", "Fourth?", "Fifth?"];
+            const ids = seedIsolationPrimers(
+                db,
+                questions.map((question) => ({ question })),
+            );
+            const carrier = makeCarrier(kind, questions, (question) =>
+                question.startsWith("Too long")
+                    ? {
+                          kind: "fail",
+                          error: new Error("prompt is too long: 213012 tokens > 200000 maximum"),
+                      }
+                    : { kind: "refresh" },
+            );
+            const outcome = await runTaskOnce(db, makeTaskExecutor(carrier.args));
+            expect(outcome.status).toBe("completed");
+            expect(outcome.detail).toBe("refresh-primers: refreshed=3 skipped=0 failed=2");
+            expect(
+                JSON.parse(outcome.schedulePatch?.taskStateJson ?? "{}").unsavedPrimerIds,
+            ).toEqual([ids[0], ids[2]]);
+        } finally {
+            db.close();
+        }
+    });
+
+    test("a primer the model did answer proves the sign-in works, even when it failed", async () => {
+        const db = freshIsolationDb();
+        try {
+            const questions = ["Refused?", "Over budget?", "Refused again?", "Last?"];
+            seedIsolationPrimers(
+                db,
+                questions.map((question) => ({ question })),
+            );
+            const carrier = makeCarrier(kind, questions, (question) => {
+                if (question === "Last?") return { kind: "refresh" };
+                return {
+                    kind: "fail",
+                    error: (sessionId: string) =>
+                        question === "Over budget?"
+                            ? new DreamTokenBudgetExceeded(sessionId, 12_000)
+                            : new Error("400 Bad Request"),
+                };
+            });
+            const outcome = await runTaskOnce(db, makeTaskExecutor(carrier.args));
+            expect(outcome.status).toBe("completed");
+            expect(carrier.attempts).toHaveLength(questions.length);
+        } finally {
+            db.close();
+        }
+    });
+
+    test("a child whose answer could not be saved is recorded once, with what it used", async () => {
+        const db = freshIsolationDb();
+        try {
+            const question = "Answered, then the lease was gone?";
+            seedIsolationPrimers(db, [{ question }]);
+            const carrier = makeCarrier(kind, [question], () => {
+                releaseLease(db, "executor-holder", TASK_LEASE_KEY);
+                return {
+                    kind: "refresh",
+                    usage: { input: 9_000, output: 10, cacheRead: 0, cacheWrite: 0 },
+                };
+            });
+            const outcome = await runTaskOnce(db, makeTaskExecutor(carrier.args));
+            expect(outcome.status).toBe("failed");
+            const rows = invocationRows(db);
+            expect(rows.map((row) => row.status)).toEqual(["completed"]);
+            expect(promptTokensOfRow(rows[0])).toBe(9_000);
+        } finally {
+            db.close();
         }
     });
 
@@ -1072,6 +1135,71 @@ describe.each<CarrierKind>([
             await expect(refreshPrimers(directRefreshArgs(carrier.args, db))).rejects.toThrow(
                 "Dream lease lost during refresh-primers",
             );
+        } finally {
+            db.close();
+        }
+    });
+
+    test("a lost lease ends a child that never answers", async () => {
+        const db = freshIsolationDb();
+        const timers = spyOn(globalThis, "setInterval");
+        try {
+            const question = "Lost while this one is silent?";
+            seedIsolationPrimers(db, [{ question }]);
+            const carrier = makeCarrier(kind, [question], () => ({
+                kind: "fail",
+                error: new Error("unreachable"),
+                beforeThrow: () => {
+                    releaseLease(db, "primer-holder", "primer-lease");
+                    acquireLeaseWithAcquisition(db, "another process", "primer-lease");
+                    // The lease's heartbeat, which would come 40 seconds later.
+                    const beat = timers.mock.calls.find(([, delay]) => delay === 40_000)?.[0];
+                    (beat as () => void)();
+                    return new Promise<void>(() => {});
+                },
+            }));
+            const run = refreshPrimers(
+                directRefreshArgs(carrier.args, db, {
+                    manualShutdown: new AbortController().signal,
+                }),
+            );
+            await expect(run).rejects.toThrow("Dream lease lost during refresh-primers");
+        } finally {
+            timers.mockRestore();
+            db.close();
+        }
+    });
+
+    test("a run that lost its lease after the last primer writes no list for the next night", async () => {
+        const db = freshIsolationDb();
+        try {
+            const questions = ["Which one fails?", "Which one is the last?"];
+            seedIsolationPrimers(
+                db,
+                questions.map((question) => ({ question })),
+            );
+            const carrier = makeCarrier(kind, questions, (question) =>
+                question === questions[0]
+                    ? {
+                          kind: "fail",
+                          error: (sessionId: string) =>
+                              new DreamTokenBudgetExceeded(sessionId, 12_000),
+                      }
+                    : { kind: "refresh" },
+            );
+            const run = refreshPrimers(
+                directRefreshArgs(carrier.args, db, {
+                    onProgress: (done) => {
+                        if (done === questions.length)
+                            releaseLease(db, "primer-holder", "primer-lease");
+                    },
+                }),
+            );
+            await expect(run).rejects.toThrow();
+            expect(carrier.attempts).toHaveLength(questions.length);
+            expect(
+                getTaskScheduleState(db, ISOLATION_PROJECT, "refresh-primers")?.taskStateJson,
+            ).toBeFalsy();
         } finally {
             db.close();
         }
@@ -1354,6 +1482,53 @@ test("primers that never succeed don't keep the others from their turn, and take
         // A primer that is gone leaves the list.
         db.prepare("DELETE FROM primers WHERE id = ?").run(ids[0]);
         expect((await night()).waiting).not.toContain(ids[0]);
+    } finally {
+        db.close();
+    }
+});
+
+test("a sign-in error OpenCode 1 records on the child ends the run at the second primer", async () => {
+    const db = freshIsolationDb();
+    try {
+        seedIsolationPrimers(
+            db,
+            ["One?", "Two?", "Three?"].map((question) => ({ question })),
+        );
+        const started: string[] = [];
+        let created = 0;
+        const recorded = (id: string) => ({
+            info: {
+                id: `answer-${id}`,
+                role: "assistant",
+                time: { created: 1, completed: 2 },
+                error: {
+                    name: "ProviderAuthError",
+                    data: { providerID: "anthropic", message: "invalid x-api-key" },
+                },
+            },
+            parts: [],
+        });
+        const client = {
+            backgroundSessionsAreHidden: true,
+            session: {
+                create: async () => ({ data: { id: `ses_auth_${++created}` } }),
+                promptAsync: async ({ path }: { path: { id: string } }) => {
+                    started.push(path.id);
+                    return { data: undefined };
+                },
+                status: async () => ({ data: {} }),
+                messages: async ({ path }: { path: { id: string } }) => ({
+                    data: started.includes(path.id) ? [recorded(path.id)] : [],
+                }),
+                abort: async () => ({}),
+                update: async () => ({}),
+                delete: async () => ({}),
+            },
+        } as unknown as PluginContext["client"];
+        const outcome = await runTaskOnce(db, makeTaskExecutor({ client }));
+        expect(outcome.status).toBe("failed");
+        expect(outcome.error).toContain("invalid x-api-key");
+        expect(started).toHaveLength(2);
     } finally {
         db.close();
     }

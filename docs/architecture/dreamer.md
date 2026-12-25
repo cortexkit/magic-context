@@ -62,7 +62,7 @@ Several tasks are **manifest tasks**: the host renders one prompt, a locked read
 - **`maintain-docs`** proposes updates to the project's `ARCHITECTURE.md` and `STRUCTURE.md` (see below).
 - **`evaluate-smart-notes`** compiles smart-note conditions into checks, runs them in a sandbox and surfaces notes whose condition holds. When the subc fleet offers a scheduled-wake capability, standalone evaluation stands down in its favour; it fails open if the daemon cannot be reached.
 - **`review-user-memories`** promotes recurring user observations (seen at least three times by default) into the cross-project user profile. Observations are only collected when `dreamer.user_memories.enabled` is on.
-- **`promote-primers`** clusters recurring standing questions into primers without a model call; **`refresh-primers`** re-answers primers whose answer is missing or older than their latest observation.
+- **`promote-primers`** clusters recurring standing questions into primers without a model call; **`refresh-primers`** re-answers primers whose answer is missing or older than their latest observation. Up to five run in one night, each in its own child. A primer that fails or saves no answer goes behind the others, and those take turns (`unsavedPrimerIds` in the task's state). Going over the budget, running out of time or giving no usable answer is that primer's own failure. Any other failure may be shared by all (a refused sign-in, no quota), so a second one in a row ends the run.
 
 ## Documentation proposals
 

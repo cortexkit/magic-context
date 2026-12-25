@@ -67,7 +67,6 @@ import {
 } from "../subagent-token-capture";
 import { reviewUserMemories } from "../user-memory/review-user-memories";
 import { type ClassifyModuleClient, runClassify } from "./classify";
-import { classifyFailure } from "./classify-failure";
 import {
     beginCurateCategoryRun,
     type CurateMemoryCategory,
@@ -292,6 +291,25 @@ function incompleteFailure(
 ): DreamRunFailureDetail {
     const detail = dreamRunFailureDetail(error);
     return detail.failure_class === "unknown" ? { ...detail, failure_class: fallback } : detail;
+}
+
+function classifyFailure(error: unknown): { transient: boolean; brief: string } {
+    const described = describeError(error);
+    const brief = described.brief;
+    const name = error instanceof Error ? error.name : "";
+    const explicitTransient =
+        error !== null &&
+        typeof error === "object" &&
+        (error as { transient?: unknown }).transient === true;
+    const combined = `${name} ${brief}`.toLowerCase();
+    // "lease" as a word of its own or in "lease_lost", not the end of "please" or "release".
+    const transient =
+        explicitTransient ||
+        name === "AbortError" ||
+        /abort|(?<![a-z])lease|timeout|timed out|econn|socket|network|rate.?limit|429|503|overloaded|sqlite_busy|database is locked/.test(
+            combined,
+        );
+    return { transient, brief };
 }
 
 function sumCompletionUsages(usages: HiddenCompletion["usage"][]): HiddenCompletion["usage"] {
