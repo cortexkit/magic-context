@@ -160,6 +160,7 @@ const TEMPLATE_DATA = [
 "transform: first pass after restart: saved reading \x01% is at or above the \x01% execute threshold; the scheduler decides from it, every other pressure check keeps the cleared reading",
 "[magic-context] storage fatal: refusing to migrate \x01 from upstream migration v\x01 to v\x01 while \x01 still use the old plugin build. Restart the blocking harness, then retry this process.\x020p",
 "prefix trim: boundary \x01 precedes the first remaining message \x01; rows between were cut with the summarized history or removed by reduction this pass; pass=priced; nothing to cut",
+"ck-mc: session: the runner's chat is an older copy that ends before the newest summaries, all written shortly before the last one; they are forgotten and the session goes on",
 "pi subagent: a loaded Pi extension started an agent turn before the child's prompt could run; retrying with an isolated extension set (user extensions disabled for this run)",
 "prefix trim: boundary \x01 precedes the first remaining message \x01; rows between were cut with the summarized history or removed by reduction this pass; pass=defer; nothing to cut",
 "ERROR: compaction marker read-back failed harness=pi compactionId=\x01 expectedFirstKept=\x01; further writes disabled for this session manager until restart; leaving marker pending",
