@@ -505,7 +505,13 @@ fn summary(sequence: u64, text: &str) -> ValidatedCompartment {
     }
 }
 
+/// Set the chat up as one this ck-mc served before. Without a saved state
+/// its first Setup would offer a view of the seeded summaries.
 fn setup(module: &Module<MockRunner>, session: &SessionRef) {
+    let store = module.inner.store.as_ref().unwrap();
+    if store.load(session).is_none() {
+        store.save(session, &Default::default()).unwrap();
+    }
     let route = Route {
         session: session.clone(),
         project: None,

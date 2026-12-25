@@ -448,14 +448,20 @@ fn summaries(conn: &Connection) -> i64 {
     .unwrap()
 }
 
-/// After a move, the destination's first Setup for the session, with the
-/// transcript and the applied view the runner kept, produces no new view:
-/// it reconciles the moved summaries with the transcript and adopts the
-/// runner's view. The next request is rendered from the same view as
-/// before the move.
-#[tokio::test]
-async fn the_first_setup_after_a_move_adopts_the_runners_view_and_offers_none() {
-    let shared = Arc::new(Shared::default());
+/// A chat machine `a` summarized and served under a view, moved to `b`.
+/// The runner's routes still reach `a`.
+struct Moved {
+    a: Machine,
+    b: Machine,
+    runner: Runner<Serving>,
+    session: SessionRef,
+    /// The view the last request before the move was rendered under.
+    view: Option<u64>,
+    /// How many requests the runner had sent by then.
+    requests: usize,
+}
+
+async fn moved_chat(shared: &Arc<Shared>) -> Moved {
     shared.bindings.lock().unwrap().insert(
         SESSION.to_owned(),
         json!({
@@ -469,8 +475,8 @@ async fn the_first_setup_after_a_move_adopts_the_runners_view_and_offers_none() 
             "runner": RUNNER,
         }),
     );
-    let a = Machine::new(&shared);
-    let b = Machine::new(&shared);
+    let a = Machine::new(shared);
+    let b = Machine::new(shared);
     let session = SessionRef::new(RUNNER, HARNESS, SESSION);
     let provider = Serving {
         module: Mutex::new(a.module.clone()),
@@ -547,6 +553,33 @@ async fn the_first_setup_after_a_move_adopts_the_runners_view_and_offers_none() 
         crate::agent_data::snapshot::fingerprint(&b.conn(), HARNESS, SESSION).unwrap(),
         crate::agent_data::snapshot::fingerprint(&a.conn(), HARNESS, SESSION).unwrap()
     );
+    Moved {
+        a,
+        b,
+        runner,
+        session,
+        view: applied_at_cut,
+        requests: requests_at_cut,
+    }
+}
+
+/// After a move, the destination's first Setup for the session, with the
+/// transcript and the applied view the runner kept, produces no new view:
+/// it reconciles the moved summaries with the transcript and adopts the
+/// runner's view. The next request is rendered from the same view as
+/// before the move.
+#[tokio::test]
+async fn the_first_setup_after_a_move_adopts_the_runners_view_and_offers_none() {
+    let shared = Arc::new(Shared::default());
+    let Moved {
+        a,
+        b,
+        mut runner,
+        session,
+        view: applied_at_cut,
+        requests: requests_at_cut,
+    } = moved_chat(&shared).await;
+    let view_at_cut = applied_at_cut;
 
     // The runner's routes now reach the destination. Its first notice is
     // answered `setup_required`, and the runner's Setup carries the same
@@ -592,4 +625,36 @@ async fn the_first_setup_after_a_move_adopts_the_runners_view_and_offers_none() 
         "{offered:?} after {applied_at_cut:?}"
     );
     assert!(runner.host().applied_version() > applied_at_cut);
+}
+
+/// A runner that does not bring its applied view along leaves the summaries
+/// without the view that showed them. The destination's first Setup offers
+/// one, so no request holds the summarized messages in full.
+#[tokio::test]
+async fn the_first_setup_after_a_move_that_lost_the_view_offers_the_summaries() {
+    let shared = Arc::new(Shared::default());
+    let Moved {
+        b,
+        mut runner,
+        requests,
+        ..
+    } = moved_chat(&shared).await;
+    let prompt =
+        |record: &mc_mock_runner::runner::RequestRecord| record.usage.prompt_tokens.unwrap();
+    let shown = prompt(&runner.report.requests[requests - 1]);
+    runner.host().lose_view();
+    *runner.provider().module.lock().unwrap() = b.module.clone();
+    runner.play(&[user("Carry on."), answer()]).await;
+    assert!(runner.report.model_errors.is_empty());
+    assert!(runner.report.view_refusals.is_empty());
+    assert_eq!(b.offered.lock().unwrap().len(), 1);
+    let after = &runner.report.requests[requests..];
+    assert!(!after.is_empty());
+    // One file the model read is twelve thousand tokens in full.
+    assert!(
+        after
+            .iter()
+            .all(|record| record.view.is_some() && prompt(record) < shown + 12_000),
+        "{shown} tokens before the move, then {after:?}"
+    );
 }

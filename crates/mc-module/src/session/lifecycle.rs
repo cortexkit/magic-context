@@ -1091,10 +1091,24 @@ impl Session {
         }
     }
 
+    /// The chat is about to be set up here without a saved state. With
+    /// summaries it was served somewhere else before: a move from another
+    /// computer or an archive brings the summaries, not the state, and a
+    /// restore can lose the state alone. The view the chat worked with
+    /// belongs to the runner, which may not have brought it along. Then the
+    /// next request would hold the whole history in full, or the host,
+    /// holding a compaction marker for that view, would take no step at all.
+    /// So the chat counts as one whose view can be lost, and its first Setup
+    /// offers one if the runner applies none.
+    pub(crate) fn arrived_without_state(&mut self) {
+        self.marker_possible = !self.summaries.is_empty();
+    }
+
     /// Whether Setup finds that the runner lost ck-mc's view, once Setup has
     /// settled the views and offered a waiting one again. Only a session whose
     /// host may hold a compaction marker counts (`marker_possible`): one that
-    /// never had a view of ck-mc's applied, or installed by a move, renders
+    /// never had a view of ck-mc's applied, installed by a move, or left
+    /// behind by one (see [`Session::arrived_without_state`]), renders
     /// unreduced and keeps sending notices, so its summaries wait for the
     /// next permitted rebuild, and Setup doesn't rewrite the request bytes the
     /// provider has cached for it. Such a runner lost the view when it applies

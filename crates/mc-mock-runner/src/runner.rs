@@ -723,6 +723,12 @@ impl Host {
         }
     }
 
+    /// Forget the applied view, as a runner whose move between computers
+    /// does not carry it.
+    pub fn lose_view(&self) {
+        self.lock().applied = None;
+    }
+
     /// `session.applied_view`.
     pub fn applied_view(&self) -> AppliedViewAnswer {
         let mut answer = AppliedViewAnswer::new();

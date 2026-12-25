@@ -1628,12 +1628,13 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             fresh.set_store(inner.store.clone());
                             fresh.share_refused_reads(&inner.refused_reads);
                             fresh.load_summaries();
-                            if let Some(durable) = inner
+                            match inner
                                 .store
                                 .as_ref()
                                 .and_then(|store| store.load(&route.session))
                             {
-                                fresh.restore(durable);
+                                Some(durable) => fresh.restore(durable),
+                                None => fresh.arrived_without_state(),
                             }
                             project_packs::ensure(&inner, &route, &mut fresh, Some(features), &own)
                                 .await;

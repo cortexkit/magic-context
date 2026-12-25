@@ -339,8 +339,9 @@ pub struct Session {
     /// the head whatever the usage: the model must not keep seeing history
     /// that was undone.
     head_stale: bool,
-    /// The runner applied a view of ck-mc's that cuts, or a move installed
-    /// the session's first view, so the host may hold a compaction marker:
+    /// The runner applied a view of ck-mc's that cuts, a move installed the
+    /// session's first view, or the chat arrived with summaries and no saved
+    /// state, so the host may hold a compaction marker:
     /// written at an applied view's cut, after which the host no longer loads
     /// the messages before it. Such a session takes no step while the runner
     /// applies no view, so ck-mc offers one whatever the usage when the
