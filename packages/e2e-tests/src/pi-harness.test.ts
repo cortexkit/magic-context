@@ -292,13 +292,12 @@ describe("Pi prompt completion", () => {
       getStderr: () => "",
       sendCommand: async (method: string) => {
         if (method === "get_state") return { success: true, data: { sessionId: "s1", isStreaming: false } };
-        setTimeout(() => {
-          protocol.dispatchLine(JSON.stringify({
-            type: "agent_end",
-            isTerminal: false,
-            messages: [{ role: "custom", customType: "magic-context:ceiling-nudge" }],
-          }));
-        }, 0);
+        // Sent before the answer, so the wait can't time out ahead of it.
+        protocol.dispatchLine(JSON.stringify({
+          type: "agent_end",
+          isTerminal: false,
+          messages: [{ role: "custom", customType: "magic-context:ceiling-nudge" }],
+        }));
         return { success: true };
       },
     };
