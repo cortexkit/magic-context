@@ -12,9 +12,22 @@
         "not_found_handling": "404-page"
     },
     "routes": [
+        // The custom domain holds the DNS entry and the certificate for every
+        // docs site on this name.
         {
             "pattern": "docs.cortexkit.io",
             "custom_domain": true
+        },
+        // The CortexKit docs site has the route `docs.cortexkit.io/*`, and
+        // Cloudflare asks routes before a custom domain. These two are more
+        // specific, so they win and keep this site where it is.
+        {
+            "pattern": "docs.cortexkit.io/magic-context",
+            "zone_name": "cortexkit.io"
+        },
+        {
+            "pattern": "docs.cortexkit.io/magic-context/*",
+            "zone_name": "cortexkit.io"
         }
     ]
 }
