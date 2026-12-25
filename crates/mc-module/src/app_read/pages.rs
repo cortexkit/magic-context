@@ -231,9 +231,9 @@ impl Page {
     }
 }
 
-/// The owner a memory read names: `{level, owner?}`. A project must be one
-/// the module has seen a session of; the person's own memories have the
-/// fixed owner `self`, which the caller may leave out.
+/// The owner a memory read names: `{level, owner?}`. A project must be
+/// `known`; the person's own memories have the fixed owner `self`, which the
+/// caller may leave out.
 pub(super) fn owner(
     p: &Map<String, Value>,
     known: impl Fn(&str) -> bool,

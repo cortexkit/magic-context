@@ -30,6 +30,19 @@ pub(crate) fn is_agent_staging_key(key: &str) -> bool {
     key.starts_with(AGENT_STAGE_PREFIX)
 }
 
+/// Whether the store holds a memory of the project, whatever its status. An
+/// agent's staged work is stored like a project's, but is none.
+pub(crate) fn holds_project(conn: &rusqlite::Connection, project: &str) -> bool {
+    !is_agent_staging_key(project)
+        && conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM memories WHERE level = 'project' AND owner_id = ?1)",
+                [project],
+                |row| row.get(0),
+            )
+            .unwrap_or(false)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OriginProfile {
     pub name: String,

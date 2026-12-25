@@ -247,7 +247,15 @@ impl Replica {
     }
 
     fn memory_owner(&self, p: &Map<String, Value>) -> Result<(String, String), Refusal> {
-        pages::owner(p, |project| self.apps.knows(project))
+        // Without a session here, a project can still have memories here:
+        // the person's computers share them.
+        pages::owner(p, |project| {
+            self.apps.knows(project)
+                || self
+                    .context
+                    .as_ref()
+                    .is_some_and(|conn| crate::memory_levels::holds_project(conn, project))
+        })
     }
 
     /// `memories.stats {level, owner?}`: counts over the whole owner.

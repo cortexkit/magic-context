@@ -568,6 +568,36 @@ async fn subjects_must_hold_the_rows_they_name() {
         .await
         .unwrap_err();
     assert_eq!(unknown.code, wire::UNKNOWN_SUBJECT);
+    // No session of this project was set up here. Its memories came from
+    // another of the person's computers, and only they can be acted on.
+    let other = json!({"kind": "project", "project_id": OTHER});
+    let shared = memory(&conn, "project", OTHER, ARCHITECTURE, "Shared.");
+    owner
+        .apply(
+            "project_memory_archive",
+            other.clone(),
+            json!({"ids": shared.to_string()}),
+            "archive-shared",
+        )
+        .await;
+    assert_eq!(row(&conn, shared).unwrap().3, "archived");
+    let refused = owner
+        .preview("dreamer_run_now", other, json!({"task": "keeper"}))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, wire::UNKNOWN_SUBJECT);
+    // What an agent staged is no project's memory.
+    let stage = crate::memory_levels::agent_staging_key("agent_0000000000000002");
+    let staged = memory(&conn, "project", &stage, ARCHITECTURE, "Staged.");
+    let refused = owner
+        .preview(
+            "project_memory_archive",
+            json!({"kind": "project", "project_id": stage}),
+            json!({"ids": staged.to_string()}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, wire::UNKNOWN_SUBJECT);
     let refused = owner
         .preview(
             "agent_memory_archive",

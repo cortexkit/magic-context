@@ -549,7 +549,9 @@ fn memory_owner(
     let (level, owner) = match subject {
         Subject::Computer {} => return Ok(crate::memory_writes::person::global()),
         Subject::Project { project_id } => {
-            if !project_known {
+            if !project_known
+                && !db.with_connection(|conn| crate::memory_levels::holds_project(conn, project_id))
+            {
                 return Err(unknown());
             }
             ("project", project_id.as_str())
@@ -614,13 +616,8 @@ fn plan<'a, C: crate::client::RunnerClient + crate::routing::Router + Send + Syn
         | "note_edit"
         | "note_dismiss"
         | "note_delete" => Some(project_of(subject, context.project_known)?),
-        _ => {
-            // A project memory command names the project too.
-            if matches!(subject, Subject::Project { .. }) {
-                project_of(subject, context.project_known)?;
-            }
-            None
-        }
+        // A memory command's owner is looked up in the store, further down.
+        _ => None,
     };
     let Some(db) = context.db else {
         return Ok(Plan::unavailable(

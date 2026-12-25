@@ -146,6 +146,56 @@ fn stats_count_the_whole_owner_and_only_the_person_has_pending_observations() {
 }
 
 #[test]
+fn a_project_without_a_session_here_is_known_by_its_memories_only_to_the_memory_reads() {
+    let fixture = Fixture::new();
+    let stage = crate::memory_levels::agent_staging_key("agent_0000000000000002");
+    for (id, owner, status) in [
+        (9001, "pj-elsewhere", "active"),
+        (9002, "pj-archived-elsewhere", "archived"),
+        (9003, stage.as_str(), "active"),
+    ] {
+        fixture
+            .context()
+            .execute(
+                "INSERT INTO memories(id, level, owner_id, category, origin_category, content,
+                   normalized_hash, status, importance, source_type, first_seen_at, created_at,
+                   updated_at, last_seen_at)
+                 VALUES (?1, 'project', ?2, 'swe:project-rules', 'PROJECT_RULES', 'Shared.',
+                   'shared', ?3, 50, 'agent', ?4, ?4, ?4, ?4)",
+                params![id, owner, status, T],
+            )
+            .unwrap();
+    }
+    let mut replica = fixture.replica();
+    let owner = json!({"level": "project", "owner": "pj-elsewhere"});
+    let stats = read(&mut replica, "memories.stats", owner.clone()).unwrap();
+    assert_eq!(stats["total"], 1);
+    assert_eq!(stats["memory_packs"], memory_packs(None));
+    let page = read(&mut replica, "memories.page", owner).unwrap();
+    assert_eq!(ids(&page, "memories"), [9001]);
+    let archived = json!({"level": "project", "owner": "pj-archived-elsewhere"});
+    assert_eq!(
+        read(&mut replica, "memories.stats", archived).unwrap()["total"],
+        1
+    );
+    let unknown = [
+        (
+            "memories.stats",
+            json!({"level": "project", "owner": stage}),
+        ),
+        ("dreamer.status", json!({"project": "pj-elsewhere"})),
+        ("facts.page", json!({"project": "pj-elsewhere"})),
+    ];
+    for (method, params) in unknown {
+        assert_eq!(
+            read(&mut replica, method, params).unwrap_err().code,
+            "project_unknown",
+            "{method}"
+        );
+    }
+}
+
+#[test]
 fn a_page_orders_by_category_importance_and_update_and_continues_after_its_last_row() {
     let fixture = Fixture::new();
     let mut replica = fixture.replica();
