@@ -261,7 +261,15 @@ describe("what a side turn stores", () => {
 		typed("build the parser", 1),
 		...[1, 2, 3, 4].flatMap((step) => lookup(`main_${step}`, step + 1)),
 	];
-	const next = [...history, ...lookup("main_5", 60), typed("and be quick", 90)];
+	// Stored in the session while the main turn runs, so a side turn sends it
+	// before any main request does.
+	const waiting = typed("and test it", 7);
+	const next = [
+		...history,
+		waiting,
+		...lookup("main_5", 60),
+		typed("and be quick", 90),
+	];
 	// The main turn is streaming this answer, so it has not been sent yet.
 	const streaming = reply(8, block("the parser now"));
 	const first = [asked("what does it read?", 40), ...lookup("side_1", 41)];
@@ -298,6 +306,10 @@ describe("what a side turn stores", () => {
 		);
 		const onBranch = (message: Message) =>
 			message.role !== "developer" && !sideRows.has(message.timestamp);
+		// A time marker's row without a marker only says that the message was seen.
+		// The session's next request writes the same row.
+		const decided = (table: string) =>
+			table === "temporal_decisions" ? "marker IS NOT NULL" : "TRUE";
 		// What the session's next request finds: a side turn must not even change
 		// what that request would write anew.
 		const recorded = () => {
@@ -312,7 +324,7 @@ describe("what a side turn stores", () => {
 			).map(({ name }) => [
 				name,
 				JSON.stringify(
-					f.db.prepare(`SELECT * FROM "${name}"`).all(),
+					f.db.prepare(`SELECT * FROM "${name}" WHERE ${decided(name)}`).all(),
 				).replaceAll(session, "session"),
 			]);
 			return {
@@ -349,9 +361,17 @@ describe("what a side turn stores", () => {
 	for (const temporalAwareness of [false, true])
 		test(`is nothing, ${temporalAwareness ? "with" : "without"} time markers`, async () => {
 			const asides = [
-				[...history, streaming, reminded, ...first.slice(0, 1)],
-				[...history, streaming, reminded, ...first, ...second],
-				[...history, streaming, reminded, ...first, ...second, ...third],
+				[...history, waiting, streaming, reminded, ...first.slice(0, 1)],
+				[...history, waiting, streaming, reminded, ...first, ...second],
+				[
+					...history,
+					waiting,
+					streaming,
+					reminded,
+					...first,
+					...second,
+					...third,
+				],
 			];
 			const plain = await run([], temporalAwareness);
 			const { state, sent, requests } = await run(asides, temporalAwareness);
