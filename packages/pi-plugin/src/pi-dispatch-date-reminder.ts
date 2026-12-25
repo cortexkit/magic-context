@@ -159,7 +159,11 @@ export function piWithoutDateReminders(
 				? singleText(row.content)
 				: api.endsWith("responses")
 					? (singleText(row.content, "input_text") ??
-						(api === "openai-codex-responses" ? row.content : undefined))
+						// These two send the text of the reminder's row as a string.
+						(api === "openai-codex-responses" ||
+						api === "azure-openai-responses"
+							? row.content
+							: undefined))
 					: row.content;
 		if (piDateReminderText(text, cwd)) {
 			const keys = google

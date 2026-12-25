@@ -11,6 +11,7 @@ import {
 } from "./native-replay-pi";
 import { piOmitsTruncatedAssistant } from "./pi-dispatch-assistant-history";
 import type { PiChatHistoryModel } from "./pi-dispatch-chat-history";
+import { piEncodeGlyphText, piHoldsIcon } from "./pi-dispatch-glyph";
 import type { PiDispatchHost } from "./pi-dispatch-structure";
 import {
 	concatenateOutputText,
@@ -109,18 +110,93 @@ export function piResponsesColdReplayable(items: unknown[]): boolean {
 	return reasoning;
 }
 
+/** A reply's blocks and stored items with their texts in one form, so that they can be compared. */
+interface StoredReading {
+	content: readonly unknown[];
+	items: readonly unknown[];
+	/** Set when the stored items were read as the reply's blocks. */
+	bound?: true;
+}
+
+/**
+ * Oh My Pi rewrites the icons in a reply's text blocks (pi-dispatch-glyph.ts),
+ * but not in the stored items it replays. A stored item holds the tokens when
+ * the model wrote them, and the icons themselves when the reply is older than
+ * the rewriting, or when the host or this plugin wrote the block's text into
+ * the item, as both do after a change to the block. This plugin does that for
+ * one item at a time, so a reply can have items of both kinds.
+ *
+ * `message` has its text blocks rewritten already. Each reading rewrites the
+ * stored texts that are not, and so makes them equal to the block exactly when
+ * they were equal before. An icon tells such a text apart. Without one, text
+ * that only looks like a token is the same in both kinds, so the second reading
+ * takes all texts for the kind without tokens. Thinking is never rewritten and
+ * is read like the item it comes from.
+ */
+function* storedReadings(
+	message: Record<string, unknown>,
+): Generator<StoredReading> {
+	const items = object(message.providerPayload)?.items;
+	const content = message.content;
+	if (!Array.isArray(items) || !Array.isArray(content)) return;
+	const read = (rewritten: (text: string) => string): StoredReading => ({
+		content: content.map((value) => {
+			const block = object(value);
+			return block?.type === "thinking" && typeof block.thinking === "string"
+				? { ...block, thinking: rewritten(block.thinking) }
+				: value;
+		}),
+		items: items.map((value) => {
+			const item = object(value);
+			if (item?.type !== "message" || !Array.isArray(item.content))
+				return value;
+			return {
+				...item,
+				content: item.content.map((value) => {
+					const part = object(value);
+					return typeof part?.text === "string"
+						? { ...part, text: rewritten(part.text) }
+						: value;
+				}),
+			};
+		}),
+	});
+	yield read((text) => (piHoldsIcon(text) ? piEncodeGlyphText(text) : text));
+	yield read(piEncodeGlyphText);
+}
+
 /**
  * Capture ordered [text, phase] pairs as JSON strings for OpenAI Responses replay.
  * Cached provider items must bind to signed prepared blocks, except for OMP's
  * narrowly recognized unsigned hook rewrite. Other edits require prepared text.
+ * `glyphs` says that the host rewrites icons for this model.
  */
 export function piResponsesAssistantTexts(
 	value: unknown,
 	model: PiChatHistoryModel | undefined,
 	host?: PiDispatchHost,
 	alternatives?: PiResponsesTextAlternatives,
+	glyphs = false,
 ): readonly string[] | undefined {
 	const message = object(value);
+	if (glyphs && message)
+		for (const reading of storedReadings(message)) {
+			const found: PiResponsesTextAlternatives = {};
+			const texts = readAssistantTexts(message, model, host, found, reading);
+			if (!reading.bound) continue;
+			if (alternatives) Object.assign(alternatives, found);
+			return texts;
+		}
+	return readAssistantTexts(message, model, host, alternatives);
+}
+
+function readAssistantTexts(
+	message: Record<string, unknown> | undefined,
+	model: PiChatHistoryModel | undefined,
+	host?: PiDispatchHost,
+	alternatives?: PiResponsesTextAlternatives,
+	reading?: StoredReading,
+): readonly string[] | undefined {
 	if (!message || !Array.isArray(message.content)) return undefined;
 	if (piOmitsTruncatedAssistant(message)) return [];
 	const texts: string[] = [];
@@ -296,6 +372,15 @@ export function piResponsesAssistantTexts(
 	let nativeChoices: Map<number, readonly string[]> | undefined;
 	let rebuiltChoices: Map<number, readonly string[]> | undefined;
 	const storedItems: unknown[] = payload.items;
+	// What is compared, and by its position the text the host sends.
+	const readContent = reading?.content ?? message.content;
+	const readItems = reading?.items ?? storedItems;
+	const sentText = (itemIndex: number) =>
+		wellFormed(
+			concatenateOutputText(
+				object(storedItems[itemIndex])?.content as unknown[],
+			) ?? "",
+		);
 	// A model that opened an inline reasoning tag in one stored message item
 	// and did not close it there: Oh My Pi keeps the span open into the next
 	// item and may append a provider summary to the open block, so neither
@@ -306,16 +391,13 @@ export function piResponsesAssistantTexts(
 	// same pair of whole-request plans as a reply with no text block.
 	const acrossItems = (): readonly string[] | undefined => {
 		if (!allowUnsigned) return undefined;
-		const reading = matchLiftedSpanAcrossItems(
-			message.content as unknown[],
-			storedItems,
-		);
-		if (!reading) return undefined;
+		const spans = matchLiftedSpanAcrossItems(readContent, readItems);
+		if (!spans) return undefined;
 		const rows: string[] = [];
-		for (const match of reading.matches) {
+		for (const match of spans.matches) {
 			const itemPhase = object(storedItems[match.itemIndex])?.phase;
 			if (!readablePhase(itemPhase)) return undefined;
-			rows.push(textIdentity(wellFormed(match.itemText), itemPhase));
+			rows.push(textIdentity(sentText(match.itemIndex), itemPhase));
 		}
 		if (alternatives) {
 			alternatives.primaryChoices = undefined;
@@ -323,10 +405,11 @@ export function piResponsesAssistantTexts(
 			alternatives.fallback = texts;
 			alternatives.cold = piResponsesColdReplayable(storedItems) ? rows : texts;
 		}
+		if (reading) reading.bound = true;
 		return rows;
 	};
-	for (let itemIndex = 0; itemIndex < payload.items.length; itemIndex++) {
-		const item = object(payload.items[itemIndex]);
+	for (let itemIndex = 0; itemIndex < readItems.length; itemIndex++) {
+		const item = object(readItems[itemIndex]);
 		if (item?.type === "reasoning") continue;
 		if (item?.type === "function_call" || item?.type === "custom_tool_call") {
 			output = true;
@@ -354,14 +437,11 @@ export function piResponsesAssistantTexts(
 		if (blocks.length === 0) {
 			if (!allowUnsigned || text === undefined) return texts;
 			if (liftedReply === null)
-				liftedReply = matchLiftedReplyWithoutText(
-					message.content,
-					payload.items,
-				);
+				liftedReply = matchLiftedReplyWithoutText(readContent, readItems);
 			if (!liftedReply) return acrossItems() ?? texts;
 			liftedOnly = true;
 			output = true;
-			replay.push(textIdentity(wellFormed(text), phase));
+			replay.push(textIdentity(sentText(itemIndex), phase));
 			continue;
 		}
 		const block = blocks[bound];
@@ -403,8 +483,8 @@ export function piResponsesAssistantTexts(
 		if (!signed && (identityMatches || noSignature) && allowUnsigned) {
 			if (lifted === null)
 				lifted = matchLiftedMessage(
-					message.content,
-					payload.items,
+					readContent,
+					readItems,
 					typeof message.provider === "string" ? message.provider : undefined,
 				);
 			const match = lifted?.find((entry) => entry.itemIndex === itemIndex);
@@ -424,7 +504,7 @@ export function piResponsesAssistantTexts(
 			severalBlocks = true;
 			if (!/\S/u.test(text)) continue;
 			output = true;
-			replay.push(textIdentity(wellFormed(text), phase));
+			replay.push(textIdentity(sentText(itemIndex), phase));
 			continue;
 		}
 		if (!signed) {
@@ -460,7 +540,7 @@ export function piResponsesAssistantTexts(
 		output = true;
 		// Phase belongs to the item, not its parts, and still distinguishes entries
 		// with the same visible text.
-		const native = textIdentity(wellFormed(text), phase);
+		const native = textIdentity(sentText(itemIndex), phase);
 		if (
 			alternatives &&
 			allowUnsigned &&
@@ -529,6 +609,7 @@ export function piResponsesAssistantTexts(
 			? replay
 			: texts;
 	}
+	if (reading) reading.bound = true;
 	return replay;
 }
 

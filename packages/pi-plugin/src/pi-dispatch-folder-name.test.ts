@@ -175,18 +175,13 @@ const twoRequests = async (
 	}
 	return { before, after, refusals };
 };
-/**
- * The check does not know the reminder in a row of its own on Azure, whatever
- * the folder is called, because the host sends its text there as a string.
- */
-const APIS = latest.apis.filter((api) => api !== "azure-openai-responses");
 const CHAINED = ["openai-responses", "openai-codex-responses"] as const;
 
 describe("a project folder whose name the host rewrites", () => {
 	// Goes red when the reminder is compared with the folder's own name, for an
 	// icon as for a zero-width space, or when the notice that stands behind the
 	// reminder is expected behind a message.
-	for (const api of APIS)
+	for (const api of latest.apis)
 		test(`${api}: its reminders are sent`, async () => {
 			for (const [name, folder] of Object.entries(FOLDERS))
 				for (const [first, second] of [
@@ -230,7 +225,7 @@ describe("a project folder whose name the host rewrites", () => {
 	// Goes red when a reminder with the notice behind it is not recognised.
 	test("the session moves there, and the reminder is the first text with an icon", async () => {
 		for (const [api, continues] of [
-			...APIS.map((api) => [api, false] as const),
+			...latest.apis.map((api) => [api, false] as const),
 			...CHAINED.map((api) => [api, true] as const),
 		]) {
 			const { before, after, refusals } = await twoRequests(
@@ -251,7 +246,7 @@ describe("a project folder whose name the host rewrites", () => {
 // Goes red when the structure that expects the notice behind a message does not
 // know the session's folder: a reminder with any folder would pass.
 test("a reminder that names another folder is refused, also next to the notice", async () => {
-	for (const api of APIS) {
+	for (const api of latest.apis) {
 		// The rows Oh My Pi adds to a Kiro request are not compared.
 		if (api === "kiro-api") continue;
 		for (const second of ["plain", `answer ${ICON}`])

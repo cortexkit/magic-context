@@ -86,6 +86,14 @@ export function piEncodeGlyphText(text: string): string {
 		: text;
 }
 
+/** Whether this text holds an icon itself, which no text the host rewrote does. */
+export function piHoldsIcon(text: string): boolean {
+	return (
+		MAY_CHANGE.test(text) &&
+		/[\uE000-\uF8FF\u{F0000}-\u{FFFFD}\u{100000}-\u{10FFFD}]/u.test(text)
+	);
+}
+
 /** Whether the host changed this text, which is given as it was sent. */
 export function piHoldsGlyphToken(text: string): boolean {
 	return text.includes("⟦") && TOKEN.test(text);
