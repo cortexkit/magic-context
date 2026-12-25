@@ -1220,7 +1220,7 @@ export function mergeMemoryStats(
     retrievalCount: number,
     mergedFrom: string,
     status: MemoryStatus,
-    expiresAt: number | null = null,
+    expiresAt: number | null,
 ): void {
     assertTsMemoryIdWriteAllowed(db, id);
     getMergeMemoryStatsStatement(db).run(
