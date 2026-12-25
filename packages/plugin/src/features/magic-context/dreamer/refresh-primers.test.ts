@@ -1037,6 +1037,7 @@ describe.each<CarrierKind>([
             );
             expect(outcome.status).toBe("failed");
             expect(outcome.error).toMatch(/lease/i);
+            expect(outcome.transient).toBe(true);
             expect(carrier.attempts.map((attempt) => attempt.question)).toEqual([
                 questions[0],
                 questions[1],

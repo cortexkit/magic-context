@@ -242,6 +242,25 @@ describe("OpenCode 1: thinking in a tool loop", () => {
         expect(result.accepted).toBe(true);
     });
 
+    test("a message that may not be edited still ends the opening of its run", () => {
+        const text = (value: string): Part => ({ type: "text", text: value });
+        const first = assistant("a", [thinking("a"), text("first")]);
+        const messages = [user(), first, assistant("b", [thinking("b"), text("second")])];
+        for (const options of [
+            { protectedMessages: new Set([first]) },
+            { mutationExemptMessage: first },
+        ]) {
+            const ids = findMergedReasoningStripDecisions(
+                messages,
+                "anthropic",
+                new Set(),
+                options,
+            );
+            expect(ids).toContain("b");
+            expect(ids).not.toContain("a");
+        }
+    });
+
     test("several thinking parts in one step: only the leading one stays", async () => {
         const result = await afterNewChoice(
             loop({
