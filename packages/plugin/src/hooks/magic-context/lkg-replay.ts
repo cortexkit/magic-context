@@ -1,6 +1,7 @@
 import { piModelRefToCanonical } from "../../shared/harness-provider-map";
 import {
     hostInstructionRowID,
+    hostOriginNoteReplayID,
     isCoveredInstructionRow,
     isRetiredInstructionRow,
     markCoveredInstructionRow,
@@ -145,11 +146,12 @@ function projectEntryWithDigests(
                 break;
             }
         }
-        const id = info.id;
+        const noteID = hostOriginNoteReplayID(info);
+        const id = noteID ?? info.id;
         const projection: LkgEntryProjection = {
             id: typeof id === "string" && id.length > 0 ? id : null,
             role: typeof info.role === "string" ? info.role : undefined,
-            synthetic: info.synthetic === true,
+            synthetic: noteID !== undefined || info.synthetic === true,
             timeCreated,
             finish: info.finish,
             hasIncompleteTool,
@@ -245,7 +247,9 @@ function messageRole(message: MessageLike): string | undefined {
 }
 
 function messageId(message: MessageLike): string | null {
-    const id = recordValue(messageInfo(message), "id") ?? recordValue(message, "id");
+    const info = messageInfo(message);
+    const id =
+        hostOriginNoteReplayID(info) ?? recordValue(info, "id") ?? recordValue(message, "id");
     return typeof id === "string" && id.length > 0 ? id : null;
 }
 

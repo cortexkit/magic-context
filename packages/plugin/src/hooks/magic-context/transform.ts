@@ -157,7 +157,11 @@ import {
 import type { LiveModelBySession } from "./hook-handlers";
 import { forgetHostCheckpointPass, revertHostCheckpointPass } from "./host-checkpoint-ride";
 import type { HostRowReclaim } from "./host-served-rows";
-import { cloneWithHiddenInfo, takeCoveredInstructionRows } from "./host-served-rows";
+import {
+    cloneWithHiddenInfo,
+    hostOriginNoteReplayID,
+    takeCoveredInstructionRows,
+} from "./host-served-rows";
 import {
     capturePrefixTrimSourceOrder,
     findHostCompactionWindow,
@@ -4331,10 +4335,13 @@ export function createTransform(deps: TransformDeps) {
         if (recovery.prefix && !recoveryReleased) {
             const renderedById = new Map<string, MessageLike[]>();
             for (const message of messages) {
-                if (!message.info.id) continue;
-                const group = renderedById.get(message.info.id) ?? [];
+                // The key must be the identity that recoveryTailSources holds. A session
+                // origin note has no host id, so its replay identity is the key.
+                const identity = hostOriginNoteReplayID(message.info) ?? message.info.id;
+                if (!identity) continue;
+                const group = renderedById.get(identity) ?? [];
                 group.push(message);
-                renderedById.set(message.info.id, group);
+                renderedById.set(identity, group);
             }
             const suffix = recoveryTailSources.flatMap(({ identity, pristineSystem }) =>
                 pristineSystem ? [pristineSystem] : (renderedById.get(identity) ?? []),

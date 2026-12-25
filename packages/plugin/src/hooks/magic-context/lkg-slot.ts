@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 
 import { BoundedSessionMap } from "../../shared/bounded-session-map";
 import { sessionLog } from "../../shared/logger";
+import { hostOriginNoteReplayID } from "./host-served-rows";
 import { clearCapturedLkgMeasurement } from "./lkg-measured-request";
 import {
     clearLkgRecoveryPrefixes,
@@ -886,7 +887,12 @@ export function noteEntry(sessionId: string, input: MessageLike[]): LkgEntryNote
     // them aside to keep them out of tagging and ordinary history trimming.
     const messages = input;
     const entryInputIds = messages.map(
-        (message, index) => lkgInputIdentity(message.info?.id, message.info?.role, index) ?? "",
+        (message, index) =>
+            lkgInputIdentity(
+                hostOriginNoteReplayID(message.info) ?? message.info?.id,
+                message.info?.role,
+                index,
+            ) ?? "",
     );
     // Digest the whole input, not only the prefix the slot needs: the entry
     // projection later in this pass reads the same messages from the same

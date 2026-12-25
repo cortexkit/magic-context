@@ -401,6 +401,26 @@ export function clearPersistedLkgSlotStrict(db: Database, sessionId: string): vo
     persistedFingerprints.get(db)?.delete(sessionId);
 }
 
+/**
+ * The input ids of the saved request, without its text. A caller that only asks
+ * which messages the request carried must not read and verify all of its slices.
+ */
+export function loadPersistedLkgInputIds(
+    db: Database,
+    sessionId: string,
+): readonly string[] | undefined {
+    if (isRustMarkerAdmissionFenced(db, sessionId)) return undefined;
+    try {
+        const row = db
+            .prepare("SELECT input_id_seq FROM lkg_slots WHERE session_id = ?")
+            .get(sessionId) as { input_id_seq?: unknown } | null | undefined;
+        return parseStringArray(row?.input_id_seq) ?? undefined;
+    } catch (error) {
+        sessionLog(sessionId, "LKG snapshot input ids load failed:", error);
+        return undefined;
+    }
+}
+
 export function loadPersistedLkgSlot(
     db: Database,
     sessionId: string,

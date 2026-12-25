@@ -19,6 +19,7 @@ import type { SupersessionRow } from "../fold/instruction-supersession";
 import { nativeRowID } from "../fold/native-replay";
 import { isToolError, toolErrorText, toolStateContent } from "../tool-result";
 import { stripCopiedTagNotation } from "./copied-tag-notation";
+import { sessionOriginNoteOwner } from "./session-origin-note";
 import type { SessionContext, V2Message } from "./types";
 
 export const HEAD_IDS = ["__magic_context_v2_m0__", "__magic_context_v2_m1__"] as const;
@@ -493,7 +494,9 @@ export function adaptPayload(
         }
     }
     const messages: MessageLike[] = [];
-    for (const message of source) {
+    for (const [index, message] of draft.messages.entries()) {
+        if (existingHeads.has(message.id)) continue;
+        const noteOwner = sessionOriginNoteOwner(message, draft.messages[index + 1]);
         const parts: Part[] = [];
         const copiedTagOnly: Array<{ index: number; text: string }> = [];
         const cutOff = message.id ? cutOffNotes.get(message.id) : undefined;
@@ -553,6 +556,7 @@ export function adaptPayload(
                 id: message.id,
                 sessionID: draft.sessionID,
                 role: message.role,
+                ...(noteOwner === undefined ? {} : { hostOriginNoteOwner: noteOwner }),
                 // Internal observation only: commit() projects content, not info,
                 // back to the host's provider draft.
                 time: message.id ? messageTimes.get(message.id) : undefined,
@@ -593,8 +597,8 @@ export function adaptPayload(
         markServedShapeRepair(mapped.info, copiedTagOnly);
         // The transform decides whether a restored covered instruction is served.
         if (isCoveredInstructionRow(message)) markCoveredInstructionRow(mapped.info);
-        const source = instructionRowSource(message);
-        if (source) markInstructionRowSource(mapped.info, source);
+        const instructionSource = instructionRowSource(message);
+        if (instructionSource) markInstructionRowSource(mapped.info, instructionSource);
         if (typeof message.id !== "string") bridgesByCarrier.set(mapped, byCallID);
         messages.push(mapped);
     }

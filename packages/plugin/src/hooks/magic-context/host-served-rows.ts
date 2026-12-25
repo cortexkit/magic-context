@@ -133,6 +133,17 @@ export function isHostRenderedSystemMessage(message: {
     return (typeof id !== "string" || id.length === 0) && message.info.role === "system";
 }
 
+/** A host carrier shares its owner's store row but needs a separate replay identity. */
+export const HOST_ORIGIN_NOTE_REPLAY_PREFIX = "\0mc-origin-note:";
+
+export function hostOriginNoteReplayID(
+    info: Record<string, unknown> | undefined,
+): string | undefined {
+    if (info?.role !== "user" || info.id !== undefined) return undefined;
+    const owner = info?.hostOriginNoteOwner;
+    return typeof owner === "string" ? `${HOST_ORIGIN_NOTE_REPLAY_PREFIX}${owner}` : undefined;
+}
+
 const COVERED_INSTRUCTION_ROW = "coveredInstructionRow";
 const INSTRUCTION_ROW_SOURCE = "instructionRowSource";
 const HOST_INSTRUCTION_ROW = "hostInstructionRow";

@@ -1,10 +1,14 @@
 import { getLastCompartmentEndMessageId } from "../../features/magic-context/compartment-storage";
 import { getOrCreateSessionMeta } from "../../features/magic-context/storage";
 import { readSessionMeta } from "../../features/magic-context/storage-meta-session";
-import { instructionRowSource } from "../../hooks/magic-context/host-served-rows";
+import {
+    HOST_ORIGIN_NOTE_REPLAY_PREFIX,
+    instructionRowSource,
+} from "../../hooks/magic-context/host-served-rows";
 import { loadPersistedLkgSlot } from "../../hooks/magic-context/lkg-persist";
 import { getSlot } from "../../hooks/magic-context/lkg-slot";
 import { HEAD_IDS } from "../hooks/payload";
+import { restoreSessionOriginNotes, sessionOriginNoteOwner } from "../hooks/session-origin-note";
 import type { SessionContext, V2Context, V2Message } from "../hooks/types";
 import {
     RAW_MESSAGE_TYPES,
@@ -95,6 +99,11 @@ export function nativeRowID(message: V2Message): string | undefined {
 export function bindNativeRowID(message: V2Message, id: string, seq?: number): void {
     coordinates.set(message, id);
     if (seq !== undefined) sequences.set(message, seq);
+}
+
+function controlRowID(message: V2Message): string | undefined {
+    // An effort change after a user row goes after the prompt, not after its origin note.
+    return message.role === "user" && !message.id ? undefined : nativeRowID(message);
 }
 /**
  * Copies of a pass's input for the row cache, each with the stored row it came
@@ -483,13 +492,16 @@ export class NativeFoldReplay {
             return undefined;
         }
         if (!slot) return undefined;
-        const first = slot.inputIdSeq.findIndex((id) => !id.startsWith("\0"));
-        if (
-            first < 0 ||
-            !slot.inputIdSeq.slice(0, first).every((id) => id.startsWith("\0mc-system:"))
-        )
-            return undefined;
-        const firstID = slot.inputIdSeq[first];
+        let firstID: string | undefined;
+        let instructionCount = 0;
+        for (const id of slot.inputIdSeq) {
+            if (!id.startsWith("\0")) {
+                firstID = id;
+                break;
+            }
+            if (id.startsWith("\0mc-system:")) instructionCount++;
+            else if (!id.startsWith(HOST_ORIGIN_NOTE_REPLAY_PREFIX)) return undefined;
+        }
         const seq = firstID === undefined ? undefined : reader.sequenceForId(sessionID, firstID);
         const floor = record.replay.floor.after;
         if (seq === undefined || seq <= floor) return undefined;
@@ -497,8 +509,8 @@ export class NativeFoldReplay {
         const between = reader
             .instructionRowsThrough(sessionID, seq - 1)
             .filter((row) => row.seq > floor && !retired(row)).length;
-        if (first === between) return false;
-        return first > between ? true : undefined;
+        if (instructionCount === between) return false;
+        return instructionCount > between ? true : undefined;
     }
 
     /** Records what this sent pass left out because of an old checkpoint record. */
@@ -1137,11 +1149,14 @@ export class NativeFoldReplay {
                 (reader ??= open()).mediaBlob(hash, sessionID),
         };
         const cutOff = this.cutOff(sessionID);
+        const originNotes = this.originNotes(sessionID);
         try {
             return pending.rows
                 .filter((row) => row.seq > pending.value.replay.floor.after)
                 .flatMap((row) => {
-                    const messages = this.rendered(structuredClone(row), model, blobs, cutOff);
+                    const messages = originNotes(
+                        this.rendered(structuredClone(row), model, blobs, cutOff),
+                    );
                     for (const message of messages) bindNativeRowID(message, row.id, row.seq);
                     return messages;
                 });
@@ -1582,10 +1597,13 @@ export class NativeFoldReplay {
             records = this.storage.rows(sessionID, after, through);
         } else {
             const cutOff = this.cutOff(sessionID);
+            const originNotes = this.originNotes(sessionID);
             records = reader
                 .range(sessionID, after, through)
                 .filter(conversational)
-                .map((row) => this.record(row, this.rendered(row, model, reader, cutOff)));
+                .map((row) =>
+                    this.record(row, originNotes(this.rendered(row, model, reader, cutOff))),
+                );
             const restored = new Set(records.map((row) => row.id));
             if (required.some((row) => !restored.has(row.id))) return undefined;
         }
@@ -1605,7 +1623,7 @@ export class NativeFoldReplay {
                       sessionID,
                       through,
                   ),
-                  nativeRowID,
+                  controlRowID,
               )
             : projected;
     }
@@ -1621,6 +1639,9 @@ export class NativeFoldReplay {
     /** Which rendering an answer the provider cut off gets (see cut-off-rows.ts). */
     private cutOff(sessionID: string): ReturnType<typeof cutOffRenderer> {
         return cutOffRenderer(() => this.storage.db, sessionID);
+    }
+    private originNotes(sessionID: string) {
+        return restoreSessionOriginNotes(() => this.storage.db, sessionID);
     }
     /** `blobs` supplies the payloads of blob-backed attachments from the host's store. */
     private rendered(
@@ -1647,9 +1668,10 @@ export class NativeFoldReplay {
         const after = selection
             ? restoreAfter(this.storage.db, reader, sessionID, selection.floor)
             : undefined;
-        const candidates = native.flatMap((message) => {
-            if (!selection) return [{ message, covered: false }];
-            const id = nativeRowID(message);
+        const candidates = native.flatMap((message, index) => {
+            const originOwner = sessionOriginNoteOwner(message, native[index + 1]);
+            if (!selection) return [{ message, originOwner, covered: false }];
+            const id = originOwner ?? nativeRowID(message);
             if (
                 effortPart(message) ||
                 HEAD_IDS.some((head) => head === id) ||
@@ -1665,7 +1687,13 @@ export class NativeFoldReplay {
                 id && selection.floor.kind !== "start"
                     ? reader.sequenceForId(sessionID, id)
                     : undefined;
-            return [{ message, covered: seq !== undefined && after !== undefined && seq <= after }];
+            return [
+                {
+                    message,
+                    originOwner,
+                    covered: seq !== undefined && after !== undefined && seq <= after,
+                },
+            ];
         });
         native = candidates.filter(({ covered }) => !covered).map(({ message }) => message);
         const through = reader.latestSequence(sessionID);
@@ -1729,12 +1757,12 @@ export class NativeFoldReplay {
         // results use the same owner. Skipped synthetic history and unmatched
         // systems cannot replace it; dropping an assistant already summarized
         // must also drop its results.
-        for (const { message, covered } of candidates) {
+        for (const { message, originOwner, covered } of candidates) {
             if (covered) {
                 if (message.role !== "tool") owner = undefined;
                 continue;
             }
-            let id = nativeRowID(message);
+            let id = originOwner ?? nativeRowID(message);
             if (this.options.protocol === 3 && !id && message.role === "system") {
                 const text = message.content
                     .filter((part) => part.type === "text")
@@ -2234,8 +2262,9 @@ export class NativeFoldReplay {
             ? reader.range(draft.sessionID, after, through).filter(conversational)
             : [];
         const cutOff = this.cutOff(draft.sessionID);
+        const originNotes = this.originNotes(draft.sessionID);
         const records = fresh.map((row) =>
-            this.record(row, this.rendered(row, draft.model, reader, cutOff)),
+            this.record(row, originNotes(this.rendered(row, draft.model, reader, cutOff))),
         );
         if (this.dirty.has(draft.sessionID))
             this.storage.replaceRows(draft.sessionID, through, records);
@@ -2349,7 +2378,7 @@ export class NativeFoldReplay {
                 after < cut.seq
             )
                 options.onRestoredAfterSummary?.(replay.floor.id);
-            return result && insertControls(result, controls, nativeRowID);
+            return result && insertControls(result, controls, controlRowID);
         }
         return result;
     }
@@ -2447,8 +2476,12 @@ export class NativeFoldReplay {
                 const source = (reader ??= open());
                 const fresh = source.range(sessionID, after, through).filter(conversational);
                 const cutOff = this.cutOff(sessionID);
+                const originNotes = this.originNotes(sessionID);
                 const records = fresh.map((row) =>
-                    this.record(row, this.rendered(row, resolvedModel, source, cutOff)),
+                    this.record(
+                        row,
+                        originNotes(this.rendered(row, resolvedModel, source, cutOff)),
+                    ),
                 );
                 const restored = new Set(records.map((row) => row.id));
                 if (required.some((row) => !restored.has(row.id)))
@@ -2515,12 +2548,13 @@ export class NativeFoldReplay {
                 ? restoreAfter(this.storage.db, reader, sessionID, replay.floor)
                 : -1;
             const cutOff = this.cutOff(sessionID);
+            const originNotes = this.originNotes(sessionID);
             const messages = reader
                 .range(sessionID, after, cut.seq - 1)
                 .filter(conversational)
                 .filter((row) => !retired(row))
                 .flatMap((row) => {
-                    const messages = this.rendered(row, model, reader, cutOff);
+                    const messages = originNotes(this.rendered(row, model, reader, cutOff));
                     for (const message of messages) bindNativeRowID(message, row.id, row.seq);
                     return messages;
                 });
@@ -2530,7 +2564,7 @@ export class NativeFoldReplay {
                 ? insertControls(
                       messages,
                       controlsThrough(replay.controls, reader, sessionID, cut.seq - 1),
-                      nativeRowID,
+                      controlRowID,
                   )
                 : messages;
         } finally {

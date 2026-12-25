@@ -363,6 +363,7 @@ import { V2RevertMessageCleanup } from "./revert-message-state";
 import { createV2RpcLiveSessionState } from "./rpc-live-state";
 import { createV2RustRefusalRecovery, resolveV2RustModeModuleClient } from "./rust-mode";
 import { hasRequiredSessionAPI, OPENCODE2_SESSION_API_NOTICE } from "./session-api-gate";
+import { restoreSessionOriginNotes } from "./session-origin-note";
 import { runV2SessionProjectBackfill } from "./session-project-backfill";
 import { reportV2StartupConfigWarnings } from "./startup-config-notice";
 import { createV2StorageGate, probeV2StorageAtBoot, startV2StorageRecovery } from "./storage-gate";
@@ -3700,23 +3701,26 @@ async function setupContext(
             );
         const present = new Set(args.messages.map((message) => message.id));
         const cutOff = cutOffRenderer(() => db, draft.sessionID);
+        const originNotes = restoreSessionOriginNotes(() => db, draft.sessionID);
         const restored = restoredRows
             .rows(reader, draft.sessionID, boundary, cut.seq)
             .filter((row) => !retiredInstructions(row))
             .filter((row) => !present.has(row.id))
             .flatMap((row) =>
-                restoreRow(
-                    row,
-                    draft.model,
-                    readerRestoreMedia(reader, (detail) =>
-                        sessionLog(
-                            draft.sessionID,
-                            `v2 restore: attachment replaced by a note row=${detail.rowID} name=${JSON.stringify(detail.name ?? null)} mediaType=${detail.mediaType} reason=${JSON.stringify(detail.reason)}`,
+                originNotes(
+                    restoreRow(
+                        row,
+                        draft.model,
+                        readerRestoreMedia(reader, (detail) =>
+                            sessionLog(
+                                draft.sessionID,
+                                `v2 restore: attachment replaced by a note row=${detail.rowID} name=${JSON.stringify(detail.name ?? null)} mediaType=${detail.mediaType} reason=${JSON.stringify(detail.reason)}`,
+                            ),
                         ),
+                        cutOff(row),
+                    ).map((message) =>
+                        row.type === "system" ? markInstructionRowSource(message, row) : message,
                     ),
-                    cutOff(row),
-                ).map((message) =>
-                    row.type === "system" ? markInstructionRowSource(message, row) : message,
                 ),
             );
         // The cutoff must be the actual covered store row, not a fallback or a
