@@ -20,19 +20,24 @@ permissions:
   actions: read
 
 env:
+  # The tests open thousands of small databases, and a Windows runner's disk
+  # takes longer to confirm each write than the test takes. The bundled SQLite
+  # of these builds doesn't wait for it: a library part takes 3 minutes in
+  # place of 15. Release builds never set this. The first flag is the one from
+  # `.cargo/config.toml`, which this variable replaces.
+  LIBSQLITE3_FLAGS: "-DSQLITE_DEFAULT_MEMSTATUS=0 -DSQLITE_NO_SYNC"
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: "0"
   # Archive-only consumers must never cause rustup to fetch a toolchain.
   RUSTUP_AUTO_INSTALL: "0"
   PYTHONUTF8: "1"
-  MC_WINDOWS_LIB_PARTS: "10"
+  MC_WINDOWS_LIB_PARTS: "4"
   # Indexed by part, with zero unused. These are hang guards, not runtime targets.
-  # The parts take 11 to 26 minutes, up to 31 on a slow runner. Which part is
-  # the longest changes with every new test, because tests are divided by a
-  # hash, so all parts get the same limit. A test that hangs is stopped much
-  # earlier by its own limit in the Nextest profile.
-  MC_WINDOWS_LIB_STEP_CAPS: '[0, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40]'
+  # Which part is the longest changes with every new test, because tests are
+  # divided by a hash, so all parts get the same limit. A test that hangs is
+  # stopped much earlier by its own limit in the Nextest profile.
+  MC_WINDOWS_LIB_STEP_CAPS: '[0, 40, 40, 40, 40]'
 
 jobs:
   rust-windows:
@@ -169,7 +174,7 @@ jobs:
       matrix:
         target: *windows-targets
         mode: *windows-modes
-        part: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        part: [1, 2, 3, 4]
         include: *windows-runners
     env:
       MC_WINDOWS_TARGET: ${{ matrix.target }}

@@ -328,6 +328,17 @@ test("OpenCode 2.3.0 runs only the notification guard outside the compatibility 
     expect(openCode2Versions.compatibility).not.toContain("2.3.0");
 });
 
+test("only the Windows tests build SQLite without waiting for the disk", async () => {
+    const without = allWorkflowDocuments.filter(({ workflow: current }) => JSON.stringify(current).includes("SQLITE_NO_SYNC"));
+    expect(without.map(({ file }) => file)).toEqual(["ci-rust-windows.yml"]);
+    // The variable replaces the flags that every other build takes from here.
+    const flags = (await Bun.file(resolve(root, ".cargo/config.toml")).text()).match(/^LIBSQLITE3_FLAGS = "(.+)"$/m)?.[1];
+    expect(flags).toBeString();
+    expect(flags).not.toContain("NO_SYNC");
+    const windows = without[0]!.workflow as { env?: Record<string, string> };
+    expect(windows.env?.LIBSQLITE3_FLAGS).toBe(`${flags} -DSQLITE_NO_SYNC`);
+});
+
 test("Rust archive consumers preserve all lib partitions and remaining target kinds", () => {
     const lib = workflow.jobs["rust-mc-module-lib"]!;
     expect(lib.strategy).toEqual({ "fail-fast": false, matrix: { shard: [1, 2, 3, 4] } });
@@ -404,7 +415,7 @@ test("Windows uses an independent archive per native target and feature set", as
     const partCount = Number(windows.env.MC_WINDOWS_LIB_PARTS);
     expect(partCount).toBeGreaterThan(1);
     expect(partition.strategy.matrix.part).toEqual(Array.from({ length: partCount }, (_, index) => index + 1));
-    expect(partCount).toBe(10);
+    expect(partCount).toBe(4);
     for (const [job, run] of [[partition, "Run lib partition"], [probe, "Run existing lib probes from the default archive"]] as const) {
         expect(job.needs).toBe(archiveId);
         expect(job.if).toBe("${{ !cancelled() }}");
