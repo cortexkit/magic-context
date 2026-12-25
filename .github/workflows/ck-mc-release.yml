@@ -221,7 +221,7 @@ jobs:
       - name: Build, sign and notarize the macOS app
         id: app
         if: runner.os == 'macOS'
-        uses: &macos-module-app cortexkit/commons/.github/actions/macos-module-app@260ca168caea30dab40578c5e002dce05ab8092c
+        uses: &macos-module-app cortexkit/commons/.github/actions/macos-module-app@43dd56f680310f2eef22b11b272d2497ef17caf0
         with:
           mode: build
           module-id: magic-context
@@ -303,9 +303,47 @@ jobs:
           overwrite: true
           if-no-files-found: error
 
+  oldest-macos:
+    name: Start the finished app's program on macOS 15
+    needs: [verify, build]
+    # The oldest macOS that CortexKit supports; the build runs on the newest.
+    runs-on: macos-15
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.verify.outputs.revision }}
+          persist-credentials: false
+      - name: Download the macOS build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/download-ci-artifact.py --artifact-name ck-mc-build-darwin-arm64 --path built-assets --max-wait-minutes 2
+      - name: Start it like a fresh download
+        working-directory: built-assets
+        env:
+          RELEASE_REVISION: ${{ needs.verify.outputs.revision }}
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          sw_vers
+          shasum -a 256 --check ck-mc-darwin-arm64.zip.sha256
+          ditto -x -k ck-mc-darwin-arm64.zip unpacked
+          # A browser marks what it downloads, and macOS then checks Apple's
+          # notarization before the first start.
+          xattr -r -w com.apple.quarantine "0081;$(printf %x "$(date +%s)");Safari;" unpacked/CortexKit.app
+          spctl --assess --type execute --verbose=2 unpacked/CortexKit.app
+          program=unpacked/CortexKit.app/Contents/MacOS/ck-mc
+          reported=$("$program" --version)
+          echo "$reported"
+          [[ "$reported" == *"$RELEASE_VERSION"*"$RELEASE_REVISION"* ]]
+          "$program" --print-fences
+
   assemble:
     name: Generate the release manifest from all five probes
-    needs: [verify, build]
+    needs: [verify, build, oldest-macos]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

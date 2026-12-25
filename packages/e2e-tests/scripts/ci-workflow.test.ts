@@ -210,10 +210,13 @@ test("same-run artifact downloads retry transient failures and guard consumers",
         "ci-rust-windows.yml:rust-windows-lib-timing",
         "ci.yml:rust-mc-module-lib",
         "ck-mc-release.yml:assemble",
+        "ck-mc-release.yml:oldest-macos",
         "ck-mc-release.yml:publish",
     ]);
     const ckRelease = allWorkflowDocuments.find(({ file }) => file === "ck-mc-release.yml")!.workflow;
     expect(ckRelease.jobs.assemble!.needs).toContain("build");
+    expect(ckRelease.jobs.assemble!.needs).toContain("oldest-macos");
+    expect(ckRelease.jobs["oldest-macos"]!["runs-on"]).toBe("macos-15");
     expect(ckRelease.jobs.publish!.needs).toContain("assemble");
     for (const { workflow: current } of allWorkflowDocuments) {
         expect(Object.values(current.jobs).flatMap((job) => job.steps ?? []).filter((step) => step.uses?.startsWith("actions/download-artifact@"))).toEqual([]);

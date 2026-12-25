@@ -41,9 +41,9 @@ MACOS_DIRECTORIES = {f"{parent}/" for name in MACOS_FILES for parent in PurePosi
 MANIFEST = "release-manifest.json"
 MODULE_PAGE = "module-magic-context.md"
 MODULE_PAGE_CHECKSUM = f"{MODULE_PAGE}.sha256"
-# The first core that gives a module the vault permissions of its manifest on a
-# new computer; search with a paid embedding key needs them.
-REQUIRES_CORE = "0.25.19"
+# The first core that installs a module's macOS app. The manifest has one value
+# for all systems.
+REQUIRES_CORE = "0.25.36"
 GLIBC_FLOOR = (2, 28)
 ROOT = Path(__file__).resolve().parents[1]
 

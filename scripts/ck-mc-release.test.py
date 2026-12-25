@@ -151,7 +151,7 @@ esac
         release.assemble(built, output, VERSION, SHA)
         self.assertEqual({path.name for path in output.iterdir()}, NAMES)
         self.assertEqual(json.loads((output / "release-manifest.json").read_text(encoding="utf-8")), {
-            "requires_core": "0.25.19",
+            "requires_core": "0.25.36",
             "binaries": {"ck-mc": {"reports": REPORT}},
             "stores": {"mc.db": 401, "sessions.db": 23},
         })
