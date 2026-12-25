@@ -368,10 +368,11 @@ async fn summary_route_retry_resumes_only_the_quiet_route_wait() {
 
     const EPOCH: i64 = 1_800_000_000_000;
     // Keep virtual time at the chosen stamps even while reading from test
-    // stores on other threads. The blocking task also bounds a failed exchange.
+    // stores on other threads. The blocking task also bounds a failed exchange;
+    // on GitHub's Windows machines, a sound one can take over 20 seconds.
     let (_hold, release) = std::sync::mpsc::channel::<()>();
     let watchdog =
-        tokio::task::spawn_blocking(move || release.recv_timeout(Duration::from_secs(20)));
+        tokio::task::spawn_blocking(move || release.recv_timeout(Duration::from_secs(120)));
     let scenario = TEST_CLOCK.scope((EPOCH, tokio::time::Instant::now()), async {
         let f = Fixture::new("head", false).await;
         let initial_view = f.client().offered.lock().unwrap().last().cloned();
