@@ -34,8 +34,9 @@ struct Effect {
     removes: Option<i64>,
     /// The memory that stays and gets a new revision.
     writes: Option<i64>,
-    /// Whether that memory still says the same afterwards. Then every other
-    /// proposal about it stays open (see [`siblings`]).
+    /// Whether that memory still says the same afterwards, though it may end
+    /// later. Then every other proposal about it stays open (see
+    /// [`siblings`]).
     keeps_text: bool,
     /// The keeper run it is from, if a receipt still names it.
     run: Option<String>,
@@ -53,7 +54,7 @@ impl Effect {
         Ok(Self {
             removes,
             writes,
-            keeps_text: verdict.kind == Kind::Merge && verdict.new_text.is_none(),
+            keeps_text: verdict.is_plain_merge(),
             run: siblings::proposed_by(conn, memory)?,
         })
     }

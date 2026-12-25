@@ -950,6 +950,49 @@ fn a_merged_or_split_off_memory_ends_with_what_it_replaces() {
     assert_eq!(newest_end(&store), Some(later));
 }
 
+/// A source that already holds the merged text stays, and then ends with the
+/// last of the merged memories too. Undoing the run gives it its old end.
+#[test]
+fn a_source_that_survives_a_merge_ends_with_the_last_and_an_undo_brings_its_end_back() {
+    let (sooner, later) = (3_000_000_000_000_i64, 4_000_000_000_000_i64);
+    let end = |store: &Store| -> Option<i64> {
+        store.value("SELECT expires_at FROM memories WHERE id = 1")
+    };
+    for (ends, expected) in [
+        ([Some(sooner), Some(later)], Some(later)),
+        ([Some(later), Some(sooner)], Some(later)),
+        ([Some(sooner), None], None),
+        ([None, Some(later)], None),
+    ] {
+        let store = fixture();
+        store.db.with_connection(|conn| {
+            for (id, end) in [1, 2].into_iter().zip(ends) {
+                conn.execute(
+                    "UPDATE memories SET expires_at = ?2 WHERE id = ?1",
+                    params![id, end],
+                )
+                .unwrap();
+            }
+        });
+        let text = store.memory(1).content;
+        let applied = store.apply(
+            &store.rules(),
+            &list(&format!("<merge ids=\"1,2\">{text}</merge>")),
+            RUN,
+        );
+        assert_eq!(applied.applied, 1, "{applied:?}");
+        assert_eq!(store.memory(2).superseded_by, Some(1));
+        assert_eq!(end(&store), expected, "{ends:?}");
+        store.db.with_connection(|conn| {
+            let plan = person::plan_run_undo(conn, &owner(), RUN).unwrap();
+            assert!(plan.left.is_empty(), "{:?}", plan.left);
+            person::undo_run(conn, &owner(), RUN, &plan).unwrap();
+        });
+        assert_eq!(store.memory(2).status, "active");
+        assert_eq!(end(&store), ends[0], "{ends:?}");
+    }
+}
+
 /// The same rule changes what is stored for a coding project. No coding
 /// category has a default end, yet a coding memory can carry one (a date its
 /// text states, or one received from another computer). The row curate

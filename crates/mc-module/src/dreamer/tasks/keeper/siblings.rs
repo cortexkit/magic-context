@@ -10,11 +10,18 @@
 //!
 //! A merge that brings no new text leaves A saying what it said, so what any
 //! other run judged about A still holds too, and its proposals are opened again
-//! as well. Nothing else moves the revision they are recorded at, so any other
-//! write to A still closes them.
+//! as well. Such a merge can still move the end of A to the later end of the
+//! two, or take it away. That comes with every merge into A, and the next one
+//! works the end out again from what it finds, so it is no reason to close the
+//! others: they can be accepted in any order and A ends up with the same end.
+//! An end that anything else gives A changes what was judged. Nothing else
+//! moves the revision they are recorded at, so any other write to A still
+//! closes them.
 
 use rusqlite::{params, Connection, Transaction};
 use serde_json::Value;
+
+use super::gate::Verdict;
 
 /// The accepted proposal that changed the text another one was written for,
 /// kept in that other proposal's evidence.
@@ -61,6 +68,8 @@ pub(super) struct Siblings {
     survivor: i64,
     revision: i64,
     before: Meaning,
+    /// The accepted proposal merges a memory into this one without a new text.
+    plain_merge: bool,
     list: Vec<Sibling>,
 }
 
@@ -87,6 +96,7 @@ impl Siblings {
     pub(super) fn read(
         tx: &Transaction<'_>,
         number: i64,
+        verdict: &Verdict,
         survivor: &crate::memory_writes::MemoryRow,
     ) -> rusqlite::Result<Self> {
         let list = tx
@@ -115,6 +125,7 @@ impl Siblings {
             survivor: survivor.id,
             revision: survivor.revision,
             before: Meaning::read(tx, survivor.id)?,
+            plain_merge: verdict.is_plain_merge(),
             list,
         })
     }
@@ -127,7 +138,11 @@ impl Siblings {
             [self.survivor],
             |row| row.get(0),
         )?;
-        let after = Meaning::read(tx, self.survivor)?;
+        let mut after = Meaning::read(tx, self.survivor)?;
+        if self.plain_merge {
+            // The end that a merge works out from its two memories.
+            after.expires = self.before.expires;
+        }
         let unchanged = after == self.before;
         for sibling in self.list {
             // Another run judged the memory as it was, without knowing of this

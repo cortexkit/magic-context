@@ -281,6 +281,48 @@ fn a_merge_without_a_new_text_leaves_other_runs_proposals_about_the_target_open(
 }
 
 #[test]
+fn an_accepted_merge_moves_the_end_and_an_undo_brings_the_old_one_back() {
+    let (sooner, later) = (3_000_000_000_000_i64, 4_000_000_000_000_i64);
+    let end = |f: &Fixture, id: i64| -> Option<i64> {
+        f.scalar("SELECT expires_at FROM memories WHERE id=?1", [id])
+    };
+    for text in [None, Some("The cache is one map in memory.")] {
+        for (ends, expected) in [
+            ([Some(sooner), Some(later)], Some(later)),
+            ([Some(later), Some(sooner)], Some(later)),
+            ([Some(sooner), None], None),
+            ([None, Some(later)], None),
+        ] {
+            let mut f = memories();
+            for (id, end) in [TARGET, PLAIN].into_iter().zip(ends) {
+                f.conn
+                    .execute(
+                        "UPDATE memories SET expires_at=?2 WHERE id=?1",
+                        params![id, end],
+                    )
+                    .unwrap();
+            }
+            proposed_by(&f, "night", &[PLAIN]);
+            let number = merge(&f, PLAIN, text);
+            accept(&mut f, PLAIN, number).unwrap();
+            assert_eq!(end(&f, TARGET), expected, "{ends:?}, {text:?}");
+            let owner = person::OwnerRef {
+                level: "project".into(),
+                owner_id: PROJECT.into(),
+            };
+            for (id, old) in [TARGET, PLAIN].into_iter().zip(ends) {
+                let revision = f.row(id).revision;
+                let entry = person::entry(&f.conn, id, revision).unwrap().unwrap();
+                let target = person::Target { id, revision };
+                person::undo(&mut f.conn, &owner, target, &entry).unwrap();
+                assert_eq!(end(&f, id), old, "{ends:?}, {text:?}");
+                assert_eq!(f.row(id).status, "active");
+            }
+        }
+    }
+}
+
+#[test]
 fn an_end_set_on_the_target_closes_other_runs_merges_into_it() {
     let mut f = memories();
     proposed_by(&f, "first", &[TARGET]);

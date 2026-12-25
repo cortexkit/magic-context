@@ -556,7 +556,7 @@ pub(crate) fn accept(
         Kind::Merge => survivor.as_ref(),
         _ => None,
     }
-    .map(|row| Siblings::read(&tx, number, &row.memory))
+    .map(|row| Siblings::read(&tx, number, &verdict, &row.memory))
     .transpose()
     .map_err(display)?;
     // Close the accepted proposal before writing either row, so their revision

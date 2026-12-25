@@ -277,9 +277,10 @@ pub struct NewRow {
     pub expiry: Expiry,
 }
 
-/// When a new local memory stops being shown. Every writer of a new row
+/// When a local memory stops being shown. Every writer of a new row
 /// decides it here, so each takes its category's default unless the row
-/// replaces others. A row received from another computer, or moved by a
+/// replaces others, and so does every merge that keeps one of its sources
+/// ([`Self::write`]). A row received from another computer, or moved by a
 /// store upgrade, is not a new row: it keeps the date it carries.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Expiry {
@@ -304,11 +305,14 @@ impl Expiry {
             .map_or(Self::Never, Self::After)
     }
 
-    /// A row written in place of rows that end at `ends`: the latest of
-    /// them, and none when any of them has none. A replacement neither
-    /// outlives what it replaces nor makes a permanent memory end. Three
-    /// writers make such a row: the memory tool's merge into a new row, and
-    /// curate's merge and split. No coding category has a default end, but
+    /// A row that stands for rows that end at `ends`: the latest of them,
+    /// and none when any of them has none. It neither outlives what it
+    /// stands for nor makes a permanent memory end. It is either a new row,
+    /// or the source of a merge that stays with its own or a new text. The
+    /// memory tool's merge and curate's make both kinds, and curate's split
+    /// makes new rows. The keeper's merge, the summarizer's, and the one that
+    /// joins two copies of a memory when projects are joined or imported
+    /// always keep a source. No coding category has a default end, but
     /// a coding row can still carry one (a date its text states, or one
     /// received from another computer), so for coding rows too the row that
     /// replaces it keeps that end.
@@ -334,6 +338,18 @@ impl Expiry {
             )?);
         }
         Ok(Self::replacing(ends))
+    }
+
+    /// Give stored row `id` this end. A merge that keeps one of its sources
+    /// calls it with what [`Self::replacing_rows`] gives for all of them,
+    /// inside the change its undo history records, so an undo brings the old
+    /// end back.
+    pub(crate) fn write(self, conn: &Connection, id: i64) -> rusqlite::Result<()> {
+        conn.execute(
+            "UPDATE memories SET expires_at = ?2 WHERE id = ?1",
+            rusqlite::params![id, self.at(crate::memory_writes::now_ms())],
+        )?;
+        Ok(())
     }
 
     /// The `expires_at` of a row written at `written`.

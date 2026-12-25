@@ -89,6 +89,13 @@ pub(crate) struct Verdict {
     pub(crate) until_date: Option<NaiveDate>,
 }
 
+impl Verdict {
+    /// A merge that leaves the surviving memory its own text.
+    pub(super) fn is_plain_merge(&self) -> bool {
+        self.kind == Kind::Merge && self.new_text.is_none()
+    }
+}
+
 fn date<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<NaiveDate>, D::Error> {
     Option::<String>::deserialize(deserializer)?
         .map(|date| date.parse().map_err(serde::de::Error::custom))

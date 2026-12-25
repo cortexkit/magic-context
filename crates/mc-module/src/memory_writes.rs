@@ -1180,29 +1180,29 @@ pub(crate) fn mutate_as(
             let hash = hash.as_deref().expect("checked");
             // Read before any source changes: the survivor carries the line
             // every source shares, or none.
-            let line = crate::memory_line::shared(
-                &tx,
-                &sources.iter().map(|source| source.id).collect::<Vec<_>>(),
-            )?;
+            let ids: Vec<i64> = sources.iter().map(|source| source.id).collect();
+            let line = crate::memory_line::shared(&tx, &ids)?;
+            // The survivor ends when the last source would, or never if one
+            // of them never does, whether it is a new row or a source.
+            let expiry = crate::memory_levels::Expiry::replacing_rows(&tx, &ids)?;
             let survivor = match &duplicate {
-                Some(duplicate) => duplicate.clone(),
+                Some(duplicate) => {
+                    expiry.write(&tx, duplicate.id)?;
+                    duplicate.clone()
+                }
                 None => {
                     before.push(None);
                     let placer = who.placer();
                     // The new row replaces the sources: it is filed where
                     // they were (their legacy `mc:unmapped` id included: a
                     // replacement is not a newly authored memory), or under
-                    // the category the call named, and ends when the last of
-                    // them would, or never if one of them never does.
+                    // the category the call named.
                     let new_row = crate::memory_levels::NewRow::replacing(
                         &placer,
                         who.project,
                         merge_owner.as_ref(),
                         category_id,
-                        crate::memory_levels::Expiry::replacing_rows(
-                            &tx,
-                            &sources.iter().map(|source| source.id).collect::<Vec<_>>(),
-                        )?,
+                        expiry,
                     )?;
                     insert_memory(
                         &tx,
@@ -1221,13 +1221,8 @@ pub(crate) fn mutate_as(
                 update_content(&tx, survivor.id, content, hash)
                     .map_err(|error| agent_key_conflict(error, reader.is_some()))?;
             }
-            inherit_sensitivity(
-                &tx,
-                survivor.id,
-                &sources.iter().map(|source| source.id).collect::<Vec<_>>(),
-            )?;
-            let mut merged_from: std::collections::BTreeSet<i64> =
-                sources.iter().map(|source| source.id).collect();
+            inherit_sensitivity(&tx, survivor.id, &ids)?;
+            let mut merged_from: std::collections::BTreeSet<i64> = ids.into_iter().collect();
             for source in &sources {
                 if let Some(prior) = source
                     .merged_from
@@ -1419,3 +1414,7 @@ impl From<rusqlite::Error> for MutationError {
 #[cfg(test)]
 #[path = "memory_writes_snapshot_tests.rs"]
 mod snapshot_tests;
+
+#[cfg(test)]
+#[path = "memory_merge_end_tests.rs"]
+mod merge_end_tests;

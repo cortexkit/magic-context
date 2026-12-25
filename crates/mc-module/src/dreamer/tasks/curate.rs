@@ -2037,7 +2037,7 @@ impl CurateBatch {
     /// ([`crate::memory_writes::mutate`]): a source that already holds the
     /// merged text survives with it, otherwise a new memory does; every
     /// other source is archived as superseded by the survivor, which keeps
-    /// their counts and ancestry.
+    /// their counts and ancestry and ends when the last of them would.
     #[allow(clippy::too_many_arguments)]
     fn commit_merge(
         &self,
@@ -2069,6 +2069,7 @@ impl CurateBatch {
         }
         let survivor = match survivor {
             Some(id) => {
+                Expiry::replacing_rows(tx, &ids)?.write(tx, id)?;
                 crate::memory_writes::inherit_sensitivity(tx, id, &ids)?;
                 if sources
                     .iter()

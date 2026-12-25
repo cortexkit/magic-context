@@ -1366,3 +1366,119 @@ async fn a_received_memory_keeps_the_end_it_carries() {
         ]
     );
 }
+
+/// A merge that moves the end of the memory it keeps sends that end with the
+/// rest of the memory. Two computers that accept the same proposal, each
+/// before it hears of the other, end with the same rows.
+#[tokio::test]
+async fn a_merge_accepted_on_two_computers_gives_the_same_end_on_both() {
+    use crate::dreamer::tasks::keeper::proposals::{accept_call, tests::reader, Policy};
+    let (sooner, later) = (3_000_000_000_000_i64, 4_000_000_000_000_i64);
+    let accept = |computer: &Computer| {
+        computer.db.with_connection(|conn| {
+            let row = |content: &str| -> (i64, i64) {
+                conn.query_row(
+                    "SELECT id, revision FROM memories WHERE content = ?1",
+                    [content],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap()
+            };
+            let ((source, source_revision), (kept, kept_revision)) =
+                (row("The rollout runs."), row("The rollout is running."));
+            let number: i64 = conn
+                .query_row(
+                    "INSERT INTO keeper_proposals (project_id, memory_id, memory_revision,
+                         survivor_id, survivor_revision, verdict_kind, payload_json,
+                         evidence_json, watched_files_json)
+                     VALUES ('pj-a', ?1, ?2, ?3, ?4, 'merge', ?5, '{}', '[]')
+                     RETURNING proposal_id",
+                    rusqlite::params![
+                        source,
+                        source_revision,
+                        kept,
+                        kept_revision,
+                        serde_json::json!({"id": source, "verdict": "merge", "confidence": 90,
+                            "note": "The same fact.", "into": kept})
+                        .to_string()
+                    ],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            crate::memory_tool::call_with_keeper(
+                conn,
+                &crate::memory_writes::Writer {
+                    harness: "opencode",
+                    session: "s1",
+                    project: "pj-a",
+                    authority: None,
+                    line: None,
+                },
+                &accept_call(source, number),
+                None,
+                &reader(),
+                Some(&Policy {
+                    today: "2026-12-10".parse().unwrap(),
+                    now: 1_796_889_600_000,
+                    lines: None,
+                }),
+            )
+            .unwrap();
+        });
+    };
+    let ends = |computer: &Computer| {
+        computer.texts(
+            "SELECT m.content || ' ' || m.status || ' ' || COALESCE(m.expires_at, 'none')
+                    || ' ' || COALESCE(s.content, '-')
+               FROM memories m LEFT JOIN memories s ON s.id = m.superseded_by_memory_id
+              ORDER BY m.content",
+        )
+    };
+    for (source_end, expected) in [(Some(later), later.to_string()), (None, "none".into())] {
+        for both in [false, true] {
+            let hub = InMemoryHub::new();
+            let (a, b) = (Computer::new(&hub, 1), Computer::new(&hub, 2));
+            let kept = memory(&a, "pj-a", "The rollout is running.");
+            let source = memory(&a, "pj-a", "The rollout runs.");
+            a.db.with_connection(|conn| {
+                for (id, end) in [(kept, Some(sooner)), (source, source_end)] {
+                    conn.execute(
+                        "UPDATE memories SET expires_at = ?2 WHERE id = ?1",
+                        rusqlite::params![id, end],
+                    )
+                    .unwrap();
+                }
+            });
+            a.sync().await;
+            b.sync().await;
+            accept(&a);
+            if both {
+                accept(&b);
+            }
+            a.publish_all().await;
+            b.publish_all().await;
+            a.follow_all().await;
+            b.follow_all().await;
+            assert_eq!(
+                ends(&a),
+                [
+                    format!("The rollout is running. active {expected} -"),
+                    format!(
+                        "The rollout runs. archived {} The rollout is running.",
+                        source_end.map_or("none".into(), |end| end.to_string())
+                    )
+                ],
+                "accepted on both: {both}"
+            );
+            assert_eq!(ends(&a), ends(&b), "accepted on both: {both}");
+            assert_eq!(rows(&a), rows(&b), "accepted on both: {both}");
+            for computer in [&a, &b] {
+                assert!(outbox(computer).is_empty());
+                assert_eq!(
+                    computer.value::<i64>("SELECT COUNT(*) FROM replica_rejects"),
+                    0
+                );
+            }
+        }
+    }
+}

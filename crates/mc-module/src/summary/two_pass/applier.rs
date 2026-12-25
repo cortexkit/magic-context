@@ -735,7 +735,8 @@ fn inherited_safety(
 /// sources' safety assessment. An `edit` or `replaces` writes the fact the
 /// summarized session learned, so its memory records `line`, that session
 /// folder's git line; a `merge` survivor carries the line its sources share,
-/// or none ([`crate::memory_line`]).
+/// or none ([`crate::memory_line`]). It ends when the last of its sources
+/// would, unless the merged text states an end date of its own.
 pub fn commit_revision(
     conn: &mut Connection,
     decision: &Revision,
@@ -936,6 +937,10 @@ pub(super) fn commit_revision_as(
                 &decision.final_text,
                 &normalized_hash(&decision.final_text),
             )?;
+            if decision.action == "merge" {
+                crate::memory_levels::Expiry::replacing_rows(tx, &source_ids)?
+                    .write(tx, source.id)?;
+            }
             if let Some(date) = &decision.expires {
                 set_end_date(tx, source.id, date)?;
             }

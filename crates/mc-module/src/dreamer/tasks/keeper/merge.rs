@@ -6,6 +6,7 @@ use rusqlite::{params, Transaction};
 use serde_json::Value;
 
 use super::gate::{Kind, Verdict};
+use crate::memory_levels::Expiry;
 use crate::memory_writes::{archive, normalized_hash, update_content, MemoryRow};
 
 pub(super) struct Group {
@@ -51,7 +52,8 @@ pub(super) fn groups(verdicts: &BTreeMap<i64, &Verdict>) -> Vec<Group> {
 
 /// Write a merge after its gate has passed. The caller records both rows in
 /// history and advances their revisions in this same transaction. An accepted
-/// merge can supply text that already passed the hard text rules.
+/// merge can supply text that already passed the hard text rules. With or
+/// without a new text, the survivor ends when the later of the two would.
 pub(crate) fn apply(
     tx: &Transaction<'_>,
     source: &MemoryRow,
@@ -73,6 +75,7 @@ pub(crate) fn apply(
     if let Some(text) = new_text {
         update_content(tx, survivor.id, text, &normalized_hash(text))?;
     }
+    Expiry::replacing_rows(tx, &[source.id, survivor.id])?.write(tx, survivor.id)?;
     let mut merged_from = BTreeSet::from([source.id]);
     for memory in [source, survivor] {
         if let Some(prior) = memory

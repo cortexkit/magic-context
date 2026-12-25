@@ -257,10 +257,50 @@ fn proposals_of_an_unknown_run_count_as_judged_apart() {
     assert_eq!(f.status(numbers[0]), "superseded");
 }
 
-/// The promise of every list: whoever accepts all of it is never refused.
+/// The promise of every list: whoever accepts all of it is never refused, and
+/// in whatever order that happens, every memory that others were merged into
+/// ends when the last of them would have.
 #[test]
 fn everything_a_list_offers_can_be_accepted_in_any_order() {
-    for reverse in [false, true] {
+    const ORDERS: [[usize; 3]; 6] = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    let (early, middle, late) = (2_000_000_000_000, 3_000_000_000_000, 4_000_000_000_000_i64);
+    // Each memory that others are merged into, its end, the ends of those
+    // others, and the end it is left with.
+    let merges: [(i64, Option<i64>, &[(i64, Option<i64>)], Option<i64>); 6] = [
+        // One run proposed the first two, another run the third.
+        (
+            1,
+            Some(middle),
+            &[(2, Some(late)), (3, Some(early)), (13, Some(middle))],
+            Some(late),
+        ),
+        // Three runs proposed one each.
+        (
+            40,
+            Some(middle),
+            &[(41, Some(early)), (42, Some(late)), (43, Some(middle))],
+            Some(late),
+        ),
+        (
+            44,
+            Some(late),
+            &[(45, Some(middle)), (46, Some(early))],
+            Some(late),
+        ),
+        (47, Some(middle), &[(48, Some(late)), (49, None)], None),
+        (50, None, &[(51, Some(late)), (52, Some(early))], None),
+        // The same run also gives it an end condition, without a date.
+        (4, Some(middle), &[(5, Some(late))], Some(late)),
+    ];
+    // As listed, in reverse, and in each of the six orders of three merges.
+    for order in 0..8 {
         let mut f = Fixture::new();
         let end = |id: i64| (id, "end", json!({"until":"The rollout is over"}));
         let first = night(
@@ -280,6 +320,10 @@ fn everything_a_list_offers_can_be_accepted_in_any_order() {
                 merge(21, 20),
                 merge(22, 23),
                 text(25, "rewrite", "New text 25."),
+                merge(41, 40),
+                merge(45, 44),
+                merge(48, 47),
+                merge(51, 50),
             ],
         );
         let second = night(
@@ -294,6 +338,10 @@ fn everything_a_list_offers_can_be_accepted_in_any_order() {
                 merge_with_text(17, 9, "Other text 9."),
                 merge(24, 23),
                 text(31, "shorten", "New text 31."),
+                merge(42, 40),
+                merge(46, 44),
+                merge(49, 47),
+                merge(52, 50),
             ],
         );
         let third = night(
@@ -308,8 +356,19 @@ fn everything_a_list_offers_can_be_accepted_in_any_order() {
                 text(29, "rewrite", "New text 29."),
                 merge(30, 29),
                 end(28),
+                merge(43, 40),
             ],
         );
+        for (survivor, own, sources, _) in merges {
+            for (id, end) in [(survivor, own)].iter().chain(sources) {
+                f.conn
+                    .execute(
+                        "UPDATE memories SET expires_at=?2 WHERE id=?1",
+                        rusqlite::params![id, end],
+                    )
+                    .unwrap();
+            }
+        }
         let held_back = [
             first[0], first[7], first[8], first[9], first[11], second[0], second[2],
         ];
@@ -326,15 +385,24 @@ fn everything_a_list_offers_can_be_accepted_in_any_order() {
                 .collect::<BTreeSet<_>>(),
             expected
         );
-        if reverse {
-            listed.reverse();
+        match order {
+            0 => {}
+            1 => listed.reverse(),
+            // The three merges of one group have consecutive ids, so this
+            // puts them in every order.
+            _ => listed.sort_by_key(|(memory, _)| ORDERS[order - 2][*memory as usize % 3]),
         }
         for (memory, number) in &listed {
             answer(&mut f, &accept_call(*memory, *number))
-                .unwrap_or_else(|error| panic!("reverse: {reverse}, {memory}: {error}"));
+                .unwrap_or_else(|error| panic!("order {order}, {memory}: {error}"));
         }
         for (_, number) in &listed {
             assert_eq!(f.status(*number), "accepted");
+        }
+        for (survivor, _, _, expected) in merges {
+            let end: Option<i64> =
+                f.scalar("SELECT expires_at FROM memories WHERE id=?1", [survivor]);
+            assert_eq!(end, expected, "order {order}, memory {survivor}");
         }
     }
 }

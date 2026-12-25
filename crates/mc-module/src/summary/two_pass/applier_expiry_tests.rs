@@ -100,6 +100,85 @@ fn a_new_memory_expires_when_its_category_in_the_profile_says() {
     );
 }
 
+/// The summarizer's merge rewrites one of its sources, which then ends when
+/// the last of them would, unless the new text states a date itself.
+#[test]
+fn a_merge_ends_with_its_last_source_unless_its_text_states_a_date() {
+    let (sooner, later) = (3_000_000_000_000_i64, 4_000_000_000_000_i64);
+    let stated = super::super::envelope::end_of_date_ms("2090-05-01").unwrap();
+    for (action, ends, date, expected) in [
+        ("merge", vec![Some(sooner), Some(later)], None, Some(later)),
+        ("merge", vec![Some(later), Some(sooner)], None, Some(later)),
+        ("merge", vec![Some(sooner), None], None, None),
+        ("merge", vec![None, Some(later)], None, None),
+        (
+            "merge",
+            vec![Some(sooner), Some(later), Some(sooner)],
+            None,
+            Some(later),
+        ),
+        (
+            "merge",
+            vec![Some(sooner), None],
+            Some("2090-05-01"),
+            Some(stated),
+        ),
+        ("edit", vec![Some(sooner)], None, Some(sooner)),
+    ] {
+        let mut conn = crate::context_db::ContextDb::fresh_in_memory();
+        let mut expected_sources = Vec::new();
+        for (index, end) in ends.iter().enumerate() {
+            let content = format!("Uploads are capped, note {index}.");
+            admitted(&mut conn, None, "CONSTRAINTS", &content);
+            let id: i64 = conn
+                .query_row("SELECT MAX(id) FROM memories", [], |row| row.get(0))
+                .unwrap();
+            conn.execute(
+                "UPDATE memories SET expires_at = ?2 WHERE id = ?1",
+                params![id, end],
+            )
+            .unwrap();
+            let revision = get_memory(&conn, id).unwrap().unwrap().revision;
+            expected_sources.push((id, revision));
+        }
+        let survivor = expected_sources[0].0;
+        let receipt = commit_revision(
+            &mut conn,
+            &Revision {
+                key: "merge-end".into(),
+                action: action.into(),
+                project: "pj-a".into(),
+                workspace: None,
+                survivor,
+                expected: expected_sources,
+                final_text: "Uploads are capped at 5 MB.".into(),
+                changes: Vec::new(),
+                added: Vec::new(),
+                expires: date.map(str::to_owned),
+            },
+            &Plan {
+                checks: Vec::new(),
+                kept: Vec::new(),
+                spans: Vec::new(),
+            },
+            1,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(receipt.state, "applied", "{receipt:?}");
+        let end: Option<i64> = conn
+            .query_row(
+                "SELECT expires_at FROM memories WHERE id = ?1",
+                [survivor],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(end, expected, "{action}, {ends:?}, {date:?}");
+    }
+}
+
 #[test]
 fn a_coding_session_keeps_its_memories_for_good() {
     // The bundled coding profile gives none of its categories an end, so a
