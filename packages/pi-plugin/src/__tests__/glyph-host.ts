@@ -44,6 +44,8 @@ export interface GlyphRequest {
 	}[];
 	/** What the host still adds to the converted messages: its date reminder. */
 	remind?: (context: Body) => Body;
+	/** A provider session that has just begun, as after a restart. */
+	restarted?: true;
 }
 
 const read = (description: string) => ({
@@ -51,7 +53,9 @@ const read = (description: string) => ({
 	description,
 	parameters: { type: "object", properties: {} },
 });
-export const PLAIN_REQUEST: Required<Omit<GlyphRequest, "remind">> = {
+export const PLAIN_REQUEST: Required<
+	Omit<GlyphRequest, "remind" | "restarted">
+> = {
 	system: ["You are a coding agent.", "Rules."],
 	tools: [read("Reads a file."), { ...read("Writes."), name: "write" }],
 };
@@ -96,7 +100,12 @@ const load = async (version: string, agent: string, ai: string) => {
 	const request = async (
 		messages: readonly Message[],
 		model: CustomHostModel,
-		{ system, tools, remind = (context) => context }: GlyphRequest = {},
+		{
+			system,
+			tools,
+			remind = (context) => context,
+			restarted,
+		}: GlyphRequest = {},
 	): Promise<Body> => {
 		const converted = filterProviderReplayMessages(
 			host.convert(messages, model),
@@ -116,6 +125,7 @@ const load = async (version: string, agent: string, ai: string) => {
 					apiKey: "ksk_fixture_not_a_key",
 					region: "us-east-1",
 					cacheRetention: "none",
+					...(restarted ? { providerSessionState: new Map() } : {}),
 					signal: controller.signal,
 					fetch: () => {
 						throw new Error("network forbidden in converter test");

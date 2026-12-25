@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { piAppendGlyphNotice, piHoldsGlyphToken } from "./pi-dispatch-glyph";
+import { piAppendGlyphNotice } from "./pi-dispatch-glyph";
 import { piOmpUserHistory } from "./pi-dispatch-omp-user";
 
 const MAX_BYTES = 32 * 1024 * 1024;
@@ -174,7 +174,7 @@ export function piCursorManagedRoots(
 					? [`${reminder}\n\n${message.content}`, []]
 					: [reminder, parts];
 			hash([{ type: "text", text: first.trim() }, ...rest]);
-			if (glyphNotice && piHoldsGlyphToken(reminder))
+			if (glyphNotice)
 				hash([
 					{
 						type: "text",

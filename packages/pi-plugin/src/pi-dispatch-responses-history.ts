@@ -126,12 +126,13 @@ interface StoredReading {
  * the item, as both do after a change to the block. This plugin does that for
  * one item at a time, so a reply can have items of both kinds.
  *
- * `message` has its text blocks rewritten already. Each reading rewrites the
- * stored texts that are not, and so makes them equal to the block exactly when
- * they were equal before. An icon tells such a text apart. Without one, text
- * that only looks like a token is the same in both kinds, so the second reading
- * takes all texts for the kind without tokens. Thinking is never rewritten and
- * is read like the item it comes from.
+ * `message` has its text blocks rewritten already, when the host does that for
+ * this model. The first reading takes everything as it is, which fits nearly
+ * every reply. The other two rewrite the stored texts that are not, and so make
+ * them equal to the block exactly when they were equal before. An icon tells
+ * such a text apart. Without one, text that only looks like a token is the same
+ * in both kinds, so the last reading takes all texts for the kind without
+ * tokens. Thinking is never rewritten and is read like the item it comes from.
  */
 function* storedReadings(
 	message: Record<string, unknown>,
@@ -139,6 +140,7 @@ function* storedReadings(
 	const items = object(message.providerPayload)?.items;
 	const content = message.content;
 	if (!Array.isArray(items) || !Array.isArray(content)) return;
+	yield { content, items };
 	const read = (rewritten: (text: string) => string): StoredReading => ({
 		content: content.map((value) => {
 			const block = object(value);
@@ -169,35 +171,33 @@ function* storedReadings(
  * Capture ordered [text, phase] pairs as JSON strings for OpenAI Responses replay.
  * Cached provider items must bind to signed prepared blocks, except for OMP's
  * narrowly recognized unsigned hook rewrite. Other edits require prepared text.
- * `glyphs` says that the host rewrites icons for this model.
  */
 export function piResponsesAssistantTexts(
 	value: unknown,
 	model: PiChatHistoryModel | undefined,
 	host?: PiDispatchHost,
 	alternatives?: PiResponsesTextAlternatives,
-	glyphs = false,
 ): readonly string[] | undefined {
 	const message = object(value);
-	if (glyphs && message)
-		for (const reading of storedReadings(message)) {
-			const found: PiResponsesTextAlternatives = {};
-			const texts = readAssistantTexts(message, model, host, found, reading);
-			if (!reading.bound) continue;
-			if (alternatives) Object.assign(alternatives, found);
-			return texts;
-		}
+	if (!message) return undefined;
+	for (const reading of storedReadings(message)) {
+		const found: PiResponsesTextAlternatives = {};
+		const texts = readAssistantTexts(message, model, host, found, reading);
+		if (!reading.bound) continue;
+		if (alternatives) Object.assign(alternatives, found);
+		return texts;
+	}
 	return readAssistantTexts(message, model, host, alternatives);
 }
 
 function readAssistantTexts(
-	message: Record<string, unknown> | undefined,
+	message: Record<string, unknown>,
 	model: PiChatHistoryModel | undefined,
 	host?: PiDispatchHost,
 	alternatives?: PiResponsesTextAlternatives,
 	reading?: StoredReading,
 ): readonly string[] | undefined {
-	if (!message || !Array.isArray(message.content)) return undefined;
+	if (!Array.isArray(message.content)) return undefined;
 	if (piOmitsTruncatedAssistant(message)) return [];
 	const texts: string[] = [];
 	let typedChoices: Map<number, readonly string[]> | undefined;

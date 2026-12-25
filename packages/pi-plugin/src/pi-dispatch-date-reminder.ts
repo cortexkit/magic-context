@@ -158,12 +158,8 @@ export function piWithoutDateReminders(
 			: api === "bedrock-converse-stream"
 				? singleText(row.content)
 				: api.endsWith("responses")
-					? (singleText(row.content, "input_text") ??
-						// These two send the text of the reminder's row as a string.
-						(api === "openai-codex-responses" ||
-						api === "azure-openai-responses"
-							? row.content
-							: undefined))
+					? // Codex and Azure get the text of this row as a string.
+						(singleText(row.content, "input_text") ?? row.content)
 					: row.content;
 		if (piDateReminderText(text, cwd)) {
 			const keys = google

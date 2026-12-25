@@ -6,6 +6,7 @@ import {
 	type CustomHostApi,
 	restoreOmpCustomHostEnvironment,
 } from "./__tests__/omp-custom-host";
+import { PI_OMP_GLYPH_NOTICE } from "./pi-dispatch-glyph";
 
 // Oh My Pi names the session's folder in a reminder that it adds to a request
 // after the context hook: in front of the first user message, and in a row of
@@ -113,6 +114,8 @@ const twoRequests = async (
 		named = moved,
 		continues = false,
 		third,
+		quote,
+		model: overrides,
 	}: {
 		first?: string;
 		second?: string;
@@ -120,12 +123,16 @@ const twoRequests = async (
 		named?: string;
 		continues?: boolean;
 		third?: string;
+		/** A message between the two answers. */
+		quote?: Message;
+		model?: Message;
 	} = {},
 ) => {
-	const model = glyphModel(api);
+	const model = glyphModel(api, overrides);
 	const history = [
 		user("<session-history>\nplain\n</session-history>"),
 		user("§1§ go"),
+		...(quote ? [quote] : []),
 		...step(model, "call_1", first),
 		...step(model, "call_2", second),
 	].map((message, index) => ({ ...message, timestamp: index + 1 }));
@@ -134,7 +141,7 @@ const twoRequests = async (
 		remind: (context: Body) => injector.transform(context, date, cwd),
 	});
 	const session = guardedRequests(latest.version, model, history, folder);
-	const early = history.slice(0, 4);
+	const early = history.slice(0, -2);
 	await session.pass(early);
 	const before = await latest.request(
 		early,
@@ -142,7 +149,7 @@ const twoRequests = async (
 		remind("2026-01-01", folder),
 	);
 	const refusals = [session.send(before)];
-	await session.answered(history[4]);
+	await session.answered(history[early.length]);
 	session.move(moved);
 	await session.pass(history);
 	const whole = await latest.request(
@@ -241,6 +248,26 @@ describe("a project folder whose name the host rewrites", () => {
 			]);
 		}
 	});
+});
+
+// An extension's message can quote both. Goes red when that is taken for the
+// host's own reminder, which has the notice only when it names an icon: the
+// message would be left out of the comparison together with the real reminder.
+test("a message that quotes the reminder and the notice is not a reminder", async () => {
+	const quote: Message = {
+		role: "custom",
+		customType: "notice",
+		content: `<system-reminder>\nToday: 2025-12-31; current working directory: '${FOLDERS.plain}'. Do not repeat this information in your reply.\n</system-reminder>\n\n${PI_OMP_GLYPH_NOTICE}`,
+		display: true,
+		attribution: "agent",
+	};
+	for (const api of latest.apis) {
+		const { refusals } = await twoRequests(api, FOLDERS.plain, {
+			quote,
+			model: { requiresGlyphTokenization: undefined },
+		});
+		expect([api, refusals]).toEqual([api, [undefined, undefined]]);
+	}
 });
 
 // Goes red when the structure that expects the notice behind a message does not

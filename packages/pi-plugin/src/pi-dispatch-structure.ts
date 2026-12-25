@@ -1421,7 +1421,6 @@ function buildEncodedStructure(
 				model,
 				host,
 				alternatives,
-				host === "omp" && piOmpEncodesGlyphs(model, ompHostVersion),
 			);
 			if (!texts) {
 				responsesPhaseUnreadable = alternatives.unreadablePhase === true;

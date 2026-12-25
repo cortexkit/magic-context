@@ -383,6 +383,63 @@ describe("a stored reply", () => {
 		}
 	});
 
+	// A provider that ties its copies to one connection gets none of them after a
+	// restart: the host builds each reply from its own text. The system prompt
+	// has the notice here, so nothing but the reply itself tells the two forms
+	// apart. Goes red when the forms a reply can also have are not handed on.
+	test("is sent rebuilt after a restart", async () => {
+		const bound = glyphModel("openai-responses", {
+			compat: { ...model.compat, connectionBoundNativeHistory: true },
+		});
+		const messages = around(
+			replyOf(bound, { own: `answer ${ICON}`, stored: `answer ${ICON}` }),
+		);
+		for (const restarted of [undefined, true] as const) {
+			const session = guardedRequests(latest.version, bound, messages);
+			await session.pass(messages);
+			const body = await latest.request(messages, bound, {
+				system: [`Rules ${ICON}`],
+				restarted,
+			});
+			expect(JSON.stringify(body)).toContain(
+				`"answer ${restarted ? TOKEN : ICON}"`,
+			);
+			expect(session.send(body)).toBeUndefined();
+		}
+	});
+
+	// From 19.8.2 the host takes the zero-width space out again when a model
+	// repeats a broken tag, but only out of the reply, not out of the copy. With
+	// reasoning in the copy the two differ in more than the space, so the copy has
+	// to be read as this reply. Goes red when it is not searched for such spaces:
+	// nothing else in this chat has one.
+	test("that repeats a broken tag is sent", async () => {
+		const { restoreReplyText } = await import(
+			`${require.resolve("omp-pi-ai-19814/package.json").slice(0, -12)}src/utils/tool-markup-defuse.ts`
+		);
+		for (const api of APIS) {
+			const target = glyphModel(api);
+			const written = "the tag <\u200bthink> is";
+			const stored = `<think>plan</think>${written}`;
+			const answer = reply(
+				target,
+				[
+					{ type: "thinking", thinking: "plan" },
+					{
+						...text(written),
+						textSignature: JSON.stringify({ v: 1, id: "msg_0" }),
+					},
+				],
+				[item(0, stored)],
+			);
+			restoreReplyText(answer, target);
+			expect(answer.content[1]).toMatchObject({ text: "the tag <think> is" });
+			const { sent, refusal } = await send(latest, target, around(answer));
+			expect(sent).toContain(stored);
+			expect([api, refusal]).toEqual([api, undefined]);
+		}
+	});
+
 	// After a restart the host can build the reply from its own text again. Then
 	// it is rewritten and has the notice. Goes red when only the copy is expected.
 	test("that is not used is sent as the rewritten reply", async () => {
