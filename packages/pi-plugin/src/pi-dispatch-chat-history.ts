@@ -250,11 +250,7 @@ export function piChatHistoryPlan(
 			// Everything else in the plan, shell commands, summaries and notes on
 			// stale results included, reaches the converter as a user or developer
 			// message.
-			if (
-				bridges &&
-				message?.role !== "assistant" &&
-				message?.role !== "system"
-			) {
+			if (bridges && message?.role !== "assistant") {
 				if (behindResult) steps.push({ kind: "bridge" });
 				else if (droppable?.bridgesWithoutMedia !== undefined)
 					droppable.bridgesWithoutMedia++;

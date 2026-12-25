@@ -24,7 +24,7 @@ import {
 } from "./__tests__/omp-fold-shapes";
 import { pinOmpLoggerFiles } from "./__tests__/omp-log-files";
 import { piCheckPreparedDispatch } from "./pi-dispatch-acceptance";
-import { piChatWritesBridges } from "./pi-dispatch-chat-bridge";
+import { piChatWritesBridges, piIsChatBridge } from "./pi-dispatch-chat-bridge";
 import { logPiDispatchMismatch } from "./pi-dispatch-diagnostic";
 import {
 	type PiForeignEvidence,
@@ -277,6 +277,18 @@ describe("the row between a tool result and a user message", () => {
 			expect(difference(body, messages, entry)).toBeUndefined();
 		}
 	});
+});
+
+test("a row with anything beside that text is somebody's message", () => {
+	expect(piIsChatBridge({ ...BRIDGE })).toBe(true);
+	for (const more of [
+		{ tool_calls: [] },
+		{ reasoning_content: "" },
+		{ name: "helper" },
+	])
+		expect(piIsChatBridge({ ...BRIDGE, ...more })).toBe(false);
+	expect(piIsChatBridge({ content: TEXT })).toBe(false);
+	expect(piIsChatBridge(TEXT)).toBe(false);
 });
 
 describe("a request with that row anywhere else is refused", () => {

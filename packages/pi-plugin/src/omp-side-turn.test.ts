@@ -9,6 +9,7 @@ import {
 	router,
 	runCleanups,
 } from "./__tests__/kept-call-fixture";
+import { __test } from "./context-handler";
 import { getPiChannel1Baseline } from "./ctx-reduce-nudge-pi";
 import { isOmpSideContext } from "./omp-request-kind";
 import { __setPiHarnessKindForTesting } from "./pi-harness-kind";
@@ -282,9 +283,12 @@ describe("what a side turn stores", () => {
 		timestamp: START + 39 * MINUTE,
 	});
 
+	let runs = 0;
 	const run = async (asides: Message[][], temporalAwareness: boolean) => {
 		setSystemTime(new Date(START + 100 * MINUTE));
-		const session = "side-turn-store";
+		// The numbers served to a session outlive its fixture, so each run is
+		// another session.
+		const session = `side-turn-store-${++runs}`;
 		const f = fixture(
 			session,
 			history,
@@ -294,30 +298,41 @@ describe("what a side turn stores", () => {
 		);
 		const onBranch = (message: Message) =>
 			message.role !== "developer" && !sideRows.has(message.timestamp);
+		// What the session's next request finds: a side turn must not even change
+		// what that request would write anew.
+		const recorded = () => {
+			const tables = (
+				f.db
+					.prepare(
+						// The search index fills in the background and reads the session's own
+						// entries, not the request.
+						"SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'message_%' AND name NOT LIKE '%_fts%' AND name NOT LIKE 'sqlite_stat%' ORDER BY name",
+					)
+					.all() as { name: string }[]
+			).map(({ name }) => [
+				name,
+				JSON.stringify(
+					f.db.prepare(`SELECT * FROM "${name}"`).all(),
+				).replaceAll(session, "session"),
+			]);
+			return {
+				tables: Object.fromEntries(tables),
+				reminder: structuredClone(getPiChannel1Baseline(session)),
+				known: [...__test.getTaggedStableMessageIdsForTests(session)],
+			};
+		};
 		const send = (messages: Message[]) =>
 			f.pass(0, messages, router, undefined, { onBranch });
 		await send(history);
 		const sent = await send(history);
 		const requests: Message[][] = [];
 		for (const aside of asides) requests.push(await send(aside));
-		const between = getPiChannel1Baseline(session)?.oldestReclaimableToolTags;
+		const between = recorded();
 		const request = await send(next);
-		const tables = (
-			f.db
-				.prepare(
-					// The search index fills in the background and reads the session's own
-					// entries, not the request.
-					"SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'message_%' AND name NOT LIKE '%_fts%' AND name NOT LIKE 'sqlite_stat%' ORDER BY name",
-				)
-				.all() as { name: string }[]
-		).map(({ name }) => [
-			name,
-			JSON.stringify(f.db.prepare(`SELECT * FROM "${name}"`).all()),
-		]);
 		const state = {
 			request,
 			between,
-			tables: Object.fromEntries(tables),
+			after: recorded(),
 			offered: getPiChannel1Baseline(session)?.oldestReclaimableToolTags,
 			protected: [
 				...getProtectionWindowForSession(f.db, session).protectedTagNumbers,
@@ -345,6 +360,7 @@ describe("what a side turn stores", () => {
 			expect(state.numbers.map((row) => row.message_id)).toContain("main_5");
 			expect(state.protected).toHaveLength(3);
 			expect(state.offered?.length).toBeGreaterThan(0);
+			expect(state.between.known).toHaveLength(history.length);
 
 			for (const [index, request] of requests.entries()) {
 				// The conversation goes out exactly as the main turn sent it, for the
