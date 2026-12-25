@@ -169,6 +169,12 @@ pub(super) fn row(
     if readable(conn, project, id, reader)? != Some(true) {
         return Ok(None);
     }
+    stored_row(conn, id)
+}
+
+/// The row whatever project it belongs to and whoever may read it, for checks
+/// that show nothing of it.
+pub(super) fn stored_row(conn: &Connection, id: i64) -> rusqlite::Result<Option<Row>> {
     let Some(memory) = get_memory(conn, id)? else {
         return Ok(None);
     };

@@ -7,11 +7,11 @@ use crate::memory_profile::visibility::Reader;
 use crate::memory_tool;
 use chrono::NaiveDate;
 
-fn day(day: u32) -> NaiveDate {
+pub(in crate::dreamer::tasks::keeper) fn day(day: u32) -> NaiveDate {
     NaiveDate::from_ymd_opt(2026, 12, day).unwrap()
 }
 
-fn policy(date: u32) -> Policy<'static> {
+pub(in crate::dreamer::tasks::keeper) fn policy(date: u32) -> Policy<'static> {
     Policy {
         today: day(date),
         now: day(date)
@@ -23,7 +23,7 @@ fn policy(date: u32) -> Policy<'static> {
     }
 }
 
-fn call_as(
+pub(in crate::dreamer::tasks::keeper) fn call_as(
     f: &mut Fixture,
     input: &Value,
     reader: &Reader,
@@ -48,7 +48,13 @@ fn proposed(f: &Fixture, date: u32, id: i64, kind: &str, confidence: i64, fields
     number
 }
 
-fn item(f: &Fixture, date: u32, id: i64, number: i64, kind: &str) {
+pub(in crate::dreamer::tasks::keeper) fn item(
+    f: &Fixture,
+    date: u32,
+    id: i64,
+    number: i64,
+    kind: &str,
+) {
     f.conn
         .execute(
             "INSERT INTO keeper_list_items(project_id,pass_date,kind,payload_json) VALUES (?1,?2,'proposal',?3)",
@@ -68,7 +74,7 @@ fn item(f: &Fixture, date: u32, id: i64, number: i64, kind: &str) {
 }
 
 /// The `[memory, proposal]` pairs a page shows, in its order.
-fn shown(page: &str) -> Vec<(i64, i64)> {
+pub(in crate::dreamer::tasks::keeper) fn shown(page: &str) -> Vec<(i64, i64)> {
     page.lines()
         .filter_map(|line| line.strip_prefix("ids "))
         .map(|line| {
@@ -464,7 +470,7 @@ fn a_huge_proposal_is_cut_and_a_full_page_ends_early_without_a_gap() {
     assert!(!shown(&page).is_empty());
 }
 
-fn listed_in(db: &ContextDb, date: u32) -> Option<Vec<i64>> {
+pub(in crate::dreamer::tasks::keeper) fn listed_in(db: &ContextDb, date: u32) -> Option<Vec<i64>> {
     daily_list::seal(db, PROJECT, day(date), true).unwrap();
     let event = db
         .with_connection(|conn| daily_list::by_key(conn, &format!("{PROJECT}:{}", day(date))))
@@ -629,6 +635,122 @@ fn a_busy_page_that_ends_early_leaves_no_gap_behind_it() {
         assert_eq!(met, expected);
         drop(writer);
     });
+}
+
+/// The proposals met by following the printed next-page calls to the end.
+fn walk(f: &mut Fixture, policy: &Policy<'_>) -> Vec<(i64, i64)> {
+    let mut met = Vec::new();
+    let mut next = Some(read_call());
+    for _ in 0..200 {
+        let Some(call) = next else {
+            return met;
+        };
+        let page = call_as(f, &call, &reader(), Some(policy)).unwrap();
+        met.extend(shown(&page));
+        next = page
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("Next page, if you answered nothing since this one: ")
+            })
+            .map(|call| serde_json::from_str(call).unwrap());
+        assert_eq!(
+            next.is_some(),
+            page.contains("Pages differ in length") && page.contains("in fixed steps"),
+            "{page}"
+        );
+    }
+    panic!("the printed calls never end");
+}
+
+#[test]
+fn the_printed_calls_meet_every_answerable_proposal_once_past_outdated_and_held_back_ones() {
+    use sha2::{Digest, Sha256};
+    let folder = tempfile::tempdir().unwrap();
+    for name in ["same.txt", "changed.txt"] {
+        std::fs::write(folder.path().join(name), "original bytes").unwrap();
+    }
+    let watched = |name: &str| {
+        [WatchedFile {
+            line: "main".into(),
+            path: name.into(),
+            sha256: format!("{:x}", Sha256::digest(b"original bytes")),
+        }]
+    };
+    let lines = Lines {
+        live: Vec::new(),
+        shown: vec![Line {
+            name: "main".into(),
+            worktree: crate::dreamer::git_path::canonicalize_for_git(folder.path()).unwrap(),
+            commit: "abc".into(),
+        }],
+    };
+    std::fs::write(folder.path().join("changed.txt"), "changed bytes").unwrap();
+    let policy = Policy {
+        lines: Some(&lines),
+        ..policy(11)
+    };
+    for locked in [false, true] {
+        let mut f = Fixture::new();
+        let mut expected = Vec::new();
+        for id in 1..=300_i64 {
+            let text = ["a", "ü", "📄"][id as usize % 3].repeat((id as usize * 137) % 1_500);
+            f.memory(id, "swe:architecture", &format!("{id} {text}"));
+            let mut fields = json!({"until":"Later","note":text,"confidence":60 + (id * 7) % 40});
+            if id % 7 == 0 {
+                fields["until_date"] = json!("2026-12-10");
+            }
+            let changed = id % 11 == 0;
+            let files = watched(if changed { "changed.txt" } else { "same.txt" });
+            let number = f.proposal(id, "end", fields, &files);
+            item(&f, 8 + (id % 3) as u32, id, number, "end");
+            if id % 7 != 0 && !changed {
+                expected.push((id, number));
+            }
+        }
+        // Pairs that contradict each other: the newer one is listed, unless
+        // it is outdated.
+        for at in 0..6 {
+            let (one, two) = (400 + 2 * at, 401 + 2 * at);
+            let newer_is_outdated = at % 2 == 1;
+            for id in [one, two] {
+                f.memory(id, "swe:architecture", &format!("Paired {id}."));
+            }
+            let older = f.proposal(one, "merge", json!({"into":two,"confidence":70 + at}), &[]);
+            item(&f, 9, one, older, "merge");
+            let (kind, fields) = if newer_is_outdated {
+                ("end", json!({"until":"Later","until_date":"2026-12-10"}))
+            } else {
+                ("merge", json!({ "into": one }))
+            };
+            let newer = f.proposal(two, kind, fields, &[]);
+            item(&f, 10, two, newer, kind);
+            expected.push(if newer_is_outdated {
+                (one, older)
+            } else {
+                (two, newer)
+            });
+        }
+        let db = f.db();
+        f.conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let mut met = if locked {
+            let before = f.conn.total_changes();
+            let met = db.with_connection(|conn| {
+                let writer = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .unwrap();
+                let met = walk(&mut f, &policy);
+                drop(writer);
+                met
+            });
+            assert_eq!(f.conn.total_changes(), before);
+            met
+        } else {
+            walk(&mut f, &policy)
+        };
+        met.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(met, expected, "locked: {locked}");
+    }
 }
 
 /// The category is matched as every other category is, in any case, and the

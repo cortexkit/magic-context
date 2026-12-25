@@ -7,7 +7,7 @@ const PLAIN: i64 = 2;
 const WITH_TEXT: i64 = 3;
 
 /// Record that `run` proposed something for each of `ids`.
-fn proposed_by(f: &Fixture, run: &str, ids: &[i64]) {
+pub(in crate::dreamer::tasks::keeper) fn proposed_by(f: &Fixture, run: &str, ids: &[i64]) {
     f.conn
         .execute(
             "INSERT INTO keeper_passes(run_id,project_id,pass_date,project_folder)
@@ -256,11 +256,57 @@ fn accepting_a_proposal_of_one_run_closes_those_of_another() {
 }
 
 #[test]
+fn a_merge_without_a_new_text_leaves_other_runs_proposals_about_the_target_open() {
+    let mut f = memories();
+    f.memory(4, "swe:architecture", "The cache is a map.");
+    proposed_by(&f, "first", &[TARGET, PLAIN]);
+    proposed_by(&f, "second", &[WITH_TEXT]);
+    proposed_by(&f, "third", &[4]);
+    let rewrite = rewrite(&f, "New text.");
+    let plain = merge(&f, PLAIN, None);
+    let later = merge(&f, WITH_TEXT, None);
+    let with_text = merge(&f, 4, Some("The cache is a map in memory."));
+    accept(&mut f, WITH_TEXT, later).unwrap();
+    for number in [rewrite, plain, with_text] {
+        assert_eq!(f.status(number), "open");
+    }
+    // Nothing they were judged on changed, so none is due for another look.
+    assert_eq!(judged(&f), [(1, 2), (2, 1), (3, 1), (4, 1)]);
+    accept(&mut f, PLAIN, plain).unwrap();
+    // This one changes the text, so another run's proposal closes.
+    accept(&mut f, TARGET, rewrite).unwrap();
+    assert_eq!(f.status(with_text), "superseded");
+    assert_eq!(f.row(TARGET).content, "New text.");
+    assert_eq!(f.row(TARGET).merged_from.as_deref(), Some("[2,3]"));
+}
+
+#[test]
+fn an_end_set_on_the_target_closes_other_runs_merges_into_it() {
+    let mut f = memories();
+    proposed_by(&f, "first", &[TARGET]);
+    proposed_by(&f, "second", &[PLAIN]);
+    let end = f.proposal(TARGET, "end", json!({"until":"The rollout is over"}), &[]);
+    let other = merge(&f, PLAIN, None);
+    accept(&mut f, TARGET, end).unwrap();
+    assert_eq!(f.status(other), "superseded");
+}
+
+#[test]
 fn proposals_that_would_remove_the_target_close_when_something_was_merged_into_it() {
     for (kind, fields) in [("retire", json!({})), ("merge", json!({"into": 4}))] {
         let mut f = memories();
         f.memory(4, "swe:architecture", "All the caches.");
         proposed_by(&f, "night", &[TARGET, PLAIN]);
+        let removal = f.proposal(TARGET, kind, fields.clone(), &[]);
+        let into = merge(&f, PLAIN, None);
+        accept(&mut f, PLAIN, into).unwrap();
+        assert_eq!(f.status(removal), "superseded", "{kind}");
+
+        // The same when the two are from different runs.
+        let mut f = memories();
+        f.memory(4, "swe:architecture", "All the caches.");
+        proposed_by(&f, "first", &[TARGET]);
+        proposed_by(&f, "second", &[PLAIN]);
         let removal = f.proposal(TARGET, kind, fields.clone(), &[]);
         let into = merge(&f, PLAIN, None);
         accept(&mut f, PLAIN, into).unwrap();

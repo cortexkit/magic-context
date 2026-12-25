@@ -5,8 +5,8 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBe
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use super::{page, proposals, session::display};
-use crate::{context_db::ContextDb, docs_proposals};
+use super::{offers, page, proposals, session::display};
+use crate::{context_db::ContextDb, docs_proposals, summary::two_pass::envelope::end_of_date_ms};
 
 pub(crate) const EVENT_NAME: &str = "memory_keeper_list";
 pub(crate) const EVENT_VERSION: u32 = 1;
@@ -86,9 +86,9 @@ struct Body<'a> {
     proposals: Vec<Value>,
     changes: Vec<Value>,
     could_not_decide: Vec<Value>,
-    /// How many proposals of the project wait for an answer, and the call that
-    /// reads them all. The body holds only the first of them, and a notice
-    /// built from it fewer still.
+    /// How many proposals of the project wait for an answer, without those left
+    /// out (see [`left_out`]), and the call that reads them all. The body holds
+    /// only the first of them, and a notice built from it fewer still.
     #[serde(skip_serializing_if = "Option::is_none")]
     open: Option<Value>,
 }
@@ -236,6 +236,7 @@ fn collect(
     tx: &Transaction<'_>,
     body: &mut Body<'_>,
     listed: bool,
+    left_out: &[i64],
 ) -> Result<Vec<Included>, String> {
     let envelope = serde_json::to_string(body).map_err(display)?.len();
     let mut bytes = envelope;
@@ -253,7 +254,7 @@ fn collect(
                     (i.list_date=p.last_listed_date AND date(i.list_date,'+7 days')<=?2))))
           ORDER BY COALESCE(date(i.list_date,'+7 days'),i.pass_date), i.item_id",
     ).map_err(display)?;
-    let due = stmt
+    let mut due = stmt
         .query_map(params![body.project_id, body.list_date, listed], |row| {
             Ok(Due {
                 item: row.get(0)?,
@@ -264,6 +265,11 @@ fn collect(
         })
         .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
         .map_err(display)?;
+    // An item left out here is not marked as listed, so it stays due.
+    due.retain(|item| {
+        item.proposal
+            .is_none_or(|number| !left_out.contains(&number))
+    });
     let mut stored = tx
         .prepare_cached("SELECT kind, payload_json FROM keeper_list_items WHERE item_id=?1")
         .map_err(display)?;
@@ -298,12 +304,35 @@ fn collect(
     Ok(included)
 }
 
-fn open_proposals(tx: &Transaction<'_>, project: &str) -> rusqlite::Result<Option<Value>> {
+/// The open proposals this date's list leaves out: those that contradict a
+/// newer one, and an outdated newer one that would have held others back. The
+/// list is for the whole project, not for one session, so no session's rights
+/// are checked, and it doesn't look at the project's files.
+fn left_out(tx: &Transaction<'_>, project: &str, date: NaiveDate) -> rusqlite::Result<Vec<i64>> {
+    let started = date
+        .pred_opt()
+        .and_then(|before| end_of_date_ms(&before.to_string()));
+    let policy = proposals::Policy {
+        today: date,
+        now: started.unwrap_or(0),
+        lines: None,
+    };
+    let offers = offers::choose(tx, project, &policy, None)?;
+    let outdated = offers.outdated.iter().map(|(proposal, _)| proposal.number);
+    Ok(offers.held_back.iter().copied().chain(outdated).collect())
+}
+
+fn open_proposals(
+    tx: &Transaction<'_>,
+    project: &str,
+    left_out: usize,
+) -> rusqlite::Result<Option<Value>> {
     let count: i64 = tx.query_row(
         "SELECT COUNT(*) FROM keeper_proposals WHERE project_id=?1 AND status='open'",
         [project],
         |row| row.get(0),
     )?;
+    let count = count - left_out as i64;
     Ok((count > 0).then(|| json!({"count": count, "read": page::read_call()})))
 }
 
@@ -390,6 +419,7 @@ pub(crate) fn seal(
     date: NaiveDate,
     listed: bool,
 ) -> Result<(), String> {
+    let day = date;
     let date = date.to_string();
     db.with_connection(|conn| {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(display)?;
@@ -401,9 +431,14 @@ pub(crate) fn seal(
             return Ok(());
         }
         // A project the keeper no longer runs for can't read or answer them.
-        let open = if listed { open_proposals(&tx, project).map_err(display)? } else { None };
+        let (open, left_out) = if listed {
+            let left_out = left_out(&tx, project, day).map_err(display)?;
+            (open_proposals(&tx, project, left_out.len()).map_err(display)?, left_out)
+        } else {
+            (None, Vec::new())
+        };
         let mut body = Body { project_id: project, list_date: &date, open, ..Body::default() };
-        let included = collect(&tx, &mut body, listed)?;
+        let included = collect(&tx, &mut body, listed, &left_out)?;
         if included.is_empty() && !listed {
             return Ok(());
         }

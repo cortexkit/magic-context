@@ -1,14 +1,19 @@
-//! Proposals that one keeper run made about the same surviving memory.
+//! Open proposals about a surviving memory that stay valid when another one
+//! about it is accepted.
 //!
 //! A run judges its memories together, so it can propose to rewrite memory A
 //! and to merge B and C into A, and mean all of it. Accepting one of them
 //! changes A's revision, and a revision change closes every open proposal
 //! that names A, because its evidence was judged on another text. For the
 //! run's other proposals about A that change was expected: they are opened
-//! again at A's new revision. Nothing else moves the revision they are
-//! recorded at, so any other write to A still closes them.
+//! again at A's new revision.
+//!
+//! A merge that brings no new text leaves A saying what it said, so what any
+//! other run judged about A still holds too, and its proposals are opened again
+//! as well. Nothing else moves the revision they are recorded at, so any other
+//! write to A still closes them.
 
-use rusqlite::{params, Transaction};
+use rusqlite::{params, Connection, Transaction};
 use serde_json::Value;
 
 /// The accepted proposal that changed the text another one was written for,
@@ -20,24 +25,59 @@ struct Sibling {
     memory: i64,
     /// The memory's revision when the keeper last judged it.
     judged: Option<i64>,
+    same_run: bool,
 }
 
-/// The run's open proposals about one surviving memory, read before it changes.
+/// What a review of a memory judges: its text, category, level and end.
+#[derive(PartialEq)]
+struct Meaning {
+    text: String,
+    category: String,
+    level: String,
+    metadata: Option<String>,
+    expires: Option<i64>,
+}
+
+impl Meaning {
+    fn read(tx: &Transaction<'_>, memory: i64) -> rusqlite::Result<Self> {
+        tx.query_row(
+            "SELECT content, category, level, metadata_json, expires_at FROM memories WHERE id=?1",
+            [memory],
+            |row| {
+                Ok(Self {
+                    text: row.get(0)?,
+                    category: row.get(1)?,
+                    level: row.get(2)?,
+                    metadata: row.get(3)?,
+                    expires: row.get(4)?,
+                })
+            },
+        )
+    }
+}
+
+/// The open proposals about one surviving memory, read before it changes.
 pub(super) struct Siblings {
     survivor: i64,
     revision: i64,
-    text: String,
+    before: Meaning,
     list: Vec<Sibling>,
 }
 
 /// A proposal and its receipt are written together, and a memory with an open
 /// proposal gets no other one. So the memory's newest `proposed` receipt names
 /// the run of its open proposal.
-fn run_of(proposal: &str) -> String {
+fn run_of(memory: &str) -> String {
     format!(
-        "(SELECT r.run_id FROM keeper_receipts r WHERE r.memory_id={proposal}.memory_id
+        "(SELECT r.run_id FROM keeper_receipts r WHERE r.memory_id={memory}
             AND r.status='proposed' ORDER BY r.rowid DESC LIMIT 1)"
     )
+}
+
+/// The run that made the memory's open proposal.
+pub(super) fn proposed_by(conn: &Connection, memory: i64) -> rusqlite::Result<Option<String>> {
+    conn.prepare_cached(&format!("SELECT {}", run_of("?1")))?
+        .query_row([memory], |row| row.get(0))
 }
 
 impl Siblings {
@@ -51,29 +91,30 @@ impl Siblings {
     ) -> rusqlite::Result<Self> {
         let list = tx
             .prepare_cached(&format!(
-                "SELECT p.proposal_id, p.memory_id, k.last_revision
+                "SELECT p.proposal_id, p.memory_id, k.last_revision, COALESCE({}={}, 0)
                    FROM keeper_proposals this JOIN keeper_proposals p
                      ON p.proposal_id<>this.proposal_id
                    LEFT JOIN keeper_memory_state k ON k.memory_id=p.memory_id
-                  WHERE this.proposal_id=?1 AND p.status='open' AND {}={}
+                  WHERE this.proposal_id=?1 AND p.status='open'
                     AND ((p.survivor_id=?2 AND p.survivor_revision=?3)
                       OR (p.memory_id=?2 AND p.memory_revision=?3
                           AND p.verdict_kind IN ('rewrite','shorten','end')))",
-                run_of("p"),
-                run_of("this"),
+                run_of("p.memory_id"),
+                run_of("this.memory_id"),
             ))?
             .query_map(params![number, survivor.id, survivor.revision], |row| {
                 Ok(Sibling {
                     number: row.get(0)?,
                     memory: row.get(1)?,
                     judged: row.get(2)?,
+                    same_run: row.get(3)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
         Ok(Self {
             survivor: survivor.id,
             revision: survivor.revision,
-            text: survivor.content.clone(),
+            before: Meaning::read(tx, survivor.id)?,
             list,
         })
     }
@@ -81,12 +122,19 @@ impl Siblings {
     /// Open them again at the revision that accepting `number` gave the
     /// survivor.
     pub(super) fn reopen(self, tx: &Transaction<'_>, number: i64) -> rusqlite::Result<()> {
-        let (revision, text): (i64, String) = tx.query_row(
-            "SELECT revision, content FROM memories WHERE id=?1",
+        let revision: i64 = tx.query_row(
+            "SELECT revision FROM memories WHERE id=?1",
             [self.survivor],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| row.get(0),
         )?;
+        let after = Meaning::read(tx, self.survivor)?;
+        let unchanged = after == self.before;
         for sibling in self.list {
+            // Another run judged the memory as it was, without knowing of this
+            // change.
+            if !sibling.same_run && !unchanged {
+                continue;
+            }
             let own = sibling.memory == self.survivor;
             tx.execute(
                 &format!(
@@ -99,7 +147,7 @@ impl Siblings {
                 ),
                 params![sibling.number, revision],
             )?;
-            if text != self.text {
+            if after.text != self.before.text {
                 tx.execute(
                     "UPDATE keeper_proposals SET evidence_json=json_set(evidence_json,?2,?3)
                       WHERE proposal_id=?1",

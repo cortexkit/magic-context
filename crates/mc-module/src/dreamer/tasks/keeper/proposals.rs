@@ -55,12 +55,14 @@ pub(super) struct Proposal {
     watched: String,
 }
 
-/// The project's open proposals, without those that would merge into a memory
-/// the reader may not see. `?1` is the project and `?2` the reader.
+/// The open proposals of the project `?1`.
 const OPEN: &str = "SELECT proposal_id,memory_id,memory_revision,survivor_id,survivor_revision,
             verdict_kind,payload_json,evidence_json,watched_files_json
-       FROM keeper_proposals p WHERE project_id=?1 AND status='open'
-         AND (p.survivor_id IS NULL OR EXISTS (SELECT 1 FROM memories m WHERE m.id=p.survivor_id
+       FROM keeper_proposals p WHERE project_id=?1 AND status='open'";
+
+/// Leaves out those that would merge into a memory the reader `?2` may not see.
+const VISIBLE_SURVIVOR: &str =
+    " AND (p.survivor_id IS NULL OR EXISTS (SELECT 1 FROM memories m WHERE m.id=p.survivor_id
            AND m.level='project' AND m.owner_id=?1 AND mc_memory_visible(m.category,m.sensitive,?2)))";
 
 fn read_proposal(r: &rusqlite::Row<'_>) -> rusqlite::Result<Proposal> {
@@ -77,15 +79,22 @@ fn read_proposal(r: &rusqlite::Row<'_>) -> rusqlite::Result<Proposal> {
 }
 
 /// The project's open proposals, without checking whether each can still be
-/// answered.
+/// answered. Without a reader, whatever memory each one names.
 pub(super) fn all_open(
     conn: &Connection,
     project: &str,
-    reader: &Reader,
+    reader: Option<&Reader>,
 ) -> rusqlite::Result<Vec<Proposal>> {
-    conn.prepare_cached(OPEN)?
-        .query_map(params![project, reader.sql_arg()], read_proposal)?
-        .collect()
+    match reader {
+        Some(reader) => conn
+            .prepare_cached(&format!("{OPEN}{VISIBLE_SURVIVOR}"))?
+            .query_map(params![project, reader.sql_arg()], read_proposal)?
+            .collect(),
+        None => conn
+            .prepare_cached(OPEN)?
+            .query_map([project], read_proposal)?
+            .collect(),
+    }
 }
 
 fn open(
@@ -95,7 +104,7 @@ fn open(
     reader: &Reader,
 ) -> rusqlite::Result<Option<Proposal>> {
     conn.query_row(
-        &format!("{OPEN} AND p.memory_id=?3"),
+        &format!("{OPEN}{VISIBLE_SURVIVOR} AND p.memory_id=?3"),
         params![project, reader.sql_arg(), memory],
         read_proposal,
     )
@@ -224,16 +233,21 @@ fn eligible_row(
     project: &str,
     memory: i64,
     now: i64,
-    access: Access<'_>,
+    access: Option<Access<'_>>,
 ) -> rusqlite::Result<Option<Row>> {
-    let row = gate::row(conn, project, memory, access.reader)?;
+    let row = match access {
+        Some(access) => gate::row(conn, project, memory, access.reader)?,
+        None => gate::stored_row(conn, memory)?,
+    };
     Ok(row
         .filter(|row| row.active(project, now) && !row.protected && row.in_categories())
         .filter(|row| {
-            access
-                .categories
-                .facts()
-                .any(|category| category.id == row.memory.category_id)
+            access.is_none_or(|access| {
+                access
+                    .categories
+                    .facts()
+                    .any(|category| category.id == row.memory.category_id)
+            })
         }))
 }
 
@@ -244,7 +258,7 @@ fn eligible(
     now: i64,
     access: Access<'_>,
 ) -> Result<Row, String> {
-    eligible_row(conn, project, memory, now, access)
+    eligible_row(conn, project, memory, now, Some(access))
         .map_err(display)?
         .ok_or_else(|| Blocked::Memory(memory).error())
 }
@@ -284,12 +298,13 @@ impl Blocked {
 
 /// Check a proposal's stored rows. `accept` and the proposal pages both ask
 /// this, so a page never shows a proposal that `accept` would refuse for them.
+/// Without `access`, everything but the session's rights is checked.
 pub(super) fn answerable(
     conn: &Connection,
     project: &str,
     p: &Proposal,
     now: i64,
-    access: Access<'_>,
+    access: Option<Access<'_>>,
 ) -> rusqlite::Result<Result<Answerable, Blocked>> {
     let Some(source) = eligible_row(conn, project, p.memory, now, access)? else {
         return Ok(Err(Blocked::Memory(p.memory)));
@@ -462,7 +477,7 @@ pub(crate) fn accept(
         .map_err(display)?
         .filter(|p| p.number == number)
         .ok_or_else(|| not_open(memory, number))?;
-    let checked = answerable(&tx, project, &p, policy.now, access)
+    let checked = answerable(&tx, project, &p, policy.now, Some(access))
         .map_err(display)?
         .map_err(|blocked| blocked.error())?;
     if let Some(outdated) = checked.outdated(policy) {
@@ -611,4 +626,4 @@ pub(crate) mod tests;
 
 #[cfg(test)]
 #[path = "siblings_tests.rs"]
-mod siblings_tests;
+pub(super) mod siblings_tests;

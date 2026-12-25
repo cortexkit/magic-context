@@ -8,8 +8,8 @@ use rusqlite::{Connection, ErrorCode, OptionalExtension, Transaction, Transactio
 use serde_json::{json, Value};
 
 use super::gate::Kind;
-use super::proposals::{self, Access, Answerable, Outdated, Policy, Proposal};
-use super::{daily_list, session::display};
+use super::proposals::{self, Access, Answerable, Policy, Proposal};
+use super::{daily_list, offers, session::display};
 
 /// What `ctx_memory` `list` is given as its category to list proposals. A
 /// pack may name a category `PROPOSALS`, and `list` ignores case, so a plain
@@ -40,6 +40,12 @@ struct Open {
     reviewed: Option<String>,
 }
 
+/// The numbers a page opens with.
+struct Counts {
+    offered: usize,
+    held_back: usize,
+}
+
 /// The page of open proposals that starts at `offset`. The proposals on it
 /// count as listed today. When another process is writing, the page is read
 /// all the same and only that bookkeeping is left out.
@@ -66,13 +72,12 @@ fn busy(error: &rusqlite::Error) -> bool {
     )
 }
 
-/// The proposals an answer could act on: newest review first, inside one
-/// review date the most confident first.
-fn open(
+/// The offered proposals in the order of the pages: newest review first,
+/// inside one review date the most confident first.
+fn in_page_order(
     tx: &Transaction<'_>,
     project: &str,
-    policy: &Policy<'_>,
-    access: Access<'_>,
+    offered: Vec<offers::Candidate>,
 ) -> rusqlite::Result<Vec<Open>> {
     // The proposal's row has no date; its list item has the pass it is from.
     let mut reviewed = tx.prepare_cached(
@@ -82,10 +87,7 @@ fn open(
           ORDER BY i.item_id LIMIT 1",
     )?;
     let mut open = Vec::new();
-    for proposal in proposals::all_open(tx, project, access.reader)? {
-        let Ok(checked) = proposals::answerable(tx, project, &proposal, policy.now, access)? else {
-            continue;
-        };
+    for offers::Candidate { proposal, checked } in offered {
         let reviewed = reviewed
             .query_row(
                 rusqlite::params![proposal.memory, project, proposal.number],
@@ -115,8 +117,17 @@ fn page(
     access: Access<'_>,
     writes: bool,
 ) -> Result<String, String> {
-    let open = open(&tx, project, policy, access).map_err(display)?;
-    let mut total = open.len();
+    let offers = offers::choose(&tx, project, policy, Some(access)).map_err(display)?;
+    if writes {
+        for (proposal, why) in &offers.outdated {
+            proposals::supersede(&tx, proposal, *why)?;
+        }
+    }
+    let open = in_page_order(&tx, project, offers.offered).map_err(display)?;
+    let mut counts = Counts {
+        offered: open.len(),
+        held_back: offers.held_back.len(),
+    };
     let mut shown: Vec<&Open> = Vec::new();
     // Positions this page passed over because their proposal is outdated but
     // could not be closed. The next page must count them, or it would show
@@ -129,8 +140,8 @@ fn page(
         if shown.len() == PAGE_PROPOSALS || bytes > PAGE_BYTES {
             break;
         }
-        if let Some(outdated) = outdated(&next.checked, policy) {
-            total -= 1;
+        if let Some(outdated) = offers::outdated(&next.checked, policy) {
+            counts.offered -= 1;
             if writes {
                 proposals::supersede(&tx, &next.proposal, outdated)?;
             } else {
@@ -143,7 +154,7 @@ fn page(
     }
     let text = loop {
         let left_over = passed.iter().filter(|at| **at <= shown.len()).count();
-        let text = render(&shown, offset, left_over, total);
+        let text = render(&shown, offset, left_over, &counts);
         if shown.len() <= 1 || (text.len() <= PAGE_BYTES && crate::tool_output::fits(&text)) {
             break text;
         }
@@ -162,17 +173,8 @@ fn page(
     Ok(text)
 }
 
-/// Whether the proposal can no longer be accepted. `accept` closes a proposal
-/// when the project's branches can't be read, because it can't prove the
-/// evidence still holds. A page only shows it: otherwise one failed look at
-/// the repository would close a whole page of proposals nobody answered.
-fn outdated(checked: &Answerable, policy: &Policy<'_>) -> Option<Outdated> {
-    checked
-        .outdated(policy)
-        .filter(|why| *why != Outdated::WatchedFile || policy.lines.is_some())
-}
-
-fn render(shown: &[&Open], offset: usize, passed: usize, total: usize) -> String {
+fn render(shown: &[&Open], offset: usize, passed: usize, counts: &Counts) -> String {
+    let total = counts.offered;
     if total == 0 {
         return "This project has no open keeper proposals.".into();
     }
@@ -188,11 +190,17 @@ fn render(shown: &[&Open], offset: usize, passed: usize, total: usize) -> String
         );
     }
     let end = offset + shown.len();
-    let mut lines = vec![
-        format!(
-            "{waiting} in this project. Showing {}–{end}, newest review first.",
-            offset + 1
-        ),
+    let mut lines = vec![format!(
+        "{waiting} in this project. Showing {}–{end}, newest review first.",
+        offset + 1
+    )];
+    if counts.held_back > 0 {
+        lines.push(format!(
+            "{} more held back: each contradicts a newer one. It is listed again once the newer one is answered, if it still applies.",
+            counts.held_back
+        ));
+    }
+    lines.extend([
         format!(
             "Accept one: {}. For rewrite and shorten, and for a merge with a new text, content may hold your own text instead.",
             answer("accept")
@@ -200,8 +208,12 @@ fn render(shown: &[&Open], offset: usize, passed: usize, total: usize) -> String
         format!("Decline one: {}", answer("keep")),
         "[+N characters] marks a text that was cut; ctx_memory get with the memory's id shows all of it."
             .to_owned(),
-    ];
+    ]);
     if end < total {
+        lines.push(
+            "Pages differ in length: each holds as many proposals as fit. The call printed here is the only way to the next one; an offset counted in fixed steps repeats or skips proposals."
+                .to_owned(),
+        );
         lines.push(format!(
             "Next page, if you answered nothing since this one: {}",
             next_call(end + passed)
@@ -323,4 +335,4 @@ fn cut(text: &str) -> String {
 
 #[cfg(test)]
 #[path = "page_tests.rs"]
-mod tests;
+pub(super) mod tests;
