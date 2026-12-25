@@ -30,4 +30,12 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@1.100.1
       - name: Test release features natively
+        env:
+          # GitHub's Mac has 7 GB of memory. Optimizing this crate's tests, and
+          # writing line tables for them, takes more, and the compiler then
+          # spends two hours swapping. Without both, the whole job takes 63
+          # minutes instead of 165, although the tests themselves run slower.
+          # Panics still name their file and line.
+          CARGO_PROFILE_CI_TEST_DEBUG: "0"
+          CARGO_PROFILE_CI_TEST_OPT_LEVEL: "0"
         run: bash scripts/ci/rust-mc-module-native-test.sh aarch64-apple-darwin
