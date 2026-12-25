@@ -6,8 +6,8 @@ import {
 	glyphModel,
 	toolsWith,
 } from "./__tests__/glyph-host";
+import { guardedRequests } from "./__tests__/guarded-requests";
 import {
-	asOmp,
 	kiroHosts,
 	kiroModel,
 	kiroSession,
@@ -18,8 +18,6 @@ import {
 	type CustomHostModel,
 	restoreOmpCustomHostEnvironment,
 } from "./__tests__/omp-custom-host";
-import { registerPiGuardedContext } from "./pi-context-refusal";
-import { fakeContext } from "./test-utils.test";
 
 // The request check as Oh My Pi calls it, with requests in which the host
 // rewrote icons: the marker of a managed request, the comparison of the
@@ -30,8 +28,6 @@ afterAll(() => {
 	restoreOmpCustomHostEnvironment();
 });
 
-// biome-ignore lint/suspicious/noExplicitAny: foreign wire shape
-type Body = any;
 type Message = Record<string, unknown>;
 
 const ICON = String.fromCodePoint(0xf0297);
@@ -116,64 +112,13 @@ for (const host of kiroHosts)
 const require = createRequire(import.meta.url);
 const latest = glyphHosts[glyphHosts.length - 1];
 
-/** The check in one session of `latest`, called with finished requests. */
-function guard(model: Record<string, unknown>, entries: Message[] = []) {
-	type Handler = (event: unknown, ctx: unknown) => unknown;
-	const handlers = new Map<string, Handler>();
-	const refusals: string[] = [];
-	let prepared: Message[] = [];
-	const base = fakeContext(crypto.randomUUID());
-	const ctx = {
-		...base,
-		model,
-		abort: () => {},
-		sessionManager: {
-			...base.sessionManager,
-			getEntries: () =>
-				entries.map((message, index) => ({
-					type: "message",
-					id: `entry-${index}`,
-					message,
-				})),
-		},
-	};
-	asOmp(latest.version, () =>
-		registerPiGuardedContext(
-			{
-				on: (name: string, handler: Handler) => handlers.set(name, handler),
-				appendEntry: (_type: string, data: { message: string }) =>
-					refusals.push(data.message),
-			} as never,
-			async () => ({ messages: prepared }) as never,
-		),
-	);
-	return {
-		refusals,
-		async pass(messages: Message[]) {
-			prepared = messages;
-			await handlers.get("context")?.({ messages: entries.slice() }, ctx);
-		},
-		/** The reason the request was refused for, or undefined when it may be sent. */
-		send(payload: Body): string | undefined {
-			const before = refusals.length;
-			const replaced = handlers.get("before_provider_request")?.(
-				{ payload },
-				ctx,
-			);
-			return replaced === undefined
-				? undefined
-				: (refusals[before] ?? "refused");
-		},
-	};
-}
-
 describe("the marker of a managed request", () => {
 	// Goes red when the first text is searched for in the request with its icon.
 	test("is found behind an icon in the first text, which has no tag of ours", async () => {
 		for (const api of ["anthropic-messages", "openai-responses"] as const) {
 			const model = glyphModel(api);
 			const messages = stamp([user(`${ICON} hello`)]);
-			const session = guard(model);
+			const session = guardedRequests(latest.version, model);
 			await session.pass(messages);
 			expect(
 				session.send(await latest.request(messages, model)),
@@ -200,7 +145,7 @@ describe("rows another extension adds behind the plugin", () => {
 	) => {
 		const model = glyphModel(api);
 		const messages = history(model);
-		const session = guard(model, entries ?? messages);
+		const session = guardedRequests(latest.version, model, entries ?? messages);
 		await session.pass(messages);
 		return session.send(await latest.request(insert(messages), model, request));
 	};
@@ -247,7 +192,7 @@ describe("rows another extension adds behind the plugin", () => {
 					answer(model, "second answer"),
 					user("§2§ last"),
 				]);
-				const session = guard(model, messages);
+				const session = guardedRequests(latest.version, model, messages);
 				await session.pass(messages);
 				const sent = at(4, user("Hint of another extension"))(messages);
 				expect([
@@ -291,7 +236,7 @@ describe("Cursor", async () => {
 		compat: {},
 	};
 	const send = async (messages: Message[], system: string, own = messages) => {
-		const session = guard(model);
+		const session = guardedRequests(latest.version, model);
 		await session.pass(own);
 		let refusal: string | undefined = "no request";
 		const { context } = applyGlyphCodec({ messages, systemPrompt: [system] });

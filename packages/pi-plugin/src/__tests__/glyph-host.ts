@@ -25,6 +25,7 @@ await pinOmpLoggerFiles(String(process.env.HOME), [
 	"omp-pi-ai-171",
 	"omp-pi-ai-1812",
 	"omp-pi-ai-18222",
+	"omp-pi-ai-1986",
 	"omp-pi-ai-19814",
 	"omp-coding-agent-18220",
 ]);
@@ -35,7 +36,12 @@ type Body = any;
 
 export interface GlyphRequest {
 	system?: string[];
-	tools?: { name: string; description: string; parameters: unknown }[];
+	tools?: {
+		name: string;
+		description: string;
+		parameters: unknown;
+		editPayload?: boolean;
+	}[];
 }
 
 const read = (description: string) => ({
@@ -70,6 +76,13 @@ const load = async (version: string, agent: string, ai: string) => {
 		throw new Error(`${ai} is not ${version}`);
 	const host = await loadCustomHost(version, agentRoot, aiRoot);
 	const { streamSimple } = await import(`${aiRoot}src/stream.ts`);
+	/** What the host puts into the texts of a request to break tags, from 19.8.2. */
+	const markup: Body = await import(
+		`${aiRoot}src/utils/tool-markup-defuse.ts`
+	).catch(() => undefined);
+	const { getDialectDefinition } = await import(
+		`${aiRoot}src/dialect/factory.ts`
+	);
 	const { filterProviderReplayMessages } = await import(
 		Bun.resolveSync("@oh-my-pi/pi-agent-core", agentRoot)
 	);
@@ -118,6 +131,8 @@ const load = async (version: string, agent: string, ai: string) => {
 	};
 	return {
 		version,
+		markup,
+		dialect: getDialectDefinition as (name: string) => Body,
 		delta: host.delta,
 		request,
 		/** The APIs `request` can build a request for in this version. */
@@ -132,6 +147,7 @@ export const glyphHosts = [
 	await load("18.12.3", "omp-coding-agent-1812", "omp-pi-ai-1812"),
 	await load("18.18.6", "omp-coding-agent-18186", "omp-pi-ai-18186"),
 	await load("18.22.2", "omp-coding-agent-18220", "omp-pi-ai-18222"),
+	await load("19.8.6", "omp-coding-agent-1988", "omp-pi-ai-1986"),
 	await load("19.8.8", "omp-coding-agent-1988", "omp-pi-ai-1988"),
 	await load("19.8.14", "omp-coding-agent-1988", "omp-pi-ai-19814"),
 ];

@@ -36,6 +36,7 @@ import {
 	piResponsesToolMedia,
 	piResponsesVideo,
 } from "./pi-dispatch-tool-media";
+import { piWithoutMarkupSpaces } from "./pi-dispatch-zero-width";
 import { piOmpWrittenText } from "./pi-foreign-native-text";
 import { ompVersionBefore } from "./pi-harness-kind";
 import { piUserRowFromRichText } from "./rich-text-parts-pi";
@@ -284,22 +285,24 @@ function withReminder(
 }
 
 /**
- * The rows with the icons in their texts rewritten as the host does before its
- * provider encodes them, and with `notice` behind the first text that changes
- * (pi-dispatch-glyph.ts). A text built from rich text is no plain string here,
+ * The rows with their texts as the check reads them: when `glyphs` is set, with
+ * the icons rewritten as the host does before its provider encodes them and
+ * `notice` behind the first text that changes (pi-dispatch-glyph.ts), and
+ * without the spaces the host adds (pi-dispatch-zero-width.ts). A text built from rich text is no plain string here,
  * so the rows are changed here instead of the messages they came from.
  */
-function glyphEncodedRows(
+function comparedRows(
 	rows: Record<string, unknown>[],
+	glyphs: boolean,
 	notice: string | undefined,
 ): Record<string, unknown>[] {
 	let pending = notice;
 	const encode = (value: TailText): TailText => {
 		let changed = false;
 		const encoded = mapText(value, (text) => {
-			const result = piEncodeGlyphText(text);
-			changed ||= piHoldsGlyphToken(result);
-			return result;
+			const result = glyphs ? piEncodeGlyphText(text) : text;
+			changed ||= glyphs && piHoldsGlyphToken(result);
+			return piWithoutMarkupSpaces(result);
 		});
 		if (!changed || pending === undefined) return encoded;
 		const behind = piAppendGlyphNotice("", pending);
@@ -518,9 +521,11 @@ export function piEncodeChainTail(
 	}
 	const items: unknown[] = [...replayed.items];
 	const plain = reminder === undefined ? rows : withReminder(rows, reminder);
-	const reminded = piOmpEncodesGlyphs(model, ompHostVersion)
-		? glyphEncodedRows(plain, glyphNotice)
-		: plain;
+	const reminded = comparedRows(
+		plain,
+		piOmpEncodesGlyphs(model, ompHostVersion),
+		glyphNotice,
+	);
 	// Only the custom API names of other extensions leave open whether the host
 	// folds, and a request of theirs never continues a stored response.
 	const history =

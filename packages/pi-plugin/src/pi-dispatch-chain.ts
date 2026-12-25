@@ -7,6 +7,7 @@ import {
 import { piEncodeChainTail, piTailHoldsImage } from "./pi-dispatch-chain-tail";
 import type { PiChatHistoryModel } from "./pi-dispatch-chat-history";
 import { piChainDateReminders } from "./pi-dispatch-date-reminder";
+import { piWithoutMarkupSpaces } from "./pi-dispatch-zero-width";
 import {
 	piGlyphEncodedMessages,
 	piGlyphNoticeInMessages,
@@ -208,7 +209,9 @@ export function piPreparedHistory(
 		const glyphs = piOmpEncodesGlyphs(model, ompHostVersion);
 		// Only the arguments of its calls are read from the continued message.
 		const continued = object(
-			glyphs ? piGlyphEncodedMessages([renamed[index]])[0] : renamed[index],
+			piWithoutMarkupSpaces(
+				glyphs ? piGlyphEncodedMessages([renamed[index]])[0] : renamed[index],
+			),
 		);
 		const encode = (reminder?: string, glyphNotice?: string) =>
 			piEncodeChainTail(

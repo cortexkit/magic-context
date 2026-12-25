@@ -82,6 +82,7 @@ import {
 	type PiPreparedStructure,
 	preparePiDispatch,
 } from "./pi-dispatch-structure";
+import { piWithoutMarkupSpaces } from "./pi-dispatch-zero-width";
 import {
 	ompVersionBefore,
 	resolveOmpHostVersion,
@@ -805,7 +806,11 @@ export function registerPiGuardedContext(
 			const payload = (event as { payload?: unknown }).payload;
 			// Captions belong to a tool step, not to the session's managed request.
 			// Let them through before reading or changing the operation they overlap.
-			if (isOmpStepSummaryRequest(payload)) return;
+			// Every check reads the request without the zero-width spaces the host
+			// broke tags with. The copy is made once, and only when there are any;
+			// `payload` itself is what is sent.
+			const seen = piWithoutMarkupSpaces(payload);
+			if (isOmpStepSummaryRequest(seen)) return;
 			const key = operationKey(ctx);
 			// OMP's auto-learn capture agent resends the session's raw history,
 			// never prepared by a context pass, through this session's hook after
@@ -815,7 +820,7 @@ export function registerPiGuardedContext(
 			// Sessions whose dispatch check is off send it unmanaged, as they send
 			// every request: compaction is off, or OMP has run a side turn (such as
 			// its fork title) in this session, which switches the check off below.
-			if (isOmpUnmanagedCaptureRequest(payload)) {
+			if (isOmpUnmanagedCaptureRequest(seen)) {
 				if (options.compactionOff?.(ctx) || sideSessions.get(key)?.sides)
 					return;
 				if (!captureNotices.has(key)) {
@@ -887,7 +892,7 @@ export function registerPiGuardedContext(
 			// OMP also invokes this send hook for advisor agents. They review separate,
 			// formatted session updates rather than the main conversation, so they
 			// neither need nor establish a completed main-context pass.
-			if (isOmpAdvisorRequest(payload)) return;
+			if (isOmpAdvisorRequest(seen)) return;
 			let operation = operations.get(key);
 			if (!operation) {
 				operation = newOperation();
@@ -895,11 +900,13 @@ export function registerPiGuardedContext(
 			}
 			const active = operation;
 			const budget = active.pass ?? new PiContextBudget();
-			return admitDispatch(payload, ctx, key, active, budget);
+			return admitDispatch(payload, seen, ctx, key, active, budget);
 		});
 
+		/** `seen` is `payload` as the checks read it (piWithoutMarkupSpaces). */
 		function admitDispatch(
 			payload: unknown,
+			seen: unknown,
 			ctx: ExtensionContext,
 			key: string | object,
 			active: Operation,
@@ -958,18 +965,32 @@ export function registerPiGuardedContext(
 				// the previous admitted request's input, that request's response, then
 				// this frame's items. The checks below then run on that expansion
 				// exactly as they run on a full request; only the retry byte identity
-				// stays on the frame actually sent. OMP's trailing Juice item is no
-				// part of the conversation and is left out of every check but that one.
-				const managed = piWithoutOmpJuice(payload, ctx.model);
+				// stays on the frame actually sent, and so does what is recorded for
+				// the next continuation. OMP's trailing Juice item is no part of the
+				// conversation and is left out of every check but that identity.
+				const sent = piWithoutOmpJuice(payload, ctx.model) as {
+					messages?: unknown;
+					input?: unknown;
+				};
+				const managed =
+					seen === payload ? sent : piWithoutOmpJuice(seen, ctx.model);
 				const chained = piChainedRequest(managed);
 				let checked: unknown = managed;
 				let chainInput: readonly unknown[] | undefined;
 				if (chained) {
 					if (active.preparedHistory?.sendImageTailFull)
 						return piRestoreCodexFullInput(
-							managed as Record<string, unknown>,
+							sent as Record<string, unknown>,
 							(full, error) =>
-								admitDispatch(full, ctx, key, active, budget, { error }),
+								admitDispatch(
+									full,
+									piWithoutMarkupSpaces(full),
+									ctx,
+									key,
+									active,
+									budget,
+									{ error },
+								),
 						);
 					const expanded = piExpandChainedRequest(
 						managed as Record<string, unknown>,
@@ -983,7 +1004,7 @@ export function registerPiGuardedContext(
 							cwd: ["openai-codex-responses", "openai-responses"].includes(
 								String(ctx.model?.api),
 							)
-								? ctx.cwd
+								? piWithoutMarkupSpaces(ctx.cwd)
 								: undefined,
 						},
 					);
@@ -995,8 +1016,12 @@ export function registerPiGuardedContext(
 							`provider request does not match this pass's managed dispatch (chained continuation: ${expanded.refusal})`,
 						);
 					}
-					checked = expanded.payload;
-					chainInput = expanded.input;
+					checked = piWithoutMarkupSpaces(expanded.payload);
+					const { input } = expanded;
+					chainInput = [
+						...input.slice(0, input.length - chained.delta.length),
+						...(sent.input as unknown[]),
+					];
 				}
 				if (ctx.model?.api === "kiro-api") {
 					const kiro = readPiKiroRequest(checked);
@@ -1144,8 +1169,8 @@ export function registerPiGuardedContext(
 					chain.anchor.supersededBy ??= active.pass;
 				const sentInput =
 					chainInput ??
-					(Array.isArray(body?.input) && body.messages === undefined
-						? [...body.input]
+					(Array.isArray(sent?.input) && sent.messages === undefined
+						? [...sent.input]
 						: undefined);
 				if (sentInput && active.preparedHistory)
 					chains.set(key, {
@@ -1318,9 +1343,14 @@ export function registerPiGuardedContext(
 					fenceEnabled && piOmpEncodesGlyphs(ctx.model, ompVersion);
 				const managed = result.messages.slice(0, 8);
 				const head = glyphs ? piGlyphEncodedMessages(managed) : managed;
-				active.managedSignature = piManagedSignature(head);
+				active.managedSignature = piManagedSignature(
+					piWithoutMarkupSpaces(head),
+				);
 				if (ctx.model?.api === "cursor-agent") {
 					const cwd = glyphs ? piEncodeGlyphText(ctx.cwd) : ctx.cwd;
+					// The host breaks no tags for Cursor, so the texts are hashed as
+					// they are.
+					const signature = piManagedSignature(head);
 					// The hash of a text does not tell whether the host's notice about
 					// rewritten icons stands behind it, so either form is expected.
 					active.cursorRoots = [
@@ -1331,12 +1361,7 @@ export function registerPiGuardedContext(
 								: head,
 						]),
 					].flatMap((messages) =>
-						piCursorManagedRoots(
-							messages,
-							active.managedSignature,
-							cwd,
-							ompVersion,
-						),
+						piCursorManagedRoots(messages, signature, cwd, ompVersion),
 					);
 				}
 				active.preparedStructure = prepared.structure;

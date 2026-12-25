@@ -98,6 +98,7 @@ import {
 import { piToolCallWireId } from "./pi-dispatch-tool-ids";
 import { piResponsesToolMedia } from "./pi-dispatch-tool-media";
 import { piToolCallPairing } from "./pi-dispatch-tool-pairing";
+import { piWithoutMarkupSpaces } from "./pi-dispatch-zero-width";
 import { ompVersionBefore } from "./pi-harness-kind";
 
 interface MessageStructure {
@@ -982,12 +983,16 @@ export function preparePiDispatch<T>(
 	);
 	setReminderCwd(
 		structure,
-		omp && cwd && piOmpEncodesGlyphs(model, ompHostVersion)
-			? piEncodeGlyphText(cwd)
-			: cwd,
+		piWithoutMarkupSpaces(
+			omp && cwd && piOmpEncodesGlyphs(model, ompHostVersion)
+				? piEncodeGlyphText(cwd)
+				: cwd,
+		),
 	);
 	// Read-only and independent of the turn structure, which may be unmodeled.
-	const nativeDrops = omp ? piNativeDropExpectations(output, model) : [];
+	const nativeDrops = omp
+		? piWithoutMarkupSpaces(piNativeDropExpectations(output, model))
+		: [];
 	return {
 		messages: output,
 		structure,
@@ -1087,7 +1092,7 @@ function buildEncodedStructure(
 	ompHostVersion: string | undefined,
 	glyphNotice: string | undefined,
 ): PiPreparedStructure | undefined {
-	let projectedMessages = projectMissingToolResults(
+	const history =
 		model?.api && host === "omp"
 			? piWithGlyphNotice(
 					piAgentHistory(
@@ -1102,7 +1107,10 @@ function buildEncodedStructure(
 					glyphNotice,
 					ompHostVersion,
 				)
-			: messages,
+			: messages;
+	let projectedMessages = projectMissingToolResults(
+		// The host breaks tags after it rewrote the icons, so this follows them.
+		host === "omp" ? piWithoutMarkupSpaces(history) : history,
 		model,
 		host,
 	);

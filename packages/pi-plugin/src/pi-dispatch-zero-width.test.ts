@@ -1,0 +1,635 @@
+import { afterAll, describe, expect, test } from "bun:test";
+import {
+	type GlyphHost,
+	type GlyphRequest,
+	glyphHosts,
+	glyphModel,
+	PLAIN_REQUEST,
+} from "./__tests__/glyph-host";
+import { guardedRequests } from "./__tests__/guarded-requests";
+import { restoreKiroHostEnvironment } from "./__tests__/kiro-host";
+import {
+	type CustomHostApi,
+	customHostModel,
+	restoreOmpCustomHostEnvironment,
+} from "./__tests__/omp-custom-host";
+import { piWithoutMarkupSpaces } from "./pi-dispatch-zero-width";
+
+// Oh My Pi breaks tags in a request with zero-width spaces. Its own code makes
+// every request here, and the plugin's check reads them through its hook.
+
+afterAll(() => {
+	restoreKiroHostEnvironment();
+	restoreOmpCustomHostEnvironment();
+});
+
+// biome-ignore lint/suspicious/noExplicitAny: foreign wire shape
+type Body = any;
+type Message = Record<string, unknown>;
+type Model = Record<string, unknown>;
+
+const SPACE = "\u200b";
+const ICON = String.fromCodePoint(0xf0297);
+const TAGS = ["<think>", "</think>", "<thinking>", "<scratchpad>"];
+const hosts = glyphHosts.filter(({ markup }) => markup);
+const latest = hosts[hosts.length - 1];
+
+const text = (value: string) => ({ type: "text", text: value });
+const user = (value: string): Message => ({
+	role: "user",
+	content: [text(value)],
+});
+const answer = (model: Model, content: unknown[], extra: Message = {}) => ({
+	role: "assistant",
+	api: model.api,
+	provider: model.provider,
+	model: model.id,
+	stopReason: content.some((part) => (part as Message).type === "toolCall")
+		? "toolUse"
+		: "stop",
+	usage: {},
+	content,
+	...extra,
+});
+const result = (id: string, value: string): Message => ({
+	role: "toolResult",
+	toolCallId: id,
+	toolName: "read",
+	content: [text(value)],
+	isError: false,
+});
+const notice = (value: string): Message => ({
+	role: "custom",
+	customType: "notice",
+	content: value,
+	display: true,
+	attribution: "agent",
+});
+const stamp = (messages: Message[]) =>
+	messages.map((message, index) => ({ ...message, timestamp: index + 1 }));
+
+/** Models behind an endpoint that is not the official one of their API. */
+const gateway = (api: CustomHostApi): Model =>
+	api === "openai-responses" ? customHostModel(api) : glyphModel(api);
+const official = (api: CustomHostApi): Model => {
+	const model = customHostModel(api);
+	return {
+		...model,
+		...(api === "anthropic-messages"
+			? { baseUrl: "https://api.anthropic.com" }
+			: {}),
+		compat: { ...model.compat, officialEndpoint: true },
+	};
+};
+const APIS = ["kiro-api", "anthropic-messages", "openai-responses"] as const;
+
+/** Every kind of text the check compares on one of the three APIs. */
+const conversation = (model: Model, value: string) =>
+	stamp([
+		user("<session-history>\nplain\n</session-history>"),
+		user(`§1§ ${value}`),
+		notice(`background ${value}`),
+		answer(model, [
+			text(`answer ${value}`),
+			{
+				type: "toolCall",
+				id: "call_1",
+				name: "read",
+				arguments: { [`key ${value}`]: value },
+			},
+		]),
+		result("call_1", `body ${value}`),
+		result("gone", `orphan ${value}`),
+		user(`§2§ ${value}`),
+	]);
+const send = async (
+	host: GlyphHost,
+	model: Model,
+	messages: Message[],
+	{
+		request,
+		change = (body: Body) => body,
+		sent = messages,
+		entries = messages,
+	}: {
+		request?: GlyphRequest;
+		change?: (body: Body) => Body;
+		sent?: Message[];
+		entries?: Message[];
+	} = {},
+) => {
+	const session = guardedRequests(host.version, model, entries);
+	await session.pass(messages);
+	const body = change(await host.request(sent, model as never, request));
+	return { body, session, refusal: session.send(body) };
+};
+/** `body` with `change` on its JSON, which must change it. */
+const edit = (from: string | RegExp, to: string) => (body: Body) => {
+	const before = JSON.stringify(body);
+	const after = before.replace(from, () => to);
+	expect(after).not.toBe(before);
+	return JSON.parse(after);
+};
+
+for (const host of hosts)
+	describe(`broken tags on Oh My Pi ${host.version}`, () => {
+		// Goes red when the spaces are left in on either side, or in one of the
+		// texts only: a user text, a reply, a developer row, a stale result.
+		for (const api of APIS)
+			test(`${api} behind a gateway: every text with a tag is sent`, async () => {
+				const model = gateway(api);
+				for (const tag of TAGS) {
+					const messages = conversation(model, `the tag ${tag} is`);
+					const { body, refusal } = await send(host, model, messages);
+					expect(JSON.stringify(body)).toContain(
+						`${tag[0]}${SPACE}${tag.slice(1)}`,
+					);
+					expect([tag, refusal]).toEqual([tag, undefined]);
+				}
+			});
+
+		// Goes red when a prepared text keeps a space the request lost, or the
+		// other way round.
+		test("a text that holds such a space already is sent", async () => {
+			for (const api of APIS)
+				for (const model of [gateway(api), official(api)])
+					for (const value of [
+						`a${SPACE}b <think>`,
+						`<${SPACE}think> <think>`,
+						`${SPACE}start`,
+						`end${SPACE}`,
+						`line\n${SPACE}${SPACE}<think>`,
+					]) {
+						const { refusal } = await send(
+							host,
+							model,
+							conversation(model, value),
+						);
+						expect([api, value, refusal]).toEqual([api, value, undefined]);
+					}
+		});
+
+		// Goes red when the official endpoint is treated in another way.
+		test("the official endpoint gets the text as it is", async () => {
+			for (const api of ["anthropic-messages", "openai-responses"] as const) {
+				const model = official(api);
+				const { body, refusal } = await send(
+					host,
+					model,
+					conversation(model, "the tag <think> is"),
+				);
+				expect(JSON.stringify(body)).not.toContain(SPACE);
+				expect(refusal).toBeUndefined();
+			}
+		});
+
+		// Goes red when the spaces are taken out before the icons are looked for,
+		// so that text the host did not rewrite looks like one of its tokens.
+		test("icons and tags in the same text are sent", async () => {
+			for (const api of ["kiro-api", "anthropic-messages"] as const) {
+				const model = glyphModel(api);
+				for (const value of [
+					`${ICON} <think> ⟦Uf0297⟧`,
+					`<think> ⟦U${SPACE}f0297⟧`,
+				]) {
+					const messages = [
+						...conversation(model, value),
+						{ ...user(`§3§ ${ICON} </think>`), timestamp: 9 },
+					];
+					const { body, refusal } = await send(host, model, messages);
+					expect(JSON.stringify(body)).toContain("⟦Uf0297⟧");
+					expect([api, value, refusal]).toEqual([api, value, undefined]);
+				}
+			}
+		});
+	});
+
+describe("what the check still refuses", () => {
+	const value = "the tag <think> is";
+	const cases: [string, (body: Body) => Body][] = [
+		// Goes red when a text that differs in more than such spaces passes.
+		[
+			"removed text that comes back with zero-width spaces in it",
+			edit(
+				`orphan the tag`,
+				`orphan ${[..."secret words"].join(SPACE)} the tag`,
+			),
+		],
+		// Goes red when other characters that show nothing are left out, too.
+		["a zero-width non-joiner", edit("orphan the", "orphan\u200c the")],
+		["a soft hyphen", edit("orphan the", "or\u00adphan the")],
+		["a byte order mark", edit("orphan the", "orphan\ufeff the")],
+		["a visible character", edit("orphan the", "orphan the.")],
+		["a missing character", edit("orphan the", "orpan the")],
+	];
+	for (const [name, change] of cases)
+		test(name, async () => {
+			for (const api of ["anthropic-messages", "openai-responses"] as const) {
+				const model = gateway(api);
+				const messages = conversation(model, value);
+				expect((await send(latest, model, messages)).refusal).toBeUndefined();
+				const { refusal } = await send(latest, model, messages, { change });
+				expect([api, refusal]).toEqual([api, expect.any(String)]);
+			}
+		});
+	expect(refusal === undefined || typeof refusal === "string").toBe(true);
+});
+
+test("the same on Kiro, in a prompt of the user", async () => {
+	const model = gateway("kiro-api");
+	for (const change of [
+		edit(
+			"background the tag",
+			`background ${[..."secret words"].join(SPACE)} the tag`,
+		),
+		edit("background the", "background\u200c the"),
+		edit("background the", "background the."),
+	])
+		expect(
+			(await send(latest, model, conversation(model, value), { change }))
+				.refusal,
+		).toBeString();
+});
+
+// Goes red when the identity of a repeated request is taken from the copy
+// without the spaces.
+test("a repeat with the spaces at other places", async () => {
+	const model = gateway("openai-responses");
+	const messages = conversation(model, value);
+	const { session, body } = await send(latest, model, messages);
+	expect(session.send(structuredClone(body))).toBeUndefined();
+	expect(session.send(edit(`<${SPACE}think>`, "<think>")(body))).toBeString();
+});
+})
+
+// Goes red when every such space is left out of a text: the message would be an
+// empty one, for which the check expects no row.
+test("a message that is nothing but such a space is still sent", async () => {
+	for (const api of latest.apis) {
+		const model = official(api);
+		const messages = stamp([
+			user("<session-history>\nplain\n</session-history>"),
+			user("§1§ plain"),
+			answer(model, [text("plain")]),
+			user(SPACE),
+			answer(model, [text("plain")]),
+			user("§2§ plain"),
+		]);
+		const { refusal } = await send(latest, model, messages);
+		expect([api, refusal]).toEqual([api, undefined]);
+	}
+});
+
+// Goes red when the marker of a managed request keeps the spaces: a first text
+// without a tag of ours is found by its first characters.
+test("a first text that starts with a tag marks the request", async () => {
+	for (const api of APIS) {
+		const model = gateway(api);
+		const { refusal } = await send(
+			latest,
+			model,
+			stamp([user("<think> hello")]),
+		);
+		expect([api, refusal]).toEqual([api, undefined]);
+	}
+});
+
+// Goes red when the check changes the request it reads.
+test("the request itself keeps its spaces", async () => {
+	const model = gateway("openai-responses");
+	const messages = conversation(model, "the tag <think> is");
+	const session = guardedRequests(latest.version, model, messages);
+	await session.pass(messages);
+	const body = await latest.request(messages, model as never);
+	const before = JSON.stringify(body);
+	expect(session.send(body)).toBeUndefined();
+	expect(JSON.stringify(body)).toBe(before);
+	expect(before).toContain(`<${SPACE}think>`);
+});
+
+describe("a session message among the rows of another extension", () => {
+	const words = "an old prompt about <think> in it";
+	const sprinkled = [...words].join(SPACE);
+	// Goes red when a copy is recognised only with exactly the saved spaces.
+	for (const [name, saved, added] of [
+		["with spaces added", words, sprinkled],
+		["with its spaces taken out", sprinkled, words],
+		["behind white space", words, words.replace("old", `${SPACE}old`)],
+	] as const)
+		test(`a copy ${name} is refused`, async () => {
+			for (const api of ["anthropic-messages", "openai-responses"] as const) {
+				const model = gateway(api);
+				const messages = conversation(model, "plain");
+				for (const make of [
+					(value: string) => user(value),
+					// The host builds this one from the list, not from the content.
+					(value: string) => ({
+						...user("not read"),
+						richText: [value, { type: "image", n: 1, ref: 1 }, "."],
+					}),
+				]) {
+					const row = { ...make(added), timestamp: 99 };
+					const { refusal } = await send(latest, model, messages, {
+						sent: [...messages, row],
+						entries: [make(saved)],
+					});
+					expect(refusal).toContain("reason=session-content");
+				}
+			}
+		});
+
+	// Goes red when the added row is no longer taken out for such a space.
+	test("another extension's own row with a tag is accepted", async () => {
+		for (const api of ["anthropic-messages", "openai-responses"] as const) {
+			const model = gateway(api);
+			const messages = conversation(model, "plain");
+			const row = { ...user("Hint: never write <think>."), timestamp: 99 };
+			const { refusal } = await send(latest, model, messages, {
+				sent: [...messages, row],
+			});
+			expect([api, refusal]).toEqual([api, undefined]);
+		}
+	});
+});
+
+// A continued request sends only what is new, and all of it is compared.
+describe("a continued request", () => {
+	const items = [
+		{
+			type: "message",
+			role: "assistant",
+			id: "msg_1",
+			status: "completed",
+			content: [{ type: "output_text", text: "Reading.", annotations: [] }],
+		},
+		{
+			type: "function_call",
+			id: "fc_1",
+			call_id: "call_1",
+			name: "read",
+			arguments: "{}",
+			status: "completed",
+		},
+	];
+	const editTool = {
+		...PLAIN_REQUEST.tools[1],
+		name: "edit",
+		editPayload: true,
+	};
+	const run = async (
+		host: GlyphHost,
+		model: Model,
+		later: string,
+		request?: GlyphRequest,
+		change: (delta: Body) => Body = (delta) => delta,
+	) => {
+		const before = stamp([user("§1§ read it")]);
+		const reply = {
+			...answer(
+				model,
+				[
+					text("Reading."),
+					{
+						type: "toolCall",
+						id: "call_1|fc_1",
+						name: "read",
+						arguments: {},
+					},
+				],
+				{
+					responseId: "resp_1",
+					providerPayload: {
+						type: "openaiResponsesHistory",
+						provider: model.provider,
+						dt: true,
+						items,
+					},
+				},
+			),
+			timestamp: 2,
+		};
+		const after = [
+			...before,
+			reply,
+			{ ...result("call_1|fc_1", later), timestamp: 3 },
+			{ ...user(`§2§ ${later}`), timestamp: 4 },
+		];
+		const session = guardedRequests(host.version, model, after);
+		await session.pass(before);
+		const first = await host.request(before, model as never, request);
+		expect(session.send(first)).toBeUndefined();
+		await session.answered(reply);
+		await session.pass(after);
+		const second = await host.request(after, model as never, request);
+		const delta = host.delta(first, items, second);
+		if (!delta) throw new Error("the host does not continue this request");
+		const input = change(delta);
+		return {
+			input: JSON.stringify(input),
+			refusal: session.send({
+				...second,
+				input,
+				previous_response_id: "resp_1",
+			}),
+		};
+	};
+
+	for (const host of hosts) {
+		// Goes red when the new messages, or what they are compared with, keep the
+		// spaces.
+		test(`${host.version}: a tool result with a tag is sent behind a gateway`, async () => {
+			for (const tag of TAGS) {
+				const { input, refusal } = await run(
+					host,
+					gateway("openai-responses"),
+					`the tag ${tag} is`,
+				);
+				expect(input).toContain(SPACE);
+				expect([tag, refusal]).toEqual([tag, undefined]);
+			}
+		});
+
+		// The host breaks these rows on every endpoint once a tool takes its edit
+		// as such a payload. Goes red like the test above.
+		test(`${host.version}: a Codex tool result that quotes the head of an edit is sent`, async () => {
+			for (const row of ["@@:open", "@@:find", "@@:rep", "@@:after"]) {
+				const model = official("openai-codex-responses");
+				const { input, refusal } = await run(
+					host,
+					model,
+					`12: ${row} src/a.ts`,
+					{ tools: [PLAIN_REQUEST.tools[0], editTool] },
+				);
+				expect(input).toContain(`@@${SPACE}:`);
+				expect([row, refusal]).toEqual([row, undefined]);
+				const without = await run(host, model, `12: ${row} src/a.ts`);
+				expect(without.input).not.toContain(SPACE);
+				expect(without.refusal).toBeUndefined();
+			}
+		});
+	}
+
+	test("another added character is refused", async () => {
+		const model = gateway("openai-responses");
+		for (const added of ["\u200c", ".", [..."secret"].join(SPACE)]) {
+			const { refusal } = await run(
+				latest,
+				model,
+				"the tag <think> is",
+				undefined,
+				edit("the tag", `the${added} tag`),
+			);
+			expect(refusal).toBeString();
+		}
+	});
+
+	// Some models get a tool's output as JSON in a text. Goes red when the
+	// spaces are looked for in the JSON's characters instead of its values: the
+	// letter of an escaped line break is no visible character.
+	test("a tool result inside JSON is sent, in either spelling of the space", async () => {
+		const model = gateway("openai-responses");
+		const wrapped = {
+			...model,
+			compat: {
+				...(model.compat as Message),
+				wrapToolResultJson: true,
+			},
+		};
+		const later = `line\n${SPACE}next "<think>"`;
+		const { input, refusal } = await run(latest, wrapped, later);
+		expect(input).toContain('{\\"output\\":\\"line\\\\n');
+		expect(refusal).toBeUndefined();
+		const spelled = await run(latest, wrapped, later, undefined, (delta) =>
+			delta.map((item: Body) =>
+				item.type === "function_call_output"
+					? {
+							...item,
+							output: item.output.replaceAll(SPACE, "\\u200b"),
+						}
+					: item,
+			),
+		);
+		expect(spelled.input).toContain("<\\\\u200bthink>");
+		expect(spelled.refusal).toBeUndefined();
+	});
+});
+
+// The check rests on this: whatever the host breaks, for whichever model and
+// tools, it only adds these spaces, each behind a visible character. Goes red
+// with a host version that changes anything else.
+test("the host does nothing to a text but add these spaces", () => {
+	const names = [
+		"anthropic",
+		"deepseek",
+		"gemini",
+		"gemma",
+		"glm",
+		"harmony",
+		"hermes",
+		"kimi",
+		"qwen3",
+	];
+	const pieces = [
+		...TAGS,
+		"```thinking\n",
+		"<|channel|>analysis<|message|>",
+		"<｜tool▁calls▁begin｜>",
+		"<｜DSML｜tool_calls>",
+		"<tool_call>",
+		"<|tool_calls_section_begin|>",
+		'<invoke name="a">',
+		"@@:open a",
+		"\n@@:find",
+		"\\@@:rep",
+		`<${SPACE}think>`,
+		SPACE,
+		"\n",
+		" ",
+		"text",
+	];
+	let state = 7;
+	const pick = (count: number) => {
+		state = (state * 1103515245 + 12345) & 0x7fffffff;
+		return state % count;
+	};
+	const value = () =>
+		Array.from({ length: 1 + pick(6) }, () => pieces[pick(pieces.length)]).join(
+			"",
+		);
+	const compats = [
+		{},
+		{ streamMarkupHealingPattern: "dsml" },
+		{ streamMarkupHealingPattern: "kimi" },
+		{ streamMarkupHealingPattern: "qwen" },
+		{ neutralizeDeepseekSpecialTokens: true },
+		{ officialEndpoint: true },
+	];
+	const bare = (part: unknown) => JSON.stringify(part).replaceAll(SPACE, "");
+	for (const host of hosts) {
+		let changed = 0;
+		for (let round = 0; round < 3000; round++) {
+			const model = {
+				...customHostModel("anthropic-messages"),
+				compat: compats[round % compats.length],
+			};
+			const written = value();
+			const restored = written.replace(`<${SPACE}think>`, "<think>");
+			const messages = [
+				user(value()),
+				// A signed turn is sent as the model wrote it, spaces included.
+				answer(model, [
+					{ type: "thinking", thinking: value(), thinkingSignature: "sig" },
+					{
+						...text(restored),
+						...(restored === written
+							? {}
+							: {
+									restoredMarkup: {
+										length: restored.length,
+										offsets: [written.indexOf(`<${SPACE}think>`) + 1],
+									},
+								}),
+					},
+					{
+						type: "toolCall",
+						id: "call_1",
+						name: round % 2 ? "edit" : "read",
+						arguments: { [value()]: [value()] },
+					},
+				]),
+				{ ...result("call_1", value()), toolName: round % 2 ? "edit" : "read" },
+			];
+			const tools =
+				round % 3 ? [{ name: "edit", editPayload: true }] : undefined;
+			const sent =
+				host.markup.defuseToolMarkup?.(model, { messages, tools }).messages ??
+				host.markup.defuseInbandMessages(
+					messages,
+					names[round % names.length],
+					model,
+					tools,
+				);
+			if (JSON.stringify(sent) !== JSON.stringify(messages)) changed++;
+			expect(bare(sent)).toBe(bare(messages));
+			expect(piWithoutMarkupSpaces(sent)).toEqual(
+				piWithoutMarkupSpaces(messages) as never,
+			);
+		}
+		expect(changed).toBeGreaterThan(1000);
+		// The lists of the forms in which a model writes calls as text.
+		for (const name of names)
+			for (const { head } of host.dialect(name).markup)
+				expect([name, head]).toEqual([name, expect.stringMatching(/\S$/)]);
+	}
+});
+
+test("values without such a space are not copied", () => {
+	const value = { a: ["x", { b: '{"c":"\\n"}' }], bytes: new Uint8Array(2) };
+	expect(piWithoutMarkupSpaces(value)).toBe(value);
+	const other = { ...value, a: [...value.a, `<${SPACE}think>`] };
+	const plain = piWithoutMarkupSpaces(other);
+	expect(plain.a[2]).toBe("<think>");
+	expect(plain.a[1]).toBe(value.a[1]);
+	expect(plain.bytes).toBe(value.bytes);
+	expect(other.a[2]).toBe(`<${SPACE}think>`);
+});

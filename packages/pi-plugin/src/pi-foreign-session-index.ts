@@ -23,6 +23,10 @@ import {
 	piPreparedUserSources,
 } from "./pi-dispatch-structure";
 import {
+	piWithoutAnyZeroWidth,
+	piWithoutZeroWidth,
+} from "./pi-dispatch-zero-width";
+import {
 	piOmpRenderedContent,
 	piOmpRenderedTexts,
 	piOmpSessionTexts,
@@ -61,7 +65,9 @@ export function piForeignUnwrap(text: string): string {
 
 function canonical(text: string): string {
 	return (
-		piForeignUnwrap(text)
+		// A zero-width space shows nothing, so a copy of a session message with
+		// some added or taken out is still that message.
+		piWithoutZeroWidth(piForeignUnwrap(text))
 			.replace(/^(?:§\d+§ ?)+/u, "")
 			// Unicode mode leaves valid surrogate pairs intact and replaces lone
 			// code units exactly as the provider's String.toWellFormed() does.
@@ -241,7 +247,7 @@ function collectRichForm(evidence: PiForeignEvidence, message: unknown): void {
 		message,
 		...piGlyphEncodedMessages([message]),
 	])) {
-		const form = richSessionForm(source);
+		const form = richSessionForm(piWithoutAnyZeroWidth(source));
 		if (!form) continue;
 		evidence.richForms ??= [];
 		evidence.richForms.push(form);
@@ -267,7 +273,7 @@ function richSessionContent(
 	// does), so a message whose own text starts with tag-like notation is still
 	// read from its first string.
 	const candidates: string[] = [];
-	let rest = piForeignWireIdentity(text);
+	let rest = piWithoutZeroWidth(piForeignWireIdentity(text));
 	for (let tags = 0; tags <= 8; tags += 1) {
 		candidates.push(rest);
 		const marker = TEMPORAL_MARKER_REPLAY_PATTERN.exec(rest);
