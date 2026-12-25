@@ -647,6 +647,31 @@ async fn a_setup_against_an_older_copy_with_an_undated_summary_lost_holds() {
         k => eight_recent(k),
     };
     holds_every_summary("restored-undated", undated, reverted_after(60, 65)).await;
+    // Nor do summaries without a time prove each other recent.
+    holds_every_summary("restored-all-undated", |_| 0, reverted_after(60, 65)).await;
+}
+
+/// A summary without the id of its last message can't be looked up, so
+/// nothing says whether the restored chat still holds what it covers.
+#[tokio::test]
+async fn a_setup_against_an_older_copy_with_a_summary_that_names_no_message_holds() {
+    let mut fixture = Fixture::written("restored-nameless", SUMMARIES, eight_recent).await;
+    let db = fixture.session.db.clone().unwrap();
+    db.with_connection(|conn| {
+        conn.execute(
+            "UPDATE compartments SET end_message_id = '' WHERE sequence = 14",
+            [],
+        )
+        .map_err(|error| error.to_string())
+    })
+    .unwrap();
+    fixture.session.load_summaries();
+    let kept = fixture.kept();
+    fixture.transcript(reverted_after(60, 65));
+    fixture.set_up().await;
+    assert_eq!(fixture.rows(), SUMMARIES as usize, "summary rows deleted");
+    assert_eq!(fixture.kept(), kept);
+    assert!(fixture.held(), "the session is not held");
 }
 
 #[tokio::test]

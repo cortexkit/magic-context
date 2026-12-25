@@ -388,7 +388,7 @@ impl Session {
     ///
     /// Both must hold: every lost summary was written within
     /// [`RESTORE_SPAN_MS`] of the newest one, by the row's own time (one
-    /// without a time counts as old); and the transcript is this chat, since
+    /// without a time, saved as 0, counts as old); and the transcript is this chat, since
     /// the summary before the lost ones still ends on its message, or, when
     /// all are lost, the first one starts on its message.
     ///
@@ -398,9 +398,7 @@ impl Session {
         let summaries: &[SummaryIndex] = &self.summaries;
         let newest = summaries.last()?.created_at;
         let recent = |summary: &SummaryIndex| {
-            newest > 0
-                && summary.created_at > 0
-                && newest.abs_diff(summary.created_at) <= RESTORE_SPAN_MS
+            newest > 0 && newest.abs_diff(summary.created_at) <= RESTORE_SPAN_MS
         };
         let mut lost = summaries.len() - failed;
         if !summaries[lost..].iter().all(recent) {

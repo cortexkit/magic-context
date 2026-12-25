@@ -302,7 +302,9 @@ async fn reoffer_review_a_session_whose_runner_never_held_a_view_gets_no_offer()
 
 /// The same session set up without a saved state, as after a move that
 /// brought its summaries alone: the view that showed them may be lost, so
-/// its Setup offers one. A chat without summaries has none to show again.
+/// its Setup offers one. A chat without summaries has none to show again,
+/// and every new chat is one: its first summaries wait for the next
+/// permitted rebuild, also when it's set up again before that.
 #[tokio::test]
 async fn a_chat_without_a_saved_state_gets_an_offer_only_for_its_summaries() {
     for (summaries, offers) in [(true, 1), (false, 0)] {
@@ -314,6 +316,12 @@ async fn a_chat_without_a_saved_state_gets_an_offer_only_for_its_summaries() {
         session.arrived_without_state();
         set_up(&mut session, &client, &settings, None).await;
         assert_eq!(offered_count(&client), offers, "summaries: {summaries}");
+        if !summaries {
+            session.load_summaries();
+            assert!(!session.summaries.is_empty(), "the first summaries");
+            set_up(&mut session, &client, &settings, None).await;
+            assert_eq!(offered_count(&client), 0, "after the first summaries");
+        }
         drop(session);
         std::fs::remove_dir_all(dir).unwrap();
     }
