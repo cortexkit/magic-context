@@ -160,7 +160,7 @@ subc-daemon = { workspace = true }
 subc-config = { workspace = true }
 subc-jsonc = "=0.1.7"
 subc-transport = { workspace = true }
-cortexkit-test-support = "=0.1.14"
+cortexkit-test-support = "=0.1.19"
 # The SDK's in-process stand-in daemon (`ModuleHarness`), so a test can send a
 # request through the module's real request handler.
 subc-client-rs = { workspace = true, features = ["test-support"] }
