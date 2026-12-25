@@ -669,7 +669,6 @@ export function prepareCompartmentInjection(
     let memoryCount = 0;
     if (projectPath) {
         // Use cached memory block to avoid cache busting on background changes (ctx_memory write, promotion).
-        // Cache is cleared by replaceSessionFacts/replaceAllCompartmentState after historian/compressor/recomp.
         // Audit note: `as` cast is safe here — session_meta schema is owned by this plugin and the two
         // columns are guaranteed present after initializeDatabase(). A type guard would add overhead on a
         // hot path (every transform) for a table we fully control.
@@ -689,12 +688,10 @@ export function prepareCompartmentInjection(
             }
             memoryCount = memories.length;
             memoryBlock = renderMemoryBlock(memories) ?? undefined;
-            // Capture ids of memories actually rendered in the block. Stored in
-            // session_meta.memory_block_ids as JSON so ctx_search can hard-filter
-            // them out of search results (the agent already sees them in <session-history>).
-            // A request with the m[0]/m[1] pair does not carry this block. The writes of
-            // the pair own the ids then; ids from here would hide unsent memories.
-            const renderedIds = memories.map((m) => m.id);
+            // This block's ids don't go into session_meta.memory_block_ids. The
+            // request carries the m[0]/m[1] pair instead of this block, and
+            // ctx_search leaves out the memories with those ids, so only the
+            // writes of the pair may set them.
 
             // Snapshot so subsequent turns reuse the same block without cache bust.
             // Swallow SQLITE_BUSY: the cache is a pure optimization (the block itself
@@ -704,11 +701,7 @@ export function prepareCompartmentInjection(
             // proceed with a one-turn cache miss than crash the user's prompt.
             // Issue: https://github.com/cortexkit/magic-context/issues/23
             try {
-                if (!servesHistoryPair)
-                    db.prepare(
-                        "UPDATE session_meta SET memory_block_cache = ?, memory_block_count = ?, memory_block_ids = ? WHERE session_id = ?",
-                    ).run(memoryBlock ?? "", memoryCount, JSON.stringify(renderedIds), sessionId);
-                else if (memoryBlock)
+                if (memoryBlock)
                     db.prepare(
                         "UPDATE session_meta SET memory_block_cache = ? WHERE session_id = ?",
                     ).run(memoryBlock, sessionId);
