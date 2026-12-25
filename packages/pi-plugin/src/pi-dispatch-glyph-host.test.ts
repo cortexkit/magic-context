@@ -500,6 +500,130 @@ describe("where the notice about rewritten icons stands", () => {
 		}
 	});
 
+	// The provider's own copy of a reply is sent in place of the reply, and the
+	// notice behind it is gone then. Goes red when a message that quotes the
+	// notice is taken for the one that has it.
+	test("nowhere when a stored reply took its place, also next to a quote", async () => {
+		const model = glyphModel("openai-responses");
+		const messages = stamp([
+			user("§1§ plain"),
+			assistant(
+				model,
+				[
+					{
+						...text(`answer ${ICON}`),
+						textSignature: JSON.stringify({ v: 1, id: "msg_1" }),
+					},
+				],
+				{
+					providerPayload: {
+						type: "openaiResponsesHistory",
+						provider: model.provider,
+						dt: true,
+						items: [
+							{
+								type: "message",
+								role: "assistant",
+								id: "msg_1",
+								status: "completed",
+								content: [
+									{
+										type: "output_text",
+										text: "answer ⟦Uf0297⟧",
+										annotations: [],
+									},
+								],
+							},
+						],
+					},
+				},
+			),
+			result("gone", `the file says\n\n${PI_OMP_GLYPH_NOTICE}`),
+			user("§2§ plain"),
+		]);
+		const { body, mismatch } = await compare(latest, messages, model);
+		expect(noticeCount(body)).toBe(1);
+		expect(JSON.stringify(body)).not.toContain("like ⟦Ue0a0⟧");
+		expect(mismatch).toBeUndefined();
+	});
+
+	// Goes red when our own row is taken for a part of the system prompt.
+	test("behind a developer row that starts the conversation", async () => {
+		for (const api of latest.apis) {
+			const model = glyphModel(api);
+			const messages = stamp([custom(`mine ${ICON}`), user(`§1§ ${ICON}`)]);
+			const { mismatch } = await compare(latest, messages, model);
+			expect([api, mismatch]).toEqual([api, undefined]);
+		}
+	});
+
+	// Goes red when the content of a message that the host builds from its rich
+	// text is looked at: a hint this plugin puts there never reaches the request.
+	test("not behind an icon in text the host does not read", async () => {
+		const input = { input: ["text", "image"] };
+		for (const model of [
+			glyphModel("kiro-api", input),
+			glyphModel("openai-completions", {
+				...input,
+				compat: { supportsDeveloperRole: true, foldUserAfterToolResult: true },
+			}),
+		]) {
+			const messages = stamp([
+				user("§1§ plain"),
+				assistant(model, [text("plain"), call("call_1")]),
+				result("call_1", "body"),
+				{
+					role: "user",
+					content: [text(`hint ${ICON}`), image],
+					richText: ["look at ", chip, " there"],
+				},
+				user(`§2§ ${ICON}`),
+			]);
+			const { body, mismatch, unnoticed } = await compare(
+				latest,
+				messages,
+				model,
+			);
+			expect(noticeCount(body)).toBe(1);
+			expect([model.api, mismatch, unnoticed]).toEqual([
+				model.api,
+				undefined,
+				[],
+			]);
+		}
+	});
+
+	// Goes red when the form in which the host folded the user's message into the
+	// tool result is expected without the notice.
+	test("in a text the host folds for an extension's own API", async () => {
+		const model = {
+			...glyphModel("openai-completions"),
+			api: "extension-api",
+			provider: "another-extension",
+			compat: undefined,
+			compatConfig: { foldUserAfterToolResult: true },
+		} as unknown as CustomHostModel;
+		const messages = stamp([
+			user("§1§ plain"),
+			assistant(model, [text("plain"), call("call_1")]),
+			result("call_1", "body"),
+			user(`§2§ ${ICON}`),
+		]);
+		const { body, mismatch } = await compare(latest, messages, model);
+		expect(body.messages.at(-1).role).toBe("tool");
+		expect(noticeCount(body.messages.at(-1))).toBe(1);
+		expect(mismatch).toBeUndefined();
+		const changed = JSON.parse(
+			JSON.stringify(body).replace("⟦Uf0297⟧", "⟦Uf0298⟧"),
+		);
+		expect(
+			piPreparedStructureMismatch(
+				changed,
+				plan(messages, model, latest.version),
+			),
+		).toBeString();
+	});
+
 	// Goes red when the notice is searched for by its present wording.
 	test("in another wording of the same form", async () => {
 		const model = glyphModel("kiro-api");
@@ -871,6 +995,19 @@ describe("a continued Responses request", () => {
 			{},
 			1,
 		],
+		// The host builds this message from its list and never reads the hint.
+		[
+			"an earlier message has one only where the host does not read it",
+			[
+				{
+					...user(`hint ${ICON}`),
+					richText: ["look at ", { type: "image", n: 1, ref: 1 }, "."],
+				},
+			],
+			[user(`new ${ICON}`)],
+			{},
+			1,
+		],
 		["none", [user("hi")], [user("new")], {}, 0],
 	];
 	for (const [name, before, after, request, notices] of cases)
@@ -886,6 +1023,12 @@ describe("a continued Responses request", () => {
 				JSON.stringify(delta).replace('"text":"', '"text":"FOREIGN '),
 			);
 			expect(check(expand(foreign), prepared)).toBeString();
+			if (!notices && name !== "none") {
+				// Goes red when nobody asks whether the provider holds one already.
+				const second = structuredClone(delta) as Body[];
+				second.at(-1).content[0].text += `\n\n${PI_OMP_GLYPH_NOTICE}`;
+				expect(check(expand(second), prepared)).toBeString();
+			}
 			if (notices && !name.includes("quotes")) {
 				const without = JSON.parse(
 					JSON.stringify(delta).replace(

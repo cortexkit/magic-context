@@ -10,7 +10,6 @@ import { piChainDateReminders } from "./pi-dispatch-date-reminder";
 import {
 	piGlyphEncodedMessages,
 	piGlyphNoticeInMessages,
-	piHoldsGlyphs,
 	piOmpEncodesGlyphs,
 } from "./pi-dispatch-glyph";
 import { piOmpVideoReferences } from "./pi-dispatch-omp-video";
@@ -58,8 +57,6 @@ export interface PiPreparedHistory {
 			reminder: string | undefined,
 			glyphNotice: string | undefined,
 		) => readonly unknown[] | undefined;
-		/** The tail holds the first message whose icons the host rewrites. */
-		firstGlyphs?: true;
 	};
 	/** Why the tail could not be encoded, when a rich-text user row is the cause. */
 	continuationRefusal?: string;
@@ -69,7 +66,10 @@ export interface PiPreparedHistory {
 
 /** An admitted managed request: the full input it carried and the pass that prepared it. */
 export interface PiChainRequest {
-	/** Every input item the provider holds for this request, chains expanded. */
+	/**
+	 * Every input item the provider holds for this request, chains expanded, as
+	 * the checks read them (piWithoutMarkupSpaces). Nothing is sent from here.
+	 */
 	input: readonly unknown[];
 	prepared: PiPreparedHistory;
 }
@@ -230,11 +230,6 @@ export function piPreparedHistory(
 				...response,
 				delta,
 				withHostText: encode,
-				...(glyphs &&
-				!piHoldsGlyphs(messages.slice(0, index + 1), ompHostVersion) &&
-				piHoldsGlyphs(messages.slice(index + 1), ompHostVersion)
-					? { firstGlyphs: true as const }
-					: {}),
 			};
 	}
 	return prepared;
@@ -405,9 +400,7 @@ export function piExpandChainedRequest(
 	// predicted again with that reminder at the host's place for it, and compared
 	// exactly. The reminder stays in `input` below: the provider holds it from now
 	// on, so the next continuation must be expanded with it.
-	const glyphNotice = continuation.firstGlyphs
-		? piGlyphNoticeInMessages(payload, anchor.input)
-		: undefined;
+	const glyphNotice = piGlyphNoticeInMessages(payload, anchor.input);
 	const delta =
 		glyphNotice === undefined
 			? continuation.delta

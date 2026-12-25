@@ -229,10 +229,9 @@ function mapMessage(message: Fields, change: Change): Fields {
 /**
  * The prepared messages with their texts as the host sends them, without the
  * notice. Returns `messages` itself when the host changes none of them, which
- * is one scan without copies. Otherwise the list also holds copies of the
- * messages that did not change, down to their blocks: it is read again when the
- * request is there, and by then another extension may have edited the messages
- * in place.
+ * is one scan without copies. Otherwise every message in the list is a copy,
+ * down to its blocks: the list is read again when the request is there, and by
+ * then another extension may have edited the messages in place.
  */
 export function piGlyphEncodedMessages(
 	messages: readonly unknown[],
@@ -246,9 +245,9 @@ export function piGlyphEncodedMessages(
 		return output;
 	});
 	if (!changed) return messages;
-	return encoded.map((value, index) => {
+	return encoded.map((value) => {
 		const message = object(value);
-		return !message || message !== messages[index]
+		return !message
 			? value
 			: {
 					...message,
@@ -370,25 +369,6 @@ export function piWithGlyphNotice(
 	return history;
 }
 
-/** Whether the host changes a text of one of these messages, given as they were prepared. */
-export function piHoldsGlyphs(
-	messages: readonly unknown[],
-	ompHostVersion?: string,
-): boolean {
-	let found = false;
-	const look: Change = (text) => {
-		found ||= piEncodeGlyphText(text) !== text;
-		return text;
-	};
-	for (const value of messages) {
-		const message = object(value);
-		if (message && !neverEncoded(message, ompHostVersion))
-			mapMessage(message, look);
-		if (found) return true;
-	}
-	return false;
-}
-
 /** The texts of a system prompt field, in any provider's form. */
 function* promptTexts(value: unknown): Generator<string> {
 	if (typeof value === "string") yield value;
@@ -451,11 +431,15 @@ function* instructionTexts(body: Fields): Generator<string> {
 	yield* toolTexts(object(kiro?.userInputMessageContext)?.tools);
 }
 
-/** Every notice in the strings of `value`, also inside JSON written as text. */
-function* notices(value: unknown, depth = 0): Generator<string> {
+/** Every notice in the strings of `value`, also inside JSON written as text, with the string it stands in. */
+function* notices(
+	value: unknown,
+	depth = 0,
+): Generator<{ notice: string; text: string }> {
 	if (typeof value === "string") {
 		if (!value.includes(NOTICE_TAG)) return;
-		yield* value.match(NOTICE) ?? [];
+		for (const notice of value.match(NOTICE) ?? [])
+			yield { notice, text: value };
 		if (/^\s*[{[]/.test(value)) {
 			let parsed: unknown;
 			try {
@@ -474,12 +458,38 @@ function* notices(value: unknown, depth = 0): Generator<string> {
 	}
 }
 
+/** Whether this text, given as it was sent, is the one that took the notice. */
+export function piTookGlyphNotice(text: string): boolean {
+	return text.includes(NOTICE_TAG) && piHoldsGlyphToken(text);
+}
+
+/**
+ * A notice quoted in the conversation is rewritten like any other text, so the
+ * tokens it explains are escaped there. The host's own shows them.
+ */
+const showsToken = (notice: string) => /⟦U[0-9a-f]{4,6}⟧/.test(notice);
+
+/**
+ * Whether the notice in `text` stands there because of the project folder's
+ * name: the host's date reminder names the folder, and is rewritten too.
+ */
+function tookForReminder(text: string): boolean {
+	const reminder =
+		/^<system-reminder>\nToday: [^\n]+\n<\/system-reminder>/.exec(text)?.[0];
+	return (
+		!!reminder &&
+		piHoldsGlyphToken(reminder) &&
+		!piHoldsGlyphToken(piWithoutGlyphNotice(text).slice(reminder.length))
+	);
+}
+
 /**
  * The notice to expect behind a message of this request. Undefined when the
- * system prompt or a tool description took it, or when the request holds none,
- * for example because the message that took it was removed from `payload` or
- * the provider sends no tools. `leading` are the rows in front of the messages
- * for a request that continues a stored response and does not repeat them.
+ * system prompt, a tool description or the host's date reminder took it, or
+ * when the request holds none, for example because the message that took it was
+ * removed from `payload` or the provider sends no tools. `held` is what the
+ * provider holds already, for a request that continues a stored response and
+ * does not repeat it.
  *
  * What the host sent as system prompt and tools is read from the request
  * itself: the host and other extensions can change both after the context
@@ -487,20 +497,29 @@ function* notices(value: unknown, depth = 0): Generator<string> {
  */
 export function piGlyphNoticeInMessages(
 	payload: unknown,
-	leading?: readonly unknown[],
+	held?: readonly unknown[],
 ): string | undefined {
 	const body = object(payload);
 	if (!body) return undefined;
 	for (const text of instructionTexts(
-		leading ? { ...body, messages: undefined, input: leading } : body,
+		held ? { ...body, input: undefined } : body,
 	))
-		if (piHoldsGlyphToken(text)) return undefined;
-	let first: string | undefined;
-	for (const notice of notices(body)) {
-		// A notice quoted in the conversation is encoded like any other text, so
-		// the tokens it explains are escaped there. The host's own shows them.
-		if (/⟦U[0-9a-f]{4,6}⟧/.test(notice)) return `${notice}\n`;
-		first ??= `${notice}\n`;
+		if (piTookGlyphNotice(text)) return undefined;
+	let found: string | undefined;
+	for (const { notice, text } of notices(body)) {
+		// The reminder of a continued request is predicted with the messages, and
+		// takes the notice there when it comes first (piEncodeChainTail).
+		if (!held && tookForReminder(text)) return undefined;
+		if (showsToken(notice)) {
+			found = notice;
+			break;
+		}
+		// A later version may explain the tokens without showing one.
+		if (!notice.includes("⟦E⟧")) found ??= notice;
 	}
-	return first;
+	if (found === undefined) return undefined;
+	if (held)
+		for (const { notice } of notices(held))
+			if (showsToken(notice)) return undefined;
+	return `${found}\n`;
 }

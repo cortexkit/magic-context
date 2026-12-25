@@ -127,6 +127,64 @@ describe("the marker of a managed request", () => {
 	});
 });
 
+// The rows with the notice are predicted only when the request is there. Goes
+// red when they are read from messages another extension has edited by then.
+test("text another extension puts back in place is refused", async () => {
+	type Block = { type: string; text: string };
+	const orphan = (...texts: string[]): Message => ({
+		role: "toolResult",
+		toolCallId: "gone",
+		toolName: "read",
+		content: texts.map((text) => ({ type: "text", text })),
+		isError: false,
+	});
+	const edits: [string, Message, (row: Message) => void][] = [
+		["nothing", orphan("[dropped]"), () => {}],
+		[
+			"a block",
+			orphan("[dropped]"),
+			(row) => {
+				(row.content as Block[])[0].text = "removed text";
+			},
+		],
+		[
+			"a block next to an icon",
+			orphan(ICON, "[dropped]"),
+			(row) => {
+				(row.content as Block[])[1].text = "removed text";
+			},
+		],
+		[
+			"the content",
+			orphan("[dropped]"),
+			(row) => {
+				row.content = orphan("removed text").content;
+			},
+		],
+	];
+	for (const api of ["openai-responses", "anthropic-messages"] as const)
+		for (const [name, row, change] of edits) {
+			const model = glyphModel(api);
+			const session = guardedRequests(latest.version, model);
+			const messages = await session.pass(
+				stamp([
+					user("<session-history>\nplain\n</session-history>"),
+					user("§1§ first"),
+					structuredClone(row),
+					answer(model, "plain answer"),
+					user(`§2§ last ${ICON}`),
+				]),
+			);
+			change(messages[2]);
+			const refusal = session.send(await latest.request(messages, model));
+			expect([api, name, refusal]).toEqual([
+				api,
+				name,
+				name === "nothing" ? undefined : expect.any(String),
+			]);
+		}
+});
+
 describe("rows another extension adds behind the plugin", () => {
 	const history = (model: CustomHostModel) =>
 		stamp([
@@ -235,11 +293,23 @@ describe("Cursor", async () => {
 		input: ["text"],
 		compat: {},
 	};
-	const send = async (messages: Message[], system: string, own = messages) => {
-		const session = guardedRequests(latest.version, model);
+	const send = async (
+		messages: Message[],
+		system: string,
+		own = messages,
+		folder?: string,
+	) => {
+		const session = guardedRequests(latest.version, model, [], folder);
 		await session.pass(own);
 		let refusal: string | undefined = "no request";
-		const { context } = applyGlyphCodec({ messages, systemPrompt: [system] });
+		const converted = { messages, systemPrompt: [system] };
+		const { context } = applyGlyphCodec(
+			folder
+				? latest
+						.reminders()
+						.transform(converted, new Date().toLocaleDateString("sv"), folder)
+				: converted,
+		);
 		await buildGrpcRequest(
 			model,
 			context,
@@ -267,5 +337,27 @@ describe("Cursor", async () => {
 		expect(
 			await send(head(`shows ${ICON}`), "plain", head("shows another")),
 		).toContain("Cursor root hash did not match");
+	});
+
+	// The host breaks no tags for Cursor. Goes red when the marker of a managed
+	// request is looked for in these texts without their zero-width spaces.
+	test("a first text with a zero-width space in it is found", async () => {
+		const messages = stamp([
+			user("<\u200bthink> is a tag"),
+			user("active user"),
+		]);
+		expect(await send(messages, "plain")).toBeUndefined();
+	});
+
+	// The reminder stands in front of the head, so it takes the notice. Goes red
+	// when only the head is expected with it.
+	test("the name of the project folder holds the first icon", async () => {
+		for (const value of ["plain", `shows ${ICON}`])
+			for (const system of ["plain", `Rules ${ICON}`])
+				expect([
+					value,
+					system,
+					await send(head(value), system, undefined, `/work/${ICON} app`),
+				]).toEqual([value, system, undefined]);
 	});
 });

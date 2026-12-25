@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { piAppendGlyphNotice, piHoldsGlyphToken } from "./pi-dispatch-glyph";
 import { piOmpUserHistory } from "./pi-dispatch-omp-user";
 
 const MAX_BYTES = 32 * 1024 * 1024;
@@ -116,12 +117,17 @@ export function piCursorConversation(payload: unknown):
 	}
 }
 
-/** Hash only prepared managed roots, off the synchronous dispatch stack. */
+/**
+ * Hash only prepared managed roots, off the synchronous dispatch stack.
+ * `glyphNotice` is what the host puts behind the first text with an icon: its
+ * date reminder, when the project folder has one in its name.
+ */
 export function piCursorManagedRoots(
 	messages: readonly unknown[],
 	signature: string | undefined,
 	cwd?: string,
 	ompHostVersion?: string,
+	glyphNotice?: string,
 ): readonly string[] {
 	if (!signature) return [];
 	const roots = new Set<string>();
@@ -163,11 +169,19 @@ export function piCursorManagedRoots(
 		};
 		hash(parts);
 		if (reminder) {
-			if (typeof message.content === "string")
+			const [first, rest] =
+				typeof message.content === "string"
+					? [`${reminder}\n\n${message.content}`, []]
+					: [reminder, parts];
+			hash([{ type: "text", text: first.trim() }, ...rest]);
+			if (glyphNotice && piHoldsGlyphToken(reminder))
 				hash([
-					{ type: "text", text: `${reminder}\n\n${message.content}`.trim() },
+					{
+						type: "text",
+						text: piAppendGlyphNotice(first, glyphNotice).trim(),
+					},
+					...rest,
 				]);
-			else hash([{ type: "text", text: reminder }, ...parts]);
 		}
 	}
 	return [...roots];

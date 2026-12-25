@@ -1,3 +1,5 @@
+import { piHoldsGlyphToken, piWithoutGlyphNotice } from "./pi-dispatch-glyph";
+
 function object(value: unknown): Record<string, unknown> | undefined {
 	return value && typeof value === "object" && !Array.isArray(value)
 		? (value as Record<string, unknown>)
@@ -8,12 +10,16 @@ function object(value: unknown): Record<string, unknown> | undefined {
  * Oh My Pi's coding-agent src/prompts/system/date-cwd-reminder.md is identical in
  * 18.10.4, 18.12.3, 18.12.6 and 18.13.2. Only its date and absolute, slash-
  * normalized cwd vary; neither field may introduce markup or the § character.
+ * A folder with an icon in its name can make the reminder the first text the
+ * host rewrites, and then its notice about that stands behind the reminder.
  */
 export function piDateReminderText(value: unknown, cwd?: string): boolean {
 	if (typeof value !== "string") return false;
+	const text = piWithoutGlyphNotice(value);
+	if (text !== value && !piHoldsGlyphToken(text)) return false;
 	const match =
 		/^<system-reminder>\nToday: (\d{4}-\d{2}-\d{2}); current working directory: '([^\r\n<>§]+)'\. Do not repeat this information in your reply\.\n<\/system-reminder>$/u.exec(
-			value,
+			text,
 		);
 	if (!match) return false;
 	const [, date, path] = match;

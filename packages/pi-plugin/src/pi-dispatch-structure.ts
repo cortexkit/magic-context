@@ -37,8 +37,8 @@ import {
 	piEncodeGlyphText,
 	piGlyphEncodedMessages,
 	piGlyphNoticeInMessages,
-	piHoldsGlyphToken,
 	piOmpEncodesGlyphs,
+	piTookGlyphNotice,
 	piWithGlyphNotice,
 } from "./pi-dispatch-glyph";
 import {
@@ -1025,19 +1025,18 @@ function piStructureForRequest(
 	const notice = piGlyphNoticeInMessages(payload);
 	if (notice === undefined) return prepared;
 	const noticed = plan(notice) ?? prepared;
-	for (const { kiro } of [prepared, noticed]) {
-		if (!kiro) continue;
-		// Kiro has no field for the system prompt: it stands in front of the first
-		// message's text. Once the messages match, the text in front of them shows
-		// whether the system prompt changed. Then it took the notice, and a message
-		// that has one as well must not match.
-		let system = "";
-		const mismatch = piKiroMismatch(payload, kiro, (text) => {
-			system = text;
-		});
-		if (!mismatch && piHoldsGlyphToken(system)) return prepared;
-	}
-	return noticed;
+	if (!prepared.kiro || !noticed.kiro) return noticed;
+	// Kiro has one text for several rows, so only the comparison shows where the
+	// notice stands. It is no message's when the request matches without one:
+	// the system prompt or a date reminder of the host took it.
+	if (!piKiroMismatch(payload, prepared.kiro)) return prepared;
+	// The system prompt stands in front of the first message's text. When it took
+	// the notice, a message that has one as well must not match.
+	let front = "";
+	const mismatch = piKiroMismatch(payload, noticed.kiro, (text) => {
+		front = text;
+	});
+	return !mismatch && piTookGlyphNotice(front) ? prepared : noticed;
 }
 
 function buildPiPreparedStructure(
@@ -1068,14 +1067,15 @@ function buildPiPreparedStructure(
 		);
 	const structure = build();
 	if (!structure || encoded === messages) return structure;
-	let last: { notice: string; structure?: PiPreparedStructure } | undefined;
+	let noticed: PiPreparedStructure | undefined;
 	glyphNoticePlans.set(structure, (notice) => {
-		// The host resends a request, and one request is read more than once.
-		if (last?.notice !== notice) {
-			last = { notice, structure: build(notice) };
-			setReminderCwd(last.structure, dateReminderPlans.get(structure)?.cwd);
+		// One request is read more than once, and the host may send it again. The
+		// running host has one notice, so what it was built with stays right.
+		if (!noticed) {
+			noticed = build(notice);
+			setReminderCwd(noticed, dateReminderPlans.get(structure)?.cwd);
 		}
-		return last.structure;
+		return noticed;
 	});
 	return structure;
 }
@@ -1109,8 +1109,8 @@ function buildEncodedStructure(
 				)
 			: messages;
 	let projectedMessages = projectMissingToolResults(
-		// The host breaks tags after it rewrote the icons, so this follows them.
-		host === "omp" ? piWithoutMarkupSpaces(history) : history,
+		// Oh My Pi breaks tags after it rewrote the icons, so this follows them.
+		piWithoutMarkupSpaces(history),
 		model,
 		host,
 	);

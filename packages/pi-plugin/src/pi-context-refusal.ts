@@ -965,22 +965,18 @@ export function registerPiGuardedContext(
 				// the previous admitted request's input, that request's response, then
 				// this frame's items. The checks below then run on that expansion
 				// exactly as they run on a full request; only the retry byte identity
-				// stays on the frame actually sent, and so does what is recorded for
-				// the next continuation. OMP's trailing Juice item is no part of the
-				// conversation and is left out of every check but that identity.
-				const sent = piWithoutOmpJuice(payload, ctx.model) as {
-					messages?: unknown;
-					input?: unknown;
-				};
-				const managed =
-					seen === payload ? sent : piWithoutOmpJuice(seen, ctx.model);
+				// stays on the frame actually sent. OMP's trailing Juice item is no
+				// part of the conversation and is left out of every check but that one.
+				const managed = piWithoutOmpJuice(seen, ctx.model);
 				const chained = piChainedRequest(managed);
 				let checked: unknown = managed;
 				let chainInput: readonly unknown[] | undefined;
 				if (chained) {
+					// The host goes on with what this returns, so it is made of the
+					// request as it is.
 					if (active.preparedHistory?.sendImageTailFull)
 						return piRestoreCodexFullInput(
-							sent as Record<string, unknown>,
+							piWithoutOmpJuice(payload, ctx.model) as Record<string, unknown>,
 							(full, error) =>
 								admitDispatch(
 									full,
@@ -1004,7 +1000,7 @@ export function registerPiGuardedContext(
 							cwd: ["openai-codex-responses", "openai-responses"].includes(
 								String(ctx.model?.api),
 							)
-								? piWithoutMarkupSpaces(ctx.cwd)
+								? ctx.cwd
 								: undefined,
 						},
 					);
@@ -1016,12 +1012,9 @@ export function registerPiGuardedContext(
 							`provider request does not match this pass's managed dispatch (chained continuation: ${expanded.refusal})`,
 						);
 					}
+					// The stored reply can hold such spaces, too: a model repeats them.
 					checked = piWithoutMarkupSpaces(expanded.payload);
-					const { input } = expanded;
-					chainInput = [
-						...input.slice(0, input.length - chained.delta.length),
-						...(sent.input as unknown[]),
-					];
+					chainInput = expanded.input;
 				}
 				if (ctx.model?.api === "kiro-api") {
 					const kiro = readPiKiroRequest(checked);
@@ -1169,8 +1162,8 @@ export function registerPiGuardedContext(
 					chain.anchor.supersededBy ??= active.pass;
 				const sentInput =
 					chainInput ??
-					(Array.isArray(sent?.input) && sent.messages === undefined
-						? [...sent.input]
+					(Array.isArray(body?.input) && body.messages === undefined
+						? [...body.input]
 						: undefined);
 				if (sentInput && active.preparedHistory)
 					chains.set(key, {
@@ -1361,7 +1354,13 @@ export function registerPiGuardedContext(
 								: head,
 						]),
 					].flatMap((messages) =>
-						piCursorManagedRoots(messages, signature, cwd, ompVersion),
+						piCursorManagedRoots(
+							messages,
+							signature,
+							cwd,
+							ompVersion,
+							glyphs ? PI_OMP_GLYPH_NOTICE : undefined,
+						),
 					);
 				}
 				active.preparedStructure = prepared.structure;

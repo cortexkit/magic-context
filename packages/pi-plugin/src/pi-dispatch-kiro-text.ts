@@ -9,6 +9,8 @@
  * else is left-over text and fails.
  */
 
+import { piHoldsGlyphToken } from "./pi-dispatch-glyph";
+
 /** One expected piece of a merged string; whitespace between pieces is free. */
 export type PiKiroToken =
 	/** Text this plugin returned to the host. */
@@ -241,7 +243,24 @@ export function matchPiKiroText(
 				// Such a row ends at its first closing tag. Reading on to a later
 				// one would take in a foreign message between two of these rows.
 				HOST_ROWS.some(({ open, close }) =>
-					matchKiroFrame(open, close, at, (end) => matchKiroNode(node, end), 1),
+					matchKiroFrame(
+						open,
+						close,
+						at,
+						(end) =>
+							matchKiroNode(node, end) ||
+							// A reminder that names a folder with an icon can be the first
+							// text the host rewrites. Its notice about that follows then.
+							(piHoldsGlyphToken(wire.slice(at, end)) &&
+								matchKiroFrame(
+									"<glyph-tokens>",
+									"</glyph-tokens>",
+									skip(end),
+									(behind) => matchKiroNode(node, behind),
+									1,
+								)),
+						1,
+					),
 				)
 			);
 		if ("literal" in token) {

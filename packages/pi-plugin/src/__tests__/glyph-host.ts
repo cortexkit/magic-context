@@ -42,6 +42,8 @@ export interface GlyphRequest {
 		parameters: unknown;
 		editPayload?: boolean;
 	}[];
+	/** What the host still adds to the converted messages: its date reminder. */
+	remind?: (context: Body) => Body;
 }
 
 const read = (description: string) => ({
@@ -49,7 +51,7 @@ const read = (description: string) => ({
 	description,
 	parameters: { type: "object", properties: {} },
 });
-export const PLAIN_REQUEST: Required<GlyphRequest> = {
+export const PLAIN_REQUEST: Required<Omit<GlyphRequest, "remind">> = {
 	system: ["You are a coding agent.", "Rules."],
 	tools: [read("Reads a file."), { ...read("Writes."), name: "write" }],
 };
@@ -76,6 +78,10 @@ const load = async (version: string, agent: string, ai: string) => {
 		throw new Error(`${ai} is not ${version}`);
 	const host = await loadCustomHost(version, agentRoot, aiRoot);
 	const { streamSimple } = await import(`${aiRoot}src/stream.ts`);
+	const { registerCustomApi } = await import(`${aiRoot}src/api-registry.ts`);
+	const chat = await import(`${aiRoot}src/providers/openai-completions.ts`);
+	// An extension's own API that hands its requests to the host's Chat streamer.
+	registerCustomApi("extension-api", chat.streamOpenAICompletions);
 	/** What the host puts into the texts of a request to break tags, from 19.8.2. */
 	const markup: Body = await import(
 		`${aiRoot}src/utils/tool-markup-defuse.ts`
@@ -90,7 +96,7 @@ const load = async (version: string, agent: string, ai: string) => {
 	const request = async (
 		messages: readonly Message[],
 		model: CustomHostModel,
-		{ system, tools }: GlyphRequest = {},
+		{ system, tools, remind = (context) => context }: GlyphRequest = {},
 	): Promise<Body> => {
 		const converted = filterProviderReplayMessages(
 			host.convert(messages, model),
@@ -101,11 +107,11 @@ const load = async (version: string, agent: string, ai: string) => {
 		try {
 			reply = await streamSimple(
 				model,
-				{
+				remind({
 					systemPrompt: system ?? PLAIN_REQUEST.system,
 					tools: tools ?? PLAIN_REQUEST.tools,
 					messages: converted,
-				},
+				}),
 				{
 					apiKey: "ksk_fixture_not_a_key",
 					region: "us-east-1",
@@ -134,6 +140,7 @@ const load = async (version: string, agent: string, ai: string) => {
 		markup,
 		dialect: getDialectDefinition as (name: string) => Body,
 		delta: host.delta,
+		reminders: host.reminders,
 		request,
 		/** The APIs `request` can build a request for in this version. */
 		apis: CUSTOM_HOST_APIS.filter(

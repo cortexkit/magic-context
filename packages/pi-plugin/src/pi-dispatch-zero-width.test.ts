@@ -133,6 +133,100 @@ const edit = (from: string | RegExp, to: string) => (body: Body) => {
 	return JSON.parse(after);
 };
 
+/** A request that continues the stored reply to the one before it. */
+/** The provider's stored reply. */
+const itemsOf = (words: string) => [
+	{
+		type: "message",
+		role: "assistant",
+		id: "msg_1",
+		status: "completed",
+		content: [{ type: "output_text", text: words, annotations: [] }],
+	},
+	{
+		type: "function_call",
+		id: "fc_1",
+		call_id: "call_1",
+		name: "read",
+		arguments: "{}",
+		status: "completed",
+	},
+];
+const editTool = {
+	...PLAIN_REQUEST.tools[1],
+	name: "edit",
+	editPayload: true,
+};
+const run = async (
+	host: GlyphHost,
+	model: Model,
+	later: string,
+	request?: GlyphRequest,
+	change: (delta: Body) => Body = (delta) => delta,
+	{
+		earlier = [],
+		calls = [],
+		words = "Reading.",
+	}: { earlier?: Message[]; calls?: Body[]; words?: string } = {},
+) => {
+	const items = itemsOf(words);
+	const before = stamp([...earlier, user("§1§ read it")]);
+	const time = before.length;
+	const reply = {
+		...answer(
+			model,
+			[
+				text(words),
+				{
+					type: "toolCall",
+					id: "call_1|fc_1",
+					name: "read",
+					arguments: {},
+				},
+				...calls,
+			],
+			{
+				responseId: "resp_1",
+				providerPayload: {
+					type: "openaiResponsesHistory",
+					provider: model.provider,
+					dt: true,
+					items,
+				},
+			},
+		),
+		timestamp: time + 1,
+	};
+	const after = [
+		...before,
+		reply,
+		{ ...result("call_1|fc_1", later), timestamp: time + 2 },
+		...calls.map(({ id }) => ({
+			...result(id, later),
+			timestamp: time + 3,
+		})),
+		{ ...user(`§2§ ${later}`), timestamp: time + 4 },
+	];
+	const session = guardedRequests(host.version, model, after);
+	await session.pass(before);
+	const first = await host.request(before, model as never, request);
+	expect(session.send(first)).toBeUndefined();
+	await session.answered(reply);
+	await session.pass(after);
+	const second = await host.request(after, model as never, request);
+	const delta = host.delta(first, items, second);
+	if (!delta) throw new Error("the host does not continue this request");
+	const input = change(delta);
+	return {
+		input: JSON.stringify(input),
+		refusal: session.send({
+			...second,
+			input,
+			previous_response_id: "resp_1",
+		}),
+	};
+};
+
 for (const host of hosts)
 	describe(`broken tags on Oh My Pi ${host.version}`, () => {
 		// Goes red when the spaces are left in on either side, or in one of the
@@ -248,6 +342,55 @@ describe("what the check still refuses", () => {
 	});
 });
 
+// Rows the host writes itself keep the message they come from under a symbol,
+// and a Kiro text is compared with that. Goes red when only the fields with a
+// name are read without the spaces.
+test("such a space in a text the host writes itself is sent", async () => {
+	const value = `a${SPACE}b <think>`;
+	const written: Message[] = [
+		{
+			role: "bashExecution",
+			command: `echo ${value}`,
+			output: value,
+			exitCode: 0,
+			cancelled: false,
+		},
+		{ role: "branchSummary", summary: value, fromId: "a" },
+		{ role: "fileMention", files: [{ path: "/tmp/a", content: value }] },
+		{
+			role: "custom",
+			customType: "skill-prompt",
+			content: "body",
+			display: true,
+			attribution: "user",
+			details: {
+				args: "x",
+				argsRichText: [value, { type: "image", n: 1, ref: 1 }],
+			},
+		},
+		{
+			...user("not read"),
+			richText: [value, { type: "image", n: 1, ref: 1 }, "."],
+		},
+	];
+	const model = gateway("kiro-api");
+	for (const row of written) {
+		const messages = stamp([
+			user("§1§ plain"),
+			answer(model, [text("plain")]),
+			row,
+			answer(model, [text("plain")]),
+			user("§2§ plain"),
+		]);
+		const { body, refusal } = await send(latest, model, messages);
+		expect(JSON.stringify(body)).toContain(SPACE);
+		expect([row.customType ?? row.role, refusal]).toEqual([
+			row.customType ?? row.role,
+			undefined,
+		]);
+	}
+});
+
 // Goes red when every such space is left out of a text: the message would be an
 // empty one, for which the check expects no row.
 test("a message that is nothing but such a space is still sent", async () => {
@@ -275,6 +418,32 @@ test("a first text that starts with a tag marks the request", async () => {
 			const { refusal } = await send(latest, model, stamp([user(first)]));
 			expect([api, first, refusal]).toEqual([api, first, undefined]);
 		}
+});
+
+// Goes red when text in the system prompt that only reads like a rewritten icon
+// without its zero-width space is taken for one: the notice would then be
+// expected there, and not behind the message.
+test("a system prompt with a broken token leaves the notice to the messages", async () => {
+	const system = [`Write ⟦U${SPACE}f0297⟧ for it.`];
+	for (const api of ["kiro-api", "anthropic-messages"] as const) {
+		const model = glyphModel(api);
+		const { body, refusal } = await send(
+			latest,
+			model,
+			conversation(model, ICON),
+			{ request: { system } },
+		);
+		expect(JSON.stringify(body)).toContain("<glyph-tokens>");
+		expect([api, refusal]).toEqual([api, undefined]);
+	}
+	const { input, refusal } = await run(
+		latest,
+		glyphModel("openai-responses"),
+		ICON,
+		{ system },
+	);
+	expect(input).toContain("<glyph-tokens>");
+	expect(refusal).toBeUndefined();
 });
 
 // Goes red when the check changes the request it reads.
@@ -337,93 +506,6 @@ describe("a session message among the rows of another extension", () => {
 
 // A continued request sends only what is new, and all of it is compared.
 describe("a continued request", () => {
-	const items = [
-		{
-			type: "message",
-			role: "assistant",
-			id: "msg_1",
-			status: "completed",
-			content: [{ type: "output_text", text: "Reading.", annotations: [] }],
-		},
-		{
-			type: "function_call",
-			id: "fc_1",
-			call_id: "call_1",
-			name: "read",
-			arguments: "{}",
-			status: "completed",
-		},
-	];
-	const editTool = {
-		...PLAIN_REQUEST.tools[1],
-		name: "edit",
-		editPayload: true,
-	};
-	const run = async (
-		host: GlyphHost,
-		model: Model,
-		later: string,
-		request?: GlyphRequest,
-		change: (delta: Body) => Body = (delta) => delta,
-		{ earlier = [], calls = [] }: { earlier?: Message[]; calls?: Body[] } = {},
-	) => {
-		const before = stamp([...earlier, user("§1§ read it")]);
-		const time = before.length;
-		const reply = {
-			...answer(
-				model,
-				[
-					text("Reading."),
-					{
-						type: "toolCall",
-						id: "call_1|fc_1",
-						name: "read",
-						arguments: {},
-					},
-					...calls,
-				],
-				{
-					responseId: "resp_1",
-					providerPayload: {
-						type: "openaiResponsesHistory",
-						provider: model.provider,
-						dt: true,
-						items,
-					},
-				},
-			),
-			timestamp: time + 1,
-		};
-		const after = [
-			...before,
-			reply,
-			{ ...result("call_1|fc_1", later), timestamp: time + 2 },
-			...calls.map(({ id }) => ({
-				...result(id, later),
-				timestamp: time + 3,
-			})),
-			{ ...user(`§2§ ${later}`), timestamp: time + 4 },
-		];
-		const session = guardedRequests(host.version, model, after);
-		await session.pass(before);
-		const first = await host.request(before, model as never, request);
-		expect(session.send(first)).toBeUndefined();
-		await session.answered(reply);
-		await session.pass(after);
-		const second = await host.request(after, model as never, request);
-		const delta = host.delta(first, items, second);
-		if (!delta) throw new Error("the host does not continue this request");
-		const input = change(delta);
-		return {
-			input: JSON.stringify(input),
-			refusal: session.send({
-				...second,
-				input,
-				previous_response_id: "resp_1",
-			}),
-		};
-	};
-
 	for (const host of hosts) {
 		// Goes red when the new messages, or what they are compared with, keep the
 		// spaces.
@@ -483,6 +565,88 @@ describe("a continued request", () => {
 			{ earlier: [result("gone", "orphan <think>")] },
 		);
 		expect(refusal).toBeUndefined();
+	});
+
+	// Goes red when the stored reply is put in front of the new messages with the
+	// spaces the model wrote: the check compares the whole conversation then.
+	test("a reply that repeats a broken tag is continued", async () => {
+		const { refusal } = await run(
+			latest,
+			gateway("openai-responses"),
+			"plain",
+			undefined,
+			undefined,
+			{ words: `The tag <${SPACE}think> is.` },
+		);
+		expect(refusal).toBeUndefined();
+	});
+
+	// For such an image the plugin asks the host for the whole request. The host
+	// gives it only when it finds its own new items unchanged, and then sends what
+	// the hook returned. Goes red when that is the copy without the spaces, or
+	// when the whole request is compared with them.
+	test("a request that has to be sent whole keeps its spaces", async () => {
+		const model = {
+			...glyphModel("openai-codex-responses"),
+			input: ["text"],
+			requiresGlyphTokenization: undefined,
+		};
+		const items = itemsOf("Reading.");
+		const before = stamp([
+			result("gone", "orphan <think>"),
+			user("§1§ read it"),
+		]);
+		const reply = {
+			...answer(
+				model,
+				[
+					text("Reading."),
+					{ type: "toolCall", id: "call_1|fc_1", name: "read", arguments: {} },
+				],
+				{
+					responseId: "resp_1",
+					providerPayload: {
+						type: "openaiResponsesHistory",
+						provider: model.provider,
+						dt: true,
+						items,
+					},
+				},
+			),
+			timestamp: 3,
+		};
+		const after = [
+			...before,
+			reply,
+			{ ...result("call_1|fc_1", "body <think>"), timestamp: 4 },
+			{
+				...user("§2§ look"),
+				content: [
+					text("§2§ look"),
+					{ type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" },
+				],
+				timestamp: 5,
+			},
+		];
+		const system = [`Never write <${SPACE}think>.`];
+		const session = guardedRequests(latest.version, model, after);
+		await session.pass(before);
+		const first = await latest.request(before, model as never, { system });
+		expect(session.send(first)).toBeUndefined();
+		await session.answered(reply);
+		await session.pass(after);
+		const whole = await latest.request(after, model as never, { system });
+		const delta = latest.delta(first, items, whole);
+		expect(JSON.stringify(delta)).toContain(`<${SPACE}think>`);
+		const frame = session.dispatch({
+			...whole,
+			input: delta,
+			previous_response_id: "resp_1",
+		});
+		expect(frame.input).toBe(delta);
+		frame.input = whole.input;
+		expect(JSON.parse(JSON.stringify(frame))).toEqual(whole);
+		expect(session.refusals).toEqual([]);
 	});
 
 	// The stored reply lacks a call that the message has, so the host writes the

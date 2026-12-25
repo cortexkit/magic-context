@@ -14,12 +14,13 @@ export function guardedRequests(
 	version: string,
 	model: Record<string, unknown>,
 	entries: Message[] = [],
+	cwd?: string,
 ) {
 	type Handler = (event: unknown, ctx: unknown) => unknown;
 	const handlers = new Map<string, Handler>();
 	const refusals: string[] = [];
 	let prepared: Message[] = [];
-	const base = fakeContext(crypto.randomUUID());
+	const base = fakeContext(crypto.randomUUID(), cwd);
 	const ctx = {
 		...base,
 		model,
@@ -44,12 +45,25 @@ export function guardedRequests(
 			async () => ({ messages: prepared }) as never,
 		),
 	);
+	const dispatch = (payload: Body): Body =>
+		handlers.get("before_provider_request")?.({ payload }, ctx);
 	return {
 		refusals,
-		async pass(messages: Message[]) {
+		/** One context pass; what it returns is what the host goes on with. */
+		async pass(messages: Message[]): Promise<Message[]> {
 			prepared = messages;
-			await handlers.get("context")?.({ messages: entries.slice() }, ctx);
+			const result = (await handlers.get("context")?.(
+				{ messages: entries.slice() },
+				ctx,
+			)) as { messages: Message[] };
+			return result.messages;
 		},
+		/** The session goes on in another folder. */
+		move(folder: string) {
+			ctx.cwd = folder;
+		},
+		/** What the hook returns in place of the request. */
+		dispatch,
 		/** The model's finished answer, as Oh My Pi reports it before the next request. */
 		async answered(message: Message) {
 			await handlers.get("assistant_message")?.({ message }, ctx);
@@ -57,10 +71,7 @@ export function guardedRequests(
 		/** The reason the request was refused for, or undefined when it may be sent. */
 		send(payload: Body): string | undefined {
 			const before = refusals.length;
-			const replaced = handlers.get("before_provider_request")?.(
-				{ payload },
-				ctx,
-			);
+			const replaced = dispatch(payload);
 			return replaced === undefined
 				? undefined
 				: (refusals[before] ?? "refused");
