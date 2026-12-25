@@ -7,7 +7,6 @@ import {
 import { piEncodeChainTail, piTailHoldsImage } from "./pi-dispatch-chain-tail";
 import type { PiChatHistoryModel } from "./pi-dispatch-chat-history";
 import { piChainDateReminders } from "./pi-dispatch-date-reminder";
-import { piWithoutMarkupSpaces } from "./pi-dispatch-zero-width";
 import {
 	piGlyphEncodedMessages,
 	piGlyphNoticeInMessages,
@@ -21,6 +20,7 @@ import {
 	piRichTextTailRefusal,
 } from "./pi-dispatch-rich-text-row";
 import { piDeduplicatedToolCallIds } from "./pi-dispatch-structure";
+import { piWithoutMarkupSpaces } from "./pi-dispatch-zero-width";
 import { ompVersionBefore } from "./pi-harness-kind";
 import { piProviderInput } from "./pi-provider-input";
 
