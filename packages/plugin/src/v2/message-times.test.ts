@@ -46,6 +46,8 @@ function fixture(count = 1000) {
 
 test("OC2 times cache reads only new or incomplete times on later passes", () => {
     const f = fixture();
+    // The cache keeps a time only when it is older than the clock's last second.
+    const clock = spyOn(Date, "now").mockReturnValue(1_800_000_000_000);
     const real = f.reader.messageTimes.bind(f.reader);
     const reads: string[][] = [];
     const spy = spyOn(f.reader, "messageTimes").mockImplementation((session, ids, versions) => {
@@ -75,6 +77,7 @@ test("OC2 times cache reads only new or incomplete times on later passes", () =>
         f.cache.pass("s")(f.reader, ids);
         expect(reads.flat()).toHaveLength(0);
     } finally {
+        clock.mockRestore();
         metadata.mockRestore();
         spy.mockRestore();
         f.cleanup();

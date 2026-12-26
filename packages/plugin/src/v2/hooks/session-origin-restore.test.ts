@@ -442,6 +442,20 @@ for (const covered of ["the oldest rows", "every row"] as const) {
                 record.replay.blocked = true;
                 const payload = JSON.stringify(record);
                 await f.hostStorage.set(key, { payload, digest: foldDigest(payload) });
+                // A request whose rows came from a store file that has been replaced since
+                // proves nothing about this one.
+                const replay = new NativeFoldReplay(
+                    nativeFoldCache(f.db),
+                    () => new V2StoreReader(process.env.OPENCODE_DB!),
+                    f.hostStorage,
+                    { protocol: 3 },
+                );
+                const draft = { sessionID: f.session, messages: [] } as unknown as SessionContext;
+                await replay.proveBlockedControls(draft, "the replaced store file");
+                expect(await f.hostStorage.get(key)).toEqual({
+                    payload,
+                    digest: foldDigest(payload),
+                });
                 await f.restart();
 
                 f.user("A prompt after the checkpoint, sent with another effort.", 500);
