@@ -768,3 +768,38 @@ fn loading_the_stored_sessions_asks_no_other_project() {
     assert!(!replica.apps.projects["project-3"].sessions.contains(&moved));
     assert!(replica.apps.projects["project-9"].sessions.contains(&moved));
 }
+
+/// A chat whose state isn't saved yet, or can't be read, is left out of the
+/// list only until its state can be read.
+#[test]
+fn a_session_joins_the_list_once_its_state_can_be_read() {
+    let fixture = Fixture::new();
+    let conn = Connection::open(fixture.dir.path().join("sessions.db")).unwrap();
+    let state: String = conn
+        .query_row(
+            "SELECT state FROM sessions WHERE session = 's-empty'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let mut replica = fixture.replica();
+    let mut list = || {
+        let params = json!({"project":EMPTY});
+        sessions(&replica.read("sessions.page", &params).unwrap())
+    };
+    conn.execute("DELETE FROM sessions WHERE session = 's-empty'", [])
+        .unwrap();
+    assert!(list().is_empty());
+    let save = |state: &str| {
+        conn.execute(
+            "INSERT OR REPLACE INTO sessions (runner, harness, session, state)
+             VALUES ('thalamus-harness', 'opencode2', 's-empty', ?1)",
+            [state],
+        )
+        .unwrap();
+    };
+    save("not a state");
+    assert!(list().is_empty());
+    save(&state);
+    assert_eq!(list(), ["s-empty"]);
+}

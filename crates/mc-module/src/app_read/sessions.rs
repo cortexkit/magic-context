@@ -40,8 +40,9 @@ pub(super) struct Project {
 pub(super) struct Apps {
     pub projects: HashMap<String, Project>,
     /// Each session's preset, read from its stored state the first time a
-    /// read needs it, and from each Setup. `None` for a session the module
-    /// serves tools to but does not compact.
+    /// read needs it, and from each Setup. `None` for a stored state that
+    /// names none: the module serves the session tools but does not compact
+    /// it.
     pub presets: HashMap<SessionRef, Option<String>>,
     pub attached: Option<Attachment>,
     /// The IANA name of the machine's time zone, whose local time dreamer
@@ -183,18 +184,19 @@ impl Replica {
         if let Some(preset) = self.apps.presets.get(key) {
             return preset.clone();
         }
-        let preset = self.store.as_ref().and_then(|conn| {
-            conn.query_row(
+        // A read that failed, or a session whose state isn't saved yet, says
+        // nothing about the next read: only the preset of a stored state is
+        // remembered.
+        let preset = self
+            .store
+            .as_ref()?
+            .query_row(
                 "SELECT json_extract(state, '$.preset') FROM sessions
                   WHERE runner = ?1 AND harness = ?2 AND session = ?3",
                 params![key.runner, key.harness, key.session],
                 |row| row.get::<_, Option<String>>(0),
             )
-            .optional()
-            .ok()
-            .flatten()
-            .flatten()
-        });
+            .ok()?;
         self.apps.presets.insert(key.clone(), preset.clone());
         preset
     }
