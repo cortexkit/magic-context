@@ -98,7 +98,9 @@ If you work across machines, you can manually copy `~/.local/share/cortexkit/mag
 
 ## Can I move a session from OpenCode to Pi or OMP?
 
-Yes. `doctor migrate` converts an existing OpenCode session into a Pi-compatible session file, carrying messages, compartments, and session facts with it. Project memories are already shared (same database, no migration needed).
+Yes. `doctor migrate` converts an existing OpenCode session into a Pi-compatible session file, carrying messages, compartments, session facts, and the session's own notes with it. Project memories are already shared (same database, no migration needed).
+
+This works for sessions on OpenCode 1 and OpenCode 2. The whole session is copied, up to its newest message. Messages you have undone are left out.
 
 ```bash
 npx @cortexkit/magic-context@latest doctor migrate \

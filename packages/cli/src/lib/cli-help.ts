@@ -118,9 +118,9 @@ export const COMMAND_HELP: Readonly<Record<string, CommandHelp>> = {
     },
     "doctor migrate": {
         description: "Copy an OpenCode session into a new Pi or Oh My Pi session.",
-        writes: "Creates a session JSONL file and copies Magic Context summaries and facts into context.db under the new session ID.",
+        writes: "Creates a session JSONL file and copies Magic Context summaries, facts and the session's own notes into context.db under the new session ID.",
         details:
-            "Keeps text, reasoning text, tool calls and results, and token counts. It omits file contents and reasoning signatures. If interrupted, the next migration or plain doctor run resumes or cleans up the incomplete copy.",
+            "Keeps text, reasoning text, tool calls and results, and token counts. It omits file contents, reasoning signatures and messages you have undone. If interrupted, the next migration or plain doctor run resumes or cleans up the incomplete copy.",
         required: "--from opencode --to <pi|omp> --session <id>",
         options: {
             "--from opencode": "Use OpenCode as the source (required).",

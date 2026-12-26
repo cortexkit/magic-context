@@ -3,7 +3,7 @@ title: Migrating between harnesses
 description: How to move an existing OpenCode session to Pi or OMP, carrying messages and Magic Context state with it.
 ---
 
-If you have an active OpenCode session and want to continue it in Pi or OMP, the `doctor migrate` command converts it into a Pi-compatible session file — including the session's messages, compartments, and session facts.
+If you have an active OpenCode session and want to continue it in Pi or OMP, the `doctor migrate` command converts it into a Pi-compatible session file — including the session's messages, compartments, session facts, and notes.
 
 :::note
 Migration currently supports **OpenCode → Pi/OMP** only. Reverse migration is not yet supported.
@@ -21,13 +21,26 @@ Migration currently supports **OpenCode → Pi/OMP** only. Reverse migration is 
 |---|---|
 | Message content (text, tool calls, reasoning) | ✅ Yes |
 | Token counts (input/output/cache) | ✅ Yes (needed for Pi's context usage display) |
+| Model | ✅ Yes. The session opens with the model you used last, if Pi or OMP can use it |
 | Compartments | ✅ Yes (remapped to Pi entry IDs) |
 | Session facts | ✅ Yes |
+| Notes of this session | ✅ Active notes are copied. Dismissed notes stay in OpenCode |
+| Smart notes | ✅ Always shared (they belong to the project) |
 | Project memories | ✅ Always shared (same database, no migration needed) |
 | File attachments | ⚠️ Replaced with `<file omitted: name>` markers |
 | Reasoning signatures | ❌ Stripped |
+| Messages you have undone | ❌ Left out, together with summaries that mention them |
 
-Project memories are **always shared** among OpenCode, Pi, and OMP sessions for the same project — they live in the shared database and do not need migration. Migration only copies session-level state (messages and compartments).
+Project memories are **always shared** among OpenCode, Pi, and OMP sessions for the same project — they live in the shared database and do not need migration. Migration only copies session-level state (messages, compartments, facts, and notes). The OpenCode session stays as it is.
+
+### Sessions on OpenCode 2
+
+You can migrate a session from OpenCode 1 or OpenCode 2. The command is the same.
+
+- The whole session is copied, up to its newest message. This includes messages from before and after an upgrade to OpenCode 2.
+- Sessions that you started or forked on OpenCode 2 can be migrated, too.
+- Compartments and facts from both versions are copied.
+- OpenCode's own instructions to the model are left out. They don't apply in Pi or OMP.
 
 ## Run the migration
 
@@ -67,7 +80,7 @@ npx @cortexkit/magic-context@latest doctor migrate \
 
 1. The migrator reads the OpenCode session from `~/.local/share/opencode/opencode.db`
 2. It converts the messages into Pi's JSONL format and writes the file to `~/.pi/agent/sessions/`
-3. Compartments and session facts are copied into the shared Magic Context database (`~/.local/share/cortexkit/magic-context/context.db`) under the new Pi session ID
+3. Compartments, session facts, and active notes are copied into the shared Magic Context database (`~/.local/share/cortexkit/magic-context/context.db`) under the new Pi session ID
 4. A compaction marker is inserted so Pi recognizes the boundary between migrated and new messages
 
 After migration, restart Pi. The new session will appear in Pi's session picker.

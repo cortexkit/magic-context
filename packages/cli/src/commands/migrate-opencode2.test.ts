@@ -4,6 +4,7 @@ import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Database } from "@magic-context/core/shared/sqlite";
+import { convertEntriesToRawMessages } from "@magic-context/pi-core/read-session-pi";
 import { createTestTempDirFromPath } from "../../../plugin/src/shared/test-temp-dir";
 import { type MigrateOpenCodeSessionToPiOptions, migrateOpenCodeSessionToPi } from "./migrate";
 
@@ -633,5 +634,59 @@ describe("the model that the copied chat opens with", () => {
         expect(change).not.toHaveProperty("role");
         expect(first?.parentId).toBe(change?.id);
         expect(models).toEqual(["opencode-zen/vendor/model"]);
+    });
+});
+
+describe("the chat's own notes", () => {
+    it("arrive with it, each pointing to the message that it was written after", () => {
+        const store = convertedStore();
+        store.row("msg_5", 50, "user", { text: "third question" });
+        const context = contextStore();
+        context.exec(`CREATE TABLE notes (
+            id INTEGER PRIMARY KEY, type TEXT, status TEXT, content TEXT, session_id TEXT,
+            project_path TEXT, created_at INTEGER, updated_at INTEGER, harness TEXT,
+            anchor_ordinal INTEGER
+        )`);
+        const add = (
+            content: string,
+            { type = "session", status = "active", session = CHAT, createdAt = 1, anchor = 1 } = {},
+        ) =>
+            context
+                .prepare(
+                    `INSERT INTO notes (type, status, content, session_id, created_at, updated_at, harness, anchor_ordinal)
+                     VALUES (?, ?, ?, ?, ?, 99, 'opencode', ?)`,
+                )
+                .run(type, status, content, session, createdAt, anchor || null);
+        add("written after the second question", { createdAt: 35, anchor: 700 });
+        add("written before everything", { createdAt: 5 });
+        add("points nowhere", { createdAt: 60, anchor: 0 });
+        add("done", { status: "dismissed" });
+        add("of the project", { type: "smart", status: "active" });
+        add("of another chat", { session: "ses_other" });
+
+        const { result, entries } = migrate(store, context, { targetHarness: "omp" });
+        expect(result.notesCopied).toBe(3);
+        const copied = context
+            .prepare(
+                "SELECT content, type, status, harness, created_at AS created, anchor_ordinal AS anchor FROM notes WHERE session_id = ? ORDER BY id",
+            )
+            .all(result.piSessionId) as Array<{ content: string; anchor: number | null }>;
+        const common = { type: "session", status: "active", harness: "omp" };
+        const question = entries.find(
+            (entry) => entry.message?.content[0]?.text === "second question",
+        );
+        const anchor = convertEntriesToRawMessages(entries).find(
+            (message) => message.id === question?.id,
+        )?.ordinal;
+        expect(anchor).toBeNumber();
+        expect(copied).toEqual([
+            { ...common, content: "written after the second question", created: 35, anchor },
+            { ...common, content: "written before everything", created: 5, anchor: null },
+            { ...common, content: "points nowhere", created: 60, anchor: null },
+        ] as never);
+        // The chat in OpenCode keeps its own.
+        expect(
+            context.prepare("SELECT COUNT(*) AS n FROM notes WHERE session_id = ?").get(CHAT),
+        ).toEqual({ n: 5 });
     });
 });

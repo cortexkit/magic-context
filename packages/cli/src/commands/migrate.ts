@@ -80,6 +80,8 @@ export interface MigrationResult {
     compartmentsCopied: number;
     /** Number of OpenCode session_facts copied to the new Pi session_id. */
     factsCopied: number;
+    /** Number of the chat's own active notes copied to the new Pi session_id. */
+    notesCopied: number;
     /** Number of compartment boundaries that were nearest-at-or-before remapped (vs exact match). */
     boundariesApproximated: number;
     compactionMarkerWritten: boolean;
@@ -230,6 +232,14 @@ interface CortexkitSessionFactRow {
     updated_at: number;
 }
 
+interface CortexkitNoteRow {
+    content: string;
+    created_at: number;
+    updated_at: number;
+    /** The number of the message that was the newest one when the note was written. */
+    anchor_ordinal: number | null;
+}
+
 const DEFAULT_PROVIDER = "openai-codex";
 const DEFAULT_MODEL = "gpt-5.5";
 const MIGRATION_COMPACTION_SUMMARY =
@@ -301,13 +311,14 @@ export function migrationKeyFor(sourceSessionId: string, targetHarness: string):
     return createHash("sha256").update(`${sourceSessionId}\n${targetHarness}`).digest("hex");
 }
 
-function hasMigrationJournal(db: DatabaseLike): boolean {
+function hasTable(db: DatabaseLike, name: string): boolean {
     return Boolean(
-        stmt(
-            db,
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'migration_pending'",
-        ).get(),
+        stmt(db, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name),
     );
+}
+
+function hasMigrationJournal(db: DatabaseLike): boolean {
+    return hasTable(db, "migration_pending");
 }
 
 /**
@@ -976,6 +987,7 @@ function remapEmptyStart(
 
 interface CopyMagicContextStateResult {
     factsCopied: number;
+    notesCopied: number;
     boundariesApproximated: number;
     lastCompartmentEndPiEntryId?: string;
 }
@@ -995,6 +1007,11 @@ interface RemappedCompartment {
     importance: number | null;
     episode_type: string | null;
     legacy: number;
+}
+
+/** A note of the source chat, with the Pi entry that was the newest when it was written. */
+interface RemappedNote extends CortexkitNoteRow {
+    anchorEntryId: string | undefined;
 }
 
 /**
@@ -1019,6 +1036,8 @@ interface CopyMagicContextStatePlan extends CopyMagicContextStateResult {
      * the rows whose messages didn't come along.
      */
     remappedCompartments: RemappedCompartment[];
+    /** Notes awaiting `anchor_ordinal` in the same way. */
+    remappedNotes: RemappedNote[];
     commit: (journalKey?: string) => void;
 }
 
@@ -1065,8 +1084,8 @@ function insertCompactionMarker(
 }
 
 /**
- * Copy compartments + session_facts from the source OpenCode session
- * into a new Pi session keyed by the migrated session UUID. Boundary
+ * Copy compartments, session_facts and the chat's own active notes from the
+ * source OpenCode session into a new Pi session keyed by the migrated session UUID. Boundary
  * IDs are remapped from OpenCode message ids to Pi entry ids (the
  * runtime path also stores entry.id; see read-session-pi.ts and
  * inject-compartments-pi.ts for the consumer).
@@ -1088,7 +1107,7 @@ function copyMagicContextState(args: {
     messageIdToFirstPiEntryId: Map<string, string>;
     messageIdToLastPiEntryId: Map<string, string>;
     /** Every migrated source message in chat order, also those without an entry. */
-    sourceMessageIds: readonly string[];
+    sourceMessages: readonly OpenCodeMessageRow[];
     /** Messages that the person undid. A summary that tells of one is left out. */
     undoneMessageIds: ReadonlySet<string>;
     now: number;
@@ -1132,8 +1151,8 @@ function copyMagicContextState(args: {
         .filter((fact) => fact.created_at < firstUndoneSummaryAt);
 
     const source: SourceMessageMap = {
-        messageIds: args.sourceMessageIds,
-        positions: new Map(args.sourceMessageIds.map((id, index) => [id, index])),
+        messageIds: args.sourceMessages.map((message) => message.id),
+        positions: new Map(args.sourceMessages.map((message, index) => [message.id, index])),
         firstPiEntryId: args.messageIdToFirstPiEntryId,
         lastPiEntryId: args.messageIdToLastPiEntryId,
     };
@@ -1178,20 +1197,47 @@ function copyMagicContextState(args: {
         });
     }
 
+    // Smart notes belong to the project, so the new chat sees them without a copy.
+    const hasNotes = hasTable(args.cortexkitDb, "notes");
+    const sourceNotes = hasNotes
+        ? stmt<CortexkitNoteRow>(
+              args.cortexkitDb,
+              `SELECT content, created_at, updated_at, anchor_ordinal
+                 FROM notes
+                WHERE session_id = ? AND type = 'session' AND status = 'active'
+             ORDER BY id ASC`,
+          ).all(args.sourceSessionId)
+        : [];
+    // The source and the copy count their messages differently, so the message is found
+    // again by the time of the note.
+    const remappedNotes = sourceNotes.map((note): RemappedNote => {
+        const newest = args.sourceMessages
+            .filter((message) => message.time_created <= note.created_at)
+            .at(-1);
+        return {
+            ...note,
+            anchorEntryId:
+                note.anchor_ordinal === null || !newest
+                    ? undefined
+                    : remapBoundaryId(newest.id, "end", source)?.piEntryId,
+        };
+    });
+
     const result: CopyMagicContextStateResult = {
         factsCopied: sourceFacts.length,
+        notesCopied: remappedNotes.length,
         boundariesApproximated,
         lastCompartmentEndPiEntryId: remappedCompartments.at(-1)?.end_message_id,
     };
 
     if (args.dryRun) {
-        return { ...result, remappedCompartments, commit: () => {} };
+        return { ...result, remappedCompartments, remappedNotes, commit: () => {} };
     }
 
     // Defer all writes into a single transaction the caller runs AFTER the Pi
-    // JSONL file persists. Insert compartments + facts under
+    // JSONL file persists. Insert compartments, facts and notes under
     // (harness=<target>, session_id=<new>). The shared DB schema includes
-    // `harness TEXT NOT NULL DEFAULT 'opencode'` on both tables, and
+    // `harness TEXT NOT NULL DEFAULT 'opencode'` on these tables, and
     // (session_id, sequence) is UNIQUE on compartments.
     const commit = (journalKey?: string) => {
         const insertCompartment = stmt(
@@ -1261,6 +1307,28 @@ function copyMagicContextState(args: {
                     args.targetHarness,
                 );
             }
+            if (hasNotes) {
+                stmt(
+                    args.cortexkitDb,
+                    "DELETE FROM notes WHERE session_id = ? AND type = 'session'",
+                ).run(args.piSessionId);
+                const insertNote = stmt(
+                    args.cortexkitDb,
+                    `INSERT INTO notes (
+       type, status, content, session_id, created_at, updated_at, harness, anchor_ordinal
+     ) VALUES ('session', 'active', ?, ?, ?, ?, ?, ?)`,
+                );
+                for (const note of remappedNotes) {
+                    insertNote.run(
+                        note.content,
+                        args.piSessionId,
+                        note.created_at,
+                        note.updated_at,
+                        args.targetHarness,
+                        note.anchor_ordinal,
+                    );
+                }
+            }
             if (journalKey !== undefined) {
                 // Advance the journal phase INSIDE this transaction: the sweep's
                 // roll-forward arm (db_committed ⇒ shared state committed) is
@@ -1286,7 +1354,7 @@ function copyMagicContextState(args: {
         }
     };
 
-    return { ...result, remappedCompartments, commit };
+    return { ...result, remappedCompartments, remappedNotes, commit };
 }
 
 /** The new chat's messages as the Pi runtime reader numbers them. */
@@ -1379,10 +1447,13 @@ function numberAsPiRuntime(entries: readonly PiJson[]): PiRuntimeMessages {
  * written).
  */
 function applyRuntimeOrdinals(
-    remappedCompartments: RemappedCompartment[],
+    { remappedCompartments, remappedNotes }: CopyMagicContextStatePlan,
     entries: readonly PiJson[],
 ): void {
     const { ids, ordinalByEntryId } = numberAsPiRuntime(entries);
+    for (const note of remappedNotes) {
+        note.anchor_ordinal = ordinalByEntryId.get(note.anchorEntryId ?? "") ?? null;
+    }
     let start = 1;
     const placed = remappedCompartments.filter((compartment) => {
         const end = ordinalByEntryId.get(compartment.end_message_id);
@@ -1549,10 +1620,11 @@ export function migrateOpenCodeSessionToPi(
             targetHarness,
             piSessionId,
         });
-        // Copy magic-context durable state (compartments + facts) to the
+        // Copy magic-context durable state (compartments, facts, notes) to the
         // new Pi session_id when the cortexkit DB is reachable.
         let copyResult: CopyMagicContextStateResult = {
             factsCopied: 0,
+            notesCopied: 0,
             boundariesApproximated: 0,
         };
         let plan: CopyMagicContextStatePlan | null = null;
@@ -1564,7 +1636,7 @@ export function migrateOpenCodeSessionToPi(
                 targetHarness,
                 messageIdToFirstPiEntryId: buildResult.messageIdToFirstPiEntryId,
                 messageIdToLastPiEntryId: buildResult.messageIdToLastPiEntryId,
-                sourceMessageIds: messages.map((message) => message.id),
+                sourceMessages: messages,
                 undoneMessageIds: source.undoneMessageIds,
                 now: now.getTime(),
                 dryRun: Boolean(opts.dryRun),
@@ -1581,7 +1653,7 @@ export function migrateOpenCodeSessionToPi(
         // (the compaction marker above has mutated it) in the runtime reader's
         // ordinal basis, so what the DB stores is exactly what the Pi read path
         // will consume.
-        if (plan) applyRuntimeOrdinals(plan.remappedCompartments, buildResult.entries);
+        if (plan) applyRuntimeOrdinals(plan, buildResult.entries);
 
         const jsonl = `${buildResult.entries.map((entry) => JSON.stringify(entry)).join("\n")}\n`;
 
@@ -1631,6 +1703,7 @@ export function migrateOpenCodeSessionToPi(
             undoneMessageCount: source.undoneMessageCount,
             compartmentsCopied: plan?.remappedCompartments.length ?? 0,
             factsCopied: copyResult.factsCopied,
+            notesCopied: copyResult.notesCopied,
             boundariesApproximated: copyResult.boundariesApproximated,
             compactionMarkerWritten: compactionMarker.written,
             compactionBoundaryEntryId: compactionMarker.boundaryEntryId,
@@ -1731,6 +1804,7 @@ export async function runMigrateCli(args: string[]): Promise<number> {
         console.log(`  bytes: ${result.byteCount}`);
         console.log(`  compartments copied: ${result.compartmentsCopied}`);
         console.log(`  session facts copied: ${result.factsCopied}`);
+        console.log(`  session notes copied: ${result.notesCopied}`);
         if (result.cortexkitSchemaVersionBefore !== undefined) {
             console.log(
                 `  Magic Context schema: v${result.cortexkitSchemaVersionBefore} → v${result.cortexkitSchemaVersionAfter}`,
