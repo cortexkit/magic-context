@@ -648,6 +648,20 @@ fn a_record_that_begins_late_is_enough_for_the_summaries_it_covers() {
     assert_eq!(positions.ordinal("opencode2", 4), Some(5));
 }
 
+/// The prompt can come back inside a summary's range: then the first number
+/// still fits and the last one doesn't.
+#[test]
+fn a_restored_prompt_inside_a_summary_moves_only_its_end() {
+    let db = snapshot();
+    summary(&db, "opencode2", 0, (1, "a"), (4, "d"));
+    for (ordinal, mid) in [(1, "a"), (2, "b"), (3, "c"), (4, "d"), (5, "e")] {
+        source_ordinal(&db, "opencode2", ordinal, mid);
+    }
+    let list = list_with_a_restored_prompt();
+    let positions = positions(&db, "opencode2", &list, None).unwrap();
+    assert_eq!(bounds(&positions), [(1, 5, "opencode2")]);
+}
+
 /// The runner's list leaves out an empty message. When a shifted summary ends
 /// on one, only the record says where it ends.
 #[test]
