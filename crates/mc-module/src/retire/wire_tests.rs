@@ -62,7 +62,6 @@ fn the_requests_are_the_samples_requests() {
 fn each_sample_reply_decodes_as_recorded() {
     let empty = decode_page(&reply_bytes(0)).unwrap();
     assert!(empty.chats.is_empty() && empty.caught_up && empty.next_cursor.is_none());
-    assert_eq!(empty.incarnation, "0123456789abcdef");
 
     let direct = decode_page(&reply_bytes(1)).unwrap();
     assert_eq!(direct.chats.len(), 2);
@@ -361,6 +360,10 @@ fn every_strictness_rule_makes_the_page_unreadable() {
         (
             "caught_up null",
             mutated(1, |r| r["result"]["caught_up"] = Value::Null),
+        ),
+        (
+            "an incarnation that is a number",
+            mutated(1, |r| r["result"]["incarnation"] = json!(2)),
         ),
         (
             "an empty agent id",

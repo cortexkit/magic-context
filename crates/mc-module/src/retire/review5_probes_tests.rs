@@ -335,7 +335,6 @@ async fn review5_defect_2_second_read_started_one_second_after_first_does_not_de
                         chats: vec![opened(RETIRED, RETIRED, HARNESS, GONE)],
                         next_cursor: Some("c1".into()),
                         caught_up: true,
-                        incarnation: "inc".into(),
                     }),
                     Some(c) => {
                         tokio::time::sleep(Duration::from_secs(4)).await;
@@ -350,7 +349,6 @@ async fn review5_defect_2_second_read_started_one_second_after_first_does_not_de
                             )],
                             next_cursor: next,
                             caught_up: true,
-                            incarnation: "inc".into(),
                         })
                     }
                 }
@@ -1129,7 +1127,6 @@ async fn review5_control_q1_five_conditions_paging_and_transport_guards() {
                     chats: vec![opened(RETIRED, RETIRED, "broca", GONE)],
                     next_cursor: Some("p2".into()),
                     caught_up: true,
-                    incarnation: "i1".into(),
                 }),
                 Some(_) => Ok(Page {
                     chats: vec![held_by(
@@ -1139,7 +1136,6 @@ async fn review5_control_q1_five_conditions_paging_and_transport_guards() {
                     )],
                     next_cursor: None,
                     caught_up: true,
-                    incarnation: "i1".into(),
                 }),
             }
         })
@@ -1183,7 +1179,6 @@ async fn review5_control_q1_five_conditions_paging_and_transport_guards() {
             chats: vec![opened(RETIRED, RETIRED, HARNESS, GONE)],
             next_cursor: next,
             caught_up: true,
-            incarnation: "i1".into(),
         })
     })
     .await;
@@ -1198,7 +1193,6 @@ async fn review5_control_q1_five_conditions_paging_and_transport_guards() {
             chats: Vec::new(),
             next_cursor: Some(format!("c{}", n + 1)),
             caught_up: true,
-            incarnation: "i1".into(),
         })
     })
     .await;

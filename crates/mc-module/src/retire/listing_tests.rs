@@ -12,7 +12,6 @@ fn page(session: &str, next: Option<&str>, caught_up: bool) -> Page {
         chats: vec![opened("agent-retired", "agent-retired", "pi", session)],
         next_cursor: next.map(str::to_owned),
         caught_up,
-        incarnation: "0123456789abcdef".into(),
     }
 }
 

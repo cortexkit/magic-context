@@ -50,7 +50,10 @@ struct Reply {
     chats: Vec<Chat>,
     next_cursor: Option<String>,
     caught_up: bool,
-    incarnation: String,
+    // Required on the wire, but the decision uses two complete reads,
+    // regardless of the incarnation each one reports.
+    #[serde(rename = "incarnation")]
+    _incarnation: String,
 }
 
 #[derive(Deserialize)]
@@ -241,7 +244,6 @@ pub(crate) fn decode_page(bytes: &[u8]) -> Result<Page, String> {
         chats,
         next_cursor: reply.next_cursor,
         caught_up: reply.caught_up,
-        incarnation: reply.incarnation,
     })
 }
 

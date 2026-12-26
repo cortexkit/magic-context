@@ -68,11 +68,6 @@ pub(crate) struct Page {
     pub chats: Vec<RetiredChat>,
     pub next_cursor: Option<String>,
     pub caught_up: bool,
-    /// Entorhinal's store incarnation. Read, and never compared: the
-    /// decision rests on two complete reads, whatever happened between
-    /// them.
-    #[allow(dead_code)]
-    pub incarnation: String,
 }
 
 /// How many pages one read follows at most: 1,000 pages, which at the 500
@@ -117,7 +112,7 @@ where
         match page.next_cursor {
             None => return Listing::Complete { chats, caught_up },
             Some(next) => {
-                if cursor.as_deref() == Some(next.as_str()) || !seen.insert(next.clone()) {
+                if !seen.insert(next.clone()) {
                     return Listing::Unknown("the list's cursor did not move on".into());
                 }
                 cursor = Some(next);
