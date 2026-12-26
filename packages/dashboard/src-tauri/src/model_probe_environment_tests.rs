@@ -69,6 +69,76 @@ esac
 }
 
 #[tokio::test]
+async fn login_shell_capture_works_without_and_operator() {
+    let cwd = tempfile::tempdir().unwrap();
+    let shell = write_test_executable(
+        "login-shell",
+        r#"#!/bin/sh
+case "$3" in *'&&'*) exit 12 ;; esac
+export MC_SHELL_WITHOUT_AND=present
+eval "$3"
+"#,
+        "",
+    );
+    let ProbeEnvironment::LoginShell(env) = capture(&shell, cwd.path()).await.unwrap() else {
+        panic!("expected a login shell snapshot");
+    };
+    assert!(env.vars.contains_key(OsStr::new("MC_SHELL_WITHOUT_AND")));
+}
+
+#[tokio::test]
+async fn pi_and_omp_list_directly_when_login_shell_snapshot_fails() {
+    let cwd = tempfile::tempdir().unwrap();
+    let shell = write_test_executable("login-shell", "#!/bin/sh\nexit 1\n", "");
+    let opencode = write_test_executable(
+        "opencode",
+        "#!/bin/sh\nprintf 'opencode/forbidden\\n'\n: > opencode-called\n",
+        "",
+    );
+    let pi = write_test_executable(
+        "pi",
+        r#"#!/bin/sh
+[ "$MC_DASHBOARD_ONLY" = fixture ] && [ -z "${XPC_SERVICE_NAME+x}" ] || exit 1
+[ "$*" = '--list-models' ] || exit 2
+printf 'pi/fixture\n'
+"#,
+        "",
+    );
+    let omp = write_test_executable(
+        "omp",
+        r#"#!/bin/sh
+[ "$MC_DASHBOARD_ONLY" = fixture ] && [ -z "${XPC_SERVICE_NAME+x}" ] || exit 1
+[ "$*" = 'models --json' ] || exit 2
+printf '%s\n' '{"models":[{"selector":"omp/fixture"}]}'
+"#,
+        "",
+    );
+    let mut process_env = crate::test_env::EnvGuard::new();
+    process_env.set("MC_DASHBOARD_ONLY", "fixture");
+    process_env.set("XPC_SERVICE_NAME", "com.example.dashboard");
+    let env = capture(&shell, cwd.path()).await;
+    assert!(env.is_err());
+
+    let catalog = load_model_catalogs_with(
+        &OpencodeEnrichment::default(),
+        Some(cwd.path().to_owned()),
+        &env,
+        vec![opencode.to_str().unwrap().to_owned()],
+        vec![pi.to_str().unwrap().to_owned()],
+        vec![omp.to_str().unwrap().to_owned()],
+    )
+    .await;
+    assert_eq!(catalog.pi, ["pi/fixture"]);
+    assert_eq!(catalog.omp, ["omp/fixture"]);
+    assert!(catalog.opencode.is_empty());
+    assert_eq!(
+        catalog.opencode_error.as_deref(),
+        Some(NO_LOGIN_SHELL_ENVIRONMENT)
+    );
+    assert!(!cwd.path().join("opencode-called").exists());
+}
+
+#[tokio::test]
 async fn login_shell_startup_and_shutdown_output_is_not_captured() {
     let cwd = tempfile::tempdir().unwrap();
     let shell = write_test_executable(

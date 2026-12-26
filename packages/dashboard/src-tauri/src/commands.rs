@@ -880,8 +880,7 @@ const NO_LOGIN_SHELL_ENVIRONMENT: &str =
 enum ProbeEnvironment {
     #[cfg(unix)]
     LoginShell(Arc<LoginShellEnvironment>),
-    #[cfg(any(not(unix), test))]
-    Inherited,
+    DashboardProcess,
 }
 
 impl ProbeEnvironment {
@@ -891,8 +890,10 @@ impl ProbeEnvironment {
             Self::LoginShell(env) => {
                 _command.env_clear().envs(&env.vars);
             }
-            #[cfg(any(not(unix), test))]
-            Self::Inherited => {}
+            Self::DashboardProcess => {
+                #[cfg(unix)]
+                _command.env_clear().envs(dashboard_probe_vars());
+            }
         }
     }
 
@@ -906,8 +907,7 @@ impl ProbeEnvironment {
                 self.apply(&mut command);
                 run_bounded_command(command, PROBE_TIMEOUT).await
             }
-            #[cfg(any(not(unix), test))]
-            Self::Inherited => None,
+            Self::DashboardProcess => None,
         }
     }
 }
@@ -926,7 +926,7 @@ async fn model_probe_environment(_cwd: Option<&Path>) -> Result<ProbeEnvironment
     }
     #[cfg(not(unix))]
     {
-        Ok(ProbeEnvironment::Inherited)
+        Ok(ProbeEnvironment::DashboardProcess)
     }
 }
 
@@ -938,8 +938,10 @@ struct LoginShellEnvironment {
 
 // Some shells print greetings or diagnostics on stdout before (or after) the
 // command. NUL-delimited markers can't be confused with environment records.
+// Let printf interpret the escapes and use semicolons even in shells without &&.
 #[cfg(unix)]
-const SHELL_ENV_COMMAND: &str = r"/usr/bin/printf '\000MC_ENV_BEGIN\000' && /usr/bin/env -0 && /usr/bin/printf 'MC_ENV_END\000'";
+const SHELL_ENV_COMMAND: &str =
+    r"/usr/bin/printf '\000MC_ENV_BEGIN\000'; /usr/bin/env -0; /usr/bin/printf 'MC_ENV_END\000'";
 
 #[cfg(unix)]
 async fn read_login_shell_environment(
@@ -953,8 +955,7 @@ async fn read_login_shell_environment(
     cache
         .get_or_try_init(|| async {
             let shell = shell.filter(|shell| !shell.is_empty()).ok_or(())?;
-            let mut vars = std::env::vars_os().collect();
-            remove_dashboard_markers(&mut vars);
+            let vars = dashboard_probe_vars();
             for timeout in timeouts {
                 let mut command = login_shell_command(shell, SHELL_ENV_COMMAND, cwd);
                 command.env_clear().envs(&vars);
@@ -998,6 +999,13 @@ fn parse_login_shell_environment(stdout: &[u8]) -> Option<BTreeMap<OsString, OsS
         );
     }
     None
+}
+
+#[cfg(unix)]
+fn dashboard_probe_vars() -> BTreeMap<OsString, OsString> {
+    let mut vars = std::env::vars_os().collect();
+    remove_dashboard_markers(&mut vars);
+    vars
 }
 
 #[cfg(unix)]
@@ -1067,8 +1075,15 @@ fn login_shell_command(
     command: &str,
     cwd: Option<&Path>,
 ) -> tokio::process::Command {
+    let shell = shell.as_ref();
     let mut shell_command = tokio::process::Command::new(shell);
-    shell_command.arg("-l").arg("-c").arg(command);
+    // csh and tcsh only accept -l by itself. A leading dash in argv[0]
+    // selects login mode without taking away the -c option.
+    match Path::new(shell).file_name().and_then(OsStr::to_str) {
+        Some("csh" | "tcsh") => shell_command.arg0("-tcsh"),
+        _ => shell_command.arg("-l"),
+    };
+    shell_command.arg("-c").arg(command);
     if let Some(cwd) = cwd {
         shell_command.current_dir(cwd);
     }
@@ -1797,9 +1812,15 @@ async fn probe_opencode_models(
     timeout: std::time::Duration,
     cwd: &Path,
 ) -> Result<Vec<String>, String> {
-    probe_opencode_catalog(bin, timeout, false, cwd, &ProbeEnvironment::Inherited)
-        .await
-        .map(|catalog| catalog.models)
+    probe_opencode_catalog(
+        bin,
+        timeout,
+        false,
+        cwd,
+        &ProbeEnvironment::DashboardProcess,
+    )
+    .await
+    .map(|catalog| catalog.models)
 }
 
 async fn discover_opencode_models_with<F, T>(
@@ -1891,25 +1912,38 @@ pub async fn get_model_catalogs(state: State<'_, AppState>) -> Result<ModelCatal
 pub(crate) async fn load_model_catalogs(state: &AppState) -> ModelCatalogs {
     let cwd = opencode_probe_dir();
     let env = model_probe_environment(cwd.as_deref()).await;
+    load_model_catalogs_with(
+        &state.opencode_enrichment,
+        cwd,
+        &env,
+        opencode_cli_candidates(),
+        pi_cli_candidates(),
+        omp_cli_candidates(),
+    )
+    .await
+}
+
+async fn load_model_catalogs_with(
+    enrichment: &OpencodeEnrichment,
+    cwd: Option<PathBuf>,
+    env: &Result<ProbeEnvironment, ()>,
+    opencode_candidates: Vec<String>,
+    pi_candidates: Vec<String>,
+    omp_candidates: Vec<String>,
+) -> ModelCatalogs {
+    // Unlike OpenCode, these probes don't start a shared service. They can
+    // still try their direct candidates when the login shell is unavailable.
+    let dashboard_env = ProbeEnvironment::DashboardProcess;
+    let pi_omp_env = env.as_ref().unwrap_or(&dashboard_env);
     let (opencode, pi, omp) = tokio::join!(
         discover_opencode_models_with(cwd, |cwd| discover_opencode_catalog(
-            &state.opencode_enrichment,
+            enrichment,
             cwd,
-            opencode_cli_candidates(),
-            &env,
+            opencode_candidates,
+            env,
         )),
-        async {
-            match &env {
-                Ok(env) => discover_pi_models(env).await,
-                Err(()) => Vec::new(),
-            }
-        },
-        async {
-            match &env {
-                Ok(env) => get_available_omp_models(env).await,
-                Err(()) => Vec::new(),
-            }
-        },
+        discover_pi_models(pi_candidates, pi_omp_env),
+        get_available_omp_models(omp_candidates, pi_omp_env),
     );
     let (catalog, request, error) = match opencode {
         Ok((catalog, request)) => (catalog, request, None),
@@ -2022,8 +2056,8 @@ pub fn parse_omp_models_output(text: &str) -> Vec<String> {
     models.into_iter().collect()
 }
 
-async fn get_available_omp_models(env: &ProbeEnvironment) -> Vec<String> {
-    let candidates = if cfg!(target_os = "windows") {
+fn omp_cli_candidates() -> Vec<String> {
+    if cfg!(target_os = "windows") {
         let appdata = std::env::var("APPDATA").unwrap_or_default();
         let userprofile = std::env::var("USERPROFILE").unwrap_or_default();
         let mut list = Vec::new();
@@ -2050,8 +2084,10 @@ async fn get_available_omp_models(env: &ProbeEnvironment) -> Vec<String> {
             format!("{}/.asdf/shims/omp", home),
             format!("{}/.volta/bin/omp", home),
         ]
-    };
+    }
+}
 
+async fn get_available_omp_models(candidates: Vec<String>, env: &ProbeEnvironment) -> Vec<String> {
     for bin in &candidates {
         if let Some(text) = run_bounded_binary(bin, &["models", "--json"], env).await {
             let models = parse_omp_models_output(&text);
@@ -2078,7 +2114,7 @@ async fn get_available_omp_models(env: &ProbeEnvironment) -> Vec<String> {
     Vec::new()
 }
 
-async fn discover_pi_models(env: &ProbeEnvironment) -> Vec<String> {
+fn pi_cli_candidates() -> Vec<String> {
     // GUI apps on macOS don't inherit shell PATH; try common locations.
     //
     // The first candidate is `~/.pi/bin/pi` because that's the path the
@@ -2086,7 +2122,7 @@ async fn discover_pi_models(env: &ProbeEnvironment) -> Vec<String> {
     // launcher's $PATH on macOS. Additional fallback paths cover pre-CI
     // installs, custom installs, Homebrew on Intel + ARM, and shell-PATH
     // discovery for users who launched from a terminal.
-    let candidates = if cfg!(target_os = "windows") {
+    if cfg!(target_os = "windows") {
         let userprofile = std::env::var("USERPROFILE").unwrap_or_default();
         let appdata = std::env::var("APPDATA").unwrap_or_default();
         let localappdata = std::env::var("LOCALAPPDATA").unwrap_or_default();
@@ -2127,8 +2163,10 @@ async fn discover_pi_models(env: &ProbeEnvironment) -> Vec<String> {
             format!("{}/.asdf/shims/pi", home),
             format!("{}/.volta/bin/pi", home),
         ]
-    };
+    }
+}
 
+async fn discover_pi_models(candidates: Vec<String>, env: &ProbeEnvironment) -> Vec<String> {
     for bin in &candidates {
         if let Some(text) = run_bounded_binary(bin, &["--list-models"], env).await {
             let models = parse_pi_models_output(&text);
@@ -2374,7 +2412,7 @@ mod model_probe_environment_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::ProbeEnvironment::Inherited;
+    use super::ProbeEnvironment::DashboardProcess;
     use super::{
         opencode_desktop_detected_for_env, parse_omp_models_output, parse_opencode_models_output,
         parse_pi_models_output, pick_first_line, prepare_embedding_probe_options,
@@ -2528,11 +2566,11 @@ mod tests {
             run_bounded_binary(
                 "cmd",
                 &["/C", "timeout", "/t", "30", "/nobreak"],
-                &Inherited,
+                &DashboardProcess,
             )
             .await
         } else {
-            run_bounded_binary("sleep", &["30"], &Inherited).await
+            run_bounded_binary("sleep", &["30"], &DashboardProcess).await
         };
         assert!(result.is_none());
         assert!(
@@ -2645,7 +2683,7 @@ mod tests {
             "opencode",
             &["models", "--verbose"],
             dir.path(),
-            &Inherited,
+            &DashboardProcess,
         );
         let std_command = command.as_std();
         assert_eq!(std_command.get_current_dir(), Some(dir.path()));
@@ -2868,7 +2906,7 @@ mod tests {
                 std::time::Duration::from_secs(5),
                 verbose,
                 dir.path(),
-                &Inherited,
+                &DashboardProcess,
             )
             .await
             .unwrap();
@@ -2910,7 +2948,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let shim = dir.path().join("opencode.cmd");
         std::fs::write(&shim, "@echo off\r\necho probe-opencode 9.9.9\r\n").expect("write shim");
-        let out = run_bounded_binary(&shim.to_string_lossy(), &["--version"], &Inherited).await;
+        let out =
+            run_bounded_binary(&shim.to_string_lossy(), &["--version"], &DashboardProcess).await;
         assert_eq!(
             out.as_deref().map(str::trim),
             Some("probe-opencode 9.9.9"),
@@ -3019,7 +3058,7 @@ mod tests {
             std::time::Duration::from_secs(2),
             true,
             &std::env::temp_dir(),
-            &Inherited,
+            &DashboardProcess,
         )
         .await
         .unwrap();
@@ -3072,7 +3111,7 @@ esac
                     let catalog = super::probe_legacy_opencode_catalog(
                         bin.to_str().unwrap(),
                         &cwd,
-                        &Inherited,
+                        &DashboardProcess,
                     )
                     .await?;
                     Ok((
@@ -3081,7 +3120,7 @@ esac
                     ))
                 },
                 budget,
-                Inherited,
+                DashboardProcess,
             )
             .await
             .unwrap();
@@ -3243,7 +3282,7 @@ esac
                 PathBuf::new(),
                 std::future::ready(Err("legacy failed".into())),
                 super::OPENCODE_ENRICHMENT_BUDGET,
-                Inherited,
+                DashboardProcess,
             ),
         )
         .await
@@ -3318,7 +3357,7 @@ esac
         let store = super::OpencodeEnrichment::default();
         let legacy = || async {
             Ok((
-                super::probe_legacy_opencode_catalog(bin, cwd.path(), &Inherited).await?,
+                super::probe_legacy_opencode_catalog(bin, cwd.path(), &DashboardProcess).await?,
                 super::OpencodeProbe::Direct(bin.into()),
             ))
         };
@@ -3328,7 +3367,7 @@ esac
                 cwd.path().to_owned(),
                 legacy(),
                 super::OPENCODE_ENRICHMENT_BUDGET,
-                Inherited,
+                DashboardProcess,
             )
             .await
             .unwrap();
@@ -3358,7 +3397,7 @@ esac
                     ))
                 },
                 super::OPENCODE_ENRICHMENT_BUDGET,
-                Inherited,
+                DashboardProcess,
             )
             .await;
         assert!(store.take(&first_id.unwrap()).await.is_none());
@@ -3517,7 +3556,7 @@ eval "$3"
                         ))
                     },
                     super::OPENCODE_ENRICHMENT_BUDGET,
-                    Inherited,
+                    DashboardProcess,
                 )
                 .await
                 .unwrap();
@@ -3565,7 +3604,7 @@ esac
             super::probe_opencode_v2_catalog(
                 bin.to_str().unwrap(),
                 &dir,
-                &Inherited,
+                &DashboardProcess,
                 start + super::OPENCODE_ENRICHMENT_BUDGET,
                 cancelled,
             )
@@ -3625,7 +3664,7 @@ printf '%s\n' '[{"providerID":"p","id":"m"}]'
         super::probe_opencode_v2_catalog(
             bin,
             cwd,
-            &Inherited,
+            &DashboardProcess,
             super::Instant::now() + super::OPENCODE_ENRICHMENT_BUDGET,
             cancelled,
         )
@@ -3636,7 +3675,7 @@ printf '%s\n' '[{"providerID":"p","id":"m"}]'
     fn opencode_catalog_windows_cmd_shim_uses_one_directory_argument() {
         let shim = r"C:\Tools (dev)\opencode.cmd";
         let cwd = Path::new(r"C:\Projects\team & (dev)'s notes");
-        let command = super::opencode_v2_catalog_command(shim, cwd, &Inherited).unwrap();
+        let command = super::opencode_v2_catalog_command(shim, cwd, &DashboardProcess).unwrap();
         assert_eq!(command.as_std().get_program(), shim);
         assert_eq!(command.as_std().get_current_dir(), Some(cwd));
         assert_eq!(
@@ -3697,7 +3736,7 @@ Start-Sleep -Seconds 25
             shim.to_str().unwrap(),
             &["api"],
             root.path(),
-            &Inherited,
+            &DashboardProcess,
         );
         let probe = tokio::spawn(async move {
             super::run_enrichment_command(
@@ -3775,11 +3814,11 @@ echo [{"providerID":"p","id":"m","variants":[{"id":"high"}]}]
         )
         .unwrap();
         let shim = shim.to_str().unwrap();
-        let catalog = super::probe_legacy_opencode_catalog(shim, &cwd, &Inherited)
+        let catalog = super::probe_legacy_opencode_catalog(shim, &cwd, &DashboardProcess)
             .await
             .unwrap();
         assert_eq!(catalog.models, ["p/legacy", "p/m"]);
-        let mut api = super::opencode_v2_catalog_command(shim, &cwd, &Inherited).unwrap();
+        let mut api = super::opencode_v2_catalog_command(shim, &cwd, &DashboardProcess).unwrap();
         let received = cwd.join("received-argument");
         match api.output().await {
             Ok(output) => {
