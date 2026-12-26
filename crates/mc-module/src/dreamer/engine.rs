@@ -54,6 +54,7 @@ mod roots;
 mod route_retry;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use rusqlite::TransactionBehavior;
 use serde_json::{json, Value};
@@ -88,9 +89,19 @@ const BATCH_PANICKED: &str = "the batch panicked";
 /// A stalled writer can still be alive when its lock expires.
 const LOCK_MS: i64 = run::RUN_TIMEOUT.as_millis() as i64 + 5 * 60_000;
 
+/// How long [`Engine::finish_due`] waits between its tries to record the end of
+/// a run.
+const SETTLE_PAUSES: [Duration; 5] = [
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(3),
+    Duration::from_secs(10),
+    Duration::from_secs(30),
+];
+
 /// How often the engine looks for due tasks. A schedule names minutes, so a
 /// task starts within a minute of its slot.
-pub const TICK: std::time::Duration = std::time::Duration::from_secs(60);
+pub const TICK: Duration = Duration::from_secs(60);
 const NIGHTLY_ROUTING_REFUSAL_LIMIT: u8 = 10;
 /// When a primer's child fails without its model answering, only that primer
 /// may be affected, or the provider may be down for all of them. The next
@@ -1937,7 +1948,7 @@ impl Engine {
             ),
         };
         close(leases).await;
-        let next_due = self.finish_due(db, &due, run, &end);
+        let next_due = self.finish_due(db, &due, run, &end).await;
         if end.pre_admission_route_wait
             && end.outcome == "waiting"
             && end.error.as_deref() == Some(run::NO_AVAILABLE_MODEL)
@@ -2032,16 +2043,16 @@ impl Engine {
     }
 
     /// Record the run and its schedule together, then release the owner's lock.
-    fn finish_due(
+    /// Until that is recorded the run counts as running and its slot as due, so
+    /// the next round would pay for the same work again. A store that another
+    /// writer holds is therefore asked again for a while.
+    async fn finish_due(
         &self,
         db: &ContextDb,
         due: &store::Due,
         run: Option<i64>,
         end: &RunEnd,
     ) -> Option<i64> {
-        if end.panicked || end.outcome == "failed" {
-            self.free_keeper(db, &due.owner);
-        }
         self.route_retries
             .lock()
             .expect("dreamer route waits")
@@ -2088,22 +2099,36 @@ impl Engine {
         // otherwise (skipped by a later round because its project lost its
         // pack meanwhile, or settled by another process) leaves that result
         // as it is.
-        let now = now_ms();
-        let next_due = match db.with_connection(|conn| match run {
-            Some(run) => store::finish_slot(conn, due, run, end, &settled, now, &self.holder),
-            None => store::settle_slot(conn, due, &settled, None, now).map(|_| None),
-        }) {
-            Ok(next_due) => next_due,
-            Err(error) => {
-                tracing::warn!(
-                    task = %due.task,
-                    owner_id = %due.owner.owner_id,
-                    %error,
-                    "ck-mc: dreamer: settling a task for its owner failed"
-                );
-                None
+        let mut pauses = SETTLE_PAUSES.iter();
+        let next_due = loop {
+            let now = now_ms();
+            let settling = db.with_connection(|conn| match run {
+                Some(run) => store::finish_slot(conn, due, run, end, &settled, now, &self.holder),
+                None => store::settle_slot(conn, due, &settled, None, now).map(|_| None),
+            });
+            match settling {
+                Ok(next_due) => break next_due,
+                Err(error) => {
+                    let pause = pauses.next();
+                    tracing::warn!(
+                        task = %due.task,
+                        owner_id = %due.owner.owner_id,
+                        %error,
+                        tried_again = pause.is_some(),
+                        "ck-mc: dreamer: settling a task for its owner failed"
+                    );
+                    let Some(pause) = pause else {
+                        break None;
+                    };
+                    tokio::time::sleep(*pause).await;
+                }
             }
         };
+        // After the settling, because what kept the store busy then would have
+        // stopped this as well.
+        if end.panicked || end.outcome == "failed" {
+            self.free_keeper(db, &due.owner);
+        }
         self.unlock_owner(db, &due.owner);
         tell(db, &due.owner);
         next_due
@@ -2357,7 +2382,7 @@ impl Engine {
                 }
             })
             .await;
-            engine.finish_due(&db, &due, Some(run_id), &end);
+            engine.finish_due(&db, &due, Some(run_id), &end).await;
             engine.release(std::slice::from_ref(&due.owner));
         });
         Ok((task, run_id))
@@ -2915,7 +2940,7 @@ impl Engine {
             };
             // The project the run runs with may lose its pack between the
             // check above and the write; the gate then discards the answer.
-            let accepted = result.is_ok();
+            let mut accepted = result.is_ok();
             let written = match result {
                 Ok(reply) => {
                     answered += 1;
@@ -3112,6 +3137,41 @@ impl Engine {
                     return;
                 }
             };
+            let written = match written {
+                // The other batches don't build on this one's write, so they
+                // go on; a later run sends this one behind them.
+                Gated::Failed(error)
+                    if write_panicked.get()
+                        && (stands_alone || can_defer || batch.primer_id().is_some()) =>
+                {
+                    let ids = batch.memory_ids();
+                    if let Some(Value::Object(entry)) = end.batches.last_mut() {
+                        entry.insert("error".into(), json!(error));
+                        entry.insert("deferred_memory_ids".into(), json!(ids));
+                    }
+                    end.dropped
+                        .push(super::dropped::Kind::Unreadable.reason(format!(
+                            "{}: put aside, to be tried again after the others: {error}",
+                            batch_name(&ids, at, batches.len())
+                        )));
+                    accepted = false;
+                    answered -= 1;
+                    first_put_aside.get_or_insert(error);
+                    if again {
+                        continue;
+                    }
+                    if batch.tried_again() {
+                        order.push((at, true));
+                    }
+                    // Without this the write of a batch behind it would move a
+                    // task's saved place past the lost answer.
+                    self.commit(db, &gate, |tx| {
+                        batch.pass_over(tx)?;
+                        Ok(Default::default())
+                    })
+                }
+                written => written,
+            };
             match written {
                 Gated::Written((applied, cue_writes)) => {
                     if !cue_writes.is_empty() {
@@ -3159,28 +3219,6 @@ impl Engine {
                         whose(&due.owner)
                     ));
                     return;
-                }
-                // The other batches don't build on this one's write, so they
-                // go on; a later run sends this one behind them.
-                Gated::Failed(error)
-                    if write_panicked.get()
-                        && (stands_alone || can_defer || batch.primer_id().is_some()) =>
-                {
-                    let ids = batch.memory_ids();
-                    if let Some(Value::Object(entry)) = end.batches.last_mut() {
-                        entry.insert("error".into(), json!(error));
-                        entry.insert("deferred_memory_ids".into(), json!(ids));
-                        if let Some(primer) = batch.primer_id() {
-                            entry.insert("unsaved_primer_id".into(), json!(primer));
-                        }
-                    }
-                    end.dropped
-                        .push(super::dropped::Kind::Unreadable.reason(format!(
-                            "{}: put aside, to be tried again after the others: {error}",
-                            batch_name(&ids, at, batches.len())
-                        )));
-                    answered -= 1;
-                    first_put_aside.get_or_insert(error);
                 }
                 Gated::Failed(error) => {
                     end.outcome = "failed".into();

@@ -261,6 +261,9 @@ async fn classify_waits_before_it_asks_again_about_a_memory_no_reply_answers() {
         assert_eq!(sent.len(), 1);
         assert!(sent[0].contains("[1] ARCHITECTURE"));
     }
+    // A search that finds the memory changes nothing about that.
+    db.with_connection(|conn| crate::search::sources::count_retrievals(conn, &[1]))
+        .unwrap();
     assert!(night(&engine, &db, &settings, &[]).await.is_empty());
     assert_eq!(outcomes(&db)[3], "nothing_to_do");
 
@@ -282,6 +285,34 @@ async fn classify_waits_before_it_asks_again_about_a_memory_no_reply_answers() {
     assert_eq!(sent.len(), 1);
     assert!(sent[0].contains("[1] ARCHITECTURE"));
     assert!(night(&engine, &db, &settings, &[]).await.is_empty());
+}
+
+/// The runs before a change of its text asked about something else, so the
+/// memory is asked about again at once.
+#[tokio::test]
+async fn classify_asks_again_about_a_memory_whose_text_changed() {
+    let (_dir, db) = store();
+    insert(&db, &architecture(1..=2));
+    let settings = Settings::default();
+    let engine = engine_of(&db, Box::new(Classify), &settings);
+    let nothing = || [Ends::Reply("<classify></classify>")];
+    night(&engine, &db, &settings, &[classified(2..=2)]).await;
+    for _ in 0..2 {
+        night(&engine, &db, &settings, &nothing()).await;
+    }
+    assert!(night(&engine, &db, &settings, &[]).await.is_empty());
+    db.with_connection(|conn| {
+        conn.execute(
+            "INSERT INTO memory_history(memory_id, revision, previous_text, after_text, applied_at,
+                                        reason, evidence_json, source_ids_json, decision_key)
+             VALUES (1, 1, 'Fact 0.', 'Fact 1.', ?1, 'edited', '[]', '[]', 'edit-1')",
+            [now_ms() + 1],
+        )
+    })
+    .unwrap();
+    let sent = night(&engine, &db, &settings, &nothing()).await;
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].contains("[1] ARCHITECTURE"));
 }
 
 /// Sixty-one rules in two parts of one category, and a name in a later one.
@@ -349,6 +380,115 @@ async fn curate_comes_back_once_to_a_part_it_put_aside() {
     let sent = night(&engine, &db, &settings, &[refused(), NO_CHANGE, refused()]).await;
     assert_eq!(sent.len(), 3);
     assert_eq!(outcomes(&db)[1], "nothing_to_do");
+}
+
+/// Curate, whose first write panics while `.0` is set.
+struct StumblingCurate(Arc<std::sync::atomic::AtomicBool>);
+
+struct StumblingPart(Box<dyn Batch>, Arc<std::sync::atomic::AtomicBool>);
+
+impl Task for StumblingCurate {
+    fn kind(&self) -> &'static str {
+        Curate.kind()
+    }
+    fn batches(&self, context: &TaskContext<'_>) -> Result<Vec<Box<dyn Batch>>, String> {
+        Ok(Curate
+            .batches(context)?
+            .into_iter()
+            .map(|part| Box::new(StumblingPart(part, Arc::clone(&self.0))) as Box<dyn Batch>)
+            .collect())
+    }
+}
+
+impl run::TaskInput for StumblingPart {
+    fn system(&self) -> &str {
+        self.0.system()
+    }
+    fn prompt(&self, window: Window, output: u64) -> Option<String> {
+        self.0.prompt(window, output)
+    }
+    fn accepts(&self, reply: &str) -> Result<(), String> {
+        self.0.accepts(reply)
+    }
+}
+
+impl Batch for StumblingPart {
+    fn apply(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        reply: &run::TaskReply,
+        run: i64,
+    ) -> Result<Applied, String> {
+        let stumbles = self.1.swap(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(!stumbles, "the first write");
+        self.0.apply(tx, reply, run)
+    }
+    fn apply_again(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        reply: &run::TaskReply,
+        run: i64,
+    ) -> Result<(Applied, Vec<crate::dreamer::task::CueWrite>), String> {
+        self.0.apply_again(tx, reply, run)
+    }
+    fn stands_alone(&self) -> bool {
+        self.0.stands_alone()
+    }
+    fn pass_over(&self, tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
+        self.0.pass_over(tx)
+    }
+    fn tried_again(&self) -> bool {
+        self.0.tried_again()
+    }
+}
+
+/// An answer that was lost because writing it panicked is asked for again like
+/// a refused one, though the other parts moved the resume point past it.
+#[tokio::test]
+async fn curate_comes_back_to_a_part_whose_write_panicked() {
+    let (_dir, db) = store();
+    three_parts(&db);
+    let settings = Settings::default();
+    let stumbles = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let engine = engine_of(&db, Box::new(StumblingCurate(stumbles)), &settings);
+    const ARCHIVE: Ends =
+        Ends::Reply("<curate><archive id=\"1\" reason=\"one-off\" why=\"a room id\"/></curate>");
+    let sent = night(
+        &engine,
+        &db,
+        &settings,
+        &[ARCHIVE, NO_CHANGE, NO_CHANGE, ARCHIVE],
+    )
+    .await;
+    assert_eq!(sent.len(), 4);
+    assert_eq!(sent[3], sent[0]);
+    assert_eq!(
+        count(&db, "SELECT id FROM memories WHERE status = 'archived'"),
+        1
+    );
+    assert_eq!(outcomes(&db), ["applied"]);
+    assert_eq!(watermark(&db), None);
+
+    // Stopped before that second try, the next run resumes behind the part
+    // that was put aside, as after a refused one.
+    let (_dir, db) = store();
+    three_parts(&db);
+    let small = Settings {
+        budget_tokens: 100,
+        ..Settings::default()
+    };
+    let stumbles = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let engine = engine_of(&db, Box::new(StumblingCurate(stumbles)), &small);
+    let sent = night(
+        &engine,
+        &db,
+        &small,
+        &[Ends::Spent("<curate></curate>", 150)],
+    )
+    .await;
+    assert_eq!(sent.len(), 1);
+    assert_eq!(outcomes(&db), ["budget_stopped"]);
+    assert!(watermark(&db).is_some());
 }
 
 #[tokio::test]

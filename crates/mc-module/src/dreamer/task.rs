@@ -318,8 +318,8 @@ pub(crate) trait Batch: TaskInput + Send {
         Vec::new()
     }
     /// Whether the run goes on when this batch fails for a reason of its
-    /// own: the provider refused its message, the message fits no model, or
-    /// no answer to it can be read. The run's other batches don't build on
+    /// own: the provider refused its message, the message fits no model, no
+    /// answer to it can be read, or writing the answer panicked. The run's other batches don't build on
     /// its answer then. The engine puts it aside ([`Batch::pass_over`]), and
     /// a later run that still holds its memories ([`Batch::memory_ids`])
     /// sends it after the others. The default ends the run.

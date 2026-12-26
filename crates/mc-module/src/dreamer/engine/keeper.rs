@@ -190,18 +190,22 @@ impl Engine {
                 now + LOCK_MS,
             )
         });
-        if !matches!(held, Ok(true)) {
+        if matches!(held, Ok(false)) {
             return;
         }
         // The verdicts themselves may be what panicked. The run has to be
         // settled and its lock let go all the same.
-        let recovered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.recover_keeper(db, now, Some(&owner.owner_id))
-        }));
-        if !matches!(recovered, Ok(Ok(()))) {
+        let freed = held.is_ok()
+            && matches!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.recover_keeper(db, now, Some(&owner.owner_id))
+                })),
+                Ok(Ok(()))
+            );
+        if !freed {
             tracing::warn!(
                 project = %owner.owner_id,
-                "ck-mc: dreamer: ending the keeper session that a failed run left failed; the project's keeper stays blocked until the next start"
+                "ck-mc: dreamer: ending the keeper session that a failed run left failed; the project's next keeper run fails and tries this again"
             );
         }
     }

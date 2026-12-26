@@ -1632,6 +1632,49 @@ async fn the_tenth_consecutive_nightly_routing_refusal_fails_until_the_next_slot
     assert_eq!(runs(&db)[10].1.as_deref(), Some("waiting"));
 }
 
+/// A run whose end can't be recorded would stay "running", and its slot due:
+/// the same work would be paid for again. So a store that is busy at that
+/// moment is asked again.
+#[tokio::test]
+async fn the_end_of_a_run_waits_for_a_busy_store() {
+    let (dir, db) = store();
+    let engine = engine(1);
+    let kind = "classify-memories";
+    let owner = OwnerKey::project(PROJECT);
+    let due = store::Due {
+        owner: owner.clone(),
+        task: kind.into(),
+        schedule: String::new(),
+        next_due_at: 0,
+        failures: 0,
+        watermark: None,
+    };
+    let now = now_ms();
+    db.with_connection(|conn| store::lock(conn, &owner, &engine.holder, kind, now, now + LOCK_MS))
+        .unwrap();
+    let claim = Some((&*engine.holder, engine.pid));
+    let run_id = begin_run(&db, &due, kind, &profile(), claim).unwrap();
+    let end = RunEnd {
+        outcome: "failed".into(),
+        error: Some("the runner went away".into()),
+        ..RunEnd::default()
+    };
+
+    let writer = rusqlite::Connection::open(dir.path().join("context.db")).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let finish = engine.finish_due(&db, &due, Some(run_id), &end);
+    tokio::pin!(finish);
+    let waits = std::future::poll_fn(|context| {
+        std::task::Poll::Ready(finish.as_mut().poll(context).is_pending())
+    })
+    .await;
+    assert!(waits);
+    assert_eq!(runs(&db)[0].1, None);
+    writer.execute_batch("ROLLBACK").unwrap();
+    finish.await;
+    assert_eq!(runs(&db)[0].1.as_deref(), Some("failed"));
+}
+
 #[tokio::test(start_paused = true)]
 async fn nightly_restart_pause_is_cancelled_at_the_same_deadline_as_an_active_run() {
     for state in [states::ACTIVE, states::PAUSED] {
@@ -1696,7 +1739,7 @@ async fn nightly_restart_pause_is_cancelled_at_the_same_deadline_as_an_active_ru
                 &RootProgress::default(),
             )
             .await;
-        engine.finish_due(&db, &due, Some(run_id), &end);
+        engine.finish_due(&db, &due, Some(run_id), &end).await;
         let (outcome, class, error): (String, String, String) = db
             .with_connection(|conn| {
                 conn.query_row(

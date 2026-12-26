@@ -537,8 +537,9 @@ pub(super) const UNANSWERED: &str = "unanswered_memory_ids";
 
 /// `project`'s memories that at least `tries` runs of task kind `kind` got no
 /// answer for, the last of them after `since`. The runs' own records say so
-/// ([`UNANSWERED`]). Runs from before the memory last changed don't count:
-/// they asked about another text.
+/// ([`UNANSWERED`]). Runs from before the memory's text last changed don't
+/// count: they asked about another text. `updated_at` can't tell, because each
+/// search that finds the memory moves it, too.
 pub(super) fn unanswered_since(
     conn: &Connection,
     project: &str,
@@ -553,7 +554,11 @@ pub(super) fn unanswered_since(
                 json_each(b.value, '$.{UNANSWERED}') asked
            JOIN memories m ON m.id = asked.value
           WHERE r.level = 'project' AND r.owner_id = ?1 AND r.kind = ?2
-            AND r.ended_at IS NOT NULL AND r.started_at >= m.updated_at
+            AND r.ended_at IS NOT NULL
+            AND r.started_at >= MAX(m.created_at, COALESCE(
+                    (SELECT MAX(h.applied_at) FROM memory_history h
+                      WHERE h.memory_id = m.id AND h.revision > 0
+                        AND h.after_text <> h.previous_text), 0))
           GROUP BY m.id
          HAVING COUNT(DISTINCT r.id) >= ?3 AND MAX(r.ended_at) > ?4"
     ))?
