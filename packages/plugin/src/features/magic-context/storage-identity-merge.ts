@@ -1,6 +1,6 @@
 import type { Database } from "../../shared/sqlite";
 import { nextDueAtMs } from "./dreamer/cron";
-import { inheritLiveMemoryState } from "./memory/relocate-memory";
+import { importanceOf, inheritLiveMemoryState, isLiveMemory } from "./memory/relocate-memory";
 
 const IDENTITY_COLUMNS = new Set(["project_path", "project_identity"]);
 const DERIVED_TABLE_SUFFIXES = [
@@ -226,12 +226,18 @@ function mergeMemoryRow(
         const mergedSeen = targetSeen + Number(row.seen_count ?? 1);
         const sourceClassifiedAt = Number(row.classified_at ?? 0);
         const targetClassifiedAt = Number(collision.classified_at ?? 0);
-        if (sourceClassifiedAt > targetClassifiedAt) {
+        // The newer rating wins, but only when it rates a memory that is in use: an
+        // archived row must not change the sharing of a live one. Between two live rows
+        // the higher importance stays, whichever was rated last.
+        if (isLiveMemory(row, mergedAt) && sourceClassifiedAt > targetClassifiedAt) {
+            const keepsTargetImportance =
+                isLiveMemory(collision, mergedAt) && importanceOf(collision) > importanceOf(row);
+            const importance = keepsTargetImportance ? collision.importance : row.importance;
             db.prepare(
                 `UPDATE memories
                      SET importance = ?, scope = ?, shareable = ?, classified_at = ?, updated_at = ?
                    WHERE id = ?`,
-            ).run(row.importance, row.scope, row.shareable, row.classified_at, mergedAt, targetId);
+            ).run(importance, row.scope, row.shareable, row.classified_at, mergedAt, targetId);
         }
         const sourceHasCue = typeof row.mural_cue === "string" && row.mural_cue.length > 0;
         const targetHasCue =

@@ -368,6 +368,27 @@ describe("project identity merge", () => {
         });
     });
 
+    test("an archived memory's newer rating leaves a live survivor as it is", () => {
+        const rating = "importance, scope, shareable, classified_at";
+        for (const dead of ["status = 'archived'", "expires_at = 20"]) {
+            const database = makeDb();
+            const sourceId = insertMemory(database, "dir:old", "canonical", "same-hash");
+            const targetId = insertMemory(database, "git:new", "canonical", "same-hash");
+            database.exec(`UPDATE memories
+                    SET ${dead}, importance = 95, scope = 'workspace', shareable = 1, classified_at = 40
+                  WHERE id = ${sourceId};
+                UPDATE memories
+                    SET importance = 30, scope = 'project', shareable = 0, classified_at = 10
+                  WHERE id = ${targetId}`);
+            mergeProjectIdentities(database, "dir:old", "git:new", { now: 50 });
+            expect(
+                database.prepare(`SELECT ${rating} FROM memories WHERE id = ?`).get(targetId),
+                dead,
+            ).toEqual({ importance: 30, scope: "project", shareable: 0, classified_at: 10 });
+            closeQuietly(database);
+        }
+    });
+
     test("rekeys a memory with an audit timestamp", () => {
         const database = makeDb();
         const sourceId = insertMemory(database, "dir:old", "legacy", "old-hash");

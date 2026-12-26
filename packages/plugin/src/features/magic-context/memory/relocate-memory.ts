@@ -69,13 +69,13 @@ const LIVE_STATE_COLUMNS = [
 /** What a new memory gets when nobody has rated it. */
 const UNSET_IMPORTANCE = 50;
 
-function isLiveMemory(row: MemoryRow, now: number): boolean {
+export function isLiveMemory(row: MemoryRow, now: number): boolean {
     const status = row.status ?? "active";
     if (status !== "active" && status !== "permanent") return false;
     return typeof row.expires_at !== "number" || row.expires_at > now;
 }
 
-function importanceOf(row: MemoryRow): number {
+export function importanceOf(row: MemoryRow): number {
     return typeof row.importance === "number" ? row.importance : UNSET_IMPORTANCE;
 }
 
