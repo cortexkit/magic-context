@@ -754,6 +754,108 @@ fn applied(index: i64) -> (i64, String, Option<String>) {
     (index, "applied".into(), None)
 }
 
+/// A second turn of `owner` whose reply an earlier module process saved and
+/// nobody has taken up. It holds the first fact of each of `publications`.
+fn saved_reply_of_an_earlier_process(conn: &Connection, owner: &str, publications: &[&str]) {
+    let request = json!({
+        "model": {"provider": "test", "model": "model", "decision": "decision", "outputTokens": 1000},
+        "visibilityProcess": "an earlier process",
+        "memoryPackDigest": "digest",
+        "factAttempts": {},
+    });
+    conn.execute(
+        "INSERT INTO memory_stage_attempts(stage_key, project_path, publication_id, run_attempt, stage,
+            session_id, harness, child_session_id, carrier, state, request_json, reply_json, started_at)
+         VALUES ('saved', ?1, ?2, 9, 'turn_two', ?3, ?4, 'child', ?5, 'replied', ?6, '{}', ?7)",
+        params![
+            PROJECT,
+            format!("pub-{owner}"),
+            owner,
+            HARNESS,
+            format!("ck-mc:{RUNNER}"),
+            request.to_string(),
+            now_ms()
+        ],
+    )
+    .unwrap();
+    for publication in publications {
+        conn.execute(
+            "UPDATE memory_pending_facts SET state = 'in_flight', reserved_stage_key = 'saved'
+             WHERE publication_id = ?1 AND fact_index = 0",
+            [publication],
+        )
+        .unwrap();
+    }
+}
+
+/// What the owner's Setup asks of the store on this machine: whether it has a
+/// saved reply to take up.
+fn finds_a_saved_reply(machine: &Machine, owner: &str) -> bool {
+    use crate::summary::two_pass::{pack_authority::Live, turn_two};
+    let found = turn_two::saved_reply(
+        machine.module.context_store().unwrap(),
+        &key(owner),
+        PROJECT,
+        None,
+        &Live::default(),
+        crate::summary::prompts::SummaryPrompts::for_context(None).unwrap(),
+        false,
+    )
+    .unwrap();
+    !matches!(found, turn_two::SavedReply::Nothing)
+}
+
+/// Nobody works on a reply an earlier process saved, so it doesn't hold a
+/// move back, whether the moving chat asked for it or another chat of the
+/// project did. The cut gives it up: its facts wait for a second turn again,
+/// here for the chat that stays and there for the one that moved, and none
+/// spends an attempt.
+#[tokio::test]
+async fn a_saved_reply_nobody_took_up_does_not_hold_a_move_back() {
+    for owner in ["s1", "s2"] {
+        let (a, b) = machines(&["s1"]);
+        seed(&a.conn(), "s1", PROJECT);
+        seed(&a.conn(), "s2", PROJECT);
+        saved_reply_of_an_earlier_process(&a.conn(), owner, &["pub-s1", "pub-s2"]);
+        assert!(finds_a_saved_reply(&a, owner), "{owner}");
+        let busy = a
+            .call("agent_data.busy", json!({"refs": refs(&["s1"])}))
+            .await
+            .unwrap();
+        assert_eq!(busy["refs"][0]["state"], "idle", "{owner}: {busy}");
+
+        // The move is called off: the reply is gone, the facts wait.
+        a.op("prepare", CUT, &["s1"]).await.unwrap();
+        assert_eq!(facts(&a.conn(), "pub-s1"), [reserved(0, CUT), applied(1)]);
+        assert_eq!(facts(&a.conn(), "pub-s2"), [waiting(0), applied(1)]);
+        a.op("abort", CUT, &["s1"]).await.unwrap();
+        assert_eq!(facts(&a.conn(), "pub-s1"), [waiting(0), applied(1)]);
+        let state: String = a
+            .conn()
+            .query_row(
+                "SELECT state FROM memory_stage_attempts WHERE stage_key = 'saved'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "released_at_restart", "{owner}");
+        assert!(!finds_a_saved_reply(&a, owner), "{owner}");
+
+        move_session(&a, &b, BACK, "machine-b").await;
+        assert_eq!(facts(&b.conn(), "pub-s1"), [waiting(0), applied(1)]);
+        for machine in [&a, &b] {
+            assert_eq!(
+                count(
+                    &machine.conn(),
+                    "SELECT COALESCE(SUM(fact_attempts), 0) FROM memory_pending_facts"
+                ),
+                0,
+                "{owner}"
+            );
+        }
+    }
+}
+
 fn commit_orders(conn: &Connection) -> Vec<(String, i64)> {
     conn.prepare(
         "SELECT publication_id, commit_order FROM memory_publications

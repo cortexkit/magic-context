@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::agent_data::journal::{self as journal_file, MovingState};
-use crate::agent_data::{snapshot, source, Journal, SESSION_MOVED, SESSION_MOVING};
+use crate::agent_data::{busy, snapshot, source, Journal, SESSION_MOVED, SESSION_MOVING};
 use crate::client::{Child, ClientError, DoorRefusal, EntorhinalRefusal};
 use crate::context_db::SCHEMA_VERSION;
 use crate::test_log::capture;
@@ -913,6 +913,109 @@ fn the_reservation_refuses_in_its_own_transaction_when_a_send_holds_a_fact() {
         source::reserve(&mut conn, &key("s1"), "agent-data:cut").unwrap(),
         Ok(0)
     );
+}
+
+/// A second turn's stage under `stage`, built by the module process `process`.
+fn second_turn_stage(conn: &Connection, stage: &str, state: &str, process: &str) {
+    conn.execute(
+        "INSERT INTO memory_stage_attempts(stage_key, project_path, publication_id, run_attempt, stage,
+            session_id, harness, carrier, state, request_json, reply_json, started_at)
+         VALUES (?1, ?2, 'pub-' || ?1, 1, 'turn_two', 's9', ?3, 'ck-mc:runner', ?4, ?5, '{}', 1)",
+        params![
+            stage,
+            PROJECT,
+            HARNESS,
+            state,
+            json!({"visibilityProcess": process}).to_string()
+        ],
+    )
+    .unwrap();
+}
+
+/// Only a saved reply nobody works on makes way for a move. One this process
+/// received or took up, and an earlier process's send without an answer,
+/// still hold the session's facts.
+#[tokio::test]
+async fn a_second_turn_somebody_may_work_on_still_refuses_a_move() {
+    let this_process = crate::memory_profile::visibility::process_token();
+    for (state, process) in [
+        ("replied", this_process),
+        ("sending", this_process),
+        ("sending", "an earlier process"),
+    ] {
+        let f = Fixture::new();
+        let conn = f.conn();
+        seed(&conn, "s1", "content");
+        f.bind("s1");
+        second_turn_stage(&conn, "held", state, process);
+        fact(&conn, "pub-s1", 2, "in_flight", Some("held"));
+        let busy = f
+            .call("agent_data.busy", json!({"refs": refs(&["s1"])}))
+            .await
+            .unwrap();
+        assert_eq!(busy["refs"][0]["reason_code"], "facts_in_flight", "{state}");
+        let refused = f.prepare(CUT, &["s1"]).await.unwrap_err();
+        assert_eq!(refused.code, RefusalCode::Busy, "{state}");
+        assert_eq!(
+            facts(&conn, "pub-s1"),
+            [
+                waiting(0),
+                applied(1),
+                (2, "in_flight".into(), Some("held".into()))
+            ]
+        );
+    }
+}
+
+/// A chat can take a saved reply up after the move asked whether the session
+/// is busy. The cut asks again in the transaction that takes the facts, and
+/// leaves that reply and every fact alone.
+#[test]
+fn a_reply_taken_up_before_the_cut_refuses_it_in_its_own_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("context.db");
+    drop(crate::context_db::ContextDb::create_for_tests(&db).unwrap());
+    let mut conn = Connection::open(&db).unwrap();
+    seed(&conn, "s1", "content");
+    second_turn_stage(&conn, "saved", "replied", "an earlier process");
+    second_turn_stage(&conn, "taken", "replied", "an earlier process");
+    fact(&conn, "pub-s1", 2, "in_flight", Some("saved"));
+    fact(&conn, "pub-s1", 3, "in_flight", Some("taken"));
+    let held = |conn: &Connection| busy::held_fact_on(conn, HARNESS, "s1").unwrap();
+    assert_eq!(held(&conn), None);
+
+    conn.execute(
+        "UPDATE memory_stage_attempts SET request_json = json_set(request_json, '$.visibilityProcess', ?1)
+         WHERE stage_key = 'taken'",
+        [crate::memory_profile::visibility::process_token()],
+    )
+    .unwrap();
+    let before = facts(&conn, "pub-s1");
+    let refused = source::reserve(&mut conn, &key("s1"), "agent-data:cut")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(refused.stage.as_deref(), Some("taken"));
+    assert_eq!(facts(&conn, "pub-s1"), before);
+    let open = |conn: &Connection| -> i64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM memory_stage_attempts WHERE state = 'replied'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(open(&conn), 2, "the refused cut gave nothing up");
+
+    conn.execute(
+        "UPDATE memory_pending_facts SET state = 'applied', reserved_stage_key = NULL WHERE fact_index = 3",
+        [],
+    )
+    .unwrap();
+    assert_eq!(
+        source::reserve(&mut conn, &key("s1"), "agent-data:cut").unwrap(),
+        Ok(2)
+    );
+    assert_eq!(open(&conn), 1);
 }
 
 /// A `prepare` over two refs that is refused on the second leaves neither

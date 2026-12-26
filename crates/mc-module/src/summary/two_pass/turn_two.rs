@@ -2882,6 +2882,69 @@ pub(crate) fn release_unclaimed(db: &ContextDb) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// The SQL condition on the stage under `alias` that its reply was saved by an
+/// earlier module process and not taken up by this one ([`take_up`]). Nobody
+/// works on such a stage, so the facts it holds must keep no chat busy.
+/// Outside the serving module every saved reply counts as an earlier one's.
+pub(crate) fn unclaimed_reply(alias: &str) -> String {
+    format!(
+        "({alias}.stage = '{STAGE}' AND {alias}.state = 'replied' AND {alias}.carrier LIKE 'ck-mc:%'
+          AND CASE WHEN json_valid({alias}.request_json)
+                   THEN json_extract({alias}.request_json, '$.visibilityProcess') END IS NOT '{}')",
+        visibility::process_token()
+    )
+}
+
+/// The saved replies a move gave up, to log after its transaction commits.
+pub(crate) struct GivenUp(Vec<EarlierRelease>);
+
+impl GivenUp {
+    pub(crate) fn log(self) {
+        for facts in self.0 {
+            log_release(&facts.session, facts.facts, facts.reason);
+        }
+    }
+}
+
+/// Give up every saved reply nobody has taken up ([`unclaimed_reply`]) that
+/// holds one of the facts `facts` selects, in the transaction of the move
+/// that carries those facts to another computer. All facts of such a stage go
+/// back to the backlog and none spends an attempt. `facts` is a condition on
+/// `memory_pending_facts f` with `params`.
+pub(crate) fn give_up_unclaimed(
+    tx: &Transaction<'_>,
+    facts: &str,
+    params: &[&dyn rusqlite::ToSql],
+) -> rusqlite::Result<GivenUp> {
+    let stages: Vec<(String, String, String)> = tx
+        .prepare(&format!(
+            "SELECT DISTINCT s.stage_key, s.session_id, s.project_path
+             FROM memory_pending_facts f JOIN memory_stage_attempts s ON s.stage_key = f.reserved_stage_key
+             WHERE f.state = 'in_flight' AND {} AND {facts} ORDER BY s.stage_key",
+            unclaimed_reply("s")
+        ))?
+        .query_map(params, |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut given_up = Vec::new();
+    for (stage, session, project) in stages {
+        if let Some(facts) = close_stage(
+            tx,
+            &stage,
+            RELEASED_AT_RESTART,
+            RELEASED_AT_RESTART,
+            |_, _| Ok(false),
+        )? {
+            given_up.push(EarlierRelease {
+                session,
+                project,
+                facts,
+                reason: RELEASED_AT_RESTART,
+            });
+        }
+    }
+    Ok(GivenUp(given_up))
+}
+
 /// Let the startup rehearsal read the results before rolling back its trial.
 #[cfg(test)]
 pub(crate) fn predict_restart_release(tx: &Transaction<'_>) -> rusqlite::Result<()> {

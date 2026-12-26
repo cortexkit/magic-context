@@ -11,7 +11,9 @@
 //!    holds what it is sent.
 //! 3. In one short write transaction, reserve the session's waiting facts
 //!    under `agent-data:<cutId>`, or refuse `busy` with `facts_in_flight`
-//!    when a second-turn send holds one of them. A second turn of any
+//!    when a second-turn send holds one of them. A reply an earlier module
+//!    process saved and no chat has taken up since is given up instead: its
+//!    facts go back to the backlog and travel. A second turn of any
 //!    session of the project takes `retryable` facts of every committed
 //!    publication, and the gate cannot stop a turn of another session, so
 //!    the move takes the facts out of reach instead. Nothing but this file
@@ -1220,6 +1222,9 @@ fn lift(contents: &mut Contents, session: &SessionRef, cut: &str) {
 
 /// In one write transaction: refuse when a second-turn send holds one of
 /// the session's facts, or else reserve its `retryable` facts under `key`.
+/// A saved reply of an earlier module process that no chat has taken up is
+/// given up first, and the facts it held are among those reserved: nobody
+/// works on it, and the chat may never come back to do so.
 /// Facts the key already holds stay as they are, so a repeat after a crash
 /// reserves only what the first pass did not.
 pub(crate) fn reserve(
@@ -1233,6 +1238,8 @@ pub(crate) fn reserve(
     if let Some(held) = busy::held_fact_on(&tx, &session.harness, &session.session)? {
         return Ok(Err(held));
     }
+    let given_up = busy::give_up_unclaimed(&tx, &session.harness, &session.session)
+        .map_err(|error| error.to_string())?;
     let reserved = tx
         .execute(
             &format!(
@@ -1244,6 +1251,7 @@ pub(crate) fn reserve(
         )
         .map_err(|error| error.to_string())?;
     tx.commit().map_err(|error| error.to_string())?;
+    given_up.log();
     Ok(Ok(reserved))
 }
 

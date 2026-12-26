@@ -14,9 +14,11 @@
 //!   held by a second-turn send, of this or any session of the project.
 //!   The chat that owns the send can settle or recover it. A pack change
 //!   releases stale sends, and a module start releases an earlier process's
-//!   unanswered sends before serving. A reply that process saved holds its
-//!   facts until its chat is set up again, or for a day. A move never
-//!   releases a second turn's facts.
+//!   unanswered sends before serving. A reply that process saved keeps its
+//!   facts until its chat takes it up, but nobody works on it, so it doesn't
+//!   make a session busy: the move gives it up and takes the facts along
+//!   ([`super::source::reserve`]). A move releases no other second turn's
+//!   facts.
 //!
 //! Whether a model turn is in flight is the runner's to report.
 
@@ -29,9 +31,10 @@ use cortexkit_role_agent_data::busy::{reason_codes, BusyEntry, BusyReply, BusySt
 use cortexkit_role_agent_data::errors::ErrorBody;
 use cortexkit_role_agent_data::refs::Refs;
 use cortexkit_role_compaction::read::SessionRef;
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction};
 
 use super::service::{canonical, Host, Probe};
+use crate::summary::two_pass::turn_two;
 
 /// How long `busy` waits for a session's worker to answer.
 pub const BUDGET: Duration = Duration::from_secs(2);
@@ -149,23 +152,48 @@ pub(crate) fn log_held_fact(session: &SessionRef, held: &HeldFact) {
 /// The session's committed publications are those whose first turn was
 /// published under the session's harness and that were given a place in
 /// the project's backlog (`commit_order`), as the second turn's backlog
-/// reads them. Of their facts, the first one held in flight by anything
-/// but a move, in backlog order.
-const HELD_FACT: &str =
-    "SELECT f.publication_id, f.fact_index, f.reserved_stage_key, f.project_path
-     FROM memory_pending_facts f
-     JOIN memory_publications p ON p.publication_id = f.publication_id
+/// reads them.
+const COMMITTED: &str = "SELECT p.publication_id FROM memory_publications p
      WHERE p.source_session_id = ?1
        AND p.commit_order IS NOT NULL
        AND EXISTS (SELECT 1 FROM memory_stage_attempts s
                    WHERE s.publication_id = p.publication_id AND s.stage = 'turn_one'
                      AND s.state = 'published' AND s.session_id = p.source_session_id
-                     AND s.harness = ?2)
-       AND f.state = 'in_flight'
-       AND (f.reserved_stage_key IS NULL
-            OR substr(f.reserved_stage_key, 1, ?3) <> ?4)
-     ORDER BY p.commit_order, f.fact_index
-     LIMIT 1";
+                     AND s.harness = ?2)";
+
+/// Of the facts of the session's committed publications ([`COMMITTED`]), the
+/// first one, in backlog order, held in flight by anything but a move or a
+/// saved reply nobody has taken up.
+fn held_fact_sql() -> String {
+    format!(
+        "SELECT f.publication_id, f.fact_index, f.reserved_stage_key, f.project_path
+         FROM memory_pending_facts f
+         JOIN memory_publications p ON p.publication_id = f.publication_id
+         WHERE f.publication_id IN ({COMMITTED})
+           AND f.state = 'in_flight'
+           AND (f.reserved_stage_key IS NULL
+                OR substr(f.reserved_stage_key, 1, ?3) <> ?4)
+           AND NOT EXISTS (SELECT 1 FROM memory_stage_attempts k
+                           WHERE k.stage_key = f.reserved_stage_key AND {})
+         ORDER BY p.commit_order, f.fact_index
+         LIMIT 1",
+        turn_two::unclaimed_reply("k")
+    )
+}
+
+/// Give up the saved replies nobody has taken up that hold a fact of the
+/// session, so that a move can take the fact.
+pub(crate) fn give_up_unclaimed(
+    tx: &Transaction<'_>,
+    harness: &str,
+    session: &str,
+) -> rusqlite::Result<turn_two::GivenUp> {
+    turn_two::give_up_unclaimed(
+        tx,
+        &format!("f.publication_id IN ({COMMITTED})"),
+        &[&session, &harness],
+    )
+}
 
 /// Read on a blocking thread over a connection of its own: the module's
 /// shared `mc.db` connection serves every session, and no session
@@ -200,7 +228,7 @@ pub(crate) fn held_fact_on(
     session: &str,
 ) -> Result<Option<HeldFact>, String> {
     conn.query_row(
-        HELD_FACT,
+        &held_fact_sql(),
         params![
             session,
             harness,
