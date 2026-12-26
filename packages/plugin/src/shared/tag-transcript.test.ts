@@ -707,11 +707,13 @@ describe("tagTranscript texts without a number", () => {
         expect(first.text()).toBe(`§1§ ${written}`);
     });
 
-    it("chooses nothing for a text that has a tag, or whose ids drifted", () => {
-        const { kept, pass } = run({ newestReply: undefined });
-        expect(pass({}).text()).toBe(`§1§ ${written}`);
-        pass({ textIdentityDriftMessageIds: new Set(["a1"]) });
-        expect(kept).toEqual([]);
+    it("chooses nothing for a text that has a tag, also under a content-derived id", () => {
+        const drifted = { textIdentityDriftMessageIds: new Set(["a1"]) };
+        for (const options of [{}, drifted]) {
+            const { kept, pass } = run({ ...options, newestReply: undefined });
+            expect(pass(options).text()).toBe(`§1§ ${written}`);
+            expect(kept).toEqual([]);
+        }
     });
 
     it("chooses nothing in a side turn or while numbers are not shown", () => {

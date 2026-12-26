@@ -17,7 +17,7 @@ import {
 import * as replayDocument from "@magic-context/core/features/magic-context/storage-replay-document";
 import { resetLkgSlotsForTest } from "@magic-context/core/hooks/magic-context/lkg-slot";
 import {
-	forgetWrittenReply,
+	clearWrittenRepliesForTest,
 	KEEP_UNNUMBERED_REPLIES_KEY,
 	openUnnumberedReplies,
 } from "@magic-context/core/hooks/magic-context/unnumbered-replies";
@@ -128,7 +128,7 @@ describe("a Pi reply that the model wrote without its number", () => {
 
 	afterEach(() => {
 		clearContextHandlerSession(sessionId);
-		forgetWrittenReply(sessionId);
+		clearWrittenRepliesForTest();
 		resetLkgSlotsForTest();
 		db.close();
 		cleanupTestTempDir(dir);
@@ -178,7 +178,7 @@ describe("a Pi reply that the model wrote without its number", () => {
 		expect(await serve(entries)).toEqual(expected);
 
 		clearContextHandlerSession(sessionId);
-		forgetWrittenReply(sessionId);
+		clearWrittenRepliesForTest();
 		keepReplies(db, false);
 		const second = { id: "a2", message: end(finished("Done.", 4)) };
 		const thanks = { id: "u2", message: userMessage("thanks", 5) };

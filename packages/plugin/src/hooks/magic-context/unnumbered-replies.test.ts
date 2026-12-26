@@ -14,7 +14,7 @@ import { type MessageLike, type TagMessagesResult, tagMessages } from "./tag-mes
 import { createTextCompleteHandler } from "./text-complete";
 import { createTransform } from "./transform";
 import {
-    forgetWrittenReply,
+    clearWrittenRepliesForTest,
     isTextAsWritten,
     KEEP_UNNUMBERED_REPLIES_KEY,
     noteWrittenText,
@@ -35,7 +35,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-    forgetWrittenReply(SESSION);
+    clearWrittenRepliesForTest();
     resetLkgSlotsForTest();
     db.close();
 });
@@ -50,7 +50,7 @@ function keepReplies(on: boolean): void {
 /** A new process: nothing that lived in memory is left. */
 function restart(): void {
     tagger = createTagger();
-    forgetWrittenReply(SESSION);
+    clearWrittenRepliesForTest();
 }
 
 const message = (id: string, role: string, parts: unknown[]): MessageLike => ({

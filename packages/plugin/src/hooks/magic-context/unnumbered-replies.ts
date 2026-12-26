@@ -73,8 +73,8 @@ export function isTextAsWritten(
     return reply?.replyKey === replyKey && reply.texts.get(textKey) === text;
 }
 
-export function forgetWrittenReply(sessionId: string): void {
-    writtenReplies.delete(sessionId);
+export function clearWrittenRepliesForTest(): void {
+    writtenReplies.clear();
 }
 
 /** Text positions count the text parts of a reply from 0. */
