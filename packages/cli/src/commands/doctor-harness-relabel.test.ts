@@ -144,15 +144,18 @@ describe("doctor: history labels of chats migrated to Oh My Pi", () => {
         return { count, messages };
     }
 
+    const LEFT_ALONE = "info 1 chat(s) that both Oh My Pi and Pi have opened are not repaired";
+
     it("only reports the chats without --fix", () => {
         const db = migratedStore();
         try {
             const before = labels(db);
             const { count, messages } = run(db, false);
             expect(count).toBe(2);
-            expect(messages).toHaveLength(1);
-            expect(messages[0]).toStartWith("warn 2 chat(s)");
-            expect(messages[0]).toContain("doctor --fix");
+            expect(messages).toHaveLength(2);
+            expect(messages[0]).toStartWith(LEFT_ALONE);
+            expect(messages[1]).toStartWith("warn 2 chat(s)");
+            expect(messages[1]).toContain("doctor --fix");
             expect(labels(db)).toEqual(before);
         } finally {
             db.close();
@@ -183,6 +186,22 @@ describe("doctor: history labels of chats migrated to Oh My Pi", () => {
                 "summary migrated omp",
                 "summary pi-only pi",
             ]);
+            // Every other chat is repaired. The one that Pi has opened too is left as it
+            // is, so doctor mentions it again.
+            const again = run(db, true);
+            expect(again.count).toBe(0);
+            expect(again.messages).toHaveLength(1);
+            expect(again.messages[0]).toStartWith(LEFT_ALONE);
+        } finally {
+            db.close();
+        }
+    });
+
+    it("says nothing about left out chats when there are none", () => {
+        const db = migratedStore();
+        try {
+            db.exec("DELETE FROM session_projects WHERE session_id = 'both-hosts'");
+            expect(run(db, true).messages).toHaveLength(1);
             expect(run(db, true)).toEqual({ count: 0, messages: [] });
         } finally {
             db.close();

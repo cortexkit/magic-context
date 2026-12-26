@@ -36,10 +36,10 @@ const MIGRATED_HISTORY_TABLES = ["compartments", "session_facts"] as const;
  * harness. A chat that Pi has opened too is left alone, because its rows can be
  * Pi's own.
  */
-const OMP_CHATS_WITH_PI_HISTORY_SQL = `
+const ompChatsWithPiHistorySql = (openedByPi: boolean) => `
     SELECT sp.session_id AS id FROM session_projects sp
      WHERE sp.harness = 'omp'
-       AND NOT EXISTS (
+       AND ${openedByPi ? "" : "NOT "}EXISTS (
            SELECT 1 FROM session_projects other
             WHERE other.session_id = sp.session_id AND other.harness = 'pi'
        )
@@ -51,7 +51,8 @@ const OMP_CHATS_WITH_PI_HISTORY_SQL = `
 /**
  * Give the history of migrated Oh My Pi chats the right label when `fix` is set,
  * otherwise only report it. The summaries then get their search vectors in the
- * next background run. Returns the number of affected chats.
+ * next background run. Also says how many chats are left alone because Pi has
+ * opened them too. Returns the number of chats that are or can be repaired.
  */
 export function repairMigratedOmpHistoryLabels(args: {
     db: Pick<Database, "prepare" | "exec">;
@@ -60,10 +61,16 @@ export function repairMigratedOmpHistoryLabels(args: {
     info: (message: string) => void;
 }): number {
     const { db } = args;
-    const read = () =>
-        (db.prepare(OMP_CHATS_WITH_PI_HISTORY_SQL).all() as Array<{ id: string }>).map(
+    const read = (openedByPi = false) =>
+        (db.prepare(ompChatsWithPiHistorySql(openedByPi)).all() as Array<{ id: string }>).map(
             (row) => row.id,
         );
+    const leftAlone = read(true).length;
+    if (leftAlone > 0) {
+        args.info(
+            `${leftAlone} chat(s) that both Oh My Pi and Pi have opened are not repaired: their history is labelled as Pi's and can be Pi's own, so ctx_search in Oh My Pi can't find it by meaning.`,
+        );
+    }
     if (!args.fix) {
         const count = read().length;
         if (count > 0) {
