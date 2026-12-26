@@ -5,286 +5,30 @@
 //! parts replaced, a tool-result record ending the turn, and the age-sweep
 //! bookmark surviving an undo. Each test failed before its fix.
 //!
-//! The scenario tests drive ck-mc in process against the mock runner
-//! (`mc-mock-runner`), with a trimmed copy of the harness in
-//! `tests/scenarios.rs`, whose helpers are private to its own test crate.
+//! The scenario tests drive ck-mc in process against the mock runner.
 //! The others call ck-mc's public lane, pass and view-building functions
 //! directly, with transcripts built by hand, for shapes the mock runner
 //! cannot produce.
 
-use std::sync::{Arc, Mutex};
+#[path = "support/audit_runner.rs"]
+mod audit_runner;
 
-use cortexkit_role_compaction::notice::{Conditions, NoticeAnswer, NoticeRequest};
+use audit_runner::{answer, config, free, read_step, seen, start, start_with, user, InProcess};
+use cortexkit_role_compaction::notice::Conditions;
 use cortexkit_role_compaction::part::{Part, PartBody, Seal, ToolPart, ToolStatus};
-use cortexkit_role_compaction::read::{Entry, ReadPage, ReadRequest, Role, SessionRef, StepUsage};
-use cortexkit_role_compaction::ride::{RideAnswer, RideRequest};
+use cortexkit_role_compaction::read::{Entry, Role, StepUsage};
 use cortexkit_role_compaction::rules::{EditCost, ProviderRules, SignedParts};
-use cortexkit_role_compaction::setup::{ModelRef, SetupAnswer, SetupRequest};
-use cortexkit_role_compaction::view::{AppliedViewAnswer, ApplyViewAnswer, ApplyViewRequest};
-use cortexkit_role_llm_runner::run::{RunResult, RunResultRequest};
-use cortexkit_role_llm_runner::send::{SendReply, SendRequest};
-use cortexkit_role_routing::report::ReportRequest;
-use cortexkit_role_routing::select::{RouteRef, RunnerRef, SelectAnswer, SelectRequest};
-use mc_mock_runner::model::Kind;
-use mc_mock_runner::runner::{CallError, Host, Provider, Runner, SessionConfig, UserEdit};
+use cortexkit_role_compaction::setup::ModelRef;
+use mc_mock_runner::runner::{Host, SessionConfig};
 use mc_mock_runner::script::{Step, ToolCall, Turn};
-use mc_module::client::{Child, ClientError, RunnerClient};
 use mc_module::context_db::{open_connection, ContextDb};
 use mc_module::index::Index;
 use mc_module::lanes::{self, placeholder, Edited, Shape};
-use mc_module::module::{Module, ModuleError};
 use mc_module::pass::{self, Settings};
-use mc_module::route::{Project as RouteProject, Route};
-use mc_module::routing::{RouteError, Router};
-use mc_module::store::Store;
-use serde_json::{json, Value};
-
-// ---------------------------------------------------------------------------
-// Harness: ck-mc's calls back into the mock runner, as in tests/scenarios.rs.
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Default)]
-struct HostClient {
-    host: Arc<Mutex<Option<Host>>>,
-    /// The version of every view ck-mc handed over with `session.apply_view`.
-    offered: Arc<Mutex<Vec<u64>>>,
-    /// While set, `session.applied_view` fails, as a runner call that times
-    /// out does. Every other call still works.
-    fail_applied_view: Arc<Mutex<bool>>,
-}
-
-impl HostClient {
-    fn host(&self) -> Result<Host, ClientError> {
-        self.host
-            .lock()
-            .unwrap()
-            .clone()
-            .ok_or_else(|| ClientError::new("runner not attached"))
-    }
-}
-
-/// A stand-in routing provider: always the session's own test model, with a
-/// window large enough for a summarizer prompt.
-impl Router for HostClient {
-    async fn select(&self, request: SelectRequest) -> Result<SelectAnswer, RouteError> {
-        let route = RouteRef::new("test", "test-model");
-        let runner = RunnerRef::new(
-            request.runners.unwrap_or_default()[0].clone(),
-            route.clone(),
-        );
-        Ok(SelectAnswer::new(
-            "d1".to_owned(),
-            route,
-            runner,
-            400_000,
-            32_000,
-            u64::MAX,
-            "test",
-        ))
-    }
-
-    async fn report(&self, _: ReportRequest) {}
-}
-
-/// A request as the runner decodes it from its JSON.
-fn through_wire<T: serde::Serialize + serde::de::DeserializeOwned>(value: &T) -> T {
-    serde_json::from_value(serde_json::to_value(value).expect("requests serialize"))
-        .expect("the runner decodes what ck-mc sends")
-}
-
-/// An llm-runner answer as ck-mc reads it: wrapped as `{"result": …}`.
-fn read_wrapped<T: serde::Serialize, A: serde::de::DeserializeOwned>(
-    answer: &T,
-) -> Result<A, ClientError> {
-    let body = cortexkit_role_llm_runner::wire::reply_body(answer).expect("answers serialize");
-    cortexkit_role_llm_runner::wire::read_reply(&body)
-        .map_err(|error| ClientError::new(format!("{error:?}")))
-}
-
-impl RunnerClient for HostClient {
-    async fn read(&self, _: &SessionRef, request: ReadRequest) -> Result<ReadPage, ClientError> {
-        self.host()?
-            .read(&request)
-            .map_err(|refusal| ClientError::new(format!("{refusal:?}")))
-    }
-
-    async fn apply_view(
-        &self,
-        _: &SessionRef,
-        request: ApplyViewRequest,
-    ) -> Result<ApplyViewAnswer, ClientError> {
-        self.offered.lock().unwrap().push(request.view.version);
-        Ok(self.host()?.apply_view(request))
-    }
-
-    async fn applied_view(&self, _: &SessionRef) -> Result<AppliedViewAnswer, ClientError> {
-        if *self.fail_applied_view.lock().unwrap() {
-            return Err(ClientError::new("session.applied_view timed out"));
-        }
-        Ok(self.host()?.applied_view())
-    }
-
-    async fn send(
-        &self,
-        session: &SessionRef,
-        request: SendRequest,
-    ) -> Result<SendReply, ClientError> {
-        let request: SendRequest = through_wire(&request);
-        let reply = self
-            .host()?
-            .send(&session.session, request)
-            .map_err(|refusal| ClientError::new(format!("{refusal:?}")))?;
-        read_wrapped(&reply)
-    }
-
-    async fn send_child(
-        &self,
-        child: &Child,
-        request: SendRequest,
-    ) -> Result<SendReply, ClientError> {
-        self.send(&child.session, request).await
-    }
-
-    async fn child_result(
-        &self,
-        _: &Child,
-        request: RunResultRequest,
-    ) -> Result<RunResult, ClientError> {
-        let request: RunResultRequest = through_wire(&request);
-        let result = self
-            .host()?
-            .run_result(&request)
-            .ok_or_else(|| ClientError::new(format!("unknown run {}", request.run_id)))?;
-        read_wrapped(&result)
-    }
-}
-
-/// ck-mc in process, reached on one session's routes. Each notice is handled
-/// before the runner's next step, which keeps the assertions exact. The
-/// module can be replaced, as a ck-mc restart on the same stores does.
-struct InProcess {
-    module: Mutex<Module<HostClient>>,
-    route: Route,
-    client: HostClient,
-    settings: Settings,
-    stores: Option<std::path::PathBuf>,
-}
-
-impl InProcess {
-    fn module(&self) -> Module<HostClient> {
-        self.module.lock().unwrap().clone()
-    }
-
-    fn new_module(
-        client: HostClient,
-        settings: Settings,
-        stores: Option<&std::path::Path>,
-    ) -> Module<HostClient> {
-        let (db, store) = match stores {
-            Some(dir) => {
-                let db_path = dir.join("context.db");
-                let db = if db_path.exists() {
-                    ContextDb::open(&db_path).unwrap()
-                } else {
-                    ContextDb::create_for_tests(&db_path).unwrap()
-                };
-                (
-                    Some(db),
-                    Some(Store::open(&dir.join("sessions.db")).unwrap()),
-                )
-            }
-            None => (None, None),
-        };
-        Module::new(client, settings, db, store)
-    }
-
-    /// ck-mc restarts: a new process on the same stores, with no sessions
-    /// until the runner calls Setup again.
-    fn restart(&self) {
-        *self.module.lock().unwrap() = Self::new_module(
-            self.client.clone(),
-            self.settings.clone(),
-            self.stores.as_deref(),
-        );
-    }
-}
-
-fn call_error(error: ModuleError) -> CallError {
-    use cortexkit_role_compaction::wire::codes;
-    match error {
-        ModuleError::Tool(text) => CallError::new(text),
-        ModuleError::UnknownPreset(preset) => CallError::refused(codes::UNKNOWN_PRESET, preset),
-        ModuleError::UnknownSession => CallError::refused(codes::UNKNOWN_SESSION, "no Setup"),
-        other => CallError::new(format!("{other:?}")),
-    }
-}
-
-impl Provider for InProcess {
-    async fn setup(&self, request: SetupRequest) -> Result<SetupAnswer, CallError> {
-        self.module()
-            .setup(self.route.clone(), request)
-            .map_err(call_error)
-    }
-
-    async fn notice(&self, request: NoticeRequest) -> Result<NoticeAnswer, CallError> {
-        let session = &self.route.session;
-        let module = self.module();
-        let answer = module.notice(session, request).map_err(call_error)?;
-        if answer == NoticeAnswer::Received {
-            module.idle(session).await.map_err(call_error)?;
-        }
-        Ok(answer)
-    }
-
-    async fn ride(&self, request: RideRequest) -> Result<RideAnswer, CallError> {
-        self.module()
-            .ride(&self.route.session, request)
-            .await
-            .map_err(call_error)
-    }
-
-    async fn tool(&self, name: &str, input: &Value) -> Result<String, CallError> {
-        self.module()
-            .tool(&self.route, name, input.clone())
-            .await
-            .map_err(call_error)
-    }
-
-    async fn pre_user(&self, _: &str, _: u64) -> Result<UserEdit, CallError> {
-        Ok(UserEdit::default())
-    }
-}
-
-fn free() -> ProviderRules {
-    ProviderRules::new(SignedParts::None, EditCost::Suffix)
-}
+use serde_json::json;
 
 fn bound() -> ProviderRules {
     ProviderRules::new(SignedParts::Bound, EditCost::Suffix)
-}
-
-/// The scenario suite's session: a worker's usable window is 39,000 tokens
-/// (execute threshold 25,350), a head's 99,000 (threshold 64,350).
-fn config(preset: &str) -> SessionConfig {
-    SessionConfig {
-        session: SessionRef::new("mock-runner", "mock", "s1"),
-        preset: preset.into(),
-        model: ModelRef::new("test", "test-model"),
-        context_window: if preset == "head" { 100_000 } else { 40_000 },
-        output_reserve: 1_000,
-        rules: free(),
-        kind: Kind::OpenAi,
-        cache_ttl_ms: 300_000,
-        system_tokens: 500,
-        tag_checkpoint: 0,
-        moved_in: None,
-        start_ms: 1_000_000,
-        project: None,
-        model_latency_ms: 0,
-        templates: mc_module::nudges::templates(),
-        accepts_images: None,
-        view_anchor: true,
-    }
 }
 
 /// A head with its own project folder `dir`, whose `context.db` and
@@ -296,41 +40,6 @@ fn head_in(dir: &std::path::Path) -> SessionConfig {
         root: dir.to_string_lossy().into_owned(),
     });
     config
-}
-
-async fn start(config: SessionConfig, stores: Option<std::path::PathBuf>) -> Runner<InProcess> {
-    start_with(config, Settings::default(), stores).await
-}
-
-async fn start_with(
-    config: SessionConfig,
-    settings: Settings,
-    stores: Option<std::path::PathBuf>,
-) -> Runner<InProcess> {
-    let client = HostClient::default();
-    let route = Route {
-        session: config.session.clone(),
-        project: config.project.as_ref().map(|project| RouteProject {
-            id: project.id.clone(),
-            root: project.root.clone(),
-        }),
-        workdir: config.project.as_ref().map(|project| project.root.clone()),
-        agent_id: None,
-    };
-    let provider = InProcess {
-        module: Mutex::new(InProcess::new_module(
-            client.clone(),
-            settings.clone(),
-            stores.as_deref(),
-        )),
-        route,
-        client,
-        settings,
-        stores,
-    };
-    let runner = Runner::start(config, provider).await.unwrap();
-    *runner.provider().client.host.lock().unwrap() = Some(runner.host().clone());
-    runner
 }
 
 /// A fresh scratch folder for one test's stores.
@@ -355,18 +64,6 @@ fn insert_memory(dir: &std::path::Path, id: i64, content: &str) {
         .unwrap();
 }
 
-fn user(text: &str) -> Step {
-    Step::User { text: text.into() }
-}
-
-fn answer() -> Step {
-    Step::Model(Turn {
-        text: Some("Done.".into()),
-        output_tokens: 5,
-        ..Turn::default()
-    })
-}
-
 /// A file name no earlier read in this test used. The filler reads below
 /// stand for an agent reading one file after another: under the same name
 /// the older results would be removed as repeated reads, and the pressure
@@ -386,17 +83,7 @@ fn next_file() -> String {
 /// A worker's read step: some reasoning, a sentence (one tag) and a `read`
 /// whose result is about 7,000 tokens (one tag).
 fn read_file() -> Step {
-    Step::Model(Turn {
-        reasoning_tokens: Some(50),
-        text: Some("Reading the next file.".into()),
-        tools: vec![ToolCall::ok(
-            "read",
-            json!({"path": next_file()}),
-            "x".repeat(28_000),
-        )],
-        output_tokens: 20,
-        ..Turn::default()
-    })
+    read_step(&next_file(), 28_000)
 }
 
 fn reduce(spec: &str) -> Step {
@@ -410,35 +97,13 @@ fn reduce(spec: &str) -> Step {
 
 /// A head's read step: a sentence and a `read` of about 12,000 tokens.
 fn large_read() -> Step {
-    Step::Model(Turn {
-        reasoning_tokens: Some(50),
-        text: Some("Reading the next file.".into()),
-        tools: vec![ToolCall::ok(
-            "read",
-            json!({"path": next_file()}),
-            "x".repeat(48_000),
-        )],
-        output_tokens: 20,
-        ..Turn::default()
-    })
+    read_step(&next_file(), 48_000)
 }
 
 /// A head's turn: a prompt, two large reads and an answer. Three turns take
 /// a head past its execute threshold and start a summary.
 fn turn(prompt: &str) -> Vec<Step> {
     vec![user(prompt), large_read(), large_read(), answer()]
-}
-
-/// The start of the text the model sees for the part numbered `tag`.
-fn seen(host: &Host, tag: u64) -> Option<String> {
-    host.rendered().iter().find_map(|message| {
-        message
-            .parts
-            .iter()
-            .find(|part| part.tag == Some(tag))
-            .and_then(|part| message.wire_text(part))
-            .map(|text| text.chars().take(60).collect())
-    })
 }
 
 /// The texts of the two history messages at the start of the request.
@@ -483,7 +148,7 @@ async fn a_memory_that_quotes_a_tag_number_does_not_stop_the_head_from_landing()
         1,
         "A dropped result reads [dropped §7§]; ctx_expand brings it back.",
     );
-    let mut runner = start(head_in(&dir), Some(dir.clone())).await;
+    let mut runner = start(head_in(&dir), Some(&dir)).await;
     runner.play(&[user("Hello."), answer()]).await;
     let first_view = runner.report.requests[0].view;
     assert_eq!(
@@ -591,7 +256,7 @@ async fn a_summary_over_a_call_left_running_still_lands_a_view() {
 #[tokio::test]
 async fn a_failed_applied_view_read_after_a_restart_never_undoes_earlier_drops() {
     let dir = scratch("restart-adopt");
-    let mut runner = start(config("worker"), Some(dir.clone())).await;
+    let mut runner = start(config("worker"), Some(&dir)).await;
     // Tags: task 1; reads 2/3 and 4/5; the reduce step 6/7; reads 8/9 and
     // 10/11 take the worker over its threshold, and the first execute pass
     // lands the drops of the sentences at tags 2 and 4.
@@ -614,8 +279,10 @@ async fn a_failed_applied_view_read_after_a_restart_never_undoes_earlier_drops()
 
     // ck-mc restarts; the runner's next notice is answered "Setup required"
     // and it calls Setup again. Its `session.applied_view` answers time out.
-    *runner.provider().client.fail_applied_view.lock().unwrap() = true;
-    runner.provider().restart();
+    let provider = runner.provider();
+    *provider.client.applied_view_failures.lock().unwrap() = Some(0);
+    *provider.module.lock().unwrap() =
+        InProcess::new_module(provider.client.clone(), Settings::default(), Some(&dir));
     // The model asks for one more drop, which the next execute pass lands.
     runner
         .play(&[
@@ -627,6 +294,16 @@ async fn a_failed_applied_view_read_after_a_restart_never_undoes_earlier_drops()
             answer(),
         ])
         .await;
+    assert!(
+        runner
+            .provider()
+            .client
+            .applied_view_failures
+            .lock()
+            .unwrap()
+            .is_some_and(|failures| failures > 0),
+        "Setup after the restart must try to read the runner's applied view"
+    );
     let host = runner.host();
     assert_eq!(
         seen(host, 2).as_deref(),
@@ -670,7 +347,7 @@ async fn a_failed_applied_view_read_after_a_restart_never_undoes_earlier_drops()
 async fn a_memory_saved_elsewhere_alone_publishes_no_view_over_the_threshold() {
     let dir = scratch("foreign-memory");
     insert_memory(&dir, 1, "Ask before pushing.");
-    let mut runner = start(head_in(&dir), Some(dir.clone())).await;
+    let mut runner = start(head_in(&dir), Some(&dir)).await;
     let long_reply = || {
         Step::Model(Turn {
             text: Some("z".repeat(10_000)),
