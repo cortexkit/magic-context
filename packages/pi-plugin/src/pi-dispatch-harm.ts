@@ -29,9 +29,15 @@ export type PiDispatchHarm =
 	| { kind: "summary-missing"; size: number; unit: "percent missing" }
 	| { kind: "request-larger"; size: number; unit: "estimated tokens" };
 
-/** Read the summary messages Magic Context inserts, not an ordinary tagged user prompt. */
-function historyHead(messages: readonly PiHarmPreparedRow[]): string[] {
-	const result: string[] = [];
+/**
+ * Read the summary messages Magic Context inserts, not an ordinary tagged user
+ * prompt. `end` is the index of the first row after them.
+ */
+function historyHead(messages: readonly PiHarmPreparedRow[]): {
+	texts: string[];
+	end: number;
+} {
+	const texts: string[] = [];
 	let index = 0;
 	while (
 		messages[index]?.role === "system" ||
@@ -47,9 +53,36 @@ function historyHead(messages: readonly PiHarmPreparedRow[]): string[] {
 				? /^\s*<(?:project-docs|user-profile|covered-system-messages|session-history|project-memory|memory-mural)>/
 				: /^\s*<(?:session-history-since|knowledge-updates)>/;
 		if (!opener.test(text)) break;
-		result.push(text);
+		texts.push(text);
 	}
-	return result;
+	return { texts, end: index + texts.length };
+}
+
+/**
+ * The parts of a summary message that hold the summarized conversation. Docs
+ * and memories in the same message can be far longer, so a lost history would
+ * hardly change the coverage of the whole message.
+ */
+function historyParts(head: string): string[] {
+	const parts: string[] = [];
+	for (const tag of ["session-history", "new-compartments"]) {
+		const from = head.indexOf(`<${tag}>`);
+		const to = head.lastIndexOf(`</${tag}>`);
+		if (from >= 0 && to > from) parts.push(head.slice(from, to));
+	}
+	return parts;
+}
+
+/** Take out each text of `taken` once. What is left over belongs to something else. */
+function without(texts: readonly string[], taken: readonly string[]): string[] {
+	const open = new Map<string, number>();
+	for (const text of taken) open.set(text, (open.get(text) ?? 0) + 1);
+	return texts.filter((text) => {
+		const count = open.get(text);
+		if (!count) return true;
+		open.set(text, count - 1);
+		return false;
+	});
 }
 
 /** Count matching stretches anywhere in the request, without spending a copy twice. */
@@ -259,13 +292,25 @@ export function piDispatchHarm(options: {
 	if (options.unknownConversation) return undefined;
 	if (!options.knownCursorRoot) {
 		const head = historyHead(preparedRows);
-		if (head.length) {
+		if (head.texts.length) {
+			// A later message can quote the summary. It accounts for its own text
+			// in the request and must not stand in for a summary that is gone.
+			const later = piHarmReadPrepared(preparedRows.slice(head.end)).texts;
+			const exactWire = new Set(without(wire.texts, later));
 			let conversation: string | undefined;
-			const exactWire = new Set(wire.texts);
-			for (const text of head) {
+			for (const text of head.texts) {
 				if (exactWire.has(text)) continue;
-				conversation ??= wire.texts.map(letters).join("");
-				const coverage = headCoverage(letters(text), conversation);
+				conversation ??= without(
+					wire.texts.map(letters),
+					later.map(letters),
+				).join("");
+				let coverage = headCoverage(letters(text), conversation);
+				for (const part of historyParts(text)) {
+					const history = letters(part);
+					// A short part falls below the limit with a single masked word.
+					if (lettersCount(history) >= STRETCH)
+						coverage = Math.min(coverage, headCoverage(history, conversation));
+				}
 				if (coverage < 0.75)
 					return {
 						kind: "summary-missing",
