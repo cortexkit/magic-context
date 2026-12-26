@@ -149,6 +149,30 @@ fn a_session_whose_folder_left_its_project_leaves_the_workspace_too() {
     }
 }
 
+/// A read of the project's pack that began while the folder still belonged to
+/// it can end after the answer that took the chat out of the workspace.
+#[test]
+fn a_pack_read_from_before_the_departure_does_not_bring_the_workspace_back() {
+    for left in [false, true] {
+        let mut session = session_with(None);
+        session.project = Some(Project {
+            id: "pj-a".into(),
+            root: "/work/a".into(),
+        });
+        session.set_memory_context(context(None));
+        session.note_project_read(5);
+        if left {
+            session.follow_workspace(Some("pj-b"), None);
+        }
+        assert_eq!(
+            session.follow_project_pack(5, &context(Some("team"))),
+            !left
+        );
+        let workspace = session.memory_context.unwrap().workspace_id;
+        assert_eq!(workspace.as_deref(), (!left).then_some("team"));
+    }
+}
+
 #[test]
 fn a_session_without_a_memory_context_follows_nothing() {
     let mut session = session_with(None);
