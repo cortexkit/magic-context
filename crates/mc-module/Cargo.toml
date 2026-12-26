@@ -46,7 +46,7 @@ iana-time-zone = "0.1.65"
 cortexkit-log = { workspace = true }
 cortexkit-doctor = "=0.4.1"
 cortexkit-paths = "=0.1.3"
-cortexkit-persona = "=0.3.0"
+cortexkit-persona = "=0.3.1"
 tracing = "0.1"
 cortexkit-role-compaction = { workspace = true }
 cortexkit-role-llm-runner = { workspace = true }
@@ -58,7 +58,7 @@ tokio = { workspace = true, features = ["process"] }
 subc-client-rs = { workspace = true }
 subc-control = { workspace = true }
 subc-config = { workspace = true, optional = true }
-subc-jsonc = { version = "=0.1.7", optional = true }
+subc-jsonc = { version = "=0.1.8", optional = true }
 subc-protocol = { workspace = true }
 # Every thread ck-mc starts protects itself first (`thread_protection`); the
 # registration live suite's helper binaries use it directly too.
@@ -84,15 +84,15 @@ cortexkit-role-tool-provider = { workspace = true }
 cortexkit-role-step-transform-provider = { workspace = true }
 # Routing picks a summarizer model the session's own runner can run; ck-mc
 # has no model chain of its own and never falls back to the session's model.
-cortexkit-role-routing = "=0.10.4"
-cortexkit-role-budget = "=0.1.9"
+cortexkit-role-routing = "=0.10.12"
+cortexkit-role-budget = "=0.1.13"
 # A session moves between machines through the agent-data/v1 contract.
 cortexkit-role-agent-data = "=0.4.2"
-cortexkit-role-user-commands = "=0.1.7"
+cortexkit-role-user-commands = "=0.1.8"
 # Search query embeddings: one HTTPS POST per explicit search, no redirects.
 # A session's memory context comes from Entorhinal, in these
 # published request and reply types.
-cortexkit-agent-identity = "=0.2.0"
+cortexkit-agent-identity = "=0.2.1"
 cortexkit-project-identity = "=0.1.7"
 # Profile versions compare as semantic versions.
 semver = "1"
@@ -102,15 +102,15 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum"] }
 # Asks the computer's own certificate list when the built-in one doesn't know
 # an issuer, and finds the proxy in the computer's network settings (`tls.rs`).
-cortexkit-tls = "=0.1.3"
+cortexkit-tls = "=0.1.4"
 # The module publishes its bus events itself, as Plexus does (`bus.rs`): a
 # NATS credential from ck-bus, a JetStream publish, the fleet's subject names.
-cortexkit-bus-nats = "=0.5.10"
-cortexkit-bus-trait = "=0.3.1"
-cortexkit-bus-naming = "=0.5.17"
+cortexkit-bus-nats = "=0.5.11"
+cortexkit-bus-trait = "=0.3.2"
+cortexkit-bus-naming = "=0.5.34"
 # The computer's box id (`BusClient::box_id`), which names every memory this
 # computer shares with the user's other computers (`replica/`).
-cortexkit-bus-client = "=0.7.3"
+cortexkit-bus-client = "=0.7.4"
 # API keys the user names as `{vault:<credential id>}` are read from the
 # CortexKit vault over ck-mc's own SDK consumer (`vault.rs`), and shared
 # memories are sealed and opened under the fleet epoch key with its typed
@@ -140,7 +140,7 @@ windows-sys = { version = "=0.61.2", default-features = false, features = ["Win3
 
 [dev-dependencies]
 cortexkit-log-manifest = "=0.3.1"
-cortexkit-role-tool-provider-conformance = "=0.15.46"
+cortexkit-role-tool-provider-conformance = "=0.15.50"
 rusqlite = { workspace = true, features = ["trace"] }
 tokio = { workspace = true, features = ["test-util"] }
 # The contract's published vectors, for the participant's own tests.
@@ -152,15 +152,15 @@ tracing-subscriber = "0.3"
 # vault does (XChaCha20-Poly1305) and check its published samples.
 chacha20poly1305 = "0.10"
 # An in-memory bus for the notice publisher's tests.
-cortexkit-bus-inmemory = "=0.4.1"
+cortexkit-bus-inmemory = "=0.4.2"
 # The registration live suite (tests/registration_live.rs): an in-process
 # daemon that supervises the real ck-mc binary, the wire it is driven over,
 # and scratch homes fenced away from the operator's own.
 subc-daemon = { workspace = true }
 subc-config = { workspace = true }
-subc-jsonc = "=0.1.7"
+subc-jsonc = "=0.1.8"
 subc-transport = { workspace = true }
-cortexkit-test-support = "=0.1.19"
+cortexkit-test-support = "=0.1.20"
 # The SDK's in-process stand-in daemon (`ModuleHarness`), so a test can send a
 # request through the module's real request handler.
 subc-client-rs = { workspace = true, features = ["test-support"] }
@@ -169,13 +169,13 @@ webpki-roots = "1"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
 
 [build-dependencies]
-cortexkit-windows-program-info = "=0.1.0"
+cortexkit-windows-program-info = "=0.1.1"
 
 [target.'cfg(unix)'.dev-dependencies]
 cortexkit-doctor-conformance = "=0.4.1"
 
 [target.'cfg(windows)'.dev-dependencies]
-cortexkit-windows-program-info = "=0.1.0"
+cortexkit-windows-program-info = "=0.1.1"
 # The thread protection test checks kernel access with SeDebugPrivilege disabled.
 windows-sys = { version = "=0.61.2", default-features = false, features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading"] }
 

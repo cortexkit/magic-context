@@ -19,7 +19,7 @@ warm-commands = [
 
 [workspace.dependencies]
 # Published commons crates use their current lockfile versions from crates.io.
-cortexkit-log = { version = "=0.3.8", features = ["store-paths"] }
+cortexkit-log = { version = "=0.3.11", features = ["store-paths"] }
 cortexkit-tokens = "0.2"
 
 # Published subc wire/SDK crates use crates.io.
@@ -27,33 +27,33 @@ cortexkit-tokens = "0.2"
 # subc-core is the daemon itself. No workspace member depends on it, so Cargo
 # never locks it; the line is here on purpose, as the one place that pins the
 # daemon revision the integration tests build (scripts/cargo-lock-pins.py reads
-# it, and preflight fails without it). This revision matches subc-daemon 0.71.7.
+# it, and preflight fails without it). This revision matches subc-daemon 0.76.0.
 # A build machine that accepts only git sources found in Cargo.lock refuses
 # the manifest because of this line: remove it in that run's working tree,
 # uncommitted, and never in a commit.
 # The vault client takes our SDK's SubcConsumer; the managed settings
 # loader uses the SDK's project-scoped config delivery.
-subc-protocol = "=0.40.13"
-subc-control = "=0.52.18"
-subc-transport = "=0.20.3"
-subc-client-rs = "=0.52.25"
-subc-config = "=0.2.17"
-subc-os = "=0.1.88"
+subc-protocol = "=0.40.16"
+subc-control = "=0.52.26"
+subc-transport = "=0.20.4"
+subc-client-rs = "=0.52.33"
+subc-config = "=0.2.18"
+subc-os = "=0.1.94"
 # The daemon the registration live suite boots in-process
 # (crates/mc-module/tests/registration_live.rs), with its test support on.
 # It shares the SDK's config, control, protocol and transport crates.
-subc-daemon = { version = "=0.71.7", features = ["test-support"] }
-subc-core = { git = "https://github.com/cortexkit/subconscious", rev = "75c553f910429429f411ccba32d769fe80c36c04" }
+subc-daemon = { version = "=0.76.0", features = ["test-support"] }
+subc-core = { git = "https://github.com/cortexkit/subconscious", rev = "2dafd9fa5a022e52eff3f33b5ccd99747245b0bf" }
 
 
 # The compaction contract (compaction-provider/v2, compaction-runner/v1).
 cortexkit-role-compaction = "=0.5.7"
 # Applies views and checks them against the provider rules; runners use the
 # same library, so both sides render a view the same way.
-cortexkit-compaction-view = "=0.7.0"
+cortexkit-compaction-view = "=0.7.1"
 # session.send and run.result, which the compaction contract reuses.
-cortexkit-role-llm-runner = "=0.10.66"
-cortexkit-role-tool-provider = "=0.15.41"
+cortexkit-role-llm-runner = "=0.10.83"
+cortexkit-role-tool-provider = "=0.15.45"
 cortexkit-role-step-transform-provider = "=0.5.1"
 
 # Internal crates.
