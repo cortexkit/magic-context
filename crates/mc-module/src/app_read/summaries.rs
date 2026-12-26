@@ -137,44 +137,32 @@ pub(crate) fn render(c: &Body, at_ms: [Option<u64>; 2]) -> Value {
     json!({"compartment_id":c.sequence.to_string(), "ordinal":c.sequence, "title":c.title, "first_message_id":c.start_message_id, "last_message_id":c.end_message_id, "first_message_ordinal":c.start_message, "last_message_ordinal":c.end_message, "first_at_ms":at_ms[0], "last_at_ms":at_ms[1], "message_count":(c.end_message-c.start_message+1).max(0), "importance":c.importance, "summary_markdown":c.content, "summary_markdown_bytes":c.content.len(), "summary_markdown_truncated":false, "tiers":{"p1":c.p1, "p2":c.p2, "p3":c.p3, "p4":c.p4}, "tiers_bytes":{"p1":c.p1.as_ref().map(String::len), "p2":c.p2.as_ref().map(String::len), "p3":c.p3.as_ref().map(String::len), "p4":c.p4.as_ref().map(String::len)}, "tiers_truncated":{"p1":false,"p2":false,"p3":false,"p4":false}, "created_at_ms":c.created_at, "legacy":c.legacy!=0, "episode_type":c.episode_type, "facts":{"attribution":"historian_run", "by_category":{}, "session_facts_cursor":null}})
 }
 
-/// The identity of a message search over the session: the version of
-/// `[key, query, newest, summaries]`, with each of the session's summaries
-/// as the JSON `context.compartment` reads. The summaries are read from
-/// `mc.db` and hashed one at a time, so a long session's summaries are
-/// never all held at once.
+/// The identity of a message search over the session, which a page's cursor
+/// carries: another one means the search must start again. It names the chat,
+/// the query, the newest message, and how many summaries there are with the
+/// newest one's id and number. A summary whose text is rewritten in place
+/// keeps the identity: a hit shows only which summary covers its message.
+///
+/// Every page asks for this, so it reads no summary. The count comes from the
+/// index on `(session_id, sequence)` alone, and so leaves out `harness`,
+/// which SQLite could only read past each summary's texts. A chat with the
+/// same id under another harness can at most restart the search.
 pub(crate) fn search_identity(
     conn: &Connection,
     key: &SessionRef,
     query: &str,
     newest: u64,
-    index: &[Summary],
 ) -> rusqlite::Result<String> {
-    let mut hash = Sha256::new();
-    let json = |value: &Value| serde_json::to_vec(value).expect("JSON");
-    hash.update(b"[");
-    hash.update(json(&json!(key)));
-    hash.update(b",");
-    hash.update(json(&json!(query)));
-    hash.update(b",");
-    hash.update(json(&json!(newest)));
-    hash.update(b",[");
-    let mut statement = conn.prepare_cached(&format!(
-        "SELECT {BODY_COLUMNS} FROM compartments
-          WHERE session_id = ?1 AND harness = ?2 ORDER BY sequence"
-    ))?;
-    let mut rows = statement.query(params![key.session, key.harness])?;
-    let mut first = true;
-    while let Some(row) = rows.next()? {
-        let body = body(row)?;
-        let at_ms = index
-            .binary_search_by_key(&body.sequence, |summary| summary.sequence)
-            .map_or([None; 2], |at| index[at].at_ms);
-        if !first {
-            hash.update(b",");
-        }
-        first = false;
-        hash.update(json(&render(&body, at_ms)));
-    }
-    hash.update(b"]]");
-    Ok(format!("mca2:{:x}", hash.finalize()))
+    let summaries: (i64, Option<i64>, Option<i64>) = conn
+        .prepare_cached(
+            "SELECT count(*), max(id), max(sequence) FROM compartments WHERE session_id = ?1",
+        )?
+        .query_row([&key.session], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?;
+    let identity = json!([key, query, newest, summaries]);
+    Ok(format!(
+        "mca3:{:x}",
+        Sha256::digest(serde_json::to_vec(&identity).expect("JSON"))
+    ))
 }

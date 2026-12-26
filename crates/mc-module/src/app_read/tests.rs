@@ -928,6 +928,14 @@ async fn samples_v10() {
         if matches!(name, "states" | "cache-why") {
             pin_retired_session_kind(&mut response, &v10.join(format!("{name}.json")));
         }
+        if name == "search" {
+            let v21 = testdata.join("mc-app-read-samples-v21/search.json");
+            let tagged: Value = serde_json::from_slice(&std::fs::read(v21).unwrap()).unwrap();
+            with_tagged_stamp(
+                &mut response["next_cursor"],
+                &tagged["response"]["result"]["next_cursor"],
+            );
+        }
         response["as_of_ms"] = json!(1700000000000_u64);
         let response: Value = serde_json::from_slice(&result_bytes(response)).unwrap();
         samples.insert(
@@ -964,6 +972,21 @@ async fn samples_v10() {
         "stale v10 sample checksums"
     );
     check_samples_v21(&testdata, search.unwrap());
+}
+
+/// Give a live `context.search` cursor the stamp it has in a sample under
+/// `testdata`. Those sets are published for the apps under a git tag and never
+/// change, while what the stamp is made of has: an app only hands it back.
+/// The position behind it must still be the same.
+pub(super) fn with_tagged_stamp(live: &mut Value, tagged: &Value) {
+    let split = |cursor: &Value| -> (String, String) {
+        let (stamp, position) = cursor.as_str().unwrap().rsplit_once(':').unwrap();
+        (stamp.to_owned(), position.to_owned())
+    };
+    let ((stamp, position), (_, tagged_position)) = (split(live), split(tagged));
+    assert!(stamp.starts_with("mca3:"), "{stamp}");
+    assert_eq!(position, tagged_position);
+    *live = tagged.clone();
 }
 
 fn check_samples_v21(testdata: &std::path::Path, search: Vec<u8>) {

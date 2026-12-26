@@ -384,6 +384,75 @@ fn search_refusals_keep_request_and_session_contract() {
     assert_eq!(sources_refusal.detail, Some(json!({"field":"sources"})));
 }
 
+/// Each page of a search checks that the chat is still the one the search
+/// began with. A long chat's summaries are megabytes of text, so that check
+/// must not read them.
+#[test]
+fn search_reads_no_text_of_the_chats_summaries() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    let fixture = SearchFixture::new();
+    let mut replica = fixture.replica();
+    let columns = Arc::new(std::sync::Mutex::new(HashSet::new()));
+    let seen = Arc::clone(&columns);
+    replica
+        .context
+        .as_mut()
+        .unwrap()
+        .authorizer(Some(move |context: AuthContext<'_>| {
+            if let AuthAction::Read {
+                table_name: "compartments",
+                column_name,
+            } = context.action
+            {
+                seen.lock().unwrap().insert(column_name.to_owned());
+            }
+            Authorization::Allow
+        }))
+        .unwrap();
+    replica.read("context.search", &page_request()).unwrap();
+    let columns = columns.lock().unwrap();
+    assert!(
+        columns.contains("session_id"),
+        "the summaries were not asked"
+    );
+    for text in ["title", "content", "p1", "p2", "p3", "p4"] {
+        assert!(!columns.contains(text), "read {text}: {columns:?}");
+    }
+}
+
+#[test]
+fn search_restarts_when_a_summary_comes_or_goes_and_not_when_one_is_reworded() {
+    let fixture = SearchFixture::new();
+    let writer =
+        crate::sqlite_checkpoint::open_context(&fixture.context_path(), Default::default())
+            .unwrap();
+    let mut params = page_request();
+    let begin = |params: &mut Value| {
+        params["cursor"] = Value::Null;
+        let first = fixture.read(params).unwrap();
+        params["cursor"] = first["next_cursor"].clone();
+        assert!(fixture.read(params).is_ok());
+    };
+    let restarts = |params: &Value| {
+        let refusal = fixture.read(params).unwrap_err();
+        assert_eq!(refusal.code, "cursor_invalid");
+    };
+    begin(&mut params);
+    super::tests::insert_summary(&writer, "s-pages", 1);
+    restarts(&params);
+
+    begin(&mut params);
+    writer
+        .execute("UPDATE compartments SET content = 'Reworded'", [])
+        .unwrap();
+    assert!(fixture.read(&params).is_ok());
+
+    // Another summary under the same number, as after an undo.
+    writer.execute("DELETE FROM compartments", []).unwrap();
+    super::tests::insert_summary(&writer, "s-pages", 1);
+    restarts(&params);
+}
+
 fn pretty(value: &Value) -> Vec<u8> {
     format!("{}\n", serde_json::to_string_pretty(value).unwrap()).into_bytes()
 }
@@ -576,6 +645,25 @@ async fn samples_v42() {
         phone_route,
         serde_json::from_slice::<Value>(&v41["fed-phone-context-states.json"]).unwrap()["route"]
     );
+    let v42 = super::tests::tagged_json_samples(&testdata.join("mc-app-read-samples-v42"));
+    let tagged = |name: &str| serde_json::from_slice::<Value>(&v42[name]).unwrap();
+    let mut page1_resp = page1_resp;
+    for (cursor, sample) in [
+        (
+            &mut page1_resp["result"]["next_cursor"],
+            &tagged("search-page-1.json")["response"]["result"]["next_cursor"],
+        ),
+        (
+            &mut page2_params["cursor"],
+            &tagged("search-page-2.json")["request"]["params"]["cursor"],
+        ),
+        (
+            &mut cursor_params["cursor"],
+            &tagged("search-cursor-invalid.json")["request"]["params"]["cursor"],
+        ),
+    ] {
+        super::tests::with_tagged_stamp(cursor, sample);
+    }
     let mut samples = v41.clone();
     for (name, params, response) in [
         ("search-hits", &hits_params, &hits_resp),

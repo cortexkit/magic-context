@@ -102,9 +102,8 @@ impl Replica {
                 "The message index contains another harness's rows.",
             ));
         }
-        let identity =
-            summaries::search_identity(conn, &key, query, snapshot.newest, &snapshot.compartments)
-                .map_err(|_| store_unavailable())?;
+        let identity = summaries::search_identity(conn, &key, query, snapshot.newest)
+            .map_err(|_| store_unavailable())?;
         let (after, seen) = match p.get("cursor").filter(|v| !v.is_null()) {
             None => (None, 0),
             Some(value) => {
