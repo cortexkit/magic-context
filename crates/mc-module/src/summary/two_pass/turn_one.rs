@@ -7,6 +7,7 @@
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde_json::{json, Value};
 
+use super::stored_text::clear_stage;
 use crate::summary::chunk::PrintedBlock;
 use crate::summary::validate::{resolve_fact_anchor, FactCandidate};
 
@@ -254,10 +255,13 @@ pub(in crate::summary) fn allocate_for_owner(
 ) -> rusqlite::Result<Send> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     tx.execute(
-        "UPDATE memory_stage_attempts SET state = 'superseded'
-         WHERE project_path = ?1 AND session_id = ?2 AND harness = ?3 AND carrier = ?4
-            AND stage = 'turn_one' AND state IN ('dispatched', 'sending', 'replied')
-            AND (?5 IS NULL OR json_extract(request_json, '$.agentMemoryOwner') = ?5)",
+        &format!(
+            "UPDATE memory_stage_attempts SET state = 'superseded', {}
+             WHERE project_path = ?1 AND session_id = ?2 AND harness = ?3 AND carrier = ?4
+                AND stage = 'turn_one' AND state IN ('dispatched', 'sending', 'replied')
+                AND (?5 IS NULL OR json_extract(request_json, '$.agentMemoryOwner') = ?5)",
+            clear_stage("1")
+        ),
         params![
             input.project,
             input.session,
@@ -413,8 +417,11 @@ pub fn dispatched(
 /// Returns whether it was still open.
 pub fn supersede(conn: &Connection, stage_key: &str) -> rusqlite::Result<bool> {
     conn.execute(
-        "UPDATE memory_stage_attempts SET state = 'superseded'
-         WHERE stage_key = ?1 AND stage = 'turn_one' AND state IN ('sending', 'dispatched')",
+        &format!(
+            "UPDATE memory_stage_attempts SET state = 'superseded', {}
+             WHERE stage_key = ?1 AND stage = 'turn_one' AND state IN ('sending', 'dispatched')",
+            clear_stage("1")
+        ),
         params![stage_key],
     )
     .map(|changed| changed > 0)
@@ -670,9 +677,12 @@ pub fn commit(
         params![send.stage_key],
     )?;
     tx.execute(
-        "UPDATE memory_stage_attempts SET state = 'superseded'
-         WHERE project_path = ?1 AND publication_id = ?2 AND stage = 'turn_one'
-           AND state = 'dispatched' AND stage_key IS NOT ?3",
+        &format!(
+            "UPDATE memory_stage_attempts SET state = 'superseded', {}
+             WHERE project_path = ?1 AND publication_id = ?2 AND stage = 'turn_one'
+               AND state = 'dispatched' AND stage_key IS NOT ?3",
+            clear_stage("1")
+        ),
         params![publication.project, send.publication_id, send.stage_key],
     )?;
     for id in compartment_ids {

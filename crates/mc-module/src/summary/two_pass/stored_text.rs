@@ -222,10 +222,14 @@ struct Progress {
 }
 
 /// Go through the next rows sent before `before`, in the order they were
-/// stored, and stop at the first later one. A row the walk passes needs no
-/// second look: a stage settled later clears its own texts, a failed one too
-/// once it is this old. Which rows hold a text is found out before the write
-/// lock is taken.
+/// stored, and stop at the first later one. Which rows hold a text is found
+/// out before the write lock is taken.
+///
+/// The walk never comes back to a row. A stage given up after that clears its
+/// own texts, a failed one too once it is this old. Two kinds of first turn
+/// keep theirs until their chat is erased: one a move still compared
+/// ([`held_by_a_move`]), and one that an older build sent with its prompt and
+/// that is published only later. They are few.
 fn batch(
     conn: &mut Connection,
     walk: &Walk,

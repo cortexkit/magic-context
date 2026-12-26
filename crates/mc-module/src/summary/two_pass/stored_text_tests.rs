@@ -206,6 +206,82 @@ fn an_old_check_loses_its_prompt_and_keeps_its_verdicts() {
     assert_eq!(rows, [left.clone(), left]);
 }
 
+/// First turns an older build sent with their prompt were still open when the
+/// walk passed them. Giving one up later removes its texts.
+#[test]
+fn a_first_turn_given_up_after_the_walk_loses_its_texts() {
+    use super::super::turn_one::{
+        allocate, commit, supersede, Publication, Send, SendInput, Shape,
+    };
+
+    let (_dir, db) = store();
+    let request = plugin_request();
+    db.with_connection(|conn| {
+        for (key, session) in [
+            ("given up", "one"),
+            ("sent again", "two"),
+            ("published", "three"),
+            ("sent before it", "three"),
+        ] {
+            Row {
+                key,
+                stage: "turn_one",
+                state: "dispatched",
+                session,
+                sent_at: OLD,
+                request: &request,
+            }
+            .insert(conn);
+        }
+        conn.execute(
+            "INSERT INTO memory_publications(publication_id, project_path, source_session_id)
+             VALUES ('three', 'project', 'three')",
+            [],
+        )
+        .unwrap();
+    });
+    run(&db.path, &nobody_moved, NOW).unwrap();
+    let given_up = ["given up", "sent again", "sent before it"];
+    for key in given_up {
+        assert!(holds_text(&db, key), "{key} is still open");
+    }
+
+    db.with_connection(|conn| {
+        assert!(supersede(conn, "given up").unwrap());
+        let input = SendInput {
+            project: "project",
+            session: "two",
+            harness: "pi",
+            carrier: "any",
+            chunk: (1, 9),
+            model: json!({}),
+            child: "child",
+            shape: &Shape::default(),
+        };
+        allocate(conn, &input, NOW).unwrap();
+        let publication = Publication {
+            send: Send {
+                publication_id: "three".into(),
+                run_attempt: 2,
+                stage_key: "published".into(),
+                chunk: (1, 9),
+            },
+            project: "project".into(),
+            session: "three".into(),
+            blocks: Vec::new(),
+            candidates: Vec::new(),
+        };
+        let tx = conn.transaction().unwrap();
+        commit(&tx, &publication, &[], &[], NOW).unwrap();
+        tx.commit().unwrap();
+    });
+    run(&db.path, &nobody_moved, NOW).unwrap();
+    for key in given_up {
+        assert!(!holds_text(&db, key), "{key}");
+        assert_eq!(texts(&db, key).0["agentMemoryOwner"], "agent", "{key}");
+    }
+}
+
 /// The next move of a chat compares these rows with what the last one left,
 /// so a changed one would make the chat look changed on this computer.
 #[test]
