@@ -715,6 +715,25 @@ async fn a_saved_reply_whose_chat_stays_away_lets_its_facts_go_after_a_day() {
     }
 }
 
+/// A module start charges the fact it ended on. Upkeep passes over a reply
+/// that still waits for its chat, so it can't charge a second time.
+#[tokio::test]
+async fn upkeep_charges_nothing_for_a_reply_that_still_waits() {
+    let (_dir, db, job) = store_with_candidates();
+    let facts: Vec<_> = turn_facts(&db, &job)
+        .unwrap()
+        .iter()
+        .map(|f| f.id)
+        .collect();
+    let stage = saved_by_an_earlier_process(&db, &job).await;
+    ended_working_on(&db, &stage, &facts[..1]);
+    let before = snapshot(&db);
+    release_unclaimed(&db).unwrap();
+    assert_eq!(snapshot(&db), before);
+    restart(&db);
+    assert_ne!(snapshot(&db), before, "a start does charge it");
+}
+
 /// Upkeep leaves the stages this process works on alone, whatever their age.
 #[tokio::test]
 async fn upkeep_does_not_release_a_stage_of_this_process() {

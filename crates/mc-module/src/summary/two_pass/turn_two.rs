@@ -2869,9 +2869,11 @@ pub(crate) fn release_at_restart(conn: &mut Connection) -> rusqlite::Result<()> 
 pub(crate) fn release_unclaimed(db: &ContextDb) -> rusqlite::Result<()> {
     let released = write(db, |tx, _| -> rusqlite::Result<_> {
         let cutoff = unclaimed_before();
+        // A younger reply was settled at the start and waits for its chat.
+        // Settling it again would charge its facts for the same interruptions.
         earlier_stages(tx)?
             .iter()
-            .filter(|stage| stage.replied && stage.started_at <= cutoff)
+            .filter(|stage| stage.started_at <= cutoff)
             .filter_map(|stage| release_earlier(tx, stage, cutoff).transpose())
             .collect::<rusqlite::Result<Vec<_>>>()
     })?;
