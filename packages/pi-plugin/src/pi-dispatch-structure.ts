@@ -474,40 +474,6 @@ function appendDuplicateSuffix(id: string, suffix: string, max: number) {
 	return id.includes("|") ? id.split("|").map(segment).join("|") : segment(id);
 }
 
-/**
- * Mirror the host's tool-call window pass so prepared rows sit where the host
- * puts them. Oh My Pi and Pi differ:
- *
- * Oh My Pi (identical in 18.2.6, 18.8.9, 18.11.3, 18.12.3 and 18.12.5;
- * @oh-my-pi/pi-ai src/providers/transform-messages.ts deduplicateToolCallIds,
- * takeRealToolResult, flushPendingToolCalls, flushPendingAbortedToolCalls and
- * the second pass of transformMessages):
- * - A reused call id is renamed with a duplicate suffix (`_dupN`, or `dupN`
- *   for Mistral-style ids), and the next result for that id follows it. A
- *   later turn reusing the id discards the earlier turn's unclaimed renames.
- * - Every assistant, user, developer or other non-result message closes the
- *   open window. Each call still unanswered there takes the earliest real
- *   result for its pairing key that sits after the call's assistant message
- *   and was not taken before, and that result moves into the window; a call
- *   with no such result gets a "No result provided" stub. An aborted or
- *   errored turn's calls get an "aborted" stub stamped with that turn's
- *   timestamp; without a timestamp its window never closes.
- * - A result for an already answered call is dropped, so a moved result never
- *   appears again at its old position. So is a result whose call is valid but
- *   whose window is not open (it arrived before its call).
- * - On providers that use transformMessages, a result whose call is not in
- *   the history is dropped while a window is unanswered; otherwise its
- *   nonblank text becomes a `<stale-tool-result>` user note.
- *
- * Pi (0.87.1 and 1.3.0; @earendil-works/pi-ai dist/api/transform-messages.js)
- * never moves a result. Only assistant and user messages close a window, and
- * only calls with no result after their assistant message get a stub. System
- * messages inside an open window are held until it closes. Errored and aborted
- * assistant messages are not replayed at all.
- *
- * The input is not mutated; the projection may add, drop, move or replace rows
- * and rename duplicate tool ids.
- */
 /** Normalize calls in document order so each result inherits its call's ID. */
 function normalizedToolCallHistory(
 	input: readonly unknown[],
@@ -666,6 +632,40 @@ export function piDeduplicatedToolCallIds(
 	return deduplicateToolCallIds(messages, model, version).deduplicated;
 }
 
+/**
+ * Mirror the host's tool-call window pass so prepared rows sit where the host
+ * puts them. Oh My Pi and Pi differ:
+ *
+ * Oh My Pi (identical in 18.2.6, 18.8.9, 18.11.3, 18.12.3 and 18.12.5;
+ * @oh-my-pi/pi-ai src/providers/transform-messages.ts deduplicateToolCallIds,
+ * takeRealToolResult, flushPendingToolCalls, flushPendingAbortedToolCalls and
+ * the second pass of transformMessages):
+ * - A reused call id is renamed with a duplicate suffix (`_dupN`, or `dupN`
+ *   for Mistral-style ids), and the next result for that id follows it. A
+ *   later turn reusing the id discards the earlier turn's unclaimed renames.
+ * - Every assistant, user, developer or other non-result message closes the
+ *   open window. Each call still unanswered there takes the earliest real
+ *   result for its pairing key that sits after the call's assistant message
+ *   and was not taken before, and that result moves into the window; a call
+ *   with no such result gets a "No result provided" stub. An aborted or
+ *   errored turn's calls get an "aborted" stub stamped with that turn's
+ *   timestamp; without a timestamp its window never closes.
+ * - A result for an already answered call is dropped, so a moved result never
+ *   appears again at its old position. So is a result whose call is valid but
+ *   whose window is not open (it arrived before its call).
+ * - On providers that use transformMessages, a result whose call is not in
+ *   the history is dropped while a window is unanswered; otherwise its
+ *   nonblank text becomes a `<stale-tool-result>` user note.
+ *
+ * Pi (0.87.1 and 1.3.0; @earendil-works/pi-ai dist/api/transform-messages.js)
+ * never moves a result. Only assistant and user messages close a window, and
+ * only calls with no result after their assistant message get a stub. System
+ * messages inside an open window are held until it closes. Errored and aborted
+ * assistant messages are not replayed at all.
+ *
+ * The input is not mutated; the projection may add, drop, move or replace rows
+ * and rename duplicate tool ids.
+ */
 function projectMissingToolResults(
 	messages: readonly unknown[],
 	model?: PiChatHistoryModel,
