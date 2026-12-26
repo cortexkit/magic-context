@@ -834,14 +834,14 @@ fn classify(message: String) -> GitFailure {
     }
 }
 
-/// Run git in `root` and return its standard output, or its error text. Git
-/// is killed past [`GIT_TIMEOUT`]; output past [`GIT_MAX_OUTPUT`] is a
-/// failure, as the plugin's buffer limit makes it.
-fn run_git(root: &Path, args: &[String]) -> Result<String, String> {
+/// The git process [`run_git`] starts. Its messages are in English whatever
+/// language the computer uses, because [`classify`] reads them.
+fn git_command(root: &Path, args: &[String]) -> Command {
     let mut command = Command::new("git");
     command
         .args(args)
         .current_dir(root)
+        .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -851,7 +851,16 @@ fn run_git(root: &Path, args: &[String]) -> Result<String, String> {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000);
     }
-    let mut child = command.spawn().map_err(|error| format!("git: {error}"))?;
+    command
+}
+
+/// Run git in `root` and return its standard output, or its error text. Git
+/// is killed past [`GIT_TIMEOUT`]; output past [`GIT_MAX_OUTPUT`] is a
+/// failure, as the plugin's buffer limit makes it.
+fn run_git(root: &Path, args: &[String]) -> Result<String, String> {
+    let mut child = git_command(root, args)
+        .spawn()
+        .map_err(|error| format!("git: {error}"))?;
     let mut stdout = child.stdout.take().expect("stdout is piped");
     let mut stderr = child.stderr.take().expect("stderr is piped");
     // Both pipes are drained while git runs, so a large log cannot block it.
@@ -1505,6 +1514,14 @@ mod tests {
                 .sweep,
             Some(Sweep::Cooldown)
         );
+    }
+
+    #[test]
+    fn git_runs_in_english_so_its_errors_can_be_read() {
+        let command = git_command(Path::new("/"), &["log".to_owned()]);
+        assert!(command
+            .get_envs()
+            .any(|(name, value)| name == "LC_ALL" && value == Some("C".as_ref())));
     }
 
     #[tokio::test]
