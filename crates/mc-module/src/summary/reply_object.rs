@@ -91,13 +91,15 @@ pub(super) fn read(text: &str) -> Result<ReplyObject, Error> {
     }
 }
 
+/// Close the objects that are still open at the end. An open list or an open
+/// string is refused by the parser, because only braces are added.
 fn complete(body: &str) -> Option<Map<String, Value>> {
     // A bare opening brace could close as an empty object, but no value was
-    // written there. Everything else must parse with exactly these extra braces.
+    // written there.
     if body.ends_with('{') {
         return None;
     }
-    let mut stack = Vec::new();
+    let mut open = 0_usize;
     let mut string = false;
     let mut escaped = false;
     for byte in body.bytes() {
@@ -113,18 +115,14 @@ fn complete(body: &str) -> Option<Map<String, Value>> {
         }
         match byte {
             b'"' => string = true,
-            b'{' => stack.push(b'}'),
-            b'[' => stack.push(b']'),
-            b'}' | b']' if stack.pop() != Some(byte) => return None,
+            b'{' => open += 1,
+            b'}' => open = open.checked_sub(1)?,
             _ => {}
         }
     }
-    if string || stack.is_empty() || stack.contains(&b']') {
-        return None;
-    }
-    let mut completed = String::with_capacity(body.len() + stack.len());
+    let mut completed = String::with_capacity(body.len() + open);
     completed.push_str(body);
-    completed.extend(std::iter::repeat_n('}', stack.len()));
+    completed.extend(std::iter::repeat_n('}', open));
     serde_json::from_str(&completed).ok()
 }
 
