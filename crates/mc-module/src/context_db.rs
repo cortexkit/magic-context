@@ -793,6 +793,17 @@ impl ContextDb {
         sequences: &[i64],
     ) -> Result<Vec<StoredCompartment>, String> {
         let connection = self.lock();
+        Self::read_compartments_with_sequences(&connection, harness, session, sequences)
+    }
+
+    /// [`Self::compartments_with_sequences`] on the caller's connection and
+    /// transaction.
+    pub(crate) fn read_compartments_with_sequences(
+        connection: &Connection,
+        harness: &str,
+        session: &str,
+        sequences: &[i64],
+    ) -> Result<Vec<StoredCompartment>, String> {
         let mut statement = connection
             .prepare_cached(&format!(
                 "SELECT {COMPARTMENT_COLUMNS}

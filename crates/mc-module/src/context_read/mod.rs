@@ -384,6 +384,8 @@ struct Snapshot {
     /// The project's and its workspace's memories the head may show; the
     /// user profile is not part of a bias pack.
     memories: Vec<crate::head_memories::Row>,
+    /// The summaries the answer can use: the newest ones when a count was
+    /// asked for, else those `shown_summaries` names, else all of them.
     summaries: Vec<StoredCompartment>,
     shown_summaries: Option<Vec<head::SummaryItem>>,
 }
@@ -629,10 +631,22 @@ impl Reader {
             }
             Some("front") => {}
             None => {
-                snapshot.summaries = match newest {
-                    Some(count) => newest_summaries(&tx, harness, session, count, stretched)
+                snapshot.summaries = match (newest, &snapshot.shown_summaries) {
+                    (Some(count), _) => newest_summaries(&tx, harness, session, count, stretched)
                         .map_err(|_| unavailable())?,
-                    None => ContextDb::read_compartments(&tx, harness, session)
+                    // The saved head names the summaries it shows, a small
+                    // part of a long history.
+                    (None, Some(shown)) => {
+                        let sequences: Vec<i64> = shown
+                            .iter()
+                            .filter_map(|item| item.compartment_id.parse().ok())
+                            .collect();
+                        ContextDb::read_compartments_with_sequences(
+                            &tx, harness, session, &sequences,
+                        )
+                        .map_err(|_| unavailable())?
+                    }
+                    (None, None) => ContextDb::read_compartments(&tx, harness, session)
                         .map_err(|_| unavailable())?,
                 }
             }

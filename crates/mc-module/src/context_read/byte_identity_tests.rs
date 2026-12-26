@@ -246,3 +246,59 @@ fn runnerless_context_read_refuses_ambiguous_saved_rows() {
         "store_unavailable"
     );
 }
+
+/// A saved head shows a few of a chat's summaries, and only those are read,
+/// also once `ANALYZE` has recorded how many summaries chats have.
+#[test]
+fn a_saved_head_reads_only_the_summaries_it_names() {
+    let fixture = Generated::new(600, 0, 40);
+    let reader = &fixture.reader;
+    let path = reader.context.as_deref().unwrap();
+    crate::sqlite_checkpoint::open_context(path, Default::default())
+        .unwrap()
+        .execute_batch(
+            "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 900)
+             INSERT INTO compartments (session_id, harness, sequence, start_message, end_message,
+                title, content, created_at)
+             SELECT 'short-' || (x / 2), 'opencode', x % 2, 1, 2, 'title', 'content', 0 FROM n;
+             ANALYZE;",
+        )
+        .unwrap();
+    let size = |rows: &[StoredCompartment]| -> usize {
+        rows.iter()
+            .map(|row| {
+                let tiers =
+                    [&row.p2, &row.p3, &row.p4].map(|tier| tier.as_ref().map_or(0, |t| t.len()));
+                row.content.len() + tiers.iter().sum::<usize>()
+            })
+            .sum()
+    };
+    let read = |session: &str, newest| {
+        let (snapshot, _) = reader.snapshot(HARNESS, session, None, newest).unwrap();
+        (snapshot.summaries.len(), size(&snapshot.summaries))
+    };
+    let (rows, bytes) = read(SAVED, None);
+    let (all, all_bytes) = read(UNSAVED, None);
+    assert_eq!((rows, all), (40, 600));
+    assert!(bytes * 10 < all_bytes, "{bytes} of {all_bytes} bytes");
+    assert_eq!(read(SAVED, Some(16)).0, 16);
+
+    let conn = open(path).unwrap();
+    let plan: Vec<String> = conn
+        .prepare(
+            "EXPLAIN QUERY PLAN SELECT content FROM compartments
+              WHERE session_id = ?1 AND harness = ?2
+                AND sequence IN (SELECT value FROM json_each(?3)) ORDER BY sequence",
+        )
+        .unwrap()
+        .query_map(params![SAVED, HARNESS, "[560,561]"], |row| row.get(3))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(
+        plan.iter().any(|step| step.starts_with(
+            "SEARCH compartments USING INDEX sqlite_autoindex_compartments_1 (session_id=?"
+        )),
+        "{plan:#?}"
+    );
+}
