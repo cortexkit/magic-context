@@ -104,11 +104,18 @@ const TEST_BUDGET: Budget = Budget {
     time: Duration::from_secs(30),
 };
 
+/// An upkeep round at a time when the summaries behind the position are looked
+/// at again.
 async fn upkeep(
     db: &ContextDb,
     provider: Option<Provider>,
     owned: &(impl Fn() -> Vec<(String, String)> + Sync),
 ) -> Report {
+    let at = provider
+        .as_ref()
+        .and_then(|provider| ROUNDS.get(db, "project", &provider.chunk_model_id()))
+        .and_then(|rounds| rounds.lapped)
+        .map_or(1234, |lap| lap.started_at + FULL_LAP_MS);
     run_project_scoped(
         db,
         "project",
@@ -118,7 +125,7 @@ async fn upkeep(
             embedding: provider,
             git: None,
         },
-        &|| 1234,
+        &|| at,
         owned,
     )
     .await
@@ -853,7 +860,8 @@ fn random(seed: u64) -> impl FnMut(u64) -> u64 {
 /// Two stores go through the same changes and rounds, and one of them forgets
 /// between rounds what it found up to date, so it reads every message again,
 /// as every round once did. Both ask for the same texts, save the same rows,
-/// report the same and stop at the same place.
+/// report the same and stop at the same place. The rounds lie so far apart
+/// that each may look at every summary.
 #[tokio::test]
 async fn remembering_what_is_up_to_date_changes_no_round() {
     let (provider, inputs) = endpoint(Box::new(|| {})).await;
@@ -917,17 +925,17 @@ async fn remembering_what_is_up_to_date_changes_no_round() {
         let mut outcomes = Vec::new();
         for (index, (_dir, db)) in stores.iter().enumerate() {
             if index == 1 {
-                UP_TO_DATE.set(db, "project", &model, None);
+                ROUNDS.set(db, "project", &model, None);
             } else {
-                remembered += UP_TO_DATE
+                remembered += ROUNDS
                     .get(db, "project", &model)
-                    .map_or(0, |known| known.len());
+                    .map_or(0, |rounds| rounds.up_to_date.len());
             }
             let report = drain(
                 db,
                 "project",
                 &provider,
-                &|| round,
+                &|| round * FULL_LAP_MS,
                 &owned,
                 budget,
                 Instant::now,
@@ -998,12 +1006,13 @@ fn a_projects_summaries_are_listed_as_the_whole_store_scan_listed_them() {
     }
 }
 
-/// A round over a project whose vectors are all up to date reads no message
+/// A lap over a project whose vectors are all up to date reads no message
 /// text, writes nothing, and costs the same however many summaries the other
 /// projects have.
 #[tokio::test]
-async fn a_round_with_nothing_to_do_reads_no_text_and_writes_nothing() {
+async fn a_lap_with_nothing_to_do_reads_no_text_and_writes_nothing() {
     use crate::sql_work::SqlWork;
+    use std::sync::atomic::{AtomicI64, Ordering};
     let (_dir, db) = database();
     let (chats, each) = (10, 20);
     let session = |chat: i64| format!("chat-{chat}");
@@ -1026,8 +1035,13 @@ async fn a_round_with_nothing_to_do_reads_no_text_and_writes_nothing() {
             .map(|chat| ("opencode".into(), session(chat)))
             .collect()
     };
-    let clock = || 1;
-    let round = || embed(&db, "project", &provider, &clock, &owned);
+    let time = AtomicI64::new(0);
+    let clock = || time.load(Ordering::SeqCst);
+    // Each round comes when a lap over everything is due again.
+    let round = || {
+        time.fetch_add(FULL_LAP_MS, Ordering::SeqCst);
+        embed(&db, "project", &provider, &clock, &owned)
+    };
     let summaries = (chats * each) as usize;
     assert_eq!(round().await.unwrap().summaries, summaries);
     inputs.lock().unwrap().clear();
@@ -1061,6 +1075,126 @@ async fn a_round_with_nothing_to_do_reads_no_text_and_writes_nothing() {
     work.take();
     assert_eq!(round().await.unwrap().summaries, 1);
     assert_eq!(work.take().running("JOIN message_history_fts AS fts"), 3);
+}
+
+const STAMP: &str = "LEFT JOIN message_history_source";
+
+/// Between two laps a round reads the messages of new summaries only, and of
+/// those an earlier round left without vectors.
+#[tokio::test]
+async fn between_laps_a_round_looks_only_at_new_and_open_summaries() {
+    use crate::sql_work::SqlWork;
+    use std::sync::atomic::{AtomicI64, Ordering};
+    let (_dir, db) = database();
+    let fill = |session: &str, sequences: std::ops::Range<i64>| {
+        for sequence in sequences {
+            summary_of_ten(&db, session, sequence, "History");
+            for ordinal in sequence * 10 + 1..=sequence * 10 + 10 {
+                message(&db, session, ordinal, &format!("Message {ordinal}."));
+            }
+        }
+    };
+    // Its summaries come first, so they lie behind the position by the time
+    // the chat is opened.
+    fill("closed", 0..3);
+    fill("chat", 0..30);
+    // The endpoint gives nothing for the second summary it is asked for.
+    let mut asked = 0;
+    let (provider, inputs) = endpoint_replies(move || {
+        asked += 1;
+        if asked == 2 {
+            Reply::Empty
+        } else {
+            Reply::Complete
+        }
+    })
+    .await;
+    let time = AtomicI64::new(1);
+    let clock = || time.load(Ordering::SeqCst);
+    let chats = Mutex::new(vec!["chat"]);
+    let owned = || {
+        let chats = chats.lock().unwrap();
+        chats
+            .iter()
+            .map(|chat| ("opencode".into(), (*chat).into()))
+            .collect()
+    };
+    let round = |provider: &Provider| {
+        let provider = provider.clone();
+        let (db, clock, owned) = (&db, &clock, &owned);
+        async move { embed(db, "project", &provider, clock, owned).await.unwrap() }
+    };
+    assert_eq!(round(&provider).await.summaries, 29);
+    let work = db.with_connection(SqlWork::watch);
+    let asked = || std::mem::take(&mut *inputs.lock().unwrap()).len();
+    asked();
+
+    // The one that got no vector is tried again, then nothing is left.
+    assert_eq!(round(&provider).await.summaries, 1);
+    assert_eq!((asked(), work.take().running(STAMP)), (1, 1));
+    let report = round(&provider).await;
+    assert_eq!((report.summaries, report.stop), (0, ChunkStop::Done));
+    let idle = work.take();
+    assert_eq!((asked(), idle.running(STAMP)), (0, 0));
+    assert_eq!(idle.running("INSERT"), 0);
+
+    // New summaries, and those of a chat opened since.
+    fill("chat", 30..32);
+    chats.lock().unwrap().push("closed");
+    work.take();
+    assert_eq!(round(&provider).await.summaries, 5);
+    assert_eq!((asked(), work.take().running(STAMP)), (5, 5));
+    round(&provider).await;
+    assert_eq!(work.take().running(STAMP), 0);
+
+    // An old summary whose message changed waits for the next lap.
+    message(&db, "chat", 45, "A changed message.");
+    work.take();
+    assert_eq!(round(&provider).await.summaries, 0);
+    assert_eq!(work.take().running(STAMP), 0);
+    time.fetch_add(FULL_LAP_MS, Ordering::SeqCst);
+    assert_eq!(round(&provider).await.summaries, 1);
+    assert_eq!(work.take().running(STAMP), 35);
+
+    // Another model has no vectors yet and starts at once.
+    let (other, _) = endpoint(Box::new(|| {})).await;
+    assert_eq!(round(&other).await.summaries, 35);
+}
+
+/// Summaries the endpoint keeps refusing must not use up every round, or the
+/// open ones behind them would never be tried.
+#[tokio::test]
+async fn open_summaries_take_turns_when_the_endpoint_ends_a_round_early() {
+    let (_dir, db) = database();
+    let names = ["a", "b", "c", "d", "e", "f"];
+    for name in names {
+        compartment(&db, name, &format!("Summary {name}."));
+    }
+    let owned = || names.map(|name| ("opencode".into(), name.into())).to_vec();
+    // One lap without any vector, then an endpoint that takes nothing.
+    let mut asked = 0;
+    let (provider, inputs) = endpoint_replies(move || {
+        asked += 1;
+        if asked <= names.len() {
+            Reply::Empty
+        } else {
+            Reply::TooLong
+        }
+    })
+    .await;
+    let clock = || 1;
+    let round = || embed(&db, "project", &provider, &clock, &owned);
+    assert_eq!(round().await.unwrap().stop, ChunkStop::Done);
+    inputs.lock().unwrap().clear();
+    for _ in 0..2 {
+        assert_eq!(round().await.unwrap().stop, ChunkStop::Refusal);
+    }
+    let tried: Vec<String> = inputs.lock().unwrap().concat();
+    let expected: Vec<String> = names
+        .iter()
+        .map(|name| format!("History\nSummary {name}."))
+        .collect();
+    assert_eq!(tried, expected);
 }
 
 /// One upkeep round over the vectors of the chat's `summaries` summaries: how

@@ -42,11 +42,44 @@ pub(crate) fn move_chunk_cursor(conn: &Connection, from: &str, to: &str) -> rusq
     Ok(())
 }
 
-/// The summaries earlier rounds found up to date, each with the [`stamp`] of
-/// what that answer was read from. While the stamp is the same, reading the
-/// messages and cutting them into windows again would end the same way. It
-/// lives only in memory: after a restart one lap reads everything again.
-static UP_TO_DATE: LazyLock<Resume<HashMap<i64, Stamp>>> = LazyLock::new(Resume::default);
+/// How long the summaries behind the position are left alone once a lap over
+/// all of them ended. A lap reads the record of every message they cover, so a
+/// project with a long history would keep a computer busy with laps that find
+/// nothing. The price: vectors that go out of date behind the position wait
+/// this long. Search still finds such a summary by its words.
+const FULL_LAP_MS: i64 = 6 * 60 * 60 * 1000;
+
+/// What the rounds of one project and model leave for the next one. It lives
+/// only in memory: after a restart one lap reads everything again. A change of
+/// the model or of its window size changes the model's id, and so starts from
+/// nothing too.
+#[derive(Clone, Default)]
+struct Rounds {
+    /// The summaries earlier rounds found up to date, each with the [`stamp`]
+    /// of what that answer was read from. While the stamp is the same, reading
+    /// the messages and cutting them into windows again would end the same way.
+    up_to_date: HashMap<i64, Stamp>,
+    /// The summaries a round passed without that answer and without saving
+    /// their vectors: their messages were not indexed yet, or the endpoint gave
+    /// nothing for them. Every round tries them again.
+    open: BTreeSet<i64>,
+    /// The last of them a round tried. The next one starts behind it, so the
+    /// first ones can't use up every round.
+    open_at: i64,
+    /// The lap going on, once one started at the first summary.
+    lap: Option<Lap>,
+    /// The last lap that reached the end.
+    lapped: Option<Lap>,
+}
+
+#[derive(Clone)]
+struct Lap {
+    started_at: i64,
+    /// The chats whose summaries it went through.
+    chats: BTreeSet<(String, String)>,
+}
+
+static ROUNDS: LazyLock<Resume<Rounds>> = LazyLock::new(Resume::default);
 
 type Stamp = [u8; 32];
 
@@ -333,8 +366,36 @@ async fn drain(
         });
     };
     let model = provider.chunk_model_id();
-    let mut up_to_date = UP_TO_DATE.get(db, project, &model).unwrap_or_default();
+    let mut rounds = ROUNDS.get(db, project, &model).unwrap_or_default();
     let mut last_id = cursor.unwrap_or(0);
+    let started_at = clock();
+    let mut allow_wrap = last_id != 0;
+    let mut open = Vec::new().into_iter();
+    if let Some(lap) = rounds
+        .lapped
+        .as_mut()
+        .filter(|lap| (0..FULL_LAP_MS).contains(&(started_at - lap.started_at)))
+    {
+        allow_wrap = false;
+        // A chat opened since the lap can have summaries behind the position
+        // that it never saw.
+        let new: Vec<_> = scope
+            .iter()
+            .filter(|chat| !lap.chats.contains(*chat))
+            .cloned()
+            .collect();
+        if !new.is_empty() {
+            if let Ok(ids) = summaries_after(db, &new, 0) {
+                rounds
+                    .open
+                    .extend(ids.into_iter().filter(|id| *id <= last_id));
+                lap.chats.extend(new);
+            }
+        }
+        let (before, behind): (Vec<i64>, Vec<i64>) =
+            rounds.open.iter().partition(|id| **id <= rounds.open_at);
+        open = [behind, before].concat().into_iter();
+    }
     let mut stored_cursor = last_id;
     let mut store_cursor = |last_id: i64| {
         if stored_cursor == last_id {
@@ -346,8 +407,8 @@ async fn drain(
             params![cursor_key, last_id.to_string()],
         ));
     };
-    let mut allow_wrap = last_id != 0;
     let mut candidates = Vec::new().into_iter();
+    let mut at_end = false;
     let (mut attempted, mut saved, mut summaries, mut read) = (0, 0, 0, 0_usize);
     let mut refused = 0;
     let stop = 'scan: loop {
@@ -357,7 +418,17 @@ async fn drain(
         if now() >= deadline {
             break ChunkStop::Deadline;
         }
+        // Rotate even past current or not-yet-mapped compartments, so an old
+        // unmapped span cannot starve newer summaries or later repairs.
         let id = if let Some(id) = candidates.next() {
+            last_id = id;
+            id
+        } else if at_end {
+            // The open ones lie behind the position and don't move it.
+            let Some(id) = open.next() else {
+                break ChunkStop::Done;
+            };
+            rounds.open_at = id;
             id
         } else {
             let mut after = last_id;
@@ -374,17 +445,21 @@ async fn drain(
             };
             if after == 0 {
                 // The page holds every summary of the project's chats.
-                up_to_date.retain(|id, _| page.binary_search(id).is_ok());
+                rounds
+                    .up_to_date
+                    .retain(|id, _| page.binary_search(id).is_ok());
+                rounds.open.retain(|id| page.binary_search(id).is_ok());
+                rounds.lap = Some(Lap {
+                    started_at,
+                    chats: scope.iter().cloned().collect(),
+                });
             }
+            at_end = page.is_empty();
             candidates = page.into_iter();
-            let Some(id) = candidates.next() else {
-                break ChunkStop::Done;
-            };
-            id
+            continue;
         };
-        // Rotate even past current or not-yet-mapped compartments, so an old
-        // unmapped span cannot starve newer summaries or later repairs.
-        last_id = id;
+        // Until it is found up to date or its vectors are saved.
+        rounds.open.insert(id);
         type Found = Option<(Source, Option<Stamp>, bool)>;
         let found = db.with_connection(|conn| -> rusqlite::Result<Found> {
             let Some((mut source, name)) = summary(conn, id)? else {
@@ -393,21 +468,24 @@ async fn drain(
             // Taken before the messages are read: a change between the two
             // leaves an old stamp, which the next round won't find again.
             let stamp = stamp(conn, &source, &name, project, &model)?;
-            let known = stamp.is_some() && stamp.as_ref() == up_to_date.get(&id);
+            let known = stamp.is_some() && stamp.as_ref() == rounds.up_to_date.get(&id);
             if !known {
                 source.rows = messages(conn, &source, &name)?;
             }
             Ok(Some((source, stamp, known)))
         });
         let (snapshot, stamp) = match found {
-            Ok(Some((_, _, true))) => continue,
+            Ok(Some((_, _, true))) => {
+                rounds.open.remove(&id);
+                continue;
+            }
             Ok(Some((snapshot, stamp, false))) => (snapshot, stamp),
             _ => {
-                up_to_date.remove(&id);
+                rounds.up_to_date.remove(&id);
                 continue;
             }
         };
-        up_to_date.remove(&id);
+        rounds.up_to_date.remove(&id);
         // A round that dies between two stored positions only reads the
         // summaries behind the last one again.
         read += 1;
@@ -434,8 +512,11 @@ async fn drain(
         } else {
             db.with_connection(|conn| current(conn, &snapshot, project, &model, &windows))
         };
-        if let (Ok(true), Some(stamp)) = (&current, stamp) {
-            up_to_date.insert(id, stamp);
+        if let Ok(true) = &current {
+            rounds.open.remove(&id);
+            if let Some(stamp) = stamp {
+                rounds.up_to_date.insert(id, stamp);
+            }
         }
         if !current.unwrap_or(true) {
             // Charge attempts, not saves: empty slots and concurrent edits
@@ -485,6 +566,9 @@ async fn drain(
                 owned,
             ) {
                 Ok(count) => {
+                    if count > 0 {
+                        rounds.open.remove(&id);
+                    }
                     saved += count;
                     summaries += usize::from(count > 0);
                 }
@@ -500,7 +584,12 @@ async fn drain(
         }
     };
     store_cursor(last_id);
-    UP_TO_DATE.set(db, project, &model, Some(up_to_date));
+    if stop == ChunkStop::Done {
+        if let Some(lap) = rounds.lap.take() {
+            rounds.lapped = Some(lap);
+        }
+    }
+    ROUNDS.set(db, project, &model, Some(rounds));
     Some(DrainReport {
         windows: saved,
         summaries,
