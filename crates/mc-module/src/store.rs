@@ -750,9 +750,6 @@ impl Store {
             )
             .map_err(|error| format!("store {}: {error}", path.display()))?;
         connection
-            .execute_batch(saved_state::SCHEMA)
-            .map_err(|error| format!("store {}: {error}", path.display()))?;
-        connection
             .execute_batch(
                 "CREATE TABLE IF NOT EXISTS state_texts (id TEXT PRIMARY KEY, text TEXT NOT NULL);
                  CREATE TABLE IF NOT EXISTS state_text_refs (runner TEXT,harness TEXT,session TEXT,id TEXT,PRIMARY KEY(runner,harness,session,id));

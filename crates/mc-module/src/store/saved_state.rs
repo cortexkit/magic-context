@@ -15,7 +15,12 @@ use serde_json::{Map, Value};
 /// has no text type, so SQLite stores the bytes as they were, whatever they
 /// are. The key columns are those of every table of a chat, so deleting the
 /// chat, or giving it another runner's name, takes these rows along.
-pub(super) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS unreadable_states (
+///
+/// [`set_aside`] makes the table when it keeps the first row, so most stores
+/// never have it. The build before this one deletes no retired agent's chat
+/// from a store with a table it does not know, and going back to it must cost
+/// that only where there is a damaged row to keep.
+pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS unreadable_states (
     runner TEXT NOT NULL,
     harness TEXT NOT NULL,
     session TEXT NOT NULL,
@@ -233,6 +238,7 @@ pub(super) fn set_aside(
         .map(|(name, why)| format!("{name}: {why}"))
         .collect();
     let kept_at = bind_unsigned(crate::app_read::now_ms()).map_err(failed)?;
+    transaction.execute_batch(SCHEMA).map_err(failed)?;
     transaction
         .execute(
             "INSERT INTO unreadable_states (runner, harness, session, kept_at, item, reason, content)

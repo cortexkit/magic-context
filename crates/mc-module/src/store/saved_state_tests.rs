@@ -68,7 +68,25 @@ impl Fixture {
     }
 
     fn copies(&self) -> i64 {
+        if self.objects("%unreadable%").is_empty() {
+            return 0;
+        }
         self.one("SELECT count(*) FROM unreadable_states WHERE item = 'state'")
+    }
+
+    /// The store's tables and indexes with a name like `pattern`.
+    fn objects(&self, pattern: &str) -> Vec<String> {
+        self.store
+            .lock()
+            .prepare(
+                "SELECT name FROM sqlite_schema
+                  WHERE name LIKE ?1 AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            )
+            .unwrap()
+            .query_map([pattern], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
     }
 
     fn restored(&self) -> Option<Durable> {
@@ -85,6 +103,53 @@ fn only_a_chat_without_a_row_has_no_state() {
     assert_eq!(f.store.restore_state(&key("other")).unwrap(), None);
     assert!(!f.store.may_have_state(&key("other")));
     assert_eq!(f.copies(), 0);
+}
+
+/// The build before this one deletes no chat of a retired agent from a store
+/// with a table it does not know. Going back to it must stay possible, so a
+/// store no damaged row was found in has exactly the tables that build makes.
+#[test]
+fn a_store_without_a_damaged_row_has_the_tables_of_the_build_before() {
+    let f = Fixture::new();
+    f.restored();
+    drop(Store::open(&f.dir.path().join("sessions.db")).unwrap());
+    let tables: Vec<String> = f
+        .store
+        .lock()
+        .prepare(
+            "SELECT name FROM sqlite_schema
+              WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        )
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(
+        tables,
+        [
+            "app_read_headers",
+            "app_read_message_index",
+            "app_read_messages",
+            "head_murals",
+            "memory_contexts",
+            "owner_command_answers",
+            "sessions",
+            "state_text_refs",
+            "state_texts",
+            "view_decisions",
+        ]
+    );
+    assert!(f.objects("%unreadable%").is_empty(), "no index either");
+
+    f.sql("UPDATE sessions SET state = 'not JSON'");
+    assert_eq!(f.restored(), None);
+    assert_eq!(
+        f.objects("%unreadable%"),
+        ["unreadable_states", "unreadable_states_chat"]
+    );
+    // This build knows the table, so it goes on deleting retired chats.
+    assert!(f.store.unknown_tables().unwrap().is_empty());
 }
 
 #[test]

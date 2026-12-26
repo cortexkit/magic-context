@@ -280,6 +280,9 @@ fn rekey_preserves_every_table_and_restores_session_state() {
     }
     drop(store);
     let connection = Connection::open(&path).unwrap();
+    connection
+        .execute_batch(crate::store::saved_state::SCHEMA)
+        .unwrap();
     for id in &request.sessions {
         connection
             .execute(
@@ -450,6 +453,15 @@ fn rekey_table_list_equals_current_store_schema() {
     let path = root.path().join("sessions.db");
     basic_fixture(&path);
     let connection = Connection::open(path).unwrap();
+    let fresh = TABLES.into_iter().filter(|t| *t != "unreadable_states");
+    assert_eq!(
+        session_tables(&connection).unwrap(),
+        fresh.collect::<Vec<_>>()
+    );
+    // Only a store that kept a damaged saved state has this one.
+    connection
+        .execute_batch(crate::store::saved_state::SCHEMA)
+        .unwrap();
     assert_eq!(session_tables(&connection).unwrap(), TABLES);
 }
 
