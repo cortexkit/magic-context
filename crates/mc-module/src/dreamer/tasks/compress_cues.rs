@@ -17,7 +17,7 @@
 //! later run. The row counts runs that still end in refusal. Starting with the
 //! third refusal, the task tries a fallback cut from the model's last try or
 //! from the memory's text. If that still cannot make a valid cue, any previous
-//! cue is left alone.
+//! cue is left alone, and the memory isn't sent again until its text changes.
 //!
 //! A cue is display data derived from the memory, not part of what the
 //! memory says. Writing one records no undo history and no journal row, and
@@ -250,13 +250,26 @@ pub(crate) struct Memory {
     pub content: String,
     pub importance: Option<i64>,
     pub cue: Option<String>,
-    /// The hash of the text the stored cue was written from.
+    /// The hash of the text the stored cue was written from, or of the text
+    /// whose cues were refused while there is no cue.
     pub cue_hash: Option<String>,
+    /// How many runs ended with a refused cue for the text.
+    pub rejections: i64,
 }
 
 impl Memory {
     /// Whether the memory has no useful cue written from its current text.
     pub(crate) fn needs_cue(&self) -> bool {
+        // At the last refusal not even a fallback cut from this text could
+        // pass, so another paid try of the same text would end the same way.
+        // The count is this text's under the condition it is raised by, and a
+        // change of the text clears it.
+        if self.rejections >= REJECTION_LATCH
+            && (self.cue.is_some()
+                || self.cue_hash.as_deref() == Some(content_hash(&self.content).as_str()))
+        {
+            return false;
+        }
         match (&self.cue, &self.cue_hash) {
             (Some(cue), Some(hash)) => {
                 cue == LEGACY_PLACEHOLDER || *hash != content_hash(&self.content)
@@ -276,7 +289,8 @@ fn pack_memories(
     reader: &crate::memory_profile::visibility::Reader,
 ) -> rusqlite::Result<Vec<Memory>> {
     conn.prepare(&format!(
-        "SELECT id, origin_category, content, importance, mural_cue, mural_cue_hash
+        "SELECT id, origin_category, content, importance, mural_cue, mural_cue_hash,
+                mural_cue_rejection_count
            FROM memories
            WHERE level = 'project' AND owner_id = :project AND {LIVE_MEMORY}
               AND category IN (SELECT value FROM json_each(:categories))
@@ -293,6 +307,7 @@ fn pack_memories(
                 importance: row.get(3)?,
                 cue: row.get(4)?,
                 cue_hash: row.get(5)?,
+                rejections: row.get(6)?,
             })
         },
     )?

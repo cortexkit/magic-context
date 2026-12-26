@@ -382,6 +382,7 @@ fn the_input_follows_its_frame_line_for_line() {
         importance: Some(75),
         cue: None,
         cue_hash: None,
+        rejections: 0,
     };
     let (_, frame) = FRAMES
         .iter()
@@ -1218,6 +1219,36 @@ fn a_prohibition_cannot_lose_its_polarity_when_the_cue_is_refused() {
     }
     let (cue, _, _, _, _, _) = store.stored(1);
     assert_eq!(cue, None, "no fallback can express the prohibition");
+}
+
+#[test]
+fn a_memory_no_cue_can_be_written_for_is_not_paid_for_again_until_its_text_changes() {
+    // No fallback can hold this prohibition's marker and its reason. The
+    // second memory still has a cue of an older text.
+    let text = "Never publish unfinished reviews.";
+    let store = store(&[
+        Row {
+            content: text.into(),
+            ..row(1)
+        },
+        Row {
+            content: text.into(),
+            cue: Some("old cue".into()),
+            cue_hash: Some(content_hash("Older text.")),
+            ..row(2)
+        },
+    ]);
+    for _ in 0..REJECTION_LATCH {
+        let batch = store.batches().remove(0);
+        assert_eq!(ids(&batch), [1, 2]);
+        store.apply(&batch, &manifest(&[(1, "broken ("), (2, "broken (")]));
+    }
+    assert!(store.batches().is_empty(), "both are given up");
+    store.edit(1, "Publish finished reviews.");
+    assert_eq!(
+        store.batches().iter().flat_map(ids).collect::<Vec<_>>(),
+        [1]
+    );
 }
 
 #[test]
