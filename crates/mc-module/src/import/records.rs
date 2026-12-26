@@ -124,6 +124,11 @@ pub(super) const CHAT_DELETED: &str = "(mc_import_records.state = 'retired'
         WHERE project_removal_chats.session = mc_import_records.destination_session
           AND project_removal_chats.state = 'started'))";
 
+/// The ids of deleted imported chats whose source was imported again: the
+/// source's record then names only the newer chat, and a late repeat of the
+/// earlier run must still not bring its chat back.
+pub(crate) const DELETED_CHAT_PREFIX: &str = "import_deleted_chat:";
+
 /// Refuse a run into a chat that was deleted here, and a source whose chat is
 /// not deleted to its end. Otherwise the chat that the record names now, if
 /// the source has one.
@@ -136,7 +141,9 @@ pub(super) fn retirement(
     let (closed, recorded, deleted, closing): (bool, Option<String>, bool, bool) = conn
         .query_row(
             &format!(
-                "SELECT {}, destination_session, coalesce({CHAT_DELETED}, 0),
+                "SELECT {} OR EXISTS(SELECT 1 FROM schema_migrations_meta
+                      WHERE key = '{DELETED_CHAT_PREFIX}' || ?1),
+                    destination_session, coalesce({CHAT_DELETED}, 0),
                     coalesce(state='retired' OR {}, 0)
          FROM (SELECT 1) LEFT JOIN mc_import_records ON source_harness=?2 AND source_session=?3",
                 closed_sql("?1"),
@@ -234,6 +241,14 @@ fn store_reply(conn: &Connection, values: impl rusqlite::Params) -> rusqlite::Re
 
 pub(super) fn begin(conn: &Connection, request: &RunParams) -> rusqlite::Result<()> {
     let dest = &request.destination;
+    conn.execute(
+        &format!(
+            "INSERT OR IGNORE INTO schema_migrations_meta(key, value)
+             SELECT '{DELETED_CHAT_PREFIX}' || destination_session, '1' FROM mc_import_records
+              WHERE source_harness=?1 AND source_session=?2 AND {CHAT_DELETED}"
+        ),
+        params![request.source.harness, request.source.session],
+    )?;
     conn.execute(&format!("INSERT INTO mc_import_records (source_harness, source_session, destination_harness,
         destination_session, destination_runner, state, import_id, agent_id, session_ref, list_checksum)
         VALUES (?1,?2,?3,?4,?5,'in_progress',?6,?7,?8,?9)

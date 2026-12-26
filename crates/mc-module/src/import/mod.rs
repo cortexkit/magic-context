@@ -14,7 +14,9 @@ pub mod project;
 mod project_tables;
 pub mod projects;
 mod records;
-pub(crate) use records::{search_import_claims_destination, search_import_holds};
+pub(crate) use records::{
+    search_import_claims_destination, search_import_holds, DELETED_CHAT_PREFIX,
+};
 pub mod run;
 pub mod scan;
 pub mod service;
@@ -237,7 +239,19 @@ mod retire_tests {
             .unwrap();
             let refused = records::retirement(conn, &request).unwrap_err();
             assert_eq!(refused.code, "chat_retired");
+            let first = request.clone();
             request.destination.session = "second-chat".into();
+            assert_eq!(records::retirement(conn, &request).unwrap(), None);
+
+            // Deleting the second chat, too, leaves both ids refused.
+            records::begin(conn, &request).unwrap();
+            conn.execute("UPDATE mc_import_records SET state = 'retired'", [])
+                .unwrap();
+            for deleted in [&first, &request] {
+                let refused = records::retirement(conn, deleted).unwrap_err();
+                assert_eq!(refused.code, "chat_retired");
+            }
+            request.destination.session = "third-chat".into();
             assert_eq!(records::retirement(conn, &request).unwrap(), None);
         });
     }
