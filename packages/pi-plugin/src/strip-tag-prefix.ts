@@ -198,6 +198,7 @@ export function registerOmpAssistantMessageStrip(
 				| { role?: unknown; content?: unknown; provider?: string }
 				| undefined;
 			if (message?.role !== "assistant") return undefined;
+			// message_end shows the reply only after this hook's changes.
 			notePiWrittenReply(ctx, message);
 			const content = strippedAssistantContent(
 				message.content,

@@ -21,11 +21,12 @@ export function isUnnumberedText(info: MessageLike["info"], partIndex: number): 
 
 interface WrittenReply {
     replyKey: string;
-    texts: Map<string, string>;
+    /** Null for a text that gets a number in any case. */
+    texts: Map<string, string | null>;
 }
 
 /**
- * The newest reply of each session, with the texts that the model wrote without a number.
+ * The texts of the newest reply of each session, as the model wrote them.
  *
  * OpenCode 1 and Pi store a reply only after Magic Context removed the number from it, so a
  * stored text looks the same whether the model wrote a number or not. The hooks that see the
@@ -37,6 +38,8 @@ const writtenReplies = new BoundedSessionMap<WrittenReply>(100);
 /**
  * Note one text of a finished reply. Call it before any clean-up changes the text.
  * `replyKey` and `textKey` must name the same reply and text when they are looked up.
+ * The first note of a text stays: Oh My Pi shows a reply again after the clean-up, when a
+ * number that the model wrote is gone.
  */
 export function noteWrittenText(
     sessionId: string,
@@ -49,9 +52,10 @@ export function noteWrittenText(
         reply = { replyKey, texts: new Map() };
         writtenReplies.set(sessionId, reply);
     }
+    if (reply.texts.has(textKey)) return;
     // A blank text never gets a number, so there is nothing to decide for it.
-    if (text.includes("\u00a7") || text.trim().length === 0) reply.texts.delete(textKey);
-    else reply.texts.set(textKey, text);
+    const undecided = !text.includes("\u00a7") && text.trim().length > 0;
+    reply.texts.set(textKey, undecided ? text : null);
 }
 
 /**
