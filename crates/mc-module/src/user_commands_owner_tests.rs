@@ -14,6 +14,8 @@ use std::sync::Arc;
 
 #[path = "user_commands_delete_tests.rs"]
 mod delete_tests;
+#[path = "user_commands_undo_tests.rs"]
+mod undo_tests;
 
 const PROJECT: &str = "pj-owner";
 const OTHER: &str = "pj-other";
@@ -252,6 +254,11 @@ fn agent_update(conn: &mut Connection, id: i64, content: &str) {
 /// importance to 95, recorded the way the dreamer's tasks record theirs: one
 /// history decision keyed by the run, and its journal entry.
 fn dream_run(conn: &mut Connection, ids: &[i64]) -> i64 {
+    dream_run_setting(conn, ids, "importance = 95")
+}
+
+/// [`dream_run`] with the columns `set` names, as SQL, written instead.
+fn dream_run_setting(conn: &mut Connection, ids: &[i64], set: &str) -> i64 {
     conn.execute(
         "INSERT INTO dream_task_runs(task, kind, level, owner_id, profile, started_at, ended_at, outcome, proposed, applied)
          VALUES ('swe:classify-memories', 'classify-memories', 'project', ?1, '@cortexkit/memory-swe', 10, 20, 'applied', ?2, ?2)",
@@ -264,7 +271,7 @@ fn dream_run(conn: &mut Connection, ids: &[i64]) -> i64 {
     for id in ids {
         before.push(history_snapshot(&tx, *id).unwrap());
         tx.execute(
-            "UPDATE memories SET importance = 95, revision = revision + 1 WHERE id = ?1",
+            &format!("UPDATE memories SET {set}, revision = revision + 1 WHERE id = ?1"),
             [id],
         )
         .unwrap();

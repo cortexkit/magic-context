@@ -589,6 +589,22 @@ pub(crate) fn restored(memory: &MemoryRow, to: Option<&Value>) -> Restored {
     }
 }
 
+/// The safety flag and importance restoring `to` gives a memory whose flag is
+/// `flag` now. A snapshot taken before history recorded the flag leaves it as
+/// it is, and a memory that is safety-critical afterwards never drops below
+/// [`SAFETY_CRITICAL_MIN_IMPORTANCE`].
+pub(crate) fn restored_scores(to: &Value, flag: Option<i64>) -> (Option<i64>, Option<i64>) {
+    let flag = match to.get("safetyCritical") {
+        Some(recorded) => recorded.as_i64(),
+        None => flag,
+    };
+    let importance = to["importance"].as_i64();
+    if flag == Some(1) {
+        return (flag, Some(kept_importance(importance.unwrap_or(50), true)));
+    }
+    (flag, importance)
+}
+
 /// Whether `to` can be restored onto the memory in place: it belongs to the
 /// same level and owner, and holds the fields a restore writes.
 pub(crate) fn restorable(memory: &MemoryRow, to: Option<&Value>) -> bool {
@@ -660,6 +676,16 @@ fn restore_row(
         carry_evidence(tx, memory.id, from, new_revision)?;
     }
     let superseded = to["supersededByMemoryId"].as_i64();
+    let flag = tx.query_row(
+        "SELECT safety_critical FROM memories WHERE id = ?1",
+        params![memory.id],
+        |row| row.get(0),
+    )?;
+    let (flag, importance) = restored_scores(to, flag);
+    // When the row was classified says whether the classify task still owes
+    // it a score, so it goes back together with the scores. An older
+    // snapshot doesn't record it, and then it stays as it is.
+    let classified = to.get("classifiedAt");
     // The level and owner are written too: undoing a run that moved the
     // memory to another level puts it back where it was.
     tx.execute(
@@ -667,13 +693,15 @@ fn restore_row(
             SET origin_category = ?2, category = ?3, importance = ?4, scope = ?5, status = ?6,
                 expires_at = ?7, superseded_by_memory_id = ?8, merged_from = ?9,
                 metadata_json = ?10, source_session_id = ?11, source_type = ?12, updated_at = ?13,
-                level = COALESCE(?14, level), owner_id = COALESCE(?15, owner_id)
+                level = COALESCE(?14, level), owner_id = COALESCE(?15, owner_id),
+                safety_critical = ?16,
+                classified_at = CASE WHEN ?17 THEN ?18 ELSE classified_at END
           WHERE id = ?1",
         params![
             memory.id,
             to["category"].as_str(),
             to["categoryId"].as_str(),
-            to["importance"].as_i64(),
+            importance,
             to["scope"].as_str().unwrap_or("project"),
             to["status"].as_str(),
             to["expiresAt"].as_i64(),
@@ -684,7 +712,10 @@ fn restore_row(
             to["sourceType"].as_str(),
             now,
             to["level"].as_str(),
-            to["projectPath"].as_str()
+            to["projectPath"].as_str(),
+            flag,
+            classified.is_some(),
+            classified.and_then(Value::as_i64)
         ],
     )?;
     tx.execute(

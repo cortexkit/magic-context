@@ -407,8 +407,10 @@ pub(crate) fn history_snapshot(conn: &Connection, id: i64) -> rusqlite::Result<O
         "verificationStatus",
         "mergedFrom",
     ];
-    const NULLABLE: [&str; 9] = [
+    const NULLABLE: [&str; 11] = [
         "importance",
+        "safetyCritical",
+        "classifiedAt",
         "sourceSessionId",
         "sourceType",
         "lastRetrievedAt",
@@ -420,8 +422,10 @@ pub(crate) fn history_snapshot(conn: &Connection, id: i64) -> rusqlite::Result<O
     ];
     // `projectPath` and `category` keep the names the plugin's history used:
     // the owner and the tag the memory was written under. `level` and
-    // `categoryId` name the rest of where the row sits.
-    const FIELDS: [&str; 27] = [
+    // `categoryId` name the rest of where the row sits. `safetyCritical` and
+    // `classifiedAt` were added later: a snapshot without them says nothing
+    // about the row's classification.
+    const FIELDS: [&str; 29] = [
         "id",
         "projectPath",
         "level",
@@ -431,6 +435,8 @@ pub(crate) fn history_snapshot(conn: &Connection, id: i64) -> rusqlite::Result<O
         "content",
         "normalizedHash",
         "importance",
+        "safetyCritical",
+        "classifiedAt",
         "scope",
         "shareable",
         "sourceSessionId",

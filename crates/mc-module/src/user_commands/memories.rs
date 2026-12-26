@@ -504,14 +504,14 @@ fn undo<'a>(
     let id = id(args, "id")?;
     let revision = super::owner::id(args, "revision")?;
     let memory = owned(db, &owner, &[id], "id")?.remove(0);
-    let (entry, recordable, importance_now) = read(db, |conn| {
+    let (entry, recordable, (importance_now, flag_now)) = read(db, |conn| {
         Ok((
             person::entry(conn, id, revision)?,
             history_snapshot(conn, id)?.is_some(),
             conn.query_row(
-                "SELECT importance FROM memories WHERE id = ?1",
+                "SELECT importance, safety_critical FROM memories WHERE id = ?1",
                 [id],
-                |row| row.get::<_, Option<i64>>(0),
+                |row| Ok((row.get::<_, Option<i64>>(0)?, row.get(1)?)),
             )?,
         ))
     })?;
@@ -546,7 +546,7 @@ fn undo<'a>(
                 .as_str()
                 .unwrap_or(&memory.content)
                 .to_owned(),
-            before["importance"].as_i64(),
+            person::restored_scores(before, flag_now).1,
         ),
         None => (memory.content.clone(), importance_now),
     };
