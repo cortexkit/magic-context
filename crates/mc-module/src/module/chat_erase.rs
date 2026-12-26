@@ -205,7 +205,7 @@ impl<C: RunnerClient + Router> Module<C> {
         computer: &str,
     ) -> Result<(), Vec<ProjectChatFailure>> {
         use crate::app_read::project_removal::local::{
-            count_added_chats, reviewed_chats, ChatRevision,
+            count_added_chats, forget_imports, reviewed_chats, ChatRevision,
         };
         use ProjectChatFailureKind as Failure;
 
@@ -400,21 +400,26 @@ impl<C: RunnerClient + Router> Module<C> {
         if !failures.is_empty() {
             return Err(failures);
         }
-        let project = receipt.project_id.clone();
-        let removal = receipt.removal_id.clone();
+        let receipt = receipt.clone();
         let computer = computer.to_owned();
         let sessions = host.store.as_ref().map(|store| store.path.clone());
         retire::on_writer(&host, move |conn| {
-            let added = count_added_chats(conn, sessions.as_deref(), &project, &reviewed)
+            let added = count_added_chats(conn, sessions.as_deref(), &receipt.project_id, &reviewed)
                 .map_err(|error| error.to_string())?;
-            conn.execute(
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|error| error.to_string())?;
+            let ended = tx.execute(
                 "UPDATE project_removal_groups SET state = 'done', work_json = NULL,
                     deleted = (SELECT count(*) FROM project_removal_chats WHERE removal_id = ?1 AND computer = ?2 AND state = 'done'),
                     kept_changed = ?3 + (SELECT count(*) FROM project_removal_chats WHERE removal_id = ?1 AND computer = ?2 AND state = 'kept')
                  WHERE removal_id = ?1 AND computer = ?2 AND group_id = 'chats' AND scope = 'this_computer' AND state = 'deleting'",
-                rusqlite::params![removal, computer, added as i64],
+                rusqlite::params![receipt.removal_id, computer, added as i64],
             ).map_err(|error| error.to_string())?;
-            Ok(())
+            if ended > 0 {
+                forget_imports(&tx, &receipt, &computer).map_err(|error| error.to_string())?;
+            }
+            tx.commit().map_err(|error| error.to_string())
         }).await.map_err(group_error)
     }
 

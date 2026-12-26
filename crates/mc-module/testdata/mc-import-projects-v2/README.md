@@ -43,7 +43,7 @@ share the same request and reply envelopes as in `mc-import-v1`.
   `projects` rows except `folder`. `folders` may be empty, and `last_used_ms` is
   `0` when no chat is known.
 - `memories` and `notes` count what a 0.49 agent could still see and no import
-  has copied.
+  has copied. An import into a project that was removed since doesn't count.
 
 ### Missing and unreachable folders
 

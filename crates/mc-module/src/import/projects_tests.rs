@@ -522,6 +522,101 @@ async fn after_import_project_only_what_it_did_not_copy_is_left() {
     );
 }
 
+/// A memory deleted by hand stays gone, but a project that was removed can be
+/// imported again, once every group of its removal has ended.
+#[tokio::test]
+async fn a_removed_project_is_offered_again_and_a_memory_deleted_by_hand_is_not() {
+    use crate::app_read::project_removal::{local, receipt, review, Scope};
+    use crate::replica::sharing::State;
+
+    let (mut fixture, store) = Fixture::with_store();
+    let folder = fixture.folder("maple");
+    memories(&store, &path_key(&folder), 2);
+    note(&store, &path_key(&folder), "smart", "pending");
+    bind(&store, "opencode", "chat", &path_key(&folder));
+    fixture.opencode2("ok", vec![chat("chat", &folder, 5)]);
+    for (import_id, project_id) in [("one", "pj-maple"), ("two", "pj-other")] {
+        let request = ProjectParams {
+            import_id: import_id.into(),
+            project_id: project_id.into(),
+            folders: vec![folder.clone()],
+            old_projects: Vec::new(),
+        };
+        super::super::project::project(
+            request,
+            &fixture.old,
+            fixture.module.clone(),
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+    }
+    let run = |sql: &str| {
+        fixture
+            .module
+            .with_connection(|conn| conn.execute_batch(sql))
+            .unwrap()
+    };
+    let kept = |table: &str| -> String {
+        fixture.module.with_connection(|conn| {
+            conn.query_row(
+                &format!("SELECT group_concat(DISTINCT namespace) FROM {table}"),
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        })
+    };
+    // Only `pj-maple` is left to answer for the old rows. The shared user
+    // memories belong to no project.
+    run("DELETE FROM mc_import_origins WHERE namespace = 'pj-other';
+         INSERT INTO mc_import_origins VALUES ('user', 'user_memories', '1', '1', 'one');
+         DELETE FROM memories WHERE id = (SELECT min(id) FROM memories WHERE owner_id = 'pj-maple');");
+    assert!(fixture.find().await.projects.is_empty());
+
+    let computer = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let db = &fixture.module;
+    let reviewed = review(db, None, "pj-maple", computer, State::Disabled, NOW).unwrap();
+    let removal = receipt::Receipt {
+        removal_id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+        project_id: "pj-maple".into(),
+        removed_at_ms: NOW + 1,
+        owners: vec![receipt::Owner {
+            computer: computer.into(),
+            module: crate::MODULE_ID.into(),
+            scope: Scope::ThisComputer,
+            review_digest: reviewed["review_digest"].as_str().unwrap().into(),
+            selected: vec!["memories_local".into(), "notes".into()],
+            shared_with: None,
+        }],
+    };
+    let apply = || {
+        local::apply_with_sharing(db, &removal, computer, NOW + 1, || false)
+            .unwrap()
+            .len()
+    };
+    run("CREATE TRIGGER busy BEFORE DELETE ON notes BEGIN SELECT RAISE(ABORT, 'later'); END;");
+    assert_eq!(apply(), 1);
+    assert!(
+        fixture.find().await.projects.is_empty(),
+        "the notes are not removed yet"
+    );
+    run("DROP TRIGGER busy;");
+    assert_eq!(apply(), 0);
+    let reply = fixture.find().await;
+    let [offered] = reply.projects.as_slice() else {
+        panic!("one project: {reply:?}");
+    };
+    assert_eq!((offered.memories, offered.notes), (2, 1));
+    assert_eq!(kept("mc_import_origins"), "user");
+    assert_eq!(kept("mc_import_decisions"), "pj-other");
+
+    // The same receipt is read at every start. It leaves a new import alone.
+    run("INSERT INTO mc_import_origins VALUES ('pj-maple', 'notes', '1', '9', 'three');");
+    assert_eq!(apply(), 0);
+    assert_eq!(fixture.find().await.projects[0].notes, 0);
+}
+
 /// The full path of a folder that isn't on this computer, though its drive is.
 fn gone_folder(name: &str) -> String {
     if cfg!(windows) {

@@ -270,6 +270,40 @@ fn local_project_removal_retries_failed_group_without_stopping_other_groups() {
     );
 }
 
+/// A shared group can wait until its review expires. It is then the group
+/// that ends the removal, and the imported rows are forgotten with it.
+#[test]
+fn local_project_removal_forgets_imports_when_its_last_group_expires() {
+    let f = Fixture::new();
+    f.execute(
+        "INSERT INTO primers(project_path,question,answer,created_at,updated_at,last_observed_at)
+         VALUES ('pj-removal','What?','Reviewed answer',1,1,1);
+         INSERT INTO mc_import_origins VALUES ('pj-removal','memories','1','1','import');",
+    );
+    let mut receipt = f.receipt(&["answers_local"]);
+    let mut shared = receipt.owners[0].clone();
+    shared.scope = Scope::AllComputers;
+    shared.selected = vec!["memories_shared".into()];
+    shared.shared_with = Some(vec![COMPUTER.into()]);
+    receipt.owners.insert(0, shared);
+    f.execute(
+        "INSERT INTO project_removal_groups(removal_id,computer,group_id,scope,state) VALUES
+            ('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','memories_shared','all_computers','pending'),
+            ('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','answers_local','this_computer','done');",
+    );
+    let origins = || -> i64 {
+        f.db.with_connection(|conn| {
+            conn.query_row("SELECT count(*) FROM mc_import_origins", [], |row| {
+                row.get(0)
+            })
+        })
+        .unwrap()
+    };
+    let expired = NOW + 31 * 24 * 60 * 60 * 1000;
+    apply(&f.db, &receipt, COMPUTER, expired).unwrap();
+    assert_eq!(origins(), 0);
+}
+
 #[test]
 fn local_project_removal_ignores_checks_and_schedule_progress_and_keeps_leases() {
     let f = Fixture::new();

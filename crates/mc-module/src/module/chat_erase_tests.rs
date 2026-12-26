@@ -732,6 +732,24 @@ async fn chat_erase_clears_the_earlier_name_of_a_switched_chat() {
 async fn project_removal_retries_held_chat_without_stopping_other_chats() {
     let (_dir, db, module) = chat_fixture();
     let removal = reviewed_chats(&db);
+    // What an import into the project recorded goes with its last group.
+    let imported = || -> i64 {
+        db.with_connection(|conn| {
+            conn.query_row(
+                "SELECT (SELECT count(*) FROM mc_import_origins) + (SELECT count(*) FROM mc_import_decisions)",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .unwrap()
+    };
+    db.with_connection(|conn| {
+        conn.execute_batch(
+            "INSERT INTO mc_import_origins VALUES ('pj-remove','memories','1','1','import');
+             INSERT INTO mc_import_decisions VALUES ('pj-remove','project_key_files','import','copy');",
+        )
+    })
+    .unwrap();
     let gate = module.journal().gate().clone();
     assert!(gate.try_hold_erasing("a-first"));
     assert!(module
@@ -739,6 +757,7 @@ async fn project_removal_retries_held_chat_without_stopping_other_chats() {
         .await
         .is_err());
     assert_eq!(chat_progress(&db).0, "deleting");
+    assert_eq!(imported(), 2);
     db.with_connection(|conn| {
         let chats: String = conn
             .query_row("SELECT group_concat(session_id) FROM notes", [], |row| {
@@ -753,6 +772,7 @@ async fn project_removal_retries_held_chat_without_stopping_other_chats() {
         .await
         .unwrap();
     assert_eq!(chat_progress(&db), ("done".into(), 2, 0));
+    assert_eq!(imported(), 0);
 }
 
 #[tokio::test]

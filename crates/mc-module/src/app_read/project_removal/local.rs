@@ -150,6 +150,7 @@ fn authorize(
 ) -> rusqlite::Result<Vec<AuthorizedGroup>> {
     db.with_connection(|conn| {
         let mut tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let was_open = open(&tx, &receipt.removal_id, computer)?;
         let mut active = Vec::new();
         for owner in receipt
             .owners
@@ -214,9 +215,48 @@ fn authorize(
                 }
             }
         }
+        if was_open {
+            // A group that waited for sharing can expire here as the last one.
+            forget_imports(&tx, receipt, computer)?;
+        }
         tx.commit()?;
         Ok(active)
     })
+}
+
+/// Whether a group of the removal still has work on this computer.
+fn open(conn: &Connection, removal_id: &str, computer: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM project_removal_groups
+          WHERE removal_id = ?1 AND computer = ?2 AND state IN ('pending', 'deleting'))",
+        [removal_id, computer],
+        |row| row.get(0),
+    )
+}
+
+/// Once the removal's last group has ended, forget which old rows were
+/// imported into the project, so that `import.projects` offers them again: the
+/// person no longer has the copies. A memory deleted by hand leaves its entry,
+/// which is why it does not come back.
+///
+/// Call it only in the transaction that ends a group. The receipts are read
+/// again at every start, and a later call would also forget an import made
+/// into the same project since.
+pub(crate) fn forget_imports(
+    conn: &Connection,
+    receipt: &Receipt,
+    computer: &str,
+) -> rusqlite::Result<()> {
+    if open(conn, &receipt.removal_id, computer)? {
+        return Ok(());
+    }
+    for table in ["mc_import_origins", "mc_import_decisions"] {
+        conn.execute(
+            &format!("DELETE FROM {table} WHERE namespace = ?1"),
+            [&receipt.project_id],
+        )?;
+    }
+    Ok(())
 }
 
 fn authorize_group(
@@ -402,12 +442,17 @@ fn batch(db: &ContextDb, action: &Action<'_>) -> rusqlite::Result<bool> {
     if start_index == items.len() {
         let added = count_added(db, action, &items)?;
         db.with_connection(|conn| {
-            conn.execute(
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let ended = tx.execute(
                 "UPDATE project_removal_groups SET state = 'done', work_json = NULL,
                         kept_changed = kept_changed + ?3
                  WHERE removal_id = ?1 AND group_id = ?2 AND scope = ?4 AND computer = ?5 AND state = 'deleting'",
                 params![receipt.removal_id, group, added as i64, scope.as_str(), action.computer],
-            )
+            )?;
+            if ended > 0 {
+                forget_imports(&tx, receipt, action.computer)?;
+            }
+            tx.commit()
         })?;
         return Ok(false);
     }
