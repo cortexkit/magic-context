@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Exercise the module release checks without signing, publishing or using GitHub."""
 
+import contextlib
 import hashlib
 import importlib.util
+import io
 import json
 from pathlib import Path
 import re
@@ -305,6 +307,91 @@ esac
         for version in ("2.28.1", "2.29", "2.38", "ABI_DT_RELR"):
             with self.assertRaisesRegex(ValueError, "exceeds the GLIBC_2.28 floor"):
                 release.glibc_requirements(defined + needs.replace("2.28", version))
+
+
+class LastReleaseTests(unittest.TestCase):
+    """The `source` step in a repository of its own, whose branch is ready to become alpha11."""
+
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        package = 'name = "mc-module"\nversion = "1.0.0-alpha11"\n'
+        manifest = self.root / "crates/mc-module/Cargo.toml"
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text(f"[package]\n{package}", encoding="utf-8")
+        (self.root / "Cargo.lock").write_text(f"[[package]]\n{package}", encoding="utf-8")
+        self.git("init", "--quiet", "--initial-branch", "main")
+        self.git("add", ".")
+        self.commit("start")
+
+    def git(self, *args):
+        settings = ("user.name=Release test", "user.email=release@example.invalid",
+                    "commit.gpgSign=false", "tag.gpgSign=false")
+        return subprocess.check_output(
+            ["git", "-C", str(self.root), *(part for setting in settings for part in ("-c", setting)), *args],
+            text=True, stderr=subprocess.STDOUT, timeout=30)
+
+    def commit(self, subject):
+        self.git("commit", "--quiet", "--allow-empty", "-m", subject)
+
+    def tag(self, name):
+        # A release's tag is annotated, so it is no commit itself.
+        self.git("tag", "-a", "-m", name, name)
+
+    def beside(self, *tags):
+        """Tag the second of two commits that main doesn't have."""
+        self.git("switch", "--quiet", "--create", f"beside-{tags[0]}", "main")
+        self.commit("first repair")
+        self.commit("second repair")
+        for name in tags:
+            self.tag(name)
+        self.git("switch", "--quiet", "main")
+
+    def source(self, *args):
+        """The exit status of `source` with what it wrote to its two streams."""
+        out, err = io.StringIO(), io.StringIO()
+        status = 0
+        with patch.object(release, "ROOT", self.root), patch.object(sys, "argv", ["release", "source", *args]), \
+             contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                release.main()
+            except SystemExit as exit:
+                status = exit.code
+        return status, out.getvalue(), err.getvalue()
+
+    def test_source_passes_and_says_so_before_the_first_release(self):
+        # The tag being made, one of a rehearsal, and one of the time before these versions.
+        self.beside("ck-mc-v1.0.0-alpha11", "ck-mc-rehearsal-1.0.0-alpha10", "ck-mc-alpha.22464bf2")
+        for args in ((), ("--tag", "ck-mc-v1.0.0-alpha11"), ("--tag", "ck-mc-rehearsal-1.0.0-alpha11")):
+            with self.subTest(args=args):
+                status, out, err = self.source(*args)
+                self.assertEqual((status, out), (0, "1.0.0-alpha11\n"))
+                self.assertIn("No earlier ck-mc release is tagged", err)
+
+    def test_source_refuses_a_candidate_without_the_last_releases_commits(self):
+        self.beside("ck-mc-v1.0.0-alpha10")
+        self.commit("work on main")
+        status, out, err = self.source()
+        self.assertEqual((status, out), (1, ""))
+        self.assertIn("lacks 2 commit(s) of the last release, ck-mc-v1.0.0-alpha10", err)
+        command = re.search(r"List them with: git (log .+)", err)
+        assert command, "the refusal names no command"
+        listed = self.git(*command[1].split())
+        self.assertEqual([line.split(" ", 1)[1] for line in listed.splitlines()], ["second repair", "first repair"])
+        self.git("merge", "--quiet", "--no-edit", "ck-mc-v1.0.0-alpha10")
+        status, out, err = self.source()
+        self.assertEqual((status, out), (0, "1.0.0-alpha11\n"))
+        self.assertIn("contains the last release, ck-mc-v1.0.0-alpha10", err)
+
+    def test_source_takes_the_release_with_the_highest_number_for_the_last(self):
+        self.beside("ck-mc-v1.0.0-alpha9")
+        self.tag("ck-mc-v1.0.0-alpha10")
+        self.assertEqual(self.source()[0], 0)
+        self.git("tag", "--delete", "ck-mc-v1.0.0-alpha10")
+        status, _, err = self.source()
+        self.assertEqual(status, 1)
+        self.assertIn("ck-mc-v1.0.0-alpha9", err)
 
 
 class MacOSReleaseTests(unittest.TestCase):

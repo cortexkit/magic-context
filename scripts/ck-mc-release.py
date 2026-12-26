@@ -47,10 +47,11 @@ REQUIRES_CORE = "0.25.37"
 GLIBC_FLOOR = (2, 28)
 ROOT = Path(__file__).resolve().parents[1]
 RELEASE_WORKFLOW = ".github/workflows/ck-mc-release.yml"
+VERSION = re.compile(r"1\.0\.0-alpha(0|[1-9][0-9]*)")
 
 
 def release_tag(version):
-    if not re.fullmatch(r"1\.0\.0-alpha(?:0|[1-9][0-9]*)", version):
+    if not VERSION.fullmatch(version):
         raise ValueError(f"expected Cargo version 1.0.0-alphaN, got {version!r}")
     return f"ck-mc-v{version}"
 
@@ -60,6 +61,44 @@ def check_tag(version, tag):
     # A rehearsal's tag goes through every step of a release but the last.
     if tag not in (expected, f"ck-mc-rehearsal-{version}"):
         raise ValueError(f"tag {tag!r} does not match Cargo version {version} (expected {expected})")
+
+
+def git(root, *args):
+    return subprocess.check_output(["git", "-C", str(root), *args], text=True, timeout=60)
+
+
+def last_released(root, version):
+    """The tag of the newest release other than `version`, or None before the first one.
+
+    A rehearsal's tag has another prefix and published nothing. The numbers are compared because as text
+    alpha10 comes before alpha9.
+    """
+    prefix = "ck-mc-v"
+    numbers = {}
+    for tag in git(root, "tag", "--list", f"{prefix}*").splitlines():
+        match = VERSION.fullmatch(tag.removeprefix(prefix))
+        if match and tag != release_tag(version):
+            numbers[int(match[1])] = tag
+    return numbers[max(numbers)] if numbers else None
+
+
+def check_released(root, version):
+    """Refuse a candidate without the last release's commits: its users would lose the repairs in them.
+
+    A branch's own diff can't show them, because it starts where the branch left the release.
+    """
+    released = last_released(root, version)
+    # The release workflow takes the whole standard output of `source` as the version.
+    if released is None:
+        print("No earlier ck-mc release is tagged, so there is none whose commits could be missing", file=sys.stderr)
+        return
+    revision = git(root, "rev-parse", "--verify", "HEAD").strip()
+    missing = f"{revision}..refs/tags/{released}"
+    count = int(git(root, "rev-list", "--count", missing))
+    if count:
+        raise ValueError(f"{revision} lacks {count} commit(s) of the last release, {released}; "
+                         f"merge that tag. List them with: git log --oneline {missing}")
+    print(f"{revision} contains the last release, {released}", file=sys.stderr)
 
 
 def cargo_versions(root):
@@ -435,6 +474,7 @@ def main():
             release_tag(version)
             if args.tag is not None:
                 check_tag(version, args.tag)
+            check_released(ROOT, version)
             print(version)
         elif args.command == "set-version":
             set_version(ROOT, args.version)
