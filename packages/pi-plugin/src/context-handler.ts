@@ -338,6 +338,10 @@ import {
 	logTransformElapsed as logStageElapsed,
 	withTransformTimingSummary,
 } from "@magic-context/core/hooks/magic-context/transform-stage-logger";
+import {
+	forgetWrittenReply,
+	openUnnumberedReplies,
+} from "@magic-context/core/hooks/magic-context/unnumbered-replies";
 import { getUnpublishedAutoSearchNoHint } from "@magic-context/core/shared/auto-search-lifecycle";
 import { BoundedSessionMap } from "@magic-context/core/shared/bounded-session-map";
 import { escalationBands } from "@magic-context/core/shared/escalation-bands";
@@ -679,6 +683,7 @@ import {
 	PiServedIdentityError,
 } from "./served-array-ledger";
 import { stripPiDroppedPlaceholderMessages } from "./strip-placeholders-pi";
+import { isPiTextAsWritten } from "./strip-tag-prefix";
 import {
 	piImageWireTokens,
 	piMessagesWithWireImages,
@@ -12442,6 +12447,15 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		args.db,
 		args.sessionId,
 	);
+	const newestReplyIndex = (args.messages as unknown[])
+		.map((message) => (message as { role?: unknown } | null)?.role)
+		.lastIndexOf("assistant");
+	const newestReply: unknown = args.messages[newestReplyIndex];
+	const newestReplyId = realStableId(newestReply, newestReplyIndex);
+	// Under a fallback id this request gives the reply its numbers, and a later
+	// one that finds the entry id must not take them off again.
+	if (newestReplyId === undefined && args.sideTurn !== true)
+		forgetWrittenReply(args.sessionId);
 	// Without tag targets none of the session's persisted drops can be
 	// replayed, so a tagging failure must not fall through to Pi's raw
 	// messages; see runPersistedReplayStage.
@@ -12460,6 +12474,20 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 					// A side turn sends the session's messages with the numbers the
 					// session's own requests gave them and numbers nothing itself.
 					storedTagsOnly: args.sideTurn === true,
+					unnumberedReplies: openUnnumberedReplies(args.db, args.sessionId),
+					newestReply:
+						newestReplyId === undefined
+							? undefined
+							: {
+									messageId: newestReplyId,
+									isAsWritten: (position, text) =>
+										isPiTextAsWritten(
+											args.sessionId,
+											newestReply,
+											position,
+											text,
+										),
+								},
 					// A tag-only literal retained at save time stays inert after a provider switch.
 					preserveTagOnlyAssistantText: PI_PRESERVE_TAG_ONLY_ASSISTANT_TEXT,
 					entryFingerprintByMessageId,

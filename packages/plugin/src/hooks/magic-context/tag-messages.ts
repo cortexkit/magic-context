@@ -63,7 +63,11 @@ import {
     type ToolSweepVariantResolver,
 } from "./tool-drop-target";
 import { logTransformTiming } from "./transform-stage-logger";
-import { isUnnumberedText, type UnnumberedReplies } from "./unnumbered-replies";
+import {
+    isTextAsWritten,
+    isUnnumberedText,
+    type UnnumberedReplies,
+} from "./unnumbered-replies";
 
 interface ToolOwnerDerivationCache {
     candidateOwnersByCallId: Map<string, string[]>;
@@ -1171,13 +1175,24 @@ function tagMessagesWithResolver(
                     const texts = [...message.parts.keys()].filter((index) =>
                         isTextPart(message.parts[index]),
                     );
+                    const wroteNoNumber = (index: number): boolean => {
+                        if (isUnnumberedText(message.info, index)) return true;
+                        const written = message.parts[index] as { id?: unknown; text: string };
+                        return (
+                            typeof written.id === "string" &&
+                            isTextAsWritten(sessionId, messageId, written.id, written.text)
+                        );
+                    };
                     // A stored tag means that a request could already have had the number.
-                    const unseen = texts.flatMap((index, position) =>
-                        isUnnumberedText(message.info, index) &&
-                        findStoredTag(tagger, db, sessionId, `${messageId}:p${index}`) === undefined
+                    // The part index can differ from that request, so the position counts too.
+                    const unseen = texts.flatMap((index, position) => {
+                        const id = `${messageId}:p${index}`;
+                        return wroteNoNumber(index) &&
+                            !resolver.hasTag(messageId, "message", id, position) &&
+                            findStoredTag(tagger, db, sessionId, id) === undefined
                             ? [position]
-                            : [],
-                    );
+                            : [];
+                    });
                     if (unseen.length) unnumberedReplies.keep(messageId, unseen);
                 }
                 const tagId =

@@ -158,7 +158,9 @@ describe("OpenCode tag id fallback adoption", () => {
 });
 
 /** Reference: rebuild the stable ordinal view whenever the assignment count changes. */
-function rebuildingResolver(assignments: Map<string, number>): ExistingTagResolver {
+function rebuildingResolver(
+    assignments: Map<string, number>,
+): Pick<ExistingTagResolver, "close" | "resolve"> {
     let size = -1;
     let scoped = new Map<string, Array<{ id: string; tag: number; index: number }>>();
     const claimed = new Set<string>();

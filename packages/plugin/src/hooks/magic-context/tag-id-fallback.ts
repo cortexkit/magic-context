@@ -34,6 +34,13 @@ export interface ExistingTagResolver {
         ordinal: number,
         options?: { accept?: (tagNumber: number) => boolean },
     ) => number | undefined;
+    /** Whether `resolve` has a tag to offer for this part. Binds and claims nothing. */
+    hasTag: (
+        messageId: string,
+        type: TaggableContentType,
+        currentContentId: string,
+        ordinal: number,
+    ) => boolean;
 }
 
 function parseScopedContentId(contentId: string): ParsedContentId | null {
@@ -143,6 +150,9 @@ export function createExistingTagResolver(
         close() {
             if (assignments instanceof TagAssignmentMap) assignments.listeners.delete(record);
         },
+        hasTag: (messageId, type, currentContentId, ordinal) =>
+            assignments.has(currentContentId) ||
+            getScopedAssignments().at(messageId, type, ordinal) !== undefined,
         resolve(messageId, type, currentContentId, ordinal, options) {
             const accept = options?.accept ?? (() => true);
             claimedContentIds.add(currentContentId);

@@ -1,4 +1,6 @@
 import { updateReplayDocument } from "../../features/magic-context/storage-replay-document";
+import { BoundedSessionMap } from "../../shared/bounded-session-map";
+import { sessionLog } from "../../shared/logger";
 import { isRecord } from "../../shared/record-type-guard";
 import type { Database } from "../../shared/sqlite";
 import type { MessageLike } from "./tag-messages";
@@ -15,6 +17,60 @@ export function markUnnumberedTexts(info: MessageLike["info"], parts: readonly n
 
 export function isUnnumberedText(info: MessageLike["info"], partIndex: number): boolean {
     return sources.get(info)?.has(partIndex) === true;
+}
+
+interface WrittenReply {
+    replyKey: string;
+    texts: Map<string, string>;
+}
+
+/**
+ * The newest reply of each session, with the texts that the model wrote without a number.
+ *
+ * OpenCode 1 and Pi store a reply only after Magic Context removed the number from it, so a
+ * stored text looks the same whether the model wrote a number or not. The hooks that see the
+ * text before it is stored note it here. Memory only: a text without a note, for example
+ * after a restart, gets its number.
+ */
+const writtenReplies = new BoundedSessionMap<WrittenReply>(100);
+
+/**
+ * Note one text of a finished reply. Call it before any clean-up changes the text.
+ * `replyKey` and `textKey` must name the same reply and text when they are looked up.
+ */
+export function noteWrittenText(
+    sessionId: string,
+    replyKey: string,
+    textKey: string,
+    text: string,
+): void {
+    let reply = writtenReplies.get(sessionId);
+    if (reply?.replyKey !== replyKey) {
+        reply = { replyKey, texts: new Map() };
+        writtenReplies.set(sessionId, reply);
+    }
+    // A blank text never gets a number, so there is nothing to decide for it.
+    if (text.includes("\u00a7") || text.trim().length === 0) reply.texts.delete(textKey);
+    else reply.texts.set(textKey, text);
+}
+
+/**
+ * Whether the model wrote exactly this text, without a number. False also when that is not
+ * known, and when anything changed the text since: our own clean-up trims it, and another
+ * plugin can rewrite it.
+ */
+export function isTextAsWritten(
+    sessionId: string,
+    replyKey: string,
+    textKey: string,
+    text: string,
+): boolean {
+    const reply = writtenReplies.get(sessionId);
+    return reply?.replyKey === replyKey && reply.texts.get(textKey) === text;
+}
+
+export function forgetWrittenReply(sessionId: string): void {
+    writtenReplies.delete(sessionId);
 }
 
 /** Text positions count the text parts of a reply from 0. */
@@ -54,19 +110,27 @@ export function openUnnumberedReplies(db: Database, sessionId: string): Unnumber
     return {
         has: (messageId, textPosition) => load()[messageId]?.includes(textPosition) === true,
         keep(messageId, textPositions) {
-            const enabled = db
-                .prepare("SELECT value FROM schema_migrations_meta WHERE key=?")
-                .get(KEEP_UNNUMBERED_REPLIES_KEY) as { value?: string } | undefined;
-            if (enabled?.value !== "1") return;
-            // Without a saved choice, a later pass would add the number to served text.
-            const saved = updateReplayDocument(db, sessionId, (doc) => {
-                const texts = keptTexts(doc[NAMESPACE]);
-                texts[messageId] = [...new Set([...(texts[messageId] ?? []), ...textPositions])];
-                doc.version = 2;
-                doc[NAMESPACE] = texts;
-                return true;
-            });
-            if (saved) kept = undefined;
+            try {
+                const enabled = db
+                    .prepare("SELECT value FROM schema_migrations_meta WHERE key=?")
+                    .get(KEEP_UNNUMBERED_REPLIES_KEY) as { value?: string } | undefined;
+                if (enabled?.value !== "1") return;
+                // Without a saved choice, a later pass would add the number to served text.
+                const saved = updateReplayDocument(db, sessionId, (doc) => {
+                    const texts = keptTexts(doc[NAMESPACE]);
+                    texts[messageId] = [
+                        ...new Set([...(texts[messageId] ?? []), ...textPositions]),
+                    ];
+                    doc.version = 2;
+                    doc[NAMESPACE] = texts;
+                    return true;
+                });
+                if (saved) kept = undefined;
+            } catch (error) {
+                // A busy database must not stop the request: `has` reads only what was saved,
+                // so these texts get their numbers.
+                sessionLog(sessionId, "unnumbered reply choice could not be saved:", error);
+            }
         },
     };
 }

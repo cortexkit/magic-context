@@ -13,6 +13,65 @@
  */
 
 import { stripPersistedAssistantText } from "@magic-context/core/hooks/magic-context/tag-content-primitives";
+import {
+	isTextAsWritten,
+	noteWrittenText,
+} from "@magic-context/core/hooks/magic-context/unnumbered-replies";
+
+type FinishedReply = {
+	role?: unknown;
+	content?: unknown;
+	timestamp?: unknown;
+};
+
+/**
+ * Note the texts of a finished reply as the model wrote them, before the strips
+ * below change them: the saved reply no longer shows whether a text had a
+ * number. A reply has no entry id yet, so its start time names it; the host
+ * keeps that time in the saved entry and in every request.
+ *
+ * Never throws: it runs in front of the strip that the saved reply needs.
+ */
+export function notePiWrittenReply(ctx: unknown, message: unknown): void {
+	try {
+		const reply = message as FinishedReply | null | undefined;
+		if (reply?.role !== "assistant" || typeof reply.timestamp !== "number")
+			return;
+		if (!Array.isArray(reply.content)) return;
+		const sessionId = (
+			ctx as { sessionManager: { getSessionId(): unknown } }
+		).sessionManager.getSessionId();
+		if (typeof sessionId !== "string" || sessionId.length === 0) return;
+		let position = 0;
+		for (const part of reply.content) {
+			if (part?.type !== "text") continue;
+			if (typeof part.text === "string")
+				noteWrittenText(
+					sessionId,
+					String(reply.timestamp),
+					String(position),
+					part.text,
+				);
+			position++;
+		}
+	} catch {
+		// Without a note the text gets its number, as before.
+	}
+}
+
+/** Whether the model wrote this text of the reply exactly so, without a number. */
+export function isPiTextAsWritten(
+	sessionId: string,
+	message: unknown,
+	textPosition: number,
+	text: string,
+): boolean {
+	const startedAt = (message as FinishedReply | null | undefined)?.timestamp;
+	return (
+		typeof startedAt === "number" &&
+		isTextAsWritten(sessionId, String(startedAt), String(textPosition), text)
+	);
+}
 
 /**
  * Mutate the given assistant message's text parts in place to strip MC tag notation.
@@ -109,7 +168,10 @@ export function strippedAssistantContent(
 type AssistantMessageHookApi = {
 	on(
 		event: "assistant_message",
-		handler: (event: unknown) => { content: unknown[] } | undefined,
+		handler: (
+			event: unknown,
+			ctx: unknown,
+		) => { content: unknown[] } | undefined,
 	): unknown;
 };
 
@@ -129,13 +191,14 @@ export function registerOmpAssistantMessageStrip(
 	isActive: () => boolean,
 ): void {
 	const api = pi as AssistantMessageHookApi;
-	api.on("assistant_message", (event) => {
+	api.on("assistant_message", (event, ctx) => {
 		try {
 			if (!isActive()) return undefined;
 			const message = (event as { message?: unknown } | null)?.message as
 				| { role?: unknown; content?: unknown; provider?: string }
 				| undefined;
 			if (message?.role !== "assistant") return undefined;
+			notePiWrittenReply(ctx, message);
 			const content = strippedAssistantContent(
 				message.content,
 				message.provider ?? "unknown",

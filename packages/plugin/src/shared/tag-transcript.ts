@@ -70,6 +70,7 @@ import {
 } from "../hooks/magic-context/tag-content-primitives";
 import type { TagTarget } from "../hooks/magic-context/tag-messages";
 import { toolInputStringBytes } from "../hooks/magic-context/tool-input-size";
+import type { UnnumberedReplies } from "../hooks/magic-context/unnumbered-replies";
 import { TEXT_TAG_IDENTITY_MARKER } from "./tag-owner-id";
 import type { Transcript, TranscriptMessage, TranscriptPart } from "./transcript";
 
@@ -97,6 +98,17 @@ export interface TagTranscriptOptions {
      * newest tool results and be offered to the agent for dropping.
      */
     storedTagsOnly?: boolean;
+    /** Texts of this session that are served without a number (see `openUnnumberedReplies`). */
+    unnumberedReplies?: UnnumberedReplies;
+    /**
+     * The newest reply, the only one whose texts can still be chosen to go without
+     * a number, and whether the model wrote its text at a position exactly like
+     * this and without a number.
+     */
+    newestReply?: {
+        messageId: string;
+        isAsWritten: (textPosition: number, text: string) => boolean;
+    };
     /**
      * Pi-only: map of messageId → raw-message fingerprint. When a NEW message
      * text tag is created, its fingerprint is persisted on the tag row so a
@@ -418,6 +430,30 @@ export function tagTranscript(
             messageId !== undefined && options.textIdentityDriftMessageIds?.has(messageId) === true
                 ? buildContentDerivedTextIds(messageId, parts)
                 : undefined;
+        const unnumberedReplies =
+            skipPrefixInjection || message.info.role !== "assistant"
+                ? undefined
+                : options.unnumberedReplies;
+        const newestReply = options.newestReply;
+        // Texts with content-derived ids had `:pN` numbers in an earlier request. A side
+        // turn is not a request of this session, so it leaves the choice to the next one.
+        if (
+            unnumberedReplies &&
+            messageId !== undefined &&
+            newestReply?.messageId === messageId &&
+            contentDerivedTextIds === undefined &&
+            options.storedTagsOnly !== true
+        ) {
+            const texts = parts.filter((part) => part.kind === "text");
+            // A stored tag means that a request could already have had the number.
+            const unseen = texts.flatMap((part, position) =>
+                newestReply.isAsWritten(position, part.getText() ?? "") &&
+                findStoredTag(tagger, db, sessionId, `${messageId}:p${position}`) === undefined
+                    ? [position]
+                    : [],
+            );
+            if (unseen.length) unnumberedReplies.keep(messageId, unseen);
+        }
 
         for (let partIndex = 0; partIndex < parts.length; partIndex += 1) {
             const part = parts[partIndex];
@@ -456,7 +492,9 @@ export function tagTranscript(
                     tagger,
                     db,
                     targets,
-                    skipPrefixInjection,
+                    skipPrefixInjection:
+                        skipPrefixInjection ||
+                        unnumberedReplies?.has(messageId, textOrdinal) === true,
                     preserveTagOnlyAssistantText: options.preserveTagOnlyAssistantText,
                     entryFingerprint: options.entryFingerprintByMessageId?.get(messageId) ?? null,
                     reuseIdentity:
