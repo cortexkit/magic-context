@@ -12,14 +12,15 @@
       "mc-agent-data-session/1+context.db/119",
       "mc-agent-data-session/1+context.db/120",
       "mc-agent-data-session/1+context.db/121",
-      "mc-agent-data-session/1+context.db/122"
+      "mc-agent-data-session/1+context.db/122",
+      "mc-agent-data-session/1+context.db/123"
     ],
     "writes": {
-      "antigravity-session": "mc-agent-data-session/1+context.db/122",
-      "broca-session": "mc-agent-data-session/1+context.db/122",
-      "claude-code-session": "mc-agent-data-session/1+context.db/122",
-      "opencode2-session": "mc-agent-data-session/1+context.db/122",
-      "pi-session": "mc-agent-data-session/1+context.db/122"
+      "antigravity-session": "mc-agent-data-session/1+context.db/123",
+      "broca-session": "mc-agent-data-session/1+context.db/123",
+      "claude-code-session": "mc-agent-data-session/1+context.db/123",
+      "opencode2-session": "mc-agent-data-session/1+context.db/123",
+      "pi-session": "mc-agent-data-session/1+context.db/123"
     }
   },
   "ref_kinds": [
