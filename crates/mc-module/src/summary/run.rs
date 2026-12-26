@@ -3178,12 +3178,17 @@ fn record_lab_refusal(observed: &mut ObservedSend, error: &ClientError) {
 fn permanent_send_refusal(error: &ClientError) -> bool {
     use cortexkit_role_llm_runner::errors;
 
+    // A newer runner can refuse with a code this build doesn't know. Its
+    // class says that asking again is no use.
+    let class = |detail: &Value| detail["class"].as_str() == Some("permanent");
     !error.outcome_unknown
         && error.code.as_deref().is_some_and(|code| {
             code == "invalid_request"
-                || (errors::CODES.contains(&code)
-                    && !errors::is_retryable(code)
-                    && !errors::is_wait(code))
+                || if errors::CODES.contains(&code) {
+                    !errors::is_retryable(code) && !errors::is_wait(code)
+                } else {
+                    error.detail.as_ref().is_some_and(class)
+                }
         })
 }
 

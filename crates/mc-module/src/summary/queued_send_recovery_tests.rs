@@ -247,6 +247,33 @@ async fn queued_send_transient_refusal_still_retries_the_exact_send() {
     assert!(runner.queried_sends.lock().unwrap().is_empty());
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_refusal_with_a_newer_code_is_permanent_by_its_class() {
+    for (class, sends) in [("permanent", 2), ("transient", 3)] {
+        let mut runner = refusal_then_status(Some(Ok(SendReply::new(send_states::NOT_DELIVERED))));
+        let refusal = crate::transport::send_refusal_from_wire_for_test(
+            json!({"code": "a_newer_code", "message": "no", "detail": {"class": class}})
+                .to_string()
+                .as_bytes(),
+        );
+        *runner.send_answers.get_mut().unwrap() = [
+            Ok(SendReply::new(send_states::PENDING).with_submission_id("queued-1")),
+            Err(refusal),
+            Ok(SendReply::new(send_states::FINISHED).with_run_id("r1")),
+        ]
+        .into();
+        let model = ModelRef::new("test", "model");
+        let how = how(&model, Instant::now() + Duration::from_secs(30));
+        let result =
+            send_and_wait_stepped(&runner, &child(), "send", "prompt", &how, &mut None).await;
+        assert_eq!(runner.sent_bodies.lock().unwrap().len(), sends, "{class}");
+        assert_eq!(
+            matches!(&result, Err(SummaryError::Failed(reason)) if reason.contains("a_newer_code")),
+            class == "permanent"
+        );
+    }
+}
+
 fn withdrawal_race() -> Runner {
     let mut runner = Runner::ended(completed());
     runner.already_started = true;
