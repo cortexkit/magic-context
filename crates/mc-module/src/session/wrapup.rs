@@ -387,6 +387,7 @@ impl Session {
         self.run_start = Some(RunStart {
             lift: None,
             emergency: usage >= 95.0,
+            through: self.summarized_through(),
         });
         let mut request = self.begin_summary(settings, from, until, false, until == target_until);
         self.wrapup_attempt = true;

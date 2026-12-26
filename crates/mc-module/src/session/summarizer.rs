@@ -169,6 +169,7 @@ impl Session {
                 lifted_before: self.floor_lifted_for.clone(),
             }),
             emergency: usage >= 95.0,
+            through: self.summarized_through(),
         });
         // The lift is spent only by a run that actually starts.
         if lift_floor {
@@ -729,6 +730,7 @@ impl Session {
         self.run_start = Some(RunStart {
             lift: follow.floor_lift().cloned().map(SpentLift::from),
             emergency,
+            through: self.summarized_through(),
         });
         request.follow = Some(follow);
         Some(request)
@@ -1068,9 +1070,14 @@ impl Session {
         // replaces it: with this run's refusal, or with nothing.
         self.set_no_model(result.as_ref().err().and_then(run::SummaryError::no_model));
         let reservation = self.reservation.take();
-        let RunStart { lift, emergency } = self.run_start.take().unwrap_or(RunStart {
+        let RunStart {
+            lift,
+            emergency,
+            through,
+        } = self.run_start.take().unwrap_or(RunStart {
             lift: None,
             emergency: false,
+            through: self.summarized_through(),
         });
         let summarized = match result {
             Ok(Some(summarized)) => {
@@ -1162,8 +1169,15 @@ impl Session {
             recall: self.publication_recall(&summarized.validated, now_ms),
             result: summarized,
             error: String::new(),
-            previous_through: self.summarized_through(),
+            previous_through: through,
         };
+        // Summaries dropped while the run read leave a gap before its own,
+        // and a cut at its end would hide the messages in that gap.
+        if self.summarized_through() != through {
+            publication.error = "the summaries before it changed while it ran".into();
+            self.give_up_publication(publication, now_ms);
+            return None;
+        }
         // An edit can arrive while the historian is answering, before this
         // worker gets its notice. Prove the covered words before any write.
         match self.publication_is_current(client, &publication).await {

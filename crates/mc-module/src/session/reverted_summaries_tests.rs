@@ -321,3 +321,32 @@ async fn nothing_is_deleted_before_the_summaries_are_read() {
     chat.session.finish_revert();
     assert_eq!(chat.rows(), rows(&[(0, "Old"), (1, "New")]));
 }
+
+/// A run reads after the summaries it found when it started. When some of
+/// them go while it runs, its own would be stored after a gap, and a cut at
+/// its end would hide the messages in between.
+#[tokio::test(start_paused = true)]
+async fn a_summary_is_dropped_when_those_before_it_went_while_it_ran() {
+    for dropped in [true, false] {
+        let mut chat = Chat::new();
+        chat.session.run_start = Some(RunStart {
+            lift: None,
+            emergency: false,
+            through: chat.session.summarized_through(),
+        });
+        if dropped {
+            chat.sql("DELETE FROM compartments WHERE sequence > 0;");
+            assert!(chat.session.load_summaries());
+        }
+        // The run may start past messages that render nothing.
+        chat.summarize(9, 10, 100).await;
+        assert!(!chat.session.has_pending_publication());
+        assert_eq!(chat.session.app.failures, u64::from(dropped));
+        if dropped {
+            assert_eq!(chat.rows(), rows(&[(0, "Old")]));
+            assert_eq!(chat.held(), [0]);
+        } else {
+            assert_eq!(chat.held(), [0, 1, 2, 3]);
+        }
+    }
+}

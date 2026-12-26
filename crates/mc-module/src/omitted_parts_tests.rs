@@ -1678,6 +1678,7 @@ async fn an_unrun_summary_uses_the_last_carried_entry_for_its_emergency_try() {
     session.run_start = Some(RunStart {
         lift: None,
         emergency: true,
+        through: None,
     });
     session
         .summary_finished(
@@ -1699,6 +1700,7 @@ async fn a_paid_summary_uses_the_last_carried_entry_for_its_emergency_try() {
     session.run_start = Some(RunStart {
         lift: None,
         emergency: true,
+        through: None,
     });
     session
         .summary_finished(

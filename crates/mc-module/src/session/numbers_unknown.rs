@@ -335,6 +335,7 @@ impl Session {
         self.run_start = Some(RunStart {
             lift: None,
             emergency,
+            through: self.summarized_through(),
         });
         tracing::info!(
             session = %self.key.session,

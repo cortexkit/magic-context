@@ -842,6 +842,11 @@ struct RunStart {
     lift: Option<SpentLift>,
     /// The run started at 95% usage or above.
     emergency: bool,
+    /// The last message the summaries covered then. The run's own summary
+    /// goes right after them. It isn't always the message before the run's
+    /// first: a run for the numbers floor also starts after messages that
+    /// render nothing.
+    through: Option<u64>,
 }
 
 /// A followed run in flight ([`Session::restart_follow`]): only what the run

@@ -1718,3 +1718,20 @@ async fn wrapup_no_progress_stops_drain_and_invalid_arguments_are_rejected() {
         );
     }
 }
+
+/// A run remembers what the summaries covered when it started, not when it
+/// ended: a summary that was there and went leaves a gap before its own.
+#[tokio::test]
+async fn a_wrapup_run_is_dropped_when_the_summary_before_it_went() {
+    let (mut session, client, settings) = ready();
+    schedule(&mut session, &client, &settings, 0).await;
+    publish(&mut session, &client, &settings, 1, 5).await;
+    assert_eq!(session.summaries.len(), 1);
+    let run = session.pending_wrapup_summary(&settings).unwrap();
+    assert_eq!(run.from, 5);
+    session.summaries.truncate(0);
+    publish(&mut session, &client, &settings, run.from, run.until).await;
+    assert!(session.summaries.is_empty());
+    assert!(!session.has_pending_publication());
+    assert_eq!(session.app.failures, 1);
+}
