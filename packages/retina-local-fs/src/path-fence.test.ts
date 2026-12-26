@@ -3,7 +3,7 @@ import { mkdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createTestTempDirFromPath } from "../../plugin/src/shared/test-temp-dir";
-import { resolveAndFenceProviderPath } from "./path-fence";
+import { isFencedPath, resolveAndFenceProviderPath } from "./path-fence";
 
 const temporaryDirectories: string[] = [];
 
@@ -53,6 +53,24 @@ describe("path fence containment and canonicalization", () => {
         await expect(resolveAndFenceProviderPath(sibling, options)).rejects.toMatchObject({
             code: "fenced_path",
         });
+    });
+
+    test("fences the default data folder when XDG_DATA_HOME is empty", async () => {
+        const { homeDirectory, cortexkit } = await fixture();
+        const secret = join(cortexkit, "magic-context", "context.db");
+        await mkdir(dirname(secret));
+        await writeFile(secret, "private data");
+        const before = process.env.XDG_DATA_HOME;
+        process.env.XDG_DATA_HOME = "";
+        try {
+            await expect(
+                resolveAndFenceProviderPath(secret, { homeDirectory }),
+            ).rejects.toMatchObject({ code: "fenced_path" });
+            expect(isFencedPath(secret, homeDirectory)).toBe(true);
+        } finally {
+            if (before === undefined) delete process.env.XDG_DATA_HOME;
+            else process.env.XDG_DATA_HOME = before;
+        }
     });
 
     test("refuses a missing leaf whose symlinked ancestor resolves into a fenced root", async () => {

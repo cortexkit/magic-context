@@ -59,7 +59,8 @@ let lastReadFailure: OpenCodeDbReadFailure | null = null;
 const claimedDiagnostics = new Set<string>();
 
 export function openCodeDataDir(env: NodeJS.ProcessEnv = process.env, dataHome?: string): string {
-    return join(dataHome ?? env.XDG_DATA_HOME ?? join(homedir(), ".local", "share"), "opencode");
+    // OpenCode treats an empty value as not set. As a path it would be the working folder.
+    return join(dataHome ?? (env.XDG_DATA_HOME || join(homedir(), ".local", "share")), "opencode");
 }
 
 function environmentKey(

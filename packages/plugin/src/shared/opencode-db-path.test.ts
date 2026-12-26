@@ -2,7 +2,7 @@
 
 import { afterEach, describe, expect, it } from "bun:test";
 import { mkdirSync, rmSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import {
     assertOpenCodeStoreGeneration,
@@ -11,6 +11,7 @@ import {
     formatOpenCodeDbMissingBanner,
     formatOpenCodeDbMissingStatusLine,
     hasV1MessageTables,
+    openCodeDataDir,
     openCodeDbPathExists,
     resetOpenCodeDbPathStateForTesting,
     resolveOpenCodeDbPath,
@@ -62,6 +63,15 @@ function createCandidate(openCodeDir: string, name: string, mtimeMs: number): st
     utimesSync(path, time, time);
     return path;
 }
+
+describe("openCodeDataDir", () => {
+    it("takes an empty XDG_DATA_HOME as not set, as OpenCode does", () => {
+        const fallback = join(homedir(), ".local", "share", "opencode");
+        expect(openCodeDataDir({ XDG_DATA_HOME: "" })).toBe(fallback);
+        expect(openCodeDataDir({})).toBe(fallback);
+        expect(openCodeDataDir({ XDG_DATA_HOME: "/data" })).toBe(join("/data", "opencode"));
+    });
+});
 
 describe("resolveOpenCodeDbPath", () => {
     it("honors absolute and relative OPENCODE_DB overrides before every other source", () => {

@@ -74,7 +74,7 @@ async function resolveFenceRoots(
     // Runtime storage is rooted at XDG_DATA_HOME. Canonicalize the configured data
     // root before checking paths, so a symlinked data directory is checked by its real path.
     const configuredDataDirectory = resolve(
-        options.dataDirectory ?? process.env.XDG_DATA_HOME ?? join(home, ".local", "share"),
+        options.dataDirectory ?? (process.env.XDG_DATA_HOME || join(home, ".local", "share")),
     );
     const dataDirectory = await canonicalPath(configuredDataDirectory, true);
 
@@ -153,7 +153,7 @@ async function canonicalPath(path: string, allowMissing: boolean): Promise<strin
 export function isFencedPath(
     canonicalPath: string,
     homeDirectory: string,
-    dataDirectory = process.env.XDG_DATA_HOME ?? join(resolve(homeDirectory), ".local", "share"),
+    dataDirectory = process.env.XDG_DATA_HOME || join(resolve(homeDirectory), ".local", "share"),
 ): boolean {
     const cortexkitRoot = join(resolve(dataDirectory), "cortexkit");
     const relativeToCortexkit = relative(cortexkitRoot, canonicalPath);
