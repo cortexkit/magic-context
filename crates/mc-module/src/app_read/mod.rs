@@ -511,19 +511,23 @@ impl BoundaryIndex {
     fn new(summaries: &[summaries::Summary]) -> Self {
         let mut entries: Vec<u32> = (0..summaries.len())
             .flat_map(|position| [position * 2, position * 2 + 1])
-            .filter(|entry| !Self::mid(summaries, *entry).is_empty())
+            .filter(|entry| Self::mid(summaries, *entry).is_some_and(|mid| !mid.is_empty()))
             .map(|entry| u32::try_from(entry).expect("summary count fits u32"))
             .collect();
         entries.sort_by(|a, b| {
             Self::mid(summaries, *a as usize)
-                .cmp(Self::mid(summaries, *b as usize))
+                .cmp(&Self::mid(summaries, *b as usize))
                 .then(a.cmp(b))
         });
         Self(entries)
     }
 
-    fn mid(summaries: &[summaries::Summary], entry: usize) -> &str {
-        summaries[entry / 2].boundaries()[entry % 2].0
+    /// The message `entry` names. `None` when `summaries` is shorter than the
+    /// list the index was made from: such an entry then matches no message,
+    /// and the thread that answers every app read goes on.
+    fn mid(summaries: &[summaries::Summary], entry: usize) -> Option<&str> {
+        let summary = summaries.get(entry / 2)?;
+        Some(summary.boundaries()[entry % 2].0)
     }
 
     /// Each summary that names `mid` as its first (0) or last (1) message,
@@ -535,11 +539,11 @@ impl BoundaryIndex {
     ) -> impl Iterator<Item = (usize, usize)> + 'a {
         let start = self
             .0
-            .partition_point(|entry| Self::mid(summaries, *entry as usize) < mid);
+            .partition_point(|entry| Self::mid(summaries, *entry as usize) < Some(mid));
         self.0[start..]
             .iter()
             .map(|entry| *entry as usize)
-            .take_while(move |entry| Self::mid(summaries, *entry) == mid)
+            .take_while(move |entry| Self::mid(summaries, *entry) == Some(mid))
             .map(|entry| (entry / 2, entry % 2))
     }
 }
@@ -1288,9 +1292,12 @@ impl Replica {
         let status_changed =
             summarizer.is_some_and(|projection| self.update_summarizer(&update.key, projection));
         if update.whole {
-            // Nothing of the saved rows is needed any more.
+            // Nothing of the saved rows is needed any more. A read may have
+            // loaded them after the worker took the request for this update,
+            // so the index made from their summaries goes with them.
             self.cache.anew.take(&update.key);
             self.snapshots.remove(&update.key);
+            self.boundaries.remove(&update.key);
             self.cache
                 .used
                 .insert(update.key.clone(), std::time::Instant::now());
@@ -1365,7 +1372,9 @@ impl Replica {
             changed |= snapshot.messages.get(&mid) != Some(&row);
             snapshot.messages.insert(mid, row);
         }
-        if update.summaries_changed {
+        // A whole update starts from an empty list of summaries, whether or
+        // not the worker saw them change.
+        if update.summaries_changed || update.whole {
             self.enrich(&mut snapshot);
             self.boundaries
                 .insert(key.clone(), boundary_index(&snapshot));

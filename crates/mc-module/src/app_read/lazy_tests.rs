@@ -551,6 +551,46 @@ fn app_read_lazy_failed_load_waits_for_the_whole_projection() {
     assert!(!lazy.cache.anew.asked(&snapshot.key));
 }
 
+/// A read can load the chat's saved rows between the worker taking the request
+/// for a whole update and the update's arrival. The update replaces what was
+/// loaded, and brings the summaries back whether or not they changed.
+#[test]
+fn app_read_lazy_a_whole_update_replaces_rows_loaded_meanwhile() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(&dir.path().join("sessions.db")).unwrap();
+    let snapshot = saved(&store, "reloaded");
+    let mut lazy = cold(&store);
+    lazy.ensure_loaded(&snapshot.key).unwrap();
+    assert!(lazy.snapshots.contains_key(&snapshot.key));
+    assert!(lazy.boundaries.contains_key(&snapshot.key));
+
+    let mut whole = delta(&snapshot);
+    whole
+        .rows
+        .insert(0, ("m1".into(), Arc::clone(&snapshot.messages["m1"])));
+    whole.reset_from = Some(snapshot.base);
+    whole.whole = true;
+    assert!(!whole.summaries_changed);
+    lazy.update(whole);
+
+    let held = &lazy.snapshots[&snapshot.key];
+    assert!(!held.messages.contains_key("m3"), "a saved row stayed");
+    assert_eq!(held.compartments.len(), 1, "the summaries were lost");
+    assert_eq!(held.compartments[0].at_ms, [Some(10); 2]);
+    let summary = json!({"session":snapshot.key,"compartment_id":"1"});
+    lazy.read("context.compartment", &summary).unwrap();
+}
+
+/// An index used with a shorter list than its own finds nothing there.
+#[test]
+fn a_boundary_index_of_another_summary_list_finds_no_message() {
+    let summaries = super::tests::fixture().compartments;
+    let index = BoundaryIndex::new(&summaries);
+    assert_eq!(index.find(&summaries, "m1").count(), 2);
+    assert_eq!(index.find(&[], "m1").count(), 0);
+    assert_eq!(index.find(&[], "").count(), 0);
+}
+
 /// The sample set `mc-app-read-waiting-v1`: a chat that was imported or moved
 /// here and has had no message since.
 #[test]
