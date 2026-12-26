@@ -1686,30 +1686,30 @@ impl<C: RunnerClient> Resolver<'_, C> {
         scores: &[Score],
     ) -> Result<(), String> {
         self.write_reply(stage, |tx, _| -> rusqlite::Result<()> {
-                if !reservations_intact(tx, stage, &row.request)? {
-                    revoke_in(tx, stage, None)?;
-                    return Ok(());
-                }
-                if !scores.is_empty() {
-                    record_scores(tx, items, scores)?;
-                }
-                if still_reserved(tx, stage)? == 0 {
-                    tx.execute(
-                        &format!(
-                            "UPDATE memory_stage_attempts SET state = 'resolved', {}
+            if !reservations_intact(tx, stage, &row.request)? {
+                revoke_in(tx, stage, None)?;
+                return Ok(());
+            }
+            if !scores.is_empty() {
+                record_scores(tx, items, scores)?;
+            }
+            if still_reserved(tx, stage)? == 0 {
+                tx.execute(
+                    &format!(
+                        "UPDATE memory_stage_attempts SET state = 'resolved', {}
                               WHERE stage_key = ?1 AND state = 'replied'",
-                            stored_text::clear_stage("1")
-                        ),
-                        params![stage],
-                    )?;
-                    // A retired session's material it held is gone: its
-                    // copies go too.
-                    crate::retire::scrub::after_close(tx, stage)?;
-                }
-                Ok(())
-            })
-            .map(|_| ())
-            .map_err(|error| error.to_string())
+                        stored_text::clear_stage("1")
+                    ),
+                    params![stage],
+                )?;
+                // A retired session's material it held is gone: its
+                // copies go too.
+                crate::retire::scrub::after_close(tx, stage)?;
+            }
+            Ok(())
+        })
+        .map(|_| ())
+        .map_err(|error| error.to_string())
     }
 
     /// Resolve one fact from its decision (`resolveFact`). `workspace` is
