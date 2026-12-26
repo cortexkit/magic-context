@@ -1565,7 +1565,7 @@ pub(super) fn use_reply(
     let anchored = job.memory_enabled;
     let (prior, options) = validation_inputs(job, chunk);
     let hashes = super::hashes::by_ordinal(entries);
-    let mut validated = turn_one::parse_reply(reply)
+    let mut validated = turn_one::parse_reply_for_model(reply, Some(&asked.model.model))
         .ok_or_else(|| "the reply is not a turn-one JSON envelope".to_owned())
         .and_then(|xml| {
             validate_historian_output_for_run(

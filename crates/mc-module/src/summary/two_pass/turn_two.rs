@@ -1700,10 +1700,11 @@ impl<C: RunnerClient> Resolver<'_, C> {
         let facts = self.read(|conn| reserved_facts_in(conn, stage))?;
         let held: Vec<i64> = facts.iter().map(|fact| fact.id).collect();
         self.note_work(stage, Some(&held))?;
-        let parsed = envelope::parse(
+        let parsed = envelope::parse_for_model(
             reply["text"].as_str().unwrap_or(""),
             reply["lengthCapped"].as_bool().unwrap_or(false),
             false,
+            Some(&self.carrier.model.model),
         );
         let envelope = match parsed {
             Ok(envelope) => envelope,
@@ -3827,7 +3828,12 @@ pub(in crate::summary) fn lab_verdict<C: RunnerClient>(
     prepared: &Reserved,
     reply: &run::Reply,
 ) -> Result<Value, String> {
-    let envelope = match envelope::parse(&reply.text, reply.length_capped, false) {
+    let envelope = match envelope::parse_for_model(
+        &reply.text,
+        reply.length_capped,
+        false,
+        Some(&job.continuation.model.model),
+    ) {
         Ok(envelope) => envelope,
         Err(reason) => return Ok(json!({"outcome":"invalid","reason":reason.as_str()})),
     };

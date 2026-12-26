@@ -479,7 +479,9 @@ impl<C: RunnerClient> Bench<'_, C> {
                 json!({"outcome":"invalid","reason":"the turn-one reply hit its output limit"}),
             );
         }
-        let Some(xml) = turn_one::parse_reply(&reply.text) else {
+        let Some(xml) =
+            turn_one::parse_reply_for_model(&reply.text, Some(&self.call.target.model.model))
+        else {
             return self.status(
                 "turn-one",
                 json!({"outcome":"invalid","reason":"the reply is not a turn-one JSON envelope"}),

@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 
 use super::stored_text::clear_stage;
 use crate::summary::chunk::PrintedBlock;
+use crate::summary::reply_object;
 use crate::summary::validate::{resolve_fact_anchor, FactCandidate};
 
 /// Appended to the first turn's prompt; the second turn sees it in the
@@ -19,11 +20,23 @@ pub const FORMAT_INSTRUCTION: &str = r#"Reply with exactly one JSON object with 
 /// has `step: "turn_one"` and a string `xml`. Unknown fields are ignored;
 /// anything else is no reply (`parseEnabledTurnOne`).
 pub fn parse_reply(text: &str) -> Option<String> {
-    let value: Value = serde_json::from_str(text).ok()?;
-    let result = value.get("result")?;
-    (result.get("step")?.as_str()? == "turn_one")
-        .then(|| result.get("xml")?.as_str().map(str::to_owned))
-        .flatten()
+    parse_reply_for_model(text, None)
+}
+
+pub(in crate::summary) fn parse_reply_for_model(text: &str, model: Option<&str>) -> Option<String> {
+    let reply = reply_object::read(text).ok()?;
+    let result = reply.fields.get("result")?;
+    if result.get("step")?.as_str()? != "turn_one" {
+        return None;
+    }
+    let xml = result.get("xml")?.as_str()?;
+    // When the JSON was cut short, require the XML's own end marker before
+    // handing it to the ordinary XML validator.
+    if reply.missing_braces && !xml.trim_end().ends_with("</output>") {
+        return None;
+    }
+    reply.log_recovery(model);
+    Some(xml.to_owned())
 }
 
 /// The lane a send record names in its `request_json`. The plugin's
@@ -880,6 +893,23 @@ pub(crate) fn withdraw(
 mod tests {
     use super::*;
     use crate::summary::validate::FactSourceRange;
+
+    #[test]
+    fn only_a_brace_repair_requires_the_xml_end_marker() {
+        let incomplete_xml = json!({"result":{"step":"turn_one","xml":"<output/>"}}).to_string();
+        assert_eq!(parse_reply(&incomplete_xml).as_deref(), Some("<output/>"));
+        assert!(parse_reply(incomplete_xml.strip_suffix('}').unwrap()).is_none());
+
+        let complete_xml = "<output></output> \n";
+        let text = json!({"result":{"step":"turn_one","xml": complete_xml}}).to_string();
+        assert_eq!(
+            parse_reply(text.strip_suffix("}}").unwrap()).as_deref(),
+            Some(complete_xml)
+        );
+        assert!(parse_reply(&format!("{{}}{text}")).is_none());
+        let wrong_step = text.replace("turn_one", "turn_two");
+        assert!(parse_reply(wrong_step.strip_suffix('}').unwrap()).is_none());
+    }
 
     #[test]
     fn fact_links_never_borrow_a_block_from_another_publication() {

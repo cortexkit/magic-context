@@ -21,6 +21,7 @@ use serde_json::json;
 use super::*;
 use crate::child_scopes::{tests::Recorder, ChildScopes};
 use crate::routing::RouteError;
+use crate::summary::reply_object::tests::Shape as ReplyShape;
 use crate::summary::run::account_wait_send_tests;
 use crate::transport::SubcRunnerClient;
 
@@ -189,6 +190,7 @@ type ReportKey = (String, String);
 
 struct Runner {
     entries: Mutex<Vec<Entry>>,
+    reply_shapes: [Option<ReplyShape>; 2],
     /// Result reads answered `active` before the run ends; `None` holds it
     /// active for good.
     active_reads: Mutex<Option<usize>>,
@@ -254,6 +256,7 @@ impl Runner {
     fn new(end: End) -> Self {
         Self {
             entries: Mutex::new(entries("about the build")),
+            reply_shapes: [None; 2],
             active_reads: Mutex::new(Some(0)),
             end: Mutex::new(end),
             status_refusal: Mutex::new(None),
@@ -540,27 +543,32 @@ impl RunnerClient for Runner {
                     result.finish = Some(cortexkit_role_llm_runner::finish::Finish::Length);
                 }
                 let summary = mc_mock_runner::child::summarize(&prompt);
-                result.final_message = Some(FinalMessage {
-                    ordinal: 1,
-                    mid: "answer".into(),
-                    text: if end == End::Invalid {
-                        "not a summary".into()
-                    } else if !facts.is_empty() {
-                        // The second turn: no memory matches any fact.
-                        let decisions: Vec<String> = facts
+                let text = if end == End::Invalid {
+                    "not a summary".into()
+                } else if !facts.is_empty() {
+                    // The second turn: no memory matches any fact.
+                    let decisions: Vec<String> = facts
                             .iter()
                             .map(|(id, _)| {
                                 format!(r#"{{"fact_id":{id},"action":"abstain","check":"no memory matches"}}"#)
                             })
                             .collect();
-                        mc_mock_runner::child::turn_two_reply(&decisions)
-                    } else if end == End::WithFact {
-                        mc_mock_runner::child::turn_one_reply(&summary.replace(
+                    mc_mock_runner::child::turn_two_reply(&decisions)
+                } else if end == End::WithFact {
+                    mc_mock_runner::child::turn_one_reply(&summary.replace(
                             "</output>",
                             "<facts><PROJECT_RULES>\n* [at_compartment=1 messages=2-2] Check the parser.\n</PROJECT_RULES></facts></output>",
                         ))
-                    } else {
-                        mc_mock_runner::child::turn_one_reply(&summary)
+                } else {
+                    mc_mock_runner::child::turn_one_reply(&summary)
+                };
+                let shape = self.reply_shapes[usize::from(!facts.is_empty())];
+                result.final_message = Some(FinalMessage {
+                    ordinal: 1,
+                    mid: "answer".into(),
+                    text: match shape {
+                        Some(shape) => shape.apply(&text),
+                        None => text,
                     },
                 });
                 result
@@ -744,6 +752,33 @@ fn publish(db: &ContextDb, job: &Request, summarized: &Summarized) {
         10,
     )
     .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn turn_one_publishes_with_recoverable_reply_framing() {
+    for shape in ReplyShape::ALL {
+        for follow_after_restart in [false, true] {
+            let (_dir, db) = store();
+            let mut runner = Runner::new(End::Completed);
+            runner.reply_shapes[0] = Some(shape);
+            let job = job();
+            let request = if follow_after_restart {
+                send_and_stop(&runner, &db, &job).await;
+                following(&db, &job).unwrap()
+            } else {
+                job.clone()
+            };
+            let summarized = run::run(&runner, Some(&db), &request)
+                .await
+                .unwrap()
+                .unwrap_or_else(|| {
+                    panic!("{shape:?}, followed={follow_after_restart}: no summary")
+                });
+            publish(&db, &job, &summarized);
+            assert_eq!(states_of(&db), ["published"], "{shape:?}");
+            assert_eq!(runner.sends(), 1, "{shape:?} needs no repeat send");
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]

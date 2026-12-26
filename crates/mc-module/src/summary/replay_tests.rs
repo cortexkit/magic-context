@@ -813,7 +813,8 @@ async fn second_turn(
             "the turn-one reply hit its output limit, which fails the module's run",
         );
     }
-    let Some(xml) = turn_one::parse_reply(text) else {
+    let model = reply["body"]["model"].as_str().unwrap_or("unknown");
+    let Some(xml) = turn_one::parse_reply_for_model(text, Some(model)) else {
         return SecondTurn::not_sent("the reply is not a turn-one JSON envelope");
     };
     // A routine run: memory and promotion on, no emergency, no forced keep,
@@ -1007,6 +1008,7 @@ async fn turn_two_requests() {
 
 mod harness_checks {
     use super::*;
+    use crate::summary::reply_object::tests::Shape as ReplyShape;
 
     const SEEDS: &str = "<compartment_examples_from_other_projects>\n<compartment start=\"1\" end=\"2\" title=\"Seed\">\nA seed.\n</compartment>\n</compartment_examples_from_other_projects>";
     const REFERENCES: &str = "<session_references>\n<compartment start=\"3\" end=\"9\" title=\"Earlier\">\nEarlier work.\n</compartment>\n</session_references>";
@@ -1063,6 +1065,68 @@ mod harness_checks {
             role: role.into(),
             printed: printed.into(),
             messages: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn replay_publishes_a_turn_one_reply_with_recoverable_framing() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("chunk.json");
+        write_file(
+            &source,
+            &pretty(
+                &json!({"case":"checks", "session":"test-session", "sourceBlocks":[
+                    {"startOrdinal":1,"endOrdinal":1,"role":"U","printedText":"[1] U: Run parser checks.\n"},
+                    {"startOrdinal":2,"endOrdinal":2,"role":"A","printedText":"[2] A: The checks passed.\n\n"}
+                ]}),
+            ),
+        );
+        let case = synthetic_case(&source);
+        let arm = ARMS[0];
+        let prompts = arm_prompts(arm);
+        let system = two_pass_system(&prompts.system, None, &prompts.categories);
+        let prompt = turn_one_prompt(&case, &prompts, &system);
+        write_request(
+            &dir.path().join("turn-one.request.json"),
+            &request(
+                &case.name,
+                arm,
+                "turn-one",
+                json!([
+                    {"role":"system","content":system}, {"role":"user","content":prompt}
+                ]),
+            ),
+        );
+        let xml = mc_mock_runner::child::summarize(&prompt).replace(
+            "</output>",
+            "<facts><PROJECT_RULES>\n* [at_compartment=1 messages=1] Run parser checks.\n</PROJECT_RULES></facts></output>",
+        );
+        let reply = mc_mock_runner::child::turn_one_reply(&xml);
+        let inputs = SecondTurnInputs {
+            store: None,
+            project: PROJECT.into(),
+            workspace: None,
+        };
+        for shape in ReplyShape::ALL {
+            let text = shape.apply(&reply);
+            write_file(
+                &dir.path().join("turn-one.reply.json"),
+                &pretty(&json!({
+                    "ok":true, "body":{"model":"test-model","choices":[{"message":{"content":text}}]}
+                })),
+            );
+            let second = second_turn(&case, arm, dir.path(), None, &inputs).await;
+            assert_eq!(
+                second.status["candidates"], 1,
+                "{shape:?}: {:?}",
+                second.status
+            );
+            assert_eq!(
+                second.status["factsInPrompt"], 1,
+                "{shape:?}: {:?}",
+                second.status
+            );
+            assert_eq!(second.request.unwrap()["messages"][2]["content"], text);
         }
     }
 

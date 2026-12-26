@@ -23,6 +23,7 @@ pub mod prompts;
 pub mod render;
 #[cfg(test)]
 pub(crate) mod render_before_line;
+mod reply_object;
 pub mod run;
 pub(crate) mod stretch;
 pub use stretch::lab as history_lab;

@@ -5,6 +5,7 @@
 
 use super::tests::store_with_candidates;
 use super::*;
+use crate::summary::reply_object::tests::Shape as ReplyShape;
 use crate::summary::run::never_ran_tests::{active, completed, Client};
 
 /// Both candidate facts become new memories.
@@ -71,13 +72,17 @@ fn from_earlier_process(db: &ContextDb, stage: &str) {
 }
 
 fn journal_reply(db: &ContextDb, job: &Job, stage: &str) {
+    journal_text(db, job, stage, reply_text());
+}
+
+fn journal_text(db: &ContextDb, job: &Job, stage: &str, text: String) {
     db.with_connection(|conn| {
         record_reply(
             conn,
             stage,
             &Carrier::of(job),
             &run::Reply {
-                text: reply_text(),
+                text,
                 length_capped: false,
                 steps: None,
             },
@@ -117,6 +122,45 @@ fn fact_states(db: &ContextDb) -> Vec<(String, i64)> {
 fn memories(db: &ContextDb) -> i64 {
     db.with_connection(|conn| conn.query_row("SELECT count(*) FROM memories", [], |row| row.get(0)))
         .unwrap()
+}
+
+#[tokio::test]
+async fn turn_two_applies_live_and_saved_replies_with_recoverable_framing() {
+    for shape in ReplyShape::ALL {
+        let text = shape.apply(&reply_text());
+        let (_dir, db, job) = store_with_candidates();
+        let client = Client::new(vec![active()], vec![completed(text.clone())]);
+        assert_eq!(
+            run(&client, &db, &job).await,
+            Outcome::Resolved,
+            "{shape:?}"
+        );
+        assert_eq!(client.sends.lock().unwrap().len(), 1, "{shape:?}");
+        assert_eq!(
+            fact_states(&db),
+            [("applied".into(), 0), ("applied".into(), 0)],
+            "{shape:?}"
+        );
+
+        let (_dir, db, job) = store_with_candidates();
+        let saved = reserved(&db, &job).await;
+        set_state(&db, &saved.stage, "sending");
+        journal_text(&db, &job, &saved.stage, text.clone());
+        assert_eq!(row(&db, &saved.stage).reply.unwrap()["text"], text);
+        from_earlier_process(&db, &saved.stage);
+        restart(&db);
+        assert_eq!(
+            live_again(&db, &job).await,
+            0,
+            "{shape:?} needs no repeat send"
+        );
+        assert_eq!(row(&db, &saved.stage).state, "resolved", "{shape:?}");
+        assert_eq!(
+            fact_states(&db),
+            [("applied".into(), 0), ("applied".into(), 0)],
+            "{shape:?}"
+        );
+    }
 }
 
 /// Everything a restart could change: the stages (key, state, reply), the

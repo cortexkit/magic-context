@@ -1,12 +1,12 @@
 //! Turn two's prompt and the strict parser for its reply, as the plugin's
 //! `memory/turn-two-envelope.ts`.
 //!
-//! The reply schema is a prompt contract, not provider enforcement. The parser
-//! never repairs JSON or extracts it from prose: anything that is not exactly
-//! one JSON object of the expected shape is an envelope failure, and every
-//! fact of that send is retried.
+//! The reply schema is a prompt contract, not provider enforcement. Once the
+//! outer object is read, the schema still decides whether the whole envelope
+//! failed and every fact of that send must be retried.
 
 use crate::summary::prompts::{SummaryPrompts, WorkspaceRule};
+use crate::summary::reply_object;
 use std::collections::BTreeMap;
 
 use serde_json::{Map, Value};
@@ -362,21 +362,34 @@ fn parse_decision(raw: &Map<String, Value>, fact_id: i64, ordinal: usize) -> Opt
     }
 }
 
-/// Parse a turn-two reply. Tool activity, a length cap, text that is not one
-/// JSON object, or an object without a `turn_two` result and a `decisions`
+/// Parse a turn-two reply. Tool activity, a length cap, no readable outer
+/// object, or an object without a `turn_two` result and a `decisions`
 /// array refuse the whole reply. A decision that fails its own schema, or a
 /// fact named twice, marks only that fact malformed.
 pub fn parse(text: &str, length_capped: bool, tool_activity: bool) -> Result<Envelope, Refusal> {
+    parse_for_model(text, length_capped, tool_activity, None)
+}
+
+pub(super) fn parse_for_model(
+    text: &str,
+    length_capped: bool,
+    tool_activity: bool,
+    model: Option<&str>,
+) -> Result<Envelope, Refusal> {
     if tool_activity {
         return Err(Refusal::ToolActivity);
     }
     if length_capped {
         return Err(Refusal::LengthCapped);
     }
-    let raw: Value = serde_json::from_str(text).map_err(|_| Refusal::Unparseable)?;
-    let result = raw
-        .as_object()
-        .and_then(|raw| raw.get("result"))
+    let reply = reply_object::read(text).map_err(|error| match error {
+        reply_object::Error::Unparseable => Refusal::Unparseable,
+        reply_object::Error::NotObject => Refusal::SchemaInvalid,
+    })?;
+    reply.log_recovery(model);
+    let result = reply
+        .fields
+        .get("result")
         .and_then(Value::as_object)
         .filter(|result| result.get("step").and_then(Value::as_str) == Some("turn_two"))
         .ok_or(Refusal::SchemaInvalid)?;

@@ -1,5 +1,6 @@
 use super::*;
 use crate::client::ClientError;
+use crate::summary::reply_object::tests::Shape as ReplyShape;
 use cortexkit_role_compaction::part::{Part, PartBody};
 use cortexkit_role_compaction::read::{Entry, ReadPage, ReadRequest, Role};
 use cortexkit_role_compaction::view::{AppliedViewAnswer, ApplyViewAnswer, ApplyViewRequest};
@@ -23,6 +24,7 @@ enum ReplyMode {
 
 struct Runner {
     mode: ReplyMode,
+    shape: Option<ReplyShape>,
     selects: Mutex<Vec<SelectRequest>>,
     sends: Mutex<Vec<(SessionRef, SendRequest)>>,
     reports: Mutex<Vec<ReportRequest>>,
@@ -33,6 +35,7 @@ impl Runner {
     fn new(mode: ReplyMode) -> Self {
         Self {
             mode,
+            shape: None,
             selects: Mutex::default(),
             sends: Mutex::default(),
             reports: Mutex::default(),
@@ -148,7 +151,10 @@ impl RunnerClient for Runner {
         answer.final_message = Some(FinalMessage {
             ordinal: 1,
             mid: "answer".into(),
-            text,
+            text: match self.shape {
+                Some(shape) => shape.apply(&text),
+                None => text,
+            },
         });
         Ok(answer)
     }
@@ -311,6 +317,28 @@ fn input() -> SessionInput {
 
 fn artifact_value(dir: &Path, file: &str) -> Value {
     serde_json::from_slice(&std::fs::read(dir.join(file)).unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn lab_reads_recoverable_reply_framing_in_both_turns() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    for (index, shape) in ReplyShape::ALL.into_iter().enumerate() {
+        let mut runner = Runner::new(ReplyMode::Valid);
+        runner.shape = Some(shape);
+        let out = dir.path().join(format!("case-{index}"));
+        make_dir(&out).unwrap();
+        let status = run_case(&runner, &db.path, &out, "fixture/model", &case(), input())
+            .await
+            .unwrap();
+        assert_eq!(
+            artifact_value(&out, "turn-one.status.json")["candidates"],
+            1,
+            "{shape:?}"
+        );
+        assert_eq!(status["decisionsApplied"], 0, "{shape:?}: {status}");
+        assert_eq!(runner.sends.lock().unwrap().len(), 2, "{shape:?}");
+    }
 }
 
 fn digest(path: &Path) -> Vec<[u8; 32]> {
