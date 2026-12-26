@@ -512,6 +512,27 @@ async fn a_held_summary_that_was_stored_after_all_blocks_no_later_one() {
     assert_eq!(chat.rows().len(), 5);
 }
 
+/// A store that is full or busy for a moment costs no summary and no second
+/// job: the same job tries again.
+#[tokio::test(start_paused = true)]
+async fn a_summary_the_store_refused_for_a_moment_is_stored_by_the_same_job() {
+    let mut chat = Chat::new();
+    chat.sql(
+        "CREATE TRIGGER full BEFORE INSERT ON compartments
+             BEGIN SELECT RAISE(ABORT, 'the disk is full'); END;",
+    );
+    let db = Arc::clone(&chat.db);
+    let room = async {
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        db.with_connection(|conn| conn.execute_batch("DROP TRIGGER full;"))
+            .unwrap();
+    };
+    tokio::join!(chat.summarize(7, 8, 100), room);
+    assert!(!chat.session.has_pending_publication());
+    assert_eq!(chat.held(), [0, 1, 2, 3]);
+    assert_eq!(chat.session.app.failures, 0);
+}
+
 /// The numbers are unique for a chat id across harnesses, and this chat reads
 /// only its own harness's rows. A summary whose number another harness holds
 /// stays held: every further run would be paid for and fail as this one did.

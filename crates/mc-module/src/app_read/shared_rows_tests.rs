@@ -187,6 +187,27 @@ fn summaries_context_db_refused_are_read_again_on_the_next_read() {
     assert!(!replica.summaries_unread.borrow().contains(&key()));
 }
 
+/// A summary written anew after a revert has the number of the one it
+/// replaced, but not its messages.
+#[test]
+fn a_summary_keeps_no_times_of_another_with_its_number() {
+    let summary = |last: &str, ordinal, at_ms| summaries::Summary {
+        sequence: 1,
+        first_message_id: "m1".into(),
+        last_message_id: last.into(),
+        first_message_ordinal: 1,
+        last_message_ordinal: ordinal,
+        at_ms,
+    };
+    let held = [summary("m2", 2, [Some(10), Some(20)])];
+    let mut read = [summary("m2", 2, [None; 2])];
+    summaries::keep_times(&held, &mut read);
+    assert_eq!(read[0].at_ms, [Some(10), Some(20)]);
+    let mut read = [summary("m3", 3, [None; 2])];
+    summaries::keep_times(&held, &mut read);
+    assert_eq!(read[0].at_ms, [None; 2]);
+}
+
 #[test]
 fn a_message_that_ends_one_summary_and_starts_the_next_times_both() {
     let mut replica = replica(None);

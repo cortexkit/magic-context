@@ -93,15 +93,14 @@ impl Session {
             && self.has_head_to_show(settings)
     }
 
-    /// Whether the chat neither holds nor awaits a view. The number of the
-    /// newest view doesn't say so: a view that never arrived keeps its
-    /// number, because no number may be used twice. A chat whose runner lost
-    /// an applied view is left out, since `lost_view_due` has its own rule
-    /// and bound.
+    /// Whether the chat neither holds nor awaits a view. One it offered is its
+    /// latest until the runner refuses it. The number of the newest view
+    /// doesn't say so: a view that never arrived keeps its number, because no
+    /// number may be used twice. A chat whose runner lost an applied view is
+    /// left out, since `lost_view_due` has its own rule and bound.
     fn awaits_first_view(&self) -> bool {
         self.latest.is_none()
             && !self.latest_unknown
-            && self.unconfirmed.is_empty()
             && self.newest_applied == 0
             && !self.lost_view_due
     }

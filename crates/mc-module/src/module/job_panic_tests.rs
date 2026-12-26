@@ -84,6 +84,20 @@ async fn a_slot_whose_worker_is_gone_is_made_anew() {
     f.module.idle_foreground(f.key()).await.unwrap();
 }
 
+/// A job can start a new worker before the panic that ended the last one is
+/// noticed. That worker never read the chat, so its notices wait for a Setup.
+#[tokio::test(start_paused = true)]
+async fn a_worker_started_before_the_panic_was_noticed_waits_for_a_setup() {
+    let f = Fixture::new("worker", true).await;
+    let (ended, _) = mpsc::unbounded_channel();
+    let ended = ended.downgrade();
+    Module::worker_panicked(&f.module.inner, f.key(), &ended, "notice");
+    assert_eq!(
+        f.module.notice(f.key(), unread_notice(&f, 1)),
+        Ok(NoticeAnswer::SetupRequired)
+    );
+}
+
 /// A chat with enough unsummarized messages that a notice near the threshold
 /// starts a summary run, which ends at its first question to routing.
 async fn chat_due_a_summary() -> Fixture {

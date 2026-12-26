@@ -1172,13 +1172,6 @@ impl Session {
             error: String::new(),
             previous_through: through,
         };
-        // Summaries dropped while the run read leave a gap before its own,
-        // and a cut at its end would hide the messages in that gap.
-        if self.summarized_through() != through {
-            publication.error = "the summaries before it changed while it ran".into();
-            self.give_up_publication(publication, now_ms);
-            return None;
-        }
         // An edit can arrive while the historian is answering, before this
         // worker gets its notice. Prove the covered words before any write.
         match self.publication_is_current(client, &publication).await {
@@ -1194,7 +1187,9 @@ impl Session {
                 return None;
             }
         }
-        if let Err(failed) = self.store_publication(&publication, now_ms) {
+        let mut delays = PUBLICATION_BACKOFF_MS.into_iter();
+        let mut retried = false;
+        while let Err(failed) = self.store_publication(&publication, now_ms) {
             publication.error = failed.error;
             if failed.fault != PublishFault::Passing {
                 if let Some(held) = self.give_up_unstorable(publication, failed.fault, now_ms) {
@@ -1202,46 +1197,36 @@ impl Session {
                 }
                 return None;
             }
-            tracing::warn!(
-                session = %self.key.session,
-                error = %publication.error,
-                "ck-mc: session: storing summaries failed, retrying"
-            );
-            for delay in PUBLICATION_BACKOFF_MS {
-                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
-                match self.publication_is_current(client, &publication).await {
-                    Some(false) => {
-                        self.give_up_publication(publication, now_ms);
-                        return None;
-                    }
-                    None => break,
-                    Some(true) => {}
+            let Some(delay) = delays.next() else {
+                self.hold_publication(publication);
+                return None;
+            };
+            if !retried {
+                tracing::warn!(
+                    session = %self.key.session,
+                    error = %publication.error,
+                    "ck-mc: session: storing summaries failed, retrying"
+                );
+            }
+            retried = true;
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            match self.publication_is_current(client, &publication).await {
+                Some(true) => {}
+                Some(false) => {
+                    self.give_up_publication(publication, now_ms);
+                    return None;
                 }
-                match self.store_publication(&publication, now_ms) {
-                    Ok(()) => {
-                        tracing::info!(
-                            session = %self.key.session,
-                            "ck-mc: session: summary publication recovered"
-                        );
-                        return self
-                            .show_publication(client, settings, publication.result, now_ms)
-                            .await;
-                    }
-                    Err(failed) => {
-                        publication.error = failed.error;
-                        if failed.fault != PublishFault::Passing {
-                            if let Some(held) =
-                                self.give_up_unstorable(publication, failed.fault, now_ms)
-                            {
-                                self.hold_publication(held);
-                            }
-                            return None;
-                        }
-                    }
+                None => {
+                    self.hold_publication(publication);
+                    return None;
                 }
             }
-            self.hold_publication(publication);
-            return None;
+        }
+        if retried {
+            tracing::info!(
+                session = %self.key.session,
+                "ck-mc: session: summary publication recovered"
+            );
         }
         self.show_publication(client, settings, publication.result, now_ms)
             .await
@@ -1306,6 +1291,8 @@ impl Session {
         publication: &PendingPublication,
     ) -> Option<bool> {
         let source = &publication.result.source;
+        // Summaries dropped since the run started leave a gap before its own,
+        // and a cut at its end would hide the messages in that gap.
         if self.cut_ordinal().is_some_and(|cut| cut >= source.from)
             || self.summarized_through() != publication.previous_through
         {

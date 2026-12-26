@@ -142,6 +142,24 @@ async fn a_chat_with_nothing_to_show_gets_its_head_with_the_first_thing_to_show(
     }
 }
 
+/// A failed read of the memories doesn't say that there are none: the next
+/// notice asks again, although nothing changed in between.
+#[tokio::test]
+async fn memories_that_could_not_be_read_are_asked_for_again() {
+    let dir = scratch_dir("first-head-unread");
+    let (mut session, client, settings) = replied(dir.path());
+    save_memory(&session, "project");
+    let rename = |session: &Session, from: &str, to: &str| {
+        let sql = format!("ALTER TABLE memories RENAME COLUMN {from} TO {to};");
+        let db = session.db.as_ref().unwrap();
+        db.with_connection(|conn| conn.execute_batch(&sql)).unwrap();
+    };
+    rename(&session, "status", "status_away");
+    assert_eq!(next(&mut session, &client, &settings, 1).await, 0);
+    rename(&session, "status_away", "status");
+    assert_eq!(next(&mut session, &client, &settings, 2).await, 1);
+}
+
 /// A runner sets a chat up with its first message in the transcript already.
 /// With nothing to show, neither that Setup nor the first reply sends a view.
 #[tokio::test]
