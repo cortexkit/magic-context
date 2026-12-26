@@ -541,14 +541,19 @@ describe("Synapse next-engine embed.batch and embed.result wire protocol", () =>
     });
 
     it("does not treat an inconsistent done status as the page after the last", async () => {
-        const premature = {
-            result: { ...result("page-after-last", nextFixtureDir), pages_available: 1 },
-        };
-        const wire = setup(["batch-job"], ["running-page-0", premature], options);
-        await expect(wire.provider.embedItems(items)).rejects.toMatchObject({
-            code: "schema_violation",
+        const status = (counts: { page_count?: number; pages_available: number }) => ({
+            result: { ...result("page-after-last", nextFixtureDir), ...counts },
         });
-        expect(wire.resultParams()).toEqual(params(pagedJob, 0, 1));
+        for (const poll of [
+            ["running-page-0", status({ pages_available: 1 })],
+            [status({ page_count: 0, pages_available: 0 })],
+        ]) {
+            const wire = setup(["batch-job"], poll, options);
+            await expect(wire.provider.embedItems(items)).rejects.toMatchObject({
+                code: "schema_violation",
+            });
+            expect(wire.resultParams()).toEqual(params(pagedJob, ...poll.keys()));
+        }
     });
 
     it("throws the next-engine inline idempotency conflict without polling or resubmitting", async () => {

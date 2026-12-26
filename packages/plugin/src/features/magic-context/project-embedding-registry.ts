@@ -1034,19 +1034,16 @@ function refreshActiveEmbeddingIdentities(
 ): boolean {
     if (due.length === 0) return false;
     try {
-        // Check the cutoff again under the write lock: another host may have refreshed it.
         return withSqliteBackgroundWriter(
             () =>
                 db
                     .prepare(
                         `UPDATE embedding_identity_active SET last_active_at = ?
-                         WHERE project_path = ? AND last_active_at <= ?
-                           AND (scope, model_id) IN (VALUES ${due.map(() => "(?, ?)").join(", ")})`,
+                         WHERE project_path = ? AND (scope, model_id) IN (VALUES ${due.map(() => "(?, ?)").join(", ")})`,
                     )
                     .run(
                         now,
                         projectIdentity,
-                        now - EMBEDDING_IDENTITY_REFRESH_MS,
                         ...due.flatMap(({ scope, model }) => [scope, model]),
                     ).changes > 0,
         );

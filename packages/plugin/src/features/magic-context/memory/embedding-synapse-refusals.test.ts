@@ -87,7 +87,13 @@ test("a retry hint beyond the query budget does not delay a later query or disab
     const { provider, calls } = fixture(([item]) =>
         item.text === "first" ? refusal("lane_paused", "transient", 20_000) : undefined,
     );
-    expect(await provider.embed("first")).toBeNull();
+    const timer = spyOn(globalThis, "setTimeout");
+    try {
+        expect(await provider.embed("first")).toBeNull();
+        expect(timer).not.toHaveBeenCalledWith(expect.any(Function), 20_000);
+    } finally {
+        timer.mockRestore();
+    }
     expect(provider.getLastFailureReason()).toMatchObject({ retryable: true });
     expect(await provider.embed("second")).toEqual(Float32Array.of(1, 2));
     expect(calls).toHaveLength(2);
@@ -146,11 +152,12 @@ test("separates an over-limit text from a refused batch and embeds its neighbors
             ? refusal("sequence_too_long", "permanent")
             : undefined,
     );
-    expect(await provider.embedBatch(["a", "bad", "b"])).toEqual([
-        Float32Array.of(1, 2),
-        null,
-        Float32Array.of(1, 2),
-    ]);
-    expect(calls.at(-1)?.map((item) => item.text)).toEqual(["b"]);
+    // One text more than the model takes in a request, so that a page follows the split one.
+    const texts = ["a", "bad", "b", "c", "d", "e", "f", "g", "h"];
+    expect(await provider.embedBatch(texts)).toEqual(
+        texts.map((text) => (text === "bad" ? null : Float32Array.of(1, 2))),
+    );
+    expect(calls[0]).toHaveLength(8);
+    expect(calls.at(-1)?.map((item) => item.text)).toEqual(["h"]);
     expect(await provider.embed("next query")).toEqual(Float32Array.of(1, 2));
 });

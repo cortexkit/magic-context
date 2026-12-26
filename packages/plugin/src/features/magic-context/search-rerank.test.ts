@@ -242,7 +242,11 @@ test("rejects two marks even when only one marked lane is enabled", () => {
     const models = result.models.map((row, i) =>
         i === 0 ? { ...row, default_for_task: "rerank", serving_admission: "disabled" } : row,
     );
-    expect(() => pinReranker({ result: { ...result, models } })).toThrow("no_serving_model");
+    for (const order of [models, [...models].reverse()]) {
+        expect(() => pinReranker({ result: { ...result, models: order } })).toThrow(
+            "no_serving_model",
+        );
+    }
 });
 
 test("an embed mark without a rerank mark does not allow fighting the catalog with the old id", () => {
