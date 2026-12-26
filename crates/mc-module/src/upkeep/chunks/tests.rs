@@ -34,6 +34,8 @@ enum Reply {
     Complete,
     Empty,
     RateLimited,
+    /// As an endpoint answers a text over its input limit.
+    TooLong,
 }
 
 async fn endpoint_replies(
@@ -84,6 +86,7 @@ async fn endpoint_replies(
                 ),
                 Reply::Empty => ("200 OK", Vec::new()),
                 Reply::RateLimited => ("429 Too Many Requests", Vec::new()),
+                Reply::TooLong => ("400 Bad Request", Vec::new()),
             };
             let body = serde_json::json!({"model": "mock-embed", "data": data}).to_string();
             let response = format!(
@@ -251,6 +254,58 @@ async fn chunk_drain_deadline_stops_before_next_summary() {
     assert_eq!(row_dump(&db, first).len(), 1);
     assert!(row_dump(&db, second).is_empty());
     assert_eq!(cursor(&db, "project"), Some(first));
+}
+
+/// A summary the endpoint can't take keeps only itself from getting vectors,
+/// however many there are in the history. An endpoint that takes nothing gets
+/// three requests a round.
+#[tokio::test]
+async fn a_summary_the_endpoint_refuses_does_not_end_the_round() {
+    for (refused, stop, embedded) in [
+        (vec![0, 2, 3], ChunkStop::Done, vec![1, 4]),
+        (vec![0, 1, 2], ChunkStop::Refusal, vec![]),
+    ] {
+        let (_dir, db) = database();
+        let names = ["first", "second", "third", "fourth", "fifth"];
+        let ids = names.map(|name| compartment(&db, name, &format!("The {name} summary.")));
+        let owned = || names.map(|s| ("opencode".into(), s.into())).to_vec();
+        let (asked, answers) = (Arc::new(Mutex::new(0)), refused.clone());
+        let count = asked.clone();
+        let (provider, _) = endpoint_replies(move || {
+            let mut asked = count.lock().unwrap();
+            *asked += 1;
+            if answers.contains(&(*asked - 1)) {
+                Reply::TooLong
+            } else {
+                Reply::Complete
+            }
+        })
+        .await;
+        let budget = Budget {
+            summaries: 10,
+            ..TEST_BUDGET
+        };
+        let report = drain(
+            &db,
+            "project",
+            &provider,
+            &|| 1,
+            &owned,
+            budget,
+            Instant::now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.stop, stop);
+        assert_eq!(
+            *asked.lock().unwrap(),
+            if stop == ChunkStop::Done { 5 } else { 3 }
+        );
+        let with_vectors: Vec<usize> = (0..names.len())
+            .filter(|at| !row_dump(&db, ids[*at]).is_empty())
+            .collect();
+        assert_eq!(with_vectors, embedded);
+    }
 }
 
 #[tokio::test]

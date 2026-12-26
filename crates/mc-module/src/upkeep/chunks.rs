@@ -9,6 +9,10 @@ use std::collections::BTreeSet;
 /// How many summaries a round reads before it stores its position again.
 const CURSOR_STEP: usize = 64;
 const VECTOR_BATCH: usize = 16;
+/// A round ends when the endpoint has refused this many summaries in a row.
+/// One that takes nothing at all, such as with a wrong model name, is not
+/// asked for every summary.
+const REFUSED_IN_A_ROW: usize = 3;
 // At 250 ms per request the generated backlog drained about 320 summaries in
 // 90 seconds. Bound fast providers by attempts and slow ones by elapsed time
 // so the project leaves time for the rest of the 15-minute upkeep round.
@@ -345,6 +349,7 @@ async fn drain(
     let mut allow_wrap = last_id != 0;
     let mut candidates = Vec::new().into_iter();
     let (mut attempted, mut saved, mut summaries, mut read) = (0, 0, 0, 0_usize);
+    let mut refused = 0;
     let stop = 'scan: loop {
         if attempted >= budget.summaries {
             break ChunkStop::Budget;
@@ -448,9 +453,17 @@ async fn drain(
                     continue 'scan;
                 }
                 let texts = batch.iter().map(|w| w.text.clone()).collect::<Vec<_>>();
-                let Some(answer) = provider.embed_documents(&texts).await else {
-                    break 'scan ChunkStop::Refusal;
+                let answer = match provider.try_embed_documents(&texts).await {
+                    Ok(answer) => answer,
+                    // The endpoint refuses what this summary carries, such as
+                    // a window over its input limit. Others may pass.
+                    Err(DocumentsFailure::Refused) if refused + 1 < REFUSED_IN_A_ROW => {
+                        refused += 1;
+                        continue 'scan;
+                    }
+                    Err(_) => break 'scan ChunkStop::Refusal,
                 };
+                refused = 0;
                 let Some(answer) = answer.into_iter().collect::<Option<Vec<_>>>() else {
                     // A missing window is not a refusal. Leave this summary
                     // unchanged and give later summaries a chance this round.
