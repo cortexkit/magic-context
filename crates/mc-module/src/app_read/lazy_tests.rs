@@ -59,6 +59,7 @@ fn delta(snapshot: &Snapshot) -> Update {
         summaries_changed: false,
         decisions: None,
         reverted: false,
+        whole: false,
         head: Default::default(),
     }
 }
@@ -496,8 +497,10 @@ fn app_read_lazy_active_head_keeps_view_and_as_of_identical() {
     }
 }
 
+/// A chat whose saved rows can't be read keeps none of its worker's changes:
+/// it asks the worker once for all of its rows, and is read from those.
 #[test]
-fn app_read_lazy_failed_load_retains_updates_until_checkpoint_can_be_read() {
+fn app_read_lazy_failed_load_waits_for_the_whole_projection() {
     let dir = tempfile::tempdir().unwrap();
     let store = crate::store::Store::open(&dir.path().join("sessions.db")).unwrap();
     let snapshot = saved(&store, "retry");
@@ -508,9 +511,14 @@ fn app_read_lazy_failed_load_retains_updates_until_checkpoint_can_be_read() {
     )
     .unwrap();
     let mut lazy = cold(&store);
-    lazy.update(delta(&snapshot));
+    let change = delta(&snapshot);
+    let row = Arc::clone(&change.rows[0].1);
+    lazy.update(change);
+    for _ in 0..3 {
+        lazy.update(delta(&snapshot));
+    }
     assert!(lazy.snapshots.is_empty());
-    assert_eq!(lazy.cache.pending[&snapshot.key].len(), 1);
+    assert_eq!(Arc::strong_count(&row), 1, "the change was kept");
     let p = json!({"session":snapshot.key,"message_ids":["m1","m2"]});
     assert_eq!(
         lazy.read("context.states", &p).unwrap_err().code,
@@ -525,11 +533,22 @@ fn app_read_lazy_failed_load_retains_updates_until_checkpoint_can_be_read() {
         (refusal.code.as_str(), refusal.detail),
         ("store_unavailable", None)
     );
+    // Rows that can be read again lack the changes that were let go.
     store.save_app_snapshot(&snapshot).unwrap();
+    assert!(lazy.read("context.states", &p).is_err());
+    assert!(lazy.cache.anew.asked(&snapshot.key));
+    let mut whole = delta(&snapshot);
+    whole
+        .rows
+        .insert(0, ("m1".into(), Arc::clone(&snapshot.messages["m1"])));
+    whole.reset_from = Some(snapshot.base);
+    whole.summaries_changed = true;
+    whole.whole = true;
+    lazy.update(whole);
     let result = lazy.read("context.states", &p).unwrap();
     assert_eq!(result["messages"][0]["state"], "summarized");
     assert_eq!(result["messages"][1]["state"], "dropped");
-    assert!(lazy.cache.pending.is_empty());
+    assert!(!lazy.cache.anew.asked(&snapshot.key));
 }
 
 /// The sample set `mc-app-read-waiting-v1`: a chat that was imported or moved

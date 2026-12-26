@@ -211,6 +211,8 @@ pub(crate) struct Projection {
     head_stretches_from: Option<Arc<[PrintedStretch]>>,
     base: u64,
     initialized: bool,
+    /// The next update makes every row again and holds all of them.
+    whole: bool,
     header: Option<Arc<Header>>,
     persisted: Option<(u64, String)>,
     snapshot_saved: Option<tokio::time::Instant>,
@@ -277,6 +279,7 @@ impl Default for Projection {
             head_stretches_from: None,
             base: 0,
             initialized: false,
+            whole: false,
             render_dirty: false,
             header: None,
             persisted: None,
@@ -400,9 +403,16 @@ impl Session {
             p.rebuilt_rows = 0;
             p.head_rebuilds = 0;
         }
+        let whole = std::mem::take(&mut p.whole);
         let (identity, mut changed, truncated, pruned) = self.index.app_changes();
-        if model_changed {
+        if model_changed || whole {
             changed.extend(self.index.entries().iter().map(|entry| entry.ordinal));
+        }
+        if whole {
+            p.summaries_dirty = true;
+            p.decisions_revision = u64::MAX;
+        }
+        if model_changed {
             p.head_slots.clear();
             p.replacements.clear();
         }
@@ -417,7 +427,7 @@ impl Session {
         if let Some(from) = truncated {
             p.revert(from);
         }
-        let reset = identity != p.identity;
+        let reset = whole || identity != p.identity;
         let newest = self
             .index
             .entries()
@@ -955,6 +965,7 @@ impl Session {
             summaries_changed,
             decisions,
             reverted: reverted.is_some(),
+            whole,
         };
         // Publishing consumes the projection's row dirtiness every update, but
         // checkpoints may wait a minute or fail. Retain the latest changed rows
@@ -979,6 +990,7 @@ impl Session {
         let _timing = crate::notice_cost_timing::span("app.projection");
         let old_base = self.app_projection.base;
         let initialized = self.app_projection.initialized;
+        self.app_projection.whole = app.wants_whole(&self.key);
         let update = self.app_update();
         // Checkpoint the counts at the worker's publication boundary, not
         // when merely constructing a projection from an existing view.
@@ -986,6 +998,9 @@ impl Session {
         let checkpoint = checkpoint
             || (initialized && old_base != self.index.base())
             || update.reverted
+            // Rows that can't be read stay in the store until these replace
+            // them.
+            || update.whole
             || (self.app_projection.snapshot_dirty
                 && self
                     .app_projection

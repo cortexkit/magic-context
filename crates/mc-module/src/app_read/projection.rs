@@ -1226,6 +1226,53 @@ mod tests {
         assert_eq!(reply["messages"][2]["state"], "outside");
     }
 
+    /// The worker answers a reader that could not read the chat's saved rows
+    /// with all of them, and saves them over the unreadable ones.
+    #[tokio::test]
+    async fn app_read_unreadable_rows_are_replaced_by_the_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.db");
+        let store = Arc::new(crate::store::Store::open(&path).unwrap());
+        let mut session = session();
+        session.index_ready = true;
+        session.set_store(Some(store));
+        let first = crate::app_read::AppRead::new(Some(path.clone()), None);
+        session.publish_app(&first, true);
+        let params = json!({"session":session.key,"message_ids":["m1","m200","m201"]});
+        let whole = first.read("context.states", params.clone()).await.unwrap();
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute(
+            "UPDATE app_read_messages SET row = X'01' WHERE message_id = 'm1'",
+            [],
+        )
+        .unwrap();
+
+        // A reader that holds none of the chat's rows, as after an eviction.
+        let app = crate::app_read::AppRead::new(Some(path.clone()), None);
+        let entry = |ordinal: u64| {
+            let mid = format!("m{ordinal}");
+            Entry::new(ordinal, mid, Role::Assistant, ordinal, vec![])
+        };
+        session.index.extend([entry(201)]);
+        session.publish_app(&app, false);
+        let refused = app.read("context.states", params.clone()).await;
+        assert_eq!(refused.unwrap_err().code, "store_unavailable");
+        session.index.extend([entry(202)]);
+        session.publish_app(&app, false);
+        let read = app.read("context.states", params.clone()).await.unwrap();
+        assert_eq!(read["messages"][0], whole["messages"][0]);
+        assert_eq!(read["messages"][1], whole["messages"][1]);
+        assert_eq!(read["messages"][2]["state"], "raw");
+        // Only the update that was asked for holds every row.
+        session.index.extend([entry(203)]);
+        assert!(!app.wants_whole(&session.key));
+        assert_eq!(session.app_update().rows.len(), 1);
+
+        let restarted = crate::app_read::AppRead::new(Some(path), None);
+        let saved = restarted.read("context.states", params).await.unwrap();
+        assert_eq!(saved["messages"], read["messages"]);
+    }
+
     /// Offering a view writes its one new decision row, and confirming it
     /// updates that row; neither rewrites the session's other records, and a
     /// pass with no decision change writes none. A write the store refuses

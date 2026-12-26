@@ -20,6 +20,7 @@ fn update(snapshot: &Snapshot) -> Update {
         summaries_changed: false,
         decisions: None,
         reverted: false,
+        whole: false,
         head: Default::default(),
     }
 }

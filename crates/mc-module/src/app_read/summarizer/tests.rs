@@ -69,6 +69,7 @@ fn unchanged_delta() -> Update {
         summaries_changed: false,
         decisions: None,
         reverted: false,
+        whole: false,
     }
 }
 

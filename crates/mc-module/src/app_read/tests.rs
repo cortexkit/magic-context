@@ -2073,6 +2073,7 @@ fn incremental_boundary_timestamps_fill_when_the_message_arrives_later() {
         summaries_changed: false,
         decisions: None,
         reverted: false,
+        whole: false,
     });
     let compartment = replica
         .read(

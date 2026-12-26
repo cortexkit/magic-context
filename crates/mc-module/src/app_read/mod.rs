@@ -316,6 +316,9 @@ pub(crate) struct Update {
     pub summaries_changed: bool,
     pub decisions: Option<Arc<Vec<Value>>>,
     pub reverted: bool,
+    /// The update holds the session's whole projection, not only what
+    /// changed, because the replica asked for it ([`cache::Anew`]).
+    pub whole: bool,
     pub head: head::ReadState,
 }
 
@@ -409,6 +412,7 @@ impl Snapshot {
 #[derive(Clone)]
 pub struct AppRead {
     tx: mpsc::Sender<Command>,
+    anew: cache::Anew,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -567,6 +571,8 @@ impl AppRead {
         packs: Arc<crate::memory_profile::Loader>,
     ) -> Self {
         let (tx, rx) = mpsc::channel();
+        let anew = cache::Anew::default();
+        let asked = anew.clone();
         std::thread::Builder::new()
             .name("mc-app-read".into())
             .spawn(move || {
@@ -588,7 +594,10 @@ impl AppRead {
                     let _ = conn.busy_timeout(std::time::Duration::ZERO);
                 }
                 let mut replica = Replica {
-                    cache: Default::default(),
+                    cache: cache::Cache {
+                        anew: asked,
+                        ..Default::default()
+                    },
                     snapshots: HashMap::new(),
                     boundaries: HashMap::new(),
                     summaries_unread: Default::default(),
@@ -734,12 +743,18 @@ impl AppRead {
                 }
             })
             .expect("app read replica thread");
-        Self { tx }
+        Self { tx, anew }
     }
 
     #[cfg(test)]
     pub(crate) fn publish(&self, snapshot: Snapshot) {
         let _ = self.tx.send(Command::Publish(Box::new(snapshot)));
+    }
+
+    /// Whether the session's next update has to hold its whole projection.
+    /// Asking answers for that update only.
+    pub(crate) fn wants_whole(&self, key: &SessionRef) -> bool {
+        self.anew.take(key)
     }
 
     pub(crate) fn update_with_summarizer(
@@ -1016,7 +1031,7 @@ impl Replica {
             let checkpoint = self.cache.checkpoints.remove(&session);
             self.cache.active.remove(&session);
             self.cache.used.remove(&session);
-            self.cache.pending.remove(&session);
+            self.cache.anew.take(&session);
             let had_snapshot = self.snapshots.remove(&session).is_some();
             if scope != ForgetScope::MovedAway && (had_snapshot || checkpoint) {
                 self.watches.changed(session);
@@ -1253,16 +1268,20 @@ impl Replica {
     fn update_projection(&mut self, update: Update, summarizer: Option<summarizer::Projection>) {
         let status_changed =
             summarizer.is_some_and(|projection| self.update_summarizer(&update.key, projection));
+        if update.whole {
+            // Nothing of the saved rows is needed any more.
+            self.cache.anew.take(&update.key);
+            self.snapshots.remove(&update.key);
+            self.cache
+                .used
+                .insert(update.key.clone(), std::time::Instant::now());
+        }
         self.activate(&update.key);
         if self.ensure_loaded(&update.key).is_err() {
             if status_changed {
                 self.watches.changed(update.key.clone());
             }
-            self.cache
-                .pending
-                .entry(update.key.clone())
-                .or_default()
-                .push(update);
+            self.cache.anew.ask(update.key);
             return;
         }
         self.apply_update(update, status_changed);

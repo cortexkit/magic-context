@@ -227,6 +227,7 @@ async fn idle_keep_is_lru_bounded_and_released_on_setup_and_forget() {
         summaries_changed: false,
         decisions: None,
         reverted: false,
+        whole: false,
         head: live,
     });
     assert!(!replica.idle_heads.borrow().contains_key(&fixture.key));

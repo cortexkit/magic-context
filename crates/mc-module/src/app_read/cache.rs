@@ -6,12 +6,36 @@ pub(super) const SWEEP_EVERY: Duration = Duration::from_secs(15);
 const KEEP_FOR: Duration = Duration::from_secs(60);
 const IDLE_LIMIT: usize = 8;
 
+/// Sessions whose saved rows could not be read when their worker sent a
+/// change of them. The change alone can't be shown, so the worker's next one
+/// brings every row; until then the session's reads are refused. Shared with
+/// the workers, which take a session out when they send all of it.
+#[derive(Clone, Default)]
+pub(super) struct Anew(Arc<std::sync::Mutex<HashSet<SessionRef>>>);
+
+impl Anew {
+    fn set(&self) -> std::sync::MutexGuard<'_, HashSet<SessionRef>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+    pub(super) fn ask(&self, key: SessionRef) {
+        self.set().insert(key);
+    }
+    pub(super) fn asked(&self, key: &SessionRef) -> bool {
+        self.set().contains(key)
+    }
+    pub(super) fn take(&self, key: &SessionRef) -> bool {
+        self.set().remove(key)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Cache {
     pub checkpoints: HashSet<SessionRef>,
     pub active: HashSet<SessionRef>,
     pub used: HashMap<SessionRef, Instant>,
-    pub pending: HashMap<SessionRef, Vec<Update>>,
+    pub anew: Anew,
     #[cfg(test)]
     pub loads: usize,
     #[cfg(test)]
@@ -66,6 +90,8 @@ impl Replica {
     /// activation reaches this thread after the release.
     pub(super) fn release(&mut self, key: &SessionRef) {
         self.cache.active.remove(key);
+        // No worker is left to answer: the next read tries the store.
+        self.cache.anew.take(key);
         if self.store.is_some() && self.summarizers.release(key, summarizer::status_now()) {
             self.watches.changed(key.clone());
         }
@@ -75,19 +101,23 @@ impl Replica {
     pub(super) fn ensure_loaded(&mut self, key: &SessionRef) -> Result<(), Refusal> {
         let now = Instant::now();
         if !self.cache.used.contains_key(key) && !self.snapshots.contains_key(key) {
+            let not_ready = || {
+                error(
+                    "store_unavailable",
+                    "The session read projection is not ready.",
+                )
+            };
+            if self.cache.anew.asked(key) {
+                return Err(not_ready());
+            }
             if let Some(conn) = &self.store {
                 #[cfg(test)]
                 if let Some((started, resume)) = self.cache.load_gate.take() {
                     started.send(()).unwrap();
                     resume.recv().unwrap();
                 }
-                let snapshot =
-                    persistence::load_session(conn, key, Some(&self.packs)).map_err(|_| {
-                        error(
-                            "store_unavailable",
-                            "The session read projection is not ready.",
-                        )
-                    })?;
+                let snapshot = persistence::load_session(conn, key, Some(&self.packs))
+                    .map_err(|_| not_ready())?;
                 #[cfg(test)]
                 {
                     self.cache.loads += 1;
@@ -104,11 +134,6 @@ impl Replica {
             }
         }
         self.cache.used.insert(key.clone(), now);
-        if let Some(updates) = self.cache.pending.remove(key) {
-            for update in updates {
-                self.apply_update(update, false);
-            }
-        }
         self.evict_idle(now);
         Ok(())
     }
