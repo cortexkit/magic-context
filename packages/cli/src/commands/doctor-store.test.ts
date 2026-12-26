@@ -10,7 +10,7 @@ import {
     statSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { LATEST_SUPPORTED_VERSION } from "@magic-context/core/features/magic-context/storage-db";
 import { Database } from "@magic-context/core/shared/sqlite";
 import { createTestTempDirFromPath } from "../../../plugin/src/shared/test-temp-dir";
@@ -56,6 +56,32 @@ test("store init creates the host schema and identity at the current fence", () 
     } finally {
         db.close();
     }
+});
+
+const oldStore = () => join(root, "opencode", "storage", "plugin", "magic-context", "context.db");
+
+test("store init brings the data of the old OpenCode-only store along", () => {
+    mkdirSync(dirname(oldStore()), { recursive: true });
+    const old = new Database(oldStore());
+    old.exec("CREATE TABLE marker (n INTEGER); INSERT INTO marker VALUES (7)");
+    old.close();
+    expect(runDoctorStoreInit(() => {})).toBe(0);
+    const db = new Database(join(data, "context.db"), { readonly: true });
+    try {
+        expect(db.prepare("SELECT n FROM marker").all()).toEqual([{ n: 7 }]);
+    } finally {
+        db.close();
+    }
+});
+
+test("store init creates no store when the old one can't be copied, and says why", () => {
+    // A folder in place of the file: it exists but can't be read as a store.
+    mkdirSync(oldStore(), { recursive: true });
+    const lines: string[] = [];
+    expect(runDoctorStoreInit((line) => lines.push(line))).toBe(1);
+    expect(existsSync(join(data, "context.db"))).toBe(false);
+    expect(lines.join("\n")).toContain(`${oldStore()} could not be copied`);
+    expect(lines.join("\n")).toContain("Nothing was lost");
 });
 
 test("store init honours the explicit storage directory and leaves existing stores byte-identical", () => {

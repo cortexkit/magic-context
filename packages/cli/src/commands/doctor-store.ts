@@ -1,5 +1,6 @@
 import {
     closeDatabase,
+    getMigrationOnOpenRefusal,
     getPersistedSchemaVersion,
     openDatabase,
     resolveDatabasePath,
@@ -23,10 +24,15 @@ export function runDoctorStoreInit(print: (line: string) => void = console.log):
             }
             return 0;
         }
-        const db = openDatabase(dbPath);
+        // Called without the database path on purpose. An explicit path skips the copy
+        // of the store that older OpenCode-only versions used, and the empty store
+        // created instead would hide the old data from every later start.
+        const db = openDatabase();
         if (!db)
             throw new Error(
-                `Unable to initialize ${dbPath}: the storage schema fence refused the open.`,
+                getMigrationOnOpenRefusal()
+                    ? `The store ${dbPath} needs an upgrade, but OpenCode or Pi may still be using it. Close them and run this command again.`
+                    : `Unable to initialize ${dbPath}: the storage schema fence refused the open.`,
             );
         try {
             print(`Store initialized: ${dbPath} (schema v${getPersistedSchemaVersion(db)})`);
