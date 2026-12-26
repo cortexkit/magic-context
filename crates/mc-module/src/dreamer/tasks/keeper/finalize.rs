@@ -737,6 +737,13 @@ pub(crate) fn write_change(
         .as_deref()
         .map(crate::dreamer::tasks::verify::manifest::js_trim);
     let mut old_text = source.content.clone();
+    // Each memory's revision rises before the rest of its change, so on a
+    // computer that shares memories the whole change is captured under that
+    // one new revision ([`crate::replica`]). Raised afterwards, it would be
+    // counted twice.
+    for id in &ids {
+        tx.execute("UPDATE memories SET revision=revision+1 WHERE id=?1", [id])?;
+    }
     match verdict.kind {
         Kind::Retire => archive(tx, &source, Some(&verdict.note))?,
         Kind::Merge => {
@@ -762,7 +769,7 @@ pub(crate) fn write_change(
     }
     for id in &ids {
         tx.execute(
-            "UPDATE memories SET revision=revision+1,updated_at=?2 WHERE id=?1",
+            "UPDATE memories SET updated_at=?2 WHERE id=?1",
             params![id, change.now],
         )?;
         tx.execute("UPDATE keeper_proposals SET status='superseded' WHERE status='open' AND (memory_id=?1 OR survivor_id=?1)", [id])?;
@@ -811,7 +818,10 @@ pub(crate) fn write_change(
     record["evidence"] = change.evidence;
     record["decision_key"] = json!(change.key);
     if matches!(verdict.kind, Kind::Retire | Kind::Merge) {
-        record["archived_revision"] = json!(source.revision + 1);
+        // The restore call the daily list offers names this revision, and is
+        // refused when the stored one differs.
+        let archived = get_memory(tx, source.id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        record["archived_revision"] = json!(archived.revision);
     }
     Ok(Some(record))
 }

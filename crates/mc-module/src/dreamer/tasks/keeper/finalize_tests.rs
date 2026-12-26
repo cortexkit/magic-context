@@ -460,6 +460,50 @@ fn keeper_merge_preserves_survivor_and_the_source_can_be_restored() {
     assert_eq!(f.row(2).merged_from.as_deref(), Some("[1]"));
 }
 
+/// On a computer that shares memories, the store raises the revision of a
+/// memory that was already sent when it changes. The restore the daily list
+/// offers must name the revision the archive really left, for a retired and
+/// for a merged memory.
+#[test]
+fn the_offered_restore_of_a_shared_memory_works_until_it_changes() {
+    for (run, merges) in [(81, false), (82, true)] {
+        for changed in [false, true] {
+            let f = Fixture::new();
+            f.memory(1, "swe:architecture", "Source text");
+            f.memory(2, "swe:constraints", "Survivor text");
+            f.db.with_connection(|conn| crate::replica::test_support::mark_sent(conn));
+            let vote = if merges {
+                into(1, 2, 95)
+            } else {
+                verdict(1, "retire", 95)
+            };
+            let key = f.start(run, &[vote]);
+            f.finish(&key);
+            assert_eq!(f.receipt(&key, 1), "applied");
+            assert_eq!(f.row(1).status, "archived");
+            assert_eq!(f.row(1).revision, 2, "one change, one new revision");
+            assert_eq!(f.row(2).revision, if merges { 2 } else { 1 });
+            let revision = f.list()[0].1["archived_revision"].as_i64().unwrap();
+            let call = super::super::proposals::restore_call(1, revision);
+            if changed {
+                f.execute("UPDATE memories SET importance=10 WHERE id=1", []);
+                f.execute("UPDATE memories SET revision=revision+1 WHERE id=1", []);
+            }
+            let answer =
+                f.db.with_connection(|conn| crate::memory_tool::run(conn, &agent(), &call));
+            if changed {
+                assert!(answer
+                    .unwrap_err()
+                    .contains("the archived revision differs"));
+                assert_eq!(f.row(1).status, "archived");
+            } else {
+                answer.unwrap();
+                assert_eq!(f.row(1).status, "active");
+            }
+        }
+    }
+}
+
 #[test]
 fn same_day_survivor_and_already_retired_survivor_in_both_id_orders() {
     for (a, b) in [(1, 2), (2, 1)] {
