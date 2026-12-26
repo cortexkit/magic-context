@@ -142,7 +142,9 @@ impl Engine {
     /// the verdicts they saved. One whose project hasn't been seen in this
     /// process stays in `left`: the project's pack decides what the keeper may
     /// change. Where the keeper doesn't run (any more), nothing is applied, so
-    /// that session is closed without waiting.
+    /// that session is closed without waiting. One that can't be ended stays in
+    /// `left` too and keeps only its own project's keeper from running; the
+    /// others are still ended, and the first error is returned.
     pub(super) fn recover_keeper(
         &self,
         db: &ContextDb,
@@ -153,6 +155,7 @@ impl Engine {
             left.clear();
             return Ok(());
         };
+        let mut failed = None;
         let mut next = 0;
         while let Some(saved) = left.get(next) {
             let profile = self
@@ -173,7 +176,7 @@ impl Engine {
                 .and_then(|settings| settings.branches.get(&saved.project).cloned())
                 .unwrap_or_default();
             let apply_min_confidence = self.keeper_apply_min_confidence(&Settings::default());
-            finalize::session(
+            let ended = finalize::session(
                 db,
                 &saved.key,
                 finalize::Policy {
@@ -188,10 +191,18 @@ impl Engine {
                     categories: &profile.as_deref().map(gate::categories).unwrap_or_default(),
                     apply_min_confidence,
                 },
-            )?;
-            left.remove(next);
+            );
+            match ended {
+                Ok(_) => {
+                    left.remove(next);
+                }
+                Err(error) => {
+                    failed.get_or_insert(error);
+                    next += 1;
+                }
+            }
         }
-        Ok(())
+        failed.map_or(Ok(()), Err)
     }
 
     /// End the keeper session that a run of `owner` left started because it
@@ -1376,6 +1387,55 @@ mod tests {
 
     /// The project got another pack before the restart, so a private memory of
     /// the earlier one is none of its keeper's.
+    /// A saved session that can't be ended keeps its own project's keeper from
+    /// running and nothing else.
+    #[test]
+    fn a_keeper_session_that_cannot_be_ended_stops_no_other_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+        let now = at(10, 4);
+        db.with_connection(|conn| {
+            conn.execute_batch(
+                "INSERT INTO keeper_passes (run_id,project_id,pass_date,project_folder)
+                   VALUES ('a','broken','not a date','/none'), ('b','sound','2026-12-10','/none');
+                 INSERT INTO keeper_sessions (run_id,session_index,status)
+                   VALUES ('a',0,'started'), ('b',0,'started');",
+            )
+        })
+        .unwrap();
+        let engine =
+            Engine::new("keeper", crate::dreamer::tasks()).with_keeper_settings(move || {
+                Some(Settings {
+                    keeper_projects: Some(["broken".to_owned(), "sound".to_owned()].into()),
+                    ..Settings::default()
+                })
+            });
+        assert!(engine.start(&db, now), "no project was seen yet");
+        for project in ["broken", "sound"] {
+            engine.see_project(
+                &db,
+                project,
+                dir.path().to_str().unwrap(),
+                Arc::new(crate::memory_profile::bundled_swe().unwrap()),
+                &Settings::default(),
+                now,
+            );
+        }
+        for _ in 0..2 {
+            assert!(engine.start(&db, now), "the round goes on");
+            let status = db
+                .with_connection(|conn| {
+                    conn.prepare("SELECT status FROM keeper_sessions ORDER BY run_id")
+                        .unwrap()
+                        .query_map([], |row| row.get::<_, String>(0))
+                        .unwrap()
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                })
+                .unwrap();
+            assert_eq!(status, ["started", "finalized"]);
+        }
+    }
+
     #[test]
     fn startup_drops_private_verdicts_without_reading_evidence_or_delaying_selection() {
         let dir = tempfile::tempdir().unwrap();

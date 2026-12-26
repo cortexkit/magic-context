@@ -520,12 +520,12 @@ impl Engine {
         let mut state = self.recovery.lock().expect("dreamer recovery");
         if state.ready {
             // Before a project's next keeper run: it can't start while an
-            // earlier session of the project stands.
-            let recovered = self.recover_keeper(db, now, &mut state.waiting);
-            if recovered.is_err() {
+            // earlier session of the project stands. One that can't be ended
+            // is tried again each round and stops no other task.
+            if self.recover_keeper(db, now, &mut state.waiting).is_err() {
                 state.failed(RecoveryFailure::Keeper);
             }
-            return recovered.is_ok();
+            return true;
         }
         let recovery = db
             .with_connection(|conn| {
