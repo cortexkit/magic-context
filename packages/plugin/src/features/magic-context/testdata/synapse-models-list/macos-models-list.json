@@ -1,0 +1,116 @@
+{
+ "machine": "Apple M5 Max, macOS, Synapse d435e054",
+ "name": "macos-models-list",
+ "request": {
+  "method": "models.list",
+  "params": {}
+ },
+ "response": {
+  "result": {
+   "alias_rows": [],
+   "models": [
+    {
+     "bucket_ladder": [
+      64,
+      96,
+      128,
+      160,
+      192,
+      256,
+      320,
+      384,
+      448,
+      512,
+      768,
+      1024,
+      1536,
+      2048,
+      3072,
+      4096,
+      6144,
+      8192
+     ],
+     "certified": true,
+     "device_class": "metal",
+     "dims": 768,
+     "dtype": "f32",
+     "fingerprints": [
+      "f6c27197647b9d6302971dcda763d23391d5c7e7d45e78606e826bdf0bac4c4d"
+     ],
+     "max_tokens": 8192,
+     "max_tokens_source": "runtime_bucket",
+     "model_id": "gte-reranker-modernbert-base-metal",
+     "recommended_batch": {
+      "rows": 8,
+      "token_budget": 3072
+     },
+     "self_check": {
+      "checked_at_ms": 1794961447448,
+      "reason": null,
+      "state": "passed"
+     },
+     "serving_admission": "enabled",
+     "state": "ready",
+     "warm_load_cost_hint_ms": 990.1015
+    },
+    {
+     "bucket_ladder": [
+      128,
+      256,
+      512,
+      1024,
+      2048,
+      4096,
+      8192
+     ],
+     "certified": true,
+     "dims": 1024,
+     "dtype": "f16",
+     "fingerprints": [
+      "5f7ac7cdbf63e71f04405b2130b2bde8eb7b307e5d929419bcd747b129806a6b"
+     ],
+     "max_tokens": 8192,
+     "max_tokens_source": "manifest",
+     "model_id": "qwen3-embedding-0.6b-ane",
+     "profile": "qwen3-embedding-0.6b.ane-direct-worker",
+     "recommended_batch": {
+      "rows": 8,
+      "token_budget": 3072
+     },
+     "self_check": {
+      "checked_at_ms": 1794959218177,
+      "reason": "{\"evaluation\":{\"model\":\"qwen3-embedding-0.6b\",\"operation\":\"embed\",\"profile_id\":\"qwen3-embedding-0.6b.ane-direct-worker\",\"fingerprint\":\"5f7ac7cdbf63e71f04405b2130b2bde8eb7b307e5d929419bcd747b129806a6b\",\"fixture_set_id\":\"qwen3-embedding-0.6b.ref-v1.transformers-5.16.1.seed-0\",\"tolerance_class\":\"fp16\",\"completed_fixtures\":4,\"expected_fixtures\":4,\"metrics\":{\"min_cosine\":0.9999031972984285,\"max_norm_error\":2.2455438553059537e-7,\"max_absolute_error\":null,\"pools\":{}},\"gates\":{\"complete\":true,\"dimension\":true,\"finite\":true,\"unit_norm\":true,\"cosine\":true,\"score\":true,\"ranking\":true,\"coverage_8192\":false,\"coverage\":false,\"semantics\":true},\"failures\":[]}}",
+      "state": "passed"
+     },
+     "serving_admission": "enabled",
+     "state": "ready",
+     "warm_load_cost_hint_ms": 4165.354041
+    },
+    {
+     "certified": true,
+     "device_class": "metal",
+     "dtype": "f16",
+     "fingerprints": [
+      "62b20d3a03d6e17a6022925dc3c5da4766bc89b1e11233d8c5c10d146871b37c"
+     ],
+     "max_tokens": 8192,
+     "max_tokens_source": "catalog_unloaded",
+     "model_id": "qwen3-embedding-0.6b-metal",
+     "recommended_batch": {
+      "rows": 8,
+      "token_budget": 3072
+     },
+     "self_check": {
+      "checked_at_ms": 1795181287988,
+      "reason": null,
+      "state": "passed"
+     },
+     "serving_admission": "enabled",
+     "state": "unloaded"
+    }
+   ],
+   "module_generation": 228,
+   "table_epoch": 2
+  }
+ }
+}

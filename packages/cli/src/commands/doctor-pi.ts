@@ -20,7 +20,6 @@ import {
 } from "@magic-context/core/features/magic-context/memory/embedding-probe";
 import {
     formatSynapseLaneDescriptor,
-    SYNAPSE_DEFAULT_MODEL,
     SynapseEmbeddingProvider,
     toSynapseLaneDescriptor,
 } from "@magic-context/core/features/magic-context/memory/embedding-synapse";
@@ -988,9 +987,7 @@ async function runHealthChecks(options: {
     if (mergedEmbedding.provider === "synapse") {
         const subc = loadedConfig.config.subc;
         const model =
-            typeof mergedEmbedding.model === "string" && mergedEmbedding.model.trim().length > 0
-                ? mergedEmbedding.model.trim()
-                : SYNAPSE_DEFAULT_MODEL;
+            typeof mergedEmbedding.model === "string" ? mergedEmbedding.model.trim() : undefined;
         if (!subc) {
             add(results, "fail", "Embedding provider is synapse but the subc block is missing");
         } else {

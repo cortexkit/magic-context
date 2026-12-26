@@ -1,7 +1,8 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { SubcClient } from "@cortexkit/subc-client";
 import type { EmbeddingConfig } from "../config/schema/magic-context";
 import {
     _resetProjectEmbeddingRegistryForTests,
@@ -10,10 +11,13 @@ import {
     getShadowEmbeddingMeasurementCohort,
     registerProjectShadowEmbedding,
 } from "../features/magic-context/memory/embedding";
+import { _resetSynapseClientForTests } from "../features/magic-context/memory/embedding-synapse";
 import { resolveProjectIdentity } from "../features/magic-context/memory/project-identity";
 import { insertMemory } from "../features/magic-context/memory/storage-memory";
 import { sweepStaleEmbeddingIdentitiesForProject } from "../features/magic-context/project-embedding-registry";
 import { closeDatabase, openDatabase } from "../features/magic-context/storage";
+import marked from "../features/magic-context/testdata/synapse-models-list/both-tasks-marked.json";
+import macos from "../features/magic-context/testdata/synapse-models-list/macos-models-list.json";
 import { createTestTempDirFromPath } from "../shared/test-temp-dir";
 import { ensureProjectRegisteredFromOpenCodeDirectory } from "./embedding-bootstrap";
 
@@ -82,6 +86,54 @@ afterEach(() => {
 });
 
 describe("ensureProjectRegisteredFromOpenCodeDirectory", () => {
+    const manifestLane = macos.response.result.models.find(
+        (row) => row.model_id === "qwen3-embedding-0.6b-ane",
+    )!;
+    const withExplicitLane = {
+        result: {
+            ...marked.response.result,
+            models: [...marked.response.result.models, manifestLane],
+        },
+    };
+    it.each([
+        [undefined, marked.response, "qwen3-embedding-0.6b-metal", "catalog_unloaded"],
+        ["qwen3-embedding-0.6b-ane", withExplicitLane, "qwen3-embedding-0.6b-ane", "manifest"],
+    ] as const)("registers the discovered Synapse lane for model setting %s", async (model, listing, lane, source) => {
+        const directory = tempDir("mc-synapse-project-");
+        process.env.HOME = tempDir("mc-synapse-home-");
+        process.env.XDG_CONFIG_HOME = tempDir("mc-synapse-config-");
+        process.env.XDG_DATA_HOME = tempDir("mc-synapse-data-");
+        const connectionFile = join(process.env.HOME, "connection.json");
+        writeFileSync(connectionFile, "{}");
+        writeUserConfig(process.env.XDG_CONFIG_HOME, {
+            embedding: { provider: "synapse", fallback_provider: "off", model },
+            subc: { connection_file: connectionFile },
+        });
+        const connect = spyOn(SubcClient, "connect").mockResolvedValue({
+            async call(module: string, method: string) {
+                expect(module).toBe("synapse");
+                expect(method).toBe("models.list");
+                return listing;
+            },
+            close() {},
+        } as SubcClient);
+        try {
+            await ensureProjectRegisteredFromOpenCodeDirectory(directory, openDatabase());
+            expect(getProjectEmbeddingSnapshot(resolveProjectIdentity(directory))).toMatchObject({
+                provider: "synapse",
+                synapseDescriptor: {
+                    lane,
+                    max_tokens: 8192,
+                    max_tokens_source: source,
+                    warm: false,
+                },
+            });
+        } finally {
+            _resetSynapseClientForTests();
+            connect.mockRestore();
+        }
+    });
+
     it("does not register an untrusted project when bootstrap is already aborted", async () => {
         const projectDir = tempDir("mc-aborted-bootstrap-");
         process.env.HOME = tempDir("mc-aborted-home-");

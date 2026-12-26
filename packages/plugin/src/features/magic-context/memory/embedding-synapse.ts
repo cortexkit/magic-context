@@ -4,6 +4,7 @@ import { connectionFileExists, SubcCallError, SubcClient } from "@cortexkit/subc
 import { estimateTokens } from "../../../hooks/magic-context/read-session-formatting";
 import { getHarness } from "../../../shared/harness";
 import { log } from "../../../shared/logger";
+import { selectSynapseModel, synapseModelAdmitted, synapseModelId } from "../synapse-models";
 import type { EmbeddingFailure } from "./embedding-failure";
 import type { EmbeddingProvider, EmbeddingPurpose } from "./embedding-provider";
 
@@ -60,11 +61,12 @@ const SYNAPSE_CERTIFICATION_REFUSAL_REASONS = new Set([
     "migration_required",
 ]);
 
-export type SynapseMaxTokensSource =
-    | "runtime_bucket"
-    | "worker_bucket"
-    | "catalog"
-    | "catalog_unloaded";
+// Diagnostic provenance, not a capability gate. Older clients need not know new sources.
+export type SynapseMaxTokensSource = string;
+
+export function isSynapseMaxTokens(value: unknown): value is number {
+    return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
 
 export interface SynapseCatalogEntry {
     model: string;
@@ -434,7 +436,7 @@ function hashContent(text: string): string {
     return sha256(text);
 }
 
-function extractCatalogEntries(value: unknown): SynapseCatalogEntry[] {
+function extractCatalogEntry(value: unknown, configured?: string): SynapseCatalogEntry {
     const body = responseBody(value);
     const raw = Array.isArray(body.models)
         ? body.models
@@ -447,102 +449,105 @@ function extractCatalogEntries(value: unknown): SynapseCatalogEntry[] {
         typeof body.table_epoch === "number" && Number.isInteger(body.table_epoch)
             ? body.table_epoch
             : undefined;
-    const maxTokenSources = new Set<SynapseMaxTokensSource>([
-        "runtime_bucket",
-        "worker_bucket",
-        "catalog",
-        "catalog_unloaded",
-    ]);
+    const { row: record, legacy } = selectSynapseModel(
+        raw,
+        "embed",
+        SYNAPSE_DEFAULT_MODEL,
+        configured,
+    );
+    const model = synapseModelId(record);
+    if (!record || !model) {
+        const requested = configured ?? (legacy ? SYNAPSE_DEFAULT_MODEL : "default embed model");
+        throw new SynapseEmbeddingError(
+            "artifact_invalid",
+            `Synapse models.list did not return requested model ${requested}`,
+        );
+    }
+    const status = record.status ?? record.state;
+    if (
+        !synapseModelAdmitted(
+            record,
+            legacy,
+            record.certified !== false && status !== "not_certified",
+        )
+    ) {
+        throw new SynapseEmbeddingError("not_certified", `Synapse model ${model} is not admitted`);
+    }
+    const fingerprint = Array.isArray(record.fingerprints)
+        ? record.fingerprints.length === 1 && typeof record.fingerprints[0] === "string"
+            ? record.fingerprints[0]
+            : ""
+        : typeof record.fingerprint === "string"
+          ? record.fingerprint
+          : "";
+    const entryEpoch = record.table_epoch ?? record.tableEpoch;
+    const tableEpoch =
+        typeof entryEpoch === "number" && Number.isInteger(entryEpoch) ? entryEpoch : envelopeEpoch;
+    const maxTokens = record.max_tokens;
+    const maxTokensSource = record.max_tokens_source;
+    if (
+        fingerprint.length === 0 ||
+        typeof tableEpoch !== "number" ||
+        !Number.isInteger(tableEpoch) ||
+        !isSynapseMaxTokens(maxTokens) ||
+        typeof maxTokensSource !== "string"
+    ) {
+        throw new SynapseEmbeddingError(
+            "artifact_invalid",
+            `Synapse models.list returned invalid metadata for model ${model}`,
+        );
+    }
 
-    return raw.flatMap((entry) => {
-        const record = asRecord(entry);
-        if (!record) return [];
-        const model =
-            typeof record.model === "string" && record.model.length > 0
-                ? record.model
-                : typeof record.model_id === "string"
-                  ? record.model_id
-                  : "";
-        const fingerprint =
-            typeof record.fingerprint === "string" && record.fingerprint.length > 0
-                ? record.fingerprint
-                : Array.isArray(record.fingerprints) && typeof record.fingerprints[0] === "string"
-                  ? record.fingerprints[0]
-                  : "";
-        const entryEpoch = record.table_epoch ?? record.tableEpoch;
-        const tableEpoch =
-            typeof entryEpoch === "number" && Number.isInteger(entryEpoch)
-                ? entryEpoch
-                : envelopeEpoch;
-        const maxTokens = record.max_tokens;
-        const maxTokensSource = record.max_tokens_source;
-        if (
-            model.length === 0 ||
-            fingerprint.length === 0 ||
-            typeof tableEpoch !== "number" ||
-            !Number.isInteger(tableEpoch) ||
-            typeof maxTokens !== "number" ||
-            !Number.isInteger(maxTokens) ||
-            maxTokens <= 0 ||
-            typeof maxTokensSource !== "string" ||
-            !maxTokenSources.has(maxTokensSource as SynapseMaxTokensSource)
-        ) {
-            return [];
-        }
+    const dims = record.dims ?? record.dimensions;
+    const rawBatch = record.recommended_batch ?? record.recommendedBatch;
+    const batchRecord = asRecord(rawBatch);
+    const recommendedBatch =
+        typeof rawBatch === "number" ? rawBatch : batchRecord ? batchRecord.rows : undefined;
+    const recommendedTokenBudget = batchRecord ? batchRecord.token_budget : undefined;
+    const bucketLadder = Array.isArray(record.bucket_ladder)
+        ? record.bucket_ladder.filter(
+              (bucket): bucket is number =>
+                  typeof bucket === "number" && Number.isInteger(bucket) && bucket > 0,
+          )
+        : undefined;
+    const state = typeof record.state === "string" ? record.state : undefined;
+    const warmLoadCostHint = record.warm_load_cost_hint_ms;
 
-        const dims = record.dims ?? record.dimensions;
-        const rawBatch = record.recommended_batch ?? record.recommendedBatch;
-        const batchRecord = asRecord(rawBatch);
-        const recommendedBatch =
-            typeof rawBatch === "number" ? rawBatch : batchRecord ? batchRecord.rows : undefined;
-        const recommendedTokenBudget = batchRecord ? batchRecord.token_budget : undefined;
-        const bucketLadder = Array.isArray(record.bucket_ladder)
-            ? record.bucket_ladder.filter(
-                  (bucket): bucket is number =>
-                      typeof bucket === "number" && Number.isInteger(bucket) && bucket > 0,
-              )
-            : undefined;
-        const state = typeof record.state === "string" ? record.state : undefined;
-        const warmLoadCostHint = record.warm_load_cost_hint_ms;
-
-        return [
-            {
-                model,
-                fingerprint,
-                table_epoch: tableEpoch,
-                max_tokens: maxTokens,
-                max_tokens_source: maxTokensSource as SynapseMaxTokensSource,
-                ...(bucketLadder && bucketLadder.length > 0
-                    ? { bucket_ladder: [...new Set(bucketLadder)].sort((a, b) => a - b) }
-                    : {}),
-                ...(typeof dims === "number" && Number.isInteger(dims) && dims > 0 ? { dims } : {}),
-                ...(typeof record.dtype === "string" && record.dtype.length > 0
-                    ? { dtype: record.dtype }
-                    : {}),
-                ...(typeof record.device_class === "string" && record.device_class.length > 0
-                    ? { device_class: record.device_class }
-                    : {}),
-                ...(typeof recommendedBatch === "number" && recommendedBatch > 0
-                    ? { recommended_batch: Math.floor(recommendedBatch) }
-                    : {}),
-                ...(typeof recommendedTokenBudget === "number" && recommendedTokenBudget > 0
-                    ? { recommended_token_budget: Math.floor(recommendedTokenBudget) }
-                    : {}),
-                ...(record.provenance !== undefined ? { provenance: record.provenance } : {}),
-                ...(typeof record.certified === "boolean" ? { certified: record.certified } : {}),
-                ...(typeof warmLoadCostHint === "number" &&
-                Number.isFinite(warmLoadCostHint) &&
-                warmLoadCostHint >= 0
-                    ? { warm_load_cost_hint_ms: warmLoadCostHint }
-                    : {}),
-                ...(typeof record.status === "string"
-                    ? { status: record.status }
-                    : state
-                      ? { status: state }
-                      : {}),
-            },
-        ];
-    });
+    return {
+        model,
+        fingerprint,
+        table_epoch: tableEpoch,
+        max_tokens: maxTokens,
+        max_tokens_source: maxTokensSource,
+        ...(bucketLadder && bucketLadder.length > 0
+            ? { bucket_ladder: [...new Set(bucketLadder)].sort((a, b) => a - b) }
+            : {}),
+        ...(typeof dims === "number" && Number.isInteger(dims) && dims > 0 ? { dims } : {}),
+        ...(typeof record.dtype === "string" && record.dtype.length > 0
+            ? { dtype: record.dtype }
+            : {}),
+        ...(typeof record.device_class === "string" && record.device_class.length > 0
+            ? { device_class: record.device_class }
+            : {}),
+        ...(typeof recommendedBatch === "number" && recommendedBatch > 0
+            ? { recommended_batch: Math.floor(recommendedBatch) }
+            : {}),
+        ...(typeof recommendedTokenBudget === "number" && recommendedTokenBudget > 0
+            ? { recommended_token_budget: Math.floor(recommendedTokenBudget) }
+            : {}),
+        ...(record.provenance !== undefined ? { provenance: record.provenance } : {}),
+        ...(typeof record.certified === "boolean" ? { certified: record.certified } : {}),
+        ...(typeof warmLoadCostHint === "number" &&
+        Number.isFinite(warmLoadCostHint) &&
+        warmLoadCostHint >= 0
+            ? { warm_load_cost_hint_ms: warmLoadCostHint }
+            : {}),
+        ...(typeof record.status === "string"
+            ? { status: record.status }
+            : state
+              ? { status: state }
+              : {}),
+    };
 }
 
 function extractVector(value: unknown): {
@@ -823,27 +828,16 @@ export class SynapseEmbeddingProvider implements EmbeddingProvider {
                 }
                 this.client = await getSharedClient(this.options);
                 if (!this.metadata) {
-                    const discovered = await this.callWithRetry<SynapseCatalogEntry[]>(
+                    const discovered = await this.callWithRetry(
                         "models.list",
                         {},
                         this.options.queryTimeoutMs ?? SYNAPSE_DEFAULT_QUERY_TIMEOUT_MS,
                         false,
                     );
-                    const entries = extractCatalogEntries(discovered);
-                    const requested = this.options.model?.trim() || SYNAPSE_DEFAULT_MODEL;
-                    const entry = entries.find((candidate) => candidate.model === requested);
-                    if (!entry) {
-                        throw new SynapseEmbeddingError(
-                            "artifact_invalid",
-                            `Synapse models.list did not return requested model ${requested}`,
-                        );
-                    }
-                    if (entry.certified === false || entry.status === "not_certified") {
-                        throw new SynapseEmbeddingError(
-                            "not_certified",
-                            `Synapse model ${entry.model} is not certified`,
-                        );
-                    }
+                    const entry = extractCatalogEntry(
+                        discovered,
+                        this.options.model?.trim() || undefined,
+                    );
                     const metadata: SynapseLaneMetadata = {
                         ...entry,
                         laneIdentity: getSynapseLaneIdentity(entry.model, entry.fingerprint),

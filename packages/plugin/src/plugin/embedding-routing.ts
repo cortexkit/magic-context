@@ -6,7 +6,6 @@ import type {
 import { DEFAULT_LOCAL_EMBEDDING_MODEL } from "../config/schema/magic-context";
 import {
     getSynapseLaneIdentity,
-    SYNAPSE_DEFAULT_MODEL,
     SynapseEmbeddingProvider,
     type SynapseLaneDescriptor,
     type SynapseLaneMetadata,
@@ -108,10 +107,7 @@ function synapseOptions(
         connectionFile: subc.connection_file,
         projectRoot,
         session,
-        model:
-            metadata?.model ??
-            (config.provider === "synapse" && "model" in config ? config.model : undefined) ??
-            SYNAPSE_DEFAULT_MODEL,
+        model: metadata?.model ?? configuredSynapseModel(config),
         ...(metadata
             ? {
                   metadata,
@@ -120,10 +116,14 @@ function synapseOptions(
     };
 }
 
+function configuredSynapseModel(config: EmbeddingConfig): string | undefined {
+    return config.provider === "synapse" && "model" in config
+        ? config.model?.trim() || undefined
+        : undefined;
+}
+
 function probeKey(subc: NonNullable<MagicContextConfig["subc"]>, config: EmbeddingConfig): string {
-    const model =
-        config.provider === "synapse" && "model" in config ? config.model : SYNAPSE_DEFAULT_MODEL;
-    return `${subc.connection_file}\u0000${model ?? SYNAPSE_DEFAULT_MODEL}`;
+    return `${subc.connection_file}\u0000${configuredSynapseModel(config) ?? ""}`;
 }
 
 function discoverSynapseLane(

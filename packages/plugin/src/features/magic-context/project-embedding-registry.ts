@@ -55,6 +55,7 @@ import type { EmbeddingProvider, EmbeddingPurpose } from "./memory/embedding-pro
 import {
     getSynapseBatchRequestKey,
     isSynapseEmbeddingTruncated,
+    isSynapseMaxTokens,
     SYNAPSE_DEFAULT_MODEL,
     SynapseEmbeddingProvider,
     type SynapseLaneDescriptor,
@@ -364,13 +365,8 @@ function synapseDescriptorFromConfig(config: EmbeddingConfig): SynapseLaneDescri
     if (
         typeof descriptor.lane !== "string" ||
         descriptor.lane.length === 0 ||
-        typeof descriptor.max_tokens !== "number" ||
-        !Number.isInteger(descriptor.max_tokens) ||
-        descriptor.max_tokens <= 0 ||
-        (descriptor.max_tokens_source !== "runtime_bucket" &&
-            descriptor.max_tokens_source !== "worker_bucket" &&
-            descriptor.max_tokens_source !== "catalog" &&
-            descriptor.max_tokens_source !== "catalog_unloaded") ||
+        !isSynapseMaxTokens(descriptor.max_tokens) ||
+        typeof descriptor.max_tokens_source !== "string" ||
         typeof descriptor.warm !== "boolean"
     ) {
         return undefined;

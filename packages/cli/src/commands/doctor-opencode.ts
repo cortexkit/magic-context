@@ -22,7 +22,6 @@ import {
 } from "@magic-context/core/features/magic-context/memory/embedding-probe";
 import {
     formatSynapseLaneDescriptor,
-    SYNAPSE_DEFAULT_MODEL,
     SynapseEmbeddingProvider,
     toSynapseLaneDescriptor,
 } from "@magic-context/core/features/magic-context/memory/embedding-synapse";
@@ -1080,12 +1079,11 @@ async function checkEmbeddingConfig(
             log.error("Embedding provider is synapse but the subc connection block is missing");
             return { issues: 1 };
         }
-        const model =
-            typeof embedding?.model === "string" && embedding.model.trim().length > 0
-                ? embedding.model.trim()
-                : SYNAPSE_DEFAULT_MODEL;
+        const model = typeof embedding?.model === "string" ? embedding.model.trim() : undefined;
         const probeSpinner = spinner();
-        probeSpinner.start(`Testing Synapse embedding lane ${sanitizeDiagnosticText(model)}`);
+        probeSpinner.start(
+            `Testing Synapse embedding lane ${sanitizeDiagnosticText(model || "default")}`,
+        );
         try {
             const metadata = await SynapseEmbeddingProvider.discover({
                 connectionFile: loaded.subc.connection_file,

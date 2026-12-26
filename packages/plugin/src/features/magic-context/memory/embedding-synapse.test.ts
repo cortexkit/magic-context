@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { createHash } from "node:crypto";
 import { SubcCallError } from "@cortexkit/subc-client";
+import marked from "../testdata/synapse-models-list/both-tasks-marked.json";
 import {
     _resetSynapseClientForTests,
     formatSynapseLaneDescriptor,
@@ -672,6 +673,32 @@ describe("Synapse embed row integrity", () => {
 });
 
 describe("Synapse models.list capability descriptor", () => {
+    it.each([
+        ["nonpositive token limit", { max_tokens: 0 }],
+        [
+            "disabled admission despite certification",
+            { serving_admission: "disabled", certified: true },
+        ],
+    ])("does not select the marked embedding lane with %s", async (_condition, change) => {
+        const { result } = marked.response;
+        const models = result.models.map((row) =>
+            row.default_for_task === "embed" ? { ...row, ...change } : row,
+        );
+        const provider = new SynapseEmbeddingProvider({
+            connectionFile: "fixture",
+            projectRoot: "/repo",
+            session: "invalid-catalog-lane",
+            clientFactory: async () => ({
+                async call<T>() {
+                    return { result: { ...result, models } } as T;
+                },
+                close() {},
+            }),
+        });
+        expect(await provider.initialize()).toBe(false);
+        expect(provider.metadata).toBeNull();
+    });
+
     it.each([
         "runtime_bucket",
         "worker_bucket",
