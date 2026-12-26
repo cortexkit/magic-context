@@ -242,7 +242,11 @@ function migrate(
                   .all(result.piSessionId) as Array<{ content: string }>
           ).map((row) => row.content)
         : [];
-    return { result, entries, said, summaries, facts };
+    /** Provider and model of every copied answer. */
+    const models = entries
+        .filter((entry) => entry.message?.role === "assistant")
+        .map(({ message }) => `${message?.provider}/${message?.model}`);
+    return { result, entries, said, summaries, facts, models };
 }
 
 describe("a chat that went on in OpenCode 2", () => {
@@ -569,5 +573,65 @@ describe("an undo that is still open", () => {
         it("copies everything when the message that it names is gone", () => {
             expect(migrate(store({ messageID: "msg_gone" })).said).toHaveLength(5);
         });
+    });
+});
+
+describe("the model that the copied chat opens with", () => {
+    /** What Pi's own code reads from the file when it opens the chat. */
+    async function piModel(path: string) {
+        const piPlugin = join(import.meta.dir, "../../../pi-plugin");
+        const { SessionManager } = await import(
+            Bun.resolveSync("@earendil-works/pi-coding-agent", piPlugin)
+        );
+        return SessionManager.open(path).buildSessionContext().model;
+    }
+
+    it("is the newest one of the chat for Pi, under Pi's name for the provider", async () => {
+        const store = convertedStore();
+        store.answer("msg_5", 50, "newest answer", "gpt-6");
+        const { result, models, entries } = migrate(store);
+        expect(models).toEqual([
+            "openai-codex/claude-new",
+            "openai-codex/claude-new",
+            "openai-codex/gpt-6",
+        ]);
+        const newest = { provider: "openai-codex", modelId: "gpt-6" };
+        expect(entries[1]).toMatchObject({ type: "model_change", ...newest });
+        expect(await piModel(result.outputPath)).toEqual(newest);
+    });
+
+    it("is known for answers without a model, and for a chat without any answer", async () => {
+        const store = new Store(OLD_TABLES);
+        store.session("session", CHAT);
+        store.old("msg_1", 10, { role: "assistant" }, "says nothing about its model");
+        store.old("msg_2", 20, { role: "assistant", ...MODEL }, "answer");
+        const mark = { providerID: "magic-context", modelID: "magic-context", summary: true };
+        store.old("msg_3", 30, { role: "assistant", ...mark }, MARK_SUMMARY);
+        const model = "anthropic/claude-old";
+        const known = { provider: "anthropic", modelId: "claude-old" };
+        const { result, models } = migrate(store);
+        expect(models).toEqual([model, model, model]);
+        expect(await piModel(result.outputPath)).toEqual(known);
+
+        store.db.exec("DELETE FROM message");
+        store.old("msg_4", 40, { role: "user", model: MODEL }, "not answered yet");
+        expect(await piModel(migrate(store).result.outputPath)).toEqual(known);
+    });
+
+    it("stands in the fields that Oh My Pi reads", () => {
+        const store = new Store(OLD_TABLES);
+        store.session("session", CHAT);
+        store.old("msg_1", 10, { role: "user" }, "question");
+        const zen = { providerID: "opencode", modelID: "vendor/model" };
+        store.old("msg_2", 20, { role: "assistant", ...zen }, "answer");
+        const { entries, models } = migrate(store, null, { targetHarness: "omp" });
+        // Oh My Pi's `buildSessionContext` (session/session-context.ts) goes from the newest
+        // entry back over `parentId`. It takes `model` from a `model_change` without a
+        // `role`, and only without one `provider` and `model` from the answers.
+        const [, change, first] = entries;
+        expect(change).toMatchObject({ type: "model_change", model: "opencode-zen/vendor/model" });
+        expect(change).not.toHaveProperty("role");
+        expect(first?.parentId).toBe(change?.id);
+        expect(models).toEqual(["opencode-zen/vendor/model"]);
     });
 });

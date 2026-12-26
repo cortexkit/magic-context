@@ -3,6 +3,10 @@ import { existsSync, mkdirSync, renameSync, unlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { getMagicContextStorageDir } from "@magic-context/core/shared/data-path";
 import {
+    resolveModelRefForOmp,
+    resolveModelRefForPi,
+} from "@magic-context/core/shared/harness-provider-map";
+import {
     assertOpenCodeStoreGeneration,
     isOpenCodeV2Store,
 } from "@magic-context/core/shared/opencode-db-path";
@@ -500,19 +504,40 @@ function tokensFromMessage(row: OpenCodeMessageRow): OpenCodeMessageTokens {
     }
 }
 
-function extractModel(rows: OpenCodeMessageRow[]): {
+/** A model as Pi and Oh My Pi name it. */
+interface PiModel {
     provider: string;
     modelId: string;
-} {
-    for (const row of rows) {
-        try {
-            const data = parseJsonObject<OpenCodeMessageData>(row.data);
-            const provider = data.providerID ?? data.model?.providerID;
-            const modelId = data.modelID ?? data.model?.modelID;
-            if (provider && modelId) return { provider, modelId };
-        } catch {
-            // Ignore malformed rows; conversion below will surface concrete row errors.
-        }
+}
+
+/** The message's model under the target's name for its provider. */
+function modelFromMessage(
+    row: OpenCodeMessageRow,
+    targetHarness: "pi" | "omp",
+): PiModel | undefined {
+    let data: OpenCodeMessageData;
+    try {
+        data = parseJsonObject<OpenCodeMessageData>(row.data);
+    } catch {
+        // Ignore malformed rows; conversion will surface concrete row errors.
+        return undefined;
+    }
+    const provider = data.providerID ?? data.model?.providerID;
+    const modelId = data.modelID ?? data.model?.modelID;
+    // Magic Context names itself as the model of the marks it puts into a chat.
+    if (!provider || !modelId || provider === "magic-context") return undefined;
+    const ref = `${provider}/${modelId}`;
+    const translated =
+        targetHarness === "omp" ? resolveModelRefForOmp(ref) : resolveModelRefForPi(ref);
+    const slash = translated.indexOf("/");
+    return { provider: translated.slice(0, slash), modelId: translated.slice(slash + 1) };
+}
+
+/** The model that the chat used last. */
+function newestModel(rows: readonly OpenCodeMessageRow[], targetHarness: "pi" | "omp"): PiModel {
+    for (let index = rows.length - 1; index >= 0; index--) {
+        const model = modelFromMessage(rows[index] as OpenCodeMessageRow, targetHarness);
+        if (model) return model;
     }
     return { provider: DEFAULT_PROVIDER, modelId: DEFAULT_MODEL };
 }
@@ -572,21 +597,33 @@ function tokensToPiUsage(tokens: OpenCodeMessageTokens | undefined): Record<stri
     };
 }
 
+/**
+ * What every assistant message names besides its content. Pi and Oh My Pi take the
+ * model of a chat from its newest answer when they open it.
+ *
+ * `api` is left out because OpenCode doesn't store it. Without it neither host takes
+ * the answer for one of the model in use, which keeps them from replaying the
+ * reasoning as signed: its signatures are not copied.
+ */
+interface AnswerSource {
+    provider: string;
+    model: string;
+    usage: Record<string, unknown>;
+}
+
 function makeMessageEntry(
     role: "user" | "assistant",
     text: string,
     timestamp: string,
     parentId: string | null,
-    usage: Record<string, unknown>,
+    source?: AnswerSource,
 ): PiJson {
     const message: Record<string, unknown> = {
         role,
         content: [{ type: "text", text }],
         timestamp: Date.parse(timestamp),
+        ...(role === "assistant" ? source : {}),
     };
-    if (role === "assistant") {
-        message.usage = usage;
-    }
     return {
         type: "message",
         id: shortId(),
@@ -600,7 +637,7 @@ function makeThinkingEntry(
     text: string,
     timestamp: string,
     parentId: string | null,
-    usage: Record<string, unknown>,
+    source: AnswerSource,
 ): PiJson {
     return {
         type: "message",
@@ -611,7 +648,7 @@ function makeThinkingEntry(
             role: "assistant",
             content: [{ type: "thinking", thinking: text, thinkingSignature: null }],
             timestamp: Date.parse(timestamp),
-            usage,
+            ...source,
         },
     };
 }
@@ -620,7 +657,7 @@ function makeToolCallEntry(
     tool: { callId: string; name: string; input: unknown },
     timestamp: string,
     parentId: string | null,
-    usage: Record<string, unknown>,
+    source: AnswerSource,
 ): PiJson {
     return {
         type: "message",
@@ -638,7 +675,7 @@ function makeToolCallEntry(
                 },
             ],
             timestamp: Date.parse(timestamp),
-            usage,
+            ...source,
         },
     };
 }
@@ -669,7 +706,7 @@ interface ConvertPartContext {
     row: OpenCodePartRow;
     timestamp: string;
     parentId: string | null;
-    usage: Record<string, unknown>;
+    source: AnswerSource;
 }
 
 function convertPartToEntries(ctx: ConvertPartContext): PiJson[] {
@@ -684,15 +721,15 @@ function convertPartToEntries(ctx: ConvertPartContext): PiJson[] {
             // model as if the person had written it.
             if (part.ignored === true) return [];
             return part.text
-                ? [makeMessageEntry(ctx.role, part.text, ctx.timestamp, ctx.parentId, ctx.usage)]
+                ? [makeMessageEntry(ctx.role, part.text, ctx.timestamp, ctx.parentId, ctx.source)]
                 : [];
         case "reasoning":
             return part.text
-                ? [makeThinkingEntry(part.text, ctx.timestamp, ctx.parentId, ctx.usage)]
+                ? [makeThinkingEntry(part.text, ctx.timestamp, ctx.parentId, ctx.source)]
                 : [];
         case "tool": {
             const tool = normalizeOpenCodeTool(part);
-            const call = makeToolCallEntry(tool, ctx.timestamp, ctx.parentId, ctx.usage);
+            const call = makeToolCallEntry(tool, ctx.timestamp, ctx.parentId, ctx.source);
             const result = makeToolResultEntry(tool, ctx.timestamp, call.id as string);
             return [call, result];
         }
@@ -704,7 +741,7 @@ function convertPartToEntries(ctx: ConvertPartContext): PiJson[] {
                     `<file omitted: ${name}>`,
                     ctx.timestamp,
                     ctx.parentId,
-                    ctx.usage,
+                    ctx.source,
                 ),
             ];
         }
@@ -739,6 +776,7 @@ function buildPiEntries(params: {
     now: Date;
     provider: string;
     modelId: string;
+    targetHarness: "pi" | "omp";
     /**
      * The Pi session identity for the migrated JSONL. Minted by the caller (or
      * reused from the migration journal on retry) rather than here, so the
@@ -748,6 +786,7 @@ function buildPiEntries(params: {
 }): BuildEntriesResult {
     const sessionUuid = params.piSessionId;
     const nowIso = params.now.toISOString();
+    const modelChangeId = shortId();
     const entries: PiJson[] = [
         {
             type: "session",
@@ -758,30 +797,26 @@ function buildPiEntries(params: {
         },
         {
             type: "model_change",
-            id: shortId(),
+            id: modelChangeId,
             parentId: null,
             timestamp: nowIso,
             provider: params.provider,
             modelId: params.modelId,
+            // Oh My Pi reads the model from this field and doesn't know the two above.
+            ...(params.targetHarness === "omp"
+                ? { model: `${params.provider}/${params.modelId}` }
+                : {}),
         },
     ];
 
     // Migration boundary marker — appears as the first user message in
-    // the migrated session. This is intentionally stub usage (zeros)
-    // because no real LLM produced it; it's a synthetic marker only.
+    // the migrated session. Its parent is the model change: both hosts read only
+    // the entries on the way from the newest one back to the first.
     const boundary = makeMessageEntry(
         "user",
         `<!-- migrated from OpenCode session ${params.session.id} at ${nowIso} -->\n\nThe following conversation was migrated from a different harness. Reasoning context from prior turns may be incomplete; tool calls reference tools that may not exist in this environment.`,
         nowIso,
-        null,
-        {
-            input: 0,
-            output: 0,
-            cacheRead: 0,
-            cacheWrite: 0,
-            totalTokens: 0,
-            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-        },
+        modelChangeId,
     );
     entries.push(boundary);
 
@@ -796,12 +831,19 @@ function buildPiEntries(params: {
     const messageIdToLastPiEntryId = new Map<string, string>();
 
     let parentId = boundary.id as string;
+    let model: PiModel = { provider: params.provider, modelId: params.modelId };
     for (const message of params.messages) {
         const role = roleFromMessage(message);
         if (!role) continue;
         const timestamp = isoFromMs(message.time_created, params.now);
         const tokens = tokensFromMessage(message);
-        const usage = tokensToPiUsage(tokens);
+        // An answer that names no model gets the one of the messages before it.
+        model = modelFromMessage(message, params.targetHarness) ?? model;
+        const source: AnswerSource = {
+            provider: model.provider,
+            model: model.modelId,
+            usage: tokensToPiUsage(tokens),
+        };
 
         let firstEntryIdForMessage: string | null = null;
         let lastEntryIdForMessage: string | null = null;
@@ -811,7 +853,7 @@ function buildPiEntries(params: {
                 row: part,
                 timestamp,
                 parentId,
-                usage,
+                source,
             });
             for (const entry of newEntries) {
                 if (entry.parentId === undefined || entry.parentId === parentId)
@@ -1427,12 +1469,12 @@ export function migrateOpenCodeSessionToPi(
             opts.sessionId,
             opts.maxMessages,
         );
-        const model = extractModel(messages);
+        const targetHarness = opts.targetHarness ?? "pi";
+        const model = newestModel(messages, targetHarness);
         const provider = opts.provider ?? model.provider;
         const modelId = opts.modelId ?? model.modelId;
         const cwd = session.directory ?? session.path ?? process.cwd();
         const outputDir = join(piSessionsRoot, projectPathToPiDirSlug(cwd));
-        const targetHarness = opts.targetHarness ?? "pi";
         if (cortexkitDb !== null) {
             assertNoUnmigratedAuthority(cortexkitDb);
             const boundaryColumns = stmt<{ name: string }>(
@@ -1504,6 +1546,7 @@ export function migrateOpenCodeSessionToPi(
             now,
             provider,
             modelId,
+            targetHarness,
             piSessionId,
         });
         // Copy magic-context durable state (compartments + facts) to the
