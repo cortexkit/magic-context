@@ -2928,7 +2928,9 @@ pub(super) async fn follow_named_run<C: RunnerClient>(
                     observed.error_class = None;
                 }
             }
+            // A run that reached a spending limit is over, whoever it names.
             if wait.person_ending.is_none()
+                && wait.spend_limit().is_none()
                 && AccountWait::of_person(&result, send, now_ms()).is_some()
             {
                 cancel_waiting(client, child, &run_id, None).await;
