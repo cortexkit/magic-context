@@ -1,0 +1,27 @@
+{
+  "awaits": {
+    "party": "nobody",
+    "since_ms": 1000000
+  },
+  "error": {
+    "class": "permanent",
+    "detail": {
+      "limit": {
+        "limit_nanos": 80000,
+        "period": "month",
+        "resets_at_ms": 2000000,
+        "scope": "overall",
+        "spent_nanos": 80000
+      }
+    },
+    "message": "the spending limit was reached",
+    "provider_code": "spend_limit_reached"
+  },
+  "state": "error",
+  "undelivered_steers": [],
+  "usage": {
+    "by_model": [],
+    "steps": 0,
+    "unreported_steps": 0
+  }
+}

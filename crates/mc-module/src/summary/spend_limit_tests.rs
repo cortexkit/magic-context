@@ -4,7 +4,7 @@ use super::super::never_ran_tests::{child, completed, direct_model};
 use super::*;
 use crate::summary::account_wait::{SpendHold, TEST_NOW_MS};
 use cortexkit_role_budget::{Period, RefuseReason, Scope, SpendLimit, SpendLimitReached};
-use cortexkit_role_llm_runner::run::RunReason;
+use cortexkit_role_llm_runner::run::{RunReason, RunStatus};
 
 const NOW: i64 = SAME_SEND_WAIT_NOW;
 const MINUTE: i64 = 60_000;
@@ -385,6 +385,42 @@ async fn a_refusal_at_the_limit_holds_the_summary_as_a_pause_does() {
             [Outcome::Cancelled],
             "{case}"
         );
+    }
+}
+
+/// The answers that Third-Party Harnesses recorded for its runner
+/// (`testdata/thalamus-refused-spend-limit-v1`).
+#[tokio::test(start_paused = true)]
+async fn recorded_refusals_at_the_limit_hold_the_summary() {
+    fn recorded<T: serde::de::DeserializeOwned>(name: &str) -> T {
+        let path = format!(
+            "{}/testdata/thalamus-refused-spend-limit-v1/{name}.reply.json",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let body = std::fs::read(&path).unwrap_or_else(|error| panic!("{path}: {error}"));
+        serde_json::from_slice(&body).unwrap_or_else(|error| panic!("{path}: {error}"))
+    }
+    // The clock of the recording, and when its limit starts anew.
+    let (now, reset) = (1_000_000, 2_000_000);
+    for (case, send) in [
+        (
+            "before-the-start",
+            Some(recorded::<SendReply>("before-the-start.send")),
+        ),
+        ("during-the-turn", None),
+    ] {
+        let status: RunStatus = recorded(&format!("{case}.run-status"));
+        let ended = RunResult::new("r1", &status.state).with_error(status.error.unwrap());
+        let client = runner(ended);
+        client.send_answers.lock().unwrap().extend(send.map(Ok));
+        let result = TEST_NOW_MS
+            .scope(now, run(&client, None, &account_wait_send_tests::job()))
+            .await;
+        let Err(SummaryError::AccountWait(wait)) = result else {
+            panic!("{case}: no wait: {result:?}");
+        };
+        assert_eq!(wait.until_ms, reset, "{case}");
+        assert_eq!(wait.spend_limit().unwrap().ends_ms, reset, "{case}");
     }
 }
 

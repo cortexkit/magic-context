@@ -1,0 +1,27 @@
+{
+  "baseline": {
+    "accepted_generation": 0,
+    "applied_generation": 0,
+    "items": [],
+    "rungs": {
+      "system_text": [
+        "on_prefix_rebuild",
+        "on_system_rebuild",
+        "on_history_rebuild",
+        "on_next_view",
+        "immediately"
+      ],
+      "tools": [
+        "on_prefix_rebuild",
+        "on_system_rebuild",
+        "on_history_rebuild",
+        "on_next_view",
+        "immediately"
+      ]
+    },
+    "tool_names": []
+  },
+  "reason": "spend_limit_reached",
+  "run_id": "run_3e23cafd5945de8e60b80dbb",
+  "state": "not_delivered"
+}
