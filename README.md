@@ -372,47 +372,6 @@ Dream execution requires a live OpenCode server (the dreamer creates ephemeral c
 
 ---
 
-### Cache-bust sentinel
-
-`packages/plugin/scripts/cache-bust-sentinel.ts` audits recent OpenCode and Pi/OMP provider requests for cache busts that are not explained by Magic Context's fold, refresh, reduction, flush, force-band, or provider/system-prompt contracts. It joins each provider request to MC's nearest pass record from 30 seconds before through five seconds after the request from `transform_decisions`/`scheduler_history` in `context.db` and the rust-mode `mc_pass_trace`/decision mirror in `store.db`; requests without a matching pass are reported as `no_mc_pass_row`. It opens both databases, OpenCode's database, auth-plugin dumps, Pi/OMP JSONL, and `.pi/pi-llm-debugging`/served-array artifacts read-only. Its only local write is the high-water/dedup state file at `~/.local/share/cortexkit/magic-context/cache-bust-sentinel-state.json` (or the resolved `MAGIC_CONTEXT_STORAGE_DIR`).
-
-Run a single dry pass from the repository root; each new unaccounted bust window is printed as one JSON line:
-
-```sh
-bun packages/plugin/scripts/cache-bust-sentinel.ts --once
-```
-
-Omit `--once` for the built-in one-minute loop, or invoke `--once` from cron/launchd every 1–5 minutes. The template at `packages/plugin/scripts/launchd/com.cortexkit.magic-context.cache-bust-sentinel.plist` uses a five-minute cadence, enables `--send`, deliberately has `RunAtLoad=false`, and is not installed automatically. Replace its `__BUN_PATH__`, `__REPO_ROOT__`, and `__LOG_DIR__` placeholders before loading it. A cron equivalent is:
-
-```cron
-*/5 * * * * cd /path/to/magic-context && /path/to/bun packages/plugin/scripts/cache-bust-sentinel.ts --once --send >> /path/to/cache-bust-sentinel.jsonl 2>> /path/to/cache-bust-sentinel.log
-```
-
-`--send` switches from JSON-line dry-run output to the `prefrontal-core` module's `agent.deliver` subc operation. It sends a high-urgency registry peer message to `agent_b613e5cf2ee55b8c` from the rendered name `mc-cache-bust-sentinel` by default; the request also stamps the sender as session `health-sentinel-mc` on harness `magic-context`. Use `--wake-agent-id` or `--wake-from-agent` to select another target or rendered sender name. Delivered and queued dispositions are counted as accepted, while a repeated committed order for the same delivery id is counted as deduplicated; sender refusals are counted without retrying the delivery id, and malformed replies or idempotency conflicts fail the run. Use `--connection-file`, `--wake-module-id`, `--wake-agent-id`, `--wake-from-agent`, `--state-file`, `--db`, or `--rust-store` only when the corresponding runtime location is non-default.
-
-### Transform latency sentinel
-
-`packages/plugin/scripts/transform-latency-sentinel.ts` monitors OpenCode and Pi Magic Context logs and the dated `ck-mc` module log read-only. Every invocation consumes at most 4 MiB of **new bytes per file**; inode/size watermarks handle rotation and incomplete trailing lines are retried. Its only persistent write is `transform-latency-sentinel-state.json` in the Magic Context storage directory. Per-session alerts cover a p90 above 5 seconds over ten passes within ten minutes, any pass above 12 seconds, transport/module/state-sync timeouts, Rust park transitions, refusals, and sustained module-time climbs over at least twenty passes. Repeats of the same kind require a 50% severity increase or six hours. Alerts carry session ID, peer-roster name (when available, otherwise `session_projects` project identity), pass p50/p90/max, module and plugin medians, and load average. `loadSampledAt` records when load was sampled: historical replay cannot reconstruct historical machine load.
-
-Dry run without delivery: `bun packages/plugin/scripts/transform-latency-sentinel.ts --once`. For historical investigation use `--replay --since 2026-09-28T17:00:00Z --until 2026-09-28T18:15:00Z`; replay reads in 4 MiB chunks without writing a watermark or sending alerts. `--send` delivers one high-urgency peer message per invocation using `agent.deliver`. The five-minute launchd template at `packages/plugin/scripts/launchd/com.cortexkit.magic-context.transform-latency-sentinel.plist` uses `--once --send` and `RunAtLoad=false`; like the other sentinels it is not installed automatically. Replace `__BUN_PATH__`, `__REPO_ROOT__`, and `__LOG_DIR__` with the bun executable, repository root and log directory before bootstrapping it as a LaunchAgent. Use `--opencode-log`, `--pi-log`, `--module-log`, `--db`, `--peer-db`, `--state-file`, and `--connection-file` for non-default locations.
-
-### Dreamer and historian failure sentinel
-
-`packages/plugin/scripts/subagent-failure-sentinel.ts` reads completed `subagent_invocations` from `context.db` with a read-only SQLite connection and a three-second busy timeout. It treats `failed` and `timed_out` as failures; `empty` and `aborted` are separate counts. It reports a previously unseen (subagent, task, normalised error) class over seven days, a task with at least eight runs and a failure share of at least 25% over 24 hours, or a class whose count doubled against the preceding 24 hours. Errors have volatile IDs, numbers, durations, and paths folded into stable classes. Each five-minute run scans at most 501 new and 5,001 recent history rows (including boundary probes); incomplete history suppresses rules whose full window cannot be assessed. Its only local write is the watermark/dedup file `subagent-failure-sentinel-state.json` in the Magic Context storage directory. The watermark resumes by `(ended_at, id)`; a wake is suppressed for six hours unless its class count grows by 50%. It logs run start and summary, including rows examined and whether the scan was bounded. One wake per run lists each rule, task, class, class count, failure share, example error, newest session ID, and empty/aborted counts.
-
-A dry run uses `bun packages/plugin/scripts/subagent-failure-sentinel.ts --once`; use `--db` and `--state-file` to select a fixture database and state file. Without `--once` it loops every minute. The launchd template `packages/plugin/scripts/launchd/com.cortexkit.magic-context.subagent-failure-sentinel.plist` runs every five minutes with `--once --send`, `RunAtLoad=false`, and separate JSONL/stdout and stderr logs. `--send` uses the same high-urgency `prefrontal-core` `agent.deliver` peer message to the Magic Context head as the cache-bust sentinel. To install and activate it on macOS, run **from the repository root** (this does not happen automatically):
-
-```sh
-mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs/cortexkit"
-sed -e "s|__BUN_PATH__|$(command -v bun)|g" \
-    -e "s|__REPO_ROOT__|$(pwd -P)|g" \
-    -e "s|__LOG_DIR__|$HOME/Library/Logs/cortexkit|g" \
-    packages/plugin/scripts/launchd/com.cortexkit.magic-context.subagent-failure-sentinel.plist \
-    > "$HOME/Library/LaunchAgents/com.cortexkit.magic-context.subagent-failure-sentinel.plist"
-launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.cortexkit.magic-context.subagent-failure-sentinel.plist"
-```
-
----
 ## Contributing
 
 Bug reports and pull requests are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) for the approved-issue and harness-coverage rules before starting.

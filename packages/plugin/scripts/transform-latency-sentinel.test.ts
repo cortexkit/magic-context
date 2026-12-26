@@ -21,6 +21,24 @@ const savedSession = (id: string) => JSON.parse(readFileSync(join(root, "state.j
 async function run(now = BASE + 100_000) {
     return runLatencySentinel({ files: [path], stateFile: join(root, "state.json"), db: join(root, "absent.db"), connectionFile: "", send: false, now: () => now, load: () => [1, 2, 3], stdout: () => {}, stderr: () => {} });
 }
+test("delivers alerts to the configured agent", async () => {
+    writeFileSync(path, line("ses_slow", 0, 13000));
+    const calls: unknown[] = [];
+    await runLatencySentinel({
+        files: [path], stateFile: join(root, "state.json"), db: join(root, "absent.db"),
+        connectionFile: "", send: true, wakeAgentId: "agent_0123456789abcdef",
+        now: () => BASE + 100_000, load: () => [0, 0, 0], stdout: () => {}, stderr: () => {},
+        connect: async () => ({
+            async call(_module, _method, params) {
+                calls.push(params);
+                return { result: { disposition: "delivered", committed_order: 1 } };
+            },
+            close() {},
+        }),
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({ agent_id: "agent_0123456789abcdef" });
+});
 test("fixture positives fire for each event kind and quiet session does not", async () => {
     writeFileSync(path, readFileSync(join(import.meta.dir, "fixtures/transform-latency.txt")));
     const result = await run();

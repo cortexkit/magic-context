@@ -89,7 +89,6 @@ const MAX_INTERVAL_MS = 5 * 60_000;
 const DEFAULT_LOOKBACK_MS = 5 * 60_000;
 export const DEFAULT_MAX_WAKE_AGE_MS = 30 * 60_000;
 const IDLE_SESSION_RETENTION_MS = 24 * 60 * 60_000;
-const DEFAULT_WAKE_AGENT_ID = "agent_b613e5cf2ee55b8c";
 const DEFAULT_WAKE_FROM_AGENT = "mc-cache-bust-sentinel";
 const SENTINEL_FROM_SESSION_ID = "health-sentinel-mc";
 const SENTINEL_FROM_HARNESS = "magic-context";
@@ -305,6 +304,18 @@ export class CacheBustSentinelInputError extends Error {
         super(message);
         this.name = "CacheBustSentinelInputError";
     }
+}
+
+export class MissingWakeAgentIdError extends Error {
+    constructor() {
+        super("--send requires --wake-agent-id <id> or MAGIC_CONTEXT_WAKE_AGENT_ID.");
+    }
+}
+
+export function resolveWakeAgentId(send: boolean, value?: string): string {
+    const id = value ?? process.env.MAGIC_CONTEXT_WAKE_AGENT_ID ?? "";
+    if (send && !id.trim()) throw new MissingWakeAgentIdError();
+    return id;
 }
 
 function defaultState(): CacheBustSentinelState {
@@ -532,6 +543,7 @@ export function parseSentinelArgs(argv: string[]): CacheBustSentinelOptions {
         values.set(arg, value);
         index += 1;
     }
+    const wakeAgentId = resolveWakeAgentId(args.includes("--send"), values.get("--wake-agent-id"));
     const storageDir = getMagicContextStorageDir();
     const intervalMs = values.has("--interval-ms")
         ? parsePositiveInteger(values.get("--interval-ms"), "--interval-ms")
@@ -562,7 +574,7 @@ export function parseSentinelArgs(argv: string[]): CacheBustSentinelOptions {
             values.get("--connection-file") ??
             join(getDataDir(), "cortexkit", "run", "subc-connection.json"),
         wakeModuleId: values.get("--wake-module-id"),
-        wakeAgentId: values.get("--wake-agent-id") ?? DEFAULT_WAKE_AGENT_ID,
+        wakeAgentId,
         wakeFromAgent: values.get("--wake-from-agent") ?? DEFAULT_WAKE_FROM_AGENT,
         anthropicDir: values.get("--anthropic-dir"),
         mcLogPath: values.get("--mc-log"),
@@ -1269,7 +1281,7 @@ export class SubcWakeEventTransport implements CacheBustTransport {
     constructor(
         private readonly connectionFile: string,
         private readonly moduleId?: string,
-        private readonly agentId = DEFAULT_WAKE_AGENT_ID,
+        private readonly agentId = "",
         private readonly fromAgent = DEFAULT_WAKE_FROM_AGENT,
         private readonly connect: SubcWakeClientFactory = connectSubcWakeClient,
     ) {}
@@ -1791,10 +1803,10 @@ export async function runSentinelOnce(
 }
 
 async function main(): Promise<void> {
+    const options = parseSentinelArgs(process.argv);
     setStoragePrivatePermissionEnforcement(
         loadPluginConfig(process.cwd()).storage.enforce_private_permissions,
     );
-    const options = parseSentinelArgs(process.argv);
     await runSentinelOnce(options);
     while (!options.once) {
         await Bun.sleep(options.intervalMs);
@@ -1806,8 +1818,13 @@ if (import.meta.main) {
     try {
         await main();
     } catch (error) {
-        console.error(error);
-        process.exitCode = 1;
+        if (error instanceof MissingWakeAgentIdError) {
+            console.error(error.message);
+            process.exitCode = 2;
+        } else {
+            console.error(error);
+            process.exitCode = 1;
+        }
     }
 }
 

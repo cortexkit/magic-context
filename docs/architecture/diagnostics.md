@@ -76,4 +76,53 @@ A cache bust shows up only as a provider bill. Two scripts attribute them from o
 
   `analyze-cache-busts.ts --source astrocyte --session <id>` prints the same classes for one session over the feed's last 24 hours; its store modes read deeper OpenCode 2 and Pi history.
 
+## Maintainer sentinels
+
+Run these commands from the repository root. The sentinels read their inputs and keep their own watermark/dedup state in the Magic Context storage directory. Without `--send` they print alerts rather than delivering them. With `--send`, specify the recipient with `--wake-agent-id <id>` or `MAGIC_CONTEXT_WAKE_AGENT_ID`; the option takes precedence. Delivery uses the `agent.deliver` operation on the subconscious daemon (subc). The cache-bust sentinel also accepts `--wake-from-agent` and `--wake-module-id`.
+
+### Cache-bust sentinel
+
+In addition to the runner lane above, the sentinel joins recent OpenCode and Pi/OMP provider requests to nearby Magic Context pass records and reports unexplained cache-bust windows, including requests with no matching pass. It reads databases and request artifacts without modifying them.
+
+```sh
+bun packages/plugin/scripts/cache-bust-sentinel.ts --once
+```
+
+Omit `--once` for the one-minute loop. For alternate inputs use `--db`, `--rust-store`, `--state-file`, `--connection-file`, `--anthropic-dir`, `--openai-dir`, `--pi-dir`, `--omp-dir`, `--mc-log`, `--ledger-dir`, `--bodies-dir`, or `--runner-data-dir`. Timing controls are `--interval-ms`, `--lookback-ms`, `--max-wake-age-ms`, and `--max-run-ms`.
+
+### Transform latency sentinel
+
+The latency sentinel monitors OpenCode, Pi, module and runner logs for slow passes, timeouts, park transitions, refusals, busy replays and long locks. It reads at most 4 MiB of new data per file per invocation and tracks rotation with watermarks.
+
+```sh
+bun packages/plugin/scripts/transform-latency-sentinel.ts --once
+```
+
+Omit `--once` for the five-minute loop. For historical investigation use `--replay --since <UTC> --until <UTC>`; `--summary` reports last-known-good replay declines. Neither mode sends alerts. Override locations with `--opencode-log`, `--pi-log`, `--module-log`, `--harness-log`, `--pi-runner-log`, `--db`, `--peer-db`, `--state-file`, or `--connection-file`.
+
+### Dreamer and historian failure sentinel
+
+The failure sentinel reads completed `subagent_invocations` in `context.db`, reporting new error classes, elevated failure shares and classes whose count doubled. It bounds scans, suppresses rules without complete history and deduplicates wakes.
+
+```sh
+bun packages/plugin/scripts/subagent-failure-sentinel.ts --once
+```
+
+Omit `--once` for the one-minute loop. Use `--db`, `--state-file`, and `--connection-file` for alternate locations or `--interval-ms` to change the loop interval.
+
+### Installing a launchd sentinel
+
+The three templates in `packages/plugin/scripts/launchd/` run every five minutes with `--once --send`, have `RunAtLoad=false`, and are not installed automatically. Replace `__BUN_PATH__`, `__REPO_ROOT__`, `__LOG_DIR__`, and `__WAKE_AGENT_ID__` before bootstrapping. For example, from the repository root (set `WAKE_AGENT_ID` to the intended recipient):
+
+```sh
+mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs/cortexkit"
+name=com.cortexkit.magic-context.subagent-failure-sentinel
+sed -e "s|__BUN_PATH__|$(command -v bun)|g" \
+    -e "s|__REPO_ROOT__|$(pwd -P)|g" \
+    -e "s|__LOG_DIR__|$HOME/Library/Logs/cortexkit|g" \
+    -e "s|__WAKE_AGENT_ID__|$WAKE_AGENT_ID|g" \
+    "packages/plugin/scripts/launchd/$name.plist" > "$HOME/Library/LaunchAgents/$name.plist"
+launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/$name.plist"
+```
+
 For looking at a session directly: `scripts/tail-view.ts <session_id>` prints messages since the last compartment and marks dropped ones, and the root `scripts/context-dump.ts <session_id>` dumps what Magic Context holds for a session.

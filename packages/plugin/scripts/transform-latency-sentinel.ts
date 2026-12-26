@@ -9,7 +9,7 @@ import {
     setStoragePrivatePermissionEnforcement,
     writeStorageFileAtomicSync,
 } from "../src/shared/storage-permissions";
-import { connectSubcWakeClient, parseAgentDeliverReply, type SubcWakeClientFactory } from "./cache-bust-sentinel";
+import { connectSubcWakeClient, MissingWakeAgentIdError, parseAgentDeliverReply, resolveWakeAgentId, type SubcWakeClientFactory } from "./cache-bust-sentinel";
 import { PREFRONTAL_MODULE_ID } from "./prefrontal-wake-module";
 import { parseStepAnswer, parseStepRender, type StepAnswer } from "./step-render-log";
 
@@ -17,7 +17,6 @@ const HOUR = 3_600_000;
 const WINDOW = 10 * 60_000;
 const ANSWER_WINDOW = 60_000;
 const MAX_BYTES = 4 * 1024 * 1024; // per file, per invocation
-const AGENT_ID = "agent_b613e5cf2ee55b8c";
 type Kind = "p90" | "single" | "timeout" | "park" | "refusal" | "module_climb" | "busy_refusal" | "busy_replay" | "long_lock";
 const BUSY_REPLAY_THRESHOLD = 2;
 const LONG_LOCK_MS = 5_000;
@@ -32,6 +31,7 @@ type Hold = { at: number; site: string; ms: number };
 type State = { version: 1; files: Record<string, Cursor>; sessions: Record<string, Session>; sent: Record<string, Sent>; busy?: Record<string, Record<string, BusyCounts>>; holds?: Hold[]; pendingBusy?: Record<string, number>; lastSummaryDay?: string };
 export type LatencyAlert = { kind: Kind; sessionId: string; name: string; at: string; detail: string; lkgDeclines: Record<string, number>; count: number; p50: number; p90: number; max: number; moduleP50: number | null; moduleP90: number | null; moduleMax: number | null; runnerP50?: number | null; runnerP90?: number | null; runnerMax?: number | null; worstPass?: Pass; pluginP50: number | null; pluginP90: number | null; pluginMax: number | null; busy?: BusyCounts; lock?: { site: string; count: number; p90: number; max: number }; load: number[]; loadSampledAt: string };
 export type LatencyOptions = { files: string[]; stateFile: string; db: string; peerDb?: string; connectionFile: string; send: boolean; now?: () => number; load?: () => number[]; wake?: (content: string, id: string) => Promise<void>;
+    wakeAgentId?: string;
     /** The CortexKit daemon module that delivers the wake; defaults to `prefrontal`. */
     wakeModuleId?: string;
     /** Opens the subc connection a wake is sent on; tests replace it. */
@@ -298,7 +298,7 @@ async function deliver(options: LatencyOptions, content: string, id: string, urg
     try {
         const moduleId = options.wakeModuleId ?? PREFRONTAL_MODULE_ID;
         const reply = await client.call(moduleId, "agent.deliver", {
-            agent_id: AGENT_ID, delivery_id: id,
+            agent_id: options.wakeAgentId, delivery_id: id,
             body: { kind: "peer_message", from_agent: "mc-transform-latency-sentinel", from_session_id: "health-sentinel-mc", from_harness: "magic-context", content, one_way: true }, urgency,
         }, { identity: { project_root: process.cwd(), harness: "magic-context", session: "health-sentinel-mc" }, consumerIdentity: null, timeoutMs: 15_000 });
         parseAgentDeliverReply(reply);
@@ -367,17 +367,18 @@ export async function runLatencySentinel(options: LatencyOptions): Promise<{ ale
 
 if (import.meta.main) {
     try {
-        setStoragePrivatePermissionEnforcement(
-            loadPluginConfig(process.cwd()).storage.enforce_private_permissions,
-        );
         const args = process.argv.slice(2);
         const values = new Map<string, string>();
-        const flags = new Set(["--opencode-log", "--pi-log", "--module-log", "--harness-log", "--pi-runner-log", "--db", "--peer-db", "--state-file", "--connection-file", "--since", "--until"]);
+        const flags = new Set(["--opencode-log", "--pi-log", "--module-log", "--harness-log", "--pi-runner-log", "--db", "--peer-db", "--state-file", "--connection-file", "--since", "--until", "--wake-agent-id"]);
         for (let i = 0; i < args.length; i++) {
             if (args[i] === "--once" || args[i] === "--send" || args[i] === "--replay" || args[i] === "--summary") continue;
             if (!flags.has(args[i]) || !args[i + 1] || args[i + 1].startsWith("--")) throw new Error(`invalid argument: ${args[i]}`);
             values.set(args[i], args[++i]);
         }
+        const wakeAgentId = resolveWakeAgentId(args.includes("--send"), values.get("--wake-agent-id"));
+        setStoragePrivatePermissionEnforcement(
+            loadPluginConfig(process.cwd()).storage.enforce_private_permissions,
+        );
         const replay = args.includes("--replay");
         if ((replay || args.includes("--summary")) && args.includes("--send")) throw new Error("replay and summary cannot send alerts");
         const storage = getMagicContextStorageDir();
@@ -389,7 +390,7 @@ if (import.meta.main) {
                 values.get("--harness-log") ?? join(homedir(), `.local/share/cortexkit/thalamus-harness/logs/thalamus-harness.${date}.log`),
                 values.get("--pi-runner-log") ?? join(homedir(), `.local/share/cortexkit/thalamus-pi/logs/thalamus-pi.${date}.log`)],
             db: values.get("--db") ?? join(storage, "context.db"), stateFile: values.get("--state-file") ?? join(storage, "transform-latency-sentinel-state.json"),
-            connectionFile: values.get("--connection-file") ?? join(getDataDir(), "cortexkit/run/subc-connection.json"), send: args.includes("--send"), replay, summary: args.includes("--summary"),
+            connectionFile: values.get("--connection-file") ?? join(getDataDir(), "cortexkit/run/subc-connection.json"), send: args.includes("--send"), wakeAgentId, replay, summary: args.includes("--summary"),
             since: values.has("--since") ? Date.parse(values.get("--since")!) : undefined, until: values.has("--until") ? Date.parse(values.get("--until")!) : undefined,
         };
         if (options.since !== undefined && !Number.isFinite(options.since) || options.until !== undefined && !Number.isFinite(options.until)) throw new Error("invalid UTC range");
@@ -401,5 +402,8 @@ if (import.meta.main) {
             if (args.includes("--once") || replay || options.summary) break;
             await Bun.sleep(300_000);
         } while (true);
-    } catch (error) { console.error(error); process.exitCode = 1; }
+    } catch (error) {
+        if (error instanceof MissingWakeAgentIdError) { console.error(error.message); process.exitCode = 2; }
+        else { console.error(error); process.exitCode = 1; }
+    }
 }

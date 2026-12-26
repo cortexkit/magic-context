@@ -8,14 +8,13 @@ import {
     setStoragePrivatePermissionEnforcement,
     writeStorageFileAtomicSync,
 } from "../src/shared/storage-permissions";
-import { connectSubcWakeClient, parseAgentDeliverReply, type SubcWakeClientFactory } from "./cache-bust-sentinel";
+import { connectSubcWakeClient, MissingWakeAgentIdError, parseAgentDeliverReply, resolveWakeAgentId, type SubcWakeClientFactory } from "./cache-bust-sentinel";
 import { PREFRONTAL_MODULE_ID } from "./prefrontal-wake-module";
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 const MAX_NEW = 500;
 const MAX_HISTORY = 5_000;
-const AGENT_ID = "agent_b613e5cf2ee55b8c";
 // A primary attempt that fails is followed by its fallback attempt, which ends
 // later. Rows are judged only once they are this old, which gives the fallback
 // time to finish before its outcome is checked.
@@ -70,6 +69,7 @@ export type FailureSentinelOptions = {
     stateFile: string;
     connectionFile: string;
     send: boolean;
+    wakeAgentId?: string;
     /** How long a row must have ended before it is judged; see DEFAULT_SETTLE_MS. */
     settleMs?: number;
     now?: () => number;
@@ -290,7 +290,7 @@ async function deliver(options: FailureSentinelOptions, content: string, id: str
     try {
         const moduleId = options.wakeModuleId ?? PREFRONTAL_MODULE_ID;
         const reply = await client.call(moduleId, "agent.deliver", {
-            agent_id: AGENT_ID, delivery_id: id,
+            agent_id: options.wakeAgentId, delivery_id: id,
             body: { kind: "peer_message", from_agent: "mc-subagent-failure-sentinel",
                 from_session_id: "health-sentinel-mc", from_harness: "magic-context", content,
                 // A script sends this, so replies cannot reach it.
@@ -381,16 +381,17 @@ export async function runFailureSentinel(options: FailureSentinelOptions): Promi
 
 function parseArgs(args: string[]): FailureSentinelOptions & { once: boolean; interval: number } {
     const values = new Map<string, string>();
-    const flags = new Set(["--db", "--state-file", "--connection-file", "--interval-ms"]);
+    const flags = new Set(["--db", "--state-file", "--connection-file", "--interval-ms", "--wake-agent-id"]);
     for (let i = 0; i < args.length; i++) {
         if (args[i] === "--once" || args[i] === "--send") continue;
         if (!flags.has(args[i]) || !args[i + 1] || args[i + 1].startsWith("--")) throw new Error(`invalid argument: ${args[i]}`);
         values.set(args[i], args[++i]);
     }
+    const wakeAgentId = resolveWakeAgentId(args.includes("--send"), values.get("--wake-agent-id"));
     const interval = values.has("--interval-ms") ? Number(values.get("--interval-ms")) : 60_000;
     if (!Number.isSafeInteger(interval) || interval < 60_000 || interval > 300_000) throw new Error("interval must be 60000–300000 ms");
     const storage = getMagicContextStorageDir();
-    return { once: args.includes("--once"), send: args.includes("--send"), interval,
+    return { once: args.includes("--once"), send: args.includes("--send"), interval, wakeAgentId,
         db: values.get("--db") ?? join(storage, "context.db"),
         stateFile: values.get("--state-file") ?? join(storage, "subagent-failure-sentinel-state.json"),
         connectionFile: values.get("--connection-file") ?? join(getDataDir(), "cortexkit", "run", "subc-connection.json") };
@@ -398,14 +399,17 @@ function parseArgs(args: string[]): FailureSentinelOptions & { once: boolean; in
 
 if (import.meta.main) {
     try {
+        const options = parseArgs(process.argv.slice(2));
         setStoragePrivatePermissionEnforcement(
             loadPluginConfig(process.cwd()).storage.enforce_private_permissions,
         );
-        const options = parseArgs(process.argv.slice(2));
         do {
             await runFailureSentinel(options);
             if (options.once) break;
             await Bun.sleep(options.interval);
         } while (true);
-    } catch (error) { console.error(error); process.exitCode = 1; }
+    } catch (error) {
+        if (error instanceof MissingWakeAgentIdError) { console.error(error.message); process.exitCode = 2; }
+        else { console.error(error); process.exitCode = 1; }
+    }
 }

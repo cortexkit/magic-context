@@ -288,6 +288,25 @@ test("one wake contains all alerting classes and uses the persisted watermark", 
     expect(JSON.parse(readFileSync(join(root, "state.json"), "utf8")).cursor.id).toBe(2);
 });
 
+test("delivers alerts to the configured agent", async () => {
+    add("failed", NOW - 1_000, "permission denied 17");
+    const calls: unknown[] = [];
+    await runFailureSentinel({
+        db: join(root, "context.db"), stateFile: join(root, "state.json"),
+        connectionFile: join(root, "none"), send: true, wakeAgentId: "agent_0123456789abcdef",
+        settleMs: 0, now: () => NOW, stderr: () => {},
+        connect: async () => ({
+            async call(_module, _method, params) {
+                calls.push(params);
+                return { result: { disposition: "delivered", committed_order: 1 } };
+            },
+            close() {},
+        }),
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({ agent_id: "agent_0123456789abcdef" });
+});
+
 test("watermark resumes equal timestamps by id and bounds a backlog", async () => {
     for (let i = 0; i < 503; i++) add("completed");
     const first = await run();

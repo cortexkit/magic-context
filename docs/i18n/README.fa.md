@@ -398,47 +398,6 @@ ck-mutate run --only ts-schema-fence-refuses-newer-database
 
 ---
 
-### نشانگر بی‌اعتبارشدن کش
-
-`packages/plugin/scripts/cache-bust-sentinel.ts` درخواست‌های اخیر OpenCode و ارائه‌دهنده‌های Pi/OMP را بررسی می‌کند تا موارد بی‌اعتبارشدن کش را پیدا کند که با قراردادهای fold، refresh، reduction، flush، force-band یا provider/system-prompt در Magic Context توضیح داده نمی‌شوند. هر درخواست ارائه‌دهنده را به نزدیک‌ترین رکورد گذر MC، از ۳۰ ثانیه پیش تا ۵ ثانیه پس از درخواست، وصل می‌کند: داده‌های `transform_decisions`/`scheduler_history` در `context.db` و ردّ `mc_pass_trace`/آینهٔ تصمیم در حالت Rust در `store.db`. اگر رکورد گذر متناظر پیدا نشود، `no_mc_pass_row` گزارش می‌شود. پایگاه دادهٔ MC، پایگاه دادهٔ OpenCode، dumpهای افزونهٔ احراز هویت، فایل‌های JSONLِ Pi/OMP و artifactهای `.pi/pi-llm-debugging`/آرایه‌های سرو‌شده را فقط می‌خواند. تنها چیزی که می‌نویسد فایل وضعیتِ آخرین‌مقدار/جلوگیری از تکرار در `~/.local/share/cortexkit/magic-context/cache-bust-sentinel-state.json` (یا مسیر تعیین‌شده با `MAGIC_CONTEXT_STORAGE_DIR`) است.
-
-برای یک اجرای آزمایشی از ریشهٔ مخزن استفاده کن؛ هر پنجرهٔ تازه و توضیح‌داده‌نشدهٔ بی‌اعتبارشدن کش در یک خط JSON چاپ می‌شود:
-
-```sh
-bun packages/plugin/scripts/cache-bust-sentinel.ts --once
-```
-
-برای اجرای یک‌دقیقه‌ای داخلی، `--once` را حذف کن؛ یا آن را هر ۱ تا ۵ دقیقه با cron/launchd اجرا کن. الگوی `packages/plugin/scripts/launchd/com.cortexkit.magic-context.cache-bust-sentinel.plist` هر پنج دقیقه اجرا می‌شود، `--send` را روشن می‌کند، `RunAtLoad=false` دارد و خودکار نصب نمی‌شود. پیش از بارگذاری، جای‌نگهدارهای `__BUN_PATH__`، `__REPO_ROOT__` و `__LOG_DIR__` را عوض کن. نمونهٔ cron:
-
-```cron
-*/5 * * * * cd /path/to/magic-context && /path/to/bun packages/plugin/scripts/cache-bust-sentinel.ts --once --send >> /path/to/cache-bust-sentinel.jsonl 2>> /path/to/cache-bust-sentinel.log
-```
-
-`--send` خروجی آزمایشیِ خط‌به‌خط JSON را به عملیات `agent.deliver` در ماژول `prefrontal-core` تبدیل می‌کند. به‌طور پیش‌فرض از نام نمایشی `mc-cache-bust-sentinel` یک پیام همتای با اولویت بالا در registry به `agent_b613e5cf2ee55b8c` می‌فرستد؛ نشست فرستنده نیز `health-sentinel-mc` و محیط اجرایش `magic-context` ثبت می‌شود. برای انتخاب گیرنده یا نام نمایشی دیگری از `--wake-agent-id` یا `--wake-from-agent` استفاده کن. پاسخ‌های پذیرفته‌شده و در صف، موفق شمرده می‌شوند؛ سفارش تکراریِ ثبت‌شده با همان شناسهٔ تحویل تکراری شمرده می‌شود. رد فرستنده بدون تلاش دوباره برای همان شناسه ثبت می‌شود و پاسخ نامعتبر یا تعارض idempotency اجرا را ناموفق می‌کند. `--connection-file`، `--wake-module-id`، `--wake-agent-id`، `--wake-from-agent`، `--state-file`، `--db` یا `--rust-store` را فقط وقتی به کار ببر که مسیر runtime مربوطه پیش‌فرض نیست.
-
-### نشانگر تأخیر تبدیل
-
-`packages/plugin/scripts/transform-latency-sentinel.ts` گزارش‌های Magic Context در OpenCode و Pi و گزارش تاریخ‌دار ماژول `ck-mc` را فقط می‌خواند. هر بار اجرا حداکثر ۴ مگابایت **بایت تازه برای هر فایل** می‌خواند؛ watermarkهای inode/اندازه چرخش فایل را تشخیص می‌دهند و خط‌های ناقص انتهایی را دوباره می‌خوانند. تنها نوشتهٔ ماندگارش `transform-latency-sentinel-state.json` در پوشهٔ ذخیره‌سازی Magic Context است. هشدارهای هر نشست این موارد را پوشش می‌دهند: p90 بیش از ۵ ثانیه در ده گذر طی ده دقیقه، هر گذر بیش از ۱۲ ثانیه، پایان مهلت انتقال/ماژول/همگام‌سازی وضعیت، گذارهای park در Rust، ردها و افزایش پیوستهٔ زمان ماژول در دست‌کم بیست گذر. هشدار هم‌نوع دوباره فقط با افزایش شدت ۵۰درصدی یا پس از شش ساعت ارسال می‌شود. هر هشدار شناسهٔ نشست، نام فهرست همتاها (اگر موجود نباشد، شناسهٔ پروژه در `session_projects`)، p50/p90/بیشینهٔ گذر، میانهٔ زمان ماژول و افزونه و میانگین بار سیستم را دارد. `loadSampledAt` زمان نمونه‌برداری بار را ثبت می‌کند؛ بازپخش تاریخی نمی‌تواند بار تاریخی دستگاه را بازسازی کند.
-
-اجرای آزمایشی بدون ارسال: `bun packages/plugin/scripts/transform-latency-sentinel.ts --once`. برای بررسی گذشته از `--replay --since 2026-09-28T17:00:00Z --until 2026-09-28T18:15:00Z` استفاده کن؛ بازپخش داده را در قطعه‌های ۴ مگابایتی می‌خواند، بی‌آنکه watermark بنویسد یا هشداری بفرستد. `--send` در هر اجرا با `agent.deliver` یک پیام همتای با اولویت بالا می‌فرستد. الگوی launchd پنج‌دقیقه‌ای در `packages/plugin/scripts/launchd/com.cortexkit.magic-context.transform-latency-sentinel.plist` از `--once --send` و `RunAtLoad=false` استفاده می‌کند؛ مانند نشانگرهای دیگر، خودکار نصب نمی‌شود. پیش از ثبت به‌عنوان LaunchAgent، `__BUN_PATH__`، `__REPO_ROOT__` و `__LOG_DIR__` را با مسیر فایل اجرایی bun، ریشهٔ مخزن و پوشهٔ گزارش‌ها جایگزین کن. برای مسیرهای غیراستاندارد از `--opencode-log`، `--pi-log`، `--module-log`، `--db`، `--peer-db`، `--state-file` و `--connection-file` استفاده کن.
-
-### نشانگر شکست عامل رؤیاپرداز و تاریخ‌نگار
-
-`packages/plugin/scripts/subagent-failure-sentinel.ts` ردیف‌های کامل‌شدهٔ `subagent_invocations` را از `context.db` با اتصال فقط‌خواندنی SQLite و مهلت انتظار قفل سه‌ثانیه‌ای می‌خواند. وضعیت‌های `failed` و `timed_out` را شکست می‌شمارد؛ `empty` و `aborted` جداگانه شمرده می‌شوند. این ابزار طی هفت روز یک دستهٔ خطای تازه (عامل فرزند، کار، خطای نرمال‌شده)، کاری با دست‌کم هشت اجرا و سهم شکست حداقل ۲۵٪ در ۲۴ ساعت، یا دسته‌ای را گزارش می‌کند که شمارش آن نسبت به ۲۴ ساعت پیش دو برابر شده باشد. شناسه‌ها، عددها، مدت‌ها و مسیرهای متغیر خطاها به دسته‌های باثبات تبدیل می‌شوند. هر اجرای پنج‌دقیقه‌ای حداکثر ۵۰۱ ردیف تازه و ۵٬۰۰۱ ردیف تاریخچهٔ اخیر را می‌خواند (شامل ردیف‌های مرزی)؛ اگر تاریخچه ناقص باشد، قواعدی که بازهٔ کاملشان قابل سنجش نیست اجرا نمی‌شوند. تنها نوشتهٔ محلی فایل watermark/جلوگیری از تکرار `subagent-failure-sentinel-state.json` در پوشهٔ ذخیره‌سازی Magic Context است. ادامهٔ watermark بر پایهٔ `(ended_at, id)` انجام می‌شود؛ ارسال هشدار برای شش ساعت متوقف می‌ماند، مگر اینکه شمار دسته ۵۰٪ رشد کند. آغاز و خلاصهٔ اجرا، از جمله تعداد ردیف‌های بررسی‌شده و محدودبودن اسکن، ثبت می‌شود. در هر اجرا حداکثر یک پیام بیدارباش می‌فرستد که قاعده، کار، دسته، شمار دسته، سهم شکست، نمونهٔ خطا، تازه‌ترین شناسهٔ نشست و تعداد وضعیت‌های empty/aborted را فهرست می‌کند.
-
-اجرای آزمایشی با `bun packages/plugin/scripts/subagent-failure-sentinel.ts --once` انجام می‌شود؛ برای انتخاب پایگاه دادهٔ fixture و فایل وضعیت از `--db` و `--state-file` استفاده کن. بدون `--once` هر دقیقه تکرار می‌شود. الگوی launchd در `packages/plugin/scripts/launchd/com.cortexkit.magic-context.subagent-failure-sentinel.plist` هر پنج دقیقه با `--once --send` اجرا می‌شود، `RunAtLoad=false` دارد و گزارش‌های JSONL/stdout و stderr را جداگانه ذخیره می‌کند. `--send` همان پیام همتای `agent.deliver` با اولویت بالای `prefrontal-core` را، مانند نشانگر بی‌اعتبارشدن کش، به عامل اصلی Magic Context می‌فرستد. برای نصب و فعال‌سازی در macOS، (این کار خودکار انجام نمی‌شود) فرمان‌های زیر را **از ریشهٔ مخزن** اجرا کن:
-
-```sh
-mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs/cortexkit"
-sed -e "s|__BUN_PATH__|$(command -v bun)|g" \
-    -e "s|__REPO_ROOT__|$(pwd -P)|g" \
-    -e "s|__LOG_DIR__|$HOME/Library/Logs/cortexkit|g" \
-    packages/plugin/scripts/launchd/com.cortexkit.magic-context.subagent-failure-sentinel.plist \
-    > "$HOME/Library/LaunchAgents/com.cortexkit.magic-context.subagent-failure-sentinel.plist"
-launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.cortexkit.magic-context.subagent-failure-sentinel.plist"
-```
-
----
 ## مشارکت
 
 گزارش باگ و pull request پذیرفته می‌شود. پیش از شروع، [CONTRIBUTING.md](../../CONTRIBUTING.md) را دربارهٔ قواعد مسئله‌های تأییدشده و پوشش محیط‌های اجرا بخوان.

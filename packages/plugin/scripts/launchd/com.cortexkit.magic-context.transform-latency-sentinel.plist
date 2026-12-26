@@ -10,6 +10,8 @@
     <string>__REPO_ROOT__/packages/plugin/scripts/transform-latency-sentinel.ts</string>
     <string>--once</string>
     <string>--send</string>
+    <string>--wake-agent-id</string>
+    <string>__WAKE_AGENT_ID__</string>
   </array>
   <key>WorkingDirectory</key>
   <string>__REPO_ROOT__</string>

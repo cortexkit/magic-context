@@ -64,9 +64,9 @@
     },
     {
       "name": "agent-and-session-both-bound",
-      "event": { "at_ms": 1788604869000, "level": "info", "logger": "prefrontal-core.wake", "bound": [["agent", "agent_ab64ea0873bbee0c"], ["session", "opencode:ses_abc"]],
+      "event": { "at_ms": 1788604869000, "level": "info", "logger": "prefrontal-core.wake", "bound": [["agent", "agent_0123456789abcdef"], ["session", "opencode:ses_abc"]],
                  "message": "delivered", "fields": [["lane", "notice"], ["ms", "22"]] },
-      "line": "2026-09-05T10:41:09.000Z INFO  prefrontal-core.wake: [agent=agent_ab64ea0873bbee0c session=opencode:ses_abc] delivered lane=notice ms=22",
+      "line": "2026-09-05T10:41:09.000Z INFO  prefrontal-core.wake: [agent=agent_0123456789abcdef session=opencode:ses_abc] delivered lane=notice ms=22",
       "note": "bound fields render in the order they were bound, never sorted"
     },
     {

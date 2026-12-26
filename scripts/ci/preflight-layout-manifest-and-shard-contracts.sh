@@ -7,6 +7,8 @@ check docs-layout bash scripts/check-docs-layout.sh
 check docs-layout-tests bash scripts/check-docs-layout.test.sh
 check home-path-names python3 scripts/check-home-path-names.py
 check home-path-names-tests python3 scripts/check-home-path-names.test.py -v
+check agent-ids python3 scripts/check-agent-ids.py
+check agent-ids-tests python3 scripts/check-agent-ids.test.py -v
 check test-timing python3 scripts/check-test-timing.py
 check test-timing-tests python3 scripts/check-test-timing.test.py -v
 check cargo-pins-self-test python3 scripts/cargo-lock-pins.py --self-test

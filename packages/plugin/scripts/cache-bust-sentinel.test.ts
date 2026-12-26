@@ -90,7 +90,7 @@ function options(stateFile: string): CacheBustSentinelOptions {
         rustStorePath: join(stateFile, "missing-store.db"),
         connectionFile: join(stateFile, "missing-subc.json"),
         wakeModuleId: "prefrontal",
-        wakeAgentId: "agent_b613e5cf2ee55b8c",
+        wakeAgentId: "agent_0123456789abcdef",
         wakeFromAgent: "mc-cache-bust-sentinel",
     };
 }
@@ -1030,7 +1030,7 @@ describe("agent.deliver contract", () => {
         const event = eventForWindow(window, "/tmp", state) as CacheBustEvent;
         const complete = agentDeliverRequest(
             event,
-            "agent_b613e5cf2ee55b8c",
+            "agent_0123456789abcdef",
             "mc-cache-bust-sentinel",
         );
         const refusal = {
@@ -1054,7 +1054,7 @@ describe("agent.deliver contract", () => {
         }
     });
 
-    test("defaults registry ids and accepts target and sender overrides", () => {
+    test("accepts target and sender overrides", () => {
         const defaults = parseSentinelArgs(["bun", "cache-bust-sentinel.ts", "--once"]);
         const override = parseSentinelArgs([
             "bun",
@@ -1070,7 +1070,7 @@ describe("agent.deliver contract", () => {
 
         // With no module given, delivery defaults to prefrontal.
         expect(defaults.wakeModuleId).toBeUndefined();
-        expect(defaults.wakeAgentId).toBe("agent_b613e5cf2ee55b8c");
+        expect(defaults.wakeAgentId).toBe(process.env.MAGIC_CONTEXT_WAKE_AGENT_ID ?? "");
         expect(defaults.wakeFromAgent).toBe("mc-cache-bust-sentinel");
         expect(override.wakeModuleId).toBe("fixture-module");
         expect(override.wakeAgentId).toBe("agent_override");
