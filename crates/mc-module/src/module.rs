@@ -937,11 +937,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         );
                         if session.as_ref().is_some_and(Session::compacting) {
                             if retry_save {
-                                retry_checkpoint(
-                                    inner.store.as_deref(),
-                                    session.as_ref(),
-                                    &mut saved,
-                                );
+                                retry_checkpoint(session.as_mut(), &mut saved);
                             }
                             // The next Setup starts from the stores.
                             session = None;
