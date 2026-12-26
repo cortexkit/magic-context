@@ -315,11 +315,10 @@ fn refuses_a_misnumbered_summary_before_copying_any_summary_or_project_link() {
     let snapshot = legacy();
     oc_summary(&snapshot, 2, (1, "a"), (1, "a"));
     oc_summary(&snapshot, 7, (2, "b"), (4, "d"));
-    // The list numbers another row at the summary's end, and "d" one place
-    // later: the stored numbering no longer matches, unlike a message the
-    // list merely leaves out.
+    // The list has the summary's last message before its first one, so
+    // neither the stored numbers nor the ids say which rows it covers.
     let list = list(
-        json!([{"mid":"a","entry":1}, {"mid":"b","entry":2}, {"mid":"x","entry":4}, {"mid":"d","entry":5}]),
+        json!([{"mid":"a","entry":1}, {"mid":"d","entry":2}, {"mid":"b","entry":3}, {"mid":"x","entry":4}]),
     );
     with_destination(|db| {
         let result = copy(db, &snapshot, &run("opencode2", "opencode2"), &list);

@@ -238,6 +238,7 @@ fn plugin(
         summaries,
         &[],
         &HashSet::new(),
+        &mut false,
     )?;
     Ok(mapped(&positions))
 }

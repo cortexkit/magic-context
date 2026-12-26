@@ -59,6 +59,10 @@ enum Mapping {
     /// Stored ordinals translate through the message 0.49 recorded at each
     /// ordinal (`message_history_source`) to that message's list entry.
     History,
+    /// The list numbers rows 0.49 didn't, and no usable record says which
+    /// message a stored ordinal names. Summaries sit where their own ids are;
+    /// a bare ordinal has no place.
+    Ids,
 }
 
 /// The `message_history_source` rows of a session: the ordinal 0.49 gave each
@@ -209,6 +213,7 @@ impl Positions<'_> {
                 numbering.range((start - offset).max(1), end - offset)
             }
             Mapping::History => self.history.as_ref()?.range(self.rows, start, end),
+            Mapping::Ids => None,
         }
     }
 
@@ -653,6 +658,7 @@ fn map_history(
     }
     let converted_plugin = harness == "opencode" && matches!(mapping, Mapping::Plugin(_));
     let retry = converted_plugin.then(|| summaries.clone());
+    let mut by_ids = false;
     let (mapping, mapped) = match translate_summaries(
         out,
         harness,
@@ -660,7 +666,9 @@ fn map_history(
         summaries,
         &provenance,
         &added,
+        &mut by_ids,
     ) {
+        Ok(mapped) if by_ids && !out.history().usable => (Mapping::Ids, mapped),
         // Summaries that fit the list's own numbering keep it, but an
         // OpenCode 2 chat whose list numbers rows 0.49 didn't translates
         // its other ordinals through the messages 0.49 recorded.
@@ -683,6 +691,7 @@ fn map_history(
                 summaries,
                 &provenance,
                 &added,
+                &mut by_ids,
             ) {
                 Ok(mapped) => {
                     tracing::info!(
@@ -863,9 +872,10 @@ fn translate_summaries(
     summaries: Vec<StoredSummary>,
     provenance: &[(i64, String)],
     added: &HashSet<String>,
+    by_ids: &mut bool,
 ) -> Result<Vec<SummaryPosition>, Refusal> {
     let (slots, offset): (Vec<_>, _) = match mapping {
-        Mapping::Native | Mapping::History => (Vec::new(), 0),
+        Mapping::Native | Mapping::History | Mapping::Ids => (Vec::new(), 0),
         Mapping::Plugin(numbering) => (numbering.plugin_slots().collect(), 0),
         Mapping::Omp(numbering, offset) => (numbering.plugin_slots().collect(), *offset),
     };
@@ -926,8 +936,33 @@ fn translate_summaries(
             }
 
             let entries = match mapping {
-                Mapping::Native => native_span(out, &native_entries, &mapped)?,
-                Mapping::History => history_span(out, added, &mapped)?,
+                // Third-Party Harnesses lists prompts that OpenCode's own
+                // conversion had lost. 0.49 never counted them, so each one
+                // moves every later summary written in OpenCode 2 by one.
+                Mapping::Native => match native_span(out, &native_entries, &mapped) {
+                    Some(listed) => listed,
+                    None => {
+                        let recorded = history_span(out, added, &mapped);
+                        *by_ids |= recorded.is_none();
+                        match recorded.or_else(|| id_span(out, &mapped).map(Some)) {
+                            Some(listed) => listed,
+                            None => {
+                                let listed = listed_span(&native_entries, start, end);
+                                log_unanchored(out, &mapped, listed);
+                                return Err(unanchored(sequence));
+                            }
+                        }
+                    }
+                },
+                Mapping::History => match history_span(out, added, &mapped) {
+                    Some(listed) => listed,
+                    None => {
+                        let listed = out.history().range(out.rows, start, end);
+                        log_unanchored(out, &mapped, listed);
+                        return Err(unanchored(sequence));
+                    }
+                },
+                Mapping::Ids => unreachable!("chosen only after the summaries are placed"),
                 Mapping::Plugin(_) | Mapping::Omp(_, _) => {
                     let first = ((start - offset).max(1) - 1) as usize;
                     let end_exclusive = (end - offset) as usize;
@@ -1023,25 +1058,29 @@ fn unlisted(out: &Positions<'_>, slot: &PluginSlot<'_>) -> bool {
     !slot.mid.is_empty() && out.row_for(slot.mid).is_none()
 }
 
-/// The listed entries a native summary covers, or none when the list carries
-/// none of its messages. The runner's list leaves out messages with nothing
-/// to send (an empty user message), so an ordinal can have no listed row
-/// while the rows around it keep their stored ordinals. A boundary on such an
-/// ordinal moves to the nearest listed row inside the range. A boundary id
-/// the list does carry must sit at exactly the stored ordinal: anywhere else
-/// means the numbering differs.
+/// The first and last listed entries from `start` through `end`.
+fn listed_span(entries: &[i64], start: i64, end: i64) -> Option<(i64, i64)> {
+    let from = entries.partition_point(|&entry| entry < start);
+    let through = entries.partition_point(|&entry| entry <= end);
+    let listed = &entries[from..through];
+    listed.first().copied().zip(listed.last().copied())
+}
+
+/// The listed entries a native summary covers: `Some(None)` when the list
+/// carries none of its messages, `None` when the stored ordinals aren't the
+/// list's. The runner's list leaves out messages with nothing to send (an
+/// empty user message), so an ordinal can have no listed row while the rows
+/// around it keep their stored ordinals. A boundary on such an ordinal moves
+/// to the nearest listed row inside the range. A boundary id the list does
+/// carry must sit at exactly the stored ordinal: anywhere else means the
+/// numbering differs.
 fn native_span(
     out: &Positions<'_>,
     entries: &[i64],
     summary: &SummaryPosition,
-) -> Result<Option<(i64, i64)>, Refusal> {
+) -> Option<Option<(i64, i64)>> {
     let (start, end) = (summary.start_message, summary.end_message);
-    let from = entries.partition_point(|&entry| entry < start);
-    let through = entries.partition_point(|&entry| entry <= end);
-    let listed = entries[from..through]
-        .first()
-        .copied()
-        .zip(entries[from..through].last().copied());
+    let listed = listed_span(entries, start, end);
     let anchored = |ordinal: i64, nearest: Option<i64>, stored: &str| {
         if nearest == Some(ordinal) {
             out.row_for(stored) == Some(out.rows_by_entry[&(ordinal as u64)])
@@ -1049,18 +1088,15 @@ fn native_span(
             out.row_for(stored).is_none()
         }
     };
-    if !anchored(start, listed.map(|span| span.0), &summary.start_message_id)
-        || !anchored(end, listed.map(|span| span.1), &summary.end_message_id)
-    {
-        log_unanchored(out, summary, listed);
-        return Err(unanchored(summary.sequence));
-    }
-    Ok(listed)
+    (anchored(start, listed.map(|span| span.0), &summary.start_message_id)
+        && anchored(end, listed.map(|span| span.1), &summary.end_message_id))
+    .then_some(listed)
 }
 
 /// The listed entries a summary covers when its stored ordinals are read
-/// through the messages 0.49 recorded at them. Each stored boundary must name
-/// the summary's own boundary message there, with one exception at the end: a
+/// through the messages 0.49 recorded at them, or `None` when that record
+/// doesn't confirm both boundaries. Each stored boundary must name the
+/// summary's own boundary message there, with one exception at the end: a
 /// message whose text the OpenCode 2 conversion split into a row of its own
 /// (a `synthetic` row right after it) owns that row, so 0.49 may store the
 /// split row's ordinal as the end while the end id names the message.
@@ -1068,7 +1104,7 @@ fn history_span(
     out: &Positions<'_>,
     added: &HashSet<String>,
     summary: &SummaryPosition,
-) -> Result<Option<(i64, i64)>, Refusal> {
+) -> Option<Option<(i64, i64)>> {
     let history = out.history();
     let (start, end) = (summary.start_message, summary.end_message);
     let names = |ordinal: i64, stored: &str| {
@@ -1084,14 +1120,22 @@ fn history_span(
             row == Some(owner + 1) && added.contains(mid) && names(end - 1, &summary.end_message_id)
         })
     };
-    if !history.usable
-        || !names(start, &summary.start_message_id)
-        || !(names(end, &summary.end_message_id) || owns_split_row())
-    {
-        log_unanchored(out, summary, history.range(out.rows, start, end));
-        return Err(unanchored(summary.sequence));
-    }
-    Ok(history.range(out.rows, start, end))
+    (history.usable
+        && names(start, &summary.start_message_id)
+        && (names(end, &summary.end_message_id) || owns_split_row()))
+    .then(|| history.range(out.rows, start, end))
+}
+
+/// The listed entries from a summary's first message through its last, found
+/// by their ids alone. Both have to be listed, in this order. That the
+/// summaries don't overlap is checked for all of them together.
+fn id_span(out: &Positions<'_>, summary: &SummaryPosition) -> Option<(i64, i64)> {
+    let entry = |mid: &str| out.rows[out.row_for(mid)?].entry.map(|entry| entry as i64);
+    let span = (
+        entry(&summary.start_message_id)?,
+        entry(&summary.end_message_id)?,
+    );
+    (span.0 <= span.1).then_some(span)
 }
 
 /// Two ids name one message: the same id, or the same list row.
