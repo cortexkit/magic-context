@@ -576,8 +576,8 @@ impl Managed {
                 now,
                 state.is_some_and(|state| state.refusal().is_some()),
             );
-            if let Some(tiers) = state.and_then(ProjectState::tiers) {
-                return Some((tiers.clone(), true));
+            if let Some(tiers) = state.and_then(|state| self.last_good(state)) {
+                return Some((tiers, true));
             }
             !fallback
         } else {
@@ -637,12 +637,22 @@ impl Managed {
         if self.projects_unsupported.load(Ordering::Relaxed) {
             return None;
         }
-        self.projects
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(id)?
-            .tiers()
-            .cloned()
+        let projects = self.projects.lock().unwrap_or_else(PoisonError::into_inner);
+        self.last_good(projects.get(id)?)
+    }
+
+    /// The tiers of a project's last good view. One that this run's daemon
+    /// didn't deliver, or refused to renew, can be older than the person's
+    /// own approved settings, so those come from the user view: a feature
+    /// that the person switched off since then stays off.
+    fn last_good(&self, project: &ProjectState) -> Option<Tiers> {
+        let mut tiers = project.tiers()?.clone();
+        if project.out_of_date() {
+            if let State::View { tier, .. } = &*self.lock() {
+                tiers.user = Some(tier.clone());
+            }
+        }
+        Some(tiers)
     }
 
     /// Use the user tier only when the daemon has ruled out a project view.
@@ -656,7 +666,7 @@ impl Managed {
         {
             let projects = self.projects.lock().unwrap_or_else(PoisonError::into_inner);
             match projects.get(id) {
-                Some(ProjectState::View { tiers, .. }) => return Some(tiers.clone()),
+                Some(view @ ProjectState::View { .. }) => return self.last_good(view),
                 Some(ProjectState::Refused(_)) => {}
                 Some(ProjectState::Waiting { .. }) | None => return None,
             }

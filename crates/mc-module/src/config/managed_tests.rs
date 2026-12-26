@@ -457,6 +457,40 @@ fn a_projects_last_good_view_is_saved_for_the_next_start() {
     assert!(memory(&start(), "pj-a"));
 }
 
+/// The daemon can be late with one project's settings, or refuse them. What
+/// the person has changed for all projects since then applies there as well.
+#[test]
+fn an_older_project_view_takes_the_persons_newer_settings() {
+    let home = home(&file_at_80());
+    let start = || Loader::with_user_path(home.user.clone()).managed(&home.data);
+    let first = start();
+    let on = json!({"memory": {"enabled": true}});
+    first.config_apply(&view(on, 1)).unwrap();
+    first
+        .config_apply(&project_view(
+            "pj-a",
+            &[
+                (ConfigLayer::User, r#"{"memory":{"enabled":true}}"#),
+                (
+                    ConfigLayer::Project,
+                    r#"{"execute_threshold_percentage":{"default":85}}"#,
+                ),
+            ],
+        ))
+        .unwrap();
+    first
+        .config_apply(&view(json!({"memory": {"enabled": false}}), 2))
+        .unwrap();
+
+    let restarted = start();
+    first.on_project_config_error("pj-a".into(), refused("value_invalid"));
+    for (case, loader) in [("restarted", &restarted), ("refused", &first)] {
+        let settings = project_config(loader, "pj-a");
+        assert!(!settings.memory_enabled, "{case}");
+        assert_eq!(settings.execute_threshold_percentage, 85.0, "{case}");
+    }
+}
+
 #[test]
 fn a_project_the_daemon_does_not_know_leaves_no_settings_behind() {
     let home = home(&file_at_80());
