@@ -306,9 +306,13 @@ fn status<'a>(
 ) -> Result<Plan<'a>, ErrorBody> {
     let ids = ids(args, "ids")?;
     let rows = owned(db, &owner, &ids, "ids")?;
-    let version = stamp(Value::Array(rows.iter().map(row_state).collect()));
     // The memories left as they are, in the order the ids were sent.
     let (mut targets, mut skips) = (Vec::new(), Vec::new());
+    // The category and text of each memory chosen so far. A restore brings its
+    // memories back one after another, so a later one may repeat an earlier
+    // one that is still archived here. Memories to archive are live, and live
+    // ones never repeat each other.
+    let mut chosen = std::collections::HashSet::new();
     for memory in &rows {
         if !change.applies(memory) {
             skips.push((memory.id, Skip::NotApplicable));
@@ -327,17 +331,33 @@ fn status<'a>(
             };
             Ok((duplicate, history_snapshot(conn, memory.id)?.is_some()))
         })?;
-        if duplicate.is_some() {
+        let fact = (&memory.category_id, &memory.normalized_hash);
+        if duplicate.is_some() || chosen.contains(&fact) {
             skips.push((memory.id, Skip::Duplicate));
         } else if !recordable {
             skips.push((memory.id, Skip::Unrecordable));
         } else {
+            chosen.insert(fact);
             targets.push(Target {
                 id: memory.id,
                 revision: memory.revision,
             });
         }
     }
+    // A memory skipped as a repeat depends on another memory, whose own
+    // changes the named rows don't show. The version names it, so a restore
+    // that would now bring it back asks for a new preview.
+    let repeats: Vec<i64> = skips
+        .iter()
+        .filter(|(_, skip)| *skip == Skip::Duplicate)
+        .map(|(id, _)| *id)
+        .collect();
+    let state = Value::Array(rows.iter().map(row_state).collect());
+    let version = stamp(if repeats.is_empty() {
+        state
+    } else {
+        json!({"rows": state, "repeats": repeats})
+    });
     let counted = |kind: Skip| skips.iter().filter(|(_, skip)| *skip == kind).count();
     let (skipped, duplicates, unrecordable) = (
         counted(Skip::NotApplicable),

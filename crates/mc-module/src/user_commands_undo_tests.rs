@@ -147,3 +147,102 @@ async fn an_edit_of_text_and_category_is_undone_beside_a_memory_with_the_old_tex
         );
     }
 }
+
+fn archived(conn: &Connection, content: &str) -> i64 {
+    let id = memory(conn, "project", PROJECT, ARCHITECTURE, content);
+    conn.execute(
+        "UPDATE memories SET status = 'archived' WHERE id = ?1",
+        [id],
+    )
+    .unwrap();
+    id
+}
+
+fn status(conn: &Connection, id: i64) -> String {
+    row(conn, id).unwrap().3
+}
+
+/// The preview skipped a memory because a live one had its text. Once that
+/// one is gone, the restore would bring the skipped one back too, so it asks
+/// for a new preview first.
+#[tokio::test]
+async fn a_restore_whose_skipped_memory_could_return_needs_a_new_preview() {
+    let owner = Owner::new();
+    let conn = owner.conn();
+    let skipped = archived(&conn, "Views are immutable.");
+    let offered = archived(&conn, "Views are numbered.");
+    let live = memory(
+        &conn,
+        "project",
+        PROJECT,
+        ARCHITECTURE,
+        "Views are immutable.",
+    );
+    let args = json!({"ids": format!("{skipped},{offered}")});
+    let preview = owner
+        .preview("project_memory_restore", project(), args.clone())
+        .await
+        .unwrap();
+    assert_eq!(preview["facts"][0]["value"], 1.0);
+    assert_eq!(preview["facts"][2]["label"], "Would repeat a live memory");
+    conn.execute(
+        "UPDATE memories SET status = 'archived' WHERE id = ?1",
+        [live],
+    )
+    .unwrap();
+    let answer = owner
+        .run(
+            "project_memory_restore",
+            project(),
+            args.clone(),
+            preview["version"].as_str().unwrap(),
+            "stale",
+        )
+        .await
+        .unwrap();
+    assert_eq!(answer["outcome"], "preview_stale");
+    for id in [skipped, offered] {
+        assert_eq!(status(&conn, id), "archived");
+    }
+    let (preview, _) = owner
+        .apply("project_memory_restore", project(), args, "again")
+        .await;
+    assert_eq!(preview["facts"][0]["value"], 2.0);
+    for id in [skipped, offered] {
+        assert_eq!(status(&conn, id), "active");
+    }
+}
+
+/// Of two archived memories with one text only the first can come back. The
+/// preview says so and the restore does it. In another category the same text
+/// is another memory.
+#[tokio::test]
+async fn a_restore_of_two_memories_with_one_text_brings_back_the_first() {
+    let owner = Owner::new();
+    let conn = owner.conn();
+    let first = archived(&conn, "Views are immutable.");
+    let repeat = archived(&conn, "views  are immutable.");
+    let elsewhere = archived(&conn, "Views are immutable.");
+    conn.execute(
+        "UPDATE memories SET category = 'swe:constraints', origin_category = 'CONSTRAINTS' WHERE id = ?1",
+        [elsewhere],
+    )
+    .unwrap();
+    let (preview, answer) = owner
+        .apply(
+            "project_memory_restore",
+            project(),
+            json!({"ids": format!("{first},{repeat},{elsewhere}")}),
+            "restore",
+        )
+        .await;
+    assert_eq!(preview["facts"][0]["value"], 2.0);
+    assert_eq!(preview["facts"][2]["label"], "Would repeat a live memory");
+    assert_eq!(preview["facts"][2]["value"], 1.0);
+    assert_eq!(answer["outcome"], "applied");
+    assert_eq!(answer["facts"][0]["value"], 2.0);
+    assert_eq!(
+        [first, repeat, elsewhere].map(|id| status(&conn, id)),
+        ["active", "archived", "active"]
+    );
+}
