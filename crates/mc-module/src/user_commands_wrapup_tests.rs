@@ -1651,6 +1651,36 @@ async fn quiet_wrapup_yields_to_numbers_floor_and_charges_the_firing() {
     assert_eq!(due.trigger, Some("numbers_unknown"));
 }
 
+/// A build before the spending limits reads only states without the member.
+#[tokio::test(start_paused = true)]
+async fn a_rearmed_wrapup_saves_a_spending_limit_and_only_that() {
+    use crate::summary::account_wait::{now_ms, AccountWait, SendKind};
+    let limit = json!({"limit": {"scope": "overall", "period": "day", "limit_nanos": 1,
+        "spent_nanos": 1, "resets_at_ms": now_ms() + 600_000}});
+    let limited = AccountWait::of_refusal(
+        "spend_limit_reached",
+        Some(&limit),
+        SendKind::TurnOne,
+        now_ms(),
+    )
+    .unwrap();
+    let hold = serde_json::to_value(limited.spend_limit()).unwrap();
+    for (wait, expected) in [
+        (limited, Some(&hold)),
+        (wait_until(now_ms() + 60_000), None),
+    ] {
+        let (mut session, client, settings) = ready();
+        session.index_ready = true;
+        schedule(&mut session, &client, &settings, 2).await;
+        session.account_refused(wait);
+        session.restore_wrapup_retry_schedule(now_ms());
+        let saved = serde_json::to_value(session.durable().wrapup_retry.unwrap()).unwrap();
+        assert!(!saved["wait"].is_null(), "{saved}");
+        assert!(!saved["next"].is_null(), "{saved}");
+        assert_eq!(saved.get("spend_limit"), expected);
+    }
+}
+
 #[tokio::test]
 async fn wrapup_preview_wait_duration_is_remaining_time_and_floored_at_zero() {
     let (mut session, client, settings) = ready();

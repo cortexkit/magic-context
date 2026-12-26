@@ -41,6 +41,11 @@ async fn a_persons_new_request_asks_at_once() {
     f.command(&module).await;
     f.at(&module, 10 * MS_PER_MINUTE).await;
     assert_eq!(f.sends(), [0]);
+    let facts = f.preview(&module).await.facts.unwrap();
+    assert!(
+        facts.iter().all(|fact| fact.label != "Waits for"),
+        "the request waits for nothing: {facts:?}"
+    );
     f.mode(Mode::Publish);
     f.command_named(&module, "try-again").await;
     f.idle(&module).await;

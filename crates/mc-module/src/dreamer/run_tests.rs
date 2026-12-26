@@ -1458,6 +1458,26 @@ async fn a_task_run_waits_when_every_route_is_spend_limited() {
     assert_eq!(client.cancels.lock().unwrap().len(), 2);
 }
 
+/// More routes are limited than one run may try, so it ends without having
+/// asked routing for the last of them.
+#[tokio::test(start_paused = true)]
+async fn a_task_run_waits_when_all_routes_it_may_try_are_spend_limited() {
+    const ROUTES: [&str; 8] = ["a/m", "b/m", "c/m", "d/m", "e/m", "f/m", "g/m", "h/m"];
+    let tries = 1 + MAX_FALLBACKS;
+    assert!(ROUTES.len() > tries);
+    let reset = now_ms() + 30 * 60_000;
+    let mut client = Client::new(&ROUTES, &vec![spend_limited(reset); ROUTES.len()]);
+    client.status = Some(RunStatus::new(states::PAUSED));
+    let error = run(&client, &job(), &Task { fits: true })
+        .await
+        .unwrap_err();
+    let TaskError::AccountWait { wait, .. } = error else {
+        panic!("a limit failed the run: {error:?}");
+    };
+    assert_eq!((wait.code.as_str(), wait.until_ms), ("spend_limit", reset));
+    assert_eq!(client.cancels.lock().unwrap().len(), tries);
+}
+
 /// A runner that refuses at the limit needs no cancel, and another route does
 /// the work at once.
 #[tokio::test(start_paused = true)]

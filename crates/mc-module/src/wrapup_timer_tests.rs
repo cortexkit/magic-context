@@ -123,6 +123,13 @@ impl Script {
     }
 }
 
+/// The apps' principal: a command of the person.
+fn person() -> subc_protocol::Principal {
+    subc_protocol::Principal::Reserved {
+        module_id: "occipital".into(),
+    }
+}
+
 struct Fixture {
     original: Session,
     route: crate::route::Route,
@@ -220,20 +227,22 @@ impl Fixture {
         self.idle(module).await;
     }
 
-    async fn command_named(&self, module: &crate::module::Module<SummaryClient>, id: &str) {
-        let caller = subc_protocol::Principal::Reserved {
-            module_id: "occipital".into(),
-        };
+    async fn preview(&self, module: &crate::module::Module<SummaryClient>) -> wire::Preview {
         let p = wrapup::request(&self.original, Some(2));
         let body = serde_json::to_vec(&json!({"method":"commands.preview", "params":p})).unwrap();
-        let p: wire::Preview =
-            serde_json::from_value(module.command_request(&caller, &body).await.unwrap()).unwrap();
+        let p = module.command_request(&person(), &body).await.unwrap();
+        let p: wire::Preview = serde_json::from_value(p).unwrap();
         assert!(p.available, "{p:?}");
+        p
+    }
+
+    async fn command_named(&self, module: &crate::module::Module<SummaryClient>, id: &str) {
+        let p = self.preview(module).await;
         let r =
             wire::ModuleRunRequest::new(wrapup::request(&self.original, Some(2)), p.version, id);
         let body = serde_json::to_vec(&json!({"method":"commands.run", "params":r})).unwrap();
         assert_eq!(
-            module.command_request(&caller, &body).await.unwrap()["outcome"],
+            module.command_request(&person(), &body).await.unwrap()["outcome"],
             "scheduled"
         );
     }
