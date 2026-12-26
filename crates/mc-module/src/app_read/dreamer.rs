@@ -121,10 +121,12 @@ struct Changes {
 }
 
 fn changes(conn: &Connection, run: i64, collect_net: bool) -> Result<Changes, Refusal> {
+    // In the order the run wrote them. The keys number a run's decisions, but
+    // as text their tenth sorts before their second.
     let decisions: Vec<Option<String>> = conn
         .prepare(
             "SELECT before_json FROM memory_journal
-              WHERE decision_key >= ?1 AND decision_key < ?2 ORDER BY decision_key",
+              WHERE decision_key >= ?1 AND decision_key < ?2 ORDER BY id",
         )
         .and_then(|mut statement| {
             statement

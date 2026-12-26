@@ -661,16 +661,9 @@ pub(super) fn seed_action_run(conn: &Connection) -> i64 {
            VALUES (?1, 'swe:curate', 'curate', 'project', ?2, 'memory-swe', 1700020000000, 1700020001000, 'applied', 6, 6)",
         params![id, PROJECT],
     ).unwrap();
-    // Insert out of order: the first before and last after follow the keys,
-    // not the journal's row ids or insertion order.
+    // In the order a run writes them, which the first before and the last
+    // after follow.
     for (decision, rows) in [
-        (
-            1,
-            json!([
-                {"memoryId":5,"before":{"status":"archived","supersededByMemoryId":7},"after":{"status":"archived","supersededByMemoryId":6}},
-                {"memoryId":9,"before":{"status":"active","content":"first draft"},"after":{"status":"active","content":"refined"}}
-            ]),
-        ),
         (
             0,
             json!([
@@ -678,6 +671,13 @@ pub(super) fn seed_action_run(conn: &Connection) -> i64 {
                 {"memoryId":5,"before":{"status":"active","supersededByMemoryId":null},"after":{"status":"archived","supersededByMemoryId":7}},
                 {"memoryId":6,"before":{"status":"active","content":"old"},"after":{"status":"active","content":"new"}},
                 {"memoryId":9,"before":null,"after":{"status":"active","content":"first draft"}}
+            ]),
+        ),
+        (
+            1,
+            json!([
+                {"memoryId":5,"before":{"status":"archived","supersededByMemoryId":7},"after":{"status":"archived","supersededByMemoryId":6}},
+                {"memoryId":9,"before":{"status":"active","content":"first draft"},"after":{"status":"active","content":"refined"}}
             ]),
         ),
     ] {
@@ -762,4 +762,46 @@ fn dreamer_run_keeps_the_id_when_the_final_snapshot_cannot_name_an_action() {
         .read("dreamer.run", &json!({"id":id}))
         .unwrap();
     assert_eq!(result["run"]["changed_memories"][1], json!({"id":6}));
+}
+
+/// A run's tenth decision about a memory comes after its second, though its
+/// key sorts first as text.
+#[test]
+fn dreamer_run_takes_the_last_of_more_than_ten_decisions_as_the_final_state() {
+    let fixture = Fixture::new();
+    let conn = fixture.context();
+    conn.execute(
+        "INSERT INTO dream_task_runs (id, task, kind, level, owner_id, profile, started_at, ended_at, outcome, proposed, applied)
+           VALUES (61, 'swe:curate', 'curate', 'project', ?1, 'memory-swe', 1700020000000, 1700020001000, 'applied', 2, 2)",
+        params![PROJECT],
+    )
+    .unwrap();
+    for (decision, before, after) in [
+        (
+            2,
+            json!({"status":"active","content":"long"}),
+            json!({"status":"active","content":"short"}),
+        ),
+        (
+            10,
+            json!({"status":"active","content":"short"}),
+            json!({"status":"archived","content":"short"}),
+        ),
+    ] {
+        insert_action_decision(
+            &conn,
+            61,
+            decision,
+            json!([{"memoryId":5,"before":before,"after":after}]),
+        );
+    }
+    let run = fixture
+        .replica()
+        .read("dreamer.run", &json!({"id":61}))
+        .unwrap()["run"]
+        .clone();
+    assert_eq!(
+        run["changed_memories"],
+        json!([{"id":5,"action":"archived"}])
+    );
 }
