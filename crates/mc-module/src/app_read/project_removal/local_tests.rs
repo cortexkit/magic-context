@@ -304,6 +304,53 @@ fn local_project_removal_forgets_imports_when_its_last_group_expires() {
     assert_eq!(origins(), 0);
 }
 
+/// The person can keep the memories or the notes of a removed project. While an
+/// imported one is there, the import must not offer the same rows again.
+#[test]
+fn local_project_removal_remembers_imports_while_an_imported_row_is_kept() {
+    // The rows the removal finds left, and how many entries it forgets.
+    for (table, owner, forgotten) in [
+        ("memories", "pj-removal", 0),
+        ("notes", "pj-removal", 0),
+        // Another project's row can have the same number.
+        ("memories", "pj-other", 2),
+        ("notes", "pj-other", 2),
+    ] {
+        let f = Fixture::new();
+        let row = match table {
+            "memories" => format!(
+                "INSERT INTO memories(id, level, owner_id, category, origin_category, content,
+                                      normalized_hash, created_at, updated_at, first_seen_at,
+                                      last_seen_at)
+                 VALUES (7, 'project', '{owner}', 'architecture', 'architecture', 'Kept', 'kept',
+                         1, 1, 1, 1);"
+            ),
+            _ => format!(
+                "INSERT INTO notes(id,type,status,content,project_path,created_at,updated_at)
+                 VALUES (7, 'project', 'active', 'Kept', '{owner}', 1, 1);"
+            ),
+        };
+        f.execute(&format!(
+            "{row}
+             INSERT INTO mc_import_origins VALUES ('pj-removal', '{table}', '1', '7', 'import');
+             INSERT INTO mc_import_origins VALUES ('pj-removal', '{table}', '2', '8', 'import');
+             INSERT INTO primers(project_path,question,answer,created_at,updated_at,last_observed_at)
+             VALUES ('pj-removal','What?','Reviewed answer',1,1,1);"
+        ));
+        let receipt = f.receipt(&["answers_local"]);
+        apply(&f.db, &receipt, COMPUTER, NOW + 1).unwrap();
+        assert!(f.answers().is_empty(), "the removal ended");
+        let left: i64 =
+            f.db.with_connection(|conn| {
+                conn.query_row("SELECT count(*) FROM mc_import_origins", [], |row| {
+                    row.get(0)
+                })
+            })
+            .unwrap();
+        assert_eq!(left, 2 - forgotten, "{table} of {owner}");
+    }
+}
+
 #[test]
 fn local_project_removal_ignores_checks_and_schedule_progress_and_keeps_leases() {
     let f = Fixture::new();

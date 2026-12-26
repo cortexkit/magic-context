@@ -234,10 +234,29 @@ fn open(conn: &Connection, removal_id: &str, computer: &str) -> rusqlite::Result
     )
 }
 
+/// Whether an imported memory or note still belongs to `project`.
+fn keeps_imported(conn: &Connection, project: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM mc_import_origins o JOIN memories m
+                 ON o.source_table = 'memories' AND m.id = CAST(o.destination_key AS INTEGER)
+              WHERE o.namespace = ?1 AND m.level = 'project' AND m.owner_id = ?1
+             UNION ALL
+             SELECT 1 FROM mc_import_origins o JOIN notes n
+                 ON o.source_table = 'notes' AND n.id = CAST(o.destination_key AS INTEGER)
+              WHERE o.namespace = ?1 AND n.project_path = ?1)",
+        [project],
+        |row| row.get(0),
+    )
+}
+
 /// Once the removal's last group has ended, forget which old rows were
 /// imported into the project, so that `import.projects` offers them again: the
 /// person no longer has the copies. A memory deleted by hand leaves its entry,
 /// which is why it does not come back.
+///
+/// When the person kept some of the imported memories or notes, all entries
+/// stay: those rows would be offered, and copied, a second time.
 ///
 /// Call it only in the transaction that ends a group. The receipts are read
 /// again at every start, and a later call would also forget an import made
@@ -247,7 +266,7 @@ pub(crate) fn forget_imports(
     receipt: &Receipt,
     computer: &str,
 ) -> rusqlite::Result<()> {
-    if open(conn, &receipt.removal_id, computer)? {
+    if open(conn, &receipt.removal_id, computer)? || keeps_imported(conn, &receipt.project_id)? {
         return Ok(());
     }
     for table in ["mc_import_origins", "mc_import_decisions"] {
