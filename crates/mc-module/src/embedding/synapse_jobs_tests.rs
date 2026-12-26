@@ -483,3 +483,35 @@ async fn a_later_engines_refusals_end_the_batch_and_leave_the_lane_serving() {
         assert_eq!(serving(&link), Some(identity(LANE, &fingerprint)), "{name}");
     }
 }
+
+/// The pages can all be read before the job counts as done. The later engine
+/// then answers the page after the last with the job's status.
+#[tokio::test(start_paused = true)]
+async fn a_status_right_after_the_last_page_ends_the_job_and_keeps_its_rows() {
+    let fingerprint = later_fingerprint();
+    let job = "job-paged-sample";
+    let later_page = |index: u64| {
+        let mut response = later_sample(&format!("done-page-{index}"))["response"].clone();
+        let result = &mut response["result"];
+        result["state"] = json!("running");
+        result["page_count"] = json!(index + 1);
+        result["pages_available"] = json!(index + 1);
+        respond(response)
+    };
+    let after_last = later_sample("page-after-last")["response"].clone();
+    // Derived: a job that ends with more pages than were read.
+    let mut longer = after_last.clone();
+    longer["result"]["page_count"] = json!(4);
+    for (end, expected) in [
+        (
+            after_last,
+            Some((0..3).map(|index| Some(vector_of(index))).collect()),
+        ),
+        (longer, None),
+    ] {
+        let script = vec![later_page(0), later_page(1), later_page(2), respond(end)];
+        let (fake, link) = scripted_on(&fingerprint, job, script);
+        assert_eq!(linked(&link).embed_documents(&texts()).await, expected);
+        assert_eq!(fake.params("embed.result").last(), Some(&asked(job, 3)));
+    }
+}

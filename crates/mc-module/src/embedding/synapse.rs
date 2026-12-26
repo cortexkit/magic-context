@@ -629,10 +629,15 @@ impl Link {
                 _ => return Err(Failure::Unusable),
             };
             let Some(rows) = rows(&reply) else {
-                // A status: the page is not committed yet.
                 if state == "done" {
+                    // The last page was read while the job still ran. Its
+                    // end is known only now, from the page count.
+                    if page > 0 && reply["page_count"].as_u64() == Some(page) {
+                        return Ok(pages);
+                    }
                     return Err(Failure::Unusable);
                 }
+                // A status: the page is not committed yet.
                 tokio::time::sleep(wait.min(limit.saturating_duration_since(Instant::now()))).await;
                 wait = (wait * 2).min(POLL_WAIT_MAX);
                 continue;
