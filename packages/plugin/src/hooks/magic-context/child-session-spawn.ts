@@ -4,7 +4,7 @@ import {
     probeChildSpawnFence,
 } from "../../features/magic-context/schema-fence-probe";
 import { updateSessionMeta } from "../../features/magic-context/storage";
-import { rememberHiddenSession } from "../../shared/hidden-zen-read";
+import { rememberHiddenSession } from "../../shared/hidden-sessions";
 import { sessionLog } from "../../shared/logger";
 import { isRecord } from "../../shared/record-type-guard";
 import { pushNotification } from "../../shared/rpc-notifications";

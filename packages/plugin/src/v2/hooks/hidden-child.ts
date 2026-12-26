@@ -21,11 +21,6 @@ import { splitFilesFromContent } from "../../hooks/magic-context/image-token-est
 import { remoteAddressRefusal } from "../../hooks/magic-context/local-files-only";
 import { createTokenCountMemo } from "../../hooks/magic-context/read-session-formatting";
 import { stripWellFormedLeadingTagPrefix } from "../../hooks/magic-context/tag-content-primitives";
-import {
-    needsBlockedRead,
-    TOOL_USE_DISABLED,
-    withBlockedReadInstruction,
-} from "../../shared/hidden-zen-read";
 import { withoutHistorianTailCache } from "../../shared/historian-cache";
 import { log } from "../../shared/logger";
 import type { PromptArgs } from "../../shared/model-suggestion-retry";
@@ -160,7 +155,7 @@ export interface HiddenPermissionRule {
 }
 
 /**
- * Deny everything, then expose the agent's model-specific tool surface.
+ * Deny everything, then allow exactly the agent's own tools.
  *
  * OpenCode 2 evaluates a tool call against the agent's rules followed by the
  * session's rules, and the LAST matching rule wins. Its config loader appends
@@ -170,14 +165,10 @@ export interface HiddenPermissionRule {
  * it is created: session rules come after every agent rule, which is the one
  * place where these rules are guaranteed to be evaluated last.
  */
-export function hiddenChildPermissions(agent: string, providerID?: string): HiddenPermissionRule[] {
-    // Read must survive host filtering before the context hook can select it for
-    // Zen. It stays off the executable allowlist and is removed for other providers.
-    const tools = AGENT_TOOLS[agent] ?? [];
-    const visible = tools.length === 0 && needsBlockedRead(agent, providerID) ? ["read"] : tools;
+export function hiddenChildPermissions(agent: string): HiddenPermissionRule[] {
     return [
         { action: "*", resource: "*", effect: "deny" },
-        ...visible.map((tool) => ({
+        ...(AGENT_TOOLS[agent] ?? []).map((tool) => ({
             action: tool,
             resource: "*",
             effect: "allow" as const,
@@ -204,7 +195,7 @@ export async function registerHiddenChildAgents(
                 // and the host's session request tool filtering; resource is "*".
                 // The host appends the user's own rules after these; see
                 // hiddenChildPermissions for where they are made to win.
-                config.permissions = hiddenChildPermissions(id, "opencode");
+                config.permissions = hiddenChildPermissions(id);
             });
         }
     });
@@ -238,7 +229,6 @@ export function hiddenToolCallRefusal(
             : undefined;
     }
     if (allowed.includes(call.tool)) return undefined;
-    if (owned && allowed.length === 0) return `${TOOL_USE_DISABLED}; ${call.tool} refused`;
     return `Magic Context hidden agent ${agent} may only use ${allowed.length > 0 ? allowed.join(", ") : "no tools"}; ${call.tool} refused`;
 }
 
@@ -824,18 +814,12 @@ export class HiddenChildHook {
             typeof selected.request.body.system === "string"
                 ? selected.request.body.system
                 : selected.identity.system;
-        const blockedRead =
-            needsBlockedRead(selected.identity.agent, draft.model.providerID) &&
-            draft.tools.read !== undefined;
-        const systemText = blockedRead
-            ? withBlockedReadInstruction(system, selected.identity)
-            : system;
-        draft.system = [{ type: "text", text: systemText }];
+        draft.system = [{ type: "text", text: system }];
         if (!selected.shaped) {
             draft.messages = [
                 {
                     role: "user",
-                    content: this.firstMessageParts(selected, draft, texts, systemText),
+                    content: this.firstMessageParts(selected, draft, texts, system),
                 },
             ];
         } else {
@@ -865,16 +849,14 @@ export class HiddenChildHook {
             // text sent on step one. Replace only that placeholder, preserving all
             // assistant tool calls and tool results after it.
             draft.messages = [
-                { ...first, content: this.firstMessageParts(selected, draft, texts, systemText) },
+                { ...first, content: this.firstMessageParts(selected, draft, texts, system) },
                 ...draft.messages.slice(start + 1),
             ];
         }
         // Replaced wholesale, never merged: the carrier sends exactly the
         // authored options and never inherits the host's own generation defaults.
         draft.options = authoredOptions(selected);
-        const allowed = blockedRead
-            ? ["read"]
-            : (AGENT_TOOLS[hiddenAgentFor(selected.identity)] ?? []);
+        const allowed = AGENT_TOOLS[hiddenAgentFor(selected.identity)] ?? [];
         draft.tools = Object.fromEntries(
             allowed.flatMap((id) => (draft.tools[id] ? [[id, draft.tools[id]]] : [])),
         );
@@ -918,7 +900,7 @@ export class HiddenChildHook {
                 0,
             );
             (selected.requestTokenEstimates ??= []).push(
-                count(systemText) + messageTokens + toolTokens,
+                count(system) + messageTokens + toolTokens,
             );
         }
         selected.observedMessages = draft.messages;

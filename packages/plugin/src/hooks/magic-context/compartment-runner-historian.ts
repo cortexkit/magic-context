@@ -32,7 +32,6 @@ import { describeError, getErrorMessage } from "../../shared/error-message";
 import { noteFreeTierRefusal } from "../../shared/free-tier-notice";
 import { hiddenModelCooldowns, selectHiddenModelStart } from "../../shared/hidden-model-cooldown";
 import { hiddenTerminalFailureLogFields } from "../../shared/hidden-provider-failure";
-import { rememberV1HiddenRun } from "../../shared/hidden-zen-read";
 import {
     isTransientHiddenHistorianFailure,
     isTransientHistorianPromptError,
@@ -198,10 +197,7 @@ export function createV1HiddenCompletionExecutor(
             });
             const created = shared.unwrapSdkAnswer(response, null as { id?: string } | null);
             const id = typeof created?.id === "string" ? created.id : "";
-            if (id) {
-                rememberV1HiddenRun(id, run);
-                runIdentities.set(id, run);
-            }
+            if (id) runIdentities.set(id, run);
             if (id && run.kind !== "dreamer-task") {
                 historianChildren.add(id);
                 rememberHistorianOutputCap(id, run.maxOutputTokens);
@@ -328,7 +324,6 @@ export function createV1HiddenCompletionExecutor(
         },
         async close(handle, settlement) {
             if (handle?.id) {
-                rememberV1HiddenRun(handle.id, undefined);
                 historianChildren.delete(handle.id);
                 hostErrors.delete(handle.id);
                 runIdentities.delete(handle.id);

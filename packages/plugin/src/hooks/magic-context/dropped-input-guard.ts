@@ -1,5 +1,5 @@
 import { refuseBudgetedToolCall } from "../../features/magic-context/dreamer/token-budget";
-import { blockedReadSessionRefusal, isHiddenSession } from "../../shared/hidden-zen-read";
+import { isHiddenSession } from "../../shared/hidden-sessions";
 import { sessionLog } from "../../shared/logger";
 import { remoteAddressRefusal } from "./local-files-only";
 
@@ -257,11 +257,6 @@ export function createDroppedInputToolExecuteBeforeHook() {
         const call = isRecord(input) ? input : {};
         const args = isRecord(output) ? (output as { args?: unknown }).args : undefined;
         if (typeof call.sessionID === "string") {
-            const disabled = blockedReadSessionRefusal(call.sessionID);
-            if (disabled) {
-                sessionLog(call.sessionID, disabled, { tool: call.tool });
-                throw new Error(disabled);
-            }
             const callId = typeof call.callID === "string" ? call.callID : undefined;
             const refusal = refuseBudgetedToolCall(call.sessionID, callId);
             if (refusal) {

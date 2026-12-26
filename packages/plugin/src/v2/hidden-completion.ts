@@ -21,7 +21,6 @@ import {
     withHiddenTerminalFailure,
 } from "../shared/hidden-provider-failure";
 import { recordHiddenVariantWarning } from "../shared/hidden-variant-warnings";
-import { needsBlockedRead } from "../shared/hidden-zen-read";
 import { log } from "../shared/logger";
 import type { PromptArgs } from "../shared/model-suggestion-retry";
 import {
@@ -1056,14 +1055,6 @@ export async function createV2HiddenCompletionExecutor(
                     if (temperature === undefined) delete body.temperature;
                     else body.temperature = temperature;
                     request = { ...request, body };
-                }
-                // Session permissions determine which genuine definitions the host can
-                // offer. Cross-provider retries must not retain the previous surface.
-                if (
-                    needsBlockedRead(run.identity.agent, run.child.model.providerID) !==
-                    needsBlockedRead(run.identity.agent, requested.providerID)
-                ) {
-                    retire(run, "hidden-run-tool-surface-changed");
                 }
                 if (run.retired) {
                     // Fallback retries share the original handle. A terminal provider failure has

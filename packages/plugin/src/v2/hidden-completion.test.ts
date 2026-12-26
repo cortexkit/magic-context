@@ -3146,8 +3146,8 @@ describe("OpenCode 2 hidden child completion", () => {
         for (const [id, agent] of agents) {
             expect(agent.hidden).toBe(true);
             const tools: Record<string, string[]> = {
-                [HIDDEN_HISTORIAN_AGENT]: ["read"],
-                [HIDDEN_DREAMER_AGENT]: ["read"],
+                [HIDDEN_HISTORIAN_AGENT]: [],
+                [HIDDEN_DREAMER_AGENT]: [],
                 [HIDDEN_CURATE_AGENT]: ["ctx_memory", "ctx_memory_curate"],
                 "dreamer-memory-mapper": [
                     "read",
@@ -3995,7 +3995,7 @@ test("v2 historian sums all blocked-call steps and excludes previous attempts", 
             request("free", { model: { providerID: "opencode", modelID: "free" } }),
         );
         const completion = await f.executor.collect(handle, 50);
-        expect(refusal).toContain("tool use is disabled for this task");
+        expect(refusal).toContain("may only use no tools; read refused");
         expect(filesystemOpens).toBe(0);
         expect(completion.text).toBe("editor completion");
         expect(completion.usage).toEqual({
@@ -4005,13 +4005,6 @@ test("v2 historian sums all blocked-call steps and excludes previous attempts", 
             cacheWrite: 7,
             reasoning: 3,
         });
-        expect(Object.keys(f.requests[0]!.tools)).toEqual(["read"]);
-        expect(f.requests[0]!.system).toEqual([
-            {
-                type: "text",
-                text: "calibrated editor system\n\nSummarize only the supplied conversation and memory context. Do not call tools.",
-            },
-        ]);
     } finally {
         await f.executor.close(handle, {
             promptSettled: true,
@@ -4031,92 +4024,37 @@ for (const agent of [
     "dreamer-reviewer",
     "smart-note-compiler",
 ]) {
-    test(`v2 non-Zen ${agent} retains its original prompt and empty tool surface`, async () => {
-        const f = await setup();
-        const handle = await f.executor.open({
-            ...run,
-            agent,
-            kind: agent.startsWith("historian") ? "historian" : "dreamer-task",
-        });
-        try {
-            await f.executor.attempt(handle, request());
-            expect(JSON.stringify(f.requests[0]!.system)).toBe(
-                '[{"type":"text","text":"calibrated editor system"}]',
-            );
-            expect(JSON.stringify(f.requests[0]!.tools)).toBe("{}");
-        } finally {
-            await f.executor.close(handle, {
-                promptSettled: true,
-                privacySensitive: false,
-                context: "test",
-                log() {},
+    test(`v2 ${agent} sends its original prompt and no tools on any provider`, async () => {
+        for (const providerID of ["mock", "opencode"]) {
+            const f = await setup();
+            const handle = await f.executor.open({
+                ...run,
+                agent,
+                kind: agent.startsWith("historian") ? "historian" : "dreamer-task",
+                model: `${providerID}/cheap`,
             });
-            f.db.close();
+            try {
+                await f.executor.attempt(
+                    handle,
+                    request("cheap", { model: { providerID, modelID: "cheap" } }),
+                );
+                // The host offers `read`; the run must neither send nor allow it.
+                expect(f.creates[0]?.permissions).toEqual([
+                    { action: "*", resource: "*", effect: "deny" },
+                ]);
+                expect(JSON.stringify(f.requests[0]!.system)).toBe(
+                    '[{"type":"text","text":"calibrated editor system"}]',
+                );
+                expect(JSON.stringify(f.requests[0]!.tools)).toBe("{}");
+            } finally {
+                await f.executor.close(handle, {
+                    promptSettled: true,
+                    privacySensitive: false,
+                    context: "test",
+                    log() {},
+                });
+                f.db.close();
+            }
         }
     });
 }
-
-test("v2 does not append the tool instruction when the host supplied no read definition", () => {
-    const hook = new HiddenChildHook(() => {});
-    const identity = {
-        ...run,
-        agent: "historian",
-        kind: "historian" as const,
-        model: "opencode/free",
-    };
-    const marker = "mc:hidden:aaaa:bbbb";
-    hook.registerChild("child", "historian");
-    hook.registerAttempt(marker, {
-        childSessionId: "child",
-        identity,
-        request: request("free"),
-        shaped: false,
-    });
-    const draft: SessionContext = {
-        sessionID: "child",
-        agent: "historian",
-        model: { providerID: "opencode", id: "free" },
-        system: [],
-        tools: {},
-        options: {},
-        messages: [{ role: "user", content: [{ type: "text", text: marker }] }],
-    };
-    hook.apply(draft);
-    expect(draft.system).toEqual([{ type: "text", text: identity.system }]);
-    expect(draft.tools).toEqual({});
-});
-
-test("v2 cross-provider fallback replaces the Zen surface without retaining its instruction", async () => {
-    const f = await setup();
-    const identity = {
-        ...run,
-        agent: "historian",
-        kind: "historian" as const,
-        model: "opencode/free",
-    };
-    const handle = await f.executor.open(identity);
-    try {
-        await f.executor.attempt(
-            handle,
-            request("free", { model: { providerID: "opencode", modelID: "free" } }),
-        );
-        const zenChild = handle.id;
-        expect(f.creates[0]?.permissions).toEqual([
-            { action: "*", resource: "*", effect: "deny" },
-            { action: "read", resource: "*", effect: "allow" },
-        ]);
-        await f.executor.attempt(handle, request("fallback"));
-        expect(handle.id).not.toBe(zenChild);
-        expect(f.creates[1]?.permissions).toEqual([{ action: "*", resource: "*", effect: "deny" }]);
-        expect(f.requests[1]?.tools).toEqual({});
-        expect(f.requests[1]?.system).toEqual([{ type: "text", text: identity.system }]);
-    } finally {
-        await f.executor.close(handle, {
-            promptSettled: true,
-            privacySensitive: false,
-            context: "test",
-            log() {},
-        });
-        f.db.close();
-    }
-});

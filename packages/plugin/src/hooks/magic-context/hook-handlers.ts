@@ -24,7 +24,7 @@ import {
 import { clearSidebarSnapshotCache } from "../../plugin/sidebar-snapshot-cache";
 import type { PluginContext } from "../../plugin/types";
 import { seedSessionCacheTtlIfUnsynced } from "../../shared/cache-ttl-seed";
-import { forgetHiddenSession } from "../../shared/hidden-zen-read";
+import { forgetHiddenSession } from "../../shared/hidden-sessions";
 import { sessionLog } from "../../shared/logger";
 import { clearAutoSearchForSession } from "./auto-search-runner";
 import type { CommandExecuteInput, CommandExecuteOutput } from "./command-handler";

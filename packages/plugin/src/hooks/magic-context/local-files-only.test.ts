@@ -16,7 +16,7 @@ import {
     forgetHiddenSession,
     isHiddenSession,
     rememberHiddenSession,
-} from "../../shared/hidden-zen-read";
+} from "../../shared/hidden-sessions";
 import type { PromptArgs } from "../../shared/model-suggestion-retry";
 import { Database } from "../../shared/sqlite";
 import { closeQuietly } from "../../shared/sqlite-helpers";

@@ -3,7 +3,6 @@ import packageMetadata from "../package.json";
 import {
     buildHiddenAgentConfig,
     buildHiddenAgentRegistrations,
-    buildZenReadAgentRegistrations,
 } from "./agents/hidden-agent-registrations";
 import { withContentLanguageDirective } from "./agents/language-directive";
 import { denyCurateToolToOtherAgents, denyTaskRoutingToCallerAgents } from "./agents/permissions";
@@ -95,7 +94,6 @@ import {
 } from "./shared/data-path";
 import { registerExitAbort, unregisterExitAbort } from "./shared/exit-abort-registry";
 import { setHarness } from "./shared/harness";
-import { shapeV1HiddenMessage } from "./shared/hidden-zen-read";
 import { setKeepSubagents } from "./shared/keep-subagents";
 import { flushLogger, log } from "./shared/logger";
 import {
@@ -1059,7 +1057,6 @@ const server: Plugin = async (ctx) => {
                     lastChatContext.modelID,
                     lastChatContext.agentName,
                 );
-            shapeV1HiddenMessage(input.sessionID, output.message);
             await magicContextRuntime.magicContext?.["chat.message"]?.(input, output);
         },
         "tool.definition": async (input, output) => {
@@ -1195,7 +1192,6 @@ const server: Plugin = async (ctx) => {
                     historianOverrides: historianAgentOverrides,
                     historianDisallowed: pluginConfig.historian?.disallowed_tools ?? [],
                 });
-                registrations.push(...buildZenReadAgentRegistrations(registrations));
 
                 const agentConfig = { ...(config.agent ?? {}) } as NonNullable<typeof config.agent>;
                 const agentConfigRecord = agentConfig as Record<string, Record<string, unknown>>;

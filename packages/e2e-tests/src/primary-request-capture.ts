@@ -26,13 +26,6 @@ export interface PrimaryCapture {
     databases: string[][];
 }
 
-/** Fixture prompts never name carriers, so any occurrence in the payload is a leak. */
-export function assertNoZenCarrierLeak(body: unknown): void {
-    if (JSON.stringify(body).includes("-zen-blocked-read")) {
-        throw new Error("Ordinary primary request exposes a -zen-blocked-read carrier");
-    }
-}
-
 function list(value: unknown): Array<Record<string, unknown>> {
     return (Array.isArray(value) ? value : (value as { data?: unknown })?.data) as Array<
         Record<string, unknown>

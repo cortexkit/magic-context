@@ -1,4 +1,4 @@
-import { forgetHiddenSession } from "./hidden-zen-read";
+import { forgetHiddenSession } from "./hidden-sessions";
 import { shouldKeepSubagents } from "./keep-subagents";
 
 interface ChildSessionRequest {
