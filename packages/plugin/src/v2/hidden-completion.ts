@@ -492,6 +492,23 @@ function replyOpening(text: string): string {
     return line === "{" || line === "[" ? "" : line;
 }
 
+/** Shorter repetitions than this can be chance, such as a closing brace. */
+const MIN_REPEATED_CHARS = 12;
+
+/**
+ * Some models begin a continuation by writing the last, unfinished piece again,
+ * such as the JSON object the limit cut off. Returns where that piece starts in
+ * `joined`, or undefined when `next` goes on from its end.
+ */
+function repeatedFrom(joined: string, next: string): number | undefined {
+    const start = next.slice(0, MIN_REPEATED_CHARS);
+    if (start.length < MIN_REPEATED_CHARS) return undefined;
+    let at = joined.indexOf(start, Math.max(0, joined.length - next.length));
+    // The first match is the longest repetition.
+    while (at >= 0 && !next.startsWith(joined.slice(at))) at = joined.indexOf(start, at + 1);
+    return at < 0 ? undefined : at;
+}
+
 function continuedText(rows: readonly StoreRow<"assistant">[], startSeq: number): string | null {
     let opening: string | undefined;
     let joined = "";
@@ -500,9 +517,12 @@ function continuedText(rows: readonly StoreRow<"assistant">[], startSeq: number)
         const text = assistantText(row);
         if (text === null) continue;
         const candidate = replyOpening(text);
-        if (opening && candidate === opening) joined = "";
+        const next = text.trimStart();
+        const repeated = repeatedFrom(joined, next);
+        if (repeated !== undefined) joined = joined.slice(0, repeated) + next;
+        else if (opening && candidate === opening) joined = text;
+        else joined += text;
         opening ??= candidate;
-        joined += text;
     }
     return joined || null;
 }

@@ -2450,6 +2450,25 @@ describe("OpenCode 2 hidden child completion", () => {
                 '<compartment start="1" end="8">first</compartment>\n<compartment start="9" end="12">second</compartment>',
         },
         {
+            name: "joins a continuation that writes the unfinished object again",
+            texts: [
+                '{"findings":[{"path":"src/first.ts"},{"path":"src/sec',
+                '\n{"path":"src/second.ts"},{"path":"src/third.ts"}]}',
+            ],
+            expected:
+                '{"findings":[{"path":"src/first.ts"},{"path":"src/second.ts"},{"path":"src/third.ts"}]}',
+        },
+        {
+            name: "keeps earlier lines when the unfinished one is written again",
+            texts: ['{"path":"src/first.ts"}\n{"path":"src/sec', '{"path":"src/second.ts"}'],
+            expected: '{"path":"src/first.ts"}\n{"path":"src/second.ts"}',
+        },
+        {
+            name: "takes a few equal letters at the seam for chance",
+            texts: ['{"notes":["aha', 'aha, that was it"]}'],
+            expected: '{"notes":["ahaaha, that was it"]}',
+        },
+        {
             name: "discards a restarted JSON answer",
             texts: ['{"findings":["stale', ' \n{ "findings" : ["new"]}'],
             expected: ' \n{ "findings" : ["new"]}',
