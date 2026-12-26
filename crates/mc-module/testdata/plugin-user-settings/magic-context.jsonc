@@ -1,0 +1,26 @@
+{
+  "$schema": "https://raw.githubusercontent.com/cortexkit/magic-context/master/assets/magic-context.schema.json",
+  // Made-up settings of a person who uses the Magic Context plugin.
+  "enabled": true,
+  "cache_ttl": "5m",
+  "execute_threshold_percentage": 60,
+  "protected_tokens": 20000,
+  "historian": {
+    "opencode": {
+      "model": "example-provider/small-model",
+      "fallback_models": ["example-provider/other-small-model"]
+    },
+    "pi": { "model": "example-provider/small-model" }
+  },
+  "dreamer": {
+    "disable": true, // no nightly tasks
+    "opencode": { "model": "example-provider/small-model" }
+  },
+  "embedding": {
+    "provider": "openai-compatible",
+    "endpoint": "http://127.0.0.1:9/v1",
+    "model": "example-embedding",
+    "api_key": "not-a-real-key"
+  },
+  "rerank": { "provider": "off" }
+}

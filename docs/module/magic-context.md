@@ -87,6 +87,8 @@ Beside a chat, the **Context** pane shows what the next request contains and wha
 
 **Coming from the Magic Context plugin (0.49).** Magic Context in CortexKit keeps its own store and never changes the plugin's. While you set up CortexKit, it can import your chats, summaries, notes and memories from the plugin; the originals stay where they are, and the plugin goes on working with them.
 
+**The plugin's settings stay the plugin's.** On macOS and Linux both read the same file, `~/.config/cortexkit/magic-context.jsonc`. When it holds the plugin's settings, CortexKit doesn't change the file. Context and Memory Manager then runs with its standard settings, and Settings has nothing to change for it. When you no longer use the plugin, rename the file and restart CortexKit: from then on, Settings writes a new one.
+
 ## Features
 
 | Feature | macOS (Apple silicon) | Linux (x64, arm64) | Windows (x64, arm64) |

@@ -22,6 +22,9 @@
 //! refuses such a file until the person fixes it.
 //!
 //! Converting a converted file gives no edits.
+//!
+//! On macOS and Linux the plugin reads the same file, in its own shape. Where
+//! the plugin is installed, the rewrite makes no edit it would notice.
 
 use std::collections::BTreeSet;
 
@@ -109,6 +112,55 @@ const PLUGIN_TASK_KEYS: [&str; 6] = [
     "fallback_models",
     "variant",
 ];
+
+/// Keys that only ck-mc reads. Changing them changes nothing for the plugin.
+#[cfg(feature = "managed-settings")]
+const OWN_KEYS: &[&str] = &[
+    "/clock_note",
+    "/dreamer/branches",
+    "/dreamer/enabled",
+    "/dreamer/maintenance_default",
+    "/dreamer/max_tokens",
+    "/dreamer/project_settings",
+    "/dreamer/projects",
+    "/dreamer/tasks/keeper",
+    "/embedding/module",
+    "/prompt_surface/guidance_override_text",
+    "/rerank/enabled",
+    "/rerank/module",
+    "/rerank_backend",
+];
+
+/// Whether the parsed user file `value` holds a setting only the 0.49 plugin
+/// has. Someone wrote it for the plugin, which reads the same file.
+#[cfg(feature = "managed-settings")]
+pub(crate) fn holds_plugin_settings(value: &Value) -> bool {
+    PLUGIN_KEYS
+        .iter()
+        .chain(&[
+            "/compaction",
+            "/temporal_awareness",
+            "/dreamer/disable",
+            "/dreamer/maxTokens",
+        ])
+        .any(|key| value.pointer(key).is_some())
+}
+
+/// Whether one of `edits` changes a setting the plugin reads, or may read: a
+/// key neither program is known to have can belong to a newer plugin.
+#[cfg(feature = "managed-settings")]
+pub(crate) fn changes_the_plugin(edits: &[Edit]) -> bool {
+    edits.iter().any(|edit| {
+        let (Edit::Set { pointer, .. }
+        | Edit::Remove { pointer }
+        | Edit::RenameAndSet { pointer, .. }) = edit;
+        !OWN_KEYS.iter().any(|own| {
+            pointer
+                .strip_prefix(own)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
+    })
+}
 
 /// The edits that turn a 0.49 user file's parsed value into the managed
 /// shape, and a line for each thing a person may want to know: what was
