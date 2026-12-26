@@ -1,3 +1,7 @@
+import type { ContextDatabase } from "@magic-context/core/features/magic-context/storage";
+import { updateReplayDocument } from "@magic-context/core/features/magic-context/storage-replay-document";
+import { nativeResponseTagStripKey } from "../native-replay-tag-provenance-pi";
+
 export const responsesModel = {
 	api: "openai-responses",
 	provider: "openai",
@@ -52,4 +56,19 @@ export function signedHistory(text = "§42§ Hello", id = "msg_old") {
 			],
 		},
 	};
+}
+
+/** State left by the version that removed copied numbers from native items. */
+export function seedLegacyResponsesTagStrip(
+	db: ContextDatabase,
+	sessionId: string,
+	item: { id: string; phase?: string; content: { text: string }[] },
+) {
+	updateReplayDocument(db, sessionId, (doc) => {
+		doc.version = 2;
+		doc.piResponsesTagStrips = [
+			nativeResponseTagStripKey(item.id, item.phase, item.content[0].text),
+		];
+		return true;
+	});
 }

@@ -2,9 +2,10 @@ import { expect, test } from "bun:test";
 import { readReplayEnvelope } from "@magic-context/core/features/magic-context/storage-replay-document";
 import {
 	responsesModel,
+	seedLegacyResponsesTagStrip,
 	signedHistory,
 } from "./__tests__/responses-signed-history";
-import { applyNativeResponseTagReplayPi } from "./native-replay-tags-pi";
+import { preparePiNativeResponseTags } from "./native-replay-tags-pi";
 import {
 	piPreparedStructure,
 	piPreparedStructureMismatch,
@@ -20,15 +21,27 @@ test("defer replay retains frozen native bytes after an allowed unsigned text re
 		return [message];
 	};
 	try {
-		const rebuilding = prepared();
-		expect(
-			applyNativeResponseTagReplayPi({
+		seedLegacyResponsesTagStrip(
+			db,
+			sessionId,
+			signedHistory().providerPayload.items[0],
+		);
+		const hold = (messages: ReturnType<typeof prepared>) => {
+			const plan = preparePiNativeResponseTags({
 				db,
 				sessionId,
-				messages: rebuilding,
-				canApply: true,
-			}),
-		).toBe(1);
+				messages,
+				mayRebuild: false,
+				tagging: true,
+				entryId: () => undefined,
+			});
+			return [
+				(plan.replacements.get(0) ?? messages[0]) as ReturnType<
+					typeof signedHistory
+				>,
+			];
+		};
+		const rebuilding = hold(prepared());
 		const served = rebuilding[0].providerPayload.items;
 		expect(served[0].content[0].text).toBe("Hello");
 		expect(
@@ -44,20 +57,13 @@ test("defer replay retains frozen native bytes after an allowed unsigned text re
 		// text. The request comparison below accepts the resulting unsigned form.
 		deferred[0].content[0].text = "Hello";
 		Reflect.deleteProperty(deferred[0].content[0], "textSignature");
-		expect(
-			applyNativeResponseTagReplayPi({
-				db,
-				sessionId,
-				messages: deferred,
-				canApply: false,
-			}),
-		).toBe(0);
+		const replay = hold(deferred);
 		expect(readReplayEnvelope(db, sessionId)).toEqual(ledger);
-		const replayed = deferred[0].providerPayload.items;
+		const replayed = replay[0].providerPayload.items;
 		expect(
 			piPreparedStructureMismatch(
 				{ input: replayed },
-				piPreparedStructure(deferred, responsesModel, "omp"),
+				piPreparedStructure(replay, responsesModel, "omp"),
 			),
 		).toBeUndefined();
 		// Replay the previously served result after its text signature is removed;

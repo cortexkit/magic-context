@@ -123,6 +123,14 @@
             "hosts": ["omp"]
         },
         {
+            "path": "tests/omp-responses-assistant-labels.test.ts",
+            "tier": "ts-only",
+            "invocation": { "ts": true, "rust": false },
+            "rationale": "Real OMP on both Responses APIs sends the tag on a numberless reply in its first replay and keeps the assistant item byte-identical on the next pass.",
+            "contract_refs": ["FOLD-UNDER-PRESSURE"],
+            "hosts": ["omp"]
+        },
+        {
             "path": "tests/omp-responses-partial-answer.test.ts",
             "tier": "ts-only",
             "invocation": { "ts": true, "rust": false },
@@ -134,7 +142,7 @@
             "path": "tests/omp-responses-multipart.test.ts",
             "tier": "ts-only",
             "invocation": { "ts": true, "rust": false },
-            "rationale": "Real OMP replays a Responses message with two output_text parts unchanged, then sends one placeholder after ctx_reduce and /ctx-flush. PID lsof verifies throwaway-store containment.",
+            "rationale": "Real OMP tags only the first output_text of a multipart Responses item, then sends one placeholder after ctx_reduce and /ctx-flush. PID lsof verifies throwaway-store containment.",
             "contract_refs": ["FOLD-UNDER-PRESSURE"],
             "hosts": ["omp"]
         },

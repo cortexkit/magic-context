@@ -60,7 +60,10 @@ function assistantItems(input: unknown): Array<{
 }
 
 const scenarios = [
-	["sends the one-item multipart replay unchanged", "replay"],
+	[
+		"labels the first output text without changing the multipart shape",
+		"replay",
+	],
 	[
 		"sends one multipart placeholder on flush alongside a retained sibling",
 		"keep",
@@ -132,8 +135,14 @@ for (const [name, variant] of scenarios) {
 				);
 			}
 			expect(assistantItems(requests[1].body.input)).toEqual(
-				output.map(({ phase, content }) =>
-					expect.objectContaining({ phase, content }),
+				output.map(({ phase, content }, index) =>
+					expect.objectContaining({
+						phase,
+						content: [
+							{ ...content[0], text: `§${2 + index}§ ${content[0].text}` },
+							...content.slice(1),
+						],
+					}),
 				),
 			);
 			if (variant === "replay") {
@@ -202,7 +211,7 @@ for (const [name, variant] of scenarios) {
 				// Dropping the only visible block leaves a placeholder-only row, which
 				// existing cleanup removes in full before the request reaches the mock.
 				expect(replay).toHaveLength(1);
-				expect(texts).toEqual(["ok"]);
+				expect(texts).toEqual([expect.stringMatching(/^§\d+§ ok$/u)]);
 				expect(JSON.stringify(host.requests()[2].body.input)).toContain(
 					"1067 minimal first",
 				);

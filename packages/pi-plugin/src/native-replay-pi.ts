@@ -32,14 +32,16 @@ const RESPONSES_APIS = new Set([
 
 /**
  * Whether Oh My Pi's replay of a native output text stands for a prepared
- * text block: the two are equal once the block's leading `§N§ ` label, which
- * tagging adds and native replay never carries, is removed.
+ * text block: the item carries the exact prepared text, or the legacy native
+ * form without the label. Dispatch still compares the chosen wire bytes exactly.
  */
 export function nativeTextMatchesBlock(
 	nativeText: string,
 	blockText: string,
 ): boolean {
-	return nativeText === blockText.replace(TAG_LABEL, "");
+	return (
+		nativeText === blockText || nativeText === blockText.replace(TAG_LABEL, "")
+	);
 }
 
 /**
@@ -736,9 +738,8 @@ export function rewriteNativeAssistantTexts(
 			typeof before.text !== "string"
 		)
 			continue;
-		// The Responses dispatch check accepts cached text without the leading
-		// "§N§ " label added by tagging. Keep those native bytes cache-stable when
-		// the label is the only difference, rather than introducing a wire edit.
+		// Label-only changes are decided after all text and thinking edits, once
+		// the pass knows which native messages can change their cached bytes.
 		if (
 			part.text.replace(/^§\d+§ /u, "") === before.text.replace(/^§\d+§ /u, "")
 		)
@@ -748,9 +749,8 @@ export function rewriteNativeAssistantTexts(
 			const slot = hookRewrittenSlot(previous.content, index, arrivedItems);
 			if (slot) {
 				// Keep the item's id, phase and every other field; only its one
-				// output text becomes the block's new text. Native replay never
-				// carries the leading "§N§ " label tagging adds, and the dispatch
-				// check pairs the two without it (`nativeTextMatchesBlock`).
+				// output text becomes the block's new text. The final replay step
+				// decides whether to add the prepared label separately.
 				const item = envelope.items[slot.itemIndex] as Record<string, unknown>;
 				const first = (item.content as Record<string, unknown>[])[0];
 				const outputs = [{ ...first, text: part.text.replace(TAG_LABEL, "") }];
@@ -1042,12 +1042,9 @@ export interface PiLiftedStripOutcome {
  * stored items `rewriteNativeAssistantTexts` replaced on this pass, as they
  * were before. A span read by `matchLiftedSpanAcrossItems` that runs over item
  * borders leaves every item it still stands in when one of its other items is
- * among them. The record is kept by key, not by object, because the native
- * tag replay (`applyNativeResponseTagReplayPi`), the only other writer of a
- * stored message item's text between the entry snapshot and this strip, may
- * replace a rewritten item again to drop a leading label; it never touches an
- * item that still holds a piece of such a span (only an item whose whole text
- * is one signed text block), so it cannot start a removal by itself.
+ * among them. The key identifies the original item even when the transform
+ * replaces the item object. Labels are mirrored afterwards, so they do not
+ * count as rewritten text for the purpose of removing spans.
  */
 export function stripEmptiedLiftedSpans(
 	messages: readonly unknown[],

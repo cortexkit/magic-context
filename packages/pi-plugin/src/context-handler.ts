@@ -475,7 +475,12 @@ import {
 	probePiToolRemoval,
 	withPiToolRemovalBatch,
 } from "./native-replay-state-pi";
-import { applyNativeResponseTagReplayPi } from "./native-replay-tags-pi";
+import {
+	newPiNativeLabelEntry,
+	piLabelsResponsesApi,
+	preparePiNativeResponseTags,
+	publishPiNativeResponseTags,
+} from "./native-replay-tags-pi";
 import { hasVisibleNoteReadCallPi } from "./note-visibility-pi";
 import {
 	piMessageTagNumbersByEntryId,
@@ -5016,6 +5021,8 @@ export function registerPiContextHandler(
 	// The session each pass resolved, for the hand-off below (keyed by the
 	// pass's budget, so a finished pass's entry goes with it).
 	const passSessionByBudget = new WeakMap<object, string>();
+	const nativeLabelPublication = new WeakMap<PiContextBudget, () => void>();
+	const knownNativeLabelCutoffs = new BoundedSessionMap<number>(100);
 	const runHandler: Parameters<typeof registerPiGuardedContext>[1] = async (
 		event,
 		ctx,
@@ -5385,6 +5392,10 @@ export function registerPiContextHandler(
 				apiKey: ctx.model?.api ?? null,
 				transport: (ctx.model as { transport?: string } | undefined)?.transport,
 			});
+			const nativeLabelSlot =
+				getHarness() === "omp" && piLabelsResponsesApi(ctx.model?.api)
+					? getSlot(sessionId)
+					: undefined;
 			lkgPassSnapshot = snapshot;
 			const recovery =
 				budget.sideTurn || lkgCompactionOff
@@ -7552,6 +7563,7 @@ export function registerPiContextHandler(
 					result.syntheticLeadingCount = prefix.length;
 			}
 
+			const nativeLabelSource = new WeakMap<object, object>();
 			// Only the request that survives recovery may publish nudge baselines or metrics.
 			const publishFinalRequestAccounting = () => {
 				// Walk Pi's final rendered entry stream once to calculate both nudge-channel
@@ -7575,7 +7587,9 @@ export function registerPiContextHandler(
 							result.channelBaselineSnapshot;
 						const stableId = (message: unknown): string | undefined =>
 							message && typeof message === "object"
-								? result.postCommitEntryIdByRef.get(message)
+								? result.postCommitEntryIdByRef.get(
+										nativeLabelSource.get(message) ?? message,
+									)
 								: undefined;
 						const hygieneCalibration = sessionDecisionCalibration(
 							options.db,
@@ -8408,6 +8422,89 @@ export function registerPiContextHandler(
 					lkgProviderKey ?? undefined,
 					ctx.model?.id,
 				);
+			const nativeLabelEntryId = (message: object) => {
+				const source = nativeLabelSource.get(message) ?? message;
+				return (
+					result.postCommitEntryIdByRef.get(source) ??
+					result.lkgEntryIdByRef.get(source)
+				);
+			};
+			let recordNativeLabels: (() => void) | undefined;
+			let labelFallbackOutput: PiAgentMessage[] | undefined;
+			let publishLabelledLkg: ((publish: () => boolean) => boolean) | undefined;
+			if (
+				getHarness() === "omp" &&
+				!options.compactionOff &&
+				piLabelsResponsesApi(ctx.model?.api)
+			) {
+				const latestAssistant = findNewestPiAssistantEntryId(branchEntries);
+				const plan = preparePiNativeResponseTags({
+					db: options.db,
+					sessionId,
+					messages: outputMessages,
+					entryId: nativeLabelEntryId,
+					saved: nativeLabelSlot,
+					input: lkgPassSnapshot,
+					opening: isFirstContextPassForSession,
+					clearlyNew: () =>
+						newPiNativeLabelEntry(
+							nativeLabelSlot,
+							lkgPassSnapshot,
+							latestAssistant ?? undefined,
+						),
+					mayRebuild: !budget.sideTurn && result.prefixBustPermitted,
+					tagging: ctxReduceCallable,
+					knownCutoff: knownNativeLabelCutoffs.peek(sessionId),
+				});
+				if (!budget.sideTurn && plan.observedLegacyCutoff !== undefined)
+					knownNativeLabelCutoffs.set(sessionId, plan.observedLegacyCutoff);
+				for (const [index, replacement] of plan.replacements) {
+					nativeLabelSource.set(replacement, outputMessages[index]);
+					outputMessages[index] = replacement as unknown as PiAgentMessage;
+				}
+				if (plan.heldReplacements?.size) {
+					labelFallbackOutput = outputMessages.slice();
+					for (const [index, held] of plan.heldReplacements)
+						labelFallbackOutput[index] = held as unknown as PiAgentMessage;
+				}
+				if (plan.rebuilt && !result.bustedThisPass) {
+					result.bustedThisPass = true;
+					publishTransformDecision ??=
+						transformDecisionPublisher(latestAssistant);
+				}
+				const publication = plan.publication;
+				if (!budget.sideTurn && publication)
+					recordNativeLabels = () => {
+						knownNativeLabelCutoffs.set(sessionId, publication.next);
+						withoutSqliteTransformPass(() =>
+							setImmediate(() => {
+								try {
+									withSqliteBackgroundWriter(() => {
+										const publish = () =>
+											publishPiNativeResponseTags(
+												options.db,
+												sessionId,
+												publication,
+											);
+										if (!publishLabelledLkg?.(publish) && !publish())
+											throw new Error(
+												"Responses assistant label cutoff did not match the saved request",
+											);
+									});
+									if (
+										knownNativeLabelCutoffs.peek(sessionId) === publication.next
+									)
+										knownNativeLabelCutoffs.delete(sessionId);
+								} catch (error) {
+									sessionLog(
+										sessionId,
+										`Responses assistant label cutoff not persisted: ${String(error)}`,
+									);
+								}
+							}),
+						);
+					};
+			}
 			// The reminders and the work totals describe the session's own requests.
 			if (!budget.sideTurn) publishFinalRequestAccounting();
 			// The system prompt hook of this same request reads whether the history
@@ -8485,16 +8582,19 @@ export function registerPiContextHandler(
 					// Preserve unreadable or newer-version session replay JSON rather than
 					// overwrite state this build cannot interpret. The transformed request can still be served.
 					readPiCommittedServedNumbers(options.db, sessionId);
-					serializedOutput = lkgCoordinator.captureAppliedPass({
+					const capture = {
 						publishServedNumbers: () =>
 							publishPiServedNumbers(options.db, sessionId, [
 								...getPiServedTagNumbers(sessionId, undefined, options.db),
 								...(result.servedTagNumbers ?? []),
 							]),
 						assertCurrentPass: budget.assertOutcome,
-						onCommitted: (slot) => {
+						onCommitted: (slot: LkgSlot) => {
 							committedSlot = slot;
-							notePiSavedCopyCaptured(sessionId, outputMessages);
+							notePiSavedCopyCaptured(
+								sessionId,
+								labelFallbackOutput ?? outputMessages,
+							);
 						},
 						hostEnvelopeSignature,
 						snapshot: lkgPassSnapshot,
@@ -8502,16 +8602,49 @@ export function registerPiContextHandler(
 						outputEntryIds: resolvePiLkgOutputEntryIds(
 							outputMessages,
 							result.syntheticLeadingCount,
-							(message) =>
-								result.postCommitEntryIdByRef.get(message) ??
-								result.lkgEntryIdByRef.get(message),
+							nativeLabelEntryId,
 						),
 						// Refresh the replay request on every successful managed pass. If reductions
 						// changed its representation, invalidate the stale request before replacement.
 						cacheBusting: result.bustedThisPass,
 						releaseRecovery:
 							result.recoveryNormalized || !!recovery.rebuildReason,
+					};
+					serializedOutput = lkgCoordinator.captureAppliedPass({
+						...capture,
+						outputMessages: labelFallbackOutput ?? outputMessages,
 					});
+					if (labelFallbackOutput && committedSlot) {
+						// A failed dispatch must not turn a proposed cache rewrite into a
+						// replay decision. Keep the saved label policy until admission;
+						// then save the actual request and cutoff in the same transaction.
+						const fallbackSlot = committedSlot;
+						const admittedOutput = structuredClone(outputMessages);
+						publishLabelledLkg = (publish) => {
+							const current = getSlot(sessionId);
+							if (
+								!current ||
+								current.captureSequence !== fallbackSlot.captureSequence ||
+								current.capturedAt !== fallbackSlot.capturedAt ||
+								current.jsonPrefix !== fallbackSlot.jsonPrefix
+							)
+								return false;
+							lkgCoordinator.captureAppliedPass({
+								...capture,
+								assertCurrentPass: undefined,
+								outputMessages: admittedOutput,
+								publishServedNumbers: () => {
+									if (!publish())
+										throw new Error(
+											"Responses assistant label cutoff did not match the saved request",
+										);
+								},
+								onCommitted: () =>
+									notePiSavedCopyCaptured(sessionId, admittedOutput),
+							});
+							return true;
+						};
+					}
 					numbersCommitted = true;
 				} catch (error) {
 					// Publication failure cannot admit an expired, cancelled or superseded context invocation.
@@ -8754,6 +8887,8 @@ export function registerPiContextHandler(
 			// This request is returned: its rich rows' bytes are what the next pass
 			// compares with.
 			richTextFinish?.record();
+			if (recordNativeLabels)
+				nativeLabelPublication.set(budget, recordNativeLabels);
 			return { messages: outputMessages } as {
 				messages: typeof event.messages;
 			};
@@ -9099,6 +9234,11 @@ export function registerPiContextHandler(
 				);
 	};
 	registerPiGuardedContext(pi, contextHandler, {
+		onMainDispatch: (budget) => {
+			const publish = nativeLabelPublication.get(budget);
+			nativeLabelPublication.delete(budget);
+			publish?.();
+		},
 		onPassStart:
 			cloneInheritance &&
 			((sessionId, budget) => {
@@ -14013,15 +14153,6 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 	const tTranscriptCommit = performance.now();
 	transcript.commit();
 	logTransformTiming(args.sessionId, "transcriptCommit", tTranscriptCommit);
-	if (
-		applyNativeResponseTagReplayPi({
-			db: args.db,
-			sessionId: args.sessionId,
-			messages: args.messages,
-			canApply: isCacheBustingPass,
-		}) > 0
-	)
-		recordFirstApplicationWireEdit(true);
 
 	// Legacy drop/watermark state does not authorize first native activation.
 	// Use committed canonical inputs, then publish only persisted native decisions.

@@ -131,6 +131,11 @@ note/sticky anchors, caveman depth, `source_contents`) deterministically each
 pass. The transcript adapter's `commit()` writes part-level mutations back into
 the source array for dirty indices only.
 
+**Oh My Pi Responses replay** adds those same assistant labels to the host's
+stored provider items in the outgoing copy. An upgraded session can defer
+labels on older native items until its next permitted rebuild, because changing
+their already-sent bytes would otherwise break the provider cache.
+
 ---
 
 ## 6. Transient UI: Pi uses `ctx.ui.notify` toasts and RPC dialogs

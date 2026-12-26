@@ -116,6 +116,44 @@ interface StoredReading {
 	items: readonly unknown[];
 	/** Set when the stored items were read as the reply's blocks. */
 	bound?: true;
+	/** The first prepared text block bound to each native item. */
+	labels?: Map<number, string>;
+}
+
+const RESPONSE_LABEL = /^§[1-9]\d*§ /u;
+
+function blockLabel(block: unknown): string | undefined {
+	const text = object(block)?.text;
+	return typeof text === "string" &&
+		/\S/u.test(text.replace(RESPONSE_LABEL, ""))
+		? RESPONSE_LABEL.exec(text)?.[0]
+		: undefined;
+}
+
+/** Remove a prefix for binding only, never from the text compared on the wire. */
+function unlabelNativeItems(items: readonly unknown[]) {
+	const removed = new Map<number, string>();
+	const stripped = items.map((value, index) => {
+		const item = object(value);
+		if (
+			item?.type !== "message" ||
+			item.role !== "assistant" ||
+			!Array.isArray(item.content)
+		)
+			return value;
+		const first = item.content.findIndex(
+			(part) => object(part)?.type === "output_text",
+		);
+		const part = object(item.content[first]);
+		if (typeof part?.text !== "string") return value;
+		const prefix = RESPONSE_LABEL.exec(part.text)?.[0];
+		if (!prefix) return value;
+		removed.set(index, prefix);
+		const content = item.content.slice();
+		content[first] = { ...part, text: part.text.slice(prefix.length) };
+		return { ...item, content };
+	});
+	return { stripped, removed };
 }
 
 /**
@@ -183,11 +221,74 @@ export function piResponsesAssistantTexts(
 	for (const reading of storedReadings(message)) {
 		const found: PiResponsesTextAlternatives = {};
 		const texts = readAssistantTexts(message, model, host, found, reading);
-		if (!reading.bound) continue;
-		if (alternatives) Object.assign(alternatives, found);
-		return texts;
+		if (reading.bound) {
+			if (alternatives) Object.assign(alternatives, found);
+			return texts;
+		}
+		if (host !== "omp") continue;
+		const { stripped, removed } = unlabelNativeItems(reading.items);
+		if (removed.size === 0) continue;
+		const without: StoredReading = {
+			content: reading.content,
+			items: stripped,
+			labels: new Map(),
+		};
+		const relabelled: PiResponsesTextAlternatives = {};
+		const labelled = readAssistantTexts(
+			message,
+			model,
+			host,
+			relabelled,
+			without,
+		);
+		if (
+			!without.bound ||
+			[...removed].some(
+				([index, label]) => without.labels?.get(index) !== label,
+			)
+		)
+			continue;
+		if (alternatives) Object.assign(alternatives, relabelled);
+		return labelled;
 	}
 	return readAssistantTexts(message, model, host, alternatives);
+}
+
+/** Bind the already edited native items to the prepared blocks before mirroring labels. */
+export function piResponsesNativeBlockLabels(
+	message: Record<string, unknown>,
+): ReadonlyMap<number, string> | undefined {
+	if (
+		typeof message.api !== "string" ||
+		typeof message.model !== "string" ||
+		typeof message.provider !== "string"
+	)
+		return undefined;
+	const model = {
+		api: message.api,
+		id: message.model,
+		provider: message.provider,
+	};
+	for (const reading of storedReadings(message)) {
+		reading.labels = new Map();
+		readAssistantTexts(message, model, "omp", undefined, reading);
+		if (reading.bound) return reading.labels;
+		// A model may have copied a different leading number. It is not a wire
+		// alternative; the prepared copy replaces it with the block's own label.
+		const { stripped, removed } = unlabelNativeItems(reading.items);
+		if (removed.size === 0) continue;
+		const without: StoredReading = {
+			content: reading.content,
+			items: stripped,
+			labels: new Map(),
+		};
+		readAssistantTexts(message, model, "omp", undefined, without);
+		if (
+			without.bound &&
+			[...removed.keys()].every((index) => without.labels?.has(index))
+		)
+			return without.labels;
+	}
 }
 
 function readAssistantTexts(
@@ -394,10 +495,13 @@ function readAssistantTexts(
 		const spans = matchLiftedSpanAcrossItems(readContent, readItems);
 		if (!spans) return undefined;
 		const rows: string[] = [];
+		reading?.labels?.clear();
 		for (const match of spans.matches) {
 			const itemPhase = object(storedItems[match.itemIndex])?.phase;
 			if (!readablePhase(itemPhase)) return undefined;
 			rows.push(textIdentity(sentText(match.itemIndex), itemPhase));
+			const label = blockLabel(readContent[match.textBlocks[0]]);
+			if (label) reading?.labels?.set(match.itemIndex, label);
 		}
 		if (alternatives) {
 			alternatives.primaryChoices = undefined;
@@ -504,6 +608,8 @@ function readAssistantTexts(
 			severalBlocks = true;
 			if (!/\S/u.test(text)) continue;
 			output = true;
+			const label = blockLabel(block);
+			if (label) reading?.labels?.set(itemIndex, label);
 			replay.push(textIdentity(sentText(itemIndex), phase));
 			continue;
 		}
@@ -538,6 +644,8 @@ function readAssistantTexts(
 			continue;
 		}
 		output = true;
+		const label = blockLabel(block);
+		if (label) reading?.labels?.set(itemIndex, label);
 		// Phase belongs to the item, not its parts, and still distinguishes entries
 		// with the same visible text.
 		const native = textIdentity(sentText(itemIndex), phase);
@@ -585,8 +693,8 @@ function readAssistantTexts(
 	//
 	// That rests on one precondition: the pass itself decides the native item's
 	// bytes. An edit it applies to a block (a drop placeholder, compression) or a
-	// historical tag strip is written into the paired native item as well (`rewriteNativeAssistantTexts`,
-	// `applyNativeResponseTagReplayPi`), so both alternatives carry the pass's
+	// label decision is written into the paired native item as well (`rewriteNativeAssistantTexts`,
+	// `preparePiNativeResponseTags`), so both alternatives carry the pass's
 	// choice and a request still holding the stored native bytes is refused.
 	//
 	// A stored item that stands for several text blocks is replayed as one row

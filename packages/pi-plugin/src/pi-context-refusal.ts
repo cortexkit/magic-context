@@ -482,6 +482,41 @@ function endsWithFailedAttempt(
 	);
 }
 
+/** Without a dispatch receipt, only the matching main branch's reply can acknowledge a pass. */
+function mainResponseConfirmsPass(
+	operation: Operation,
+	event: unknown,
+	ctx: ExtensionContext,
+): boolean {
+	const input = operation.inputBranch;
+	const messages = (event as { messages?: unknown } | undefined)?.messages;
+	if (!input || !Array.isArray(messages)) return false;
+	try {
+		const { entries, contentFrom } = readBranchMessages(ctx);
+		const entry = entries.at(-1);
+		const reply = entry?.type === "message" ? entry.message : undefined;
+		const key = messageKey(reply);
+		return (
+			entries.length === input.messages.length + 1 &&
+			input.entryIds.every((id, index) => entries[index]?.id === id) &&
+			startsWithMessages(
+				input.messages,
+				entries
+					.slice(0, -1)
+					.map((entry, index) => branchEntryMessage(entry, index, contentFrom)),
+				contentFrom,
+			) &&
+			reply?.role === "assistant" &&
+			reply.stopReason === "stop" &&
+			key !== undefined &&
+			!input.messages.some((row) => row.id === key) &&
+			messageKey(messages.at(-1)) === key
+		);
+	} catch {
+		return false;
+	}
+}
+
 /**
  * Keep a dispatched pass's receipt (the record that admits its provider
  * requests) when a delayed end describes only an earlier transcript, or the
@@ -616,6 +651,7 @@ export function registerPiGuardedContext(
 	options: {
 		compactionOff?: (ctx: ExtensionContext) => boolean;
 		onPassStart?: (sessionId: string, budget: PiContextBudget) => void;
+		onMainDispatch?: (budget: PiContextBudget) => void;
 		onRefusal?: (
 			ctx: ExtensionContext,
 			budget: PiContextBudget,
@@ -800,6 +836,16 @@ export function registerPiGuardedContext(
 					);
 					return;
 				}
+				if (
+					options.onMainDispatch &&
+					sideSessions.get(key)?.sides &&
+					operation.pass?.completed &&
+					operation.ready &&
+					!operation.refused &&
+					!operation.pass.isCancelled() &&
+					mainResponseConfirmsPass(operation, event, ctx)
+				)
+					options.onMainDispatch(operation.pass);
 				operation.ended = true;
 				operation.ready = false;
 				// A completed run is no longer dispatchable. Keep its small lifecycle
@@ -1207,6 +1253,7 @@ export function registerPiGuardedContext(
 						awaiting: { input: sentInput, prepared: active.preparedHistory },
 					});
 				else chains.delete(key);
+				if (!difference && !skipReason) options.onMainDispatch?.(budget);
 			} catch (error) {
 				if (signal ? signal.aborted : budget.isCancelled(error)) {
 					budget.cancel();

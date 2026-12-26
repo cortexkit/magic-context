@@ -127,7 +127,7 @@ test("OMP Responses sends partial_answer history on a tool continuation and a fr
 			expect.objectContaining({
 				role: "assistant",
 				phase: "partial_answer",
-				content: [expect.objectContaining({ text: marker })],
+				content: [expect.objectContaining({ text: `§2§ ${marker}` })],
 			}),
 		);
 

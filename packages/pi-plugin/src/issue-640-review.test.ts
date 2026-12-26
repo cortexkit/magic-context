@@ -454,6 +454,59 @@ const piCompletions = await import(
 const piResponses = await import(
 	new URL("./api/openai-responses-shared.js", piRoot).href
 );
+
+test("plain Pi Responses uses the prepared assistant label instead of native items", () => {
+	const model = {
+		...fixtureModel,
+		api: "openai-responses",
+		provider: "openai",
+	};
+	const answer = assistantMessage("§2§ An unnumbered provider reply.", 2, {
+		api: model.api,
+		provider: model.provider,
+		model: model.id,
+	});
+	const messages = [
+		userMessage([{ type: "text", text: "First prompt" }]),
+		{
+			...answer,
+			providerPayload: {
+				type: "openaiResponsesHistory",
+				provider: model.provider,
+				dt: true,
+				items: [
+					{
+						type: "message",
+						role: "assistant",
+						content: [
+							{ type: "output_text", text: "An unnumbered provider reply." },
+						],
+					},
+				],
+			},
+		},
+		userMessage([{ type: "text", text: "Second prompt" }]),
+	];
+	const items = piResponses.convertResponsesMessages(
+		model,
+		{ messages },
+		new Set(["openai"]),
+	);
+	const assistants = items.filter(
+		(item: { role?: string }) => item.role === "assistant",
+	);
+	console.info(
+		`Plain Pi Responses second request assistant items: ${JSON.stringify(assistants)}`,
+	);
+	expect(assistants).toEqual([
+		expect.objectContaining({
+			content: [
+				expect.objectContaining({ text: "§2§ An unnumbered provider reply." }),
+			],
+		}),
+	]);
+});
+
 const constructors: Array<
 	[string, (messages: PiMessage[]) => unknown | Promise<unknown>]
 > = [

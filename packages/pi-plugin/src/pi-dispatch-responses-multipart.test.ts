@@ -107,7 +107,7 @@ test("Responses refuses redistributing the same text across message items", () =
 	).toContain("comparison=assistant text");
 });
 
-test("the prepared replay of a multipart Responses item does not send its tag label", () => {
+test("dispatch accepts an unlabelled multipart item when the prepared native copy is unlabelled", () => {
 	const native = item(["first", "second"]);
 	const message = {
 		...base,

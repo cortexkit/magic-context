@@ -1,9 +1,10 @@
 import { expect, test } from "bun:test";
 import {
 	responsesModel,
+	seedLegacyResponsesTagStrip,
 	signedHistory,
 } from "./__tests__/responses-signed-history";
-import { applyNativeResponseTagReplayPi } from "./native-replay-tags-pi";
+import { preparePiNativeResponseTags } from "./native-replay-tags-pi";
 import {
 	piPreparedStructure,
 	piPreparedStructureMismatch,
@@ -28,25 +29,19 @@ function strippedUnsigned(
 	sessionId: string,
 	db: ReturnType<typeof createTestDb>,
 ) {
-	applyNativeResponseTagReplayPi({
-		db,
-		sessionId,
-		messages: [signedHistory()],
-		canApply: true,
-	});
 	const message = signedHistory();
+	seedLegacyResponsesTagStrip(db, sessionId, message.providerPayload.items[0]);
 	message.content[0].text = "Hello";
 	Reflect.deleteProperty(message.content[0], "textSignature");
-	const messages = [message];
-	expect(
-		applyNativeResponseTagReplayPi({
-			db,
-			sessionId,
-			messages,
-			canApply: false,
-		}),
-	).toBe(0);
-	return messages;
+	const plan = preparePiNativeResponseTags({
+		db,
+		sessionId,
+		messages: [message],
+		mayRebuild: false,
+		tagging: true,
+		entryId: () => undefined,
+	});
+	return [(plan.replacements.get(0) ?? message) as typeof message];
 }
 
 test("clean unsigned phased native text is admitted without a persisted strip", () => {

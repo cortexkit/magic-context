@@ -1072,8 +1072,8 @@ describe("drops", () => {
 		expect(warmRefused(summaryHost, prepared)).toBe(true);
 	});
 
-	test("the label replay never touches an item that holds a piece of a span", async () => {
-		const { applyNativeResponseTagReplayPi } = await import(
+	test("native labels preserve all the text of an inline reasoning span", async () => {
+		const { preparePiNativeResponseTags } = await import(
 			"./native-replay-tags-pi"
 		);
 		const { createTestDb } = await import("./test-utils.test");
@@ -1081,40 +1081,34 @@ describe("drops", () => {
 			const message = await build(summaryHost, shapeNamed(name), "live");
 			const reading = read(message);
 			expect(reading).toBeDefined();
-			const pieceItems = new Set(
+			const visibleItems = new Set(
 				reading!.matches
-					.filter((match) => match.spans.size > 0)
+					.filter((match) => match.textBlocks.length > 0)
 					.map((match) => match.itemIndex),
 			);
-			// Every message item and every text block carries a leading label, so
-			// discovery is tried on each item.
 			const labelled = structuredClone(message);
-			for (const item of messageItemsOf(labelled))
-				setText(item, `§3§ ${item.content[0].text}`);
 			for (const block of labelled.content)
 				if (block.type === "text") block.text = `§3§ ${block.text}`;
 			const db = createTestDb();
-			const messages = [structuredClone(labelled)];
 			try {
-				applyNativeResponseTagReplayPi({
+				const plan = preparePiNativeResponseTags({
 					db,
 					sessionId: `labels-${name}`,
-					messages,
-					canApply: true,
+					messages: [labelled],
+					mayRebuild: true,
+					tagging: true,
+					entryId: () => undefined,
 				});
+				const expected = structuredClone(message);
+				itemsOf(expected).forEach((item, index) => {
+					if (visibleItems.has(index))
+						setText(item, `§3§ ${item.content[0].text}`);
+				});
+				const replay = plan.replacements.get(0) ?? labelled;
+				expect(itemsOf(replay)).toEqual(itemsOf(expected));
+				expect(warmRefused(summaryHost, replay)).toBe(false);
 			} finally {
 				db.close();
-			}
-			itemsOf(messages[0]).forEach((item, itemIndex) => {
-				if (pieceItems.has(itemIndex))
-					expect(item).toEqual(itemsOf(labelled)[itemIndex]);
-			});
-			if (name === "fence") {
-				// The item after a fence is all visible text: its label goes, and
-				// nothing else in the reply changes.
-				const [first, second] = messageItemsOf(messages[0]);
-				expect(first).toEqual(messageItemsOf(labelled)[0]);
-				expect(second.content[0].text).toBe(B);
 			}
 		}
 	});

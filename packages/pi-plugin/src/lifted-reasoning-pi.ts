@@ -58,7 +58,7 @@ export const LIFTED_REASONING_TAGS: readonly {
  */
 const BARE_CLOSE = "</think>";
 
-/** The `§N§ ` label tagging puts in front of a text block; native replay never carries it. */
+/** Compare lifted spans without the block label; dispatch checks the prepared wire label separately. */
 const TAG_LABEL = /^§\d+§ /u;
 
 /**
