@@ -5,6 +5,7 @@ import {
 	piMatchesPreparedStructure,
 	piPreparedStructure,
 } from "./pi-dispatch-structure";
+import { piTransformToolCallId } from "./pi-dispatch-tool-ids";
 
 const composite =
 	"call_01a1361b403f7560bacf986beb38cbcc|fc_01a1361b403f7560bacf986beb38cbcc";
@@ -147,6 +148,42 @@ test("active-model IDs stay opaque except where the host normalizes them before 
 		expect(firstResult).toMatchObject({ toolCallId: expected[0] });
 		expect(secondResult).toMatchObject({ toolCallId: expected[1] });
 	}
+});
+
+test("17.1.7 pairs a call and its result by the whole id, later hosts by its call half", () => {
+	const model = target("openai-responses");
+	for (const [version, renamed] of [
+		["17.1.7", ["call_a|fc_one", "call_a|fc_two"]],
+		["19.8.14", ["call_a|fc_one", "call_a_dup1|fc_two_dup1"]],
+	] as const) {
+		const [assistant] = piDeduplicatedToolCallIds(
+			[
+				{
+					role: "assistant",
+					...sameSource(model),
+					content: ["call_a|fc_one", "call_a|fc_two"].map((id) => ({
+						type: "toolCall",
+						id,
+					})),
+				},
+			],
+			model,
+			version,
+		);
+		expect(assistant).toMatchObject({ content: renamed.map((id) => ({ id })) });
+	}
+});
+
+test("17.1.7 keeps an item half of the same provider up to 64 letters", () => {
+	const model = target("openai-responses");
+	const source = { ...sameSource(model), model: "another" };
+	const long = `fc_${"i".repeat(70)}`;
+	const id = (item: string) =>
+		piTransformToolCallId(`call_a|${item}`, model, source, true);
+	expect(id("fc_short")).toBe("call_a|fc_short");
+	expect(id(long)).toMatch(/^call_a\|fc_/);
+	expect(id(long)?.length).toBeLessThan(40);
+	expect(id(long)).not.toContain("iiii");
 });
 
 function history(id: string, source: object) {

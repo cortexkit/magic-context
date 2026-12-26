@@ -424,7 +424,7 @@ it("keeps source-owned log wording while omitting interpolated content", () => {
             "[2026-09-05T10:41:04.130Z] [magic-context][ses_private700] historian: prompt attempt 2 failed: private provider message /home/avery/secret-orchard/password.txt",
         ),
         privacy.logLine(
-            '[2026-09-05T10:41:05.130Z] [magic-context][ses_private700] historian failure: source=validation reason="sensitive tool output marker" chunkRange=12-18 fallbackModel=vertex-eu-google/gemini-3.8-flash twoPass=true',
+            '[2026-09-05T10:41:05.130Z] [magic-context][ses_private700] historian failure: source=validation reason="sensitive tool output marker" chunkRange=12-18 sessionModel=vertex-eu-google/gemini-3.8-flash twoPass=true',
         ),
         privacy.logLine(
             "[2026-09-05T10:41:06.130Z] [magic-context][ses_private700] CustomerPayrollError: private message body",
@@ -436,7 +436,7 @@ it("keeps source-owned log wording while omitting interpolated content", () => {
     expect(output).toContain('historian failure: source=validation reason="<text omitted>"');
     expect(output).toContain("source=validation");
     expect(output).toContain("chunkRange=12-18");
-    expect(output).toContain("fallbackModel=vertex-eu-google/gemini-3.8-flash");
+    expect(output).toContain("sessionModel=vertex-eu-google/gemini-3.8-flash");
     expect(output).toContain("twoPass=true");
     expect(output).toContain("~/path-");
     expect(output).not.toContain("private-repo");
