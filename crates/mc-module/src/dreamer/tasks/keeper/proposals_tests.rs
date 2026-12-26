@@ -260,6 +260,77 @@ pub(crate) fn answer_samples() -> [(&'static str, Value); 2] {
     })
 }
 
+/// `accept` and `keep` name a memory by its number too, and a chat that came
+/// from another computer can hold an old one.
+#[test]
+fn answers_to_a_proposal_follow_what_a_moved_chat_means_by_a_number() {
+    let moved = |taken: bool| {
+        let f = Fixture::new();
+        f.memory(91, "swe:architecture", "The API listens on port 8080.");
+        if taken {
+            f.memory(57, "swe:architecture", "Requests are retried twice.");
+        }
+        f.conn
+            .execute(
+                "UPDATE memories SET global_id = 'there.m57' WHERE id = 91",
+                [],
+            )
+            .unwrap();
+        f.conn
+            .execute(
+                r#"INSERT INTO session_moved_numbers VALUES ('head', 'opencode', '[[57,"there.m57"]]', '[]')"#,
+                [],
+            )
+            .unwrap();
+        let number = f.proposal(91, "rewrite", json!({"new_text":"The port is 8080."}), &[]);
+        (f, number)
+    };
+    let left = |f: &Fixture| f.scalar::<i64>("SELECT count(*) FROM session_moved_numbers", []);
+
+    let (mut f, number) = moved(false);
+    let reply = f.call(accept_call(57, number)).unwrap();
+    assert_eq!(f.row(91).content, "The port is 8080.");
+    assert!(
+        reply
+            .text
+            .ends_with(" Before this chat moved to this computer, 57 was the number of memory 91."),
+        "{}",
+        reply.text
+    );
+    let (mut f, number) = moved(false);
+    f.call(keep_call(57, number)).unwrap();
+    assert_eq!(f.status(number), "declined");
+
+    for call in [accept_call, keep_call] {
+        let (mut f, number) = moved(true);
+        let refused = f.call(call(57, number)).unwrap_err();
+        assert!(
+            refused.starts_with("Nothing was changed. 57 means two memories in this chat"),
+            "{refused}"
+        );
+        assert_eq!(f.status(number), "open");
+        assert_eq!((f.row(57).revision, f.row(91).revision), (1, 1));
+        assert_eq!(left(&f), 0);
+        f.call(call(91, number)).unwrap();
+        assert_ne!(f.status(number), "open");
+    }
+
+    // The page of open proposals shows their memories with their numbers.
+    let (mut f, _) = moved(true);
+    f.conn
+        .execute(
+            r#"UPDATE session_moved_numbers SET memories = '[[57,"there.m57"],[91,null]]'"#,
+            [],
+        )
+        .unwrap();
+    let page = f.call(page::read_call()).unwrap().text;
+    assert!(page.contains("91"), "{page}");
+    assert_eq!(
+        f.scalar::<String>("SELECT memories FROM session_moved_numbers", []),
+        r#"[[57,"there.m57"]]"#
+    );
+}
+
 #[test]
 fn edited_merge_checks_hard_text_rules_without_changing_either_row_on_refusal() {
     let mut f = Fixture::new();

@@ -224,12 +224,14 @@ impl Session {
                 // Any other query would wait for a reader only to learn that
                 // it names no ids, and then wait again to search.
                 if crate::search::may_answer_by_ids(input) {
+                    let store = Arc::clone(&db);
                     let (db, scope, input) = (Arc::clone(&db), Arc::clone(&scope), input.clone());
                     let (by_ids, stamps) = on_blocking_thread(move || {
                         db.with_search_reader(|conn, _| {
                             let mut stamps = crate::tool_timing::Stamps::default();
                             stamps.mark("ids_wait");
-                            let answer = crate::search::by_ids(conn, &scope.scope(None), &input);
+                            let answer =
+                                crate::search::by_ids_shown(conn, &scope.scope(None), &input);
                             stamps.mark("ids");
                             (answer, stamps)
                         })
@@ -237,7 +239,25 @@ impl Session {
                     .await;
                     timing.append(&stamps);
                     if let Some(answer) = by_ids {
-                        return answer;
+                        let (text, shown) = answer?;
+                        // A fork's call changes nothing, and this session
+                        // hasn't read its answer.
+                        if !fork && !shown.is_empty() {
+                            let key = self.key.clone();
+                            on_blocking_thread(move || {
+                                store.with_connection(|conn| {
+                                    crate::moved_numbers::shown_in_answer(
+                                        conn,
+                                        &key.harness,
+                                        &key.session,
+                                        &shown,
+                                        &[],
+                                    );
+                                });
+                            })
+                            .await;
+                        }
+                        return Ok(text);
                     }
                 }
                 // Embedded once, before the store is touched, so the request

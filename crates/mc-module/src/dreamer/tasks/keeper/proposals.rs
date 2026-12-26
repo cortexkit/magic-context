@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use chrono::NaiveDate;
-use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde_json::{json, Value};
 
 use super::finalize::{self, Change, Saved, State};
@@ -403,17 +403,16 @@ fn close(tx: &Transaction<'_>, proposal: i64, status: &str) -> Result<(), String
     Ok(())
 }
 
+/// Keep a memory as it is, in the write transaction the caller found it in,
+/// and commit it.
 pub(crate) fn keep(
-    conn: &mut Connection,
+    tx: Transaction<'_>,
     project: &str,
     memory: i64,
     number: Option<i64>,
     policy: &Policy<'_>,
     access: Access<'_>,
 ) -> Result<String, String> {
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(display)?;
     // Declining a proposal only takes it away, so it works also after a change
     // of the pack that left the memory's category out.
     let row = match number {
@@ -470,8 +469,10 @@ pub(crate) fn keep(
     })
 }
 
+/// Accept a proposal, in the write transaction the caller found its memory
+/// in, and commit it.
 pub(crate) fn accept(
-    conn: &mut Connection,
+    tx: Transaction<'_>,
     project: &str,
     memory: i64,
     number: i64,
@@ -479,9 +480,6 @@ pub(crate) fn accept(
     policy: &Policy<'_>,
     access: Access<'_>,
 ) -> Result<String, String> {
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(display)?;
     // Ask for the memory first: a memory the keeper may not change is refused
     // as such, whatever proposal number the call names.
     eligible(&tx, project, memory, policy.now, access)?;

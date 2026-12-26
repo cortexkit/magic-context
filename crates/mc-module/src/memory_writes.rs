@@ -804,7 +804,7 @@ pub enum SaveLevel {
     Agent,
 }
 
-fn immediate(conn: &mut Connection) -> rusqlite::Result<Transaction<'_>> {
+pub(crate) fn immediate(conn: &mut Connection) -> rusqlite::Result<Transaction<'_>> {
     conn.transaction_with_behavior(TransactionBehavior::Immediate)
 }
 
@@ -1141,6 +1141,18 @@ pub(crate) fn mutate_as(
     change: &Change,
     reader: Option<&crate::memory_profile::visibility::Reader>,
 ) -> Result<Receipt, MutationError> {
+    mutate_in(immediate(conn)?, who, change, reader)
+}
+
+/// [`mutate_as`] in a write transaction the caller began, so that what it
+/// read there about the targets still holds. Commits it, or drops it when
+/// nothing is to be recorded.
+pub(crate) fn mutate_in(
+    tx: Transaction<'_>,
+    who: &Writer,
+    change: &Change,
+    reader: Option<&crate::memory_profile::visibility::Reader>,
+) -> Result<Receipt, MutationError> {
     let Change {
         operation,
         targets,
@@ -1150,7 +1162,6 @@ pub(crate) fn mutate_as(
     } = *change;
     let key = decision_key();
     let writer_op = format!("ctx_memory_{}", operation.name());
-    let tx = immediate(conn)?;
     let refuse = |tx: Transaction, reason: &str| -> Result<Receipt, MutationError> {
         record_receipt(
             &tx,

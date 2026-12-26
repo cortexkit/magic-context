@@ -1172,8 +1172,8 @@ fn others_can_write_while_a_page_checks_its_files() {
             }
         });
         let who = WRITER;
-        let page = read(
-            SharedStore(store),
+        let (page, memories) = read(
+            &mut SharedStore(store),
             PROJECT,
             0,
             &policy,
@@ -1185,6 +1185,7 @@ fn others_can_write_while_a_page_checks_its_files() {
         .unwrap();
         drop(guard);
         assert_eq!(shown(&page), expected);
+        assert_eq!(memories.len(), expected.len(), "one memory per proposal");
         assert_eq!(saved.load(Ordering::SeqCst), 3, "one check per proposal");
         assert_eq!(
             f.scalar::<i64>(

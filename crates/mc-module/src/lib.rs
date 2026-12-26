@@ -131,6 +131,7 @@ pub mod module;
 mod move_batches;
 pub mod move_in;
 pub mod move_renumber;
+pub(crate) mod moved_numbers;
 pub mod mural;
 pub mod neutral;
 pub mod notes;

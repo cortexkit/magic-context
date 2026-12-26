@@ -216,6 +216,17 @@ commands! {
         usage_exit: 1,
         ..Spec::level("rollback-context-121", Command::Root, "Prepare a context store for a build that stores every chat's message index under the chat's current name.")
     },
+    Rollback122 => Spec {
+        synopsis: "--db PATH [--check]",
+        writes: "Downgrades mc.db from schema 122 to 121, dropping what memory and note numbers meant to moved chats before they moved. Memories and notes stay. Stop every program using the store first.",
+        options: &[
+            ("--db PATH", "Select the mc.db to downgrade."),
+            ("--check", "Verify the preconditions without changing the store's content; SQLite may create its -wal and -shm files next to it."),
+        ],
+        notes: "After it, a chat that came from another computer can change the wrong memory by a number it was shown there. Run it before rollback-context-121 when going back further.",
+        usage_exit: 1,
+        ..Spec::level("rollback-context-122", Command::Root, "Prepare a context store for a build that does not know a moved chat's old memory and note numbers.")
+    },
     TagFloor => Spec {
         synopsis: "--harness <harness> --session <session id> [--json]",
         options: &[

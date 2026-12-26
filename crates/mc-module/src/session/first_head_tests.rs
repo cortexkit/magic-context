@@ -228,3 +228,50 @@ fn a_chat_with_nothing_to_show_reads_its_documents_once() {
         },
     );
 }
+
+/// The memory numbers a chat brought from another computer.
+fn old_numbers(session: &Session) -> String {
+    session
+        .db
+        .as_ref()
+        .unwrap()
+        .with_connection(|conn| {
+            conn.query_row(
+                "SELECT memories FROM session_moved_numbers WHERE session_id = ?1 AND harness = ?2",
+                [&session.key.session, &session.key.harness],
+                |row| row.get(0),
+            )
+        })
+        .unwrap()
+}
+
+/// A new head gives the numbers in it their meaning here, once the runner
+/// says that the model reads it.
+#[tokio::test]
+async fn a_confirmed_head_settles_the_old_numbers_of_the_memories_in_it() {
+    let dir = scratch_dir("first-head-moved");
+    let (mut session, _, settings) = replied(dir.path());
+    save_memory(&session, "project");
+    session
+        .db
+        .as_ref()
+        .unwrap()
+        .with_connection(|conn| {
+            conn.execute(
+                "INSERT INTO session_moved_numbers VALUES (?1, ?2, '[[1,null],[2,null]]', '[]')",
+                [&session.key.session, &session.key.harness],
+            )
+        })
+        .unwrap();
+    let (view, _) = session.build(&settings, None, false, None);
+    let view = view.expect("the memory makes a head");
+    assert!(m0(&view).unwrap().contains("#1: Ship small commits."));
+    session.accept(view.clone());
+    assert_eq!(
+        old_numbers(&session),
+        "[[1,null],[2,null]]",
+        "the model may still read the old head"
+    );
+    session.settle_unconfirmed(Some(&view.applied()), &[]);
+    assert_eq!(old_numbers(&session), "[[2,null]]");
+}

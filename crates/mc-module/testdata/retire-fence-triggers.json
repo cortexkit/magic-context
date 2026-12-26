@@ -344,6 +344,10 @@
     "session_meta_collection_revisions"
   ],
   [
+    "retire_fence_rekey_session_moved_numbers",
+    "session_moved_numbers"
+  ],
+  [
     "retire_fence_rekey_session_projects",
     "session_projects"
   ],
@@ -398,6 +402,10 @@
   [
     "retire_fence_session_meta_collection_revisions",
     "session_meta_collection_revisions"
+  ],
+  [
+    "retire_fence_session_moved_numbers",
+    "session_moved_numbers"
   ],
   [
     "retire_fence_session_projects",

@@ -76,7 +76,7 @@ fn owner(who: &Writer, level: Level) -> Result<(&'static str, String), String> {
 
 /// A memory's text as one row shows it: on one line, cut to its first
 /// [`PREVIEW_CHARS`] characters.
-fn preview(content: &str) -> String {
+pub(crate) fn preview(content: &str) -> String {
     let one_line: String = content
         .replace("\r\n", " ")
         .chars()
@@ -177,6 +177,8 @@ pub(super) fn list(
     loop {
         let reply = page(&heading, &lines[..shown], start, total);
         if shown == 1 || crate::tool_output::fits(&reply) {
+            let memories: Vec<i64> = rows[..shown].iter().map(|row| row.id).collect();
+            super::show(conn, who, &memories);
             return Ok(crate::tool_output::bounded(reply));
         }
         shown -= 1;

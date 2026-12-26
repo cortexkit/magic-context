@@ -1,10 +1,10 @@
 //! Restore an agent- or dreamer-archived project memory through `ctx_memory`.
 
 use super::{
-    decision_key, history_json, history_snapshot, immediate, now_ms, person, record_history,
-    record_receipt, History,
+    decision_key, history_json, history_snapshot, now_ms, person, record_history, record_receipt,
+    History,
 };
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde_json::{json, Value};
 
 const UNKNOWN_ARCHIVER: &str = "no record of who archived it";
@@ -94,8 +94,10 @@ fn archive_decision(
     Ok(None)
 }
 
+/// Restore memory `id` in the write transaction the caller found it in, and
+/// commit it.
 pub(crate) fn restore(
-    conn: &mut Connection,
+    tx: Transaction<'_>,
     project: &str,
     id: i64,
     archived_revision: Option<i64>,
@@ -103,7 +105,6 @@ pub(crate) fn restore(
 ) -> Result<(), String> {
     let store = |error: rusqlite::Error| error.to_string();
     let refuse = |reason: &str| format!("Error: Cannot restore memory [ID: {id}]: {reason}.");
-    let tx = immediate(conn).map_err(store)?;
     let memory = super::get_agent_memory(&tx, id, reader)
         .map_err(store)?
         .filter(|memory| memory.is_project_owned_by(project))

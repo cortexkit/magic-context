@@ -106,6 +106,7 @@ pub(crate) const FENCED: &[(&str, Keyed, &str)] = &[
     ("subagent_invocations", Keyed::Session, ""),
     ("transform_decisions", Keyed::Session, ""),
     ("pending_session_cleanup", Keyed::Session, ""),
+    (crate::moved_numbers::TABLE, Keyed::Session, ""),
     (crate::retire::tables::STORAGE_NAMES, Keyed::Session, ""),
 ];
 

@@ -1,5 +1,6 @@
 use super::*;
-use crate::context_db::{ContextDb, FRESH_SCHEMA, PLUGIN_SCHEMA_VERSION};
+use crate::context_db::{ContextDb, FRESH_SCHEMA, PLUGIN_SCHEMA_VERSION, SCHEMA_VERSION};
+use crate::context_migrations::moved_numbers_122::rollback_context_122;
 use crate::context_migrations::upgrade_through;
 use crate::storage_name::{set, storage_of, StorageName, TABLES};
 
@@ -66,7 +67,10 @@ fn migration_121_changes_nothing_for_the_chats_a_store_holds() {
     drop(conn);
     let db = ContextDb::open(&path).unwrap();
     db.with_connection(|conn| {
-        assert_eq!(live_schema_version(conn).unwrap(), VERSION);
+        assert_eq!(
+            live_schema_version(conn).unwrap(),
+            i64::from(SCHEMA_VERSION)
+        );
         assert_eq!(schema(conn), schema(&ContextDb::fresh_in_memory()));
         assert_eq!(rows(conn), before);
         assert_eq!(
@@ -127,29 +131,30 @@ fn migration_121_makes_the_search_row_clean_up_check_everything_again() {
 }
 
 /// The check that refuses a newer store compares its version with the one the
-/// build was made for, so the build before this one refuses 121 as this one
-/// refuses 122.
+/// build was made for, so each older build refuses this store as this one
+/// refuses the next version.
 #[test]
 fn an_older_build_refuses_the_store_and_leaves_it_alone() {
-    const { assert!(crate::context_db::SCHEMA_VERSION == 121) };
+    let later = SCHEMA_VERSION + 1;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("mc.db");
     drop(ContextDb::create(&path).unwrap());
     let conn = crate::sqlite_checkpoint::open_context(&path, OpenFlags::default()).unwrap();
     conn.execute(
-        "INSERT INTO schema_migrations(version, description, applied_at) VALUES (122, 'later', 0)",
-        [],
+        "INSERT INTO schema_migrations(version, description, applied_at) VALUES (?1, 'later', 0)",
+        [later],
     )
     .unwrap();
     drop(conn);
     let refused = ContextDb::open(&path).err().expect("a newer store");
-    assert!(refused.contains("122"), "{refused}");
+    assert!(refused.contains(&later.to_string()), "{refused}");
     // Nor can it be reached by the downgrade while a chat needs the mapping.
     let conn = crate::sqlite_checkpoint::open_context(&path, OpenFlags::default()).unwrap();
-    conn.execute("DELETE FROM schema_migrations WHERE version = 122", [])
+    conn.execute("DELETE FROM schema_migrations WHERE version = ?1", [later])
         .unwrap();
     set(&conn, ("broca", "new"), &StorageName::own("pi", "chat")).unwrap();
     drop(conn);
+    rollback_context_122(&path).unwrap();
     for rollback in [check_rollback_context_121, rollback_context_121] {
         let refused = rollback(&path).unwrap_err();
         assert!(refused.contains("1 chats switched harness"), "{refused}");
@@ -174,6 +179,7 @@ fn rollback_121_restores_the_older_schema_also_while_a_retire_fence_stands() {
                 && sql.contains("chat_storage_names")));
     });
     drop(db);
+    rollback_context_122(&path).unwrap();
     check_rollback_context_121(&path).unwrap();
     rollback_context_121(&path).unwrap();
     let conn = crate::sqlite_checkpoint::open_context(&path, OpenFlags::default()).unwrap();

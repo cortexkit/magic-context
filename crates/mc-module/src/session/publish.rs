@@ -616,6 +616,7 @@ impl Session {
                 {
                     self.log_held_after_lost_answer(pending);
                 }
+                self.forget_old_numbers(at);
                 self.unconfirmed.drain(..=at);
                 self.reset_transcript_retry();
                 self.app_prune_stamps(stamp_keys);
@@ -627,6 +628,31 @@ impl Session {
             }
         }
         self.settle_refused(refused);
+    }
+
+    /// The runner applies the unconfirmed view at `at`, so the model reads
+    /// the head that view carries. In a chat that came from another computer
+    /// the memory numbers in this head replace what the same numbers meant
+    /// there. Not before the runner confirms the view: until then the model
+    /// may still read the head with the old numbers.
+    fn forget_old_numbers(&self, at: usize) {
+        let head = match self.unconfirmed.get(at + 1) {
+            Some(next) => &next.before.baseline,
+            None => &self.baseline,
+        };
+        let (Some(db), Some(head)) = (&self.db, head) else {
+            return;
+        };
+        let memories: Vec<i64> = head.seen.keys().copied().collect();
+        db.with_connection(|conn| {
+            crate::moved_numbers::shown_in_answer(
+                conn,
+                &self.key.harness,
+                &self.key.session,
+                &memories,
+                &[],
+            );
+        });
     }
 
     /// Roll back the oldest unconfirmed view the runner refused at a step

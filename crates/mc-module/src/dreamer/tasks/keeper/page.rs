@@ -141,25 +141,26 @@ struct Draft<'a> {
 const RETRIES: usize = 3;
 
 enum Step {
-    Done(String),
+    Done((String, Vec<i64>)),
     Busy,
     Changed(Snapshot),
 }
 
-/// The page of open proposals that starts at `offset`. The proposals on it
-/// count as listed today. When another process is writing, the page is read
-/// all the same and only that bookkeeping is left out.
+/// The page of open proposals that starts at `offset`, and the memories it
+/// shows. The proposals on it count as listed today. When another process is
+/// writing, the page is read all the same and only that bookkeeping is left
+/// out.
 ///
 /// The page is worked out from a snapshot, with the files behind the
 /// proposals, while others use the store. The write that follows only makes
 /// sure the snapshot still holds.
 pub(crate) fn read(
-    mut store: impl Store,
+    store: &mut impl Store,
     project: &str,
     offset: usize,
     policy: &Policy<'_>,
     access: Access<'_>,
-) -> Result<String, String> {
+) -> Result<(String, Vec<i64>), String> {
     let mut snapshot = store
         .with(|conn| Snapshot::read(&conn.transaction()?, project, policy.now, access))
         .map_err(display)?;
@@ -186,8 +187,11 @@ pub(crate) fn read(
             draft.settle(tx, project, policy).map(Step::Done)
         })?;
         match step {
-            Step::Done(text) => return Ok(text),
-            Step::Busy => return Ok(draft.text(&draft.passed).0),
+            Step::Done(page) => return Ok(page),
+            Step::Busy => {
+                let (text, fits) = draft.text(&draft.passed);
+                return Ok((text, draft.memories(fits)));
+            }
             Step::Changed(now) => {
                 snapshot = now;
                 retries -= 1;
@@ -272,14 +276,27 @@ impl<'a> Draft<'a> {
         }
     }
 
+    /// The memories of the first `fits` proposals, which their lines show.
+    fn memories(&self, fits: usize) -> Vec<i64> {
+        self.shown[..fits]
+            .iter()
+            .flat_map(|open| {
+                let survivor = open.checked.survivor.as_ref();
+                [Some(&open.checked.source), survivor]
+            })
+            .flatten()
+            .map(|row| row.memory.id)
+            .collect()
+    }
+
     /// Close the outdated proposals the page met, count what it shows as
-    /// listed, and return its text.
+    /// listed, and return its text with the memories it shows.
     fn settle(
         &self,
         tx: Transaction<'_>,
         project: &str,
         policy: &Policy<'_>,
-    ) -> Result<String, String> {
+    ) -> Result<(String, Vec<i64>), String> {
         for (proposal, why) in &self.outdated {
             proposals::supersede(&tx, proposal, *why)?;
         }
@@ -293,7 +310,7 @@ impl<'a> Draft<'a> {
         }
         match tx.commit() {
             Err(error) if !busy(&error) => Err(display(error)),
-            _ => Ok(text),
+            _ => Ok((text, self.memories(fits))),
         }
     }
 }

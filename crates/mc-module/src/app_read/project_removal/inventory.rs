@@ -221,6 +221,9 @@ pub(super) fn stored_revision_columns(
                 }
                 // upkeep's commit indexer stamps when it wrote the index row.
                 "git_commits" => name == "indexed_at",
+                // A tool call of the chat forgets the old numbers it has shown
+                // the new meaning of.
+                crate::moved_numbers::TABLE => matches!(name, "memories" | "notes"),
                 // Upkeep can regenerate a vector without changing its commit.
                 "git_commit_embeddings" => matches!(name, "embedding" | "created_at"),
                 _ => false,

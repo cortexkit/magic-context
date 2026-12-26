@@ -15,7 +15,7 @@
 //! through every live memory the session may see at one level, or, given the
 //! category `keeper-proposals`, through the project's open keeper proposals.
 
-use rusqlite::Connection;
+use rusqlite::{Connection, Transaction};
 use serde_json::Value;
 
 use crate::app_read::Change;
@@ -23,6 +23,7 @@ use crate::dreamer::tasks::keeper::{page, proposals, until};
 use crate::memory_categories::Categories;
 use crate::memory_dates;
 use crate::memory_writes::{self, MutationError, Operation, Refused, SaveLevel, Writer};
+use crate::moved_numbers::{self, Resolved};
 
 const GET_MAX_IDS: usize = 20;
 
@@ -248,6 +249,58 @@ impl Reply {
     }
 }
 
+/// The memories the numbers of a call name, found in the write transaction
+/// that will change them, so that a memory arriving in between can't change
+/// what a number means. A number that could be two memories changes nothing:
+/// the call is refused with both texts.
+fn named<'a>(
+    conn: &'a mut Connection,
+    who: &Writer,
+    reader: &crate::memory_profile::visibility::Reader,
+    ids: Vec<i64>,
+) -> Result<(Transaction<'a>, Resolved), String> {
+    let store = |error: rusqlite::Error| error.to_string();
+    let tx = memory_writes::immediate(conn).map_err(store)?;
+    let Some(old) = moved_numbers::load(&tx, who.harness, who.session).map_err(store)? else {
+        return Ok((tx, Resolved::as_named(ids)));
+    };
+    let resolved = moved_numbers::memories(&tx, &old, who, reader, &ids).map_err(store)?;
+    let shown = match &resolved {
+        Ok(resolved) => &resolved.ids,
+        Err(refusal) => &refusal.shown,
+    };
+    moved_numbers::shown(&tx, who.harness, who.session, shown, &[]).map_err(store)?;
+    match resolved {
+        Ok(resolved) => Ok((tx, resolved)),
+        Err(refusal) => {
+            tx.commit().map_err(store)?;
+            Err(refusal.text)
+        }
+    }
+}
+
+/// `answer`, saying which memories its call named by a number from before
+/// the chat moved here.
+fn say_renamed<T>(
+    renamed: &[(i64, i64)],
+    answer: Result<T, String>,
+    text: impl FnOnce(&mut T) -> &mut String,
+) -> Result<T, String> {
+    if renamed.is_empty() {
+        return answer;
+    }
+    let sentence = moved_numbers::renamed(renamed, moved_numbers::MEMORY);
+    match answer {
+        Ok(mut answer) => {
+            let text = text(&mut answer);
+            text.push(' ');
+            text.push_str(&sentence);
+            Ok(answer)
+        }
+        Err(error) => Err(format!("{error} {sentence}")),
+    }
+}
+
 /// Run one `ctx_memory` call.
 pub fn run(conn: &mut Connection, who: &Writer, input: &Value) -> Result<String, String> {
     call(conn, who, input, None).map(|reply| reply.text)
@@ -323,9 +376,16 @@ pub(crate) fn call_with_keeper(
     if lists_proposals(input) {
         let (keeper, access) = keeper_access(who, reader, keeper, "no proposals were listed")?;
         let offset = list::offset(input)?;
-        return page::read(store, who.project, offset, keeper, access).map(Reply::read);
+        let (text, shown) = page::read(&mut store, who.project, offset, keeper, access)?;
+        store.with(|conn| show(conn, who, &shown));
+        return Ok(Reply::read(text));
     }
     store.with(|conn| call_on(conn, who, input, ordinal, reader, keeper))
+}
+
+/// The answer shows these memories, each with its number and its text.
+fn show(conn: &Connection, who: &Writer, memories: &[i64]) {
+    moved_numbers::shown_in_answer(conn, who.harness, who.session, memories, &[]);
 }
 
 /// Every call that has the store from its start to its end.
@@ -380,7 +440,7 @@ fn call_on(
                     )
                     .map_err(store)?;
                     Ok(Reply {
-                        text: saved(&receipt, category, level),
+                        text: saved(conn, who, &receipt, category, level),
                         changed: vec![changed],
                     })
                 }
@@ -419,10 +479,25 @@ fn call_on(
             }
             // Read the text and any open keeper proposals from the same snapshot.
             let tx = conn.transaction().map_err(store)?;
+            let old = moved_numbers::load(&tx, who.harness, who.session).map_err(store)?;
+            // What a number meant before the chat moved here, one per line.
+            let mut before = Vec::new();
+            let mut named = Vec::new();
+            for id in requested {
+                match &old {
+                    None => named.push(id),
+                    Some(old) => {
+                        let (rows, sentence) =
+                            moved_numbers::memory_read(&tx, old, who, reader, id).map_err(store)?;
+                        named.extend(rows);
+                        before.extend(sentence.filter(|sentence| !before.contains(sentence)));
+                    }
+                }
+            }
             let mut seen = std::collections::HashSet::new();
             let mut found = Vec::new();
             let mut missing = Vec::new();
-            for id in requested.into_iter().filter(|id| seen.insert(*id)) {
+            for id in named.into_iter().filter(|id| seen.insert(*id)) {
                 match memory_writes::get_agent_memory(&tx, id, reader).map_err(store)? {
                     Some(memory) if who.owns(&memory) => found.push(memory),
                     _ => missing.push(format!(
@@ -451,10 +526,16 @@ fn call_on(
             if !missing.is_empty() {
                 parts.push(missing.join("\n"));
             }
-            Ok(Reply::read(crate::tool_output::read_preview(
-                parts.join("\n\n"),
-                "",
-            )))
+            if !before.is_empty() {
+                parts.push(before.join("\n"));
+            }
+            let answer = parts.join("\n\n");
+            // An answer cut off at the size limit may lack some of the texts.
+            if old.is_some() && crate::tool_output::fits(&answer) {
+                let shown: Vec<i64> = found.iter().map(|memory| memory.id).collect();
+                show(conn, who, &shown);
+            }
+            Ok(Reply::read(crate::tool_output::read_preview(answer, "")))
         }
         "list" => list::list(conn, who, input, reader).map(Reply::read),
         "update" | "archive" | "merge" => mutate(conn, who, action, input, reader),
@@ -465,33 +546,49 @@ fn call_on(
                 [id, revision] => (*id, Some(*revision)),
                 _ => return Err("Error: 'ids' must contain a positive integer memory ID and optionally its positive integer archived revision when action is 'restore'.".into()),
             };
-            memory_writes::restore::restore(conn, who.project, id, revision, reader)?;
-            Ok(Reply {
-                text: format!("Restored memory [ID: {id}]."),
-                changed: vec![Change::project_memories(who.project)],
-            })
+            let (tx, resolved) = named(conn, who, reader, vec![id])?;
+            let id = resolved.ids[0];
+            let restored = memory_writes::restore::restore(tx, who.project, id, revision, reader);
+            say_renamed(
+                &resolved.renamed,
+                restored.map(|()| Reply {
+                    text: format!("Restored memory [ID: {id}]."),
+                    changed: vec![Change::project_memories(who.project)],
+                }),
+                |reply| &mut reply.text,
+            )
         }
         "accept" | "keep" => {
             let (keeper, access) = keeper_access(who, reader, keeper, "nothing was changed")?;
             let requested = keeper_ids(input).unwrap_or_default();
-            let reply = match (action, requested.as_slice()) {
+            let (memory, proposal, content) = match (action, requested.as_slice()) {
                 ("accept", [memory, proposal]) => {
                     let content = input.get("content").and_then(Value::as_str).ok_or(
                         "Error: 'content' must be a string when action is 'accept'.",
                     )?;
-                    proposals::accept(conn, who.project, *memory, *proposal, content, keeper, access)?
+                    (*memory, Some(*proposal), content)
                 }
-                ("keep", [memory, proposal]) => {
-                    proposals::keep(conn, who.project, *memory, Some(*proposal), keeper, access)?
-                }
-                ("keep", [memory]) => proposals::keep(conn, who.project, *memory, None, keeper, access)?,
+                ("keep", [memory, proposal]) => (*memory, Some(*proposal), ""),
+                ("keep", [memory]) => (*memory, None, ""),
                 ("accept", _) => return Err("Error: 'ids' must contain a positive integer memory ID followed by its positive integer proposal number when action is 'accept'.".into()),
                 _ => return Err("Error: 'ids' must contain a positive integer memory ID and optionally its positive integer proposal number when action is 'keep'.".into()),
             };
-            Ok(Reply {
-                text: reply,
-                changed: vec![Change::project_memories(who.project)],
-            })
+            let (tx, resolved) = named(conn, who, reader, vec![memory])?;
+            let memory = resolved.ids[0];
+            let reply = match proposal {
+                Some(proposal) if action == "accept" => {
+                    proposals::accept(tx, who.project, memory, proposal, content, keeper, access)
+                }
+                _ => proposals::keep(tx, who.project, memory, proposal, keeper, access),
+            };
+            say_renamed(
+                &resolved.renamed,
+                reply.map(|text| Reply {
+                    text,
+                    changed: vec![Change::project_memories(who.project)],
+                }),
+                |reply| &mut reply.text,
+            )
         }
         other => Err(format!(
             "Error: Action '{other}' is not allowed in this context."
@@ -516,7 +613,16 @@ fn keeper_ids(input: &Value) -> Option<Vec<i64>> {
 
 /// A save's reply. A workspace memory says so; a project memory's reply is
 /// the one the tool always gave.
-fn saved(receipt: &memory_writes::Receipt, category: &str, level: Level) -> String {
+fn saved(
+    conn: &Connection,
+    who: &Writer,
+    receipt: &memory_writes::Receipt,
+    category: &str,
+    level: Level,
+) -> String {
+    if receipt.applied {
+        show(conn, who, receipt.memory_id.as_slice());
+    }
     let (exists, saved) = match level {
         Level::Workspace => ("Workspace memory already exists", "Saved workspace memory"),
         _ => ("Memory already exists", "Saved memory"),
@@ -595,8 +701,54 @@ fn write_workspace(
     )
     .map_err(|error| error.to_string())?;
     Ok(Reply {
-        text: saved(&receipt, category, Level::Workspace),
+        text: saved(conn, who, &receipt, category, Level::Workspace),
         changed: vec![changed],
+    })
+}
+
+const NOT_DISTINCT: &str =
+    "Error: 'ids' must include at least two distinct memory IDs when action is 'merge'.";
+
+/// An update, archive or merge whose arguments were checked and whose
+/// numbers were resolved.
+struct Mutation<'a> {
+    operation: Operation,
+    verb: &'a str,
+    ids: &'a [i64],
+    content: Option<&'a str>,
+    reason: Option<&'a str>,
+    /// The category the call names, and the same one when the session's
+    /// profile has it.
+    named: Option<&'a str>,
+    category: Option<&'a str>,
+}
+
+/// Why a mutation did nothing.
+enum Unapplied {
+    /// The new text is already stored as this memory.
+    Duplicate(i64),
+    Said(String),
+}
+
+impl From<String> for Unapplied {
+    fn from(error: String) -> Self {
+        Self::Said(error)
+    }
+}
+
+/// The refusal of a text that is already stored as memory `id`.
+fn duplicate(conn: &Connection, operation: Operation, id: i64) -> Result<String, String> {
+    // Nobody reads a memory that has ended, so merging with it or
+    // archiving it would not make the text visible.
+    let ended = memory_writes::has_ended(conn, id).map_err(|error| error.to_string())?;
+    Ok(match operation {
+        _ if ended => format!(
+            "Error: Memory content already exists as ID {id}, which has ended and is not shown; save the text with action 'write' to show it again."
+        ),
+        Operation::Merge => format!(
+            "Error: Memory content already exists as ID {id}; update or archive existing duplicates instead."
+        ),
+        _ => format!("Error: Memory content already exists as ID {id}; merge or archive duplicates instead."),
     })
 }
 
@@ -615,7 +767,6 @@ fn mutate(
     input: &Value,
     reader: &crate::memory_profile::visibility::Reader,
 ) -> Result<Reply, String> {
-    let store = |error: rusqlite::Error| error.to_string();
     let content = text(input, "content");
     let reason = text(input, "reason");
     let profile = who.categories();
@@ -624,8 +775,8 @@ fn mutate(
     // one the profile lacks is refused below unless it only repeats the
     // memory's own category, which older memories may carry under a name no
     // profile declares any more.
-    let named = text(input, "category").filter(|_| action != "archive");
-    let category = named.filter(|category| profile.fact(category).is_some());
+    let named_category = text(input, "category").filter(|_| action != "archive");
+    let category = named_category.filter(|category| profile.fact(category).is_some());
     if action != "archive" {
         if let Some(reason) = profile.refused() {
             return Err(no_profile(reason, "nothing was changed"));
@@ -647,7 +798,7 @@ fn mutate(
                 "Error: 'ids' must include at least two integer memory IDs when action is 'merge'.",
             )?;
             if ids.iter().collect::<std::collections::HashSet<_>>().len() != ids.len() {
-                return Err("Error: 'ids' must include at least two distinct memory IDs when action is 'merge'.".into());
+                return Err(NOT_DISTINCT.into());
             }
             if content.is_none() {
                 return Err("Error: 'content' is required when action is 'merge'.".into());
@@ -666,30 +817,88 @@ fn mutate(
             )
         }
     };
+    let (
+        tx,
+        Resolved {
+            ids,
+            renamed,
+            moved,
+        },
+    ) = named(conn, who, reader, ids)?;
+    if operation == Operation::Merge && ids.len() < 2 {
+        return Err(NOT_DISTINCT.into());
+    }
+    let call = Mutation {
+        operation,
+        verb,
+        ids: &ids,
+        content,
+        reason,
+        named: named_category,
+        category,
+    };
+    let outcome = match mutate_named(tx, who, &call, reader) {
+        Err(Unapplied::Duplicate(id)) => {
+            if moved {
+                show(conn, who, &[id]);
+            }
+            Err(duplicate(conn, operation, id)?)
+        }
+        Err(Unapplied::Said(error)) => Err(error),
+        Ok((reply, canonical)) => {
+            if moved {
+                show(conn, who, canonical.as_slice());
+            }
+            Ok(reply)
+        }
+    };
+    say_renamed(&renamed, outcome, |reply| &mut reply.text)
+}
+
+/// Apply `call`, and return the answer with the id of the memory a merge
+/// left, which can be a new one.
+fn mutate_named(
+    tx: Transaction<'_>,
+    who: &Writer,
+    call: &Mutation<'_>,
+    reader: &crate::memory_profile::visibility::Reader,
+) -> Result<(Reply, Option<i64>), Unapplied> {
+    let store = |error: rusqlite::Error| error.to_string();
+    let Mutation {
+        operation,
+        verb,
+        ids,
+        content,
+        reason,
+        named,
+        category,
+    } = *call;
+    let profile = who.categories();
     let mut targets = Vec::new();
     let mut categories = std::collections::BTreeSet::new();
     let mut changed = Vec::new();
-    for id in &ids {
-        let memory = memory_writes::get_agent_memory(conn, *id, reader).map_err(store)?;
+    for id in ids {
+        let memory = memory_writes::get_agent_memory(&tx, *id, reader).map_err(store)?;
         if memory
             .as_ref()
             .is_some_and(|memory| memory.level == "global")
         {
             return Err(format!(
                 "Error: Memory with ID {id} is a global memory, and {GLOBAL_NOTE}."
-            ));
+            )
+            .into());
         }
         let Some(memory) = memory.filter(|memory| who.owns(memory)) else {
-            return Err(missing_target(operation, *id));
+            return Err(missing_target(operation, *id).into());
         };
         if !memory.is_mutable() {
-            return Err(inactive(*id, verb));
+            return Err(inactive(*id, verb).into());
         }
         // A workspace memory moved to another category must still be
         // allowed at the workspace level.
         if let Some(category) = category {
             if memory.level == "workspace" && !workspace_allows(who, category) {
-                return Err(not_allowed_at_workspace(category));
+                return Err(not_allowed_at_workspace(category).into());
             }
         }
         if let Some(named) = named {
@@ -699,7 +908,8 @@ fn mutate(
                     named,
                     Level::Project,
                     "nothing was changed",
-                ));
+                )
+                .into());
             }
         }
         categories.insert(memory.category.clone());
@@ -713,7 +923,8 @@ fn mutate(
         return Err(format!(
             "Error: Cannot merge memories from different categories ({}). If they are genuine duplicates, one is miscategorized — archive the redundant one instead of merging across categories.",
             categories.into_iter().collect::<Vec<_>>().join(", ")
-        ));
+        )
+        .into());
     }
     let shown_category = category
         .map(str::to_owned)
@@ -730,8 +941,9 @@ fn mutate(
         category,
         reason,
     };
-    match memory_writes::mutate_as(conn, who, &change, Some(reader)) {
-        Ok(receipt) => Ok(Reply {
+    match memory_writes::mutate_in(tx, who, &change, Some(reader)) {
+        Ok(receipt) => Ok((
+            Reply {
             text: match operation {
                 Operation::Update => {
                     format!("Updated memory [ID: {}] in {shown_category}.", ids[0])
@@ -750,32 +962,23 @@ fn mutate(
                 }
             },
             changed,
-        }),
-        Err(MutationError::Refused(Refused::Duplicate(id))) => {
-            // Nobody reads a memory that has ended, so merging with it or
-            // archiving it would not make the text visible.
-            let ended = memory_writes::has_ended(conn, id).map_err(store)?;
-            Err(match operation {
-                _ if ended => format!(
-                    "Error: Memory content already exists as ID {id}, which has ended and is not shown; save the text with action 'write' to show it again."
-                ),
-                Operation::Merge => format!(
-                    "Error: Memory content already exists as ID {id}; update or archive existing duplicates instead."
-                ),
-                _ => format!("Error: Memory content already exists as ID {id}; merge or archive duplicates instead."),
-            })
+            },
+            receipt.memory_id,
+        )),
+        Err(MutationError::Refused(Refused::Duplicate(id))) => Err(Unapplied::Duplicate(id)),
+        Err(MutationError::Refused(Refused::MissingTarget(id))) => {
+            Err(missing_target(operation, id).into())
         }
-        Err(MutationError::Refused(Refused::MissingTarget(id))) => Err(missing_target(operation, id)),
-        Err(MutationError::Refused(Refused::Pending(reason))) => Err(match operation {
+        Err(MutationError::Refused(Refused::Pending(reason))) => Err(Unapplied::Said(match operation {
             Operation::Update => format!("Error: {reason}; memory [ID: {}] is unchanged.", ids[0]),
             _ => format!("Error: {reason}; memories [{joined}] are unchanged."),
-        }),
-        Err(MutationError::Store(error)) => Err(error),
+        })),
+        Err(MutationError::Store(error)) => Err(error.into()),
     }
 }
 
 #[path = "memory_tool_list.rs"]
-mod list;
+pub(crate) mod list;
 
 #[cfg(test)]
 #[path = "memory_tool_list_tests.rs"]

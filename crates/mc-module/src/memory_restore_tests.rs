@@ -63,7 +63,7 @@ pub(crate) fn keeper_change(
     survivor: Option<i64>,
     change: impl FnOnce(&Transaction, &str),
 ) -> String {
-    let tx = immediate(conn).unwrap();
+    let tx = crate::memory_writes::immediate(conn).unwrap();
     let snapshots = || {
         ids.iter()
             .map(|&id| Some(history_snapshot(&tx, id).unwrap().unwrap()))

@@ -126,6 +126,7 @@ pub(crate) fn check_rollback_on_a_copy(path: &Path) -> Result<(), String> {
         .unwrap()
         .execute("VACUUM INTO ?1", [copy.to_str().unwrap()])
         .unwrap();
+    super::moved_numbers_122::rollback_context_122(&copy)?;
     super::storage_names_121::rollback_context_121(&copy)?;
     check_rollback_context_120(&copy)
 }
@@ -154,6 +155,7 @@ mod tests {
                 VALUES ('digest','pj-test',1234,'[]','issuer');",
         )).unwrap();
         drop(db);
+        crate::context_db::rollback_context_122(&path).unwrap();
         crate::context_db::rollback_context_121(&path).unwrap();
         for rollback in [check_rollback_context_120, rollback_context_120] {
             let reason = rollback(&path).unwrap_err();
@@ -173,6 +175,7 @@ mod tests {
         })
         .unwrap();
         drop(db);
+        crate::context_db::rollback_context_122(&path).unwrap();
         crate::context_db::rollback_context_121(&path).unwrap();
         check_rollback_context_120(&path).unwrap();
         rollback_context_120(&path).unwrap();

@@ -347,6 +347,32 @@ fn run_cli(mut args: &[OsString], started: tokio::time::Instant) -> CliResult {
                 }
             }
         }
+        Command::Rollback122 => {
+            let (path, check) = match rollback_args(args.iter().cloned()) {
+                Ok(parsed) => parsed,
+                Err(error) => return Ok(usage_error(command, error)),
+            };
+            use mc_module::context_db;
+            let result = if check {
+                context_db::check_rollback_context_122(&path)
+            } else {
+                context_db::rollback_context_122(&path)
+            };
+            match result {
+                Ok(chats) if check => println!(
+                    "{}: would downgrade schema 122 to 121 and forget the old memory and note numbers of {chats} chats",
+                    path.display()
+                ),
+                Ok(chats) => println!(
+                    "{}: downgraded schema 122 to 121; forgot the old memory and note numbers of {chats} chats",
+                    path.display()
+                ),
+                Err(error) => {
+                    eprintln!("ck-mc rollback-context-122: {}: {error}", path.display());
+                    return Ok(ExitCode::FAILURE);
+                }
+            }
+        }
         Command::Doctor | Command::DoctorManifest | Command::DoctorCheck | Command::DoctorFix => {
             return Ok(mc_module::doctor::run(&original_args[1..]))
         }
@@ -1092,6 +1118,7 @@ mod rollback_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mc.db");
         drop(ContextDb::create(&path).unwrap());
+        mc_module::context_db::rollback_context_122(&path).unwrap();
         mc_module::context_db::rollback_context_121(&path).unwrap();
         mc_module::context_db::rollback_context_120(&path).unwrap();
         mc_module::context_db::rollback_context_119(&path).unwrap();
@@ -1214,6 +1241,7 @@ mod tests {
             "rollback-context-119",
             "rollback-context-120",
             "rollback-context-121",
+            "rollback-context-122",
             "rollback-context-117",
             "rollback-context-116",
             "rollback-context-115",

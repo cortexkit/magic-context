@@ -211,6 +211,7 @@ pub(crate) const DELETED: &[Deleted] = &[
     deleted("compartment_history_versions", S, ALL, SUMMARY),
     deleted("compartment_state_lease", S, ALL, SUMMARY),
     deleted("compression_depth", H, ALL, HOST),
+    deleted(crate::moved_numbers::TABLE, H, ALL, "what memory and note numbers meant to the chat before it moved to this computer"),
     deleted("session_facts", H, ALL, "the session's facts that wait for the summarizer"),
     deleted("notes", Scope::Harness("type = 'session'"), SOME_STAY, "session notes; smart notes (type 'smart') belong to the project and stay"),
     deleted("recomp_compartments", H, ALL, SUMMARY),

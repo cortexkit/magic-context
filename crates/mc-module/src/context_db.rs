@@ -14,7 +14,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 
 use crate::summary::two_pass::turn_one;
 use crate::summary::validate::ValidatedCompartment;
@@ -23,6 +23,9 @@ pub use crate::context_migrations::agent_replica_118::{
     check_rollback_context_118, rollback_context_118,
 };
 pub use crate::context_migrations::cjk_117::{check_rollback_context_117, rollback_context_117};
+pub use crate::context_migrations::moved_numbers_122::{
+    check_rollback_context_122, rollback_context_122,
+};
 pub use crate::context_migrations::removal_119::{
     check_rollback_context_119, rollback_context_119,
 };
@@ -299,6 +302,63 @@ pub struct StoredNote {
 const NOTE_COLUMNS: &str =
     "id, type, CASE WHEN status IN ('surfacing', 'surfaced') THEN 'ready' ELSE status END,
     content, created_at, updated_at, anchor_ordinal, surface_condition, ready_reason, check_status";
+
+/// [`ContextDb::note_in_scope`] on a connection the caller already has.
+pub(crate) fn note_in_scope_on(
+    conn: &Connection,
+    id: i64,
+    scope: &NoteScope,
+) -> rusqlite::Result<Option<StoredNote>> {
+    conn.prepare_cached(&format!(
+        "SELECT {NOTE_COLUMNS} FROM notes
+          WHERE id = ?1 AND ((type = 'session' AND session_id = ?2 AND harness = ?3)
+                             OR (type = 'smart' AND project_path IS ?4 AND ?4 IS NOT NULL))"
+    ))?
+    .query_row(
+        params![id, scope.session, scope.harness, scope.project],
+        note_row,
+    )
+    .optional()
+}
+
+/// [`ContextDb::dismiss_notes`] in the caller's transaction.
+pub(crate) fn dismiss_notes_on(
+    tx: &Connection,
+    ids: &[i64],
+    scope: &NoteScope,
+    now_ms: i64,
+) -> rusqlite::Result<Vec<(i64, bool)>> {
+    ids.iter()
+        .map(|id| {
+            let changed = tx.execute(
+                "UPDATE notes SET status = 'dismissed', updated_at = ?2
+                 WHERE id = ?1 AND status != 'dismissed'
+                   AND ((type = 'session' AND session_id = ?3 AND harness = ?4)
+                     OR (type = 'smart' AND project_path = ?5))",
+                params![id, now_ms, scope.session, scope.harness, scope.project],
+            )?;
+            Ok((*id, changed == 1))
+        })
+        .collect()
+}
+
+/// Replace a note's text. False when the scope may not change it.
+pub(crate) fn update_note_on(
+    conn: &Connection,
+    id: i64,
+    scope: &NoteScope,
+    content: &str,
+    now_ms: i64,
+) -> rusqlite::Result<bool> {
+    if note_in_scope_on(conn, id, scope)?.is_none() {
+        return Ok(false);
+    }
+    conn.execute(
+        "UPDATE notes SET content = ?2, updated_at = ?3 WHERE id = ?1",
+        params![id, content, now_ms],
+    )
+    .map(|changed| changed == 1)
+}
 
 fn note_row(row: &rusqlite::Row) -> rusqlite::Result<StoredNote> {
     Ok(StoredNote {
@@ -1327,19 +1387,7 @@ impl ContextDb {
 
     /// One note, when the scope may see it.
     pub fn note_in_scope(&self, id: i64, scope: &NoteScope) -> Result<Option<StoredNote>, String> {
-        let sql = format!(
-            "SELECT {NOTE_COLUMNS} FROM notes
-              WHERE id = ? AND ((type = 'session' AND session_id = ? AND harness = ?)
-                                OR (type = 'smart' AND project_path IS ? AND ? IS NOT NULL))"
-        );
-        let binds: Vec<&dyn rusqlite::ToSql> = vec![
-            &id,
-            &scope.session,
-            &scope.harness,
-            &scope.project,
-            &scope.project,
-        ];
-        Ok(self.notes_where(&sql, &binds)?.into_iter().next())
+        note_in_scope_on(&self.lock(), id, scope).map_err(|error| error.to_string())
     }
 
     /// Dismiss a note the scope may change. False when it is not there or
@@ -1359,41 +1407,11 @@ impl ContextDb {
     ) -> Result<Vec<(i64, bool)>, String> {
         self.with_connection(|conn| {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let mut outcomes = Vec::new();
-            for id in ids {
-                let changed = tx.execute(
-                    "UPDATE notes SET status = 'dismissed', updated_at = ?2
-                     WHERE id = ?1 AND status != 'dismissed'
-                       AND ((type = 'session' AND session_id = ?3 AND harness = ?4)
-                         OR (type = 'smart' AND project_path = ?5))",
-                    params![id, now_ms, scope.session, scope.harness, scope.project],
-                )?;
-                outcomes.push((*id, changed == 1));
-            }
+            let outcomes = dismiss_notes_on(&tx, ids, scope, now_ms)?;
             tx.commit()?;
             Ok::<_, rusqlite::Error>(outcomes)
         })
         .map_err(|error| error.to_string())
-    }
-
-    /// Replace a note's text. False when the scope may not change it.
-    pub fn update_note_content(
-        &self,
-        id: i64,
-        scope: &NoteScope,
-        content: &str,
-        now_ms: i64,
-    ) -> Result<bool, String> {
-        if self.note_in_scope(id, scope)?.is_none() {
-            return Ok(false);
-        }
-        self.lock()
-            .execute(
-                "UPDATE notes SET content = ?2, updated_at = ?3 WHERE id = ?1",
-                params![id, content, now_ms],
-            )
-            .map(|changed| changed == 1)
-            .map_err(|error| error.to_string())
     }
 
     fn notes_where(

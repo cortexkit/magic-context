@@ -33,6 +33,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rusqlite::Connection;
 use serde_json::Value;
 
+use crate::moved_numbers;
 use crate::storage_name::{storage_of, StorageName};
 use messages::{DateRange, MessageHit};
 use sources::{ChunkHit, CommitHit, MemoryHit, MemoryLevel, MemoryOwners, NoteHit, PrimerHit};
@@ -716,6 +717,18 @@ pub(crate) fn may_answer_by_ids(input: &Value) -> bool {
 /// The answer to a query made only of memory ids, or `None` when the query
 /// is not one or names no current memory; then the full search runs.
 pub fn by_ids(conn: &Connection, scope: &Scope, input: &Value) -> Option<Result<String, String>> {
+    by_ids_shown(conn, scope, input).map(|answer| answer.map(|(text, _)| text))
+}
+
+/// [`by_ids`], with the memories the answer shows when their numbers meant
+/// something else before the chat moved here. Such a number is answered with
+/// every memory it can mean. The caller forgets the old meaning of what was
+/// shown ([`moved_numbers::shown`]), because this only reads.
+pub(crate) fn by_ids_shown(
+    conn: &Connection,
+    scope: &Scope,
+    input: &Value,
+) -> Option<Result<(String, Vec<i64>), String>> {
     let request = match parse(input) {
         Ok(request) => request,
         Err(error) => return Some(Err(error)),
@@ -723,8 +736,27 @@ pub fn by_ids(conn: &Connection, scope: &Scope, input: &Value) -> Option<Result<
     if !scope.memory_enabled {
         return None;
     }
-    let ids = id_query(request.query)?;
+    let asked = id_query(request.query)?;
     let owners = Some(scope.memory_owners()).filter(MemoryOwners::any)?;
+    let old = match moved_numbers::load(conn, scope.harness, scope.session) {
+        Ok(old) => old,
+        Err(error) => return Some(Err(error.to_string())),
+    };
+    let (ids, before) = match &old {
+        None => (asked, Vec::new()),
+        Some(old) => {
+            let known = |ids: &[i64]| {
+                sources::searchable_memories_named(conn, owners, ids)
+                    .unwrap_or_default()
+                    .into_keys()
+                    .collect()
+            };
+            match moved_numbers::searched(conn, old, &asked, known) {
+                Ok(named) => named,
+                Err(error) => return Some(Err(error.to_string())),
+            }
+        }
+    };
     let mut diagnostics = Diagnostics::default();
     let limit = request.tool_limit.max(ids.len());
     let found = memories_by_id(
@@ -736,16 +768,32 @@ pub fn by_ids(conn: &Connection, scope: &Scope, input: &Value) -> Option<Result<
         request.dates,
         &mut diagnostics,
     );
-    (found.is_some() || !diagnostics.suppressed_visible.is_empty()).then(|| {
-        Ok(format_results(
-            request.query,
-            &found.unwrap_or_default(),
-            scope.session,
-            &diagnostics,
-            "",
-        )
-        .0)
-    })
+    let before = before.join("\n");
+    if found.is_none() && diagnostics.suppressed_visible.is_empty() {
+        return (!before.is_empty()).then(|| Ok((before, Vec::new())));
+    }
+    let hits = found.unwrap_or_default();
+    let notices = if before.is_empty() {
+        before
+    } else {
+        format!("\n\n{before}")
+    };
+    let (text, count) = format_results(request.query, &hits, scope.session, &diagnostics, &notices);
+    let shown = if old.is_some() {
+        shown_memories(&hits[..count])
+    } else {
+        Vec::new()
+    };
+    Some(Ok((text, shown)))
+}
+
+fn shown_memories(hits: &[Hit]) -> Vec<i64> {
+    hits.iter()
+        .filter_map(|hit| match hit {
+            Hit::Memory(memory) => Some(memory.id),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Whether a lane the call runs scores by meaning, so the query is worth
@@ -1246,13 +1294,15 @@ pub(crate) fn render_reply(
         notices,
     );
     let Some(conn) = conn else { return page };
-    let returned: Vec<i64> = prepared.hits[..shown]
+    let returned = shown_memories(&prepared.hits[..shown]);
+    let notes: Vec<i64> = prepared.hits[..shown]
         .iter()
         .filter_map(|hit| match hit {
-            Hit::Memory(memory) => Some(memory.id),
+            Hit::Note(note) => Some(note.id),
             _ => None,
         })
         .collect();
+    moved_numbers::shown_in_answer(conn, scope.harness, scope.session, &returned, &notes);
     if let Err(error) = sources::count_retrievals(conn, &returned) {
         tracing::warn!(
             session = %scope.session,

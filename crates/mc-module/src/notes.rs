@@ -9,15 +9,18 @@
 //! other wake sources. A smart note a standalone session already holds is
 //! still shown, dismissed and updated.
 
+use rusqlite::{Connection, TransactionBehavior};
 use serde_json::{Map, Value};
 
-use crate::context_db::{ContextDb, NoteScope, StoredNote};
+use crate::context_db::{self, ContextDb, NoteScope, StoredNote};
+use crate::moved_numbers;
 
 const GLANCE_TITLE_MAX: usize = 80;
 /// A note untouched for this long is marked stale in the glance.
 const STALE_AFTER_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 const DEFAULT_READ_LIMIT: usize = 25;
 pub const EMPTY_READ_REPLY: &str = "## Notes\n\nNo session notes or smart notes.";
+const NOTHING_TO_UPDATE: &str = "Error: Provide 'content' and/or 'surface_condition' to update.";
 const SMART_NOTE_REPLY: &str =
     "Smart notes are not available in this session; stored as a plain session note.";
 
@@ -108,19 +111,21 @@ fn order(mut notes: Vec<StoredNote>) -> Vec<StoredNote> {
     notes
 }
 
+/// A page of notes, and the numbers of those on it.
 fn render_glance(
     notes: Vec<StoredNote>,
     limit: usize,
     offset: usize,
     now_ms: i64,
     filter: Option<&str>,
-) -> String {
+) -> (String, Vec<i64>) {
     let ordered = order(notes);
     let total = ordered.len();
     let page: Vec<&StoredNote> = ordered.iter().skip(offset).take(limit).collect();
     if page.is_empty() {
-        return EMPTY_READ_REPLY.to_owned();
+        return (EMPTY_READ_REPLY.to_owned(), Vec::new());
     }
+    let shown = |count: usize| page[..count].iter().map(|note| note.id).collect();
     let rows: Vec<String> = page.iter().map(|note| glance_row(note, now_ms)).collect();
     let footer = |count| {
         let next = offset + count;
@@ -139,7 +144,7 @@ fn render_glance(
     };
     let whole = render(page.len());
     if crate::tool_output::fits(&whole) {
-        return whole;
+        return (whole, shown(page.len()));
     }
     if !crate::tool_output::fits(&render(1)) {
         let body = format!("## Notes\n\n{}", rows[0]);
@@ -149,7 +154,7 @@ fn render_glance(
             footer(1),
             read_guidance(&body)
         );
-        return crate::tool_output::read_preview(body, &guidance);
+        return (crate::tool_output::read_preview(body, &guidance), shown(1));
     }
     let mut low = 1;
     let mut high = page.len() - 1;
@@ -161,7 +166,7 @@ fn render_glance(
             high = mid - 1;
         }
     }
-    render(low)
+    (render(low), shown(low))
 }
 
 fn note_body(note: &StoredNote, now_ms: i64) -> String {
@@ -296,6 +301,82 @@ pub(crate) fn writes(input: &Value) -> bool {
     action(input) != "read"
 }
 
+/// Run `change` on the notes the numbers of a call name, in the transaction
+/// that looked the numbers up, and say which of them were another number
+/// before the chat moved here. A number that could be two notes changes
+/// nothing: the call is refused with both texts.
+fn change<T>(
+    db: &ContextDb,
+    scope: &NoteScope,
+    ids: &[i64],
+    change: impl FnOnce(&Connection, &[i64]) -> rusqlite::Result<T>,
+) -> Result<(T, String), String> {
+    let store = |error: rusqlite::Error| error.to_string();
+    let (harness, session) = (&scope.harness, &scope.session);
+    db.with_connection(|conn| {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(store)?;
+        let Some(old) = moved_numbers::load(&tx, harness, session).map_err(store)? else {
+            let done = change(&tx, ids).map_err(store)?;
+            tx.commit().map_err(store)?;
+            return Ok((done, String::new()));
+        };
+        let resolved = match moved_numbers::notes(&tx, &old, scope, ids).map_err(store)? {
+            Ok(resolved) => resolved,
+            Err(refusal) => {
+                moved_numbers::shown(&tx, harness, session, &[], &refusal.shown).map_err(store)?;
+                tx.commit().map_err(store)?;
+                return Err(refusal.text);
+            }
+        };
+        moved_numbers::shown(&tx, harness, session, &[], &resolved.ids).map_err(store)?;
+        let done = change(&tx, &resolved.ids).map_err(store)?;
+        tx.commit().map_err(store)?;
+        let mut renamed = moved_numbers::renamed(&resolved.renamed, moved_numbers::NOTE);
+        if !renamed.is_empty() {
+            renamed.insert(0, '\n');
+        }
+        Ok((done, renamed))
+    })
+}
+
+/// The notes with these numbers, one paragraph each. A number that meant
+/// another note before the chat moved here shows every note it can mean.
+fn read_numbered(
+    conn: &Connection,
+    scope: &NoteScope,
+    ids: &[i64],
+    now_ms: i64,
+) -> rusqlite::Result<String> {
+    let old = moved_numbers::load(conn, &scope.harness, &scope.session)?;
+    let mut paragraphs = Vec::new();
+    let mut shown = Vec::new();
+    for id in ids {
+        let (rows, sentence) = match &old {
+            Some(old) => moved_numbers::note_read(conn, old, scope, *id)?,
+            None => (vec![*id], None),
+        };
+        for row in rows {
+            paragraphs.push(match context_db::note_in_scope_on(conn, row, scope)? {
+                Some(note) => {
+                    shown.push(row);
+                    note_body(&note, now_ms)
+                }
+                None => format!("- Note #{row}: not_found"),
+            });
+        }
+        paragraphs.extend(sentence);
+    }
+    let body = format!("## Notes by ID\n\n{}", paragraphs.join("\n\n"));
+    let hint = read_guidance(&body);
+    // An answer cut off at the size limit may lack some of the notes.
+    if old.is_some() && crate::tool_output::fits(&format!("{body}{hint}")) {
+        moved_numbers::shown_in_answer(conn, &scope.harness, &scope.session, &[], &shown);
+    }
+    Ok(crate::tool_output::read_preview(body, hint))
+}
+
 /// Run one `ctx_note` call. `anchor` is the number of the newest message, if
 /// any, which a written note records as the conversation tail it came from.
 pub fn run(
@@ -316,12 +397,22 @@ pub fn run(
         }
         _ => None,
     };
+    // The numbers an answer shows with their text mean these notes from now on.
+    let shown = |notes: &[i64]| {
+        db.with_connection(|conn| {
+            moved_numbers::shown_in_answer(conn, &scope.harness, &scope.session, &[], notes);
+        });
+    };
     match action {
         "write" => {
             let content = text(args, "content")
                 .ok_or("Error: 'content' is required when action is 'write'.")?;
             let reply = save_note(
-                || db.add_session_note(scope, content, anchor, now_ms),
+                || {
+                    let id = db.add_session_note(scope, content, anchor, now_ms)?;
+                    shown(&[id]);
+                    Ok(id)
+                },
                 || db.session_notes(scope, &["active"]),
                 now_ms,
             )?;
@@ -333,13 +424,15 @@ pub fn run(
         }
         "dismiss" => {
             let ids = targeted.expect("checked");
-            let outcomes = db.dismiss_notes(&ids, scope, now_ms)?;
+            let (outcomes, renamed) = change(db, scope, &ids, |tx, ids| {
+                context_db::dismiss_notes_on(tx, ids, scope, now_ms)
+            })?;
             if let [(id, done)] = outcomes[..] {
                 return Ok(if done {
-                    format!("Note #{id} dismissed.")
+                    format!("Note #{id} dismissed.{renamed}")
                 } else {
                     format!(
-                        "Error: Note #{id} not found in your session/project or already dismissed."
+                        "Error: Note #{id} not found in your session/project or already dismissed.{renamed}"
                     )
                 });
             }
@@ -354,52 +447,54 @@ pub fn run(
                 })
                 .collect();
             Ok(format!(
-                "Dismissed {dismissed} of {} notes.\n{}",
+                "Dismissed {dismissed} of {} notes.\n{}{renamed}",
                 outcomes.len(),
                 lines.join("\n")
             ))
         }
         "update" => {
-            let id = targeted.expect("checked")[0];
-            if text(args, "surface_condition").is_some()
-                && db
-                    .note_in_scope(id, scope)?
-                    .is_some_and(|note| note.kind == "session")
-            {
-                return Ok("Error: Only a note created with a condition can have one. Write a new note with surface_condition, and dismiss this one.".into());
+            let ids = targeted.expect("checked");
+            let content = text(args, "content");
+            let condition = text(args, "surface_condition").is_some();
+            if content.is_none() && !condition {
+                return Err(NOTHING_TO_UPDATE.into());
             }
-            let Some(content) = text(args, "content") else {
-                return Err(
-                    "Error: Provide 'content' and/or 'surface_condition' to update.".into(),
-                );
-            };
-            if db.update_note_content(id, scope, content, now_ms)? {
-                Ok(crate::tool_output::read_preview(
-                    format!("Updated note #{id}:\nContent: {content}"),
+            // `None` when a note without a condition was given one.
+            let ((id, updated), renamed) = change(db, scope, &ids, |tx, ids| {
+                let id = ids[0];
+                if condition
+                    && context_db::note_in_scope_on(tx, id, scope)?
+                        .is_some_and(|note| note.kind == "session")
+                {
+                    return Ok((id, None));
+                }
+                Ok((
+                    id,
+                    Some(match content {
+                        Some(content) => {
+                            context_db::update_note_on(tx, id, scope, content, now_ms)?
+                        }
+                        None => false,
+                    }),
+                ))
+            })?;
+            match (updated, content) {
+                (None, _) => Ok("Error: Only a note created with a condition can have one. Write a new note with surface_condition, and dismiss this one.".into()),
+                (_, None) => Err(NOTHING_TO_UPDATE.into()),
+                (Some(true), Some(content)) => Ok(crate::tool_output::read_preview(
+                    format!("Updated note #{id}:{renamed}\nContent: {content}"),
                     "",
-                ))
-            } else {
-                Err(format!(
-                    "Error: Note #{id} not found in your session/project or has no compatible fields to update."
-                ))
+                )),
+                (Some(false), Some(_)) => Err(format!(
+                    "Error: Note #{id} not found in your session/project or has no compatible fields to update.{renamed}"
+                )),
             }
         }
         "read" => {
             let body = match targeted {
-                Some(ids) => {
-                    let lines: Vec<String> = ids
-                        .iter()
-                        .map(|id| {
-                            Ok(match db.note_in_scope(*id, scope)? {
-                                Some(note) => note_body(&note, now_ms),
-                                None => format!("- Note #{id}: not_found"),
-                            })
-                        })
-                        .collect::<Result<_, String>>()?;
-                    let body = format!("## Notes by ID\n\n{}", lines.join("\n\n"));
-                    let hint = read_guidance(&body);
-                    crate::tool_output::read_preview(body, hint)
-                }
+                Some(ids) => db
+                    .with_connection(|conn| read_numbered(conn, scope, &ids, now_ms))
+                    .map_err(|error| error.to_string())?,
                 None => {
                     let filter = args.get("filter").and_then(Value::as_str);
                     let notes = match filter {
@@ -428,7 +523,7 @@ pub fn run(
                             .filter(|value| *value > 0.0)
                             .map(|value| value.floor() as usize)
                     };
-                    render_glance(
+                    let (page, notes) = render_glance(
                         notes,
                         positive("limit").unwrap_or(DEFAULT_READ_LIMIT),
                         positive("offset").unwrap_or(0),
@@ -436,7 +531,9 @@ pub fn run(
                         filter.filter(|value| {
                             matches!(*value, "all" | "active" | "pending" | "ready" | "dismissed")
                         }),
-                    )
+                    );
+                    shown(&notes);
+                    page
                 }
             };
             Ok(body)
@@ -491,7 +588,8 @@ mod tests {
             note(2, "dismissed", &"t".repeat(90), 40 * day),
             note(3, "active", "Newest", 40 * day + 1),
         ];
-        let glance = render_glance(notes, 2, 0, 41 * day, Some("all"));
+        let (glance, shown) = render_glance(notes, 2, 0, 41 * day, Some("all"));
+        assert_eq!(shown, [3, 2]);
         assert_eq!(
             glance,
             format!(

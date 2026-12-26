@@ -24,6 +24,8 @@ pub(crate) mod agent_replica_118;
 mod catch_up;
 #[path = "context_migrations_117.rs"]
 pub(crate) mod cjk_117;
+#[path = "context_migrations_122.rs"]
+pub(crate) mod moved_numbers_122;
 #[path = "context_migrations_119.rs"]
 pub(crate) mod removal_119;
 #[path = "context_migrations_120.rs"]
@@ -51,7 +53,7 @@ pub(crate) use catch_up::RELEASED_PLUGIN_VERSION as OLDEST_PLUGIN_SCHEMA;
 pub(crate) const FIRST_MODULE_VERSION: u32 = 106;
 
 /// The schema version this build reads and writes.
-pub const SCHEMA_VERSION: u32 = storage_names_121::VERSION as u32;
+pub const SCHEMA_VERSION: u32 = moved_numbers_122::VERSION as u32;
 
 const HISTORY_STRETCHES_VERSION: i64 = 113;
 const SESSION_AGENT_VERSION: i64 = 114;
@@ -186,6 +188,12 @@ const MIGRATIONS: &[Migration] = &[
         description: "the name each chat's message index is stored under",
         rebuilds_referenced_table: false,
         up: storage_names_121::upgrade,
+    },
+    Migration {
+        version: moved_numbers_122::VERSION as u32,
+        description: "what memory and note numbers meant to a chat before it moved here",
+        rebuilds_referenced_table: false,
+        up: moved_numbers_122::upgrade,
     },
 ];
 

@@ -40,6 +40,7 @@ fn upgrade_113_to_114(conn: &mut Connection) {
 
 /// Keep the seeded data while preparing a schema-114 rollback fixture.
 pub(crate) fn discard_empty_import_tables(path: &Path) {
+    crate::context_db::rollback_context_122(path).unwrap();
     crate::context_db::rollback_context_121(path).unwrap();
     crate::context_db::rollback_context_120(path).unwrap();
     crate::context_db::rollback_context_119(path).unwrap();
@@ -411,10 +412,15 @@ fn rollback_114_clears_the_retire_mark_from_the_stored_memory_contexts() {
     );
 }
 
-/// The table of a later version that this build's fence reads. A store at 114
-/// with a fence got it from the build of its time, whose fence did not read
-/// it; the table lets this build raise its own fence there in a test.
-pub(crate) fn add_storage_names(conn: &Connection) {
+/// The tables of later versions that the fence of this build (the triggers
+/// that keep writes off chats a retire is deleting) reads or covers. A store
+/// at 114 with a fence got it from the build of its time, whose fence did not
+/// know them; they let this build raise its own fence there in a test.
+pub(crate) fn add_later_tables(conn: &Connection) {
+    conn.execute_batch(
+        "CREATE TABLE session_moved_numbers (session_id TEXT, harness TEXT, memories TEXT, notes TEXT)",
+    )
+    .unwrap();
     conn.execute_batch(
         "CREATE TABLE chat_storage_names (session_id TEXT, harness TEXT,
              storage_session_id TEXT, storage_harness TEXT)",
@@ -431,7 +437,7 @@ fn rollback_114_and_its_check_work_with_the_fence_present_and_absent() {
         let path = dir.path().join("context.db");
         let conn = store_at_114(&path);
         if fenced {
-            add_storage_names(&conn);
+            add_later_tables(&conn);
             retire_114::create_fence(&conn).unwrap();
         }
         drop(conn);
