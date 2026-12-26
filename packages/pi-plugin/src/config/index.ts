@@ -45,6 +45,10 @@ import {
 import { setOutputReserveConfig } from "@magic-context/core/shared/models-dev-cache";
 import type { PromptSurfaceConfig } from "@magic-context/core/shared/prompt-surface";
 
+/** Exported because Pi shows this warning at start in a notice of its own. */
+export const PROTECTED_TAGS_WARNING =
+	'The "protected_tags" setting is deprecated and ignored. Use "protected_tokens" instead.';
+
 export interface LoadPiConfigOptions {
 	cwd?: string;
 }
@@ -304,9 +308,7 @@ function parsePiConfig(
 	);
 	const hasDeprecatedProtectedTags = Object.hasOwn(rawConfig, "protected_tags");
 	if (hasDeprecatedProtectedTags) {
-		preMigrationWarnings.push(
-			'The "protected_tags" setting is deprecated and ignored. Use "protected_tokens" instead.',
-		);
+		preMigrationWarnings.push(PROTECTED_TAGS_WARNING);
 	}
 	const configToMigrate = { ...configWithoutRemovedAgent };
 	if (hasDeprecatedProtectedTags) {

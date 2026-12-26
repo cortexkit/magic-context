@@ -9,6 +9,7 @@ import {
 	openDatabase,
 	updateSessionMeta,
 } from "@magic-context/core/features/magic-context/storage";
+import { resetConfigWarningsNoticeForTest } from "@magic-context/core/shared/config-warning-surface";
 import { resetEmbeddingActivityForTests } from "@magic-context/core/shared/embedding-activity";
 import * as loggerModule from "@magic-context/core/shared/logger";
 import {
@@ -184,6 +185,8 @@ describe("Pi extension reports an empty historian chain at session start", () =>
 		__test.clearPiStartupMaintenanceClaim();
 		dreamerTest.reset();
 		resetPiModelChainReportsForTest();
+		resetConfigWarningsNoticeForTest();
+		__test.resetClaimedProtectedTagsDeprecationNoticeForTesting();
 		mock.restore();
 	});
 
@@ -368,6 +371,44 @@ describe("Pi extension reports an empty historian chain at session start", () =>
 		);
 		expect(lines[0]).not.toContain("[object Object]");
 	});
+
+	it("shows settings without effect once per process, each in one notice", async () => {
+		const root = isolatedConfig({
+			protected_tags: 5,
+			dreamer: { disable: true, prompt: "ignored" },
+		});
+		dreamerTest.setStartDreamScheduleTimerFactory(async () => () => {});
+		const runtime = createPi();
+		await magicContextPiExtension(runtime.pi);
+		const notify = mock((_message: string, _level?: string) => undefined);
+		const session = (hasUI: boolean) => ({
+			cwd: root,
+			hasUI,
+			modelRegistry: registry(),
+			sessionManager: { getSessionId: () => "ses-settings-notice" },
+			ui: { notify, setStatus: () => undefined },
+		});
+		// A session without UI can't show the notice, so it must not use it up.
+		await runtime.emit("session_start", session(false));
+		expect(notify).not.toHaveBeenCalled();
+		await runtime.emit("session_start", session(true));
+		await runtime.emit("session_start", session(true));
+
+		const settings = notify.mock.calls.filter(([message]) =>
+			message.includes("Check your settings"),
+		);
+		expect(settings).toEqual([
+			[
+				"Magic Context: Check your settings in magic-context.jsonc.\n  dreamer.prompt has no effect; remove it from your settings.",
+				"warning",
+			],
+		]);
+		expect(
+			notify.mock.calls.filter(([message]) =>
+				message.includes("protected_tags"),
+			),
+		).toHaveLength(1);
+	}, 20_000);
 
 	it("notifies once per process and logs the validated historian chain", async () => {
 		const root = isolatedConfig({

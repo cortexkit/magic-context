@@ -1,4 +1,8 @@
 import type { MagicContextPluginConfig } from "../../config";
+import {
+    claimConfigWarningsNotice,
+    resetConfigWarningsNoticeForTest,
+} from "../../shared/config-warning-surface";
 import { log } from "../../shared/logger";
 import {
     findMalformedModelReferences,
@@ -12,16 +16,18 @@ const notifiedModelReferenceNotices = new Set<string>();
 /** Forget the notices queued by this process (tests only). */
 export function resetStartupConfigNoticesForTest(): void {
     notifiedModelReferenceNotices.clear();
+    resetConfigWarningsNoticeForTest();
 }
 
 /**
  * Report the loaded config's warnings when OpenCode 2 starts a project.
  *
- * Ordinary config warnings go to the log only. A model setting without a
- * provider is also queued as a process-wide toast, the same channel the update
- * notice uses: the Magic Context TUI shows it once it connects. A host with no
- * Magic Context TUI attached (for example `opencode run`) never drains the
- * queue, so there the warning is in the log and in `doctor` only.
+ * Every warning goes to the log. Settings that were ignored, removed or
+ * invalid, and a model setting without a provider, are also queued as
+ * process-wide toasts, the same channel the update notice uses: the Magic
+ * Context TUI shows them once it connects. A host with no Magic Context TUI
+ * attached (for example `opencode run`) never drains the queue, so there the
+ * warnings are in the log and in `doctor` only.
  */
 export function reportV2StartupConfigWarnings(
     config: MagicContextPluginConfig & { configWarnings?: string[] },
@@ -29,6 +35,10 @@ export function reportV2StartupConfigWarnings(
     for (const warning of new Set(config.configWarnings)) {
         log(`[magic-context] config warning: ${warning}`);
     }
+    const settings = claimConfigWarningsNotice(config.configWarnings);
+    // Several lines need longer than the host's default for a toast.
+    if (settings)
+        pushNotification("toast", { message: settings, variant: "warning", duration: 15_000 });
     const malformed = findMalformedModelReferences(config, "opencode");
     if (malformed.length === 0) return;
     const notice = formatMalformedModelReferencesNotice(malformed);

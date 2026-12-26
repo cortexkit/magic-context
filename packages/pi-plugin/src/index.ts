@@ -106,6 +106,7 @@ import {
 	claimConfigParseFailuresOnce,
 	formatConfigParseNotice,
 } from "@magic-context/core/shared/config-diagnostics";
+import { claimConfigWarningsNotice } from "@magic-context/core/shared/config-warning-surface";
 import {
 	claimStorageBackupWarningCheck,
 	getMagicContextStorageDir,
@@ -165,7 +166,11 @@ import {
 	registerCtxStatusLifecycleSignal,
 	resolveSessionId,
 } from "./commands/pi-command-utils";
-import { loadPiConfig, loadPiConfigDetailed } from "./config";
+import {
+	loadPiConfig,
+	loadPiConfigDetailed,
+	PROTECTED_TAGS_WARNING,
+} from "./config";
 import {
 	abortInFlightHistorians,
 	awaitInFlightHistorians,
@@ -1470,6 +1475,7 @@ async function startPiMagicContextRuntime(
 		dreamerConfig: DreamerConfig | undefined;
 		dreamerEnabled: boolean;
 		configParseFailures: typeof configParseFailures;
+		configWarnings: string[];
 		cacheTtlConfigured: boolean;
 		hasDeprecatedProtectedTags: boolean;
 	};
@@ -1573,6 +1579,7 @@ async function startPiMagicContextRuntime(
 		cfg: MagicContextConfig,
 		loadMetadata: {
 			configParseFailures: typeof configParseFailures;
+			configWarnings: string[];
 			cacheTtlConfigured: boolean;
 			hasDeprecatedProtectedTags?: boolean;
 		},
@@ -1600,6 +1607,7 @@ async function startPiMagicContextRuntime(
 			dreamerConfig: resolveDreamerFromConfig(cfg),
 			dreamerEnabled: isDreamerRunnable(cfg),
 			configParseFailures: loadMetadata.configParseFailures,
+			configWarnings: loadMetadata.configWarnings,
 			cacheTtlConfigured: loadMetadata.cacheTtlConfigured,
 			hasDeprecatedProtectedTags:
 				loadMetadata.hasDeprecatedProtectedTags ?? false,
@@ -1632,6 +1640,7 @@ async function startPiMagicContextRuntime(
 			"";
 		const built = buildProjectDeps(dir, switchedIdentity, switchedConfig, {
 			configParseFailures: switchedLoad.configParseFailures,
+			configWarnings: switchedLoad.warnings,
 			cacheTtlConfigured: switchedLoad.cacheTtlConfigured,
 			hasDeprecatedProtectedTags: switchedLoad.hasDeprecatedProtectedTags,
 		});
@@ -1853,6 +1862,7 @@ async function startPiMagicContextRuntime(
 		config,
 		{
 			configParseFailures,
+			configWarnings: warnings,
 			cacheTtlConfigured,
 			hasDeprecatedProtectedTags,
 		},
@@ -2048,6 +2058,19 @@ async function startPiMagicContextRuntime(
 			claimProtectedTagsDeprecationNoticeOnce()
 		) {
 			ctx.ui.notify(formatProtectedTagsDeprecationNotice(), "warning");
+		}
+		if (ctx.hasUI) {
+			// Parse failures and protected_tags have their own notices above.
+			const settingsNotice = claimConfigWarningsNotice(
+				current.configWarnings.filter(
+					(warning) =>
+						!warning.includes(PROTECTED_TAGS_WARNING) &&
+						!current.configParseFailures.some((failure) =>
+							warning.includes(failure.warning),
+						),
+				),
+			);
+			if (settingsNotice) ctx.ui.notify(settingsNotice, "warning");
 		}
 
 		// Inherit before saving cache-TTL preferences creates the child's metadata
