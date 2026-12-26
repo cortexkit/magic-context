@@ -228,7 +228,7 @@ fn earlier_names_are_those_whose_own_record_names_the_same_move() {
     let key = fence_key("pi", "one");
     conn.execute("DELETE FROM schema_migrations_meta WHERE key = ?1", [&key])
         .unwrap();
-    assert_eq!(names("codex", "three"), [two.clone()]);
+    assert_eq!(names("codex", "three"), std::slice::from_ref(&two));
     let mut new_chat = runner_fence("elsewhere", "one");
     new_chat["harness"] = "pi".into();
     put(&conn, &key, &new_chat);

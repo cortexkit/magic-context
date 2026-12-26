@@ -3410,8 +3410,14 @@ pub(in crate::summary) fn lab_verdict<C: RunnerClient>(
     )
 }
 
-/// Each fact with its evidence and its neighbouring memories, by fact id, and
-/// whether one of them was matched by words alone. `queries` holds each fact's
+/// Memories' ids with their stored vectors.
+type StoredVectors = Vec<(i64, Vec<f32>)>;
+
+/// The facts of a prompt by their id, and whether a neighbouring memory of one
+/// was matched by words alone.
+type PromptFacts = (BTreeMap<i64, PromptFact>, bool);
+
+/// Each fact with its evidence and its neighbouring memories. `queries` holds each fact's
 /// embedding and the model it is under. `None` once the session is stopping.
 ///
 /// The memories' vectors are read once for all facts. They can fill many
@@ -3426,10 +3432,10 @@ fn prompt_facts(
     queries: &[Option<(Vec<f32>, String)>],
     lexical_source: Option<&Connection>,
     reader: &Reader,
-) -> Result<Option<(BTreeMap<i64, PromptFact>, bool)>, String> {
+) -> Result<Option<PromptFacts>, String> {
     let mut prompt_facts = BTreeMap::new();
     let mut lexical_only = false;
-    let mut vectors: Option<(&str, Vec<(i64, Vec<f32>)>)> = None;
+    let mut vectors: Option<(&str, StoredVectors)> = None;
     for (fact, query) in facts.iter().zip(queries) {
         if stop_session::stopping() {
             return Ok(None);

@@ -92,7 +92,7 @@ async fn chat_due_a_summary() -> Fixture {
         let words = PartBody::Text {
             text: "history ".repeat(4_000).into(),
         };
-        let role = if ordinal % 2 == 0 {
+        let role = if ordinal.is_multiple_of(2) {
             Role::Assistant
         } else {
             Role::User

@@ -9,7 +9,12 @@ use std::task::Poll;
 
 /// The result of `work`, or `None` when it panicked. What the work held is
 /// dropped by then; the caller goes on with state it can still trust.
-pub(crate) async fn catch<T>(work: impl Future<Output = T>) -> Option<T> {
+///
+/// This and [`caught`] are not `async` functions, because such a function's
+/// future keeps its argument beside every place it is moved to. Work that is
+/// caught at several levels would then take several times its size at each of
+/// them, which overflowed a thread's stack. Here it moves to the heap at once.
+pub(crate) fn catch<T, W: Future<Output = T>>(work: W) -> impl Future<Output = Option<T>> {
     let mut work = Box::pin(work);
     std::future::poll_fn(move |context| {
         match catch_unwind(AssertUnwindSafe(|| work.as_mut().poll(context))) {
@@ -17,16 +22,22 @@ pub(crate) async fn catch<T>(work: impl Future<Output = T>) -> Option<T> {
             Err(_) => Poll::Ready(None),
         }
     })
-    .await
 }
 
 /// [`catch`], with a panic logged as the `job` of `owner` it ended.
-pub(crate) async fn caught<T>(job: &str, owner: &str, work: impl Future<Output = T>) -> Option<T> {
-    let done = catch(work).await;
-    if done.is_none() {
-        log(job, owner);
+pub(crate) fn caught<'a, T, W: Future<Output = T>>(
+    job: &'a str,
+    owner: &'a str,
+    work: W,
+) -> impl Future<Output = Option<T>> + use<'a, T, W> {
+    let work = catch(work);
+    async move {
+        let done = work.await;
+        if done.is_none() {
+            log(job, owner);
+        }
+        done
     }
-    done
 }
 
 /// The panic's own message stays out of the log: it can quote what the job
@@ -38,6 +49,21 @@ pub(crate) fn log(job: &str, owner: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Work with a large state stays one pointer in what waits for it, at
+    /// every level it is caught at.
+    #[test]
+    fn caught_work_stays_out_of_its_callers_state() {
+        let large = async {
+            let state = [0_u8; 64 * 1024];
+            tokio::task::yield_now().await;
+            state[0]
+        };
+        assert!(size_of_val(&large) >= 64 * 1024);
+        let once = caught("summary", "chat", large);
+        let twice = caught("dreamer", "chat", once);
+        assert!(size_of_val(&twice) < 256, "{}", size_of_val(&twice));
+    }
 
     fn stumble() {
         panic!("quoted words");

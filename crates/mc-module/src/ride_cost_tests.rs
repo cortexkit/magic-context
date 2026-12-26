@@ -200,7 +200,8 @@ fn long_chat(dir: &std::path::Path, sizes: Sizes) -> (Session, Settings) {
 fn write_stretches(db: &ContextDb, summaries: u64) {
     let rows = db.compartments("mock", "s1").unwrap();
     db.with_connection(|conn| {
-        for (index, covered) in rows.chunks_exact(100).enumerate().take(summaries as usize / 100 - 1) {
+        let hundreds = rows.as_chunks::<100>().0;
+        for (index, covered) in hundreds.iter().enumerate().take(summaries as usize / 100 - 1) {
             let input = crate::summary::stretch::writer_input(covered);
             let text = |slot: u64, tokens: usize| prose(50_000_000 * slot + index as u64, tokens * 4);
             conn.execute(

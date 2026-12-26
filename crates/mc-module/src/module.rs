@@ -1270,7 +1270,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                 &unreadable,
                                 waiting,
                             );
-                            failed = Some(unreadable.fault).filter(|_| !without_state);
+                            failed = (!without_state).then_some(unreadable.fault);
                         }
                     }
                 }
