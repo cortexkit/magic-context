@@ -347,8 +347,52 @@ describe("migrateOpenCodeSessionToPi", () => {
         const toolResult = messages.find((message) => message.role === "toolResult");
         expect(toolResult.toolCallId).toBe("call_1");
         expect(toolResult.content[0].text).toBe("hi\n");
+        expect(toolResult.isError).toBe(false);
         expect(JSON.stringify(entries)).not.toContain("step-start");
         expect(JSON.stringify(entries)).not.toContain("step-finish");
+    });
+
+    it("keeps a failed tool's error text and marks its result as failed", () => {
+        const db = makeDb();
+        const { sessionId } = insertSyntheticSession(db);
+        const insertTool = (id: string, state: object) =>
+            db
+                .prepare(
+                    "INSERT INTO part (id, message_id, session_id, time_created, data) VALUES (?, 'msg_2', ?, 2003, ?)",
+                )
+                .run(
+                    `prt_${id}`,
+                    sessionId,
+                    JSON.stringify({ type: "tool", tool: "bash", callID: id, state }),
+                );
+        insertTool("failed", {
+            status: "error",
+            input: { command: "nope" },
+            error: "nope: command not found",
+        });
+        insertTool("interrupted", {
+            status: "error",
+            input: { command: "make" },
+            error: "Tool execution aborted",
+            metadata: { interrupted: true, output: "compiling a.c" },
+        });
+
+        const result = migrateOpenCodeSessionToPi({
+            db,
+            cortexkitDb: null,
+            sessionId,
+            piSessionsRoot: tempDir(),
+        });
+        const resultOf = (id: string) =>
+            readJsonl(result.outputPath).find((entry) => entry.message?.toolCallId === id)?.message;
+        expect(resultOf("failed")).toMatchObject({
+            content: [{ type: "text", text: "nope: command not found" }],
+            isError: true,
+        });
+        expect(resultOf("interrupted")).toMatchObject({
+            content: [{ type: "text", text: "compiling a.c\n\nTool execution aborted" }],
+            isError: true,
+        });
     });
 
     it("chunks part lookups below conservative SQLite bind limits", () => {

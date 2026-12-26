@@ -197,8 +197,11 @@ type OpenCodePartData = {
     input?: unknown;
     output?: unknown;
     state?: {
+        status?: string;
         input?: unknown;
         output?: unknown;
+        /** The text of a failed tool. OpenCode sets no output then. */
+        error?: unknown;
         title?: string;
         metadata?: { output?: unknown };
     };
@@ -527,6 +530,7 @@ function normalizeOpenCodeTool(part: OpenCodePartData): {
     name: string;
     input: unknown;
     output: unknown;
+    isError: boolean;
 } {
     const callId =
         part.callID ??
@@ -537,7 +541,12 @@ function normalizeOpenCodeTool(part: OpenCodePartData): {
     const name = part.tool ?? part.tool_name ?? part.name ?? part.state?.title ?? "unknown_tool";
     const input = part.input ?? part.state?.input ?? {};
     const output = part.output ?? part.state?.output ?? part.state?.metadata?.output ?? "";
-    return { callId, name, input, output };
+    if (part.state?.status !== "error") return { callId, name, input, output, isError: false };
+    // A tool that was interrupted can have written some output before the error.
+    const text = [textFromUnknown(output), textFromUnknown(part.state.error)]
+        .filter((value) => value.length > 0)
+        .join("\n\n");
+    return { callId, name, input, output: text, isError: true };
 }
 
 /**
@@ -643,7 +652,7 @@ function makeToolCallEntry(
 }
 
 function makeToolResultEntry(
-    tool: { callId: string; name: string; output: unknown },
+    tool: { callId: string; name: string; output: unknown; isError: boolean },
     timestamp: string,
     parentId: string | null,
 ): PiJson {
@@ -657,7 +666,7 @@ function makeToolResultEntry(
             toolCallId: tool.callId,
             toolName: tool.name,
             content: [{ type: "text", text: textFromUnknown(tool.output) }],
-            isError: false,
+            isError: tool.isError,
             timestamp: Date.parse(timestamp),
         },
     };
