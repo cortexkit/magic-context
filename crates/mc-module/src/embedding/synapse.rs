@@ -571,10 +571,11 @@ impl Link {
         let mut state = "queued";
         let mut page: u64 = 0;
         loop {
-            // Only the job and the page: Synapse checked the lane's
-            // constraints when it took the batch, and ignores any other
-            // member of this request.
-            let params = json!({"job_id": job, "page": page});
+            // Synapse checked the lane's constraints when it took the batch, so
+            // they are not sent again. `release` lets it delete the results ten
+            // minutes after the last page was read, instead of keeping them for
+            // a day: each page is read once here. An older Synapse ignores it.
+            let params = json!({"job_id": job, "page": page, "release": true});
             let reply = match self
                 .exchange(module, model, lane, "embed.result", &params, limit)
                 .await

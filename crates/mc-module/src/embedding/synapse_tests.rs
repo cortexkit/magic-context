@@ -762,15 +762,15 @@ async fn batch_results_are_paged_through_embed_result() {
             "embed.result",
         ]
     );
-    // Each job's pages are read in order, by index, and the request names
-    // only the job and the page: the lane's constraints went with the
-    // batch, and Synapse ignores any other member here.
+    // Each job's pages are read in order, by index, and each request lets
+    // Synapse drop the job after its last page. The lane's constraints went
+    // with the batch.
     assert_eq!(
         fake.params("embed.result"),
         [
-            json!({"job_id": "job-0", "page": 0}),
-            json!({"job_id": "job-0", "page": 1}),
-            json!({"job_id": "job-1", "page": 0}),
+            json!({"job_id": "job-0", "page": 0, "release": true}),
+            json!({"job_id": "job-0", "page": 1, "release": true}),
+            json!({"job_id": "job-1", "page": 0, "release": true}),
         ]
     );
     // The batch itself still carries the lane's constraints and its key.

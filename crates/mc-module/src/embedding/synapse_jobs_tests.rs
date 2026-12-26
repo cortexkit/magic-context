@@ -55,13 +55,16 @@ fn respond(mut response: Value) -> Result<Value, Refusal> {
     Ok(response)
 }
 
-/// The params of the request recorded with sample `name`.
+/// The params ck-mc sends where the sample `name` was recorded: the job and
+/// the page of the recording, and `release`, which the recordings predate.
 fn request(name: &str) -> Value {
-    sample(name)["request"]["params"].clone()
+    let mut params = sample(name)["request"]["params"].clone();
+    params["release"] = json!(true);
+    params
 }
 
 fn asked(job: &str, page: u64) -> Value {
-    json!({"job_id": job, "page": page})
+    json!({"job_id": job, "page": page, "release": true})
 }
 
 /// The vector of sample item `index` (`a`, `b`, `c`), from its done page.
@@ -184,7 +187,8 @@ async fn a_done_job_is_read_straight_through() {
         Some((0..3).map(|index| Some(vector_of(index))).collect())
     );
     // Not the cursor, request key or lane constraints that Synapse ignores
-    // (`ignored-params.json`): only the job and the page.
+    // (`ignored-params.json`): only the job, the page
+    // and `release`.
     assert_eq!(
         fake.params("embed.result"),
         [
