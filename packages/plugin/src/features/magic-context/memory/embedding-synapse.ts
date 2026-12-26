@@ -227,14 +227,14 @@ function isPollState(state: unknown): state is SynapsePollState {
 }
 
 export class SynapseEmbeddingError extends Error {
-    readonly code: SynapseErrorCode;
+    readonly code: string;
     readonly retryAfterMs?: number;
     readonly permanent: boolean;
     /** Typed SYNAPSE reason carried by a certification_refused Error-frame detail. */
     readonly refusalReason?: string;
 
     constructor(
-        code: SynapseErrorCode,
+        code: string,
         message: string,
         options?: {
             retryAfterMs?: number;
@@ -252,6 +252,26 @@ export class SynapseEmbeddingError extends Error {
     }
 }
 
+class SynapseReplyRefusal extends SynapseEmbeddingError {
+    readonly refusalClass?: string;
+
+    constructor(error: Record<string, unknown>) {
+        const code = typeof error.code === "string" ? error.code : "synapse_error";
+        const refusalClass = typeof error.class === "string" ? error.class : undefined;
+        const permanent =
+            refusalClass === "permanent" ||
+            (refusalClass !== "transient" && isPermanentSynapseCode(code));
+        const detail = error.detail;
+        const reason = typeof detail === "string" ? detail : asRecord(detail)?.reason;
+        super(code, typeof error.message === "string" ? error.message : code, {
+            permanent,
+            retryAfterMs: readRetryAfter(error) ?? readRetryAfter(detail),
+            refusalReason: typeof reason === "string" ? reason : undefined,
+        });
+        this.refusalClass = refusalClass;
+    }
+}
+
 function isPermanentSynapseCode(code: string): boolean {
     return (
         code === "artifact_invalid" ||
@@ -261,7 +281,10 @@ function isPermanentSynapseCode(code: string): boolean {
         code === "idempotency_conflict" ||
         code === "schema_violation" ||
         code === "certification_refused" ||
-        code === "needs_reauth"
+        code === "needs_reauth" ||
+        code === "model_not_installed" ||
+        code === "self_check_failed" ||
+        code === "sequence_too_long"
     );
 }
 
@@ -336,6 +359,9 @@ function classifyError(value: unknown): SynapseEmbeddingError {
 }
 
 function embeddingFailureFor(error: SynapseEmbeddingError): EmbeddingFailure {
+    if (error instanceof SynapseReplyRefusal && !error.permanent) {
+        return { class: "transport_error", reason: error.code, retryable: true };
+    }
     const typedReason = error.refusalReason;
     if (
         (typedReason !== undefined && SYNAPSE_CERTIFICATION_REFUSAL_REASONS.has(typedReason)) ||
@@ -943,10 +969,12 @@ export class SynapseEmbeddingProvider implements EmbeddingProvider {
         const eligibleItems = items
             .filter((item) => estimateTokens(item.text) <= maxTokens)
             .map((item) => ({ ...item, contentSha256: hashContent(item.text) }));
-        for (let start = 0; start < eligibleItems.length; ) {
+        const splitPages: (readonly SynapseBatchItem[])[] = [];
+        for (let start = 0; start < eligibleItems.length || splitPages.length > 0; ) {
             if (signal?.aborted || this.permanentFailure) break;
-            const page = this.nextPage(eligibleItems, start);
-            start += page.length;
+            const splitPage = splitPages.pop();
+            const page = splitPage ?? this.nextPage(eligibleItems, start);
+            if (!splitPage) start += page.length;
             let job: SynapsePollJob | undefined;
             try {
                 const requestKey = this.requestKey(page, purpose);
@@ -997,6 +1025,15 @@ export class SynapseEmbeddingProvider implements EmbeddingProvider {
             } catch (error) {
                 const classified = classifyError(error);
                 this.logCallFailure(classified, "embed.batch");
+                if (classified.code === "sequence_too_long" && classified.permanent) {
+                    // A refused batch need not identify the over-limit text. Split the
+                    // page until other texts can succeed without it or changing their text.
+                    if (page.length > 1) {
+                        const middle = Math.floor(page.length / 2);
+                        splitPages.push(page.slice(middle), page.slice(0, middle));
+                    }
+                    continue;
+                }
                 if (
                     classified.code === "idempotency_conflict" ||
                     classified.code === "schema_violation"
@@ -1230,10 +1267,19 @@ export class SynapseEmbeddingProvider implements EmbeddingProvider {
         job?: SynapsePollJob,
     ): Promise<T> {
         let attempt = 0;
+        const requestDeadline = performance.now() + timeoutMs;
+        let lastRefusal: SynapseReplyRefusal | undefined;
         for (;;) {
             if (signal?.aborted)
                 throw new SynapseEmbeddingError("transport", "Synapse request aborted");
-            const remainingMs = job ? this.pollRemainingMs(job) : timeoutMs;
+            let remainingMs = job ? this.pollRemainingMs(job) : timeoutMs;
+            if (lastRefusal) {
+                remainingMs = Math.min(
+                    remainingMs,
+                    Math.floor(requestDeadline - performance.now()),
+                );
+                if (remainingMs <= 0) throw lastRefusal;
+            }
             if (job && remainingMs <= 0)
                 throw new SynapseEmbeddingError("timeout", "Synapse polling limit reached");
             try {
@@ -1256,11 +1302,17 @@ export class SynapseEmbeddingProvider implements EmbeddingProvider {
                         },
                     },
                 );
-                if (!job) return await request;
                 // Abandon only the local wait. The service owns the durable job.
-                const reply = await untilAborted(request, job.signal);
-                if (this.pollRemainingMs(job) <= 0)
+                const reply = job ? await untilAborted(request, job.signal) : await request;
+                if (job && this.pollRemainingMs(job) <= 0)
                     throw new SynapseEmbeddingError("timeout", "Synapse polling limit reached");
+                if (method === "embed.query" || method === "embed.batch") {
+                    const error = asRecord(responseBody(reply).error);
+                    if (error) {
+                        lastRefusal = new SynapseReplyRefusal(error);
+                        throw lastRefusal;
+                    }
+                }
                 return reply;
             } catch (error) {
                 const classified = classifyError(error);
@@ -1277,6 +1329,8 @@ export class SynapseEmbeddingProvider implements EmbeddingProvider {
                 const retryable = !classified.permanent && (retryEmbeddings || !outcomeUnknown);
                 if (!retryable || attempt >= 3) throw classified;
                 const delay = classified.retryAfterMs ?? Math.min(2_000, 100 * 2 ** attempt);
+                // A server-directed delay may take longer than the request can wait.
+                if (lastRefusal && delay >= requestDeadline - performance.now()) throw classified;
                 attempt += 1;
                 if (job)
                     await this.pollWait(Math.min(delay, this.pollRemainingMs(job)), job.signal);
@@ -1339,7 +1393,10 @@ export class SynapseEmbeddingProvider implements EmbeddingProvider {
     private logCallFailure(error: unknown, operation: string): void {
         const classified = classifyError(error);
         this.recordFailure(classified);
-        if (classified.permanent) this.permanentFailure = true;
+        if (classified.permanent && classified.code !== "sequence_too_long") {
+            this.permanentFailure = true;
+            if (classified instanceof SynapseReplyRefusal) this.initialized = false;
+        }
         const suffix =
             classified.retryAfterMs === undefined
                 ? ""
