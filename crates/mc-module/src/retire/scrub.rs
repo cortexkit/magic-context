@@ -5,8 +5,10 @@
 //! sessions of a project (a session's own and the project's backlog) and
 //! the chat excerpts of classification items, and the carrying session
 //! keeps that prompt and the model's reply in its `memory_stage_attempts`
-//! row (`request_json.prompt`, `reply_json.text`). A decision check keeps
-//! its prompt in `memory_check_attempts` (`request_json.prompt`). When a
+//! row (`request_json.prompt`, `reply_json.text`) while the stage is open, and
+//! some days longer when it failed (`summary/two_pass/stored_text.rs`). A
+//! decision check keeps its prompt in `memory_check_attempts`
+//! (`request_json.prompt`) in the same way. When a
 //! retired session's facts and excerpts are deleted, those copies are
 //! cleared too; every other member of the rows stays.
 //!

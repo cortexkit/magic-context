@@ -50,6 +50,7 @@ use super::envelope::{
     self, Decision, Entry, Neighbour, PromptBlock, PromptFact, PromptItem, Score,
 };
 use super::gates::{self, AddedClause, ChangedClause, Check, Revision, Verdict};
+use super::stored_text;
 use super::text::{
     lifecycle_text_hash, normalize_lifecycle_text, split_memory_clauses, EvidenceBlock,
 };
@@ -1265,9 +1266,20 @@ fn charge_stage_counted(
             charged.capped += 1;
         }
     }
+    // A failed attempt keeps its texts for a while: they explain the failure.
+    // A send already older than that was passed by the background clean-up, so
+    // its texts go now.
     tx.execute(
-        "UPDATE memory_stage_attempts SET state = ?2 WHERE stage_key = ?1 AND state IN ('reserved', 'sending', 'replied')",
-        params![stage, state],
+        &format!(
+            "UPDATE memory_stage_attempts SET state = ?2, {}
+              WHERE stage_key = ?1 AND state IN ('reserved', 'sending', 'replied')",
+            stored_text::clear_stage("started_at < ?3")
+        ),
+        params![
+            stage,
+            state,
+            crate::memory_writes::now_ms() - stored_text::KEEP_FAILED_MS
+        ],
     )?;
     // A retired session's material it held is gone: its copies go too.
     crate::retire::scrub::after_close(tx, stage)?;
@@ -1318,7 +1330,11 @@ fn revoke_in(tx: &Transaction<'_>, stage: &str, unsent: Option<&str>) -> rusqlit
         )?;
     }
     let changed = tx.execute(
-        "UPDATE memory_stage_attempts SET state = 'revoked' WHERE stage_key = ?1 AND state IN ('reserved', 'sending', 'replied')",
+        &format!(
+            "UPDATE memory_stage_attempts SET state = 'revoked', {}
+              WHERE stage_key = ?1 AND state IN ('reserved', 'sending', 'replied')",
+            stored_text::clear_stage("1")
+        ),
         params![stage],
     )?;
     if changed == 0 {
@@ -1679,7 +1695,11 @@ impl<C: RunnerClient> Resolver<'_, C> {
                 }
                 if still_reserved(tx, stage)? == 0 {
                     tx.execute(
-                        "UPDATE memory_stage_attempts SET state = 'resolved' WHERE stage_key = ?1 AND state = 'replied'",
+                        &format!(
+                            "UPDATE memory_stage_attempts SET state = 'resolved', {}
+                              WHERE stage_key = ?1 AND state = 'replied'",
+                            stored_text::clear_stage("1")
+                        ),
                         params![stage],
                     )?;
                     // A retired session's material it held is gone: its
@@ -2257,7 +2277,12 @@ impl<C: RunnerClient> Resolver<'_, C> {
                             .with_connection(|conn| {
                                 let tx = conn.transaction()?;
                                 tx.execute(
-                                    "UPDATE memory_check_attempts SET reply_json = ?2, state = 'resolved' WHERE check_key = ?1",
+                                    &format!(
+                                        "UPDATE memory_check_attempts
+                                            SET reply_json = ?2, state = 'resolved', request_json = {}
+                                          WHERE check_key = ?1",
+                                        stored_text::CHECK_REQUEST
+                                    ),
                                     params![key, reply.to_string()],
                                 )?;
                                 // A retired chat's fact it decided is gone:

@@ -10,6 +10,7 @@ pub mod constants;
 pub mod envelope;
 pub mod gates;
 pub(crate) mod pack_authority;
+pub(crate) mod stored_text;
 pub mod text;
 pub mod turn_one;
 pub mod turn_two;

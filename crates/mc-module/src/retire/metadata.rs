@@ -50,6 +50,7 @@ const FAMILIES: &[(&str, Class)] = &[
     (super::rows::PLAN_EPOCH_KEY, Retire),
     (super::rows::UNKNOWN_MEMBER_KEY, Retire),
     ("ck_mc_chunk_cursor:", Global),
+    (crate::summary::two_pass::stored_text::CURSOR, Global),
     (crate::child_scopes::STORE_KEY_PREFIX, Global),
     (crate::context_migrations::cjk_117::CURSOR, Global),
     (crate::search::messages::row_map::CLEANUP_DONE, Global),

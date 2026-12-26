@@ -1221,6 +1221,90 @@ fn ledger(db: &ContextDb) -> (FactLedger, Vec<String>) {
     })
 }
 
+/// The request and reply the store's one second-turn stage holds, and its
+/// state.
+fn only_stage(db: &ContextDb) -> StageRow {
+    db.with_connection(|conn| {
+        let key: String = conn
+            .query_row(
+                "SELECT stage_key FROM memory_stage_attempts WHERE stage = 'turn_two'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        stage_row(conn, &key).unwrap().unwrap()
+    })
+}
+
+/// A settled stage is only read for what it carried. Its prompt can be 160 KB,
+/// and every later second turn of the project parses the row again to count
+/// how often a memory was sent for scoring.
+#[tokio::test(start_paused = true)]
+async fn a_settled_stage_keeps_what_it_carried_but_not_its_prompt_and_reply() {
+    use crate::summary::run::{
+        account_wait_send_tests,
+        never_ran_tests::{active, completed, Client},
+    };
+    let decisions = json!({"result": {"step": "turn_two", "decisions": [
+        {"fact_id": 1, "action": "new", "check": "new fact"},
+        {"fact_id": 2, "action": "new", "check": "new fact"}
+    ]}})
+    .to_string();
+    let carried = json!({"1": 0, "2": 0});
+
+    let (_dir, db, job) = store_with_candidates();
+    let client = Client::new(vec![active()], vec![completed(decisions)]);
+    assert_eq!(run(&client, &db, &job).await, Outcome::Resolved);
+    let stage = only_stage(&db);
+    assert_eq!(stage.state, "resolved");
+    assert_eq!(stage.request.get("prompt"), None);
+    assert_eq!(stage.request["factAttempts"], carried);
+    assert_eq!(stage.request["items"], json!([]));
+    let reply = stage.reply.unwrap();
+    assert_eq!(reply.get("text"), None);
+    assert_eq!(reply["lengthCapped"], false);
+
+    let (_dir, db, job) = store_with_candidates();
+    let refused = account_wait_send_tests::Client::new(account_wait_send_tests::Answer::RefuseSend);
+    assert_eq!(run(&refused, &db, &job).await, Outcome::Requeued);
+    let stage = only_stage(&db);
+    assert_eq!(stage.state, "revoked");
+    assert_eq!(stage.request.get("prompt"), None);
+    assert_eq!(stage.request["factAttempts"], carried);
+    assert_eq!(stage.request["itemsHeldForAccount"], json!([]));
+}
+
+/// The reply a stage failed on is what explains the failure.
+#[tokio::test(start_paused = true)]
+async fn a_failed_stage_keeps_its_prompt_and_reply_until_it_is_old() {
+    use crate::summary::run::never_ran_tests::{active, completed, Client};
+    let (_dir, db, job) = store_with_candidates();
+    let client = Client::new(vec![active()], vec![completed("no envelope")]);
+    run(&client, &db, &job).await;
+    let stage = only_stage(&db);
+    assert_eq!(stage.state, "envelope_failed");
+    assert!(stage.request["prompt"].is_string());
+    assert_eq!(stage.reply.unwrap()["text"], "no envelope");
+
+    // A send as old as the clean-up's limit was passed by it while it was
+    // open, so it is cleared where it fails.
+    let (_dir, db, job) = store_with_candidates();
+    let mut lost = Client::new(vec![active()], vec![]);
+    lost.lose_ack_at = Some(1);
+    assert_eq!(run(&lost, &db, &job).await, Outcome::InFlight);
+    let key = lost.sends.lock().unwrap()[0].1.send_id.clone();
+    assert!(only_stage(&db).request["prompt"].is_string());
+    db.with_connection(|conn| {
+        conn.execute("UPDATE memory_stage_attempts SET started_at = 1", [])
+            .unwrap()
+    });
+    assert!(charge_stage(&db, &key, "outcome_unknown", "expired").unwrap());
+    let stage = only_stage(&db);
+    assert_eq!(stage.state, "expired");
+    assert_eq!(stage.request.get("prompt"), None);
+    assert_eq!(stage.request["factAttempts"], json!({"1": 0, "2": 0}));
+}
+
 fn untouched() -> FactLedger {
     vec![("retryable".into(), 0, None), ("retryable".into(), 0, None)]
 }
@@ -1672,6 +1756,18 @@ async fn send_reply_contract_recovered_fact_check_applies_the_paused_runs_verdic
     });
     assert_eq!(open_check.1, "in_flight");
     assert!(open_check.2.is_none());
+    let request = || -> Value {
+        db.with_connection(|conn| {
+            conn.query_row(
+                "SELECT request_json FROM memory_check_attempts WHERE check_key = ?1",
+                [&open_check.0],
+                |row| row.get::<_, String>(0),
+            )
+            .map(|request| serde_json::from_str(&request).unwrap())
+            .unwrap()
+        })
+    };
+    assert!(request()["prompt"].is_string());
     assert_eq!(before.sends.lock().unwrap()[1].1.send_id, open_check.0);
 
     let disproof = r#"{"verdicts":[{"id":"[42,1,1]","verdict":"yes"}]}"#;
@@ -1701,6 +1797,9 @@ async fn send_reply_contract_recovered_fact_check_applies_the_paused_runs_verdic
         serde_json::from_str::<Value>(&check.1.unwrap()).unwrap()["verdicts"],
         json!([{"id": "[42,1,1]", "verdict": "yes"}])
     );
+    let answered = request();
+    assert_eq!(answered["prompt"], Value::Null, "nothing asks it again");
+    assert!(answered["kind"].is_string());
     assert_eq!(recover(&after, &db, &job).await.unwrap(), None);
     assert_recovery_applied_once(&db);
     let revised: (String, i64) = db.with_connection(|conn| {

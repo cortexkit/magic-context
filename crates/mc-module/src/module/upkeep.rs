@@ -88,6 +88,10 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             return;
         };
         crate::upkeep::cjk_reindex::spawn(path.clone());
+        crate::summary::two_pass::stored_text::spawn(
+            path.clone(),
+            std::sync::Arc::clone(&self.inner.journal),
+        );
         let module = self.clone();
         tokio::spawn(async move {
             tokio::time::sleep(crate::upkeep::BOOT_QUIET).await;
