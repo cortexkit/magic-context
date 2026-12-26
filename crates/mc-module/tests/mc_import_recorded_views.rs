@@ -736,29 +736,43 @@ async fn recorded_thalamus_v22_pi_binds_text_ordinals() {
 #[tokio::test]
 async fn a_chat_of_the_released_pi_plugin_goes_on_behind_its_two_summaries() {
     let destination = destination("thalamus-harness", "pi");
-    let install: Value = serde_json::from_slice(include_bytes!(
+    let mut install: Value = serde_json::from_slice(include_bytes!(
         "../testdata/thalamus-import-pi-049-v1/install.json"
     ))
     .unwrap();
-    let sealed = include_bytes!("../testdata/thalamus-import-pi-049-v1/list.json");
+    // The list was recorded with the numbers from 41 on. In an import the
+    // numbers begin above the old store's highest one, which is 59.
+    let mut listed: Value = serde_json::from_slice(include_bytes!(
+        "../testdata/thalamus-import-pi-049-v1/list.json"
+    ))
+    .unwrap();
+    for message in listed["messages"].as_array_mut().unwrap() {
+        for assigned in message["numbers"].as_array_mut().unwrap() {
+            assigned["number"] = (assigned["number"].as_u64().unwrap() + 19).into();
+        }
+    }
+    listed["tag_floor"] = 59.into();
+    let sealed = serde_json::to_vec(&listed).unwrap();
+    install["installed"]["list"]["bytes"] = sealed.len().into();
+    install["installed"]["list"]["sha256"] = format!("{:x}", Sha256::digest(&sealed)).into();
     let page = json!({
         "list_id": install["installed"]["list"]["id"],
         "offset": 0,
         "next_offset": null,
-        "data_base64": STANDARD.encode(sealed),
+        "data_base64": STANDARD.encode(&sealed),
     });
     let (reference, list) = verified_list(
         &destination,
         ListFormat::Thalamus,
         &serde_json::to_vec(&json!({"result": install})).unwrap(),
-        sealed,
+        &sealed,
         &[&serde_json::to_vec(&page).unwrap()],
     )
     .await;
     assert_eq!(list.messages.len(), 61);
     let old_store = include_str!("../testdata/thalamus-import-pi-049-v1/old-store.sql")
         .replace("01a2b0aa-9880-7166-898f-b18e5fae4aa8", "old");
-    let (done, ranges) = import(destination, "pi", 40, reference, list, &old_store)
+    let (done, ranges) = import(destination, "pi", 59, reference, list, &old_store)
         .await
         .unwrap();
     assert_eq!(
@@ -771,7 +785,7 @@ async fn a_chat_of_the_released_pi_plugin_goes_on_behind_its_two_summaries() {
     assert_eq!((done.summaries, done.summaries_left_out), (2, 0));
     assert_eq!((done.tail_messages, done.alignment_warnings), (16, 0));
     assert_eq!((done.tags_unresolved, done.tags_left_out), (0, 0));
-    assert_eq!(done.tag_checkpoint, 100);
+    assert_eq!(done.tag_checkpoint, 119);
     let cut = done.view.edits.iter().find_map(|edit| match &edit.op {
         EditOp::Cut { through } => Some(through.as_str()),
         _ => None,
