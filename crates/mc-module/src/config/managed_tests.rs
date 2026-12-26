@@ -11,7 +11,7 @@ use subc_client_rs::config::{
 };
 
 use super::*;
-use crate::config::Loader;
+use crate::config::{Config, Loader};
 
 const OPUS: &str = "anthropic/claude-opus-5-5";
 
@@ -557,7 +557,7 @@ fn read(path: &Path) -> String {
 #[test]
 fn the_rewrite_converts_once_keeps_the_comments_and_saves_the_old_bytes() {
     let home = home(&json!({}));
-    let old = "{\n  // Summarize later.\n  \"execute_threshold_percentage\": 70,\n  \"clock_note\": false, // quiet\n  \"cache_ttl\": \"5m\"\n}\n";
+    let old = "{\n  // Summarize later.\n  \"execute_threshold_percentage\": 70,\n  \"clock_note\": false, // quiet\n  \"no_setting\": \"5m\"\n}\n";
     fs::write(&home.user, old).unwrap();
     let Rewrite::Rewritten(saved) = rewrite_0_49(&home.user, &home.data) else {
         panic!("not rewritten");
@@ -615,13 +615,10 @@ fn a_file_with_nothing_to_convert_or_a_syntax_issue_is_left_untouched() {
 fn a_repeated_key_to_remove_or_rename_refuses_the_whole_rewrite() {
     let home = home(&json!({}));
     for (text, key) in [
+        (r#"{"no_setting":"5m","no_setting":"1h"}"#, "/no_setting"),
         (
-            r#"{"$schema":"old","cache_ttl":"5m","cache_ttl":"1h"}"#,
-            "/cache_ttl",
-        ),
-        (
-            r#"{"$schema":"old","dreamer":{"disable":false,"disable":true}}"#,
-            "/dreamer/disable",
+            r#"{"dreamer":{"tasks":{"keeper":{"apply_min_confidence":90,"apply_min_confidence":101}}}}"#,
+            "/dreamer/tasks/keeper/apply_min_confidence",
         ),
     ] {
         fs::write(&home.user, text).unwrap();
@@ -659,4 +656,108 @@ fn a_linked_user_file_is_rewritten_where_it_points() {
         .file_type()
         .is_symlink());
     assert_eq!(read(&target), "{\"clock_note\": \"off\"}");
+}
+
+/// Settings a person made for the 0.49 plugin, which reads the same file.
+const PLUGIN_FILE: &str = include_str!("../../testdata/plugin-user-settings/magic-context.jsonc");
+
+#[test]
+fn a_plugin_users_file_stays_byte_for_byte_and_nothing_is_declared() {
+    let home = home(&json!({}));
+    fs::write(&home.user, PLUGIN_FILE).unwrap();
+    for _ in 0..2 {
+        let loader = Loader::with_user_path(home.user.clone()).start_managed(&home.data);
+        assert_eq!(read(&home.user), PLUGIN_FILE);
+        assert!(loader.config_declaration().is_none());
+        // None of the plugin's settings reach ck-mc, also not by the way that
+        // reads the file when the daemon has no config gate.
+        loader.config_files();
+        let settings = Config::Files(loader).resolve(None, "p/m", 200_000);
+        let standard = Config::Files(Loader::with_user_path(home.data.join("none.jsonc")))
+            .resolve(None, "p/m", 200_000);
+        assert_eq!(format!("{settings:?}"), format!("{standard:?}"));
+    }
+    assert!(!home.data.join(BACKUP_FOLDER).exists());
+}
+
+#[test]
+fn settings_approved_before_the_plugin_came_stay_in_force() {
+    let home = home(&json!({}));
+    Loader::with_user_path(home.user.clone())
+        .managed(&home.data)
+        .config_apply(&view(json!({"history_budget_percentage": 0.3}), 4))
+        .unwrap();
+    fs::write(&home.user, PLUGIN_FILE).unwrap();
+    let loader = Loader::with_user_path(home.user.clone()).start_managed(&home.data);
+    assert!(loader.config_declaration().is_none());
+    assert!(loader.settings_source() == SettingsSource::SavedBesidePlugin);
+    assert_eq!(read(&home.user), PLUGIN_FILE);
+}
+
+#[test]
+fn beside_the_plugins_store_only_settings_of_ck_mcs_own_are_converted() {
+    let home = home(&json!({}));
+    let store = home.data.join(crate::storage_paths::PREVIOUS_CONTEXT_DB);
+    // Settings that both read, or that neither is known to have.
+    for shared in [
+        r#"{"protected_tokens": 20000}"#,
+        r#"{"rerank": {"provider": "off"}}"#,
+        r#"{"embedding": {"provider": "local"}}"#,
+        r#"{"dreamer": {"tasks": {"curate": {"schedule": "never"}}}}"#,
+        r#"{"from_a_newer_plugin": true, "clock_note": false}"#,
+        // A name that only begins like one of ck-mc's own.
+        r#"{"clock_notes": false}"#,
+    ] {
+        fs::write(&store, b"").unwrap();
+        fs::write(&home.user, shared).unwrap();
+        assert_eq!(
+            rewrite_0_49(&home.user, &home.data),
+            Rewrite::LeftToThePlugin,
+            "{shared}"
+        );
+        assert_eq!(read(&home.user), shared);
+        fs::remove_file(&store).unwrap();
+        assert!(
+            matches!(rewrite_0_49(&home.user, &home.data), Rewrite::Rewritten(_)),
+            "{shared}"
+        );
+    }
+    fs::write(&store, b"").unwrap();
+    for (own, converted) in [
+        (r#"{"clock_note": false}"#, r#"{"clock_note": "off"}"#),
+        (
+            r#"{"language": "de", "rerank_backend": {"provider": "other"}}"#,
+            r#"{"language": "de", "rerank_backend": {"provider": "synapse"}}"#,
+        ),
+    ] {
+        fs::write(&home.user, own).unwrap();
+        assert!(matches!(
+            rewrite_0_49(&home.user, &home.data),
+            Rewrite::Rewritten(_)
+        ));
+        assert_eq!(read(&home.user), converted);
+    }
+}
+
+/// The plugin's setup writes its settings before the plugin's first start
+/// makes the store.
+#[test]
+fn a_setting_only_the_plugin_has_tells_of_it_without_its_store() {
+    let home = home(&json!({}));
+    for text in [
+        r#"{"historian": {"opencode": {"model": "p/small"}}}"#,
+        r#"{"compaction": {"enabled": false}}"#,
+        r#"{"temporal_awareness": true}"#,
+        r#"{"dreamer": {"disable": true}}"#,
+        r#"{"dreamer": {"tasks": {"retrospective": {"schedule": "0 5 * * *"}}}}"#,
+        r#"{"dreamer": {"maxTokens": 9000}}"#,
+    ] {
+        fs::write(&home.user, text).unwrap();
+        assert_eq!(
+            rewrite_0_49(&home.user, &home.data),
+            Rewrite::LeftToThePlugin,
+            "{text}"
+        );
+        assert_eq!(read(&home.user), text);
+    }
 }

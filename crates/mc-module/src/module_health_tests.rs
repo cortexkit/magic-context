@@ -287,6 +287,44 @@ async fn health_hook_degrades_on_managed_defaults_and_recovers_when_a_view_arriv
 
 #[cfg(feature = "managed-settings")]
 #[tokio::test]
+async fn health_hook_says_that_the_plugins_settings_file_stays_and_is_no_fault() {
+    const FILE: &str = "Your Magic Context plugin's settings file stays as it is. CortexKit's own part uses its standard settings.";
+    let dir = tempfile::tempdir().unwrap();
+    let user = dir.path().join("magic-context.jsonc");
+    std::fs::write(&user, r#"{"cache_ttl": "5m"}"#).unwrap();
+    let health = |settings: Loader| {
+        let module = test_module(Config::Files(settings), None, None);
+        async move { Handler::new(module).health().await }
+    };
+    let without = health(Loader::with_user_path(dir.path().join("none.jsonc"))).await;
+    let beside = health(Loader::with_user_path(user.clone()).start_managed(dir.path())).await;
+    // The file adds no fault to those of a module without its stores.
+    assert_eq!(
+        (beside.status, beside.detail, beside.summary),
+        (without.status, without.detail, without.summary)
+    );
+    assert_eq!(without.metrics.unwrap()["settings_file"], json!(null));
+    let metrics = beside.metrics.unwrap();
+    assert_eq!(metrics["settings_file"], FILE);
+    assert!(metrics["headline"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("settings_file")));
+
+    // Settings approved earlier stay in force, and health says so.
+    Loader::with_user_path(user.clone())
+        .managed(dir.path())
+        .config_apply(&approved_test_view())
+        .unwrap();
+    let saved = health(Loader::with_user_path(user).start_managed(dir.path())).await;
+    assert_eq!(
+        saved.metrics.unwrap()["settings_file"],
+        FILE.replace("its standard", "its last approved")
+    );
+}
+
+#[cfg(feature = "managed-settings")]
+#[tokio::test]
 async fn declaration_pending_view_is_served_on_first_apply() {
     use subc_client_rs::config::{ConfigDeclarationPending, ConfigState};
 

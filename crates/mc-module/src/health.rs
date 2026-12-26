@@ -228,6 +228,20 @@ impl Health {
             .as_array_mut()
             .expect("headline array")
             .push(json!("memory_sharing"));
+        #[cfg(feature = "managed-settings")]
+        if let Some(own) = match self.settings_source {
+            SettingsSource::BesidePlugin => Some("its standard"),
+            SettingsSource::SavedBesidePlugin => Some("its last approved"),
+            _ => None,
+        } {
+            metrics["settings_file"] = json!(format!(
+                "Your Magic Context plugin's settings file stays as it is. CortexKit's own part uses {own} settings."
+            ));
+            metrics["headline"]
+                .as_array_mut()
+                .expect("headline array")
+                .push(json!("settings_file"));
+        }
         // Only while some chat's reads are refused, so a healthy module's
         // report stays as it was.
         if let Some((count, oldest_ms)) = self.refused_reads {

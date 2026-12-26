@@ -23,7 +23,10 @@
 //!
 //! Before ck-mc connects, [`rewrite_0_49`] converts a 0.49-shaped user file
 //! once ([`super::convert::convert_0_49`]), keeping its comments and saving
-//! the old bytes in the data folder.
+//! the old bytes in the data folder. The file of a person who has the 0.49
+//! plugin stays as it is, because the plugin reads it too. The daemon would
+//! refuse that shape and name the plugin's settings as mistakes, so ck-mc
+//! then declares no settings ([`Loader::beside_the_plugin`]).
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -216,6 +219,8 @@ pub struct Managed {
     /// Whether a resolution may wait for the daemon: never for a command
     /// that runs without one.
     wait: bool,
+    /// Whether the user file is the 0.49 plugin's, so ck-mc declares nothing.
+    plugins_file: bool,
     logged: AtomicBool,
     warned_nightly_tasks: Mutex<HashSet<String>>,
     #[cfg(test)]
@@ -255,6 +260,7 @@ impl Managed {
             project_changed: tokio::sync::Notify::new(),
             view_path,
             wait,
+            plugins_file: false,
             logged: AtomicBool::new(false),
             warned_nightly_tasks: Mutex::new(warned_nightly_tasks),
             #[cfg(test)]
@@ -288,6 +294,10 @@ impl Managed {
             value if value == SettingsSource::SavedView as u8 => SettingsSource::SavedView,
             value if value == SettingsSource::Defaults as u8 => SettingsSource::Defaults,
             value if value == SettingsSource::File as u8 => SettingsSource::File,
+            value if value == SettingsSource::BesidePlugin as u8 => SettingsSource::BesidePlugin,
+            value if value == SettingsSource::SavedBesidePlugin as u8 => {
+                SettingsSource::SavedBesidePlugin
+            }
             _ => unreachable!("only a managed settings state can publish its source"),
         }
     }
@@ -790,6 +800,9 @@ pub enum Rewrite {
     Missing,
     /// Nothing to convert; the file is untouched.
     Unchanged,
+    /// The 0.49 plugin reads the file too, and the conversion would change
+    /// its settings; the file is untouched.
+    LeftToThePlugin,
     /// The file was left as it is, for this reason (already logged).
     Refused(String),
     /// The file was rewritten; the old bytes are at this path.
@@ -802,6 +815,10 @@ pub enum Rewrite {
 /// untouched, so this runs once in effect. A file the JSONC reader finds an
 /// issue in is never rewritten; the issue is logged so the person can fix
 /// it.
+///
+/// The 0.49 plugin reads the same file. Installing CortexKit must not change
+/// how it works, so where it is installed the file is only converted when
+/// every edit is to a setting of ck-mc's own.
 pub fn rewrite_0_49(user_path: &Path, data_dir: &Path) -> Rewrite {
     let rewrite = rewrite_file(user_path, data_dir);
     match &rewrite {
@@ -814,6 +831,10 @@ pub fn rewrite_0_49(user_path: &Path, data_dir: &Path) -> Rewrite {
             path = %user_path.display(),
             reason = %why,
             "ck-mc: the user file was not converted to the managed settings' shape"
+        ),
+        Rewrite::LeftToThePlugin => tracing::warn!(
+            path = %user_path.display(),
+            "ck-mc: the user file holds the Magic Context plugin's settings and was left as it is; ck-mc runs on its last approved settings or the defaults"
         ),
         Rewrite::Missing | Rewrite::Unchanged => {}
     }
@@ -842,6 +863,16 @@ fn rewrite_file(user_path: &Path, data_dir: &Path) -> Rewrite {
         ));
     }
     let (edits, notes) = super::convert::convert_0_49(&parsed.value);
+    // The plugin's store stands beside ck-mc's. Settings of the plugin's own
+    // tell of it too: its setup writes them before its first start makes the
+    // store.
+    let plugin = data_dir
+        .join(crate::storage_paths::PREVIOUS_CONTEXT_DB)
+        .exists()
+        || super::convert::holds_plugin_settings(&parsed.value);
+    if plugin && super::convert::changes_the_plugin(&edits) {
+        return Rewrite::LeftToThePlugin;
+    }
     for note in &notes {
         tracing::info!(
             path = %user_path.display(),
@@ -893,6 +924,41 @@ impl Loader {
         self
     }
 
+    /// The settings ck-mc starts with: the daemon's managed settings, after
+    /// the user file's conversion, or none of its own beside the plugin's.
+    pub fn start_managed(self, data_dir: &Path) -> Self {
+        match rewrite_0_49(self.user_path(), data_dir) {
+            Rewrite::LeftToThePlugin => self.beside_the_plugin(data_dir),
+            _ => self.managed(data_dir),
+        }
+    }
+
+    /// [`Self::managed`] while the user file holds the 0.49 plugin's
+    /// settings. ck-mc declares no settings, so the daemon doesn't check the
+    /// file and nobody is told to correct it. The last approved view applies,
+    /// or the defaults when there is none, and a project's settings come from
+    /// its own file.
+    fn beside_the_plugin(mut self, data_dir: &Path) -> Self {
+        let mut managed = Managed::new(data_dir.join(VIEW_FILE), false);
+        managed.plugins_file = true;
+        managed.projects_unsupported = AtomicBool::new(true);
+        let state = managed
+            .state
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        let source = if matches!(state, State::View { .. }) {
+            SettingsSource::SavedBesidePlugin
+        } else {
+            *state = State::Defaults {
+                why: "the user file is the Magic Context plugin's",
+            };
+            SettingsSource::BesidePlugin
+        };
+        managed.source = AtomicU8::new(source as u8);
+        self.managed = Some(Arc::new(managed));
+        self
+    }
+
     /// [`Self::managed`] for a command that runs without the daemon: the
     /// saved view, or the defaults when none is saved. It never waits.
     pub fn managed_offline(mut self, data_dir: &Path) -> Self {
@@ -901,9 +967,11 @@ impl Loader {
     }
 
     /// The schema and user file ck-mc declares; `None` when this loader
-    /// reads files.
+    /// reads files, or when the user file is the 0.49 plugin's.
     pub fn config_declaration(&self) -> Option<ConfigDeclareRequest> {
-        self.managed.as_ref()?;
+        if self.managed.as_ref()?.plugins_file {
+            return None;
+        }
         Some(ConfigDeclareRequest::new(
             super::review::schema_value().clone(),
             self.user_path.to_string_lossy(),
@@ -1064,6 +1132,10 @@ impl Loader {
     /// The daemon has no config gate: read the user file as before.
     pub fn config_files(&self) {
         if let Some(managed) = &self.managed {
+            // The plugin's file is not in the shape ck-mc reads.
+            if managed.plugins_file {
+                return;
+            }
             managed.use_files(|| self.user_file_tier());
         } else {
             self.user_file_tier();

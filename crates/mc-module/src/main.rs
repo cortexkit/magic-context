@@ -736,16 +736,12 @@ async fn serve(
         tracing::warn!("ck-mc: the settings schema was built before the installed task kinds were read; it lists the bundled packs' tasks");
     }
     // With managed settings, a 0.49-shaped user file is converted once,
-    // before ck-mc connects to the daemon or reads its settings. It runs
-    // after the installed task kinds are named: it removes the settings of
-    // any other nightly task, so the file fits the schema ck-mc declares.
+    // before ck-mc connects to the daemon or reads its settings, unless the
+    // 0.49 plugin reads it too. It runs after the installed task kinds are
+    // named: it removes the settings of any other nightly task, so the file
+    // fits the schema ck-mc declares.
     #[cfg(feature = "managed-settings")]
-    let settings = {
-        let settings = Loader::from_environment();
-        let data_dir = data_dir(&context_path);
-        mc_module::config::managed::rewrite_0_49(settings.user_path(), &data_dir);
-        settings.managed(&data_dir)
-    };
+    let settings = Loader::from_environment().start_managed(&data_dir(&context_path));
     let store = Store::open(&sessions_path).map_err(CliPathRefusal)?;
     // Moves are enforced in every build: the journal is read before any
     // session is served, so a session a move holds is refused from the

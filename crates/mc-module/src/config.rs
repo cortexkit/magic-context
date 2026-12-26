@@ -107,6 +107,12 @@ pub(crate) enum SettingsSource {
     Defaults,
     #[cfg(feature = "managed-settings")]
     File,
+    /// The defaults, because the user file holds the 0.49 plugin's settings.
+    #[cfg(feature = "managed-settings")]
+    BesidePlugin,
+    /// The last approved settings, for the same reason.
+    #[cfg(feature = "managed-settings")]
+    SavedBesidePlugin,
 }
 
 impl SettingsSource {
@@ -123,6 +129,10 @@ impl SettingsSource {
             Self::Defaults => "defaults",
             #[cfg(feature = "managed-settings")]
             Self::File => "file",
+            #[cfg(feature = "managed-settings")]
+            Self::BesidePlugin => "beside_plugin",
+            #[cfg(feature = "managed-settings")]
+            Self::SavedBesidePlugin => "saved_beside_plugin",
         }
     }
 }
