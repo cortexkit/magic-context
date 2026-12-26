@@ -158,6 +158,7 @@ const NAMES_THE_TABLES: &[(&str, &str)] = &[
     ("upkeep/cjk_reindex.rs", "works by row number and keeps each row's name"),
     ("app_read/mod.rs", "message times and numbers, by StorageName"),
     ("app_read/search.rs", "the apps' search, by StorageName"),
+    ("app_read/summaries.rs", "summary times, by StorageName"),
     ("app_read/project_removal/inventory.rs", "the removal review, by the stored names in its keys"),
     ("module/chat_erase.rs", "none by text; asks ids_of_chat"),
     ("retire/tables.rs", "the delete inventory; delete.rs asks ids_of_chat for these tables"),

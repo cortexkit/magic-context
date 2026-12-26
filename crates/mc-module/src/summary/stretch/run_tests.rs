@@ -483,7 +483,7 @@ fn a_second_fold_counts_no_stretch_text_again() {
     let kept = HistoryCounts::default();
     let fold = |cuts: &[HistoryStretch], counts: &UndatedHistoryCounts| {
         BYTES_COUNTED.set(0);
-        let run = super::print::Run::new(cuts, &rows, 98_100.0, counter, counts, false);
+        let run = super::print::Run::new(cuts, &rows, 25_000.0, counter, counts, false);
         let due = run.due.len();
         let folded = super::print::render_fold(&rows, counter, &kept, run);
         let shown = (folded.block, folded.printed_stretches);

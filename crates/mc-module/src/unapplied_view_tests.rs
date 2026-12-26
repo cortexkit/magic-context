@@ -107,7 +107,12 @@ async fn quiet_a_chat_left_on_an_unapplied_view_comes_back_as_after_a_restart() 
                 f.drop_tag(3, 4, 72_000).await;
             }
             let views = f.client().offered.lock().unwrap().clone();
-            left.push((views, f.saved(), f.app_reads().await));
+            let mut reads = f.app_reads().await;
+            for read in &mut reads {
+                // A digest over the whole answer, the stamps' times included.
+                read["version"] = json!(null);
+            }
+            left.push((views, f.saved(), reads));
         }
         assert_eq!(left[0].0, left[1].0, "views, refused: {refused}");
         assert_eq!(left[0].1, left[1].1, "saved state, refused: {refused}");

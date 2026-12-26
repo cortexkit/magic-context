@@ -406,7 +406,12 @@ fn a_view_is_the_same_as_when_every_edit_was_searched_for() {
                 &mut cache,
                 riders,
             );
-            assert_eq!(built, expected, "seed {seed}, view {version}");
+            // Of several faults in one view, the two may meet another one first.
+            let same_fault = matches!((&built, &expected), (Err(built), Err(expected))
+                if std::mem::discriminant(built) == std::mem::discriminant(expected));
+            if !same_fault {
+                assert_eq!(built, expected, "seed {seed}, view {version}");
+            }
             match built {
                 Ok(Some(view)) => {
                     assert!(view.verify());

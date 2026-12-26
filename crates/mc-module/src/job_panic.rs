@@ -5,7 +5,22 @@
 
 use std::future::Future;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::task::Poll;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+/// Work whose panic ends only itself; see [`catch`].
+pub(crate) struct Caught<'a, T>(Pin<Box<dyn Future<Output = T> + Send + 'a>>);
+
+impl<T> Future for Caught<'_, T> {
+    type Output = Option<T>;
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<T>> {
+        match catch_unwind(AssertUnwindSafe(|| self.0.as_mut().poll(context))) {
+            Ok(polled) => polled.map(Some),
+            Err(_) => Poll::Ready(None),
+        }
+    }
+}
 
 /// The result of `work`, or `None` when it panicked. What the work held is
 /// dropped by then; the caller goes on with state it can still trust.
@@ -14,22 +29,16 @@ use std::task::Poll;
 /// future keeps its argument beside every place it is moved to. Work that is
 /// caught at several levels would then take several times its size at each of
 /// them, which overflowed a thread's stack. Here it moves to the heap at once.
-pub(crate) fn catch<T, W: Future<Output = T>>(work: W) -> impl Future<Output = Option<T>> {
-    let mut work = Box::pin(work);
-    std::future::poll_fn(move |context| {
-        match catch_unwind(AssertUnwindSafe(|| work.as_mut().poll(context))) {
-            Ok(polled) => polled.map(Some),
-            Err(_) => Poll::Ready(None),
-        }
-    })
+pub(crate) fn catch<'a, T>(work: impl Future<Output = T> + Send + 'a) -> Caught<'a, T> {
+    Caught(Box::pin(work))
 }
 
 /// [`catch`], with a panic logged as the `job` of `owner` it ended.
-pub(crate) fn caught<'a, T, W: Future<Output = T>>(
+pub(crate) fn caught<'a, T: 'a>(
     job: &'a str,
     owner: &'a str,
-    work: W,
-) -> impl Future<Output = Option<T>> + use<'a, T, W> {
+    work: impl Future<Output = T> + Send + 'a,
+) -> impl Future<Output = Option<T>> + Send + 'a {
     let work = catch(work);
     async move {
         let done = work.await;

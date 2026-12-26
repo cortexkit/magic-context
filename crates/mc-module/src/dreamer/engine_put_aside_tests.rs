@@ -301,12 +301,18 @@ async fn classify_asks_again_about_a_memory_whose_text_changed() {
         night(&engine, &db, &settings, &nothing()).await;
     }
     assert!(night(&engine, &db, &settings, &[]).await.is_empty());
+    let edited = "Fact 1, corrected.";
     db.with_connection(|conn| {
+        let at = now_ms() + 1;
+        conn.execute(
+            "UPDATE memories SET content = ?1, normalized_hash = ?2, updated_at = ?3 WHERE id = 1",
+            params![edited, crate::memory_writes::normalized_hash(edited), at],
+        )?;
         conn.execute(
             "INSERT INTO memory_history(memory_id, revision, previous_text, after_text, applied_at,
                                         reason, evidence_json, source_ids_json, decision_key)
-             VALUES (1, 1, 'Fact 0.', 'Fact 1.', ?1, 'edited', '[]', '[]', 'edit-1')",
-            [now_ms() + 1],
+             VALUES (1, 1, 'Fact 1.', ?1, ?2, 'edited', '[]', '[]', 'edit-1')",
+            params![edited, at],
         )
     })
     .unwrap();

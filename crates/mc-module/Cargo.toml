@@ -179,6 +179,11 @@ cortexkit-windows-program-info = "=0.1.0"
 # The thread protection test checks kernel access with SeDebugPrivilege disabled.
 windows-sys = { version = "=0.61.2", default-features = false, features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading"] }
 
+# Cargo builds an example but skips its tests unless they are asked for.
+[[example]]
+name = "renumber_rehearsal"
+test = true
+
 [[bin]]
 name = "ck-mc"
 path = "src/main.rs"

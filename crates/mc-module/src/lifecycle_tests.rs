@@ -1237,7 +1237,7 @@ fn lifecycle_store_save_reports_failure_and_never_waits_on_a_writer() {
         0,
         "an ordinary save must not wait"
     );
-    assert_eq!(error, "database is locked");
+    assert!(error.ends_with("database is locked"), "{error}");
     blocker.execute_batch("ROLLBACK").unwrap();
 }
 

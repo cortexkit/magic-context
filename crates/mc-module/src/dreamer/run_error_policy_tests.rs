@@ -66,6 +66,29 @@ async fn transient_send_with_plain_text_retries() {
     assert_eq!(children, ["mc-dream:17:0.0", "mc-dream:17:0.1"]);
 }
 
+/// Refused as passing each time, the send says nothing about the model: the
+/// run waits and goes on later, instead of ending with its batches unsent.
+#[tokio::test(start_paused = true)]
+async fn a_send_that_stays_transient_waits_instead_of_failing_the_model() {
+    let client = Client::new(&["p/a"], &[Ends::Reply("ok")]);
+    for _ in 0..3 {
+        client.send_errors.lock().unwrap().push_back(refusal(
+            "routing_unavailable",
+            "No account decision in time.",
+            json!({"class": "transient", "retry_after_secs": 30}),
+        ));
+    }
+    let result = run(&client, &job(), &Task { fits: true }).await;
+    assert_eq!(client.children().len(), 3);
+    match result.unwrap_err() {
+        TaskError::AccountWait { wait, .. } => {
+            assert_eq!(wait.code, "routing_unavailable");
+            assert!(wait.until_ms - wait.at_ms >= 30_000);
+        }
+        other => panic!("expected a wait: {other}"),
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn permanent_saved_head_authentication_is_not_retried() {
     for message in [

@@ -1256,16 +1256,15 @@ fn a_prohibition_cannot_lose_its_polarity_when_the_cue_is_refused() {
 
 #[test]
 fn a_memory_no_cue_can_be_written_for_is_not_paid_for_again_until_its_text_changes() {
-    // No fallback can hold this prohibition's marker and its reason. The
+    // No fallback can hold such a prohibition's marker and its reason. The
     // second memory still has a cue of an older text.
-    let text = "Never publish unfinished reviews.";
     let store = store(&[
         Row {
-            content: text.into(),
+            content: "Never publish unfinished reviews.".into(),
             ..row(1)
         },
         Row {
-            content: text.into(),
+            content: "Never publish unfinished reports.".into(),
             cue: Some("old cue".into()),
             cue_hash: Some(content_hash("Older text.")),
             ..row(2)

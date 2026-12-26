@@ -1242,6 +1242,16 @@ async fn run_inner<C: RunnerClient + Router>(
                 ) => {
                     break Err(AttemptError::Wait(wait));
                 }
+                // The retries above are used up.
+                Err(SummaryError::RetryableSend {
+                    floor,
+                    unsent: Some(code),
+                    ..
+                }) => {
+                    break Err(AttemptError::Wait(crate::summary::run::unsent_wait(
+                        &code, floor,
+                    )));
+                }
                 Err(SummaryError::PackChanged) => {
                     report(Outcome::Cancelled, &reports).await;
                     return Err(TaskError::PackChanged(batch_usage(usage)));

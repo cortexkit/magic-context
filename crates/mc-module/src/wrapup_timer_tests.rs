@@ -810,7 +810,7 @@ async fn quiet_wrapup_cold_stop_checks_only_the_saved_target() {
         [],
     )
     .unwrap();
-    assert!(cold.store.load(cold.key()).is_none());
+    assert!(cold.store.read_state(cold.key()).is_err());
     let module = cold.new_module();
     assert!(!module.active(cold.key()));
     cold.stop(&module).await;
@@ -818,10 +818,18 @@ async fn quiet_wrapup_cold_stop_checks_only_the_saved_target() {
         module.active(cold.key()),
         "the dispatcher sees the saved target without decoding the rest"
     );
-    assert!(
-        cold.store.load(cold.key()).is_none(),
-        "the worker does not overwrite undecodable state"
-    );
+    // The worker goes on with what can be read, the stop included, and keeps
+    // the text of the row that it replaces.
+    cold.idle(&module).await;
+    assert!(cold.saved().wrapup_retry.unwrap().stopped());
+    let kept: String = conn
+        .query_row(
+            "SELECT CAST(content AS TEXT) FROM unreadable_states WHERE item = 'state'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(kept.contains("\"version\":[]"), "{kept}");
 }
 
 #[tokio::test(start_paused = true)]

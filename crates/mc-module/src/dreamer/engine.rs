@@ -3428,10 +3428,10 @@ async fn close(leases: Vec<Lease>) {
 
 /// How `work`, a run of `due`, ended. A run that panicked failed: its schedule
 /// moves on, instead of starting the same run again at every round.
-fn ended<'a, W: std::future::Future<Output = RunEnd>>(
+fn ended<'a>(
     due: &'a store::Due,
-    work: W,
-) -> impl std::future::Future<Output = RunEnd> + use<'a, W> {
+    work: impl std::future::Future<Output = RunEnd> + Send + 'a,
+) -> impl std::future::Future<Output = RunEnd> + Send + 'a {
     let work = crate::job_panic::caught(RUN_JOB, &due.owner.owner_id, work);
     async move {
         work.await.unwrap_or_else(|| RunEnd {

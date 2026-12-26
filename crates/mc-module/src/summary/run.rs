@@ -739,7 +739,12 @@ pub enum SummaryError {
     /// The transcript read failed with a retry time. The wait is already logged.
     TranscriptReadWait(String),
     /// The runner refused the send but said a short retry could succeed.
-    RetryableSend { error: String, floor: Duration },
+    /// `unsent` is the refusal's code when it proves that nothing was sent.
+    RetryableSend {
+        error: String,
+        floor: Duration,
+        unsent: Option<String>,
+    },
     /// An ended run with the runner's structured failure and reason.
     RunFailed(RunFailure),
 }
@@ -3246,6 +3251,14 @@ fn never_ran(code: &str, send: SendKind) -> SummaryError {
     SummaryError::NeverRan(runner_wait(code, send, backoff(MAX_RETRIES - 1)))
 }
 
+/// The wait of a dreamer run whose send the runner kept refusing with `code`
+/// although it calls that passing. It says nothing about the model, and as a
+/// failure of the model it would end the run and drop its remaining batches.
+pub(crate) fn unsent_wait(code: &str, floor: Duration) -> AccountWait {
+    let delay = backoff(MAX_RETRIES - 1).max(floor);
+    runner_wait(code, SendKind::Dream, delay)
+}
+
 fn runner_wait(code: &str, send: SendKind, delay: Duration) -> AccountWait {
     let at_ms = now_ms();
     AccountWait {
@@ -3524,15 +3537,13 @@ fn send_refused(error: &crate::client::ClientError, send: SendKind) -> SummaryEr
     let text = send_error(error);
     if transient {
         if let Some(floor) = retry_floor(refusal_retry_after_secs(detail)) {
-            // A dreamer run has no retry of its own for such a send. It would
-            // take the model as failed, and with no other model it would end
-            // and drop its remaining batches.
-            if send == SendKind::Dream && !error.outcome_unknown {
-                let code = error.code.as_deref().unwrap_or("transient");
-                let delay = backoff(MAX_RETRIES - 1).max(floor);
-                return SummaryError::NeverRan(runner_wait(code, send, delay));
-            }
-            return SummaryError::RetryableSend { error: text, floor };
+            let unsent = (!error.outcome_unknown)
+                .then(|| error.code.clone().unwrap_or_else(|| "transient".into()));
+            return SummaryError::RetryableSend {
+                error: text,
+                floor,
+                unsent,
+            };
         }
     }
     SummaryError::Failed(text)
@@ -3973,21 +3984,14 @@ mod tests {
         let mut busy = crate::client::ClientError::new("no account decision in time");
         busy.code = Some("routing_unavailable".into());
         busy.detail = Some(serde_json::json!({"class": "transient", "retry_after_secs": 30}));
-        match send_refused(&busy, SendKind::Dream) {
-            SummaryError::NeverRan(wait) => {
-                assert_eq!(wait.code, "routing_unavailable");
-                assert!(wait.until_ms - wait.at_ms >= 30_000);
-            }
-            other => panic!("{other:?}"),
-        }
         assert!(matches!(
-            send_refused(&busy, SendKind::TurnOne),
-            SummaryError::RetryableSend { .. }
+            send_refused(&busy, SendKind::Dream),
+            SummaryError::RetryableSend { unsent: Some(code), .. } if code == "routing_unavailable"
         ));
         busy.outcome_unknown = true;
         assert!(matches!(
             send_refused(&busy, SendKind::Dream),
-            SummaryError::RetryableSend { .. }
+            SummaryError::RetryableSend { unsent: None, .. }
         ));
         let mut other = crate::client::ClientError::new("route.open failed");
         other.code = Some("target_not_found".into());

@@ -172,6 +172,11 @@ async fn review_probe_older_no_cut_reindexes_visible_tail() {
     let dir = scratch("older-no-cut");
     let entries: Vec<_> = (1..=8).map(|n| text(n, &format!("m{n}"))).collect();
     let (mut session, client, settings) = head(&dir, entries.clone(), &[]).await;
+    // Without a removal such a view would show nothing, and none is built.
+    session
+        .ctx_reduce(&client, &serde_json::json!({"drop":"7"}))
+        .await
+        .unwrap();
     let old = session.build(&settings, None, false, None).0.unwrap();
     assert_eq!(cut_through(&old), None);
     session.accept(old.clone());

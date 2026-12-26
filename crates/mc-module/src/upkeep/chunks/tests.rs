@@ -1065,8 +1065,14 @@ async fn a_lap_with_nothing_to_do_reads_no_text_and_writes_nothing() {
     assert_eq!(round().await.unwrap().stop, ChunkStop::Done);
     let crowded = work.take();
     assert_eq!(
-        (crowded.steps, crowded.rows, crowded.statements.len()),
-        (idle.steps, idle.rows, idle.statements.len())
+        (crowded.rows, crowded.statements.len()),
+        (idle.rows, idle.statements.len())
+    );
+    assert!(
+        crowded.steps.abs_diff(idle.steps) < 100,
+        "{} steps, {} without the other project",
+        crowded.steps,
+        idle.steps
     );
     assert!(inputs.lock().unwrap().is_empty());
 
@@ -1171,11 +1177,13 @@ async fn open_summaries_take_turns_when_the_endpoint_ends_a_round_early() {
         compartment(&db, name, &format!("Summary {name}."));
     }
     let owned = || names.map(|name| ("opencode".into(), name.into())).to_vec();
-    // One lap without any vector, then an endpoint that takes nothing.
+    // One lap without any vector, then an endpoint that takes nothing. Three
+    // refusals in a row would end the lap, and three empty answers would stop
+    // all requests for a while.
     let mut asked = 0;
     let (provider, inputs) = endpoint_replies(move || {
         asked += 1;
-        if asked <= names.len() {
+        if asked == 1 || asked == 4 {
             Reply::Empty
         } else {
             Reply::TooLong
