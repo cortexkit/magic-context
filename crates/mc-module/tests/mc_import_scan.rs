@@ -944,28 +944,26 @@ async fn recorded_pages_merge_history_at_both_schemas_without_writes() {
 }
 
 #[tokio::test]
-async fn listing_skips_unrelated_pages_but_import_still_checks_the_whole_store() {
+async fn listing_passes_over_damage_that_an_import_refuses() {
     use mc_module::import::{
         check,
         copies::Copies,
         snapshot,
-        wire::{CheckParams, Refusal as ImportRefusal, Source},
+        wire::{Cause, CheckParams, Refusal as ImportRefusal, Source, StoreUnavailableCause},
     };
     use std::io::{Seek, SeekFrom, Write};
 
     let stores = Stores::new();
     let conn = stores.legacy(95);
     populate_legacy(&conn);
-    conn.execute_batch("CREATE TABLE unrelated(n); INSERT INTO unrelated VALUES(1);")
-        .unwrap();
     let offset: i64 = conn.query_row(
-        "SELECT (rootpage - 1) * page_size FROM sqlite_schema, pragma_page_size WHERE name='unrelated'",
+        "SELECT (rootpage - 1) * page_size FROM sqlite_schema, pragma_page_size WHERE name='pending_ops'",
         [], |row| row.get(0),
     ).unwrap();
     drop(conn);
     assert!(offset > 0);
-    // Break only the unrelated table. A whole-store check will notice this
-    // page, but the queries for listing chats have no reason to visit it.
+    // Break only a table that an import reads and the queries for listing
+    // chats have no reason to visit.
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .open(&stores.old)
@@ -1001,19 +999,27 @@ async fn listing_skips_unrelated_pages_but_import_still_checks_the_whole_store()
         agent_id: None,
     };
     // The numbers for one chat only prepare its import, so they are read like
-    // the listing. The copy the import reads from is checked whole.
+    // the listing. The copy the import reads from is checked.
     let checked = check::check(params, &stores.old, stores.module.clone())
         .await
         .unwrap();
     assert_eq!((checked.floor, checked.summaries), (50, 2));
-    assert!(matches!(
-        Copies::default().take("test-import", &stores.old, &stores.module),
-        Err(ImportRefusal::Busy { .. })
-    ));
-    assert!(matches!(
-        snapshot::take(&stores.old, &stores.module),
-        Err(ImportRefusal::Busy { .. })
-    ));
+    for refusal in [
+        Copies::default()
+            .take("test-import", &stores.old, &stores.module)
+            .map(drop),
+        snapshot::take(&stores.old, &stores.module).map(drop),
+    ] {
+        assert!(matches!(
+            refusal,
+            Err(ImportRefusal::StoreUnavailable {
+                detail: Cause {
+                    cause: StoreUnavailableCause::Unreadable
+                },
+                ..
+            })
+        ));
+    }
     assert_eq!(std::fs::read(&stores.old).unwrap(), before);
     no_sidecars();
 }

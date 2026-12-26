@@ -5,7 +5,7 @@ use std::fs::{File, Metadata};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::SystemTime;
 
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 
@@ -48,14 +48,18 @@ impl<T> OldStoreRead<T> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Busy;
 
-enum ReadPurpose {
-    Listing,
-    Import,
+/// Whether a read of a store without a `-wal` ends with a check of all its
+/// pages.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pages {
+    Checked,
+    Unchecked,
 }
 
 /// A page of chat names and counts is a preview, not permission to import.
 /// Keep the schema and concurrent-writer checks, but don't walk every page of
-/// the old database for each page of the listing.
+/// the old database for each page of the listing. The import checks its own
+/// copy ([`super::snapshot::take`]), so a listed chat may still be refused.
 pub(super) fn read_listing<T>(
     old_store_path: &Path,
     module_store: &ContextDb,
@@ -65,7 +69,7 @@ pub(super) fn read_listing<T>(
         old_store_path,
         module_store,
         2,
-        ReadPurpose::Listing,
+        Pages::Unchecked,
         |conn, _| read(conn),
     )
 }
@@ -92,35 +96,28 @@ pub fn read<T>(
         old_store_path,
         module_store,
         2,
-        ReadPurpose::Import,
+        Pages::Checked,
         |conn, _| read(conn),
     )
 }
 
-/// How an import's read of the old store went, for its log line.
-#[derive(Clone, Copy, Debug, Default)]
-pub(super) struct ReadCost {
-    /// The store had a `-wal`, so SQLite's locks kept the read stable and no
-    /// whole-store check was made.
-    pub had_wal: bool,
-    pub check: Duration,
-}
-
-/// A snapshot must not be copied twice just because a writer raced the
-/// immutable open. Discard its result and return `Busy` in that case.
+/// Read for a copy. A snapshot must not be copied twice just because a writer
+/// raced the immutable open: discard its result and return `Busy` in that
+/// case. The caller checks the copy for damage, whatever state the store was
+/// in. `had_wal` is set when it had a `-wal`.
 pub(super) fn read_once<T>(
     old_store_path: &Path,
     module_store: &ContextDb,
-    cost: &mut ReadCost,
+    had_wal: &mut bool,
     read: impl FnOnce(&Connection, &Path) -> T,
 ) -> Result<OldStoreRead<T>, Busy> {
     let mut read = Some(read);
-    read_with_cost(
+    read_with_wal(
         old_store_path,
         module_store,
         1,
-        ReadPurpose::Import,
-        cost,
+        Pages::Unchecked,
+        had_wal,
         |conn, path| read.take().expect("only one read attempt")(conn, path),
     )
 }
@@ -129,25 +126,25 @@ fn read_with<T>(
     old_store_path: &Path,
     module_store: &ContextDb,
     attempts: usize,
-    purpose: ReadPurpose,
+    pages: Pages,
     read: impl FnMut(&Connection, &Path) -> T,
 ) -> Result<OldStoreRead<T>, Busy> {
-    read_with_cost(
+    read_with_wal(
         old_store_path,
         module_store,
         attempts,
-        purpose,
-        &mut ReadCost::default(),
+        pages,
+        &mut false,
         read,
     )
 }
 
-fn read_with_cost<T>(
+fn read_with_wal<T>(
     old_store_path: &Path,
     module_store: &ContextDb,
     attempts: usize,
-    purpose: ReadPurpose,
-    cost: &mut ReadCost,
+    pages: Pages,
+    had_wal: &mut bool,
     mut read: impl FnMut(&Connection, &Path) -> T,
 ) -> Result<OldStoreRead<T>, Busy> {
     let module_path = match module_store.with_connection(|conn| module_path(conn)) {
@@ -161,14 +158,12 @@ fn read_with_cost<T>(
         Err(_) => return Ok(unreadable(None)),
     }
 
-    match read_database_with_cost(
+    match read_database_with_wal(
         old_store_path,
         attempts,
-        cost,
+        had_wal,
         |conn| read_plugin(conn, &mut |conn| read(conn, &module_path)),
-        |result| {
-            matches!(purpose, ReadPurpose::Import) && matches!(result, OldStoreRead::Plugin { .. })
-        },
+        |result| pages == Pages::Checked && matches!(result, OldStoreRead::Plugin { .. }),
     ) {
         Ok(result) => Ok(result),
         Err(ReadError::Missing) => Ok(OldStoreRead::None),
@@ -207,19 +202,13 @@ pub(super) fn read_database<T>(
     read: impl FnMut(&Connection) -> rusqlite::Result<T>,
     check_integrity: impl Fn(&T) -> bool,
 ) -> Result<T, ReadError> {
-    read_database_with_cost(
-        database,
-        attempts,
-        &mut ReadCost::default(),
-        read,
-        check_integrity,
-    )
+    read_database_with_wal(database, attempts, &mut false, read, check_integrity)
 }
 
-fn read_database_with_cost<T>(
+fn read_database_with_wal<T>(
     database: &Path,
     attempts: usize,
-    cost: &mut ReadCost,
+    had_wal: &mut bool,
     mut read: impl FnMut(&Connection) -> rusqlite::Result<T>,
     check_integrity: impl Fn(&T) -> bool,
 ) -> Result<T, ReadError> {
@@ -236,7 +225,7 @@ fn read_database_with_cost<T>(
     let wal = wal_path(&path);
     for _ in 0..attempts {
         if wal_exists(&wal).map_err(ReadError::File)? {
-            cost.had_wal = true;
+            *had_wal = true;
             return read_locked(&path, read).map_err(ReadError::Sqlite);
         }
         let guard = NO_WAL_READ
@@ -244,14 +233,14 @@ fn read_database_with_cost<T>(
             .unwrap_or_else(|error| error.into_inner());
         if wal_exists(&wal).map_err(ReadError::File)? {
             drop(guard);
-            cost.had_wal = true;
+            *had_wal = true;
             return read_locked(&path, read).map_err(ReadError::Sqlite);
         }
         let Some(before) = wal_main_fingerprint(&path).map_err(ReadError::File)? else {
             return read_locked(&path, read).map_err(ReadError::Sqlite);
         };
 
-        let result = read_immutable(&path, cost, &mut read, &check_integrity);
+        let result = read_immutable(&path, &mut read, &check_integrity);
         match &result {
             Err(ReadError::Unstable) => continue,
             Err(ReadError::Sqlite(error))
@@ -286,16 +275,13 @@ fn read_locked<T>(
 
 fn read_immutable<T>(
     path: &Path,
-    cost: &mut ReadCost,
     read: impl FnOnce(&Connection) -> rusqlite::Result<T>,
     check_integrity: impl FnOnce(&T) -> bool,
 ) -> Result<T, ReadError> {
     let conn = crate::sqlite_checkpoint::immutable(path).map_err(ReadError::Sqlite)?;
     let result = read(&conn).map_err(ReadError::Sqlite)?;
     if check_integrity(&result) {
-        let started = Instant::now();
         let integrity = conn.query_row("PRAGMA quick_check", [], |row| row.get::<_, String>(0));
-        cost.check = started.elapsed();
         if !integrity.is_ok_and(|integrity| integrity == "ok") {
             return Err(ReadError::Unstable);
         }

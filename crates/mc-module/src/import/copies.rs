@@ -1,12 +1,12 @@
 //! The one prepared copy of the old store, shared by the operations of an
 //! import.
 //!
-//! Preparing a copy ([`snapshot::take`]) reads, checks and upgrades the whole
-//! old store, which takes minutes on a large one, and an import asks once per
-//! project and once per chat. So the module keeps the last copy for the next
-//! operation. Nobody writes to it once it is prepared: every operation reads
-//! it through an immutable connection of its own, and they can run at the same
-//! time.
+//! Preparing a copy ([`snapshot::take`]) copies the whole old store, checks it
+//! for damage and upgrades it, which takes minutes on a large one, and an
+//! import asks once per project and once per chat. So the module keeps the
+//! last copy for the next operation. Nobody writes to it once it is prepared:
+//! every operation reads it through an immutable connection of its own, and
+//! they can run at the same time.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};

@@ -342,6 +342,73 @@ async fn one_import_prepares_one_copy_with_the_results_of_a_copy_each() {
     }
 }
 
+/// The check for damage looks only at the tables that an import reads. An
+/// import that finds nothing else in its copy proves that the list is whole.
+#[tokio::test]
+async fn an_import_reads_no_table_that_the_copy_was_not_checked_for() {
+    let old = Old::new();
+    let db = old.writer();
+    let project = key::directory_key(&old.folders[0]);
+    db.execute(
+        "INSERT INTO memory_verifications(memory_id, file_path, verified_at)
+         SELECT id, 'src/lib.rs', 1 FROM memories WHERE project_path=?1",
+        [project.as_str()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO notes(content, project_path, type, created_at, updated_at)
+         VALUES ('a note', ?1, 'smart', 1, 1)",
+        [project.as_str()],
+    )
+    .unwrap();
+    drop(db);
+    let machine = old.module("module");
+    let mut copy = snapshot::take(&machine.old, &machine.module)
+        .unwrap()
+        .unwrap();
+    let conn = copy.connection();
+    conn.pragma_update(None, "foreign_keys", false).unwrap();
+    let others: Vec<(String, String)> = conn
+        .prepare(
+            "SELECT type, name FROM pragma_table_list
+              WHERE schema='main' AND name NOT LIKE 'sqlite_%' AND type IN ('table','virtual','view')",
+        )
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    for (kind, name) in others {
+        // The search index reads its text from its checked content table.
+        if name == "message_history_fts" || snapshot::READ_TABLES.contains(&name.as_str()) {
+            continue;
+        }
+        let kind = if kind == "view" { "VIEW" } else { "TABLE" };
+        conn.execute_batch(&format!("DROP {kind} \"{name}\""))
+            .unwrap();
+    }
+
+    let copies = Copies::default();
+    copies.0.lock().kept = Some(Kept {
+        file: Arc::new(copy.into_file().unwrap()),
+        stores: Stores {
+            old: machine.old.clone(),
+            module: machine.module.path.clone(),
+        },
+        import_id: "import".into(),
+        prepared: Instant::now(),
+        source: None,
+        users: 0,
+        idle: None,
+        runtime: None,
+    });
+    let done = machine.project(&copies, "import", 0).await.unwrap();
+    assert_eq!((done.memories, done.notes), (1, 1));
+    let chat = machine.chat(&copies, "import", 0, 2, first_view).await;
+    assert_eq!(chat.unwrap()["result"]["done"]["summaries"], 2);
+    assert_eq!(copies.preparations(), 0, "both read the reduced copy");
+}
+
 #[tokio::test]
 async fn two_operations_at_once_wait_for_one_preparation() {
     let old = Old::new();
