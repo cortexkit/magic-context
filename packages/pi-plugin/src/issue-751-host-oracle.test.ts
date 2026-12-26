@@ -28,9 +28,9 @@ import {
  * the dispatch fence admits it. Pi has no dispatch fence, so its cases compare
  * rows only.
  *
- * Histories come from one model (the target), so the host normalizes no tool
- * ids and the encoders below can emit the host's ids directly. Cross-model id
- * normalization is provider-specific and outside this oracle.
+ * Most histories come from the target model, so the encoders can emit the
+ * host's IDs directly. The mixed-origin lane also supplies the Chat converter's
+ * normalization callback, which runs before the tool-result window is built.
  */
 
 const require = createRequire(import.meta.url);
@@ -38,7 +38,12 @@ const require = createRequire(import.meta.url);
 interface HostTransform {
 	version: string;
 	host: PiDispatchHost;
-	transform: (messages: unknown[], model: unknown) => unknown[];
+	transform: (
+		messages: unknown[],
+		model: unknown,
+		normalize?: (id: string) => string,
+	) => unknown[];
+	chatId?: (id: string) => string;
 }
 
 // Loaded by computed path so this package's typecheck does not pull in the
@@ -59,7 +64,23 @@ async function load(
 	const module = (await import(`${root}${file}`)) as {
 		transformMessages: HostTransform["transform"];
 	};
-	return { version, host, transform: module.transformMessages };
+	return {
+		version,
+		host,
+		transform: module.transformMessages,
+		// The Chat converter passes this callback for foreign history. The
+		// published transform itself decides which turns are foreign.
+		chatId:
+			host === "omp"
+				? (id) =>
+						id.includes("|")
+							? id
+									.split("|", 1)[0]
+									.replace(/[^a-zA-Z0-9_-]/g, "_")
+									.slice(0, 40)
+							: id
+				: undefined,
+	};
 }
 
 const parent = join(tmpdir(), "magic-context", "issue-766");
@@ -293,7 +314,10 @@ const isNote = (message: Message) =>
 	message.content.startsWith("<stale-tool-result");
 
 /** The host's emitted rows: role, ordered call and result ids, and note text. */
-function hostRows(messages: unknown[]): string[] {
+function hostRows(
+	messages: unknown[],
+	id = (value: string) => value,
+): string[] {
 	return (messages as Message[]).map((message) => {
 		const role =
 			message.role === "assistant" ||
@@ -304,16 +328,17 @@ function hostRows(messages: unknown[]): string[] {
 		const calls = role === "assistant" ? callsOf(message) : [];
 		const results = role === "toolResult" ? [message.toolCallId as string] : [];
 		const note = isNote(message) ? ` ${textOf(message)}` : "";
-		return `${role} [${calls}] [${results}]${note}`;
+		return `${role} [${calls.map(id)}] [${results.map(id)}]${note}`;
 	});
 }
 
 function preparedRows(
 	structure: ReturnType<typeof piPreparedStructure>,
+	id = (value: string) => value,
 ): string[] | undefined {
 	return structure?.messages.map(
 		(row) =>
-			`${row.role} [${row.calls}] [${row.results}]${row.exactText === undefined ? "" : ` ${row.exactText}`}`,
+			`${row.role} [${row.calls.map(id)}] [${row.results.map(id)}]${row.exactText === undefined ? "" : ` ${row.exactText}`}`,
 	);
 }
 
@@ -420,7 +445,11 @@ function runLane(host: HostTransform, lane: Lane) {
 		const messages = history(seed * 7919 + lane.length, lane);
 		const hostInput = host.host === "pi" ? piLlmMessages(messages) : messages;
 		const input = structuredClone(hostInput);
-		const emitted = host.transform(input, model ?? chatModel);
+		const emitted = host.transform(
+			input,
+			model ?? chatModel,
+			lane === "mixed" ? host.chatId : undefined,
+		);
 		const expected = hostRows(emitted);
 		// Count cases where the host emitted some input message out of its input
 		// order, which on Oh My Pi is a moved result.
@@ -612,7 +641,11 @@ describe("truncated thinking-only host oracle", () => {
 							(emitted as Message[]).some((row) => row.role === "assistant"),
 						).toBe(true);
 						const prepared = piPreparedStructure(messages, model);
-						expect(preparedRows(prepared)).toEqual(hostRows(emitted));
+						// The bare host transform has no provider callback here. Compare
+						// Codex call IDs without the item half its converter supplies.
+						const id =
+							api === "openai-codex-responses" ? wireCallId : undefined;
+						expect(preparedRows(prepared, id)).toEqual(hostRows(emitted, id));
 						expect(prepared?.messages[1].role).toBe("assistant");
 					}
 				}

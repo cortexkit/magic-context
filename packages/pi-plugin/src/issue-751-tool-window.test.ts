@@ -342,7 +342,7 @@ describe("issue 751: a tool result moved forward across an interrupting message"
 		).toEqual([
 			["user", []],
 			["assistant", []],
-			["toolResult", ["call_X|fc_result"]],
+			["toolResult", ["call_X"]],
 			["user", []],
 		]);
 		expect(

@@ -21,6 +21,9 @@ const RESPONSES_APIS = new Set([
 	"azure-openai-responses",
 ]);
 
+export const piResponsesToolApi = (api: unknown): boolean =>
+	typeof api === "string" && RESPONSES_APIS.has(api);
+
 function object(value: unknown): Record<string, unknown> | undefined {
 	return value && typeof value === "object" && !Array.isArray(value)
 		? (value as Record<string, unknown>)
@@ -46,7 +49,7 @@ export function piToolCallPairing(
 		const message = object(value);
 		if (message?.role !== "assistant" || !Array.isArray(message.content))
 			continue;
-		const responses = RESPONSES_APIS.has(String(message.api));
+		const responses = piResponsesToolApi(message.api);
 		for (const part of message.content) {
 			const block = object(part);
 			if (block?.type !== "toolCall" || typeof block.id !== "string") continue;

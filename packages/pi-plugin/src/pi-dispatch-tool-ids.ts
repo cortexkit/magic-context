@@ -11,11 +11,40 @@ function record(value: unknown): Record<string, unknown> | undefined {
 
 const sanitize = (id: string) =>
 	id.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
+const valid = /^[a-zA-Z0-9_-]{1,64}$/;
+
+/** IDs already normalized by the history transform, before duplicate suffixes. */
+export const PI_TRANSFORMED_TOOL_IDS = Symbol("Pi transformed tool IDs");
+
+export function piTransformedToolIds(source: unknown): Set<string> | undefined {
+	return (
+		record(source) as { [PI_TRANSFORMED_TOOL_IDS]?: Set<string> } | undefined
+	)?.[PI_TRANSFORMED_TOOL_IDS];
+}
+
+function fromActiveModel(
+	origin: Record<string, unknown> | undefined,
+	model: PiChatHistoryModel,
+): boolean {
+	return (
+		origin !== undefined &&
+		origin.provider === model.provider &&
+		origin.api === model.api &&
+		origin.model === model.id
+	);
+}
 
 function hash(id: string): string | undefined {
 	// OMP hashes with Bun, but the Pi extension can also run under Node. Do not
 	// guess a correlation token when the host's hash implementation is absent.
 	return typeof Bun === "undefined" ? undefined : Bun.hash(id).toString(36);
+}
+
+function anthropicCallId(id: string): string | undefined {
+	const normalized = sanitize(id);
+	if (normalized) return normalized;
+	const suffix = hash(id);
+	return suffix === undefined ? undefined : `toolu_${suffix}`;
 }
 
 function responsesComponent(id: string): string {
@@ -45,6 +74,86 @@ function codexCallId(id: string): string | undefined {
 	);
 }
 
+/** The provider callback used during Oh My Pi's first transformMessages pass. */
+export function piTransformToolCallId(
+	id: string,
+	model: PiChatHistoryModel,
+	source: Record<string, unknown>,
+	legacy: boolean,
+): string | undefined {
+	const same = fromActiveModel(source, model);
+	if (
+		same &&
+		!(
+			model.api === "anthropic-messages" &&
+			(legacy || record(model.compat)?.officialEndpoint === true)
+		)
+	)
+		return undefined;
+	switch (model.api) {
+		case "openai-completions":
+		case "google-generative-ai":
+		case "google-gemini-cli":
+		case "google-vertex":
+		case "kiro-api":
+		case "bedrock-converse-stream":
+			return piToolCallWireId(id, model, source);
+		case "anthropic-messages":
+			// 17.1.7 also calls the helper for custom same-model endpoints.
+			return anthropicCallId(id);
+		case "openai-responses":
+		case "azure-openai-responses":
+		case "openai-codex-responses":
+			return responsesTransformId(id, model, source, legacy);
+		default:
+			return undefined;
+	}
+}
+
+function responsesTransformId(
+	id: string,
+	model: PiChatHistoryModel,
+	source: Record<string, unknown>,
+	legacy: boolean,
+): string | undefined {
+	const codex = model.api === "openai-codex-responses";
+	if (legacy && !id.includes("|")) return id;
+	if (!codex && !legacy && valid.test(id)) return id;
+	const separator = id.search(/[\n|]/);
+	const [call, item] = legacy
+		? id.split("|", 2)
+		: separator > 0
+			? [id.slice(0, separator), id.slice(separator + 1)]
+			: [id, undefined];
+	if (codex) {
+		const callId = legacy
+			? sanitize(call).replace(/_+$/, "")
+			: codexCallId(call);
+		const itemId = item ?? hash(id);
+		if (callId === undefined || itemId === undefined) return undefined;
+		return `${callId}|${sanitize(itemId.startsWith("fc") ? itemId : `fc_${itemId}`).replace(/_+$/, "")}`;
+	}
+	const foreign =
+		source.provider !== model.provider || source.api !== model.api;
+	if (foreign || (!legacy && (separator >= 0 || id.length > 64))) {
+		const callId = legacy
+			? sanitize(call).replace(/_+$/, "")
+			: codexCallId(call);
+		const itemId = hash(item || id);
+		return callId === undefined || itemId === undefined
+			? undefined
+			: `${callId}|fc_${itemId}`;
+	}
+	// This branch preserves a same-provider opaque call token. The item half
+	// does not go in call_id, but it does participate in transform pairing.
+	const existing = item?.match(/^(fc|fcr)_/);
+	if (item && existing && item.length <= 64) return `${call}|${item}`;
+	const itemId = hash(item ?? id);
+	return itemId === undefined
+		? undefined
+		: `${call}|${existing?.[1] ?? "fc"}_${itemId}`;
+}
+
 /** Expected correlation ID after OMP's transform and provider serialization. */
 export function piToolCallWireId(
 	id: string,
@@ -52,11 +161,9 @@ export function piToolCallWireId(
 	source: unknown,
 ): string | undefined {
 	const origin = record(source);
-	const same =
-		origin !== undefined &&
-		origin.provider === model.provider &&
-		origin.api === model.api &&
-		origin.model === model.id;
+	const same = fromActiveModel(origin, model);
+	if (piTransformedToolIds(source)?.has(id))
+		return model.api?.endsWith("responses") ? responsesComponent(id) : id;
 	const compat = record(model.compat);
 	switch (model.api) {
 		case "openai-completions": {
@@ -80,10 +187,7 @@ export function piToolCallWireId(
 			// transform-messages.ts:527-547,1161-1174; anthropic.ts:5558,5876.
 			// A custom endpoint owns same-source opaque IDs, including composites.
 			if (same && compat?.officialEndpoint !== true) return id;
-			const normalized = sanitize(id);
-			if (normalized) return normalized;
-			const suffix = hash(id);
-			return suffix === undefined ? undefined : `toolu_${suffix}`;
+			return anthropicCallId(id);
 		}
 		case "bedrock-converse-stream":
 			// amazon-bedrock.ts:1077,1090,1139: serialization sanitizes even

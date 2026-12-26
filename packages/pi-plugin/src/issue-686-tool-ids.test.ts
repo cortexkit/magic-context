@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import type { PiChatHistoryModel } from "./pi-dispatch-chat-history";
 import {
+	piDeduplicatedToolCallIds,
 	piMatchesPreparedStructure,
 	piPreparedStructure,
 } from "./pi-dispatch-structure";
@@ -26,6 +27,127 @@ const foreign = {
 	provider: "history",
 	model: "previous",
 };
+
+test("tool result pairing uses the normalized IDs in call order before applying duplicate suffixes", () => {
+	const kiro = {
+		api: "kiro-api",
+		provider: "kiro",
+		model: "claude-sonnet-4-6",
+	};
+	const prefix = "x".repeat(64);
+	for (const [model, source, first, second, call, duplicate] of [
+		[
+			target("openai-completions", { requiresMistralToolIds: true }),
+			kiro,
+			"toolu_bdrk_first",
+			"toolu_bdrk_second",
+			"toolubdrk",
+			"tooludup1",
+		],
+		[
+			target("anthropic-messages"),
+			kiro,
+			"call:a",
+			"call/a",
+			"call_a",
+			"call_a_dup1",
+		],
+		[
+			target("google-generative-ai"),
+			kiro,
+			`${prefix}a`,
+			`${prefix}b`,
+			prefix,
+			`${prefix.slice(0, -5)}_dup1`,
+		],
+		[target("kiro-api"), foreign, "call:a", "call/a", "call_a", "call_a_dup1"],
+		[
+			target("openai-responses"),
+			foreign,
+			"call_a|fc_one",
+			"call_a\nfc_two",
+			"call_a",
+			"call_a_dup1",
+		],
+	] as const) {
+		const block = (id: string) => ({
+			type: "toolCall",
+			id,
+			name: "Read",
+			arguments: {},
+		});
+		const result = (toolCallId: string, text: string) => ({
+			role: "toolResult",
+			toolCallId,
+			content: [{ type: "text", text }],
+		});
+		const input = [
+			{ role: "assistant", ...source, content: [block(first), block(second)] },
+			result(second, "first result in the document"),
+			result(first, "second result in the document"),
+		];
+		const projected = piDeduplicatedToolCallIds(
+			input,
+			model,
+			"19.8.14",
+		) as typeof input;
+		const [assistant, firstResult, secondResult] = projected;
+		expect(
+			assistant.content.map((part) =>
+				"id" in part ? part.id.split("|")[0] : undefined,
+			),
+		).toEqual([call, duplicate]);
+		expect(firstResult).toMatchObject({
+			...input[1],
+			toolCallId: expect.stringMatching(new RegExp(`^${call}(?:\\||$)`)),
+		});
+		expect(secondResult).toMatchObject({
+			...input[2],
+			toolCallId: expect.stringMatching(new RegExp(`^${duplicate}(?:\\||$)`)),
+		});
+		expect(input[0].content).toEqual([block(first), block(second)]);
+	}
+});
+
+test("active-model IDs stay opaque except where the host normalizes them before pairing", () => {
+	const first = "call:a";
+	const second = "call/a";
+	const active = [
+		[
+			target("anthropic-messages", { officialEndpoint: false }),
+			"19.8.14",
+			[first, second],
+		],
+		[
+			target("anthropic-messages", { officialEndpoint: true }),
+			"19.8.14",
+			["call_a", "call_a_dup1"],
+		],
+		[
+			target("anthropic-messages", { officialEndpoint: false }),
+			"17.1.7",
+			["call_a", "call_a_dup1"],
+		],
+		[target("google-generative-ai"), "19.8.14", [first, second]],
+	] as const;
+	for (const [model, version, expected] of active) {
+		const calls = [first, second].map((id) => ({ type: "toolCall", id }));
+		const [assistant, firstResult, secondResult] = piDeduplicatedToolCallIds(
+			[
+				{ role: "assistant", ...sameSource(model), content: calls },
+				{ role: "toolResult", toolCallId: first },
+				{ role: "toolResult", toolCallId: second },
+			],
+			model,
+			version,
+		);
+		expect(assistant).toMatchObject({
+			content: expected.map((id) => ({ id })),
+		});
+		expect(firstResult).toMatchObject({ toolCallId: expected[0] });
+		expect(secondResult).toMatchObject({ toolCallId: expected[1] });
+	}
+});
 
 function history(id: string, source: object) {
 	return [

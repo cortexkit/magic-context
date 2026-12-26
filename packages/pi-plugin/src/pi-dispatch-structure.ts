@@ -99,9 +99,18 @@ import {
 	type PiDispatchRowDiagnostic,
 	piDispatchRowDiagnostic,
 } from "./pi-dispatch-row-diagnostic";
-import { piToolCallWireId } from "./pi-dispatch-tool-ids";
+import {
+	PI_TRANSFORMED_TOOL_IDS,
+	piToolCallWireId,
+	piTransformedToolIds,
+	piTransformToolCallId,
+} from "./pi-dispatch-tool-ids";
 import { piResponsesToolMedia } from "./pi-dispatch-tool-media";
-import { piToolCallPairing } from "./pi-dispatch-tool-pairing";
+import {
+	piResponsesCallComponent,
+	piResponsesToolApi,
+	piToolCallPairing,
+} from "./pi-dispatch-tool-pairing";
 import { piWithoutMarkupSpaces } from "./pi-dispatch-zero-width";
 import { ompVersionBefore } from "./pi-harness-kind";
 
@@ -499,20 +508,66 @@ function appendDuplicateSuffix(id: string, suffix: string, max: number) {
  * The input is not mutated; the projection may add, drop, move or replace rows
  * and rename duplicate tool ids.
  */
+/** Normalize calls in document order so each result inherits its call's ID. */
+function normalizedToolCallHistory(
+	input: readonly unknown[],
+	model: PiChatHistoryModel,
+	legacy: boolean,
+): unknown[] {
+	const ids = new Map<string, string>();
+	const components = new Map<string, string>();
+	return input.map((value) => {
+		const message = object(value);
+		if (
+			message?.role === "toolResult" &&
+			typeof message.toolCallId === "string"
+		) {
+			const raw = message.toolCallId;
+			const id =
+				ids.get(raw) ??
+				(!legacy && raw.includes("|")
+					? components.get(piResponsesCallComponent(raw))
+					: undefined);
+			return id && id !== raw ? { ...message, toolCallId: id } : value;
+		}
+		if (message?.role !== "assistant" || !Array.isArray(message.content))
+			return value;
+		let normalized: Set<string> | undefined;
+		const content = message.content.map((part) => {
+			const block = object(part);
+			if (block?.type !== "toolCall" || typeof block.id !== "string")
+				return part;
+			const id = piTransformToolCallId(block.id, model, message, legacy);
+			if (id === undefined) return part;
+			if (!legacy && piResponsesToolApi(message.api))
+				components.set(piResponsesCallComponent(block.id), id);
+			if (id === block.id) return part;
+			ids.set(block.id, id);
+			normalized ??= new Set();
+			normalized.add(id);
+			return { ...block, id };
+		});
+		return normalized
+			? { ...message, [PI_TRANSFORMED_TOOL_IDS]: normalized, content }
+			: value;
+	});
+}
+
 /**
- * The deduplication pass of the host's transformMessages: a call id seen
- * before is renamed with a duplicate suffix, and the next result for that id
- * follows it. The output is aligned with `input`, so position i holds message
- * i with its renamed ids. Also files every real result by its pairing key at
- * its position, and collects the pairing key of every call left standing.
- * @oh-my-pi/pi-ai src/providers/transform-messages.ts:227 deduplicateToolCallIds
- * (the same in every pinned release; see projectMissingToolResults).
+ * OMP normalizes first, then renames any repeated pairing key. The next
+ * result with that key takes the new ID. Keep the output aligned with the
+ * input and index results for the following tool-result window pass.
  */
 function deduplicateToolCallIds(
 	input: readonly unknown[],
-	pairingId: (id: string) => string,
-	model?: PiChatHistoryModel,
+	model: PiChatHistoryModel,
+	version?: string,
 ) {
+	const legacy = ompVersionBefore(version, [18, 0, 0]);
+	const normalized = normalizedToolCallHistory(input, model, legacy);
+	// 17.1.7 pairs by raw equality; the later pinned hosts scope composite
+	// pairing to the assistant IDs present after normalization.
+	const pairingId = legacy ? (id: string) => id : piToolCallPairing(normalized);
 	const { prefix, max } = duplicateSuffix(model);
 	const seen = new Map<string, number>();
 	const renames = new Map<string, (string | undefined)[]>();
@@ -521,7 +576,7 @@ function deduplicateToolCallIds(
 		{ index: number; message: unknown; consumed: boolean }[]
 	>();
 	const validToolUseIds = new Set<string>();
-	const deduplicated = input.map((value, index) => {
+	const deduplicated = normalized.map((value, index) => {
 		const message = object(value);
 		if (
 			message?.role === "toolResult" &&
@@ -547,6 +602,7 @@ function deduplicateToolCallIds(
 		if (message?.role !== "assistant" || !Array.isArray(message.content))
 			return value;
 		const touched = new Set<string>();
+		const normalizedIds = piTransformedToolIds(message);
 		let changed = false;
 		const content = message.content.map((part) => {
 			const block = object(part);
@@ -584,6 +640,7 @@ function deduplicateToolCallIds(
 			seen.set(key, suffix + 1);
 			seen.set(pairingId(replacement), 1);
 			queue.push(replacement);
+			if (normalizedIds?.has(block.id)) normalizedIds.add(replacement);
 			changed = true;
 			return { ...block, id: replacement };
 		});
@@ -591,7 +648,7 @@ function deduplicateToolCallIds(
 			validToolUseIds.add(pairingId(call.id));
 		return changed ? { ...message, content } : value;
 	});
-	return { deduplicated, realResults, validToolUseIds };
+	return { deduplicated, pairingId, realResults, validToolUseIds };
 }
 
 /**
@@ -602,16 +659,18 @@ function deduplicateToolCallIds(
 export function piDeduplicatedToolCallIds(
 	messages: readonly unknown[],
 	model: PiChatHistoryModel | undefined,
+	version?: string,
 ): unknown[] {
-	if (!TRANSFORM_MESSAGES_APIS.has(model?.api ?? "")) return [...messages];
-	return deduplicateToolCallIds(messages, piToolCallPairing(messages), model)
-		.deduplicated;
+	if (!model || !TRANSFORM_MESSAGES_APIS.has(model.api ?? ""))
+		return [...messages];
+	return deduplicateToolCallIds(messages, model, version).deduplicated;
 }
 
 function projectMissingToolResults(
 	messages: readonly unknown[],
 	model?: PiChatHistoryModel,
 	host: PiDispatchHost = "omp",
+	version?: string,
 ): unknown[] {
 	// Excluded executions never reach the host transform (convertToLlm drops
 	// them), so they neither close a window nor take a position.
@@ -624,15 +683,10 @@ function projectMissingToolResults(
 		);
 	});
 	if (host === "pi") return projectPiToolResults(input);
-	const api = model?.api;
-	if (!TRANSFORM_MESSAGES_APIS.has(api ?? ""))
+	if (!model || !TRANSFORM_MESSAGES_APIS.has(model.api ?? ""))
 		return projectUnmodeledToolResults(messages);
-	const pairingId = piToolCallPairing(input);
-	const { deduplicated, realResults, validToolUseIds } = deduplicateToolCallIds(
-		input,
-		pairingId,
-		model,
-	);
+	const { deduplicated, pairingId, realResults, validToolUseIds } =
+		deduplicateToolCallIds(input, model, version);
 	const takeRealResult = (id: string, afterIndex: number) => {
 		for (const entry of realResults.get(pairingId(id)) ?? []) {
 			if (entry.consumed || entry.index <= afterIndex) continue;
@@ -762,7 +816,7 @@ function projectMissingToolResults(
 		projected.push({
 			role: "user",
 			content:
-				api === "ollama-chat"
+				model.api === "ollama-chat"
 					? note
 					: new TextDecoder().decode(new TextEncoder().encode(note)),
 			timestamp: message.timestamp,
@@ -1134,6 +1188,7 @@ function buildEncodedStructure(
 		),
 		model,
 		host,
+		ompHostVersion,
 	);
 	if (projectedMessages.length > MAX_MESSAGES) return undefined;
 	const folds =

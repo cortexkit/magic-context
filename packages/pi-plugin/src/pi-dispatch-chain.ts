@@ -178,7 +178,7 @@ export function piPreparedHistory(
 	if (model && assistant && response) {
 		// The tail's result ids, and the continued turn's calls, as Oh My Pi's
 		// transformMessages renames a reused call id before it encodes them.
-		const renamed = piDeduplicatedToolCallIds(messages, model);
+		const renamed = piDeduplicatedToolCallIds(messages, model, ompHostVersion);
 		// Voice rows depend on the whole history before the tail; the pass
 		// keeps assistant messages as they are, so the continued one marks
 		// where the tail starts.

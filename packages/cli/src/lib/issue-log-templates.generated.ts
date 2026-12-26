@@ -3548,6 +3548,7 @@ const TEMPLATE_DATA = [
 "fit_retry",
 "undefined",
 "[config] \x01",
+"call_\x01|fc_\x01",
 "archived",
 "attached",
 "complete",
@@ -3578,6 +3579,7 @@ const TEMPLATE_DATA = [
 "LOCKED",
 "memory",
 "recomp",
+"call_\x01|\x01",
 "pct|\x01|\x01|\x01\x020s,1m",
 "toolu_\x01",
 "WARN \x01 \x01",
@@ -3596,6 +3598,7 @@ const TEMPLATE_DATA = [
 "tags",
 "type",
 "utf8",
+"\x01|fc_\x01",
 "dir:\x01",
 "gh"
 ];
