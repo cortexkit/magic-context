@@ -61,6 +61,8 @@ pub(crate) enum Ends {
     },
     Active,
     NoResult,
+    /// Reading the run's result panics.
+    Panics,
     #[cfg(unix)]
     HeldResult(std::sync::Arc<tokio::sync::Notify>),
     /// The runner could not hand the prompt to its host, so no model ran.
@@ -613,6 +615,7 @@ impl RunnerClient for Client {
             Ends::Restart { .. } => unreachable!("nested restart"),
             Ends::Active => RunResult::new("run", states::ACTIVE),
             Ends::NoResult => std::future::pending().await,
+            Ends::Panics => panic!("the words of a memory"),
             #[cfg(unix)]
             Ends::HeldResult(entered) => {
                 entered.notify_one();

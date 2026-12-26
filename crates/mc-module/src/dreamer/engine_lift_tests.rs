@@ -730,3 +730,198 @@ async fn a_lift_cut_short_by_a_restart_keeps_the_batches_it_placed() {
     assert_eq!(first_shown(&client), ["1", "41", "41", "81"]);
     assert_eq!(record(&db).done_for.as_deref(), Some(workspace));
 }
+
+/// A panic costs the batch it happened in: the batches behind it are sent, and
+/// what was placed is not paid for again.
+#[tokio::test]
+async fn a_lift_goes_on_after_a_batch_that_panics() {
+    let (_dir, db) = ninety();
+    let workspace = "ws-lift-panics";
+    let engine = engine(&db, profile(true), workspace);
+    let client = client(
+        Some(listing(workspace, &["subc", "magic-context"])),
+        &[
+            Ends::Spent(places(1..=40), 150),
+            Ends::Panics,
+            Ends::Reply(places(81..=90)),
+            Ends::Reply(places(41..=80)),
+        ],
+    );
+    let settings = Settings::default();
+    DispatchFence::tick(&engine, &db, &client, &settings, now_ms())
+        .settled(&engine)
+        .await;
+    assert_eq!(first_shown(&client), ["1", "41", "81"]);
+    assert_eq!(runs(&db)[0].2.as_deref(), Some("failed"));
+    assert_eq!(spent(&db), 150);
+    DispatchFence::tick(&engine, &db, &client, &settings, now_ms() + ONCE_RETRY_MAX)
+        .settled(&engine)
+        .await;
+    assert_eq!(first_shown(&client), ["1", "41", "81", "41"]);
+    assert_eq!(record(&db).done_for.as_deref(), Some(workspace));
+}
+
+/// The input tokens the lift's first run records.
+fn spent(db: &ContextDb) -> i64 {
+    db.with_connection(|conn| {
+        conn.query_row(
+            "SELECT input_tokens FROM dream_task_runs WHERE kind = 'lift-workspace' ORDER BY id",
+            [],
+            |row| row.get(0),
+        )
+    })
+    .unwrap()
+}
+
+/// A panic outside every batch ends the run. Its row keeps what the run
+/// recorded there while it went, so the next run sends only the rest.
+#[tokio::test]
+async fn a_lift_run_that_panics_keeps_what_it_recorded() {
+    let (_dir, db) = ninety();
+    let workspace = "ws-lift-run-panics";
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let panics_at_the_second = Arc::new(move || {
+        let earlier = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        assert!(earlier == 0, "the words of a memory");
+    });
+    let first = Arc::new(
+        Engine::new("this", vec![Box::new(LateLift(panics_at_the_second))])
+            .with_leases(crate::dreamer::lease_double::SampleLeases::granting()),
+    );
+    let settings = Settings::default();
+    first.see_project(&db, PROJECT, FOLDER, profile(true), &settings, now_ms());
+    first.see_workspace(PROJECT, Some(workspace));
+    let client = client(
+        Some(listing(workspace, &["subc", "magic-context"])),
+        &[
+            Ends::Reply(places(1..=40)),
+            Ends::Reply(places(41..=80)),
+            Ends::Reply(places(41..=80)),
+            Ends::Reply(places(81..=90)),
+        ],
+    );
+    DispatchFence::tick(&first, &db, &client, &settings, now_ms())
+        .settled(&first)
+        .await;
+    assert_eq!(first_shown(&client), ["1", "41"]);
+    assert_eq!(runs(&db)[0].2.as_deref(), Some("failed"));
+
+    let next = engine(&db, profile(true), workspace);
+    DispatchFence::tick(&next, &db, &client, &settings, now_ms() + ONCE_RETRY_MAX)
+        .settled(&next)
+        .await;
+    assert_eq!(first_shown(&client), ["1", "41", "41", "81"]);
+    assert_eq!(record(&db).done_for.as_deref(), Some(workspace));
+}
+
+/// The lift, whose write of the batch with memory 41 panics while the flag is
+/// set.
+struct StumblingLift(Arc<std::sync::atomic::AtomicBool>);
+
+struct StumblingBatch(
+    Box<dyn crate::dreamer::task::Batch>,
+    Arc<std::sync::atomic::AtomicBool>,
+);
+
+impl crate::dreamer::task::Task for StumblingLift {
+    fn kind(&self) -> &'static str {
+        LiftWorkspace.kind()
+    }
+    fn once(&self) -> bool {
+        LiftWorkspace.once()
+    }
+    fn after(&self) -> &'static [&'static str] {
+        LiftWorkspace.after()
+    }
+    fn batches(
+        &self,
+        context: &crate::dreamer::task::TaskContext<'_>,
+    ) -> Result<Vec<Box<dyn crate::dreamer::task::Batch>>, String> {
+        Ok(LiftWorkspace
+            .batches(context)?
+            .into_iter()
+            .map(|batch| {
+                Box::new(StumblingBatch(batch, Arc::clone(&self.0)))
+                    as Box<dyn crate::dreamer::task::Batch>
+            })
+            .collect())
+    }
+}
+
+impl run::TaskInput for StumblingBatch {
+    fn system(&self) -> &str {
+        self.0.system()
+    }
+    fn prompt(&self, window: crate::summary::fit::Window, output: u64) -> Option<String> {
+        self.0.prompt(window, output)
+    }
+    fn accepts(&self, reply: &str) -> Result<(), String> {
+        self.0.accepts(reply)
+    }
+}
+
+impl crate::dreamer::task::Batch for StumblingBatch {
+    fn apply(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        reply: &run::TaskReply,
+        id: i64,
+    ) -> Result<crate::dreamer::task::Applied, String> {
+        let applied = self.0.apply(tx, reply, id);
+        let stumbles =
+            self.1.load(std::sync::atomic::Ordering::SeqCst) && self.0.memory_ids().contains(&41);
+        assert!(!stumbles, "the words of a memory");
+        applied
+    }
+    fn memory_ids(&self) -> Vec<i64> {
+        self.0.memory_ids()
+    }
+    fn stands_alone(&self) -> bool {
+        self.0.stands_alone()
+    }
+    fn done_record(&self) -> Option<(&'static str, Value)> {
+        self.0.done_record()
+    }
+}
+
+/// The same for a panic while an answer is written: nothing of it stays, and
+/// the batches behind it are written.
+#[tokio::test]
+async fn a_lift_goes_on_after_a_batch_whose_write_panics() {
+    let (_dir, db) = ninety();
+    let workspace = "ws-lift-write-panics";
+    let stumbles = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let engine = Arc::new(
+        Engine::new("this", vec![Box::new(StumblingLift(Arc::clone(&stumbles)))])
+            .with_leases(crate::dreamer::lease_double::SampleLeases::granting()),
+    );
+    let settings = Settings::default();
+    engine.see_project(&db, PROJECT, FOLDER, profile(true), &settings, now_ms());
+    engine.see_workspace(PROJECT, Some(workspace));
+    let client = client(
+        Some(listing(workspace, &["subc", "magic-context"])),
+        &[
+            Ends::Reply(places(1..=40)),
+            Ends::Reply(places(41..=80)),
+            Ends::Reply(places(81..=90)),
+            Ends::Reply(places(41..=80)),
+        ],
+    );
+    DispatchFence::tick(&engine, &db, &client, &settings, now_ms())
+        .settled(&engine)
+        .await;
+    assert_eq!(first_shown(&client), ["1", "41", "81"]);
+    assert_eq!(
+        [level(&db, 1), level(&db, 41), level(&db, 81)],
+        ["workspace", "project", "workspace"]
+    );
+    assert_eq!(runs(&db)[0].2.as_deref(), Some("failed"));
+
+    stumbles.store(false, std::sync::atomic::Ordering::SeqCst);
+    DispatchFence::tick(&engine, &db, &client, &settings, now_ms() + ONCE_RETRY_MAX)
+        .settled(&engine)
+        .await;
+    assert_eq!(first_shown(&client), ["1", "41", "81", "41"]);
+    assert_eq!(level(&db, 41), "workspace");
+    assert_eq!(record(&db).done_for.as_deref(), Some(workspace));
+}

@@ -720,6 +720,9 @@ pub struct RunEnd {
     /// An initial unpinned route selection stopped the run before admission.
     /// Kept only in memory; the journal does not distinguish routing phases.
     pub(crate) pre_admission_route_wait: bool,
+    /// The run panicked, so `batches` and the token counts here are empty. The
+    /// run's row keeps the ones the run recorded there while it went.
+    pub(crate) panicked: bool,
 }
 
 impl RunEnd {
@@ -745,8 +748,10 @@ pub fn finish_run(conn: &Connection, id: i64, end: &RunEnd, now: i64) -> rusqlit
     conn.execute(
         "UPDATE dream_task_runs
             SET ended_at = ?2, outcome = ?3, failure_class = ?4, error = ?5,
-                input_tokens = ?6, output_tokens = ?7, proposed = ?8, applied = ?9,
-                dropped_json = ?10, batches_json = ?11
+                input_tokens = CASE WHEN ?12 THEN input_tokens ELSE ?6 END,
+                output_tokens = CASE WHEN ?12 THEN output_tokens ELSE ?7 END,
+                proposed = ?8, applied = ?9, dropped_json = ?10,
+                batches_json = CASE WHEN ?12 THEN batches_json ELSE ?11 END
           WHERE id = ?1",
         params![
             id,
@@ -762,6 +767,7 @@ pub fn finish_run(conn: &Connection, id: i64, end: &RunEnd, now: i64) -> rusqlit
                 serde_json::to_string(&end.dropped).expect("dropped entries contain only strings")
             }),
             (!end.batches.is_empty()).then(|| Value::from(end.batches.clone()).to_string()),
+            end.panicked,
         ],
     )
     .map(drop)

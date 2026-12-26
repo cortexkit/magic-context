@@ -77,6 +77,10 @@ use roots::RootProgress;
 
 /// What a log line calls a run that panicked.
 const RUN_JOB: &str = "dreamer run";
+/// The same for one batch of a run.
+const BATCH_JOB: &str = "dreamer batch";
+/// What the run's record says of such a batch.
+const BATCH_PANICKED: &str = "the batch panicked";
 
 /// How long a lock lasts without renewal: longer than one model batch.
 /// A stalled writer can still be alive when its lock expires.
@@ -2674,9 +2678,9 @@ impl Engine {
         let mut failed_primers = 0;
         let mut first_primer_error = None;
         let mut shared_failures = 0;
-        // Whether any batch got an answer, and the first failure of a batch
-        // that was put aside because it stands alone.
-        let mut answered = false;
+        // How many batches got an answer that was used, and the first failure
+        // of a batch that was put aside because it stands alone.
+        let mut answered = 0_usize;
         let mut first_put_aside: Option<String> = None;
         // The batches in the order they are sent, by their place in the plan,
         // each with whether this is its second try.
@@ -2751,13 +2755,28 @@ impl Engine {
                     purpose: &purpose,
                 }),
             };
-            let result = run::run_guarded(
-                client,
-                &job,
-                batch.as_ref(),
-                crate::summary::run::SendFence::new(authorize.clone()),
+            // A panic is a failure of this batch's own, like a request the
+            // provider refused: the others are sent all the same, and the
+            // run's record keeps what they did and cost.
+            let result = crate::job_panic::caught(
+                BATCH_JOB,
+                &due.owner.owner_id,
+                run::run_guarded(
+                    client,
+                    &job,
+                    batch.as_ref(),
+                    crate::summary::run::SendFence::new(authorize.clone()),
+                ),
             )
-            .await;
+            .await
+            .unwrap_or_else(|| {
+                Err(TaskError::Failed {
+                    error: BATCH_PANICKED.into(),
+                    usage: None,
+                    unusable_reply: false,
+                    request_specific: true,
+                })
+            });
             let usage = match &result {
                 Ok(reply) => reply.usage.as_ref(),
                 Err(TaskError::Skipped(skipped)) => skipped.reply.usage.as_ref(),
@@ -2868,11 +2887,20 @@ impl Engine {
                 gens: &gens,
                 window: &window,
             };
+            let write_panicked = std::cell::Cell::new(false);
             let write = |reply: Option<&TaskReply>| {
-                self.commit(db, &gate, |tx| match reply {
-                    Some(reply) if again => batch.apply_again(tx, reply, run_id),
-                    Some(reply) => batch.apply_with_cue_writes(tx, reply, run_id),
-                    None => batch.skip(tx, run_id).map(|applied| (applied, Vec::new())),
+                // The transaction of a write that panics rolls back.
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.commit(db, &gate, |tx| match reply {
+                        Some(reply) if again => batch.apply_again(tx, reply, run_id),
+                        Some(reply) => batch.apply_with_cue_writes(tx, reply, run_id),
+                        None => batch.skip(tx, run_id).map(|applied| (applied, Vec::new())),
+                    })
+                }))
+                .unwrap_or_else(|_| {
+                    crate::job_panic::log(BATCH_JOB, &due.owner.owner_id);
+                    write_panicked.set(true);
+                    Gated::Failed(BATCH_PANICKED.into())
                 })
             };
             // The project the run runs with may lose its pack between the
@@ -2880,7 +2908,7 @@ impl Engine {
             let accepted = result.is_ok();
             let written = match result {
                 Ok(reply) => {
-                    answered = true;
+                    answered += 1;
                     shared_failures = 0;
                     record_batch(end, &reply);
                     write(Some(&reply))
@@ -2888,7 +2916,7 @@ impl Engine {
                 // The model left the batch undecided at its step cap: it
                 // counts as skipped, and the run goes on to its next batch.
                 Err(TaskError::Skipped(skipped)) => {
-                    answered = true;
+                    answered += 1;
                     record_batch(end, &skipped.reply);
                     if let Some(Value::Object(entry)) = end.batches.last_mut() {
                         entry.insert("skipped".into(), json!(skipped.reason));
@@ -2969,11 +2997,7 @@ impl Engine {
                     } else {
                         super::dropped::Kind::Deferred
                     };
-                    let what = if ids.is_empty() {
-                        format!("batch {} of {}", at + 1, batches.len())
-                    } else {
-                        format!("memories {ids:?}")
-                    };
+                    let what = batch_name(&ids, at, batches.len());
                     end.dropped.push(kind.reason(format!(
                         "{what}: put aside, to be tried again after the others: {error}"
                     )));
@@ -3118,6 +3142,28 @@ impl Engine {
                     ));
                     return;
                 }
+                // The other batches don't build on this one's write, so they
+                // go on; a later run sends this one behind them.
+                Gated::Failed(error)
+                    if write_panicked.get()
+                        && (stands_alone || can_defer || batch.primer_id().is_some()) =>
+                {
+                    let ids = batch.memory_ids();
+                    if let Some(Value::Object(entry)) = end.batches.last_mut() {
+                        entry.insert("error".into(), json!(error));
+                        entry.insert("deferred_memory_ids".into(), json!(ids));
+                        if let Some(primer) = batch.primer_id() {
+                            entry.insert("unsaved_primer_id".into(), json!(primer));
+                        }
+                    }
+                    end.dropped
+                        .push(super::dropped::Kind::Unreadable.reason(format!(
+                            "{}: put aside, to be tried again after the others: {error}",
+                            batch_name(&ids, at, batches.len())
+                        )));
+                    answered -= 1;
+                    first_put_aside.get_or_insert(error);
+                }
                 Gated::Failed(error) => {
                     end.outcome = "failed".into();
                     end.failure_class = Some("apply".into());
@@ -3151,7 +3197,7 @@ impl Engine {
         // once is over when a run completes, so there one batch still open
         // is enough: only a run that failed is followed by another.
         let runs_once = self.task(demand.kind).is_some_and(|task| task.once());
-        if let Some(error) = first_put_aside.filter(|_| runs_once || !answered) {
+        if let Some(error) = first_put_aside.filter(|_| runs_once || answered == 0) {
             end.outcome = "failed".into();
             end.failure_class = Some("model".into());
             end.error = Some(error);
@@ -3271,6 +3317,16 @@ pub enum RunNowRefused {
     Store(String),
 }
 
+/// How a run's record names the batch at place `at` of `total`, which asks
+/// about the memories `ids`.
+fn batch_name(ids: &[i64], at: usize, total: usize) -> String {
+    if ids.is_empty() {
+        format!("batch {} of {total}", at + 1)
+    } else {
+        format!("memories {ids:?}")
+    }
+}
+
 /// Record the start of a run that holds its owner's lock, and tell the
 /// project's dreamer page it is running. Why recording failed otherwise.
 fn begin_run(
@@ -3322,6 +3378,7 @@ async fn ended(due: &store::Due, work: impl std::future::Future<Output = RunEnd>
         .unwrap_or_else(|| RunEnd {
             outcome: "failed".into(),
             error: Some("the run panicked".into()),
+            panicked: true,
             ..RunEnd::default()
         })
 }
