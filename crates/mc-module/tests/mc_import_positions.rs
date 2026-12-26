@@ -600,6 +600,20 @@ fn a_record_that_begins_late_is_enough_for_the_summaries_it_covers() {
     assert_eq!(positions.ordinal("opencode2", 4), Some(5));
 }
 
+/// The prompt can come back inside a summary's range: then the first number
+/// still fits and the last one doesn't.
+#[test]
+fn a_restored_prompt_inside_a_summary_moves_only_its_end() {
+    let db = snapshot();
+    summary(&db, "opencode2", 0, (1, "a"), (4, "d"));
+    for (ordinal, mid) in [(1, "a"), (2, "b"), (3, "c"), (4, "d"), (5, "e")] {
+        source_ordinal(&db, "opencode2", ordinal, mid);
+    }
+    let list = list_with_a_restored_prompt();
+    let positions = positions(&db, "opencode2", &list, None).unwrap();
+    assert_eq!(bounds(&positions), [(1, 5, "opencode2")]);
+}
+
 /// The runner's list leaves out an empty message. When a shifted summary ends
 /// on one, only the record says where it ends.
 #[test]
@@ -676,19 +690,22 @@ fn an_opencode1_chat_with_a_gap_in_its_numbers_keeps_its_summaries_by_their_ids(
         row("m3", Some(3)),
         row("tail", Some(4)),
     ]);
-    for recorded in [false, true] {
+    // Only a usable record can place a bare number. One in another order than
+    // the chat isn't usable.
+    for (record, third) in [
+        (&[][..], None),
+        (&[(1, "m1"), (2, "m2"), (3, "m3")][..], Some(3)),
+        (&[(1, "m1"), (2, "m3"), (3, "m2")][..], None),
+    ] {
         let db = snapshot();
         summary(&db, "opencode", 1, (1, "m1"), (3, "m2"));
         summary(&db, "opencode", 2, (4, "m3"), (4, "m3"));
-        if recorded {
-            for (ordinal, mid) in [(1, "m1"), (2, "m2"), (3, "m3")] {
-                source_ordinal(&db, "opencode", ordinal, mid);
-            }
+        for (ordinal, mid) in record {
+            source_ordinal(&db, "opencode", *ordinal, mid);
         }
         let mapped = positions(&db, "opencode2", &list, Some(&database)).unwrap();
         assert_eq!(bounds(&mapped), [(1, 2, "opencode"), (3, 3, "opencode")]);
-        // Only the record can place a bare number.
-        assert_eq!(mapped.ordinal("opencode", 3), recorded.then_some(3));
+        assert_eq!(mapped.ordinal("opencode", 3), third);
     }
 
     // The ids are in another order than the chat, so nothing proves the place.
