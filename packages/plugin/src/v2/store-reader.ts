@@ -13,6 +13,7 @@ import {
 import { sameProjectDirectory } from "../shared/project-directory-key";
 import { Database } from "../shared/sqlite";
 import { readCheckpointInstructionEstimate } from "./checkpoint-instruction-status";
+import { IMPORTED_MC_SUMMARY } from "./imported-compaction";
 
 /** Compatibility export; shared/opencode-db-path.ts is the single filename authority. */
 export function sourceDatabaseFilename(
@@ -985,6 +986,88 @@ export class V2StoreReader {
             ).get(sessionID, ...RAW_MESSAGE_TYPES) as { count?: number } | undefined;
             return typeof row?.count === "number" ? row.count : 0;
         });
+    }
+
+    /** Read numbered rows and converted marker ids in the same range query. The next
+     * numbered row is an exclusive bound, so a marker immediately after the range
+     * is visible without taking that next row's ordinal. */
+    expandMessageRange(
+        sessionID: string,
+        from: number,
+        through: number,
+    ): { rows: StoreRow[]; imported: Array<{ id: string; seq: number }> } {
+        if (
+            !Number.isSafeInteger(from) ||
+            from < 1 ||
+            !Number.isSafeInteger(through) ||
+            through < from
+        ) {
+            throw new Error("Invalid raw-message range");
+        }
+        const found = this.prepare(`WITH bounds AS (
+            SELECT (SELECT seq FROM session_message
+                    WHERE session_id = ? AND type IN (${RAW_MESSAGE_TYPE_PARAMETERS})
+                    ORDER BY seq LIMIT 1 OFFSET ?) AS first,
+                   (SELECT seq FROM session_message
+                    WHERE session_id = ? AND type IN (${RAW_MESSAGE_TYPE_PARAMETERS})
+                    ORDER BY seq LIMIT 1 OFFSET ?) AS next
+        )
+        SELECT id, session_id, type, seq, time_created,
+               CASE WHEN type != 'compaction' THEN data END AS data
+        FROM bounds CROSS JOIN session_message
+        WHERE session_id = ? AND seq >= bounds.first AND seq < coalesce(bounds.next, ?)
+          AND (type IN (${RAW_MESSAGE_TYPE_PARAMETERS}) OR (type = 'compaction'
+               AND CASE WHEN json_valid(data) THEN json_extract(data, '$.summary') END = ?))
+        ORDER BY seq`).iterate(
+            sessionID,
+            ...RAW_MESSAGE_TYPES,
+            from - 1,
+            sessionID,
+            ...RAW_MESSAGE_TYPES,
+            through,
+            sessionID,
+            Number.MAX_SAFE_INTEGER,
+            ...RAW_MESSAGE_TYPES,
+            IMPORTED_MC_SUMMARY,
+        ) as Iterable<RawRow>;
+        const rows: StoreRow[] = [];
+        const imported: Array<{ id: string; seq: number }> = [];
+        for (const row of found) {
+            if (row.type === "compaction") imported.push({ id: row.id, seq: row.seq });
+            else rows.push(decode(row));
+        }
+        return { rows: this.withParts(rows), imported };
+    }
+
+    /** Look up old user parts as one batch, only when the range has imported markers. */
+    expandImportedUserParts(sessionID: string, ids: readonly string[]): Map<string, unknown[]> {
+        const parts = new Map<string, unknown[]>();
+        if (ids.length === 0) return parts;
+        let statement: Statement;
+        try {
+            statement = this.prepare(`SELECT m.id, p.data FROM json_each(?) AS marker
+                CROSS JOIN message AS m ON m.id = marker.value AND m.session_id = ?
+                CROSS JOIN part AS p ON p.message_id = m.id AND +p.session_id = m.session_id
+                WHERE CASE WHEN json_valid(m.data) THEN json_extract(m.data, '$.role') END = 'user'
+                  AND CASE WHEN json_valid(p.data) THEN json_extract(p.data, '$.type') END <> 'compaction'
+                ORDER BY m.id, p.time_created, p.id`);
+        } catch (error) {
+            // Some stores no longer have the legacy tables. Missing tables don't
+            // turn an otherwise readable range into an error.
+            if (error instanceof Error && /\bno such table: (?:message|part)$/.test(error.message))
+                return parts;
+            throw error;
+        }
+        for (const row of statement.iterate(JSON.stringify(ids), sessionID) as Iterable<{
+            id: string;
+            data: string;
+        }>) {
+            const part: unknown = JSON.parse(row.data);
+            const found = parts.get(row.id);
+            if (found) found.push(part);
+            else parts.set(row.id, [part]);
+        }
+        return parts;
     }
 
     /** Count only appended conversational rows, using the host's session/sequence index. */

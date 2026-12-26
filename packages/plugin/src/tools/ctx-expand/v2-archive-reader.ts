@@ -1,4 +1,5 @@
 import { type MessagePort, Worker } from "node:worker_threads";
+import { formatExpandRange } from "../../hooks/magic-context/expand-range-output";
 
 import { registerExitAbort } from "../../shared/exit-abort-registry";
 import type { ToolExpansionMap } from "../../shared/historian-tool-template";
@@ -17,6 +18,15 @@ type ArchiveRead =
       }
     | { kind: "tag"; tag: number }
     | { kind: "message"; message: number; tokenBudget: number; closed: boolean }
+    | {
+          kind: "range";
+          start: number;
+          end: number;
+          requestedEnd: number;
+          tokenBudget: number;
+          liveTailAfter?: number;
+          closed: boolean;
+      }
     | {
           kind: "verbose";
           start: number;
@@ -197,6 +207,7 @@ export async function serveV2ArchiveReads(
         { renderItemByTag, renderMessageByOrdinal, renderVerboseRangeForTool },
         { renderSearchArchive },
         { createV2RecoveryAttachments },
+        { readV2ExpandRange },
     ] = await Promise.all([
         import("../../shared/sqlite"),
         import("../../v2/store-reader"),
@@ -205,6 +216,7 @@ export async function serveV2ArchiveReads(
         import("./render"),
         import("./search-archive"),
         import("../../v2/hooks/expand-attachments"),
+        import("../../v2/hooks/expand-range"),
     ]);
     const pool = new V2StoreReaderPool();
     openConnections.add(pool);
@@ -259,6 +271,18 @@ export async function serveV2ArchiveReads(
                         read.expandTools,
                         attachments,
                     );
+                } else if (text === null && read.kind === "range") {
+                    const { chunk, recovered } = readV2ExpandRange(
+                        raw,
+                        request.sessionId,
+                        start,
+                        end,
+                        read.tokenBudget,
+                    );
+                    text = [
+                        formatExpandRange(chunk, start, read.requestedEnd, end, read.tokenBudget),
+                        ...recovered,
+                    ].join("\n\n");
                 }
             }
             reply = { kind: "v2-archive-result", id: request.id, text };

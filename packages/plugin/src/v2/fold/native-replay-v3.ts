@@ -1,9 +1,9 @@
 import type { SessionContext, V2Message } from "../hooks/types";
+import { IMPORTED_MC_SUMMARY } from "../imported-compaction";
 import type { StoreRow, V2StoreReader } from "../store-reader";
 import { foldDigest } from "./owner";
 
-export const IMPORTED_MC_SUMMARY =
-    "[Compacted by magic-context — session history is managed by the plugin]";
+export { IMPORTED_MC_SUMMARY } from "../imported-compaction";
 export const MAX_CONTROL_BYTES = 128 * 1024;
 const efforts = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max"]);
 

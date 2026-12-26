@@ -1,6 +1,7 @@
 import { type ToolDefinition, tool } from "@opencode-ai/plugin";
 import { getLastCompartmentEndMessage } from "../../features/magic-context/compartment-storage";
 import type { ContextDatabase } from "../../features/magic-context/storage";
+import { formatExpandRange } from "../../hooks/magic-context/expand-range-output";
 import {
     prepareRawSessionOrdinals,
     rawMessageWorkerSource,
@@ -180,24 +181,25 @@ function createCtxExpandTool(deps: CtxExpandToolDeps): ToolDefinition {
                     : undefined;
             const effectiveEnd =
                 lastCompartmentEnd >= start ? Math.min(end, lastCompartmentEnd) : end;
-            if (verbose && source) {
+            if (source) {
                 if (!path)
                     throw new Error(
                         "Search archive worker unavailable: private archive has no off-thread source",
                     );
                 const text = await readWithArchiveState(sessionId, (closed) =>
                     readV2ArchiveOffThread(path, source.path, sessionId, {
-                        kind: "verbose",
+                        ...(verbose
+                            ? { kind: "verbose", expandTools: deps.expandTools }
+                            : { kind: "range", requestedEnd: end }),
                         start,
                         end: effectiveEnd,
                         tokenBudget: CTX_EXPAND_TOKEN_BUDGET,
-                        expandTools: deps.expandTools,
                         liveTailAfter,
                         closed,
                     }),
                 );
                 if (text === null)
-                    throw new Error("Search archive worker unavailable: unexpected verbose reply");
+                    throw new Error("Search archive worker unavailable: unexpected range reply");
                 return text;
             }
             const archived = await renderSearchArchiveOffThread(
@@ -231,25 +233,7 @@ function createCtxExpandTool(deps: CtxExpandToolDeps): ToolDefinition {
                 { expand: false },
             );
 
-            if (!chunk.text || chunk.messageCount === 0) {
-                return `No messages found in range ${start}-${end}. The range may be outside this session's history.`;
-            }
-
-            const lines: string[] = [];
-            lines.push(
-                `Messages ${chunk.startIndex}-${chunk.endIndex} (${chunk.messageCount} messages, ~${chunk.tokenEstimate} tokens):`,
-            );
-            lines.push("");
-            lines.push(chunk.text);
-
-            if (chunk.endIndex < effectiveEnd) {
-                lines.push("");
-                lines.push(
-                    `Truncated at message ${chunk.endIndex} (budget: ~${CTX_EXPAND_TOKEN_BUDGET} tokens). Call again with start=${chunk.endIndex + 1} end=${effectiveEnd} for more.`,
-                );
-            }
-
-            return lines.join("\n");
+            return formatExpandRange(chunk, start, end, effectiveEnd, CTX_EXPAND_TOKEN_BUDGET);
         },
     });
 }

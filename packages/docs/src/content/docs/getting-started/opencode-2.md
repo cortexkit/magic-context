@@ -95,6 +95,7 @@ A few things can come out of the conversion slightly different:
 
 - **A compartment whose first or last message no longer exists is marked unresolved.** It still appears in the agent's session history and is still readable by id. `ctx_expand` refuses to expand its message range, because that range can no longer be trusted. The next conversion in either direction checks it again.
 - **A queued `ctx_reduce` drop that would now cover more than it originally did is discarded** and reported, not applied.
+- In a long converted chat, OpenCode may show `[Compacted by magic-context — session history is managed by the plugin]` in place of one of your messages. `ctx_expand` shows your original words in the surrounding range if the old message is still stored.
 - `doctor` lists sessions still waiting for this step and the number of unresolved compartments in each session.
 
 Fresh OpenCode 2 sessions, Pi sessions, and project memory are not affected.

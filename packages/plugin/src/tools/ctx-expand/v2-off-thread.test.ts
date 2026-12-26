@@ -4,7 +4,10 @@ import { join } from "node:path";
 import { MessageChannel } from "node:worker_threads";
 import { contextStore } from "../../features/magic-context/__tests__/host-stalls.fixture";
 import { createTagger } from "../../features/magic-context/tagger";
-import { setBoundedRawMessageProvider } from "../../hooks/magic-context/read-session-chunk";
+import {
+    readSessionChunk,
+    setBoundedRawMessageProvider,
+} from "../../hooks/magic-context/read-session-chunk";
 import { createV2RawMessageProvider, createV2RawMessageReader } from "../../v2/hooks/store";
 import { ordinalFixture } from "../../v2/ordinal-range.fixture";
 import { V2StoreReader, V2StoreReaderPool } from "../../v2/store-reader";
@@ -32,6 +35,17 @@ test("v2 ctx_expand range, message and tag never call synchronous provider reade
         expect(expected).toContain("archive 26640");
         expect(await renderSearchArchiveOffThread(db, "s", 26_640, 26_662, 6000)).toBe(expected);
         const expand = createCtxExpandTools({ db }).ctx_expand;
+        expect(
+            await expand.execute({ start: 26_640, end: 26_662 }, { sessionID: "s" } as never),
+        ).toBe(expected);
+        const plain = readSessionChunk("s", 15_000, 26_665, 26_666, { expand: false });
+        expect(plain.text).toBe("[26665] U: turn 39996");
+        page.mockClear();
+        expect(
+            await expand.execute({ start: 26_665, end: 26_665 }, { sessionID: "s" } as never),
+        ).toBe(
+            `Messages 26665-26665 (1 messages, ~${plain.tokenEstimate} tokens):\n\n${plain.text}`,
+        );
         expect(await expand.execute({ message: 26_640 }, { sessionID: "s" } as never)).toContain(
             "archive 26640",
         );
@@ -102,7 +116,11 @@ test("v2 archive and tag worker failures never fall back to synchronous readers"
                 sessionID: "s",
             } as never),
         ).rejects.toThrow("Search archive worker unavailable");
-        for (const args of [{ message: 1 }, { start: 1, end: 2, verbose: true }]) {
+        for (const args of [
+            { message: 1 },
+            { start: 1, end: 2 },
+            { start: 1, end: 2, verbose: true },
+        ]) {
             await expect(
                 createCtxExpandTools({ db }).ctx_expand.execute(args, { sessionID: "s" } as never),
             ).rejects.toThrow("Search archive worker unavailable");
@@ -140,9 +158,10 @@ test("v2 expand worker releases one raw-reader lease per call, including a multi
             { kind: "tag", tag: 1 },
             { kind: "message", message: 1, tokenBudget: 15_000 },
             { kind: "verbose", start: 1, end: 3, tokenBudget: 15_000 },
+            { kind: "range", start: 1, end: 3, requestedEnd: 3, tokenBudget: 15_000 },
             { kind: "tag", tag: 1 },
         ]) {
-            const reject = id === 3;
+            const reject = id === 4;
             if (reject) {
                 const failure = spyOn(
                     V2StoreReader.prototype,

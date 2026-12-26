@@ -589,6 +589,7 @@ async function createOc2ContextFixture(
         host,
         hostStorage: hostContext.storage,
         hostSession: hostContext.session,
+        checkpointMessage,
         sessionLogs: () => logs.mock.calls.map((args) => args.map(String).join(" ")),
         /** A new plugin process over the same stores (an upgrade restart). */
         restart: () => startHook(),
@@ -659,11 +660,12 @@ async function createOc2ContextFixture(
                 request,
             };
             await hooks.get("http.request")?.(input as unknown as SessionContext);
-            await request.text();
+            const bytes = Buffer.from(await request.arrayBuffer());
             await hooks.get("http.response")?.({
                 ...input,
                 response: new Response(error, { status }),
             } as unknown as SessionContext);
+            return bytes;
         },
         /** The host sends the request, then the user aborts it before any response. */
         async httpAbort(draft: SessionContext) {
