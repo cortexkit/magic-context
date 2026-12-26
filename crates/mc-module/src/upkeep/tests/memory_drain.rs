@@ -8,17 +8,23 @@ type Reply = Option<Vec<Option<Vec<f32>>>>;
 struct Fixture {
     db: ContextDb,
     _dir: tempfile::TempDir,
+    started: Instant,
     clock: Cell<Instant>,
+    /// How long the computer slept, which only the wall clock counts.
+    slept: Cell<Duration>,
     calls: RefCell<Vec<Vec<String>>>,
 }
 
 impl Fixture {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
+        let started = Instant::now();
         Self {
             db: database(dir.path()),
             _dir: dir,
-            clock: Cell::new(Instant::now()),
+            started,
+            clock: Cell::new(started),
+            slept: Cell::default(),
             calls: RefCell::default(),
         }
     }
@@ -52,9 +58,9 @@ impl Fixture {
         drain_memories(
             &self.db,
             project,
-            MODEL,
+            &Asked::new(MODEL.to_owned(), 512),
             page_size,
-            || self.clock.get(),
+            || self.moment(),
             |texts| {
                 let reply = respond(&texts);
                 self.calls.borrow_mut().push(texts);
@@ -62,6 +68,15 @@ impl Fixture {
             },
         )
         .await
+    }
+
+    fn moment(&self) -> Moment {
+        let running = self.clock.get();
+        let passed = running - self.started + self.slept.get();
+        Moment {
+            running,
+            wall_ms: 1_800_000_000_000 + passed.as_millis() as i64,
+        }
     }
 
     fn sizes(&self) -> Vec<usize> {
@@ -418,6 +433,20 @@ async fn texts_that_were_all_refused_do_not_hold_back_a_new_one() {
     f.calls.borrow_mut().clear();
     f.clock.set(f.clock.get() + REFUSED_TEXT_PAUSE);
     assert_eq!(f.drain(Some(PROJECT), 10, &respond).await, 0);
+    assert_eq!(f.sizes(), [2, 1, 1]);
+}
+
+/// The computer sleeps through both pauses. They are over when it wakes.
+#[tokio::test]
+async fn the_pauses_after_a_refusal_count_the_hours_the_computer_slept() {
+    let f = Fixture::new();
+    f.add(PROJECT, 2);
+    let respond = refusing(|_| true);
+    f.drain(Some(PROJECT), 10, &respond).await;
+    assert_eq!(f.sizes(), [2, 1, 1]);
+    f.calls.borrow_mut().clear();
+    f.slept.set(REFUSED_TEXT_PAUSE);
+    f.drain(Some(PROJECT), 10, &respond).await;
     assert_eq!(f.sizes(), [2, 1, 1]);
 }
 

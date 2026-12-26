@@ -256,7 +256,6 @@ pub(crate) async fn run_workspace(db: &ContextDb, user: &crate::pass::Settings) 
 /// Embed missing vectors for this model: either one project's memories or
 /// the workspace and agent ones, never both in one request.
 async fn embed_memories(db: &ContextDb, project: Option<&str>, provider: &Provider) -> usize {
-    let model_id = provider.model_id();
     let page_size = match provider {
         Provider::Http(_) => HTTP_MEMORY_PAGE,
         Provider::Synapse(_) => MEMORY_PAGE,
@@ -264,15 +263,58 @@ async fn embed_memories(db: &ContextDb, project: Option<&str>, provider: &Provid
     drain_memories(
         db,
         project,
-        &model_id,
+        &Asked::of(provider),
         page_size,
-        Instant::now,
+        Moment::now,
         |texts| async move { provider.try_embed_documents(&texts).await },
     )
     .await
 }
 
 type Vectors = Vec<Option<Vec<f32>>>;
+
+/// The model a round asks for vectors.
+struct Asked {
+    /// The id its vectors are stored under.
+    model_id: String,
+    /// That id with the length texts are cut to before they are sent. What an
+    /// endpoint refused is remembered under this name. With another
+    /// `max_input_tokens` the same texts may pass, so they are then sent in the
+    /// next round.
+    sent_as: String,
+}
+
+impl Asked {
+    fn of(provider: &Provider) -> Self {
+        Self::new(provider.model_id(), provider.chunk_max_input_tokens())
+    }
+
+    fn new(model_id: String, max_input_tokens: u64) -> Self {
+        Self {
+            sent_as: format!("{model_id} {max_input_tokens}"),
+            model_id,
+        }
+    }
+}
+
+/// One point in time on two clocks. A round's own time limit runs on the
+/// first, which stands still while the computer sleeps. The pauses of hours
+/// after a refusal run on the wall clock: on the first, a laptop open for two
+/// hours a day would stretch twelve hours to six days.
+#[derive(Clone, Copy)]
+struct Moment {
+    running: Instant,
+    wall_ms: i64,
+}
+
+impl Moment {
+    fn now() -> Self {
+        Self {
+            running: Instant::now(),
+            wall_ms: crate::memory_writes::now_ms(),
+        }
+    }
+}
 
 /// What one page of texts came to.
 struct Page {
@@ -310,14 +352,21 @@ const SPLIT_PAUSE: Duration = Duration::from_secs(6 * 60 * 60);
 /// of another project would never be sent one at a time.
 const REFUSED_TEXT_PAUSE: Duration = Duration::from_secs(12 * 60 * 60);
 
-/// What is remembered of a model whose endpoint refused every text of a page.
-struct Refusals {
-    page_at: Instant,
-    text_at: HashMap<String, Instant>,
+/// Whether a pause of length `pause` that began at `since_ms` still lasts. It
+/// is over when the clock was set back to before it began.
+fn lasts(pause: Duration, since_ms: i64, now_ms: i64) -> bool {
+    (0..pause.as_millis() as i64).contains(&(now_ms - since_ms))
 }
 
-/// [`Refusals`] by store and model id. They live only in memory: a restart
-/// asks again at once.
+/// What is remembered of a model whose endpoint refused every text of a page,
+/// with wall-clock times in milliseconds.
+struct Refusals {
+    page_at: i64,
+    text_at: HashMap<String, i64>,
+}
+
+/// [`Refusals`] by store and [`Asked::sent_as`]. They live only in memory: a
+/// restart asks again at once.
 static REFUSALS: LazyLock<Mutex<HashMap<(PathBuf, String), Refusals>>> =
     LazyLock::new(Mutex::default);
 
@@ -331,13 +380,13 @@ struct Splits {
 }
 
 impl Splits {
-    fn new(db: &ContextDb, model_id: &str, now: Instant) -> Self {
-        let key = (db.path.clone(), model_id.to_owned());
+    fn new(db: &ContextDb, asked: &Asked, now_ms: i64) -> Self {
+        let key = (db.path.clone(), asked.sent_as.clone());
         let paused = REFUSALS
             .lock()
             .expect("embedding refusals")
             .get(&key)
-            .is_some_and(|refusals| now.duration_since(refusals.page_at) < SPLIT_PAUSE);
+            .is_some_and(|refusals| lasts(SPLIT_PAUSE, refusals.page_at, now_ms));
         Self {
             key,
             paused,
@@ -346,7 +395,7 @@ impl Splits {
     }
 
     /// Whether each of `texts` is worth sending now ([`REFUSED_TEXT_PAUSE`]).
-    fn worth_sending(&self, texts: &[String], now: Instant) -> Vec<bool> {
+    fn worth_sending(&self, texts: &[String], now_ms: i64) -> Vec<bool> {
         let refusals = REFUSALS.lock().expect("embedding refusals");
         let refusals = refusals.get(&self.key);
         texts
@@ -354,27 +403,27 @@ impl Splits {
             .map(|text| {
                 refusals
                     .and_then(|refusals| refusals.text_at.get(text))
-                    .is_none_or(|at| now.duration_since(*at) >= REFUSED_TEXT_PAUSE)
+                    .is_none_or(|at| !lasts(REFUSED_TEXT_PAUSE, *at, now_ms))
             })
             .collect()
     }
 
     /// The endpoint refused a page, and then each of its `texts` alone.
-    fn all_refused(&self, texts: Vec<String>, now: Instant) {
+    fn all_refused(&self, texts: Vec<String>, now_ms: i64) {
         let mut refusals = REFUSALS.lock().expect("embedding refusals");
         let refusals = refusals
             .entry(self.key.clone())
             .or_insert_with(|| Refusals {
-                page_at: now,
+                page_at: now_ms,
                 text_at: HashMap::new(),
             });
-        refusals.page_at = now;
+        refusals.page_at = now_ms;
         refusals
             .text_at
-            .retain(|_, at| now.duration_since(*at) < REFUSED_TEXT_PAUSE);
+            .retain(|_, at| lasts(REFUSED_TEXT_PAUSE, *at, now_ms));
         refusals
             .text_at
-            .extend(texts.into_iter().map(|text| (text, now)));
+            .extend(texts.into_iter().map(|text| (text, now_ms)));
     }
 }
 
@@ -383,14 +432,14 @@ impl Splits {
 async fn embed_page<F>(
     texts: Vec<String>,
     splits: &mut Splits,
-    now: Instant,
+    now_ms: i64,
     go_on: impl Fn() -> bool,
     embed: &impl Fn(Vec<String>) -> F,
 ) -> Page
 where
     F: Future<Output = Result<Vectors, DocumentsFailure>>,
 {
-    let sent = splits.worth_sending(&texts, now);
+    let sent = splits.worth_sending(&texts, now_ms);
     let texts: Vec<String> = texts
         .into_iter()
         .zip(&sent)
@@ -402,7 +451,7 @@ where
             stop: None,
         };
     }
-    let page = send_page(texts, splits, now, go_on, embed).await;
+    let page = send_page(texts, splits, now_ms, go_on, embed).await;
     let mut vectors = page.vectors.into_iter();
     Page {
         vectors: sent
@@ -424,7 +473,7 @@ where
 async fn send_page<F>(
     texts: Vec<String>,
     splits: &mut Splits,
-    now: Instant,
+    now_ms: i64,
     go_on: impl Fn() -> bool,
     embed: &impl Fn(Vec<String>) -> F,
 ) -> Page
@@ -471,7 +520,7 @@ where
         }
     }
     if vectors.iter().all(Option::is_none) {
-        splits.all_refused(texts, now);
+        splits.all_refused(texts, now_ms);
         return stopped(vectors, Stop::BehindPage);
     }
     Page {
@@ -480,8 +529,8 @@ where
     }
 }
 
-/// What a round leaves for the next one, by store, scope and model. It lives
-/// only in memory.
+/// What a round leaves for the next one, by store, scope and model (for
+/// memories and commits, [`Asked::sent_as`]). It lives only in memory.
 struct Resume<T>(Mutex<HashMap<(PathBuf, String, String), T>>);
 
 // Where a refused page stopped a round ([`Stop`]). The next round starts
@@ -524,27 +573,28 @@ type MemoryRow = (i64, String, String);
 async fn drain_memories<F>(
     db: &ContextDb,
     project: Option<&str>,
-    model_id: &str,
+    asked: &Asked,
     page_size: usize,
-    now: impl Fn() -> Instant,
+    now: impl Fn() -> Moment,
     embed: impl Fn(Vec<String>) -> F,
 ) -> usize
 where
     F: Future<Output = Result<Vectors, DocumentsFailure>>,
 {
+    let model_id = asked.model_id.as_str();
     let started = now();
-    let deadline = started + MEMORY_DRAIN_DEADLINE;
-    let mut splits = Splits::new(db, model_id, started);
+    let deadline = started.running + MEMORY_DRAIN_DEADLINE;
+    let mut splits = Splits::new(db, asked, started.wall_ms);
     let scope = project.unwrap_or("workspace and agent memories");
     let select = format!(
         "SELECT m.id, m.content, m.normalized_hash {MISSING_MEMORIES}
          AND m.id > ?3 ORDER BY m.id LIMIT ?4"
     );
-    let mut last_id = MEMORY_RESUME.get(db, scope, model_id).unwrap_or(0);
+    let mut last_id = MEMORY_RESUME.get(db, scope, &asked.sent_as).unwrap_or(0);
     let (mut attempted, mut saved) = (0, 0);
     // Let an in-flight page finish. Charge the row budget for every attempt,
     // not just vectors that were returned and are still valid at save time.
-    while attempted < MEMORY_DRAIN_MAX && now() < deadline {
+    while attempted < MEMORY_DRAIN_MAX && now().running < deadline {
         let limit = page_size.min(MEMORY_DRAIN_MAX - attempted) as i64;
         let read = db.with_connection(|conn| -> rusqlite::Result<Vec<MemoryRow>> {
             let mut statement = conn.prepare_cached(&select)?;
@@ -561,7 +611,7 @@ where
                 continue;
             }
             Ok(_) => {
-                MEMORY_RESUME.set(db, scope, model_id, None);
+                MEMORY_RESUME.set(db, scope, &asked.sent_as, None);
                 return saved;
             }
             Err(error) => {
@@ -575,7 +625,14 @@ where
         last_id = rows.last().expect("nonempty memory page").0;
         attempted += rows.len();
         let texts = rows.iter().map(|(_, text, _)| text.clone()).collect();
-        let page = embed_page(texts, &mut splits, now(), || now() < deadline, &embed).await;
+        let page = embed_page(
+            texts,
+            &mut splits,
+            now().wall_ms,
+            || now().running < deadline,
+            &embed,
+        )
+        .await;
         match db.with_connection(|conn| {
             save_memory_vectors(conn, project, model_id, &rows, page.vectors)
         }) {
@@ -588,8 +645,8 @@ where
         if let Some(stop) = page.stop {
             match stop {
                 Stop::Failed => {}
-                Stop::AtPage => MEMORY_RESUME.set(db, scope, model_id, Some(before)),
-                Stop::BehindPage => MEMORY_RESUME.set(db, scope, model_id, Some(last_id)),
+                Stop::AtPage => MEMORY_RESUME.set(db, scope, &asked.sent_as, Some(before)),
+                Stop::BehindPage => MEMORY_RESUME.set(db, scope, &asked.sent_as, Some(last_id)),
             }
             return saved;
         }
@@ -749,10 +806,11 @@ async fn embed_commits(
     provider: &Provider,
     clock: &(impl Fn() -> i64 + Sync),
 ) -> usize {
-    let model_id = provider.model_id();
-    let started = Instant::now();
-    let deadline = started + COMMIT_DRAIN_DEADLINE;
-    let mut splits = Splits::new(db, &model_id, started);
+    let asked = Asked::of(provider);
+    let model_id = asked.model_id.as_str();
+    let started = Moment::now();
+    let deadline = started.running + COMMIT_DRAIN_DEADLINE;
+    let mut splits = Splits::new(db, &asked, started.wall_ms);
     let embed = |texts: Vec<String>| async move { provider.try_embed_documents(&texts).await };
     let holds_lease = || {
         let renewed = db.with_connection(|conn| renew_lease(conn, project, holder, clock()));
@@ -760,7 +818,7 @@ async fn embed_commits(
     };
     // The last commit of the batch before, so a commit that got no vector
     // isn't read again in this round.
-    let mut after = COMMIT_RESUME.get(db, project, &model_id);
+    let mut after = COMMIT_RESUME.get(db, project, &asked.sent_as);
     let (mut total, mut read_any) = (0, false);
     while total < COMMIT_DRAIN_MAX && Instant::now() < deadline {
         let rows = db.with_connection(|conn| -> rusqlite::Result<Vec<(String, String, i64)>> {
@@ -787,7 +845,7 @@ async fn embed_commits(
             if !read_any && after.take().is_some() {
                 continue;
             }
-            COMMIT_RESUME.set(db, project, &model_id, None);
+            COMMIT_RESUME.set(db, project, &asked.sent_as, None);
             break;
         };
         read_any = true;
@@ -796,7 +854,7 @@ async fn embed_commits(
         let page = embed_page(
             texts,
             &mut splits,
-            Instant::now(),
+            Moment::now().wall_ms,
             || Instant::now() < deadline && holds_lease(),
             &embed,
         )
@@ -832,8 +890,8 @@ async fn embed_commits(
         if let Some(stop) = page.stop {
             match stop {
                 Stop::Failed => {}
-                Stop::AtPage => COMMIT_RESUME.set(db, project, &model_id, before),
-                Stop::BehindPage => COMMIT_RESUME.set(db, project, &model_id, after),
+                Stop::AtPage => COMMIT_RESUME.set(db, project, &asked.sent_as, before),
+                Stop::BehindPage => COMMIT_RESUME.set(db, project, &asked.sent_as, after),
             }
             break;
         }
@@ -841,7 +899,7 @@ async fn embed_commits(
             break;
         }
         if rows.len() < COMMIT_BATCH {
-            COMMIT_RESUME.set(db, project, &model_id, None);
+            COMMIT_RESUME.set(db, project, &asked.sent_as, None);
             break;
         }
     }
@@ -2142,6 +2200,36 @@ mod tests {
         assert_eq!(logs.count(refusal), 1, "{}", logs.text());
         assert_eq!(logs.count("status=400"), 1, "{}", logs.text());
         assert_eq!(logs.count("failed or timed out"), 0, "{}", logs.text());
+    }
+
+    /// The person lowers `max_input_tokens`, as the log line about a refusal
+    /// suggests. The texts are cut shorter then, so the next round sends all of
+    /// them, those of the refused page first.
+    #[tokio::test]
+    async fn refused_texts_are_sent_again_once_the_input_limit_changes() {
+        let dir = scratch("refused-limit");
+        let db = database(&dir);
+        let (url, _, _) = endpoint_refusing(400, |text| text.len() > 40).await;
+        for index in 0..12 {
+            let text = format!("Rule {index}: {}", "word ".repeat(20));
+            add_memory(&db, PROJECT, &text, "active");
+        }
+        let mut saved = Vec::new();
+        for limit in [1_000, 10] {
+            let user = serde_json::json!({"embedding": {
+                "provider": "openai-compatible", "endpoint": url, "model": "mock-embed",
+                "max_input_tokens": limit,
+            }});
+            let plan = Plan {
+                memory: true,
+                embedding: Provider::from_tiers(&user, &serde_json::json!({}), Path::new("unused")),
+                git: None,
+            };
+            assert!(plan.embedding.is_some());
+            let report = run_project(&db, PROJECT, &dir, &plan, &|| 1).await;
+            saved.push(report.memories_embedded);
+        }
+        assert_eq!(saved, [0, 12]);
     }
 
     /// The newest commits are nearly all ones the endpoint refuses, more than
