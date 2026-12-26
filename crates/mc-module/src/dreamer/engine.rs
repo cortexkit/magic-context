@@ -2904,7 +2904,7 @@ impl Engine {
                     self.commit(db, &gate, |tx| match reply {
                         Some(reply) if again => batch.apply_again(tx, reply, run_id),
                         Some(reply) => batch.apply_with_cue_writes(tx, reply, run_id),
-                        None => batch.skip(tx, run_id).map(|applied| (applied, Vec::new())),
+                        None => batch.skip_with_cue_writes(tx, run_id),
                     })
                 }))
                 .unwrap_or_else(|_| {
@@ -2998,10 +2998,14 @@ impl Engine {
                 }) if stands_alone && (request_specific || unusable_reply) => {
                     let ids = batch.memory_ids();
                     let (input, output) = record_usage(end, usage.as_ref());
-                    end.batches.push(json!({
+                    let mut entry = json!({
                         "error": error, "deferred_memory_ids": ids,
                         "input_tokens": input, "output_tokens": output,
-                    }));
+                    });
+                    if unusable_reply && !ids.is_empty() {
+                        entry[store::UNANSWERED] = json!(ids);
+                    }
+                    end.batches.push(entry);
                     let kind = if unusable_reply {
                         super::dropped::Kind::Unreadable
                     } else {
@@ -3019,9 +3023,13 @@ impl Engine {
                         order.push((at, true));
                     }
                     self.commit(db, &gate, |tx| {
-                        batch
-                            .pass_over(tx)
-                            .map(|()| (super::task::Applied::default(), Vec::new()))
+                        let left = if records_unusable && unusable_reply {
+                            batch.skip_with_cue_writes(tx, run_id)?
+                        } else {
+                            Default::default()
+                        };
+                        batch.pass_over(tx)?;
+                        Ok(left)
                     })
                 }
                 Err(TaskError::Failed {

@@ -216,6 +216,74 @@ async fn compress_cues_goes_on_after_a_refused_batch() {
     assert_eq!(outcomes(&db), ["applied"]);
 }
 
+/// The one memory left may never get an answer. Its batch then has nothing
+/// that can be used, and it is given up all the same.
+#[tokio::test]
+async fn compress_cues_stops_paying_for_a_memory_no_reply_answers() {
+    for unanswered in ["<cues></cues>", "I won't write about this."] {
+        let (_dir, db) = store();
+        insert(&db, &architecture(1..=1));
+        let settings = Settings::default();
+        let engine = engine_of(&db, Box::new(CompressCues), &settings);
+        for tries in 1..=3 {
+            let sent = night(&engine, &db, &settings, &[Ends::Reply(unanswered)]).await;
+            assert_eq!(sent.len(), 1, "night {tries}");
+        }
+        assert_eq!(
+            count(
+                &db,
+                "SELECT COUNT(*) FROM memories WHERE mural_cue = 'Fact 1.'"
+            ),
+            1
+        );
+        assert!(night(&engine, &db, &settings, &[]).await.is_empty());
+    }
+}
+
+/// A memory that three runs got no answer for waits a week for the next try.
+#[tokio::test]
+async fn classify_waits_before_it_asks_again_about_a_memory_no_reply_answers() {
+    let (_dir, db) = store();
+    insert(&db, &architecture(1..=10));
+    let settings = Settings::default();
+    let engine = engine_of(&db, Box::new(Classify), &settings);
+    // The first reply leaves memory 1 out; the later ones have nothing else.
+    let sent = night(&engine, &db, &settings, &[classified(2..=10)]).await;
+    assert_eq!(sent.len(), 1);
+    for _ in 0..2 {
+        let sent = night(
+            &engine,
+            &db,
+            &settings,
+            &[Ends::Reply("<classify></classify>")],
+        )
+        .await;
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].contains("[1] ARCHITECTURE"));
+    }
+    assert!(night(&engine, &db, &settings, &[]).await.is_empty());
+    assert_eq!(outcomes(&db)[3], "nothing_to_do");
+
+    // Other memories are classified meanwhile.
+    insert(&db, &architecture(11..=11));
+    let sent = night(&engine, &db, &settings, &[classified(11..=11)]).await;
+    assert_eq!(sent.len(), 1);
+    assert!(!sent[0].contains("[1] ARCHITECTURE"));
+
+    // A week later it is asked about once more.
+    db.with_connection(|conn| {
+        conn.execute(
+            "UPDATE dream_task_runs SET started_at = started_at - ?1, ended_at = ended_at - ?1",
+            [7 * 24 * 3_600_000_i64],
+        )
+    })
+    .unwrap();
+    let sent = night(&engine, &db, &settings, &[classified(1..=1)]).await;
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].contains("[1] ARCHITECTURE"));
+    assert!(night(&engine, &db, &settings, &[]).await.is_empty());
+}
+
 /// Sixty-one rules in two parts of one category, and a name in a later one.
 fn three_parts(db: &ContextDb) {
     let mut rows: Vec<_> = (1..=61)

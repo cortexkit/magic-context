@@ -13,7 +13,8 @@
 //! The model proposes and the batch decides. A memory that changed after the
 //! batch read it, or stopped being live, keeps what it has. One the reply
 //! leaves out, or answers twice in different ways, is sent again by a later
-//! run.
+//! run. A model may leave the same one out every time, so after three such
+//! runs it waits a week for each further try. The runs' records keep the count.
 //!
 //! The task never writes a memory's scope or shareability. Shareability
 //! decides what leaves the machine under team sync, and ck-mc has no check
@@ -28,6 +29,7 @@ use serde_json::json;
 
 use crate::dreamer::dropped::{Dropped, Kind};
 use crate::dreamer::run::{TaskInput, TaskReply};
+use crate::dreamer::store;
 use crate::dreamer::task::{task_prompts, Applied, Batch, Owner, Task, TaskContext};
 use crate::memory_writes::{
     history_json, history_snapshot, now_ms, record_history, History, SAFETY_CRITICAL_MIN_IMPORTANCE,
@@ -51,6 +53,10 @@ const SMALL_POOL: usize = 100;
 const MAX_ANCHORS: usize = 30;
 /// At most this many memories are classified by one message.
 pub(crate) const BATCH_SIZE: usize = 100;
+/// After this many runs that got no answer for a memory, it waits
+/// [`UNANSWERED_WAIT`] milliseconds after each before it is sent again.
+const UNANSWERED_TRIES: i64 = 3;
+const UNANSWERED_WAIT: i64 = 7 * 24 * 3_600_000;
 /// The importance a memory without one is shown and ranked at.
 const DEFAULT_IMPORTANCE: i64 = 50;
 
@@ -394,11 +400,18 @@ impl Classify {
         };
         // Scoring covers the whole project, including categories no longer
         // declared by its memory pack. It doesn't rewrite memory content.
-        let live = context
+        let (live, waiting) = context
             .db
-            .with_connection(|conn| live_memories(conn, project, &context.memory_reader()))
+            .with_connection(|conn| -> rusqlite::Result<_> {
+                let live = live_memories(conn, project, &context.memory_reader())?;
+                let since = now_ms() - UNANSWERED_WAIT;
+                let waiting =
+                    store::unanswered_since(conn, project, KIND, UNANSWERED_TRIES, since)?;
+                Ok((live, waiting))
+            })
             .map_err(|error| format!("reading the memories of {project}: {error}"))?;
-        let plan = plan(&live);
+        let mut plan = plan(&live);
+        plan.targets.retain(|id| !waiting.contains(id));
         let by_id: HashMap<i64, &Memory> = live.iter().map(|memory| (memory.id, memory)).collect();
         let pick = |ids: &[i64]| -> Vec<Memory> {
             ids.iter()
@@ -428,6 +441,7 @@ impl Classify {
                         .iter()
                         .map(|memory| (memory.id, memory.revision))
                         .collect(),
+                    unanswered: std::sync::OnceLock::new(),
                 })
             })
             .collect()
@@ -457,6 +471,8 @@ pub(crate) struct ClassifyBatch {
     message: String,
     /// Each memory the batch classifies, with the revision it was read at.
     read: Vec<(i64, i64)>,
+    /// The memories the applied reply gave no usable classification for.
+    unanswered: std::sync::OnceLock<Vec<i64>>,
 }
 
 impl ClassifyBatch {
@@ -489,6 +505,9 @@ impl TaskInput for ClassifyBatch {
 impl Batch for ClassifyBatch {
     fn apply(&self, tx: &Transaction<'_>, reply: &TaskReply, run: i64) -> Result<Applied, String> {
         let (proposals, left_out) = validate_manifest(&reply.text, &self.ids())?;
+        let mut unanswered = self.ids();
+        unanswered.retain(|id| !proposals.iter().any(|entry| entry.id == *id));
+        let _ = self.unanswered.set(unanswered);
         let mut applied = self
             .write(tx, &proposals, run)
             .map_err(|error| format!("writing classifications: {error}"))?;
@@ -502,6 +521,11 @@ impl Batch for ClassifyBatch {
 
     fn memory_ids(&self) -> Vec<i64> {
         self.ids()
+    }
+
+    fn done_record(&self) -> Option<(&'static str, serde_json::Value)> {
+        let unanswered = self.unanswered.get().filter(|ids| !ids.is_empty())?;
+        Some((store::UNANSWERED, json!(unanswered)))
     }
 }
 

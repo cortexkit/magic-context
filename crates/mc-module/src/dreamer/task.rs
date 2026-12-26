@@ -303,6 +303,14 @@ pub(crate) trait Batch: TaskInput + Send {
         let _ = (tx, run);
         Ok(Applied::default())
     }
+    /// [`Batch::skip`], with the cues it wrote.
+    fn skip_with_cue_writes(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        run: i64,
+    ) -> Result<(Applied, Vec<CueWrite>), String> {
+        self.skip(tx, run).map(|applied| (applied, Vec::new()))
+    }
     /// The ids of the memories the batch's message asks about, for the line
     /// the engine logs when the batch is skipped and for sending a batch that
     /// was put aside last in the next run. The default names none.
@@ -340,7 +348,8 @@ pub(crate) trait Batch: TaskInput + Send {
         self.apply_with_cue_writes(tx, reply, run)
     }
     /// What the run's record keeps of a batch that was applied, by name, for
-    /// a task that reads there which of its batches are done.
+    /// a task that reads there which of its batches are done, or which of its
+    /// memories got no answer.
     fn done_record(&self) -> Option<(&'static str, Value)> {
         None
     }

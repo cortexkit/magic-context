@@ -531,6 +531,36 @@ pub(super) fn prior_request_failures(
     .collect()
 }
 
+/// In a batch's entry of a run's record, the ids of the memories the model
+/// was asked about and gave no usable answer for.
+pub(super) const UNANSWERED: &str = "unanswered_memory_ids";
+
+/// `project`'s memories that at least `tries` runs of task kind `kind` got no
+/// answer for, the last of them after `since`. The runs' own records say so
+/// ([`UNANSWERED`]). Runs from before the memory last changed don't count:
+/// they asked about another text.
+pub(super) fn unanswered_since(
+    conn: &Connection,
+    project: &str,
+    kind: &str,
+    tries: i64,
+    since: i64,
+) -> rusqlite::Result<std::collections::HashSet<i64>> {
+    conn.prepare(&format!(
+        "SELECT m.id
+           FROM dream_task_runs r,
+                json_each(CASE WHEN json_valid(r.batches_json) THEN r.batches_json ELSE '[]' END) b,
+                json_each(b.value, '$.{UNANSWERED}') asked
+           JOIN memories m ON m.id = asked.value
+          WHERE r.level = 'project' AND r.owner_id = ?1 AND r.kind = ?2
+            AND r.ended_at IS NOT NULL AND r.started_at >= m.updated_at
+          GROUP BY m.id
+         HAVING COUNT(DISTINCT r.id) >= ?3 AND MAX(r.ended_at) > ?4"
+    ))?
+    .query_map(params![project, kind, tries, since], |row| row.get(0))?
+    .collect()
+}
+
 /// A primer's latest try that saved no answer.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct UnsavedTry {

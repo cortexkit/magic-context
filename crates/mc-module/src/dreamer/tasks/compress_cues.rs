@@ -14,10 +14,12 @@
 //! memory the batch sent. Each cue is checked on its own, and only refused
 //! cues go back to the same child for correction, which is then asked for the
 //! memories it left out too. A memory still without a cue is sent again by a
-//! later run. The row counts runs that still end in refusal. Starting with the
-//! third refusal, the task tries a fallback cut from the model's last try or
-//! from the memory's text. If that still cannot make a valid cue, any previous
-//! cue is left alone, and the memory isn't sent again until its text changes.
+//! later run. The row counts the runs that end without a cue that can be
+//! stored: refused, left out, or not readable at all. From the third such run
+//! on, the task makes a fallback cue itself, by shortening the model's last
+//! try or the memory's text. If that cannot make a valid cue either, any
+//! previous cue is left alone, and the memory isn't sent again until its text
+//! changes.
 //!
 //! A cue is display data derived from the memory, not part of what the
 //! memory says. Writing one records no undo history and no journal row, and
@@ -45,7 +47,8 @@ const INPUT_FRAME: &str = "dreamer/compress-cues.input";
 /// At most this many memories go in one message: few enough that a model's
 /// context stays small and a failed batch leaves little to redo.
 pub(crate) const BATCH_SIZE: usize = 40;
-/// At this many refused runs for the same text, try writing a fallback cue.
+/// At this many runs without a usable cue for the same text, try writing a
+/// fallback cue.
 pub(crate) const REJECTION_LATCH: i64 = 3;
 /// The importance a memory without one is shown and budgeted at.
 const DEFAULT_IMPORTANCE: i64 = 50;
@@ -253,7 +256,7 @@ pub(crate) struct Memory {
     /// The hash of the text the stored cue was written from, or of the text
     /// whose cues were refused while there is no cue.
     pub cue_hash: Option<String>,
-    /// How many runs ended with a refused cue for the text.
+    /// How many runs ended without a usable cue for the text.
     pub rejections: i64,
 }
 
@@ -637,11 +640,33 @@ impl Batch for CompressCuesBatch {
         reply: &TaskReply,
         _run: i64,
     ) -> Result<(Applied, Vec<CueWrite>), String> {
-        let answers = validate_manifest(&reply.text, &self.ids())?;
+        let mut answers = validate_manifest(&reply.text, &self.ids())?;
         let (mut applied, cue_writes) = self
-            .write(tx, &answers.usable)
+            .write(tx, &answers.usable, &answers.unanswered)
             .map_err(|error| format!("writing mural cues: {error}"))?;
+        // One that got a fallback cue was written, not left out.
+        let missing = answers.unanswered.len();
+        answers
+            .unanswered
+            .retain(|id| !cue_writes.iter().any(|write| write.id == *id));
+        applied.proposed += missing - answers.unanswered.len();
         applied.leave_out(answers.left_out());
+        Ok((applied, cue_writes))
+    }
+
+    fn records_unusable_reply(&self) -> bool {
+        true
+    }
+
+    fn skip_with_cue_writes(
+        &self,
+        tx: &Transaction<'_>,
+        _run: i64,
+    ) -> Result<(Applied, Vec<CueWrite>), String> {
+        let (mut applied, cue_writes) = self
+            .write(tx, &[], &self.ids())
+            .map_err(|error| format!("counting memories without a cue: {error}"))?;
+        applied.proposed = cue_writes.len();
         Ok((applied, cue_writes))
     }
 
@@ -707,13 +732,15 @@ fn store_cue(
 }
 
 impl CompressCuesBatch {
-    /// Write what `proposals` hold, in `tx`. A memory that already has a cue
-    /// for its current text is left alone; when that cue is the proposal's,
-    /// it counts as neither applied nor dropped.
+    /// Write what `proposals` hold, in `tx`, and count the run against each
+    /// memory of `unanswered`, which got no cue. A memory that already has a
+    /// cue for its current text is left alone; when that cue is the
+    /// proposal's, it counts as neither applied nor dropped.
     fn write(
         &self,
         tx: &Transaction<'_>,
         proposals: &[ProposedCue],
+        unanswered: &[i64],
     ) -> rusqlite::Result<(Applied, Vec<CueWrite>)> {
         let now = now_ms();
         let mut applied = Applied {
@@ -760,32 +787,17 @@ impl CompressCuesBatch {
                 cue_writes.push(CueWrite { id, note: None });
                 continue;
             };
-            // Text edits clear the counter. If an old cue is still stored,
-            // leave its hash alone so the mural won't draw it as current.
-            let rejections = if same_hash || current.cue.is_some() {
-                current.rejections.saturating_add(1).min(REJECTION_LATCH)
-            } else {
-                1
-            };
-            if rejections >= REJECTION_LATCH {
-                if let Some(fallback) = fallback_cue(sent, &proposal.cue, self.budget) {
-                    store_cue(tx, id, &fallback, &sent.hash, now)?;
-                    cue_writes.push(CueWrite {
-                        id,
-                        note: Some(format!(
-                            "Wrote a fallback cue after {rejections} refused runs; the last cue failed: {}",
-                            reason.text()
-                        )),
-                    });
-                    continue;
-                }
+            let (rejections, written) = self.count_try(tx, sent, &current, &proposal.cue, now)?;
+            if written {
+                cue_writes.push(CueWrite {
+                    id,
+                    note: Some(format!(
+                        "Wrote a fallback cue after {rejections} refused runs; the last cue failed: {}",
+                        reason.text()
+                    )),
+                });
+                continue;
             }
-            tx.execute(
-                "UPDATE memories SET mural_cue_rejection_count = ?2,
-                        mural_cue_hash = CASE WHEN mural_cue IS NULL THEN ?3 ELSE mural_cue_hash END
-                  WHERE id = ?1",
-                params![id, rejections, &sent.hash],
-            )?;
             let note = if rejections >= REJECTION_LATCH {
                 "; no valid fallback cue"
             } else {
@@ -795,8 +807,71 @@ impl CompressCuesBatch {
                 "memory {id}: cue refused ({reason}), rejection {rejections} of {REJECTION_LATCH}{note}"
             )));
         }
+        // A model that leaves a memory out may do so every time. Counted like
+        // a refused cue, it is not paid for without end.
+        for id in unanswered {
+            let Some(sent) = self.sent.iter().find(|memory| memory.id == *id) else {
+                continue;
+            };
+            let Some(current) =
+                current(tx, *id, &self.project, now)?.filter(|current| current.live)
+            else {
+                continue;
+            };
+            let has_cue = current
+                .cue
+                .as_deref()
+                .is_some_and(|cue| cue != LEGACY_PLACEHOLDER)
+                && current.cue_hash.as_deref() == Some(sent.hash.as_str());
+            if has_cue || content_hash(&current.content) != sent.hash {
+                continue;
+            }
+            let (tries, written) = self.count_try(tx, sent, &current, "", now)?;
+            if written {
+                cue_writes.push(CueWrite {
+                    id: *id,
+                    note: Some(format!(
+                        "Wrote a fallback cue after {tries} runs without a usable cue; the last one gave none"
+                    )),
+                });
+            }
+        }
         applied.applied = cue_writes.len();
         Ok((applied, cue_writes))
+    }
+
+    /// Count a run that ended without a usable cue for `sent`. Once there were
+    /// [`REJECTION_LATCH`] of them, try to make a fallback cue by shortening
+    /// `last_try` or the memory's text. Returns the count and whether a fallback was stored.
+    fn count_try(
+        &self,
+        tx: &Transaction<'_>,
+        sent: &Sent,
+        current: &Current,
+        last_try: &str,
+        now: i64,
+    ) -> rusqlite::Result<(i64, bool)> {
+        // Text edits clear the counter. If an old cue is still stored,
+        // leave its hash alone so the mural won't draw it as current.
+        let same_hash = current.cue_hash.as_deref() == Some(sent.hash.as_str());
+        let tries = if same_hash || current.cue.is_some() {
+            current.rejections.saturating_add(1).min(REJECTION_LATCH)
+        } else {
+            1
+        };
+        if tries >= REJECTION_LATCH {
+            if let Some(fallback) = fallback_cue(sent, last_try, self.budget) {
+                store_cue(tx, sent.id, &fallback, &sent.hash, now)?;
+                return Ok((tries, true));
+            }
+        }
+        tx.execute(
+            "UPDATE memories SET mural_cue_rejection_count = ?2,
+                    mural_cue_hash = CASE WHEN mural_cue IS NULL THEN ?3 ELSE mural_cue_hash END
+              WHERE id = ?1",
+            params![sent.id, tries, &sent.hash],
+        )?;
+        Ok((tries, false))
     }
 }
 

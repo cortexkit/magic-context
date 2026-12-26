@@ -863,7 +863,11 @@ fn a_stray_and_a_missing_id_cost_the_batch_none_of_its_other_cues() {
             "memory 2: the reply gives no one cue for it",
         ]
     );
-    assert_eq!(store.stored(2).3, 0, "a missing cue is no refused cue");
+    assert_eq!(
+        store.stored(2).3,
+        1,
+        "a missing cue counts like a refused one"
+    );
     assert_eq!(
         store.batches().iter().flat_map(ids).collect::<Vec<_>>(),
         [2]
@@ -1171,6 +1175,35 @@ fn the_third_refusal_for_the_same_text_writes_the_fallback_cue() {
     );
     assert!(store.batches().is_empty(), "a cue for the text is written");
     assert_eq!(store.recorded(), (0, 0));
+}
+
+/// A model may leave a memory out every time. It is not paid for without end.
+#[test]
+fn a_memory_left_out_by_three_runs_gets_a_fallback_cue() {
+    let store = store(&[row(1)]);
+    for night in 1..=REJECTION_LATCH {
+        // Another memory each night, whose cue the reply does give.
+        let other = night + 1;
+        store.insert(&[row(other)]);
+        let batch = store.batches().remove(0);
+        assert_eq!(ids(&batch), [1, other]);
+        let applied = store.apply(&batch, &manifest(&[(other, "other")]));
+        assert_eq!(applied.proposed, 2);
+        if night < REJECTION_LATCH {
+            assert_eq!(applied.applied, 1);
+            assert_eq!(
+                applied.dropped_texts(),
+                ["memory 1: the reply gives no one cue for it"]
+            );
+            let (cue, _, _, tries, _, _) = store.stored(1);
+            assert_eq!((cue, tries), (None, night));
+        } else {
+            assert_eq!(applied.applied, 2);
+            assert!(applied.dropped.is_empty(), "{:?}", applied.dropped_texts());
+        }
+    }
+    assert_eq!(store.stored(1).0.as_deref(), Some("Rule 1."));
+    assert!(store.batches().is_empty());
 }
 
 #[test]
