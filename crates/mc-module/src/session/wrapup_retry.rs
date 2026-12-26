@@ -22,6 +22,17 @@ pub struct Retry {
     wait: Option<(Party, i64)>,
 }
 
+/// How a try to go on with a wrap-up that a restart interrupted ended.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Resumed {
+    /// It goes on, or nothing is left to do for it.
+    Settled,
+    /// It waits for an account or for a free place until this time.
+    WaitsUntil(i64),
+    /// Its chat can't be read from the runner yet.
+    Unreadable,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct PauseDetails {
     pub(crate) tries: u8,
@@ -202,6 +213,33 @@ impl Session {
         // until it ends, so it is not offered while one runs.
         self.following_restart.is_none().then_some(())?;
         self.wrapup_retry.as_ref()?.next()
+    }
+
+    /// Why a saved wrap-up did not go on after a restart. The retry timer
+    /// starts only once the chat was read, so until then the caller has to try
+    /// again.
+    pub(crate) fn wrapup_left_waiting(&self, now: i64) -> Resumed {
+        use super::wrapup_switch::SwitchWrapupRefusal as Why;
+        let retry = self
+            .wrapup_target
+            .as_ref()
+            .and(self.wrapup_retry.as_ref())
+            .filter(|retry| retry.open(now));
+        let Some(retry) = retry else {
+            return Resumed::Settled;
+        };
+        if self.account_wait.is_none() {
+            match retry.waiting() {
+                // Time doesn't end a wait for a person.
+                Some((Party::Person, _)) => return Resumed::Settled,
+                Some((_, until)) if now < until => return Resumed::WaitsUntil(until),
+                _ => {}
+            }
+        }
+        match self.switch_unmanaged() {
+            Some(Why::IndexNotReady | Why::ViewUnknown | Why::ViewPending) => Resumed::Unreadable,
+            _ => Resumed::Settled,
+        }
     }
 
     pub(crate) fn stop_wrapup_retry(&mut self) {

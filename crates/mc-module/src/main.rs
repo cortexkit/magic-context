@@ -846,12 +846,14 @@ async fn serve(
     // its sessions are refused until it is.
     module.spawn_move_recovery();
     let wrapups = module.clone();
-    tokio::spawn(async move { wrapups.resume_saved_wrapups().await });
+    let wrapups = tokio::spawn(async move { wrapups.go_on_with_saved_wrapups().await });
     // A retired agent's chats are deleted here; the check follows
     // Entorhinal's agent-identity marker.
     let retire_watch = module.spawn_retire(Arc::clone(&bus));
     let project_removal = module.spawn_project_removal(Arc::clone(&bus));
     let result = serve.await;
+    wrapups.abort();
+    let _ = wrapups.await;
     routing_changes.abort();
     let _ = routing_changes.await;
     drop(registry_watch);

@@ -1,6 +1,20 @@
 //! Session lifecycle: stop-session handling, wrap-up resume, idle barriers and worker checks.
 
 use super::*;
+use crate::session::wrapup_retry::Resumed;
+
+/// How long one round of [`Module::resume_wrapups`] waits for the workers.
+const RESUME_ANSWER: Duration = Duration::from_secs(120);
+
+/// A saved wrap-up that could not go on yet.
+#[derive(Debug)]
+pub(crate) struct WaitingWrapup {
+    pub(crate) session: SessionRef,
+    /// How often it was tried.
+    pub(crate) tries: u32,
+    /// When to try it again, by the wall clock.
+    pub(crate) at_ms: i64,
+}
 
 impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
     pub(crate) async fn stop_session(
@@ -98,11 +112,34 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         )
     }
 
-    /// Queue interrupted wrap-ups once the module can reach their runners.
-    /// The scan does not hold the store connection that chat jobs use.
-    pub async fn resume_saved_wrapups(&self) {
+    /// Go on with the wrap-ups a restart interrupted, until each of them runs
+    /// or has ended. One try at startup is not enough: a runner can't read a
+    /// chat until the credential vault is open, which on some computers takes a
+    /// person. Nothing else would try again, because such a chat gets no
+    /// message while a harness switch waits for its wrap-up.
+    pub async fn go_on_with_saved_wrapups(&self) {
+        let mut waiting = self.resume_saved_wrapups().await;
+        while let Some(next) = waiting.iter().map(|wrapup| wrapup.at_ms).min() {
+            let now = crate::summary::account_wait::now_ms();
+            if now < next {
+                // Tokio's clock stands still while the computer sleeps, so the
+                // wall clock is read again after a minute at the latest.
+                let left = Duration::from_millis(next.saturating_sub(now) as u64);
+                tokio::time::sleep(left.min(Duration::from_secs(60))).await;
+                continue;
+            }
+            let (due, later): (Vec<_>, Vec<_>) =
+                waiting.into_iter().partition(|wrapup| wrapup.at_ms <= now);
+            waiting = later;
+            waiting.extend(self.resume_wrapups(due).await);
+        }
+    }
+
+    /// Try each saved wrap-up once, and return those to try again later. The
+    /// scan does not hold the store connection that chat jobs use.
+    pub(crate) async fn resume_saved_wrapups(&self) -> Vec<WaitingWrapup> {
         let Some(store) = &self.inner.store else {
-            return;
+            return Vec::new();
         };
         let path = store.path.clone();
         let keys = tokio::task::spawn_blocking(move || Store::saved_wrapups(&path))
@@ -113,10 +150,23 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             Ok(keys) => keys,
             Err(error) => {
                 tracing::warn!(%error, "ck-mc: could not read saved wrap-ups at startup");
-                return;
+                return Vec::new();
             }
         };
-        for key in keys {
+        let saved = keys.into_iter().map(|session| WaitingWrapup {
+            session,
+            tries: 0,
+            at_ms: 0,
+        });
+        self.resume_wrapups(saved.collect()).await
+    }
+
+    /// Queue `wrapups` in their chats' workers and wait for the answers. A chat
+    /// that a move or a harness switch holds is left to whoever holds it.
+    pub(crate) async fn resume_wrapups(&self, wrapups: Vec<WaitingWrapup>) -> Vec<WaitingWrapup> {
+        let mut answers = Vec::new();
+        for wrapup in wrapups {
+            let key = wrapup.session.clone();
             let mut workers = self.inner.workers.lock().expect("worker map");
             let gate = self.inner.journal.gate();
             if gate.check(&key).is_err() || gate.switch_runs(&key.harness, &key.session) {
@@ -124,10 +174,34 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             }
             if let Ok(slot) = self.worker_slot(&mut workers, &key) {
                 if let Ok(worker) = self.running(slot, &key) {
-                    let _ = worker.send(Job::ResumeWrapup);
+                    let (reply, answer) = oneshot::channel();
+                    if worker.send(Job::ResumeWrapup(reply)).is_ok() {
+                        answers.push((wrapup, answer));
+                    }
                 }
             }
         }
+        // One bound for all: a worker that holds the job until it can read the
+        // chat's stores must not keep the others from being tried again.
+        let answered_by = tokio::time::Instant::now() + RESUME_ANSWER;
+        let mut waiting = Vec::new();
+        for (wrapup, answer) in answers {
+            let at_ms = match tokio::time::timeout_at(answered_by, answer).await {
+                // Without an answer the chat was taken over, or its worker ended.
+                Ok(Ok(Resumed::Settled) | Err(_)) => continue,
+                Ok(Ok(Resumed::WaitsUntil(at_ms))) => at_ms,
+                Ok(Ok(Resumed::Unreadable)) | Err(_) => {
+                    let minutes = (1_i64 << wrapup.tries.min(3)).min(5);
+                    crate::summary::account_wait::now_ms().saturating_add(minutes * 60_000)
+                }
+            };
+            waiting.push(WaitingWrapup {
+                tries: wrapup.tries.saturating_add(1),
+                at_ms,
+                ..wrapup
+            });
+        }
+        waiting
     }
 
     /// Wait for eventual message search indexing, outside the session worker.

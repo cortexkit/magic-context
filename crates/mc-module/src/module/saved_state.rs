@@ -54,7 +54,7 @@ pub(super) fn needs(job: &Job, held: Option<&Session>, waiting: bool) -> bool {
         | Job::Command { .. }
         | Job::Recent { .. }
         | Job::SwitchWrapup(_)
-        | Job::ResumeWrapup
+        | Job::ResumeWrapup(_)
         | Job::WrapupStop(..) => held.is_none() || waiting,
         Job::Notice(_) | Job::Ride(..) | Job::SummaryFinished(..) | Job::AccountWait(_) => waiting,
         _ => false,

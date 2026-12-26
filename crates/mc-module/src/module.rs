@@ -315,7 +315,9 @@ enum Job {
     },
     WrapupRetry(crate::session::wrapup_retry::Deadline),
     RetrySummaryRoutes(summary_route_retry::Hint),
-    ResumeWrapup,
+    /// Go on with a wrap-up that a restart interrupted, and say whether it has
+    /// to be tried again.
+    ResumeWrapup(oneshot::Sender<crate::session::wrapup_retry::Resumed>),
     WrapupStop(crate::stop_session::WrapupStop, Option<oneshot::Sender<()>>),
     /// Boxed: a summary result is much larger than any other job. The guard
     /// keeps the run counted for the session until the worker has handled
@@ -1247,7 +1249,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         | Job::Tool { .. }
                         | Job::Command { .. }
                         | Job::SwitchWrapup(_)
-                        | Job::ResumeWrapup
+                        | Job::ResumeWrapup(_)
                         | Job::RetrySummaryRoutes(_)
                         | Job::SummaryFinished(..)
                         | Job::AccountWait(_)
@@ -1297,7 +1299,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     && matches!(
                         &job,
                         Job::SwitchWrapup(_)
-                            | Job::ResumeWrapup
+                            | Job::ResumeWrapup(_)
                             | Job::Command { .. }
                             | Job::Recent { .. }
                     )
@@ -1575,11 +1577,14 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             }
                         }
                     }
-                    Job::ResumeWrapup => {
+                    Job::ResumeWrapup(reply) => {
+                        let mut resumed = crate::session::wrapup_retry::Resumed::Settled;
                         if let Some(session) = &mut session {
                             let gate = inner.journal.gate();
-                            if session.bring_up_pending_wrapup(inner.client.as_ref()).await
-                                && session.wrapup_retry_deadline().is_none()
+                            if !session.bring_up_pending_wrapup(inner.client.as_ref()).await {
+                                resumed = session
+                                    .wrapup_left_waiting(crate::summary::account_wait::now_ms());
+                            } else if session.wrapup_retry_deadline().is_none()
                                 && gate.check(&held_key).is_ok()
                                 && !gate.switch_runs(&held_key.harness, &held_key.session)
                             {
@@ -1599,6 +1604,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                 }
                             }
                         }
+                        let _ = reply.send(resumed);
                     }
                     Job::Busy(reply) => {
                         let _ = reply.send(view_unconfirmed(session.as_ref()));
@@ -2352,7 +2358,7 @@ fn hold(
             held.push_back(job);
             None
         }
-        Job::Stretch(_) | Job::StretchOrdinaryEnded | Job::ResumeWrapup => None,
+        Job::Stretch(_) | Job::StretchOrdinaryEnded | Job::ResumeWrapup(_) => None,
         Job::Ride(_, reply) => {
             let _ = reply.send(Ok(None));
             None
@@ -2426,7 +2432,7 @@ fn job_kind(job: &Job) -> &'static str {
         Job::AppCheckpoint { .. } => "app_checkpoint",
         Job::WrapupRetry(..) => "wrapup_retry",
         Job::RetrySummaryRoutes(_) => "summary_route_retry",
-        Job::ResumeWrapup => "resume_wrapup",
+        Job::ResumeWrapup(_) => "resume_wrapup",
         Job::WrapupStop(..) => "wrapup_stop",
         Job::SummaryFinished(..) => "summary_finished",
         Job::Stretch(_) => "history_stretch",

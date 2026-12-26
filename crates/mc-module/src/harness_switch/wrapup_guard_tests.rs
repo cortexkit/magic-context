@@ -262,7 +262,8 @@ async fn startup_does_not_resume_a_stopped_waiting_or_moving_wrapup() {
         let until = crate::summary::account_wait::now_ms() + 60_000;
         save_interrupted_wrapup(
             &fixture,
-            json!({"tries": 0, "next": null, "stopped": stopped, "wait": party.map(|p| (p, until))}),
+            json!({"tries": 0, "next": null, "stopped": stopped, "wait": party.map(|p| (p, until)),
+                   "expires_ms": until + 60_000}),
         );
         fixture.restart();
         if moving {
@@ -291,7 +292,13 @@ async fn startup_does_not_resume_a_stopped_waiting_or_moving_wrapup() {
                 .unwrap()
         });
 
-        fixture.module.resume_saved_wrapups().await;
+        let waiting = fixture.module.resume_saved_wrapups().await;
+        let again: Vec<i64> = waiting.iter().map(|wrapup| wrapup.at_ms).collect();
+        let account = party == Some(Party::Account);
+        assert_eq!(
+            again,
+            account.then_some(until).into_iter().collect::<Vec<_>>()
+        );
         if stopped || moving || switching {
             assert!(!fixture.module.has_worker("opencode2", "oc-synthetic"));
         } else {
@@ -299,4 +306,80 @@ async fn startup_does_not_resume_a_stopped_waiting_or_moving_wrapup() {
         }
         assert_eq!(fixture.lists.selects.load(Ordering::SeqCst), 0);
     }
+}
+
+/// What a runner answers for a chat until the credential vault is open.
+fn vault_locked() -> crate::client::ClientError {
+    crate::client::ClientError::refused("transient", "Waiting for the Credential Vault.")
+}
+
+/// A wrap-up a restart interrupted while it waited for its next try, which is
+/// due by now.
+async fn cold_chat_with_a_due_retry() -> Fixture {
+    let mut fixture = cold_chat_with(transcript(316), setup_request()).await;
+    let now = crate::summary::account_wait::now_ms();
+    save_interrupted_wrapup(
+        &fixture,
+        json!({"tries": 2, "next": {"at_ms": now - 60_000, "cause": "failure"}, "stopped": false,
+               "expires_ms": now + 3_600_000}),
+    );
+    fixture.restart();
+    fixture
+}
+
+/// Each round asks the chats that could not be read once more, later each
+/// time, and the first one that can read the chat starts the summary.
+#[tokio::test]
+async fn startup_tries_an_interrupted_wrapup_again_until_its_chat_can_be_read() {
+    let _serial = SERIAL.lock().await;
+    let fixture = cold_chat_with_a_due_retry().await;
+    let module = &fixture.module;
+    let locked = || {
+        let mut answers = fixture.lists.read_answers.lock().unwrap();
+        answers.push_back(Err(vault_locked()));
+    };
+
+    let before = crate::summary::account_wait::now_ms();
+    locked();
+    let waiting = module.resume_saved_wrapups().await;
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].session, source());
+    assert_eq!(waiting[0].tries, 1);
+    assert!(waiting[0].at_ms >= before + 60_000);
+
+    locked();
+    let waiting = module.resume_wrapups(waiting).await;
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].tries, 2);
+    assert!(waiting[0].at_ms >= before + 120_000);
+    assert_eq!(fixture.lists.selects.load(Ordering::SeqCst), 0);
+
+    assert!(module.resume_wrapups(waiting).await.is_empty());
+    wait_for_selects(&fixture, 1).await;
+    module.idle(&source()).await.unwrap();
+}
+
+/// The task that starts with the module keeps asking by itself.
+#[tokio::test]
+async fn startup_goes_on_with_a_wrapup_by_itself_once_the_vault_opens() {
+    let _serial = SERIAL.lock().await;
+    let fixture = cold_chat_with_a_due_retry().await;
+    fixture
+        .lists
+        .read_answers
+        .lock()
+        .unwrap()
+        .extend([Err(vault_locked()), Err(vault_locked())]);
+
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+    let clock = (crate::summary::account_wait::now_ms(), started);
+    crate::summary::account_wait::TEST_CLOCK
+        .scope(clock, fixture.module.go_on_with_saved_wrapups())
+        .await;
+    assert!(started.elapsed() >= Duration::from_secs(180));
+    tokio::time::resume();
+
+    wait_for_selects(&fixture, 1).await;
+    fixture.module.idle(&source()).await.unwrap();
 }
