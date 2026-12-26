@@ -82,6 +82,25 @@ async fn a_delete_that_fails_three_times_in_total_is_parked_and_its_fence_comes_
     );
 }
 
+/// An erase takes a parked delete up again. Until it ends, a late write must
+/// not put a row of the chat back, so the fence stands again as well.
+#[test]
+fn a_parked_delete_that_is_taken_up_again_has_its_fence() {
+    use crate::context_migrations::retire_114::{missing_fence, triggers};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = store(dir.path());
+    assert!(rows::begin_delete(&conn, GONE, AGENT, 1).unwrap());
+    assert!(rows::park(&mut conn, GONE, 2).unwrap());
+    assert_eq!(missing_fence(&conn).unwrap().len(), triggers().len());
+    assert_eq!(
+        rows::unpark(&mut conn, GONE, 3).unwrap().as_deref(),
+        Some(AGENT)
+    );
+    assert_eq!(state(&conn).0, "deleting");
+    assert!(missing_fence(&conn).unwrap().is_empty());
+}
+
 /// A failure counts whatever its error says: an error that changes from
 /// one attempt to the next (a pid, a path) must not keep a delete going.
 #[tokio::test]

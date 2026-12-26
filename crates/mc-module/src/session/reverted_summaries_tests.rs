@@ -347,6 +347,25 @@ async fn a_damaged_summary_that_cannot_be_copied_is_not_deleted() {
     assert_eq!(copies(&chat.db.path).len(), 1);
 }
 
+/// The number is taken only because the copy failed, and that can pass: the
+/// same job tries again.
+#[tokio::test(start_paused = true)]
+async fn a_damaged_summary_whose_copy_fails_for_a_moment_costs_no_second_job() {
+    let mut chat = Chat::new();
+    chat.sql("UPDATE compartments SET importance = 'high' WHERE sequence = 2");
+    assert!(chat.session.load_summaries());
+    let path = chat.db.path.clone();
+    refuse(&path);
+    let room = async {
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        allow(&path);
+    };
+    tokio::join!(chat.summarize(5, 6, 100), room);
+    assert!(!chat.session.has_pending_publication());
+    assert_eq!(chat.rows(), rows(&[(0, "Old"), (1, "Old"), (2, "New")]));
+    assert_eq!(copies(&path).len(), 1);
+}
+
 /// Damaged numbers can leave the next one free.
 #[tokio::test(start_paused = true)]
 async fn a_damaged_summary_that_cannot_be_copied_stays_beside_one_with_another_number() {

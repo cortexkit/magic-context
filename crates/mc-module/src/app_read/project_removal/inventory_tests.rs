@@ -169,6 +169,39 @@ fn only_a_chat_whose_saved_states_agree_is_listed_and_only_under_its_present_nam
     }
 }
 
+/// Saved states that disagree name no project, whichever name sorts first.
+#[test]
+fn a_chat_whose_saved_states_disagree_belongs_to_neither_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let (context, sessions) = stores(dir.path());
+    set_up(&sessions, "c", "pi", "one", PROJECT);
+    assert!(listed(&context, &sessions).contains(&"pi/one".to_owned()));
+    for other in ["pj-a", "pj-z"] {
+        set_up(&sessions, "d", "pi", "one", other);
+        for project in [PROJECT, other] {
+            let (chats, shared) = eligible_chats(&context, Some(&sessions), project).unwrap();
+            assert!(chats.iter().all(|chat| chat.session_id != "one"), "{other}");
+            assert!(shared.contains("one"), "{other}");
+        }
+    }
+}
+
+/// Tables that know a chat by its id alone can't tell it from the chat of
+/// another project that has the same id on another harness.
+#[test]
+fn an_id_that_a_chat_of_another_project_has_too_is_marked_as_shared() {
+    let dir = tempfile::tempdir().unwrap();
+    let (context, sessions) = stores(dir.path());
+    let shared = || {
+        eligible_chats(&context, Some(&sessions), PROJECT)
+            .unwrap()
+            .1
+    };
+    assert!(shared().is_empty());
+    set_up(&sessions, "b", "opencode2", "chat", "pj-other");
+    assert_eq!(shared(), HashSet::from(["chat".to_owned()]));
+}
+
 /// A fleet join gives a project a new id in `mc.db`. The saved states keep
 /// the old one, and still name the same project.
 #[test]
