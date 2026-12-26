@@ -1005,8 +1005,54 @@ fn due(db: &crate::context_db::ContextDb, date: &str) -> Vec<i64> {
         now: NOW,
         lines: &lines,
         reader: &reader(),
+        categories: gate::coding_categories(),
     };
     super::super::select::candidates(db, &night).unwrap()
+}
+
+#[test]
+fn after_a_change_of_the_pack_a_proposal_can_be_declined_but_not_accepted() {
+    let mut pack = crate::memory_profile::bundled_swe().unwrap();
+    let keeper = pack.body["tasks"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|task| task["kind"] == "keeper")
+        .unwrap();
+    // The pack still has the category; its keeper no longer reviews it.
+    keeper["categories"] = json!(["swe:naming"]);
+    let categories = Categories::of_profile(&pack);
+    let reader = Reader::for_profile(&pack);
+    let access = Access {
+        reader: &reader,
+        categories: &categories,
+    };
+    let mut f = Fixture::new();
+    f.memory(
+        1,
+        "swe:architecture",
+        "Its category left the keeper's task.",
+    );
+    f.memory(2, "swe:naming", "Its category stayed.");
+    let [left, stayed] = [1, 2].map(|id| f.proposal(id, "retire", json!({}), &[]));
+
+    let refused = "Error: Memory 1 is not an active, unprotected keeper memory of this project.";
+    assert_eq!(
+        accept(&mut f.conn, PROJECT, 1, left, "", &policy(), access).unwrap_err(),
+        refused
+    );
+    // Without a proposal, `keep` is a verdict of the keeper's own kind.
+    assert_eq!(
+        keep(&mut f.conn, PROJECT, 1, None, &policy(), access).unwrap_err(),
+        refused
+    );
+    assert_eq!(f.status(left), "open");
+    keep(&mut f.conn, PROJECT, 1, Some(left), &policy(), access).unwrap();
+    assert_eq!(f.status(left), "declined");
+    assert_eq!(f.row(1).status, "active");
+
+    accept(&mut f.conn, PROJECT, 2, stayed, "", &policy(), access).unwrap();
+    assert_eq!(f.status(stayed), "accepted");
 }
 
 #[test]

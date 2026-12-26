@@ -129,7 +129,11 @@ impl Session {
                     }
                     let profile = crate::memory_profile::prompt_profile(context)
                         .map_err(|error| error.detail)?;
-                    if gate::declaration(&profile).is_none() {
+                    // A proposal from before a change of the pack can still
+                    // be declined, so that it doesn't stay open for good.
+                    if gate::declaration(&profile).is_none()
+                        && !crate::memory_tool::declines_proposal(input)
+                    {
                         return Err(
                             "The project's memory pack does not enable a keeper task.".into()
                         );

@@ -57,6 +57,8 @@ struct View {
     /// fact categories), by name. Memories filed under them before stay
     /// readable.
     older: Vec<String>,
+    /// The ids of the categories the profile's keeper task reviews.
+    keeper: Vec<String>,
     /// Why the session may not write memories, when its profile choice was
     /// refused or the pack it chose can't be used to write memories on this
     /// computer. The list is then the one the session's prompts render from
@@ -123,6 +125,7 @@ impl Categories {
         Self(Arc::new(View {
             list,
             older,
+            keeper: crate::dreamer::tasks::keeper::gate::categories(profile),
             refused,
             pack: Some(profile.name.clone()),
         }))
@@ -133,6 +136,7 @@ impl Categories {
         Self(Arc::new(View {
             list: Vec::new(),
             older: Vec::new(),
+            keeper: Vec::new(),
             refused,
             pack: None,
         }))
@@ -201,6 +205,12 @@ impl Categories {
     /// The older names the profile still knows, by name.
     pub fn older(&self) -> impl Iterator<Item = &str> {
         self.0.older.iter().map(String::as_str)
+    }
+
+    /// The ids of the categories whose memories the memory keeper reviews;
+    /// none when the profile has no keeper task.
+    pub(crate) fn keeper(&self) -> &[String] {
+        &self.0.keeper
     }
 
     /// The category written under `tag`.

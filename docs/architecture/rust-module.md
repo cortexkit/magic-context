@@ -78,8 +78,8 @@ A legacy project rekey leaves keeper records under the original key, and the kee
 | Table | Key and state |
 | --- | --- |
 | `keeper_memory_state` | `memory_id`. Next look, interval, the last verdict, confidence and revision, a revision-specific too-large deferral, and watched files. A memory is due before its next look when somebody other than the keeper changed its text or a watched file changed; a new importance or a checked date raises its revision without making it due. |
-| `keeper_passes` | `run_id`. Stores the project, start date and project folder (for recovery before Setup). `open` can run sessions; `finalized` finished normally, including an empty pass; `closed` will start no more sessions. |
-| `keeper_sessions` | `(run_id, session_index)`. `planned` has not shown its group of memories; `started` has shown it and can be recovered; `finalized` finished processing saved verdicts; `closed` does not run or finalize further work. Stores the deadline, shown lines (name, worktree path and commit), facts submitted for later sessions of the pass, and the number of memories judged without an embedding vector from the configured model. |
+| `keeper_passes` | `run_id`. Stores the project, start date and project folder (for recovery). `open` can run sessions; `finalized` finished normally, including an empty pass; `closed` will start no more sessions. |
+| `keeper_sessions` | `(run_id, session_index)`. `planned` has not shown its group of memories; `started` has shown it and can be recovered, once the project was seen in this process and its memory pack is known; `finalized` finished processing saved verdicts; `closed` does not run or finalize further work. Stores the deadline, shown lines (name, worktree path and commit), facts submitted for later sessions of the pass, and the number of memories judged without an embedding vector from the configured model. |
 | `keeper_session_memories` | `(run_id, session_index, memory_id)`. A position identifies a memory selected for judgement, with a slot reserved until shown or released. A null position is search-only. `shown` means the keeper sent that memory to its model session for judgement; `revision` is the recorded revision, and `conflicting` marks a different revision observed later. |
 | `keeper_verdicts`, `keeper_receipts` | Both keyed by `(run_id, session_index, memory_id)`. Resubmission replaces the saved verdict, route and watched files. A receipt is `applied` for a committed change or keep/unsure state, `proposed` for an opened proposal, and `refused` for a verdict that will not be retried. |
 | `keeper_proposals` | `proposal_id`, a never-reused number. Stores the subject and optional survivor revisions, payload, evidence, watched files and date last listed. At most one `open` proposal per memory; `accepted`, `declined` and `superseded` are closed. Two open proposals can contradict each other, such as a merge in each direction. The daily list and the `ctx_memory` pages offer only the newer one; the older stays `open`, is not marked as listed, and is offered again once the newer one is answered, if it still applies. |
@@ -105,9 +105,11 @@ refreshing the other row. This is a residual signal for a caller who already
 guesses the text and filing category in the same owner.
 
 The keeper reads only its project's memories, never workspace or agent memories.
-Scheduled work uses the project's validated memory-pack chain; startup recovery
-has no validated chain for the project and finalizes verdicts only for open
-rows. A hidden row can be considered again by the next scheduled pass. Facts
+Scheduled work uses the project's validated memory-pack chain, and reviews the
+categories that the chain's keeper task names. Startup recovery needs both, so
+the saved verdicts of a stopped session wait until the project was seen in this
+process; they are applied before its next keeper run. A verdict on a row that
+the present pack hides is dropped unread. Facts
 carried between keeper sessions are replayed only under the memory-pack digest
 that produced them.
 

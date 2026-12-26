@@ -2,6 +2,8 @@ use super::*;
 use crate::config::ToolOptions;
 use serde_json::json;
 
+const NO_KEEPER: &str = "The project's memory pack does not enable a keeper task.";
+
 #[tokio::test]
 async fn keeper_answers_refuse_a_listed_project_whose_pack_has_no_keeper() {
     let dir = tempfile::tempdir().unwrap();
@@ -15,7 +17,17 @@ async fn keeper_answers_refuse_a_listed_project_whose_pack_has_no_keeper() {
         ..Default::default()
     };
 
-    for (action, ids) in [("accept", json!([3, 5])), ("keep", json!([3]))] {
+    for (action, ids, refusal) in [
+        ("accept", json!([3, 5]), NO_KEEPER),
+        ("keep", json!([3]), NO_KEEPER),
+        // Declining a proposal from an earlier pack isn't held up by the
+        // present one; here only the number is wrong.
+        (
+            "keep",
+            json!([3, 5]),
+            "Error: Proposal 5 is not the open proposal for memory 3.",
+        ),
+    ] {
         let error = session
             .tool_timed(
                 &client,
@@ -30,9 +42,6 @@ async fn keeper_answers_refuse_a_listed_project_whose_pack_has_no_keeper() {
             )
             .await
             .unwrap_err();
-        assert_eq!(
-            error,
-            "The project's memory pack does not enable a keeper task."
-        );
+        assert_eq!(error, refusal);
     }
 }

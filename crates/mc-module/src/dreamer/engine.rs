@@ -328,7 +328,20 @@ struct Project {
 #[derive(Default)]
 struct StartupRecovery {
     ready: bool,
+    /// Keeper sessions left started whose saved verdicts wait for the
+    /// project's memory pack: it says which categories the keeper may change,
+    /// and it's known only once the project was seen in this process.
+    waiting: Vec<keeper::Recovery>,
     reported: Vec<RecoveryFailure>,
+}
+
+impl StartupRecovery {
+    fn failed(&mut self, class: RecoveryFailure) {
+        if !self.reported.contains(&class) {
+            tracing::warn!(?class, "ck-mc: dreamer: closing interrupted runs failed");
+            self.reported.push(class);
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -506,7 +519,13 @@ impl Engine {
     pub fn start(&self, db: &ContextDb, now: i64) -> bool {
         let mut state = self.recovery.lock().expect("dreamer recovery");
         if state.ready {
-            return true;
+            // Before a project's next keeper run: it can't start while an
+            // earlier session of the project stands.
+            let recovered = self.recover_keeper(db, now, &mut state.waiting);
+            if recovered.is_err() {
+                state.failed(RecoveryFailure::Keeper);
+            }
+            return recovered.is_ok();
         }
         let recovery = db
             .with_connection(|conn| {
@@ -522,7 +541,8 @@ impl Engine {
                 _ => RecoveryFailure::StoreRead,
             })
             .and_then(|recovery| {
-                self.recover_keeper(db, now, None)
+                state.waiting = keeper::left_started(db).map_err(|_| RecoveryFailure::Keeper)?;
+                self.recover_keeper(db, now, &mut state.waiting)
                     .map_err(|_| RecoveryFailure::Keeper)?;
                 Ok(recovery)
             });
@@ -558,10 +578,7 @@ impl Engine {
                 true
             }
             Err(class) => {
-                if !state.reported.contains(&class) {
-                    tracing::warn!(?class, "ck-mc: dreamer: closing interrupted runs failed");
-                    state.reported.push(class);
-                }
+                state.failed(class);
                 false
             }
         }

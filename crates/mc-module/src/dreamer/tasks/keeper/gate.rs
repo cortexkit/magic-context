@@ -1,7 +1,5 @@
 //! Recheck the rows and evidence observed by a keeper session before writing.
 
-use std::sync::LazyLock;
-
 use chrono::NaiveDate;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Deserializer};
@@ -10,7 +8,7 @@ use serde_json::Value;
 use super::lines::{Line, Lines};
 use super::mirror::WatchedFile;
 use crate::dreamer::tasks::{directive::directive_shaped_rule, verify::manifest::js_trim};
-use crate::memory_profile::{self, visibility::Reader, Profile};
+use crate::memory_profile::{visibility::Reader, Profile};
 use crate::memory_writes::{get_memory, normalized_hash, MemoryRow};
 
 pub(crate) fn declaration(profile: &Profile) -> Option<&Value> {
@@ -20,24 +18,24 @@ pub(crate) fn declaration(profile: &Profile) -> Option<&Value> {
     })
 }
 
-/// Keeper runs, restart recovery, and proposal decisions all use the category
-/// list declared by the bundled software-engineering keeper task. The read
-/// gate separately checks which of those categories the project may see.
-pub(super) fn categories() -> &'static [String] {
-    static CATEGORIES: LazyLock<Vec<String>> = LazyLock::new(|| {
-        memory_profile::bundled_swe()
-            .ok()
-            .and_then(|profile| {
-                Some(
-                    declaration(&profile)?["categories"]
-                        .as_array()?
-                        .iter()
-                        .filter_map(|category| category.as_str().map(str::to_owned))
-                        .collect(),
-                )
-            })
-            .unwrap_or_default()
-    });
+/// The categories that the project's memory pack gives its keeper task; none
+/// when the pack has no such task. Read them once and pass them on: a pass, a
+/// restart recovery and an answer to a proposal each check many memories. The
+/// read gate separately checks which of those categories the project may see.
+pub(crate) fn categories(profile: &Profile) -> Vec<String> {
+    declaration(profile)
+        .and_then(|task| task["categories"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|category| category.as_str().map(str::to_owned))
+        .collect()
+}
+
+/// The coding pack's, for tests of projects that have that pack.
+#[cfg(test)]
+pub(crate) fn coding_categories() -> &'static [String] {
+    static CATEGORIES: std::sync::LazyLock<Vec<String>> =
+        std::sync::LazyLock::new(|| categories(&crate::memory_profile::bundled_swe().unwrap()));
     &CATEGORIES
 }
 
@@ -214,8 +212,9 @@ impl Row {
             && self.expires_at.is_none_or(|expires| expires > now)
     }
 
-    pub(crate) fn in_categories(&self) -> bool {
-        categories().contains(&self.memory.category_id)
+    /// Whether the memory is in one of the keeper's [`categories`].
+    pub(crate) fn in_categories(&self, categories: &[String]) -> bool {
+        categories.contains(&self.memory.category_id)
     }
 }
 

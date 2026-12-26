@@ -601,6 +601,7 @@ impl Session {
             .collect();
         let definitions = lab::keeper_tools(names, &history.scope)?;
         let context = context(self.pass.as_ref(), self.options.workspace_rules.as_deref());
+        let categories = super::gate::categories(&self.options.profile);
         loop {
             let (mut ids, carried) = self.input(started)?;
             if ids.is_empty() {
@@ -627,6 +628,7 @@ impl Session {
                         &self.pass.project,
                         crate::memory_writes::now_ms(),
                         &ids,
+                        &categories,
                         &self.memory_reader(),
                     )?;
                     ids.retain(|id| eligible.contains(id));

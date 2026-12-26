@@ -43,6 +43,20 @@ pub(crate) fn desk() -> Profile {
     profile
 }
 
+/// The desk profile with a keeper task over its places, but not its people
+/// or commitments: what the nightly keeper gets as a project's pack.
+pub(crate) fn desk_with_keeper() -> Profile {
+    let mut profile = desk();
+    profile.body["tasks"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "id": "test.desk:keeper", "kind": "keeper", "enabled": true,
+            "categories": ["test.desk:places"],
+        }));
+    profile
+}
+
 /// Entorhinal's recorded answer for a project, with its domain set to
 /// `domain`: the reply a project of that domain gets.
 pub(crate) fn project_reply(domain: &str) -> Value {

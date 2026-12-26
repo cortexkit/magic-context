@@ -3,11 +3,12 @@
 
 use super::*;
 use crate::dreamer::cron;
-use crate::dreamer::tasks::keeper::{daily_list, finalize, proposals, select, session};
+use crate::dreamer::tasks::keeper::{daily_list, finalize, gate, proposals, select, session};
+use crate::memory_profile::visibility::Reader;
 use chrono::{DateTime, Local, NaiveDate};
 use rusqlite::{params, OptionalExtension};
 
-pub(super) use session::KIND;
+pub(super) use session::{recover_started as left_started, Recovery, KIND};
 
 pub(super) struct Run<'a, C> {
     pub db: &'a Arc<ContextDb>,
@@ -137,21 +138,37 @@ impl Engine {
         }
     }
 
-    /// End the keeper sessions that were left started, `project`'s only when
-    /// one is named, and apply the verdicts they saved.
+    /// End the keeper sessions in `left`, which were left started, and apply
+    /// the verdicts they saved. One whose project hasn't been seen in this
+    /// process stays in `left`: the project's pack decides what the keeper may
+    /// change. Where the keeper doesn't run (any more), nothing is applied, so
+    /// that session is closed without waiting.
     pub(super) fn recover_keeper(
         &self,
         db: &ContextDb,
         now: i64,
-        project: Option<&str>,
+        left: &mut Vec<Recovery>,
     ) -> Result<(), String> {
         let Some(read) = &self.keeper_settings else {
+            left.clear();
             return Ok(());
         };
-        for saved in session::recover_started(db)? {
-            if project.is_some_and(|project| project != saved.project) {
+        let mut next = 0;
+        while let Some(saved) = left.get(next) {
+            let profile = self
+                .projects
+                .lock()
+                .expect("dreamer projects")
+                .get(&saved.project)
+                .map(|seen| Arc::clone(&seen.profile));
+            let runs = self.keeper_listed(&saved.project, &Settings::default());
+            if runs && profile.is_none() {
+                next += 1;
                 continue;
             }
+            let reviews = profile
+                .as_ref()
+                .is_some_and(|profile| gate::declaration(profile).is_some());
             let branches = read()
                 .and_then(|settings| settings.branches.get(&saved.project).cloned())
                 .unwrap_or_default();
@@ -161,13 +178,18 @@ impl Engine {
                 &saved.key,
                 finalize::Policy {
                     branches: &branches,
-                    listed: &|project| self.keeper_listed(project, &Settings::default()),
+                    listed: &|project| reviews && self.keeper_listed(project, &Settings::default()),
                     today: local_date(now),
                     now,
-                    reader: &Default::default(),
+                    reader: &profile
+                        .as_deref()
+                        .map(Reader::for_profile)
+                        .unwrap_or_default(),
+                    categories: &profile.as_deref().map(gate::categories).unwrap_or_default(),
                     apply_min_confidence,
                 },
             )?;
+            left.remove(next);
         }
         Ok(())
     }
@@ -198,7 +220,17 @@ impl Engine {
         let freed = held.is_ok()
             && matches!(
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    self.recover_keeper(db, now, Some(&owner.owner_id))
+                    let mut left = session::recover_started(db)?;
+                    left.retain(|saved| saved.project == owner.owner_id);
+                    self.recover_keeper(db, now, &mut left)?;
+                    // The project lost its pack meanwhile; its sessions end
+                    // when it has one again.
+                    self.recovery
+                        .lock()
+                        .expect("dreamer recovery")
+                        .waiting
+                        .append(&mut left);
+                    Ok::<_, String>(())
                 })),
                 Ok(Ok(()))
             );
@@ -234,7 +266,8 @@ impl Engine {
         if !self.keeper_listed(work.project, work.settings) {
             return Ok(());
         }
-        let memory_reader = crate::memory_profile::visibility::Reader::for_profile(work.profile);
+        let memory_reader = Reader::for_profile(work.profile);
+        let categories = gate::categories(work.profile);
         let authorize = self.batch_authority(
             work.due,
             work.project,
@@ -275,6 +308,7 @@ impl Engine {
             now: now_ms(),
             lines: &worktrees.lines,
             reader: &memory_reader,
+            categories: &categories,
         };
         // On reopen, keep the plan. After an account wait, the next attempt
         // can reserve any slots the stopped session did not charge.
@@ -399,6 +433,7 @@ impl Engine {
                         today: local_date(now),
                         now,
                         reader: &memory_reader,
+                        categories: &categories,
                         apply_min_confidence,
                     },
                 )?;
@@ -1190,9 +1225,33 @@ mod tests {
         assert_eq!(next.date, local_date(at(11, 2)));
     }
 
+    /// Which memories the saved verdicts may change is up to the project's
+    /// pack, and the pack is known only once the project was seen.
     #[test]
-    fn startup_recovers_saved_keeper_verdicts_without_a_project_setup() {
-        for enabled in [true, false] {
+    fn startup_applies_saved_keeper_verdicts_once_the_projects_pack_is_known() {
+        use crate::memory_profile::{bundled_swe, desk_tests, legacy_swe};
+        const PLACES: &str = "test.desk:places";
+        const CODING: &str = "swe:architecture";
+        for (enabled, category, pack, status, applied) in [
+            (true, CODING, bundled_swe().unwrap(), "finalized", true),
+            (
+                true,
+                PLACES,
+                desk_tests::desk_with_keeper(),
+                "finalized",
+                true,
+            ),
+            (
+                true,
+                "test.desk:people",
+                desk_tests::desk_with_keeper(),
+                "finalized",
+                false,
+            ),
+            // Without a keeper task the pack has no review.
+            (true, CODING, legacy_swe(), "closed", false),
+            (false, CODING, bundled_swe().unwrap(), "closed", false),
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
             let now = at(10, 4);
@@ -1206,6 +1265,10 @@ mod tests {
                  INSERT INTO keeper_verdicts (run_id,session_index,memory_id,verdict_json,route_json) VALUES ('old',0,1,
                    '{\"id\":1,\"verdict\":\"keep\",\"confidence\":95,\"note\":\"still valid\",\"evidence\":[]}', '{}');"
             )).unwrap();
+            db.with_connection(|conn| {
+                conn.execute("UPDATE memories SET category=?1", [category])
+                    .unwrap()
+            });
             let engine =
                 Engine::new("keeper", crate::dreamer::tasks()).with_keeper_settings(move || {
                     Some(Settings {
@@ -1216,22 +1279,39 @@ mod tests {
                     })
                 });
             assert!(engine.start(&db, now));
-            assert!(engine.projects.lock().unwrap().is_empty());
-            db.with_connection(|conn| {
-                let status: String = conn
-                    .query_row("SELECT status FROM keeper_sessions", [], |row| row.get(0))
-                    .unwrap();
-                let verified: Option<i64> = conn
-                    .query_row("SELECT verified_at FROM memories WHERE id=1", [], |row| {
-                        row.get(0)
-                    })
-                    .unwrap();
-                assert_eq!(status, if enabled { "finalized" } else { "closed" });
-                assert_eq!(verified, enabled.then_some(now));
-            });
+            let state = || -> (String, Option<i64>) {
+                db.with_connection(|conn| {
+                    conn.query_row(
+                        "SELECT status, (SELECT verified_at FROM memories WHERE id=1)
+                           FROM keeper_sessions",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .unwrap()
+                })
+            };
+            let waits = if enabled { "started" } else { "closed" };
+            assert_eq!(state(), (waits.into(), None), "{category}");
+            engine.see_project(
+                &db,
+                "p",
+                dir.path().to_str().unwrap(),
+                Arc::new(pack),
+                &Settings::default(),
+                now,
+            );
+            assert!(engine.start(&db, now));
+            assert_eq!(
+                state(),
+                (status.into(), applied.then_some(now)),
+                "{category}"
+            );
+            assert!(engine.recovery.lock().unwrap().waiting.is_empty());
         }
     }
 
+    /// The project got another pack before the restart, so a private memory of
+    /// the earlier one is none of its keeper's.
     #[test]
     fn startup_drops_private_verdicts_without_reading_evidence_or_delaying_selection() {
         let dir = tempfile::tempdir().unwrap();
@@ -1242,7 +1322,7 @@ mod tests {
                source_type,revision,first_seen_at,created_at,updated_at,last_seen_at,sensitive)
              VALUES (1,'project','p','swe:architecture','ARCHITECTURE','private memory','private',
                      'historian',1,1,1,1,1,1),
-                    (2,'project','p','swe:architecture','ARCHITECTURE','public memory','public',
+                    (2,'project','p','test.desk:places','PLACES','public memory','public',
                      'historian',1,1,1,1,1,0);
              INSERT INTO keeper_passes (run_id,project_id,pass_date,project_folder)
                 VALUES ('old','p','2026-12-10','/no-project-setup');
@@ -1259,6 +1339,14 @@ mod tests {
                 ..Settings::default()
             })
         });
+        engine.see_project(
+            &db,
+            "p",
+            dir.path().to_str().unwrap(),
+            Arc::new(crate::memory_profile::desk_tests::desk_with_keeper()),
+            &Settings::default(),
+            now,
+        );
         assert!(engine.start(&db, now));
         db.with_connection(|conn| {
             let actual: (String, i64, i64, Option<i64>, Option<i64>) = conn
@@ -1294,6 +1382,7 @@ mod tests {
                 now: at(11, 2),
                 lines: &lines,
                 reader: &checked,
+                categories: gate::coding_categories(),
             },
         )
         .unwrap();
@@ -1339,6 +1428,7 @@ mod tests {
                     now,
                     lines: &lines,
                     reader: &Default::default(),
+                    categories: gate::coding_categories(),
                 }
             )
             .unwrap()

@@ -232,6 +232,9 @@ fn table(headers: &[&str], rows: &[Vec<String>]) -> String {
     lines.join("\n")
 }
 
+/// The row, if the keeper may change it. For a session it must also be in a
+/// category that its pack has now and gives to the keeper; a list made for no
+/// session knows no pack.
 fn eligible_row(
     conn: &Connection,
     project: &str,
@@ -244,13 +247,14 @@ fn eligible_row(
         None => gate::stored_row(conn, memory)?,
     };
     Ok(row
-        .filter(|row| row.active(project, now) && !row.protected && row.in_categories())
+        .filter(|row| row.active(project, now) && !row.protected)
         .filter(|row| {
             access.is_none_or(|access| {
-                access
-                    .categories
-                    .facts()
-                    .any(|category| category.id == row.memory.category_id)
+                row.in_categories(access.categories.keeper())
+                    && access
+                        .categories
+                        .facts()
+                        .any(|category| category.id == row.memory.category_id)
             })
         }))
 }
@@ -410,7 +414,15 @@ pub(crate) fn keep(
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(display)?;
-    let row = eligible(&tx, project, memory, policy.now, access)?;
+    // Declining a proposal only takes it away, so it works also after a change
+    // of the pack that left the memory's category out.
+    let row = match number {
+        Some(_) => gate::row(&tx, project, memory, access.reader)
+            .map_err(display)?
+            .filter(|row| row.active(project, policy.now) && !row.protected)
+            .ok_or_else(|| Blocked::Memory(memory).error())?,
+        None => eligible(&tx, project, memory, policy.now, access)?,
+    };
     let proposal = open(&tx, project, memory, access.reader).map_err(display)?;
     match (number, proposal) {
         (Some(number), Some(proposal)) if number == proposal.number => {}

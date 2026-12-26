@@ -90,6 +90,7 @@ impl Fixture {
     fn night<'a>(&'a self, run: &'a str, date: NaiveDate, lines: &'a Lines) -> Night<'a> {
         Night {
             reader: &self.reader,
+            categories: gate::coding_categories(),
             run,
             project: PROJECT,
             folder: self.dir.path(),
@@ -181,12 +182,65 @@ fn all_five_classes_order_contiguously_and_exclusions_do_not_use_slots() {
     f.sql("UPDATE memories SET source_type='person' WHERE id=1", []);
     let remaining =
         f.db.with_connection(|conn| {
-            eligible_ids(conn, PROJECT, noon(day(10)), &plans[0].ids, &f.reader)
+            eligible_ids(
+                conn,
+                PROJECT,
+                noon(day(10)),
+                &plans[0].ids,
+                gate::coding_categories(),
+                &f.reader,
+            )
         })
         .unwrap();
     assert_eq!(remaining, HashSet::from([3, 2, 4, 17, 5, 6, 7, 8]));
     f.rewritten(15);
     assert_eq!(f.ranked(day(10), &lines), [15]);
+}
+
+#[test]
+fn the_selection_takes_the_categories_of_the_projects_own_pack() {
+    use crate::memory_profile::desk_tests;
+    let f = Fixture::new();
+    for (id, category) in [
+        (1, "swe:architecture"),
+        (2, "test.desk:places"),
+        (3, "test.desk:people"),
+    ] {
+        f.memory(id, 1);
+        f.sql(
+            "UPDATE memories SET category=?2 WHERE id=?1",
+            params![id, category],
+        );
+    }
+    let lines = f.lines();
+    for (pack, chosen) in [
+        (crate::memory_profile::bundled_swe().unwrap(), vec![1]),
+        (desk_tests::desk_with_keeper(), vec![2]),
+        // Without a keeper task there is no review.
+        (desk_tests::desk(), vec![]),
+    ] {
+        let (reader, categories) = (Reader::for_profile(&pack), gate::categories(&pack));
+        let night = Night {
+            reader: &reader,
+            categories: &categories,
+            ..f.night("pack", day(10), &lines)
+        };
+        assert_eq!(ranked(&f.db, &night).unwrap(), chosen, "{}", pack.name);
+        // The recheck just before a session shows its memories.
+        let shown =
+            f.db.with_connection(|conn| {
+                eligible_ids(
+                    conn,
+                    PROJECT,
+                    noon(day(10)),
+                    &[1, 2, 3],
+                    &categories,
+                    &reader,
+                )
+            })
+            .unwrap();
+        assert_eq!(shown, HashSet::from_iter(chosen), "{}", pack.name);
+    }
 }
 
 #[test]
@@ -360,6 +414,7 @@ fn finalization_keeps_backoff_and_the_end_condition_across_verdicts() {
                 today: date,
                 now: noon(date),
                 reader: &f.reader,
+                categories: gate::coding_categories(),
                 apply_min_confidence: crate::dreamer::engine::Settings::default()
                     .apply_min_confidence,
             },

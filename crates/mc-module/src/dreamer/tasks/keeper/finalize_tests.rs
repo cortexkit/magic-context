@@ -155,6 +155,7 @@ impl Fixture {
             key,
             Policy {
                 reader: &READER,
+                categories: gate::coding_categories(),
                 branches: &[],
                 listed: &|_| true,
                 today: today(),
@@ -172,6 +173,7 @@ fn policy(listed: &dyn Fn(&str) -> bool) -> Policy<'_> {
     });
     Policy {
         reader: &READER,
+        categories: gate::coding_categories(),
         branches: &[],
         listed,
         today: today(),
@@ -858,6 +860,63 @@ fn proposal_only_text_and_live_line_rules_do_not_hide_hard_errors() {
     ] {
         assert_eq!(f.receipt(&key, id), status, "{id}");
     }
+}
+
+#[test]
+fn every_write_check_takes_the_categories_of_the_projects_own_pack() {
+    let pack = crate::memory_profile::desk_tests::desk_with_keeper();
+    let categories = gate::categories(&pack);
+    let f = Fixture::new();
+    for (id, category) in [
+        (1, "test.desk:places"),
+        (2, "test.desk:people"),
+        (3, "test.desk:places"),
+        (4, "test.desk:people"),
+    ] {
+        f.memory(id, category, &format!("Desk memory number {id}"));
+    }
+    let key = f.start(
+        90,
+        &[
+            verdict(1, "retire", 95),
+            verdict(2, "retire", 95),
+            into(3, 4, 95),
+        ],
+    );
+    session(
+        &f.db,
+        &key,
+        Policy {
+            reader: &Reader::for_profile(&pack),
+            categories: &categories,
+            ..policy(&|_| true)
+        },
+    )
+    .unwrap();
+    assert_eq!(f.receipt(&key, 1), "applied");
+    assert_eq!(f.receipt(&key, 2), "refused");
+    assert_eq!(f.receipt(&key, 3), "refused");
+    let reasons: Vec<_> = f
+        .list()
+        .into_iter()
+        .filter(|(kind, _)| kind == "undecided")
+        .map(|(_, item)| item["reason"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        reasons,
+        [
+            Refusal::Stale.reason(),
+            Refusal::IneligibleSurvivor.reason()
+        ]
+    );
+    // The keeper keeps no state on a memory that isn't its own to judge.
+    assert_eq!(
+        f.scalar::<i64>(
+            "SELECT count(*) FROM keeper_memory_state WHERE memory_id=2",
+            []
+        ),
+        0
+    );
 }
 
 #[test]

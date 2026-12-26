@@ -23,6 +23,8 @@ pub(crate) struct Night<'a> {
     pub(crate) now: i64,
     pub(crate) lines: &'a Lines,
     pub(crate) reader: &'a Reader,
+    /// The categories the pack's keeper task reviews ([`gate::categories`]).
+    pub(crate) categories: &'a [String],
 }
 
 /// The memories a new pass or a retry may plan, in order. The caller holds the
@@ -86,11 +88,12 @@ pub(super) fn eligible_ids(
     project: &str,
     now: i64,
     ids: &[i64],
+    categories: &[String],
     reader: &Reader,
 ) -> Result<HashSet<i64>, String> {
     let eligibility = eligible_sql();
     let ids = serde_json::to_string(ids).map_err(display)?;
-    let categories = serde_json::to_string(gate::categories()).map_err(display)?;
+    let categories = serde_json::to_string(categories).map_err(display)?;
     let mut stmt = conn
         .prepare_cached(&format!(
             "SELECT m.id FROM memories m
@@ -118,7 +121,7 @@ struct Candidate {
 
 fn read_candidates(conn: &Connection, night: &Night<'_>) -> Result<Vec<Candidate>, String> {
     let date = night.date.to_string();
-    let categories = serde_json::to_string(gate::categories()).map_err(display)?;
+    let categories = serde_json::to_string(night.categories).map_err(display)?;
     let eligibility = eligible_sql();
     // A revision rises for much that the review doesn't judge: a new
     // importance, a checked date, a mark for the prompt's picture. Only a text

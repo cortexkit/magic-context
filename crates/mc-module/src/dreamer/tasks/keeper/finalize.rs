@@ -29,6 +29,8 @@ pub(crate) struct Policy<'a> {
     pub(crate) today: NaiveDate,
     pub(crate) now: i64,
     pub(crate) reader: &'a Reader,
+    /// The categories the pack's keeper task reviews ([`gate::categories`]).
+    pub(crate) categories: &'a [String],
     /// The confidence a row-changing verdict needs to apply itself
     /// (`dreamer.tasks.keeper.apply_min_confidence`); 101 proposes everything.
     pub(crate) apply_min_confidence: u64,
@@ -377,10 +379,10 @@ impl Batch<'_> {
         if self.group.graph_conflict {
             return Ok(Outcome::Refuse(Refusal::MergeConflict));
         }
-        if survivors
-            .iter()
-            .any(|id| rows.get(id).is_some_and(|row| !row.in_categories()))
-        {
+        if survivors.iter().any(|id| {
+            rows.get(id)
+                .is_some_and(|row| !row.in_categories(self.policy.categories))
+        }) {
             return Ok(Outcome::Refuse(Refusal::IneligibleSurvivor));
         }
         for id in ids.iter().chain(&survivors) {
@@ -388,7 +390,7 @@ impl Batch<'_> {
                 return Ok(Outcome::Refuse(Refusal::Stale));
             };
             if !row.active(&self.logical.project, self.policy.now)
-                || !row.in_categories()
+                || !row.in_categories(self.policy.categories)
                 || !self.observed(tx, row)?
             {
                 return Ok(Outcome::Refuse(Refusal::Stale));
@@ -547,7 +549,9 @@ impl Batch<'_> {
             if let Some(row) =
                 gate::row(tx, &self.logical.project, *id, self.policy.reader).map_err(display)?
             {
-                if row.active(&self.logical.project, self.policy.now) && row.in_categories() {
+                if row.active(&self.logical.project, self.policy.now)
+                    && row.in_categories(self.policy.categories)
+                {
                     write_state(
                         tx,
                         &self.logical.project,

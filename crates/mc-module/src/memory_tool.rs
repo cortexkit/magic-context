@@ -279,6 +279,12 @@ pub(crate) fn uses_keeper(input: &Value) -> bool {
     matches!(action(input), "accept" | "keep") || lists_proposals(input)
 }
 
+/// Whether the call declines a keeper proposal. It names the proposal; without
+/// one, `keep` is a verdict on the memory itself.
+pub(crate) fn declines_proposal(input: &Value) -> bool {
+    action(input) == "keep" && keeper_ids(input).is_some_and(|ids| ids.len() == 2)
+}
+
 /// Whether the call compares the files behind a proposal with the project's
 /// worktrees.
 pub(crate) fn checks_keeper_files(input: &Value) -> bool {
