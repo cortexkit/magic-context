@@ -927,6 +927,7 @@ impl ContextDb {
             now_ms,
         )
         .map(|stored| stored.candidates)
+        .map_err(|failed| failed.error)
     }
 
     /// [`Self::publish_summaries`], after deleting the session's summaries
@@ -942,15 +943,12 @@ impl ContextDb {
         recall: &Recall,
         obsolete_from: Option<i64>,
         now_ms: i64,
-    ) -> Result<PublishedSummaries, String> {
+    ) -> Result<PublishedSummaries, PublishFailed> {
         let mut connection = self.lock();
-        let transaction = connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|error| error.to_string())?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let withdrawn = obsolete_from
             .map(|sequence| Self::delete_compartments_in(&transaction, harness, session, sequence))
-            .transpose()
-            .map_err(|error| error.to_string())?
+            .transpose()?
             .unwrap_or_default();
         let mut ids = Vec::with_capacity(compartments.len());
         {
@@ -961,32 +959,29 @@ impl ContextDb {
                          end_message_id, title, content, p1, p2, p3, p4, importance,
                          episode_type, legacy, created_at, harness)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
-                )
-                .map_err(|error| error.to_string())?;
+                )?;
             for compartment in compartments.iter() {
                 // A summary with tiers is current; one without is the old flat form.
                 let legacy = i32::from(compartment.p1.as_deref().is_none_or(str::is_empty));
-                insert
-                    .execute(params![
-                        session,
-                        compartment.sequence as i64,
-                        compartment.start_message as i64,
-                        compartment.end_message as i64,
-                        compartment.start_message_id,
-                        compartment.end_message_id,
-                        compartment.title,
-                        compartment.content,
-                        compartment.p1,
-                        compartment.p2,
-                        compartment.p3,
-                        compartment.p4,
-                        compartment.importance.unwrap_or(50) as i64,
-                        compartment.episode_type,
-                        legacy,
-                        now_ms,
-                        harness,
-                    ])
-                    .map_err(|error| error.to_string())?;
+                insert.execute(params![
+                    session,
+                    compartment.sequence as i64,
+                    compartment.start_message as i64,
+                    compartment.end_message as i64,
+                    compartment.start_message_id,
+                    compartment.end_message_id,
+                    compartment.title,
+                    compartment.content,
+                    compartment.p1,
+                    compartment.p2,
+                    compartment.p3,
+                    compartment.p4,
+                    compartment.importance.unwrap_or(50) as i64,
+                    compartment.episode_type,
+                    legacy,
+                    now_ms,
+                    harness,
+                ])?;
                 ids.push(transaction.last_insert_rowid());
             }
         }
@@ -998,22 +993,24 @@ impl ContextDb {
             &ids,
             recall,
             now_ms,
-        )
-        .map_err(|error| error.to_string())?;
+        )?;
         let committed = match publication {
             Some(publication) => {
                 let ranges: Vec<(u64, u64)> = compartments
                     .iter()
                     .map(|compartment| (compartment.start_message, compartment.end_message))
                     .collect();
-                Some(
-                    turn_one::commit(&transaction, publication, &ids, &ranges, now_ms)
-                        .map_err(|error| error.to_string())?,
-                )
+                Some(turn_one::commit(
+                    &transaction,
+                    publication,
+                    &ids,
+                    &ranges,
+                    now_ms,
+                )?)
             }
             None => None,
         };
-        transaction.commit().map_err(|error| error.to_string())?;
+        transaction.commit()?;
         drop(connection);
         self.tell_withdrawn(&withdrawn);
         if let Some((publication, committed)) = publication.zip(committed.as_ref()) {
@@ -2099,6 +2096,32 @@ struct Withdrawn {
     projects: Vec<String>,
     /// How many observations about the person went.
     observations: usize,
+}
+
+/// Why a run's summaries were not stored.
+#[derive(Debug)]
+pub(crate) struct PublishFailed {
+    pub(crate) error: String,
+    /// The same summaries can never be stored: their publication is over, or
+    /// rows with their numbers are there already, as after a commit that
+    /// took effect but reported an error.
+    pub(crate) lasting: bool,
+}
+
+impl From<rusqlite::Error> for PublishFailed {
+    fn from(error: rusqlite::Error) -> Self {
+        let lasting = match &error {
+            rusqlite::Error::ToSqlConversionFailure(why) => why.is::<turn_one::Unpublishable>(),
+            rusqlite::Error::SqliteFailure(code, _) => {
+                code.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+            }
+            _ => false,
+        };
+        Self {
+            error: error.to_string(),
+            lasting,
+        }
+    }
 }
 
 pub(crate) struct PublishedSummaries {

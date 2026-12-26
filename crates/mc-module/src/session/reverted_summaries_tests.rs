@@ -72,6 +72,17 @@ impl Chat {
 
     /// The next run summarized messages `from` to `through`.
     async fn summarize(&mut self, from: u64, through: u64, now: i64) {
+        self.summarize_as(from, through, now, None).await;
+    }
+
+    /// [`Self::summarize`], with the first turn's `publication`.
+    async fn summarize_as(
+        &mut self,
+        from: u64,
+        through: u64,
+        now: i64,
+        publication: Option<crate::summary::two_pass::turn_one::Publication>,
+    ) {
         let entries = self.client.entries.lock().unwrap().clone();
         let compartment = serde_json::from_value(serde_json::json!({
             "sequence": self.session.summaries.last().map_or(0, |last| last.sequence + 1), "start_message": from, "end_message": through,
@@ -86,7 +97,7 @@ impl Chat {
                 ..Default::default()
             },
             source: run::PublicationSource::new(from, through + 1, &entries),
-            publication: None,
+            publication,
             continuation: None,
         };
         self.session
@@ -348,5 +359,73 @@ async fn a_summary_is_dropped_when_those_before_it_went_while_it_ran() {
         } else {
             assert_eq!(chat.held(), [0, 1, 2, 3]);
         }
+    }
+}
+
+/// A commit can take effect and still report an error. The rows are there
+/// then, so no later try can store them: the held summary is given up, the
+/// session takes the stored ones, and the next summary follows them.
+#[tokio::test(start_paused = true)]
+async fn a_held_summary_that_was_stored_after_all_blocks_no_later_one() {
+    let mut chat = Chat::new();
+    chat.sql(
+        "CREATE TRIGGER full BEFORE INSERT ON compartments
+             BEGIN SELECT RAISE(ABORT, 'the disk is full'); END;",
+    );
+    chat.summarize(7, 8, 100).await;
+    assert!(chat.session.has_pending_publication());
+    chat.sql(
+        "DROP TRIGGER full;
+         INSERT INTO compartments (session_id, harness, sequence, start_message, end_message,
+             start_message_id, end_message_id, title, content, p1, created_at)
+         SELECT session_id, harness, 3, 7, 8, 'm7', 'm8', 'New', 'New', 'New', 100
+           FROM compartments WHERE sequence = 0;",
+    );
+    chat.session
+        .retry_summary_publication(&chat.client, 200)
+        .await;
+    assert!(!chat.session.has_pending_publication());
+    assert_eq!(chat.held(), [0, 1, 2, 3]);
+    assert!(chat.session.summary_unshown);
+    chat.summarize(9, 10, 300).await;
+    assert_eq!(chat.held(), [0, 1, 2, 3, 4]);
+    assert_eq!(chat.rows().len(), 5);
+}
+
+/// A first turn whose send was released, or whose publication is over, can
+/// never store its summary. It is given up at once, and a later run
+/// summarizes the messages.
+#[tokio::test(start_paused = true)]
+async fn a_summary_whose_publication_is_over_is_given_up() {
+    use crate::summary::two_pass::turn_one::{Publication, Send};
+
+    for (state, commit_order) in [("revoked", "NULL"), ("dispatched", "1")] {
+        let mut chat = Chat::new();
+        chat.sql(&format!(
+            "INSERT INTO memory_publications (publication_id, project_path, source_session_id, commit_order)
+             VALUES ('pub', 'own', 's', {commit_order});
+             INSERT INTO memory_stage_attempts (stage_key, project_path, publication_id, run_attempt,
+                 stage, session_id, carrier, state, request_json, started_at)
+             VALUES ('key', 'own', 'pub', 1, 'turn_one', 's', 'child', '{state}', '{{}}', 1);"
+        ));
+        let publication = Publication {
+            send: Send {
+                publication_id: "pub".into(),
+                run_attempt: 1,
+                stage_key: "key".into(),
+                chunk: (7, 8),
+            },
+            project: "own".into(),
+            session: "s".into(),
+            blocks: Vec::new(),
+            candidates: Vec::new(),
+        };
+        chat.summarize_as(7, 8, 100, Some(publication)).await;
+        assert!(!chat.session.has_pending_publication(), "{state}");
+        assert_eq!(chat.session.app.failures, 1, "{state}");
+        assert_eq!(chat.held(), [0, 1, 2], "{state}");
+        assert_eq!(chat.rows().len(), 3, "{state}");
+        chat.summarize(7, 8, 200).await;
+        assert_eq!(chat.held(), [0, 1, 2, 3], "{state}");
     }
 }

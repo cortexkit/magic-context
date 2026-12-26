@@ -1193,13 +1193,17 @@ impl Session {
                 return None;
             }
         }
-        if let Err(error) = self.store_publication(&publication, now_ms) {
+        if let Err(failed) = self.store_publication(&publication, now_ms) {
+            publication.error = failed.error;
+            if failed.lasting {
+                self.give_up_unstorable(publication, now_ms);
+                return None;
+            }
             tracing::warn!(
                 session = %self.key.session,
-                %error,
+                error = %publication.error,
                 "ck-mc: session: storing summaries failed, retrying"
             );
-            publication.error = error;
             for delay in PUBLICATION_BACKOFF_MS {
                 tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
                 match self.publication_is_current(client, &publication).await {
@@ -1220,7 +1224,13 @@ impl Session {
                             .show_publication(client, settings, publication.result, now_ms)
                             .await;
                     }
-                    Err(error) => publication.error = error,
+                    Err(failed) => {
+                        publication.error = failed.error;
+                        if failed.lasting {
+                            self.give_up_unstorable(publication, now_ms);
+                            return None;
+                        }
+                    }
                 }
             }
             tracing::warn!(
@@ -1258,10 +1268,14 @@ impl Session {
                 return None;
             }
         }
-        if let Err(error) = self.store_publication(&publication, now_ms) {
+        if let Err(failed) = self.store_publication(&publication, now_ms) {
             let mut publication = publication;
-            publication.error = error;
-            self.pending_publication = Some(publication);
+            publication.error = failed.error;
+            if failed.lasting {
+                self.give_up_unstorable(*publication, now_ms);
+            } else {
+                self.pending_publication = Some(publication);
+            }
             return None;
         }
         tracing::info!(
@@ -1316,6 +1330,29 @@ impl Session {
             publication.error
         );
         self.record_summary_failure(error);
+        self.wrapup_without_publication(now_ms, super::wrapup_retry::Cause::Failure);
+    }
+
+    /// Give up a summary that can never be stored. While it was held, no
+    /// other summary could start; a later run reads its messages again.
+    fn give_up_unstorable(&mut self, publication: PendingPublication, now_ms: i64) {
+        tracing::warn!(
+            session = %self.key.session,
+            error = %publication.error,
+            "ck-mc: session: discarding a summary that can't be stored"
+        );
+        // When an earlier try was stored after all, the rows are there and
+        // the session doesn't know them: the next summary would then collide
+        // with them as this one did.
+        let before = self.summarized_through();
+        if self.load_summaries() && self.summarized_through() > before {
+            self.summary_unshown = true;
+            self.note_stretch_check();
+        }
+        self.record_summary_failure(format!(
+            "discarding a summary that can't be stored: {}",
+            publication.error
+        ));
         self.wrapup_without_publication(now_ms, super::wrapup_retry::Cause::Failure);
     }
 
@@ -1405,7 +1442,7 @@ impl Session {
         &self,
         publication: &PendingPublication,
         now_ms: i64,
-    ) -> Result<(), String> {
+    ) -> Result<(), crate::context_db::PublishFailed> {
         if let Some(db) = &self.db {
             let reverted = self.reverted_summaries.map(|reverted| reverted.sequence());
             let obsolete_from = reverted.into_iter().chain(self.damaged_summaries_from);

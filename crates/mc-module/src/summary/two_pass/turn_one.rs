@@ -606,13 +606,25 @@ impl Committed {
     }
 }
 
+/// Why a publication can never be committed: trying it again changes nothing.
+#[derive(Debug)]
+pub(crate) struct Unpublishable(String);
+
+impl std::fmt::Display for Unpublishable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unpublishable {}
+
 /// Commit a first turn's publication inside the transaction that stores its
 /// summaries (`compartment_ids` and `ranges`, in reply order): the
 /// publication commits exactly once with the next commit order, the send
 /// becomes `published`, each new summary is counted once in the activity
 /// ledger, and the facts become candidates with the lines they cite. Fails
-/// when the publication already committed or its send was released, which
-/// rolls the summaries back too.
+/// with [`Unpublishable`] when the publication already committed or its send
+/// was released, which rolls the summaries back too.
 pub fn commit(
     tx: &Transaction<'_>,
     publication: &Publication,
@@ -629,9 +641,9 @@ pub fn commit(
         )
         .optional()?;
     if matches!(state.as_deref(), Some("revoked" | "expired" | "superseded")) {
-        return Err(rusqlite::Error::ToSqlConversionFailure(
-            "the first turn's send was released before publication".into(),
-        ));
+        return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+            Unpublishable("the first turn's send was released before publication".into()),
+        )));
     }
     let changed = tx.execute(
         "UPDATE memory_publications
@@ -641,13 +653,12 @@ pub fn commit(
         params![now_ms, send.publication_id],
     )?;
     if changed != 1 {
-        return Err(rusqlite::Error::ToSqlConversionFailure(
-            format!(
+        return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+            Unpublishable(format!(
                 "memory publication {} is already committed",
                 send.publication_id
-            )
-            .into(),
-        ));
+            )),
+        )));
     }
     let commit_order: i64 = tx.query_row(
         "SELECT commit_order FROM memory_publications WHERE publication_id = ?1",
