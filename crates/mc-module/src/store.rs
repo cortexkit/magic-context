@@ -23,6 +23,7 @@ use std::time::Duration;
 use cortexkit_role_compaction::read::SessionRef;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::memory_profile::MemoryContext;
 use crate::summary::head::Baseline;
@@ -265,7 +266,7 @@ pub struct Store {
     /// Saving before a view is handed to the runner and after the notice job
     /// often writes identical state. Keep one successful value, not an unbounded
     /// per-session cache, so the second call need not encode or write it again.
-    last_saved: Mutex<Option<(SessionRef, Durable)>>,
+    last_saved: Mutex<Option<LastSaved>>,
     app_read: Option<crate::app_read::AppRead>,
     text_cache: Mutex<crate::store_text::Cache>,
     #[cfg(test)]
@@ -291,6 +292,16 @@ pub struct Store {
     // lives on a sidecar so it never interferes with SQLite's database locks.
     _lease: std::fs::File,
     pub(crate) path: PathBuf,
+}
+
+/// The state the store saved last, and whose it is.
+struct LastSaved {
+    key: SessionRef,
+    state: Durable,
+    /// The digest of the text the row holds. A state also has fields that
+    /// are not saved, such as whether the runner accepted a view: when only
+    /// those changed, the states differ but the row would not.
+    text: [u8; 32],
 }
 
 // SQLite INTEGER is signed; reject out-of-range values rather than changing
@@ -989,7 +1000,7 @@ impl Store {
         } else {
             clear_rows(&mut connection, key)?
         };
-        if saved.as_ref().is_some_and(|(old, _)| old == key) {
+        if saved.as_ref().is_some_and(|last| last.key == *key) {
             *saved = None;
         }
         *cached = Default::default();
@@ -1069,7 +1080,7 @@ impl Store {
         let mut connection = self.lock();
         let set_aside = saved_state::set_aside(&mut connection, key)?;
         // Both may name rows that have just changed or are known to be gone.
-        if saved.as_ref().is_some_and(|(old, _)| old == key) {
+        if saved.as_ref().is_some_and(|last| last.key == *key) {
             *saved = None;
         }
         *cached = Default::default();
@@ -1249,7 +1260,7 @@ impl Store {
         if move_checksum.is_none()
             && saved
                 .as_ref()
-                .is_some_and(|(old_key, old)| old_key == key && old == state)
+                .is_some_and(|last| last.key == *key && last.state == *state)
         {
             return Ok(true);
         }
@@ -1268,6 +1279,24 @@ impl Store {
         } else {
             crate::store_text::encode(state, &mut next_cache)
         };
+        let digest: [u8; 32] = Sha256::digest(text.as_bytes()).into();
+        let last = LastSaved {
+            key: key.clone(),
+            state: state.clone(),
+            text: digest,
+        };
+        // A stop made without the chat's worker also tells the apps below, so
+        // it goes on even when the row would stay as it is.
+        if move_checksum.is_none()
+            && !cold_stop
+            && saved
+                .as_ref()
+                .is_some_and(|last| last.key == *key && last.text == digest)
+        {
+            *saved = Some(last);
+            *cached = next_cache;
+            return Ok(true);
+        }
         let mut connection = self.lock();
         if move_checksum.is_some() {
             connection
@@ -1359,7 +1388,7 @@ impl Store {
             .and_then(|_| transaction.commit())
             .map_err(|error| format!("session {}: saving its state failed: {error}", key.session));
         if result.is_ok() {
-            *saved = Some((key.clone(), state.clone()));
+            *saved = Some(last);
             *cached = next_cache;
             if let Some(app) = &self.app_read {
                 if cold_stop {
