@@ -28,6 +28,10 @@ use crate::memory_writes::{
 /// don't let a new row be filed under its tag.
 pub const NOT_IN_PROFILE: &str = "category_not_in_profile";
 
+/// The reason a revision is refused whose text another live memory of the
+/// category already has. The receipt names that memory.
+pub const TEXT_REPEATS: &str = "text_already_stored";
+
 /// What a decision did, in the plugin's `ApplierReceipt` shape, so either
 /// side reads a receipt the other recorded.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -690,12 +694,14 @@ pub fn revision_failed(
 /// loss and the fact is retried. `edit` rewrites the survivor; `merge`
 /// rewrites the survivor and archives the other sources as superseded by
 /// it; `replaces` inserts a new memory and archives the source as superseded
-/// by it. Kept clauses keep their evidence, and the survivor inherits the
-/// sources' safety assessment. An `edit` or `replaces` writes the fact the
-/// summarized session learned, so its memory records `line`, that session
-/// folder's git line; a `merge` survivor carries the line its sources share,
-/// or none ([`crate::memory_line`]). It ends when the last of its sources
-/// would, unless the merged text states an end date of its own.
+/// by it. A text another live memory of the category already has is refused,
+/// and the fact stays pending with that memory named. Kept clauses keep their
+/// evidence, and the survivor inherits the sources' safety assessment. An
+/// `edit` or `replaces` writes the fact the summarized session learned, so its
+/// memory records `line`, that session folder's git line; a `merge` survivor
+/// carries the line its sources share, or none ([`crate::memory_line`]). It
+/// ends when the last of its sources would, unless the merged text states an
+/// end date of its own.
 pub fn commit_revision(
     conn: &mut Connection,
     decision: &Revision,
@@ -798,6 +804,50 @@ pub(super) fn commit_revision_as(
     if !crate::memory_writes::background_category_allowed(tx, &source_ids, &survivor.category_id)? {
         return Ok(failure(tx, &request, "category_visibility_widened", false)?);
     }
+    // Live memories are unique per owner, category and text, so writing a
+    // repeat would fail the store and with it the rest of the reply.
+    let hash = normalized_hash(&decision.final_text);
+    let repeated = crate::memory_writes::person::live_duplicate(
+        tx,
+        &crate::memory_writes::person::OwnerRef {
+            level: survivor.level.clone(),
+            owner_id: survivor.owner_id.clone(),
+        },
+        &survivor.category_id,
+        &hash,
+        survivor.id,
+    )?
+    // The other sources are archived below, before the text is written.
+    .filter(|id| !source_ids.contains(id));
+    if let Some(repeated) = repeated {
+        return Ok(record(
+            tx,
+            &request,
+            Receipt::new(
+                "decided_pending",
+                TEXT_REPEATS,
+                Some(repeated),
+                adoption(request.operation),
+            ),
+        )?);
+    }
+    // The sources that don't stay leave first: one of them may hold the text
+    // the survivor takes. Each memory's revision rises before the rest of its
+    // change, so the whole change is captured for the user's other computers
+    // under that one new revision ([`crate::replica`]).
+    let replaced = |source: &Source| decision.action == "replaces" || source.id != survivor.id;
+    for source in current.iter().filter(|source| replaced(source)) {
+        let row = get_memory(tx, source.id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        tx.execute(
+            "UPDATE memories SET revision = revision + 1 WHERE id = ?1",
+            params![source.id],
+        )?;
+        archive(tx, &row, Some(&decision.action))?;
+        tx.execute(
+            "DELETE FROM memory_embeddings WHERE memory_id = ?1",
+            params![source.id],
+        )?;
+    }
     let survivor_id = if decision.action == "replaces" {
         let expires: Option<i64> = tx.query_row(
             "SELECT expires_at FROM memories WHERE id = ?1",
@@ -868,20 +918,12 @@ pub(super) fn commit_revision_as(
         }
     }
     for source in &current {
-        // Each memory's revision rises before the rest of its change, so the
-        // whole change is captured for the user's other computers under that
-        // one new revision ([`crate::replica`]).
         if source.id == survivor_id {
             tx.execute(
                 "UPDATE memories SET revision = revision + 1 WHERE id = ?1",
                 params![source.id],
             )?;
-            update_content(
-                tx,
-                source.id,
-                &decision.final_text,
-                &normalized_hash(&decision.final_text),
-            )?;
+            update_content(tx, source.id, &decision.final_text, &hash)?;
             if decision.action == "merge" {
                 crate::memory_levels::Expiry::replacing_rows(tx, &source_ids)?
                     .write(tx, source.id)?;
@@ -890,16 +932,6 @@ pub(super) fn commit_revision_as(
                 set_end_date(tx, source.id, date)?;
             }
         } else {
-            let row = get_memory(tx, source.id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-            tx.execute(
-                "UPDATE memories SET revision = revision + 1 WHERE id = ?1",
-                params![source.id],
-            )?;
-            archive(tx, &row, Some(&decision.action))?;
-            tx.execute(
-                "DELETE FROM memory_embeddings WHERE memory_id = ?1",
-                params![source.id],
-            )?;
             tx.execute(
                 "UPDATE memories SET superseded_by_memory_id = ?2 WHERE id = ?1",
                 params![source.id, survivor_id],

@@ -105,3 +105,98 @@ fn a_revision_of_a_safety_rule_leaves_a_safety_rule() {
     let receipt = revise(&mut conn, "replaces", &[ordinary], "Builds run on macOS.").unwrap();
     assert_eq!(safety(&conn, receipt.memory_id.unwrap()), (Some(0), 50));
 }
+
+fn stored(conn: &Connection, id: i64) -> (String, String, i64) {
+    let row = get_memory(conn, id).unwrap().unwrap();
+    (row.content, row.status, row.revision)
+}
+
+/// Another live memory already has the text a revision would write. Only
+/// that decision is refused, naming the memory, and nothing changes.
+#[test]
+fn a_revision_that_repeats_another_memory_is_refused_alone() {
+    for action in ["edit", "replaces", "merge"] {
+        let mut conn = crate::context_db::ContextDb::fresh_in_memory();
+        let first = memory(&mut conn, "Uploads are capped at 5 MB.");
+        let second = memory(&mut conn, "Uploads have a size cap.");
+        let other = memory(&mut conn, "Uploads are capped at 10 MB.");
+        let ids = [first, second];
+        let sources = if action == "merge" {
+            &ids[..]
+        } else {
+            &ids[..1]
+        };
+        let before = [first, second, other].map(|id| stored(&conn, id));
+        // It repeats the other one in all but case and spacing.
+        let receipt = revise(&mut conn, action, sources, "uploads are  capped at 10 MB.").unwrap();
+        assert_eq!(
+            (receipt.state.as_str(), receipt.reason.as_str()),
+            ("decided_pending", TEXT_REPEATS),
+            "{action}"
+        );
+        assert_eq!(receipt.memory_id, Some(other), "{action}");
+        let after = [first, second, other].map(|id| stored(&conn, id));
+        assert_eq!(after, before, "{action}");
+        let rows: i64 = conn
+            .query_row("SELECT count(*) FROM memories", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 3, "{action}");
+    }
+}
+
+/// An archived memory, or one of another category, with the text is no
+/// repeat.
+#[test]
+fn a_revision_may_take_the_text_of_an_archived_or_differently_filed_memory() {
+    for change in [
+        "status = 'archived'",
+        "category = 'swe:architecture', origin_category = 'ARCHITECTURE'",
+    ] {
+        let mut conn = crate::context_db::ContextDb::fresh_in_memory();
+        let first = memory(&mut conn, "Uploads are capped at 5 MB.");
+        let other = memory(&mut conn, "Uploads are capped at 10 MB.");
+        conn.execute(
+            &format!("UPDATE memories SET {change} WHERE id = ?1"),
+            [other],
+        )
+        .unwrap();
+        let receipt = revise(&mut conn, "edit", &[first], "Uploads are capped at 10 MB.").unwrap();
+        assert_eq!(receipt.state, "applied", "{change}");
+    }
+}
+
+/// The text a revision writes may be one of its own sources' texts: the
+/// source it replaces, in other case or spacing, or one it merges away.
+#[test]
+fn a_revision_may_take_the_text_of_a_memory_it_archives() {
+    let mut conn = crate::context_db::ContextDb::fresh_in_memory();
+    let first = memory(&mut conn, "uploads are capped at 5 MB.");
+    let receipt = revise(
+        &mut conn,
+        "replaces",
+        &[first],
+        "Uploads are capped at 5 MB.",
+    )
+    .unwrap();
+    assert_eq!(receipt.state, "applied", "{receipt:?}");
+    let replacement = receipt.memory_id.unwrap();
+    assert_ne!(replacement, first);
+    let archived = get_memory(&conn, first).unwrap().unwrap();
+    assert_eq!(
+        (archived.status.as_str(), archived.revision),
+        ("archived", 2)
+    );
+    assert_eq!(archived.superseded_by_memory_id, Some(replacement));
+
+    let second = memory(&mut conn, "Uploads have a size cap of 5 MB.");
+    let text = "Uploads have a size cap of 5 MB.";
+    let receipt = revise(&mut conn, "merge", &[replacement, second], text).unwrap();
+    assert_eq!(receipt.memory_id, Some(replacement), "{receipt:?}");
+    assert_eq!(
+        stored(&conn, replacement),
+        (text.into(), "active".into(), 2)
+    );
+    let archived = get_memory(&conn, second).unwrap().unwrap();
+    assert_eq!(archived.status, "archived");
+    assert_eq!(archived.superseded_by_memory_id, Some(replacement));
+}

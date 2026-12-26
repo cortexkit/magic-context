@@ -1595,6 +1595,85 @@ async fn send_reply_contract_recovered_fact_check_applies_the_paused_runs_verdic
     assert_eq!(*after.reads.lock().unwrap(), ["run", "run", "kept-run"]);
 }
 
+/// A rewrite whose text another memory already has is refused alone: the
+/// facts behind it in the same reply are saved in the same pass.
+#[tokio::test(start_paused = true)]
+async fn a_repeating_rewrite_leaves_the_facts_behind_it_to_be_saved() {
+    use crate::summary::run::never_ran_tests::{active, completed, Client};
+    let (_dir, db, job) = store_with_candidates();
+    let evidence = "Releases do not need one reviewer any more.";
+    let kept = "Release notes go in the changelog.";
+    db.with_connection(|conn| {
+        for (id, content) in [
+            (42, format!("Releases need one reviewer.\n{kept}")),
+            (43, kept.to_owned()),
+        ] {
+            conn.execute(
+                "INSERT INTO memories(id, level, owner_id, category, origin_category, content, normalized_hash,
+                     first_seen_at, created_at, updated_at, last_seen_at)
+                  VALUES (?1, 'project', 'project', 'swe:constraints', 'CONSTRAINTS', ?2, ?3, 1, 1, 1, 1)",
+                params![id, content, crate::memory_writes::normalized_hash(&content)],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO memory_fact_blocks(publication_id, source_session_id, start_ordinal, end_ordinal, role, parts_json, joined_text)
+             VALUES (?1, 'head', 1, 1, 'user', ?2, ?3)",
+            params![job.continuation.publication_id, json!([evidence]).to_string(), evidence],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO memory_fact_block_links(fact_id, block_id) VALUES (1, 1);
+             UPDATE memory_pending_facts SET anchor_known = 1 WHERE id = 1;",
+        )
+        .unwrap();
+    });
+    let reply = json!({"result": {"step": "turn_two", "decisions": [
+        {"fact_id": 1, "action": "edit", "check": "remove an outdated rule", "target_id": 42,
+         "revision": 1, "removed": [{"memory_id": 42, "clause": 1, "block": 1, "excerpt": evidence}],
+         "kept": [{"memory_id": 42, "clause": 2}], "final_text": kept},
+        {"fact_id": 2, "action": "new", "check": "new fact"}
+    ]}})
+    .to_string();
+    let client = Client::new(
+        vec![active()],
+        vec![
+            completed(reply),
+            completed(r#"{"verdicts":[{"id":"[42,1,1]","verdict":"yes"}]}"#),
+            completed(r#"{"verdicts":[{"id":"[42,1,2]","verdict":"no"}]}"#),
+        ],
+    );
+    run(&client, &db, &job).await;
+    assert_eq!(
+        ledger(&db),
+        (
+            vec![
+                ("decided_pending".into(), 0, None),
+                ("applied".into(), 0, None)
+            ],
+            vec!["resolved".into()]
+        )
+    );
+    db.with_connection(|conn| {
+        let refused: (String, i64) = conn
+            .query_row(
+                "SELECT reason, matched_memory_id FROM memory_pending_facts WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(refused, (applier::TEXT_REPEATS.into(), 43));
+        let saved: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM memories WHERE content = 'Crates are named mc-*.'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(saved, 1);
+    });
+}
+
 #[tokio::test(start_paused = true)]
 async fn confirmed_turn_two_timeout_cancel_releases_the_reservations() {
     use crate::summary::run::never_ran_tests::{active, Client};
