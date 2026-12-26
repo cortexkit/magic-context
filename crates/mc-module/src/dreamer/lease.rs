@@ -300,9 +300,18 @@ pub fn decode_yield(bytes: &[u8]) -> Result<bool, LeaseError> {
 /// Tests replace it ([`super::engine::Engine::with_clock`]).
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
-/// The operating system's monotonic clock, the one Entorhinal stamps its
-/// notices with: `CLOCK_MONOTONIC` through `clock_gettime` on Linux and
-/// macOS, `GetTickCount64` on Windows, in milliseconds. Never wall time,
+/// The clock Entorhinal stamps its notices with on this system. It must keep
+/// running while the computer sleeps: a holder that wakes up would otherwise
+/// find its window as open as before, although another computer may have
+/// taken the role meanwhile. `CLOCK_MONOTONIC` does so on macOS but stops on
+/// Linux, where `CLOCK_BOOTTIME` is the one that runs on.
+#[cfg(target_os = "linux")]
+pub(super) const LEASE_CLOCK: nix::time::ClockId = nix::time::ClockId::CLOCK_BOOTTIME;
+#[cfg(all(unix, not(target_os = "linux")))]
+pub(super) const LEASE_CLOCK: nix::time::ClockId = nix::time::ClockId::CLOCK_MONOTONIC;
+
+/// The monotonic clock Entorhinal stamps its notices with, in milliseconds:
+/// `LEASE_CLOCK` on Unix, `GetTickCount64` on Windows. Never wall time,
 /// which can step, and never `std::time::Instant`, which on macOS reads
 /// another clock that stops while the computer sleeps. A clock that can't
 /// be read answers the end of time, so every acting window counts as
@@ -310,7 +319,7 @@ pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 pub fn monotonic_ms() -> u64 {
     #[cfg(unix)]
     {
-        match nix::time::clock_gettime(nix::time::ClockId::CLOCK_MONOTONIC) {
+        match nix::time::clock_gettime(LEASE_CLOCK) {
             Ok(now) => (now.tv_sec() as u64)
                 .saturating_mul(1_000)
                 .saturating_add(now.tv_nsec() as u64 / 1_000_000),

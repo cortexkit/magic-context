@@ -468,3 +468,12 @@ fn the_monotonic_clock_moves_forward() {
     assert!(first > 0 && first != u64::MAX);
     assert!(second >= first);
 }
+
+/// The published samples name the clock (`testdata/role-lease-v1.5/README.md`).
+/// A computer that never slept reads the same time on both clocks, so only
+/// the choice itself can be checked here.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_window_is_read_on_the_clock_that_counts_sleep() {
+    assert_eq!(LEASE_CLOCK, nix::time::ClockId::CLOCK_BOOTTIME);
+}
