@@ -26,6 +26,7 @@ import {
     rerankSearchResults,
 } from "./search-rerank";
 import { initializeDatabase } from "./storage-db";
+import marked from "./testdata/synapse-models-list/both-tasks-marked.json";
 
 const fingerprint = "a".repeat(64);
 const catalog = {
@@ -56,7 +57,7 @@ function session(response: unknown, reject = false): RerankSession {
             if (reject) throw response;
             return response;
         }),
-        lane: { fingerprint, tableEpoch: 2 },
+        lane: { model: RERANK_MODEL, fingerprint, tableEpoch: 2 },
         identity,
     };
 }
@@ -187,30 +188,70 @@ test("candidate recipe preserves UTF-8 and its byte budgets", () => {
     expect(text).not.toContain("�");
 });
 
-test("pins certified catalog fingerprint and orders raw logits with stable ties in one call", async () => {
-    expect(pinReranker({ result: catalog })).toEqual({ fingerprint, tableEpoch: 2 });
+test("keeps the certified legacy lane when no task is marked", () => {
+    expect(pinReranker({ result: catalog })).toEqual({
+        model: RERANK_MODEL,
+        fingerprint,
+        tableEpoch: 2,
+    });
+});
+
+test("sends the marked, enabled, uncertified reranker pin and sorts logits with stable ties", async () => {
+    const model = "gte-reranker-modernbert-base-metal-f16";
+    const markedFingerprint = "73d1b58a381d32fe38875d824b947b5f93312354db66e0e9ec9e7ac4dd30877f";
     let calls = 0;
-    const current = {
-        ...session(response),
-        client: client((method, params) => {
+    const current = await prepareReranker(
+        "git:test",
+        "s",
+        undefined,
+        client((method, params) => {
+            if (method === "models.list") return marked.response;
             calls++;
             expect(method).toBe("rerank.score");
             expect(params).toEqual({
-                model: RERANK_MODEL,
+                model,
                 query: "How does this work?",
                 candidates: texts,
-                required_fingerprint: fingerprint,
+                required_fingerprint: markedFingerprint,
                 allow_equivalent: false,
                 max_queue_ms: 100,
                 deadline_ms: 1500,
             });
-            return { result: response };
+            return { result: { ...response, fingerprint: markedFingerprint } };
         }),
-    };
+    );
+    if (!current) throw new Error("expected an admitted reranker");
     expect(
         await rerankSearchResults(current, "How does this work?", baseline, pool, texts, 10),
     ).toEqual([pool[1], pool[2], pool[0]]);
     expect(calls).toBe(1);
+});
+
+test("rejects a disabled marked lane even if certified", () => {
+    const { result } = marked.response;
+    const models = result.models.map((row) =>
+        row.default_for_task === "rerank"
+            ? { ...row, certified: true, serving_admission: "disabled" }
+            : row,
+    );
+    expect(() => pinReranker({ result: { ...result, models } })).toThrow("no_serving_model");
+});
+
+test("rejects two marks even when only one marked lane is enabled", () => {
+    const { result } = marked.response;
+    const models = result.models.map((row, i) =>
+        i === 0 ? { ...row, default_for_task: "rerank", serving_admission: "disabled" } : row,
+    );
+    expect(() => pinReranker({ result: { ...result, models } })).toThrow("no_serving_model");
+});
+
+test("an embed mark without a rerank mark does not allow fighting the catalog with the old id", () => {
+    const result = marked.response.result;
+    const models = [
+        ...result.models.filter((row) => row.default_for_task === "embed"),
+        ...catalog.models,
+    ];
+    expect(() => pinReranker({ result: { ...result, models } })).toThrow("no_serving_model");
 });
 
 for (const code of [

@@ -809,7 +809,15 @@ async function runHealthChecks(options: {
     }
 
     const loadedConfig = loadPiConfig({ cwd: options.cwd });
-    add(results, "info", rerankConfigSummary(loadedConfig.config.rerank));
+    add(
+        results,
+        "info",
+        await rerankConfigSummary(
+            loadedConfig.config.rerank,
+            options.cwd,
+            loadedConfig.config.subc?.connection_file,
+        ),
+    );
     if (loadedConfig.warnings.length > 0) {
         for (const warning of loadedConfig.warnings.slice(0, 4)) add(results, "warn", warning);
         if (loadedConfig.warnings.length > 4) {

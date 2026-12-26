@@ -1686,7 +1686,13 @@ export async function runDoctor(
         // load and report them without bailing on the doctor run.
         try {
             const result = loadPluginConfig(process.cwd());
-            log.info(rerankConfigSummary(result.rerank));
+            log.info(
+                await rerankConfigSummary(
+                    result.rerank,
+                    process.cwd(),
+                    result.subc?.connection_file,
+                ),
+            );
             autoUpdateEnabled = result.auto_update !== false;
             checkConfiguredVariantCatalog(result, hostGeneration, warn);
             // OpenCode 1 and 2 both read the opencode harness blocks.
@@ -1706,7 +1712,7 @@ export async function runDoctor(
         }
     } else {
         warn(`No magic-context.jsonc found — using defaults`);
-        log.info(rerankConfigSummary());
+        log.info(await rerankConfigSummary(undefined, process.cwd()));
         log.info("  Run 'setup' to create one with model recommendations");
     }
 

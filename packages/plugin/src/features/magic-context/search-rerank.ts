@@ -7,6 +7,7 @@ import type { Database } from "../../shared/sqlite";
 import { buildCanonicalChunkTextFromFts } from "./compartment-chunk-embedding";
 import type { SynapseClientLike } from "./memory/embedding-synapse";
 import type { UnifiedSearchResult } from "./search";
+import { selectSynapseModel, synapseModelAdmitted, synapseModelId } from "./synapse-models";
 
 export const RERANK_MODEL = "gte-reranker-modernbert-base-f32";
 export const RERANK_LANE_LIMIT = 25;
@@ -138,6 +139,7 @@ export function candidateText(
 }
 
 export interface PinnedReranker {
+    model: string;
     fingerprint: string;
     tableEpoch: number;
 }
@@ -159,23 +161,22 @@ function unwrap(value: unknown): Record<string, unknown> {
 }
 export function pinReranker(value: unknown): PinnedReranker {
     const body = unwrap(value);
-    const models = body.models as {
-        model_id?: string;
-        certified?: boolean;
-        fingerprints?: unknown[];
-    }[];
-    const model = Array.isArray(models)
-        ? models.find((row) => row?.model_id === RERANK_MODEL)
-        : null;
+    if (!Array.isArray(body.models) || !Number.isSafeInteger(body.table_epoch))
+        throw new RerankFailure("catalog_validation");
+    const { row, legacy } = selectSynapseModel(body.models, "rerank", RERANK_MODEL);
+    if (!row || !synapseModelAdmitted(row, legacy, row.certified === true))
+        throw new RerankFailure("no_serving_model");
+    const model = synapseModelId(row);
+    const fingerprints = row.fingerprints;
     if (
-        model?.certified !== true ||
-        model.fingerprints?.length !== 1 ||
-        typeof model.fingerprints[0] !== "string" ||
-        !/^[a-f0-9]{64}$/.test(model.fingerprints[0]) ||
-        !Number.isSafeInteger(body.table_epoch)
+        !model ||
+        !Array.isArray(fingerprints) ||
+        fingerprints.length !== 1 ||
+        typeof fingerprints[0] !== "string" ||
+        !/^[a-f0-9]{64}$/.test(fingerprints[0])
     )
         throw new RerankFailure("catalog_validation");
-    return { fingerprint: model.fingerprints[0], tableEpoch: body.table_epoch as number };
+    return { model, fingerprint: fingerprints[0], tableEpoch: body.table_epoch as number };
 }
 
 const loggedReasons = new Set<string>();
@@ -227,6 +228,37 @@ async function connect(connectionFile: string): Promise<SynapseClientLike> {
         void connection.catch(() => connections.delete(connectionFile));
     }
     return bounded(connection);
+}
+
+function rerankIdentity(projectRoot: string, sessionId: string): RerankSession["identity"] {
+    return { project_root: projectRoot, harness: "magic-context", session: sessionId };
+}
+
+async function requestRerankerPin(client: SynapseClientLike, identity: RerankSession["identity"]) {
+    return pinReranker(
+        await bounded(
+            client.call(
+                "synapse",
+                "models.list",
+                {},
+                { timeoutMs: DEADLINE_MS, targetKind: "management_surface", identity },
+            ),
+        ),
+    );
+}
+
+/** Only an answered catalog can tell doctor that no model accepts reranking requests. */
+export async function synapseRerankHasNoModel(
+    projectRoot: string,
+    connectionFile = getDefaultSubcConnectionFile(),
+): Promise<boolean> {
+    try {
+        const client = await connect(connectionFile);
+        await requestRerankerPin(client, rerankIdentity(projectRoot, "doctor"));
+        return false;
+    } catch (error) {
+        return error instanceof RerankFailure && error.reason === "no_serving_model";
+    }
 }
 export interface RerankSession {
     client: SynapseClientLike;
@@ -359,22 +391,9 @@ export async function prepareReranker(
     try {
         if (injectedClient === null) throw new RerankFailure("missing_synapse");
         const client = injectedClient ?? (await connect(daemonFile));
-        const identity = {
-            project_root: projectRoot,
-            harness: "magic-context",
-            session: sessionId,
-        };
+        const identity = rerankIdentity(projectRoot, sessionId);
         catalogRequested = true;
-        const lane = pinReranker(
-            await bounded(
-                client.call(
-                    "synapse",
-                    "models.list",
-                    {},
-                    { timeoutMs: DEADLINE_MS, targetKind: "management_surface", identity },
-                ),
-            ),
-        );
+        const lane = await requestRerankerPin(client, identity);
         if (rememberAbsence) synapseRetryAt.delete(daemonFile);
         return { client, lane, identity };
     } catch (error) {
@@ -423,7 +442,7 @@ export async function rerankSearchResults(
                         "synapse",
                         "rerank.score",
                         {
-                            model: RERANK_MODEL,
+                            model: session.lane.model,
                             query,
                             candidates: texts,
                             required_fingerprint: session.lane.fingerprint,
