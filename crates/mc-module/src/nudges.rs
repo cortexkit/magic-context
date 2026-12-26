@@ -1060,7 +1060,7 @@ mod tests {
         let entries = vec![
             counted_text(1, Role::User, "Initial task", 5_000),
             say,
-            counted_tool(3, "MCP_Notify", 26_000),
+            counted_tool(3, "question", 26_000),
             counted_tool(4, "read", 32_000),
         ];
         let measurement = measure_entries(entries, &lanes::Edited::default());

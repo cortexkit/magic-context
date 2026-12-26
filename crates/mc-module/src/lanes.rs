@@ -21,7 +21,7 @@ use crate::neutral::{
     has_carried_host_frames, is_finished, is_known, is_unkept_notice,
     protects_from_automatic_reclaim, protects_from_explicit_drop, without_tool_prefix,
 };
-use crate::spoken::is_person_facing_tool;
+use crate::spoken::is_person_facing;
 use crate::tokens;
 
 pub(crate) mod media;
@@ -596,7 +596,7 @@ pub fn protected_tool_parts(index: &Index, counts: &BTreeMap<String, u64>) -> BT
             let PartBody::Tool(tool) = &part.body else {
                 continue;
             };
-            if protects_tool(&tool.name, &mut left) {
+            if protects_tool(tool, &mut left) {
                 protected.insert((entry.mid.clone(), part.id.clone()));
             }
         }
@@ -604,11 +604,14 @@ pub fn protected_tool_parts(index: &Index, counts: &BTreeMap<String, u64>) -> BT
     protected
 }
 
-fn protects_tool(name: &str, left: &mut BTreeMap<String, u64>) -> bool {
-    if is_person_facing_tool(name) {
+fn protects_tool(tool: &ToolPart, left: &mut BTreeMap<String, u64>) -> bool {
+    if is_person_facing(tool) {
         return true;
     }
-    if let Some(count) = left.get_mut(&normalize_tool_name(name)).filter(|n| **n > 0) {
+    if let Some(count) = left
+        .get_mut(&normalize_tool_name(&tool.name))
+        .filter(|n| **n > 0)
+    {
         *count -= 1;
         return true;
     }
@@ -653,7 +656,7 @@ pub fn far_behind_bookmark(context: &Context, usable_window: u64) -> u64 {
         context,
         usable_window,
         |entry, part| {
-            matches!(&part.body, PartBody::Tool(tool) if !is_person_facing_tool(&tool.name))
+            matches!(&part.body, PartBody::Tool(tool) if !is_person_facing(tool))
                 && !has_carried_host_frames(entry)
         },
         starts_user_turn,
@@ -991,9 +994,7 @@ fn tool_parts<'a>(
         .filter(|entry| !protects_from_automatic_reclaim(entry))
         .flat_map(|entry| {
             crate::neutral::carried_parts(entry).filter_map(move |part| match &part.body {
-                PartBody::Tool(tool) if !is_person_facing_tool(&tool.name) => {
-                    Some((entry, part, tool))
-                }
+                PartBody::Tool(tool) if !is_person_facing(tool) => Some((entry, part, tool)),
                 _ => None,
             })
         })
@@ -1370,7 +1371,7 @@ pub(crate) fn attachment_results(index: &Index, edited: &Edited, documents: bool
             PartBody::Tool(tool) => {
                 (tool.status == ToolStatus::Completed || (documents && is_finished(&tool.status)))
                     && !tool.provider_executed
-                    && !is_person_facing_tool(&tool.name)
+                    && !is_person_facing(tool)
                     && part.seal == Seal::None
                     && (!documents || media::can_replace_output(tool))
                     && (image_attachments(tool) > 0
@@ -2054,19 +2055,32 @@ mod tests {
             entry(
                 2,
                 Role::Assistant,
-                vec![tool(2, "MCP_Notify", json!({"action":"list"}))],
+                vec![
+                    tool(2, "MCP_Notify", json!({"action":"list"})),
+                    tool(3, "ask", json!({"question":"Keep the old name?"})),
+                    tool(
+                        4,
+                        "mcp_ask",
+                        json!({"action":"create","question":"Which one?"}),
+                    ),
+                    tool(5, "question", json!({"questions":[]})),
+                    tool(6, "AskUserQuestion", json!({"questions":[]})),
+                ],
             ),
             entry(
                 3,
                 Role::Assistant,
-                vec![tool(3, "bash", json!({"command":"echo done"}))],
+                vec![
+                    tool(7, "bash", json!({"command":"echo done"})),
+                    tool(8, "ask", json!({"action":"list"})),
+                ],
             ),
             entry(
                 4,
                 Role::User,
                 vec![part(
-                    "p4",
-                    Some(4),
+                    "p9",
+                    Some(9),
                     Seal::None,
                     PartBody::Text {
                         text: "Next question.".into(),
@@ -2083,17 +2097,21 @@ mod tests {
         let (edited, tools) = (Edited::default(), BTreeMap::new());
         let ctx = context(&index, &edited, &tools);
         assert_eq!(
-            age_sweep(&ctx, 3, 0, None),
-            [(key("m3", "p3"), Shape::Default)]
+            age_sweep(&ctx, 8, 0, None),
+            [
+                (key("m3", "p7"), Shape::Default),
+                (key("m3", "p8"), Shape::Default)
+            ]
         );
         let (_, covered) = drop_ops(
             &ctx,
             &[
                 (key("m1", "p1"), Shape::Requested),
                 (key("m2", "p2"), Shape::Requested),
+                (key("m2", "p3"), Shape::Requested),
             ],
         );
-        assert_eq!(covered, [key("m1", "p1"), key("m2", "p2")]);
+        assert_eq!(covered, [key("m1", "p1"), key("m2", "p2"), key("m2", "p3")]);
     }
 
     #[test]
@@ -2113,16 +2131,14 @@ mod tests {
                 removed_tokens: 0,
             };
             let drops = emergency_drop(&ctx, None, &emergency, &BTreeSet::new());
+            let shape = if over_limit {
+                Shape::Whole
+            } else {
+                Shape::Default
+            };
             assert_eq!(
                 drops,
-                [(
-                    key("m3", "p3"),
-                    if over_limit {
-                        Shape::Whole
-                    } else {
-                        Shape::Default
-                    }
-                )],
+                [(key("m3", "p7"), shape), (key("m3", "p8"), shape)],
                 "over_limit={over_limit}"
             );
         }

@@ -24,9 +24,26 @@ impl PersonFacingTool {
     }
 }
 
-/// These calls stay out of automatic reclaim even when they have no spoken text.
-pub(crate) fn is_person_facing_tool(name: &str) -> bool {
-    PersonFacingTool::named(name).is_some()
+/// These calls stay out of automatic reclaim: what the agent said to the
+/// person, even without spoken text, and what it asked with the answer. An
+/// answer is a decision of the person or of the agent's lead. Nothing else in
+/// the chat holds it, and an agent that lost it asks again or, worse, decides
+/// against it.
+pub(crate) fn is_person_facing(tool: &ToolPart) -> bool {
+    PersonFacingTool::named(&tool.name).is_some() || asks_a_question(tool)
+}
+
+/// The question tools of our own agents, OpenCode and Claude Code. Our `ask`
+/// also lists and rereads questions; those outputs can be fetched again.
+fn asks_a_question(tool: &ToolPart) -> bool {
+    let name = crate::neutral::without_tool_prefix(&tool.name);
+    if name.eq_ignore_ascii_case("ask") {
+        return matches!(
+            tool.input.parse().get("action").and_then(Value::as_str),
+            None | Some("create")
+        );
+    }
+    name.eq_ignore_ascii_case("question") || name.eq_ignore_ascii_case("AskUserQuestion")
 }
 
 pub(crate) enum Format {

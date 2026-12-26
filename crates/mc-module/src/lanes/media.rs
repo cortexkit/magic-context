@@ -418,7 +418,7 @@ pub(crate) fn why_kept<'edit>(
             let edit = served.edit(entry, part);
             answered |= !edit.dropped && entry.role == Role::Assistant;
             let protected_tool = match &part.body {
-                PartBody::Tool(tool) => super::protects_tool(&tool.name, &mut protected_tools),
+                PartBody::Tool(tool) => super::protects_tool(tool, &mut protected_tools),
                 _ => false,
             };
             let key = (entry.mid.clone(), part.id.clone());
@@ -594,7 +594,7 @@ pub(crate) fn plan<'entry, 'edit>(
             let projected = now && will_serve && !next_edit.dropped;
             answered |= projected && entry.role == Role::Assistant;
             let protected_tool = match &part.body {
-                PartBody::Tool(tool) => super::protects_tool(&tool.name, &mut protected_tools),
+                PartBody::Tool(tool) => super::protects_tool(tool, &mut protected_tools),
                 _ => false,
             };
             if !now {
