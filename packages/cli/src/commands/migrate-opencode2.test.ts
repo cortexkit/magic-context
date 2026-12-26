@@ -487,3 +487,87 @@ describe("where a chat is read from", () => {
         expect(summaries).toEqual([["Inherited", "first question", "second question"]]);
     });
 });
+
+describe("an undo that is still open", () => {
+    const undo = (store: Store, table: "session" | "session_v2", place: object) =>
+        store.db.prepare(`UPDATE ${table} SET revert = ?`).run(JSON.stringify(place));
+
+    it("ends the copy in OpenCode 2, without the summaries and facts of what was undone", () => {
+        const store = convertedStore();
+        store.row("msg_5", 50, "user", { text: "wrong turn" });
+        store.answer("msg_6", 60, "went the wrong way");
+        store.row("msg_7", 61, "idle", { outcome: "succeeded" });
+        undo(store, "session_v2", { messageID: "msg_5" });
+        // The conversion drops an undo that was open, and OpenCode 2 shows those messages.
+        undo(store, "session", { messageID: "msg_2" });
+        const context = contextStore();
+        addSummary(context, "Stands", ["msg_1", "msg_2"], { createdAt: 5 });
+        addSummary(context, "Reaches past", ["msg_3", "msg_5"], {
+            harness: "opencode2",
+            createdAt: 9,
+        });
+        addFact(context, "known before", { createdAt: 5 });
+        addFact(context, "learned with the undone part", { createdAt: 9 });
+
+        const { result, said, summaries, facts } = migrate(store, context);
+        expect(said).toEqual([
+            "user: first question",
+            "assistant: first answer",
+            "user: second question",
+            "assistant: second answer",
+        ]);
+        expect(summaries).toEqual([["Stands", "first question", "first answer"]]);
+        expect(facts).toEqual(["known before"]);
+        expect(result.sourceMessageCount).toBe(4);
+        expect(result.undoneMessageCount).toBe(2);
+    });
+
+    it("ends the copy at a message that the conversion had made a compaction", () => {
+        const store = convertedStore();
+        undo(store, "session_v2", { messageID: "msg_3" });
+        expect(migrate(store).said).toEqual(["user: first question", "assistant: first answer"]);
+    });
+
+    it("counts the newest N messages from the undo on back", () => {
+        const store = convertedStore();
+        undo(store, "session_v2", { messageID: "msg_4" });
+        expect(migrate(store, null, { maxMessages: 2 }).said).toEqual([
+            "assistant: first answer",
+            "user: second question",
+        ]);
+    });
+
+    describe("in OpenCode 1", () => {
+        function store(place: object): Store {
+            const made = new Store(OLD_TABLES);
+            made.session("session", CHAT);
+            made.old("msg_1", 10, { role: "user" }, "question");
+            made.old("msg_2", 20, { role: "assistant" }, "kept", "undone", "undone, too");
+            made.old("msg_3", 30, { role: "user" }, "next");
+            undo(made, "session", place);
+            return made;
+        }
+
+        it("leaves out the message that it names and all after it", () => {
+            const { result, said } = migrate(store({ messageID: "msg_2" }));
+            expect(said).toEqual(["user: question"]);
+            expect(result.undoneMessageCount).toBe(2);
+        });
+
+        it("keeps the start of a message of which only the end was undone", () => {
+            const context = contextStore();
+            addSummary(context, "Stands", ["msg_1", "msg_1"]);
+            addSummary(context, "Tells of the end", ["msg_2", "msg_2"]);
+            const { said, summaries } = migrate(
+                store({ messageID: "msg_2", partID: "prt_msg_2_1" }),
+                context,
+            );
+            expect(said).toEqual(["user: question", "assistant: kept"]);
+            expect(summaries).toEqual([["Stands", "question", "question"]]);
+        });
+
+        it("copies everything when the message that it names is gone", () => {
+            expect(migrate(store({ messageID: "msg_gone" })).said).toHaveLength(5);
+        });
+    });
+});

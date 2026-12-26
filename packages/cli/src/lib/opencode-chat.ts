@@ -40,6 +40,13 @@ export interface SourceChat {
     parts: SourcePartRow[];
     /** How many messages of the person and the model the chat has, also those not read. */
     sourceMessageCount: number;
+    /**
+     * The messages from an open undo on. They are not among `messages`, except for the
+     * first one when only its end was undone.
+     */
+    undoneMessageIds: ReadonlySet<string>;
+    /** How many of the undone messages are from the person or the model. */
+    undoneMessageCount: number;
 }
 
 const PART_LOOKUP_CHUNK_SIZE = 900;
@@ -109,6 +116,26 @@ function parseRecord(text: string): Record<string, unknown> {
     } catch {
         return {};
     }
+}
+
+/**
+ * Where the person undid the chat, if they have not written since.
+ *
+ * Both versions of OpenCode only note the place at first. They delete the undone
+ * messages when the next prompt is sent, and until then show the chat without them.
+ * `partID` is set when OpenCode 1 undid only the end of a message, from that part on.
+ */
+function readOpenUndo(
+    db: DatabaseLike,
+    table: "session" | "session_v2",
+    sessionId: string,
+): { messageID?: unknown; partID?: unknown } {
+    const columns = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    if (!columns.some((column) => column.name === "revert")) return {};
+    const row = db.prepare(`SELECT revert FROM ${table} WHERE id = ?`).get(sessionId) as {
+        revert: string | null;
+    };
+    return parseRecord(row.revert ?? "{}");
 }
 
 /** What one row becomes: the `data` of a message and of its parts in OpenCode 1's shape. */
@@ -282,6 +309,8 @@ function readOpenCode2Chat(
         : [];
     const oldPositions = new Map(old.map((message, index) => [message.id, index]));
 
+    const undo = readOpenUndo(db, "session_v2", sessionId);
+    let firstUndone: number | undefined;
     const reader = new V2StoreReader(databaseFile(db));
     try {
         const rows = reader.withReadSnapshot(() => reader.history(sessionId));
@@ -305,6 +334,7 @@ function readOpenCode2Chat(
                     parts: isMarked ? own : [],
                 });
             }
+            if (row.id === undo.messageID) firstUndone = messages.length;
             if (row.type !== "compaction") {
                 const result = convertRow(row);
                 if (result) add(row, result);
@@ -317,15 +347,19 @@ function readOpenCode2Chat(
         reader.close();
     }
     const isSaid = (message: SourceMessageRow) => parseRecord(message.data).role !== "system";
-    const said = messages.filter(isSaid);
+    const standing = messages.slice(0, firstUndone);
+    const undone = messages.slice(standing.length);
+    const said = standing.filter(isSaid);
     const oldest = maxMessages ? said.at(-maxMessages) : undefined;
-    const kept = oldest ? messages.slice(messages.indexOf(oldest)) : messages;
+    const kept = oldest ? standing.slice(standing.indexOf(oldest)) : standing;
     const keptIds = new Set(kept.map((message) => message.id));
     return {
         session,
         messages: kept,
         parts: parts.filter((part) => keptIds.has(part.message_id)),
         sourceMessageCount: said.length,
+        undoneMessageIds: new Set(undone.map((message) => message.id)),
+        undoneMessageCount: undone.filter(isSaid).length,
     };
 }
 
@@ -343,15 +377,27 @@ function readOpenCode1Chat(
             "SELECT id, time_created, data FROM message WHERE session_id = ? ORDER BY time_created, id",
         )
         .all(sessionId) as SourceMessageRow[];
-    const messages = maxMessages ? all.slice(-maxMessages) : all;
+    const { messageID, partID } = readOpenUndo(db, "session", sessionId);
+    const undoneAt = all.findIndex((message) => message.id === messageID);
+    const firstUndone = undoneAt < 0 ? all.length : undoneAt;
+    const standing = all.slice(0, partID ? firstUndone + 1 : firstUndone);
+    const messages = maxMessages ? standing.slice(-maxMessages) : standing;
+    const parts = readPartRows(
+        db,
+        messages.map((message) => message.id),
+    );
+    // OpenCode orders the parts of a message by id.
+    const undoneFrom = parts.find((part) => part.id === partID)?.id;
     return {
         session,
         messages,
-        parts: readPartRows(
-            db,
-            messages.map((message) => message.id),
-        ),
-        sourceMessageCount: all.length,
+        parts:
+            undoneFrom === undefined
+                ? parts
+                : parts.filter((part) => part.message_id !== messageID || part.id < undoneFrom),
+        sourceMessageCount: standing.length,
+        undoneMessageIds: new Set(all.slice(firstUndone).map((message) => message.id)),
+        undoneMessageCount: all.length - firstUndone,
     };
 }
 

@@ -68,7 +68,10 @@ export interface MigrationResult {
     piSessionId: string;
     messageCount: number;
     byteCount: number;
+    /** Messages in the source chat, without the undone ones. */
     sourceMessageCount: number;
+    /** Messages that the person had undone in OpenCode. They are left out. */
+    undoneMessageCount: number;
     /** Number of OpenCode compartments copied to the new Pi session_id. */
     compartmentsCopied: number;
     /** Number of OpenCode session_facts copied to the new Pi session_id. */
@@ -1044,6 +1047,8 @@ function copyMagicContextState(args: {
     messageIdToLastPiEntryId: Map<string, string>;
     /** Every migrated source message in chat order, also those without an entry. */
     sourceMessageIds: readonly string[];
+    /** Messages that the person undid. A summary that tells of one is left out. */
+    undoneMessageIds: ReadonlySet<string>;
     now: number;
     dryRun: boolean;
 }): CopyMagicContextStatePlan {
@@ -1059,6 +1064,13 @@ function copyMagicContextState(args: {
      ORDER BY sequence ASC`,
     ).all(args.sourceSessionId);
 
+    const tellsOfUndone = (c: CortexkitCompartmentRow) =>
+        args.undoneMessageIds.has(c.start_message_id) ||
+        args.undoneMessageIds.has(c.end_message_id);
+    const firstUndoneSummaryAt = Math.min(
+        ...sourceCompartments.filter(tellsOfUndone).map((c) => c.created_at),
+    );
+
     const seenFacts = new Set<string>();
     const sourceFacts = stmt<CortexkitSessionFactRow>(
         args.cortexkitDb,
@@ -1072,7 +1084,10 @@ function copyMagicContextState(args: {
             // Both labels can hold the same fact.
             const key = JSON.stringify([fact.category, fact.content]);
             return !seenFacts.has(key) && Boolean(seenFacts.add(key));
-        });
+        })
+        // Facts name no message. They are stored in one go with the summaries, so
+        // those as old as a summary of undone messages, or newer, can come from them.
+        .filter((fact) => fact.created_at < firstUndoneSummaryAt);
 
     const source: SourceMessageMap = {
         messageIds: args.sourceMessageIds,
@@ -1084,6 +1099,7 @@ function copyMagicContextState(args: {
     const remappedCompartments: RemappedCompartment[] = [];
 
     for (const c of sourceCompartments) {
+        if (tellsOfUndone(c)) continue;
         // A start that is there proves that a missing end isn't older than the
         // migrated messages: that message was deleted. Ending the summary where it
         // starts keeps it, and leaves the messages after it visible.
@@ -1406,7 +1422,7 @@ export function migrateOpenCodeSessionToPi(
     }
 
     try {
-        const { session, sourceMessageCount, messages, parts } = fetchRows(
+        const { session, messages, parts, ...source } = fetchRows(
             db,
             opts.sessionId,
             opts.maxMessages,
@@ -1506,6 +1522,7 @@ export function migrateOpenCodeSessionToPi(
                 messageIdToFirstPiEntryId: buildResult.messageIdToFirstPiEntryId,
                 messageIdToLastPiEntryId: buildResult.messageIdToLastPiEntryId,
                 sourceMessageIds: messages.map((message) => message.id),
+                undoneMessageIds: source.undoneMessageIds,
                 now: now.getTime(),
                 dryRun: Boolean(opts.dryRun),
             });
@@ -1567,7 +1584,8 @@ export function migrateOpenCodeSessionToPi(
             // know which entries are structural — that's a false positive.
             messageCount: buildResult.entries.length - 2,
             byteCount: Buffer.byteLength(jsonl, "utf8"),
-            sourceMessageCount,
+            sourceMessageCount: source.sourceMessageCount,
+            undoneMessageCount: source.undoneMessageCount,
             compartmentsCopied: plan?.remappedCompartments.length ?? 0,
             factsCopied: copyResult.factsCopied,
             boundariesApproximated: copyResult.boundariesApproximated,
@@ -1663,6 +1681,9 @@ export async function runMigrateCli(args: string[]): Promise<number> {
         console.log(`  path: ${result.outputPath}`);
         console.log(`  pi-compatible session id: ${result.piSessionId}`);
         console.log(`  source messages: ${result.sourceMessageCount}`);
+        if (result.undoneMessageCount > 0) {
+            console.log(`  left out, undone in OpenCode: ${result.undoneMessageCount}`);
+        }
         console.log(`  migrated entries: ${result.messageCount}`);
         console.log(`  bytes: ${result.byteCount}`);
         console.log(`  compartments copied: ${result.compartmentsCopied}`);
