@@ -13,6 +13,11 @@
 //!   open it for now, as under an epoch this computer's vault doesn't hold
 //!   yet, [`super::epochs`]) is never skipped: the round ends before it,
 //!   and it is read again on a later one.
+//! - A message that opens but that this build can't read was sent by a
+//!   newer build: it holds a kind, a value or a field this one doesn't know.
+//!   Its record is marked with the build that couldn't read it ([`unread`])
+//!   and kept, and another build reads the message again by its sequence
+//!   when it starts ([`Replica::reread`]).
 //! - This computer's own messages come back too. One its outbox still
 //!   waits for (the same global id, revision and sending store id) settles
 //!   that outbox row. One sent under this store's id that the outbox
@@ -74,6 +79,7 @@ use super::wire::{self, Body, Envelope};
 use super::{table, Admission, Replica, RoundError, BATCH};
 use crate::app_read::Change;
 use crate::memory_writes::now_ms;
+use std::sync::atomic::Ordering;
 
 /// What opening one message gave.
 enum Opening {
@@ -94,6 +100,21 @@ enum Opening {
 struct Rejection {
     reason: String,
     global_id: Option<String>,
+}
+
+/// The records of messages some build couldn't read, by their reason
+/// ([`unread`]).
+pub(super) const UNREAD_GLOB: &str = "unread by ck-mc *: *";
+
+/// `reason`, marked with the build that couldn't read the message. The mark
+/// is part of the text, because a record holds nothing else that could tell
+/// a later build to read the message again.
+pub(super) fn unread(reason: &str) -> String {
+    format!("unread by {}: {reason}", crate::version_line())
+}
+
+fn json_object(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<Map<String, Value>>(bytes).is_ok()
 }
 
 impl Replica {
@@ -119,6 +140,7 @@ impl Replica {
         } else {
             admission.checkpoint().await?;
         }
+        let reread = self.reread(admission).await?;
         let after = self.position()?;
         let messages = self
             .hub
@@ -126,7 +148,7 @@ impl Replica {
             .await
             .map_err(|error| format!("reading the stream: {error}"))?;
         if messages.is_empty() {
-            return Ok(0);
+            return Ok(reread);
         }
         for batch in batches(&messages) {
             self.apply_batch(admission, batch).await?;
@@ -243,7 +265,9 @@ impl Replica {
         };
         let (openings, auth_failure) = self.open(admission, std::slice::from_ref(&message)).await?;
         if auth_failure {
-            // Wrong fleet keys look the same, and keeping the row is final.
+            // A message that fails to open may only mean that this computer
+            // now holds another fleet's keys. Check that before the row is
+            // kept, which can't be taken back.
             admission.boundary().await?;
         }
         Ok(matches!(
@@ -318,8 +342,14 @@ impl Replica {
         let envelopes: Vec<Result<Envelope, String>> = messages
             .iter()
             .map(|message| {
-                serde_json::from_slice::<Envelope>(&message.payload)
-                    .map_err(|_| "not a sealed envelope".to_owned())
+                serde_json::from_slice::<Envelope>(&message.payload).map_err(|_| {
+                    let reason = "not a sealed envelope";
+                    if json_object(&message.payload) {
+                        unread(reason)
+                    } else {
+                        reason.to_owned()
+                    }
+                })
             })
             .collect();
         let inputs: Vec<OpenInput> = messages
@@ -376,6 +406,16 @@ impl Replica {
             };
             openings.push(match opened.next() {
                 Some(Opened::Plaintext(bytes)) => {
+                    // Only the person's own computers can seal a message, so
+                    // one that opens to an object came from a build that
+                    // could read it.
+                    let skip = |reason: String| {
+                        skip(if json_object(&bytes) {
+                            unread(&reason)
+                        } else {
+                            reason
+                        })
+                    };
                     match decode(&bytes, &envelope, &message.subject) {
                         Ok(body) => Opening::Body(body),
                         Err(reason)
@@ -533,11 +573,119 @@ impl Replica {
         }
         Ok(restored)
     }
+
+    /// Read again the messages another build couldn't read ([`unread`]), in
+    /// stream order, at most one batch a round, so following the stream goes
+    /// on between batches. Each is applied, or recorded again under this
+    /// build's name when this one can't read it either. Returns how many
+    /// were read.
+    ///
+    /// None of them holds the stream, which is past them already. When the
+    /// hub or the vault doesn't answer, the next round goes on from the same
+    /// message. One that no longer opens, or can't be applied, keeps its
+    /// record for the next start of the engine.
+    async fn reread(&self, admission: &Admission<'_>) -> Result<usize, RoundError> {
+        let after = self.reread_to.load(Ordering::SeqCst);
+        if after == i64::MAX {
+            return Ok(0);
+        }
+        let sequences = self
+            .db
+            .with_connection(|conn| -> rusqlite::Result<Vec<i64>> {
+                conn.prepare(
+                    "SELECT DISTINCT stream_seq FROM replica_rejects
+                      WHERE reason GLOB ?1 AND reason NOT GLOB ?2 AND stream_seq > ?3
+                      ORDER BY stream_seq LIMIT ?4",
+                )?
+                .query_map(
+                    params![UNREAD_GLOB, unread("*"), after, BATCH as i64],
+                    |row| row.get(0),
+                )?
+                .collect()
+            })
+            .map_err(|error| error.to_string())?;
+        if sequences.is_empty() {
+            self.reread_to.store(i64::MAX, Ordering::SeqCst);
+            return Ok(0);
+        }
+        let mut read = 0;
+        let mut messages = Vec::new();
+        for seq in sequences {
+            admission.checkpoint().await?;
+            match self.hub.get(seq as u64).await {
+                Ok(Some(message)) => messages.push(message),
+                Ok(None) => {
+                    // No build can read it any more: the record ages out.
+                    self.db
+                        .with_connection(|conn| {
+                            conn.execute(
+                                "UPDATE replica_rejects SET reason = ?3
+                                  WHERE stream_seq = ?1 AND reason GLOB ?2",
+                                params![
+                                    seq,
+                                    UNREAD_GLOB,
+                                    "the hub no longer holds this message, which an earlier build could not read"
+                                ],
+                            )
+                        })
+                        .map_err(|error| error.to_string())?;
+                    read += 1;
+                }
+                Err(error) => {
+                    tracing::debug!(%seq, %error, "ck-mc: replica: reading a message an earlier build could not read failed");
+                    break;
+                }
+            }
+        }
+        for batch in batches(&messages) {
+            let openings = match self.open(admission, batch).await {
+                Ok((openings, _)) => openings,
+                Err(RoundError::Held) => return Err(RoundError::Held),
+                Err(RoundError::Failed(_)) => return Ok(read),
+            };
+            for (message, opening) in batch.iter().zip(openings) {
+                admission.checkpoint().await?;
+                let body = match opening {
+                    Opening::Body(body) => Some(Ok(Incoming::Row(body))),
+                    Opening::Removal(body) => match self.reviewed_writer(admission, &body).await {
+                        Ok(reviewed_writer) => Some(Ok(Incoming::Removal(body, reviewed_writer))),
+                        Err(RoundError::Held) => return Err(RoundError::Held),
+                        Err(RoundError::Failed(_)) => return Ok(read),
+                    },
+                    Opening::Skip(rejection) if rejection.reason.starts_with(&unread("")) => {
+                        Some(Err(rejection))
+                    }
+                    // It opened before, so its mark still says the truth.
+                    Opening::Skip(_) | Opening::Hold { .. } => None,
+                };
+                if let Some(body) = body {
+                    match self
+                        .db
+                        .with_connection(|conn| reread_message(conn, &self.box_id, message, body))
+                    {
+                        Ok(changes) => {
+                            for change in changes {
+                                self.db.changed(change);
+                            }
+                        }
+                        Err(error) => tracing::warn!(
+                            seq = %message.seq,
+                            %error,
+                            "ck-mc: replica: applying a message an earlier build could not read failed; it is tried again at the next start"
+                        ),
+                    }
+                }
+                self.reread_to.store(message.seq as i64, Ordering::SeqCst);
+                read += 1;
+            }
+        }
+        Ok(read)
+    }
 }
 
-/// `messages` in the runs one vault call opens each. A payload is the
-/// message's plaintext in base64 with its ids, so three quarters of it is
-/// just over the plaintext's size.
+/// `messages` cut, in order, into batches that one vault call opens each. A
+/// payload is the message's plaintext in base64 with its ids, so three
+/// quarters of it is just over the plaintext's size.
 fn batches(mut messages: &[HubMessage]) -> impl Iterator<Item = &[HubMessage]> {
     std::iter::from_fn(move || {
         let sizes = messages.iter().map(|message| message.payload.len() * 3 / 4);
@@ -712,13 +860,79 @@ fn apply_message(
     body: Result<Incoming, Rejection>,
 ) -> rusqlite::Result<Vec<Change>> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let changes = apply_incoming(&tx, box_id, message, body)?;
+    advance(&tx, message)?;
+    tx.commit()?;
+    Ok(changes)
+}
+
+/// Apply one message another build couldn't read, in place of its record.
+/// The stream position is past it already and stays. The message may be
+/// older than what the row holds now; the stream's order decides, as for
+/// any arrival.
+fn reread_message(
+    conn: &mut Connection,
+    box_id: &str,
+    message: &HubMessage,
+    body: Result<Incoming, Rejection>,
+) -> rusqlite::Result<Vec<Change>> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute(
+        "DELETE FROM replica_rejects WHERE stream_seq = ?1 AND reason GLOB ?2",
+        params![message.seq as i64, UNREAD_GLOB],
+    )?;
+    let removed = match &body {
+        Ok(Incoming::Row(body)) => removed_unread(&tx, box_id, body)?,
+        _ => false,
+    };
+    let changes = if removed {
+        Vec::new()
+    } else {
+        apply_incoming(&tx, box_id, message, body)?
+    };
+    tx.commit()?;
+    Ok(changes)
+}
+
+/// Whether a project removal took exactly this content while the row was
+/// still unread here. The removal found no row to delete then, and applying
+/// the row now would bring the removed memory back.
+fn removed_unread(tx: &Connection, box_id: &str, body: &Body) -> rusqlite::Result<bool> {
+    let Some(snapshot) = &body.snapshot else {
+        return Ok(false);
+    };
+    if let Some(local) = known(tx, &body.global_id)?.and_then(|found| found.local) {
+        if exists(tx, table(&body.kind), local)? {
+            return Ok(false);
+        }
+    }
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM project_removal_tombstones
+                        WHERE global_id = ?1 AND digest = ?2 AND computer = ?3)",
+        params![
+            body.global_id,
+            super::removal::digest(&body.kind, snapshot.clone()),
+            box_id
+        ],
+        |row| row.get(0),
+    )
+}
+
+/// Apply `body`, the message `message`, or record why it can't be, under
+/// the apply marker.
+fn apply_incoming(
+    tx: &Transaction<'_>,
+    box_id: &str,
+    message: &HubMessage,
+    body: Result<Incoming, Rejection>,
+) -> rusqlite::Result<Vec<Change>> {
     tx.execute("INSERT INTO replica_applying (applying) VALUES (1)", [])?;
     let changes = match body {
         Ok(Incoming::Removal(body, reviewed_writer)) => {
-            apply_removal(&tx, box_id, &message.subject, &body, reviewed_writer)?
+            apply_removal(tx, box_id, message, &body, reviewed_writer)?
         }
         Ok(Incoming::Row(body)) => {
-            match apply_body(&tx, box_id, message.seq, &message.subject, &body)? {
+            match apply_body(tx, box_id, message.seq, &message.subject, &body)? {
                 Applied::Changed(changes) => changes,
                 Applied::Skipped => {
                     tx.execute(
@@ -731,13 +945,11 @@ fn apply_message(
             }
         }
         Err(rejection) => {
-            reject(&tx, message, &rejection)?;
+            reject(tx, message, &rejection)?;
             Vec::new()
         }
     };
-    advance(&tx, message)?;
     tx.execute("DELETE FROM replica_applying", [])?;
-    tx.commit()?;
     Ok(changes)
 }
 
@@ -1037,8 +1249,9 @@ fn apply_body(
     let winner = !fenced
         && found
             .as_ref()
-            .and_then(|found| found.revision)
-            .is_none_or(|revision| body.revision >= revision);
+            .and_then(|found| Some((found.revision?, found.seq.unwrap_or(0))))
+            // A message read again late may be older than the deciding one.
+            .is_none_or(|deciding| (body.revision, seq as i64) > deciding);
     if own {
         // This computer's own change is in the stream now. If it doesn't
         // decide its row (fenced, or a later revision is in the stream), its
@@ -1118,10 +1331,11 @@ fn apply_body(
 fn apply_removal(
     tx: &Transaction<'_>,
     box_id: &str,
-    subject: &str,
+    message: &HubMessage,
     body: &super::removal::Tombstone,
     reviewed_writer: bool,
 ) -> rusqlite::Result<Vec<Change>> {
+    let subject = message.subject.as_str();
     if tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM project_removal_tombstones WHERE removal_id = ?1 AND global_id = ?2 AND computer = ?3)",
         params![body.removal_id, body.global_id, box_id],
@@ -1140,6 +1354,13 @@ fn apply_removal(
     // The list protects a copy on a computer the person did not review. A row
     // whose last change came from a listed computer is no copy of that kind.
     let covered = reviewed_writer || body.shared_with.iter().any(|id| id == box_id);
+    // A removal read again late can find a row that changed after it. Every
+    // computer that removed its copy has read that change since, so a row
+    // that stays needs no sending again.
+    let changed_since = found
+        .as_ref()
+        .and_then(|row| row.seq)
+        .is_some_and(|seq| seq > message.seq as i64);
     let mut changes = Vec::new();
     let mut state = "kept";
     if let Some(local) = local {
@@ -1151,7 +1372,7 @@ fn apply_removal(
             if covered && subject_matches && current == body.digest {
                 changes = purge_for_removal(tx, table, local, &body.global_id)?;
                 state = "applied";
-            } else {
+            } else if !changed_since {
                 let revision: i64 = tx.query_row(
                     &format!("SELECT revision FROM {} WHERE id = ?1", table.name),
                     [local],

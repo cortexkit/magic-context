@@ -220,7 +220,9 @@ async fn an_agent_snapshot_cannot_arrive_under_another_agents_subject() {
     assert!(b.live().is_empty());
     assert!(b
         .value::<String>("SELECT reason FROM replica_rejects")
-        .starts_with("the snapshot belongs on ck.fleet.memory.agent.agent_0000000000000003"));
+        .starts_with(&super::apply::unread(
+            "the snapshot belongs on ck.fleet.memory.agent.agent_0000000000000003"
+        )));
 }
 
 #[tokio::test]

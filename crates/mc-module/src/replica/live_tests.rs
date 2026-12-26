@@ -1246,8 +1246,9 @@ async fn replica_upkeep_prunes_old_refusals_and_health_shows_recent_real_ones() 
         conn.execute(
             "INSERT INTO replica_rejects (stream_seq, subject, reason, recorded_at) VALUES
                 (1, 'old', 'invalid envelope', ?1), (2, 'recent', 'invalid body', ?2),
-                (3, 'recent', 'a dreamer change written under generation 4 of dreamer.pj-a, older than generation 5 the stream holds a change of this row under', ?2)",
-            rusqlite::params![old, now],
+                (3, 'recent', 'a dreamer change written under generation 4 of dreamer.pj-a, older than generation 5 the stream holds a change of this row under', ?2),
+                (4, 'old', ?3, ?1)",
+            rusqlite::params![old, now, super::apply::unread("unknown kind later")],
         ).unwrap();
     });
     let task = start(&fake, &db, &Arc::new(Notify::new()));
@@ -1260,10 +1261,11 @@ async fn replica_upkeep_prunes_old_refusals_and_health_shows_recent_real_ones() 
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
-        assert_eq!(sequences, [2, 3]);
+        // A later build may read the last one, however old its record is.
+        assert_eq!(sequences, [2, 3, 4]);
     });
     let metrics = health_report(Arc::clone(&task.health)).metrics.unwrap();
-    assert_eq!(metrics["replica"]["reject_count"], 1);
+    assert_eq!(metrics["replica"]["reject_count"], 2);
     task.stop().await;
 }
 

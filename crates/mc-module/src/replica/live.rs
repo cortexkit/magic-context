@@ -96,9 +96,11 @@ impl Upkeep {
         }
         let cutoff = crate::memory_writes::now_ms() - REJECT_RETENTION_MS;
         let pruned = db.with_connection(|conn| {
+            // A message this build couldn't read keeps its record at any
+            // age: a later build finds the message by it.
             conn.execute(
-                "DELETE FROM replica_rejects WHERE recorded_at < ?1",
-                [cutoff],
+                "DELETE FROM replica_rejects WHERE recorded_at < ?1 AND reason NOT GLOB ?2",
+                rusqlite::params![cutoff, super::apply::UNREAD_GLOB],
             )
         });
         self.next_prune = Some(now + REJECT_PRUNE_INTERVAL);

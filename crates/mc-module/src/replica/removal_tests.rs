@@ -242,8 +242,8 @@ async fn project_removal_deletes_the_reviewed_copy_on_listed_and_later_computers
 
     // The removal's list can't name a computer added after it. That one
     // knows the row only from the stream's history, so it holds the removed
-    // copy itself, and keeping it would bring the memory back on every
-    // computer with the first edit there.
+    // copy itself. If it kept that, the first edit on the later computer
+    // would bring the memory back on every other one.
     let late = Computer::new(&hub, 3);
     late.sync().await;
     assert!(contents(&late).is_empty());
@@ -485,4 +485,80 @@ async fn project_removal_abandons_a_tombstone_when_an_unnotified_join_lands_mid_
         a.texts("SELECT state FROM project_removal_tombstones ORDER BY removal_id"),
         ["sent", "abandoned"]
     );
+}
+
+#[tokio::test]
+async fn project_removal_unread_by_an_earlier_build_applies_after_its_update() {
+    use crate::replica::unread_tests::{update, EarlierBuild};
+
+    let hub = InMemoryHub::new();
+    let (a, mut b) = (Computer::new(&hub, 1), Computer::new(&hub, 2));
+    let removed = memory(&a, PROJECT, "Reviewed original.");
+    let rewritten = memory(&a, PROJECT, "Rewritten after the removal.");
+    a.sync().await;
+    EarlierBuild::runs(
+        &mut b,
+        &hub,
+        2,
+        EarlierBuild {
+            only: KIND,
+            known: r#""kind":"project_removal_tombstone""#,
+            unknown: r#""kind":"project_removal_tombstone","later":1"#,
+        },
+    );
+    b.sync().await;
+    issue(&a, removed, &[box_of(1), box_of(2)]);
+    issue(&a, rewritten, &[box_of(1), box_of(2)]);
+    a.sync().await;
+    b.sync().await;
+    assert_eq!(
+        contents(&b),
+        ["Reviewed original.", "Rewritten after the removal."]
+    );
+    b.execute("UPDATE memories SET content = 'Rewrite.' WHERE id = 2");
+    b.sync().await;
+    a.sync().await;
+    assert_eq!(contents(&a), ["Rewrite."]);
+    let sent = hub.messages().len();
+
+    update(&mut b, &hub, 2);
+    b.sync().await;
+    assert_eq!(contents(&b), ["Rewrite."]);
+    assert_eq!(
+        b.texts("SELECT state FROM project_removal_tombstones ORDER BY state"),
+        ["applied", "kept"]
+    );
+    assert_eq!(b.value::<i64>("SELECT count(*) FROM replica_rejects"), 0);
+    b.sync().await;
+    assert_eq!(
+        hub.messages().len(),
+        sent,
+        "A already read the rewrite, which came after the removal"
+    );
+}
+
+#[tokio::test]
+async fn project_removal_also_takes_a_copy_read_only_after_it() {
+    use crate::replica::unread_tests::{update, EarlierBuild};
+
+    let hub = InMemoryHub::new();
+    let (a, mut b) = (Computer::new(&hub, 1), Computer::new(&hub, 2));
+    let local = memory(&a, PROJECT, "Reviewed original.");
+    a.sync().await;
+    EarlierBuild::runs(
+        &mut b,
+        &hub,
+        2,
+        EarlierBuild::without_the_level_of("Reviewed original."),
+    );
+    b.sync().await;
+    assert!(contents(&b).is_empty());
+    issue(&a, local, &[box_of(1), box_of(2)]);
+    a.sync().await;
+    b.sync().await;
+
+    update(&mut b, &hub, 2);
+    b.sync().await;
+    assert!(contents(&b).is_empty());
+    assert_eq!(b.value::<i64>("SELECT count(*) FROM replica_rejects"), 0);
 }

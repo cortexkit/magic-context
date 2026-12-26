@@ -891,7 +891,9 @@ async fn a_snapshot_under_another_owners_subject_is_rejected() {
     assert_eq!(b.value::<i64>("SELECT COUNT(*) FROM memories"), 0);
     assert_eq!(
         b.value::<String>("SELECT reason FROM replica_rejects"),
-        "the snapshot belongs on ck.fleet.memory.project.pj-b, not on the subject it came on"
+        super::apply::unread(
+            "the snapshot belongs on ck.fleet.memory.project.pj-b, not on the subject it came on"
+        )
     );
 }
 

@@ -137,8 +137,10 @@ mod schema_tests;
 mod seal_client_tests;
 #[cfg(test)]
 pub(crate) mod test_support;
+#[cfg(test)]
+mod unread_tests;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rusqlite::{params, Connection, OptionalExtension};
@@ -311,6 +313,9 @@ pub struct Replica {
     /// Whether this engine read the stream to its end since it started
     /// ([`Replica::catch_up`]); nothing is sent before it has.
     caught_up: AtomicBool,
+    /// The last sequence this engine read again of the messages an earlier
+    /// build couldn't read ([`apply`]); `i64::MAX` when it is through them.
+    reread_to: AtomicI64,
     /// Why the stream is held at a message that may open later, as last
     /// logged, so each hold is logged once.
     pub(crate) held: Mutex<Option<String>>,
@@ -330,6 +335,7 @@ impl Replica {
             box_id,
             epochs: Arc::new(epochs::UnknownEpochs),
             caught_up: AtomicBool::new(false),
+            reread_to: AtomicI64::new(0),
             held: Mutex::new(None),
         }
     }
@@ -757,6 +763,12 @@ fn start_over(tx: &Connection, old_projects: &join_outbox::OldProjects) -> rusql
             publish::queue_again(tx, table.kind, local, revision, &store)?;
         }
     }
+    // These name messages by their sequence in the old stream. The new one
+    // is read from its start, and what it holds is judged again then.
+    tx.execute(
+        "DELETE FROM replica_rejects WHERE reason GLOB ?1",
+        [apply::UNREAD_GLOB],
+    )?;
     tx.execute_batch(
         "UPDATE replica_state
             SET stream_seq = 0, stream_message_id = NULL,
