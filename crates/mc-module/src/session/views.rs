@@ -1254,11 +1254,14 @@ impl Session {
                 }
                 self.release_numbers_floor_hold();
                 self.version = version;
-                covered.extend(riders.parts.iter().filter(|(mid, part)| {
-                    view.edits.iter().any(|edit| {
-                        edit.since == version && matches!(&edit.op, EditOp::Drop { mid: m, part: Some(p) } if m == mid && p == part)
-                    })
-                }).cloned());
+                let dropped = view_builder::dropped_at(&view.edits, version);
+                covered.extend(
+                    riders
+                        .parts
+                        .iter()
+                        .filter(|(mid, part)| dropped.contains(&(mid.as_str(), part.as_str())))
+                        .cloned(),
+                );
                 self.next_covered = covered;
                 Some(view)
             }

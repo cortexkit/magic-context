@@ -11,7 +11,7 @@
 
 use cortexkit_role_compaction::read::Entry;
 use cortexkit_role_compaction::rules::ProviderRules;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use cortexkit_compaction_view::render::{self as view, edits_for_transcript};
@@ -396,6 +396,100 @@ fn part_edit_target(op: &EditOp) -> Option<(&str, &str)> {
     }
 }
 
+/// The parts that edits new in view `version` drop.
+pub(crate) fn dropped_at(edits: &[Edit], version: u64) -> HashSet<(&str, &str)> {
+    edits
+        .iter()
+        .filter(|edit| edit.since == version && matches!(edit.op, EditOp::Drop { .. }))
+        .filter_map(|edit| part_edit_target(&edit.op))
+        .collect()
+}
+
+/// The parts a list of edits drops or replaces, whole messages included.
+pub(crate) struct EditedParts<'a> {
+    parts: HashSet<(&'a str, &'a str)>,
+    messages: HashSet<&'a str>,
+}
+
+impl<'a> EditedParts<'a> {
+    pub(crate) fn of(ops: impl Iterator<Item = &'a EditOp>) -> Self {
+        let (mut parts, mut messages) = (HashSet::new(), HashSet::new());
+        for op in ops {
+            #[cfg(test)]
+            merge_tests::looked();
+            if let EditOp::Drop { mid, part: None } = op {
+                messages.insert(mid.as_str());
+            }
+            parts.extend(part_edit_target(op));
+        }
+        Self { parts, messages }
+    }
+
+    pub(crate) fn contains(&self, mid: &str, part: &str) -> bool {
+        self.messages.contains(mid) || self.parts.contains(&(mid, part))
+    }
+}
+
+/// What an edit changes. Two equal edits always change the same thing, so an
+/// edit is only ever compared with the others that share its target: a view
+/// of a long chat carries hundreds of edits, and comparing each new one with
+/// all of them would grow with their product.
+#[derive(PartialEq, Eq, Hash)]
+enum Target<'a> {
+    Part(&'a str, &'a str),
+    Message(&'a str),
+    Insert(&'a str),
+    Cut,
+    Other,
+}
+
+fn target(op: &EditOp) -> Target<'_> {
+    match op {
+        EditOp::Drop { mid, part: None } => Target::Message(mid),
+        EditOp::Insert { message, .. } => Target::Insert(&message.id),
+        EditOp::Cut { .. } => Target::Cut,
+        _ => part_edit_target(op).map_or(Target::Other, |(mid, part)| Target::Part(mid, part)),
+    }
+}
+
+/// Edits by [`Target`]. The target alone never makes two edits the same: a
+/// dropped tool result can need one edit for its output and one for its
+/// attachments.
+#[derive(Default)]
+struct ByTarget<'a>(HashMap<Target<'a>, Vec<&'a EditOp>>);
+
+impl<'a> ByTarget<'a> {
+    fn of(ops: impl IntoIterator<Item = &'a EditOp>) -> Self {
+        let mut held = Self::default();
+        for op in ops {
+            held.0.entry(target(op)).or_default().push(op);
+        }
+        held
+    }
+
+    fn contains(&self, op: &EditOp) -> bool {
+        self.0
+            .get(&target(op))
+            .is_some_and(|held| held.iter().any(|held| same_edit(held, op)))
+    }
+
+    /// Whether `op` was not held yet; it is from now on.
+    fn insert(&mut self, op: &'a EditOp) -> bool {
+        let held = self.0.entry(target(op)).or_default();
+        let new = !held.iter().any(|held| same_edit(held, op));
+        if new {
+            held.push(op);
+        }
+        new
+    }
+}
+
+fn same_edit(a: &EditOp, b: &EditOp) -> bool {
+    #[cfg(test)]
+    merge_tests::looked();
+    a == b
+}
+
 /// Stored identities the host never renders. Cut and insert anchors still
 /// use their transcript positions; only drops and replacements are barred.
 #[derive(Default)]
@@ -462,17 +556,25 @@ pub(crate) fn next_view_with_riders(
         .into_iter()
         .filter(|op| !omitted.forbids(op))
         .collect();
-    let ordinal_of = |mid: &str| {
-        entries
-            .iter()
-            .find(|entry| entry.mid == mid)
-            .map(|entry| entry.ordinal)
-            .or_else(|| cut_anchor.filter(|a| a.mid == mid).map(|a| a.ordinal))
-    };
+    // Only a new cut asks where messages sit, and it asks for every edit's.
+    let mut ordinals: HashMap<&str, u64> = HashMap::new();
+    if new_ops.iter().any(|op| matches!(op, EditOp::Cut { .. })) {
+        for entry in entries {
+            #[cfg(test)]
+            merge_tests::looked();
+            ordinals.entry(&entry.mid).or_insert(entry.ordinal);
+        }
+        if let Some(anchor) = cut_anchor {
+            ordinals.entry(&anchor.mid).or_insert(anchor.ordinal);
+        }
+    }
     let new_cut = new_ops.iter().find_map(|op| match op {
-        EditOp::Cut { through } => ordinal_of(through),
+        EditOp::Cut { through } => ordinals.get(through.as_str()).copied(),
         _ => None,
     });
+    let newly_cut = |mid: &str| {
+        new_cut.is_some_and(|cut| ordinals.get(mid).is_some_and(|ordinal| *ordinal <= cut))
+    };
     let new_inserts: HashSet<&str> = new_ops
         .iter()
         .filter_map(|op| match op {
@@ -502,21 +604,22 @@ pub(crate) fn next_view_with_riders(
     // A part that new edits change loses its earlier edits: a drop of a
     // part an earlier view only trimmed replaces the trimming.
     let newly_edited: HashSet<(&str, &str)> = new_ops.iter().filter_map(part_edit_target).collect();
+    let proposed = ByTarget::of(&new_ops);
     let replaced = |edit: &Edit| match &edit.op {
         EditOp::Insert { message, .. } => {
-            new_inserts.contains(message.id.as_str()) && !new_ops.contains(&edit.op)
+            new_inserts.contains(message.id.as_str()) && !proposed.contains(&edit.op)
         }
-        EditOp::Cut { .. } => new_cut.is_some() && !new_ops.contains(&edit.op),
+        EditOp::Cut { .. } => new_cut.is_some() && !proposed.contains(&edit.op),
         EditOp::Drop { mid, part } => {
-            new_cut.is_some_and(|cut| ordinal_of(mid).is_some_and(|ordinal| ordinal <= cut))
+            newly_cut(mid)
                 || part.as_deref().is_some_and(|part| {
-                    newly_edited.contains(&(mid.as_str(), part)) && !new_ops.contains(&edit.op)
+                    newly_edited.contains(&(mid.as_str(), part)) && !proposed.contains(&edit.op)
                 })
         }
         EditOp::Replace { mid, part, .. } => {
-            new_cut.is_some_and(|cut| ordinal_of(mid).is_some_and(|ordinal| ordinal <= cut))
+            newly_cut(mid)
                 || (newly_edited.contains(&(mid.as_str(), part.as_str()))
-                    && !new_ops.contains(&edit.op))
+                    && !proposed.contains(&edit.op))
         }
         // ck-mc never builds an op the contract doesn't define.
         _ => false,
@@ -525,21 +628,23 @@ pub(crate) fn next_view_with_riders(
     let new_ops: Vec<EditOp> = new_ops
         .into_iter()
         .filter(|op| match op {
-            EditOp::Drop { mid, .. } | EditOp::Replace { mid, .. } => {
-                !new_cut.is_some_and(|cut| ordinal_of(mid).is_some_and(|ordinal| ordinal <= cut))
-            }
+            EditOp::Drop { mid, .. } | EditOp::Replace { mid, .. } => !newly_cut(mid),
             _ => true,
         })
         .collect();
     let dropped_some = edits.len() != previous_edits.len();
-    let mut added = false;
-    for op in new_ops {
-        if edits.iter().any(|edit| edit.op == op) {
-            continue;
-        }
-        edits.push(Edit::new(version, op));
-        added = true;
-    }
+    // Which new edits the view does not have yet, neither carried nor asked
+    // for earlier in this list.
+    let mut held = ByTarget::of(edits.iter().map(|edit| &edit.op));
+    let missing: Vec<bool> = new_ops.iter().map(|op| held.insert(op)).collect();
+    let added = missing.contains(&true);
+    edits.extend(
+        new_ops
+            .into_iter()
+            .zip(missing)
+            .filter(|(_, missing)| *missing)
+            .map(|(op, _)| Edit::new(version, op)),
+    );
     let policy_changed = previous.is_some_and(|previous| {
         previous.built_through.is_some() != built_through.is_some()
             || previous.new_signed != new_signed
@@ -555,9 +660,7 @@ pub(crate) fn next_view_with_riders(
             .parts
             .iter()
             .filter(|(mid, part)| {
-                !omitted.parts.contains(&(mid.as_str(), part.as_str()))
-                    && !new_cut
-                        .is_some_and(|cut| ordinal_of(mid).is_some_and(|ordinal| ordinal <= cut))
+                !omitted.parts.contains(&(mid.as_str(), part.as_str())) && !newly_cut(mid)
             })
             .collect();
         if drops.is_empty() && !ordinary_view {
@@ -641,6 +744,10 @@ fn carried_edits(
     }
     carried
 }
+
+#[cfg(test)]
+#[path = "view_builder_merge_tests.rs"]
+mod merge_tests;
 
 #[cfg(test)]
 mod tests {

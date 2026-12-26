@@ -94,22 +94,11 @@ impl Session {
         ops: &[EditOp],
         covered: &[lanes::PartKey],
     ) -> Vec<lanes::PartKey> {
+        let edited =
+            view_builder::EditedParts::of(ops.iter().filter(|op| !self.render_failed.excludes(op)));
         covered
             .iter()
-            .filter(|(mid, part)| {
-                ops.iter().any(|op| {
-                    !self.render_failed.excludes(op)
-                        && match op {
-                            EditOp::Drop { mid: m, part: p } => {
-                                m == mid && p.as_ref().is_none_or(|p| p == part)
-                            }
-                            EditOp::Replace {
-                                mid: m, part: p, ..
-                            } => m == mid && p == part,
-                            _ => false,
-                        }
-                })
-            })
+            .filter(|(mid, part)| edited.contains(mid, part))
             .cloned()
             .collect()
     }
