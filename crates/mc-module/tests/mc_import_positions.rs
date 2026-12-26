@@ -230,6 +230,72 @@ fn omp_summary_crossing_the_reset_starts_at_the_first_listed_row() {
     assert_eq!(mapped.cut(), Some((2, "a")));
 }
 
+/// A real chat with two summaries and the plugin's own compaction entries.
+/// When the list has every message of the branch, both summaries lie at their
+/// messages. When it begins at the last compaction entry, neither has its
+/// messages there.
+#[test]
+fn omp_summaries_lie_at_their_messages_when_the_whole_branch_is_listed() {
+    let chat: serde_json::Value =
+        serde_json::from_str(include_str!("../testdata/omp-plugin-chat-v1/chat.json")).unwrap();
+    let text = |value: &serde_json::Value| value.as_str().unwrap().to_owned();
+    let db = snapshot();
+    for s in chat["summaries"].as_array().unwrap() {
+        summary(
+            &db,
+            "omp",
+            s[0].as_i64().unwrap() + 1,
+            (s[1].as_i64().unwrap(), &text(&s[2])),
+            (s[3].as_i64().unwrap(), &text(&s[4])),
+        );
+    }
+    for recorded in chat["recorded"].as_array().unwrap() {
+        source_ordinal(
+            &db,
+            "omp",
+            recorded[0].as_i64().unwrap(),
+            &text(&recorded[1]),
+        );
+    }
+    let listed = |first: usize, before: Option<HostMessage>| {
+        let mut rows: Vec<_> = before.into_iter().collect();
+        for m in &chat["messages"].as_array().unwrap()[first..] {
+            let role = text(&m[1]);
+            let entry = rows.len() as u64 + 1;
+            let has_call = role == "toolResult";
+            rows.push(pi(
+                &text(&m[0]),
+                Some(entry),
+                "message",
+                Some(&role),
+                has_call,
+            ));
+        }
+        list(rows)
+    };
+
+    let whole = listed(0, None);
+    let mapped = positions(&db, "oh-my-pi", &whole, None).unwrap();
+    assert_eq!(mapped.omp_offset, Some(0));
+    assert_eq!(bounds(&mapped), [(1, 18, "omp"), (19, 36, "omp")]);
+    let last = text(&chat["summaries"][1][4]);
+    assert_eq!(mapped.cut(), Some((36, last.as_str())));
+    assert_eq!(mapped.summaries_left_out, 0);
+
+    let compaction = &chat["compaction"];
+    let kept = chat["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|m| m[0] == compaction["first_kept"])
+        .unwrap();
+    let entry = pi(&text(&compaction["id"]), Some(1), "compaction", None, false);
+    let tail = listed(kept, Some(entry));
+    let mapped = positions(&db, "oh-my-pi", &tail, None).unwrap();
+    assert_eq!(bounds(&mapped), [(0, 0, "omp"), (0, 0, "omp")]);
+    assert_eq!(mapped.cut(), None);
+}
+
 #[test]
 fn omp_refuses_conflicting_offsets_from_boundaries_or_provenance() {
     let list = list(vec![message("u", 1, "user"), message("a", 2, "assistant")]);
