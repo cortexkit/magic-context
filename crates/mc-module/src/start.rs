@@ -25,7 +25,8 @@ const START_BUSY_LIMIT: Duration = Duration::from_secs(30);
 /// 2. release the earlier process's open second turns without applying replies;
 /// 3. read the move journal, so a session a move holds is refused from the
 ///    first request on, and name the sessions it holds;
-/// 4. delete the files of cuts that ended ([`crate::agent_data::source::sweep`]);
+/// 4. delete the files of cuts that ended ([`crate::agent_data::source::sweep`])
+///    and the copies of damaged summaries whose chats are gone;
 /// 5. build the module with `build`, which gets the store and the journal;
 /// 6. hold in the move Gate every chat a retire closed.
 ///
@@ -83,6 +84,7 @@ pub fn start_with_busy_limit<C: RunnerClient + Router + Send + Sync + 'static>(
     }
     journal.log_held(agent_data);
     crate::agent_data::source::sweep(context_path, &journal);
+    crate::context_db::damaged_summaries::sweep(context_path);
     let module = build(db, journal);
     if let Err(error) = module.hold_closed_chats() {
         tracing::error!(%error, "ck-mc: retire: the module does not serve");

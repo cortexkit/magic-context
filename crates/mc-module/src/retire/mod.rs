@@ -79,9 +79,10 @@ pub(crate) trait Host: Send + Sync + 'static {
     /// Delete the state of `(runner, harness, session)` in `sessions.db`;
     /// how many rows went.
     fn clear_sessions_db(&self, runner: &str, harness: &str, session: &str) -> Result<u64, String>;
-    /// Delete the snapshots an aborted move kept of chat id `session`, under
-    /// `harness` or, without one, under every harness.
-    fn remove_kept_snapshots(&self, _harness: Option<&str>, _session: &str) -> Result<(), String> {
+    /// Delete the files kept beside the stores of chat id `session`, under
+    /// `harness` or, without one, under every harness: the snapshots of an
+    /// aborted move and the copies of damaged summaries.
+    fn remove_kept_files(&self, _harness: Option<&str>, _session: &str) -> Result<(), String> {
         Ok(())
     }
     /// The chats with this id in `sessions.db`: `(runner, harness)`.
@@ -154,7 +155,7 @@ pub(crate) async fn on_writer<H: Host, T: Send + 'static>(
         .map_err(|_| "the background writer dropped the job".to_owned())?
 }
 
-/// Delete the state in `sessions.db` and the kept snapshots of the names
+/// Delete the state in `sessions.db` and the kept files of the names
 /// ([`move_records::earlier_names`]) an erased chat had before it moved to
 /// another harness; how many rows went. A name's other harnesses are other
 /// chats.
@@ -164,7 +165,7 @@ pub(crate) fn clear_earlier_names<H: Host>(
 ) -> Result<u64, String> {
     let mut rows = 0;
     for (harness, session) in names {
-        host.remove_kept_snapshots(Some(harness), session)?;
+        host.remove_kept_files(Some(harness), session)?;
         for (runner, held) in host.holders(session)? {
             if held == *harness {
                 rows += host.clear_sessions_db(&runner, &held, session)?;
@@ -769,8 +770,8 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
         Ok(done)
     }
 
-    /// Delete chat id `session`, already `deleting`, whole: the snapshots an
-    /// aborted move kept of it and what it left under earlier names, then its
+    /// Delete chat id `session`, already `deleting`, whole: the files kept of
+    /// it beside the stores and what it left under earlier names, then its
     /// `mc.db` rows, then its state in `sessions.db` under every runner and
     /// harness, then mark it `deleted`. Every step can run again.
     async fn finish(
@@ -791,7 +792,7 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
             None if move_records.saw_scratch => self.holders(session, &[]).await?.harnesses(),
             None => BTreeSet::new(),
         };
-        self.host.remove_kept_snapshots(None, session)?;
+        self.host.remove_kept_files(None, session)?;
         // Before the delete below takes the move records that name them.
         let mut state_rows = 0;
         let moved_as = move_records.harnesses(session);
@@ -951,6 +952,8 @@ pub(crate) fn record_setup(
 /// [`Host`] over the module's stores, move journal and workers.
 pub(crate) struct ModuleHost {
     pub writer: ContextWriter,
+    /// The path of `mc.db`.
+    pub context_db: std::path::PathBuf,
     pub store: Option<Arc<crate::store::Store>>,
     pub gate: Arc<crate::agent_data::gate::Gate>,
     pub stop: Box<dyn Fn(&str) -> Stopped + Send + Sync>,
@@ -1006,8 +1009,9 @@ impl Host for ModuleHost {
         }
     }
 
-    fn remove_kept_snapshots(&self, harness: Option<&str>, session: &str) -> Result<(), String> {
-        crate::agent_data::source::remove_kept(&self.journal, harness, session)
+    fn remove_kept_files(&self, harness: Option<&str>, session: &str) -> Result<(), String> {
+        crate::agent_data::source::remove_kept(&self.journal, harness, session)?;
+        crate::context_db::damaged_summaries::remove(&self.context_db, harness, session)
     }
 
     fn holders(&self, session: &str) -> Result<Vec<(String, String)>, String> {

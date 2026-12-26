@@ -178,6 +178,16 @@ pub(crate) struct ReadableSummaries {
     pub(crate) damaged_from: Option<i64>,
 }
 
+/// The summaries of a session that its next one replaces: those from the
+/// given sequences on.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Obsolete {
+    /// A revert took these, and their delete failed then.
+    pub(crate) reverted_from: Option<i64>,
+    /// These can't be decoded ([`ReadableSummaries::damaged_from`]).
+    pub(crate) damaged_from: Option<i64>,
+}
+
 /// A project memory, as the summarizer prompt and the history head read it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StoredMemory {
@@ -361,6 +371,9 @@ pub struct ContextDb {
 
 #[path = "context_db_readers.rs"]
 mod readers;
+
+#[path = "context_db_damaged_summaries.rs"]
+pub(crate) mod damaged_summaries;
 
 /// Where a test holds the next search read, inside its read transaction:
 /// the read signals `reached`, then waits for `release`.
@@ -923,16 +936,18 @@ impl ContextDb {
             compartments,
             publication,
             recall,
-            None,
+            Obsolete::default(),
             now_ms,
         )
         .map(|stored| stored.candidates)
         .map_err(|failed| failed.error)
     }
 
-    /// [`Self::publish_summaries`], after deleting the session's summaries
-    /// from the sequence `obsolete_from` on in the same transaction: a revert
-    /// took them and their delete failed then, or they can't be decoded.
+    /// [`Self::publish_summaries`], after deleting the `obsolete` summaries of
+    /// the session in the same transaction. Those that can't be decoded are
+    /// copied to a file first ([`damaged_summaries`]). Without a copy they
+    /// stay, and since a session has each sequence once, new summaries with
+    /// their sequences are then not stored.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn publish_summaries_with_receipt(
         &self,
@@ -941,12 +956,25 @@ impl ContextDb {
         compartments: &[ValidatedCompartment],
         publication: Option<&turn_one::Publication>,
         recall: &Recall,
-        obsolete_from: Option<i64>,
+        obsolete: Obsolete,
         now_ms: i64,
     ) -> Result<PublishedSummaries, PublishFailed> {
         let mut connection = self.lock();
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let withdrawn = obsolete_from
+        let mut delete_from = obsolete.reverted_from;
+        let mut not_copied = None;
+        // A revert that reaches further back took the messages of the damaged
+        // summaries as well, and nothing it took is kept.
+        let damaged_from = obsolete
+            .damaged_from
+            .filter(|from| delete_from.is_none_or(|reverted| *from < reverted));
+        if let Some(from) = damaged_from {
+            match damaged_summaries::copy(&transaction, &self.path, harness, session, from) {
+                Ok(()) => delete_from = Some(from),
+                Err(error) => not_copied = Some(error),
+            }
+        }
+        let withdrawn = delete_from
             .map(|sequence| Self::delete_compartments_in(&transaction, harness, session, sequence))
             .transpose()?
             .unwrap_or_default();
@@ -963,7 +991,7 @@ impl ContextDb {
             for compartment in compartments.iter() {
                 // A summary with tiers is current; one without is the old flat form.
                 let legacy = i32::from(compartment.p1.as_deref().is_none_or(str::is_empty));
-                insert.execute(params![
+                let inserted = insert.execute(params![
                     session,
                     compartment.sequence as i64,
                     compartment.start_message as i64,
@@ -981,7 +1009,17 @@ impl ContextDb {
                     legacy,
                     now_ms,
                     harness,
-                ])?;
+                ]);
+                if let Err(error) = inserted {
+                    let mut failed = PublishFailed::from(error);
+                    if let Some(why) = not_copied.filter(|_| failed.fault == PublishFault::Taken) {
+                        // The damaged summaries hold the number, and a later
+                        // try may be able to copy them.
+                        failed.error = why;
+                        failed.fault = PublishFault::Passing;
+                    }
+                    return Err(failed);
+                }
                 ids.push(transaction.last_insert_rowid());
             }
         }
@@ -1012,6 +1050,14 @@ impl ContextDb {
         };
         transaction.commit()?;
         drop(connection);
+        if let Some(error) = not_copied {
+            tracing::warn!(
+                %session,
+                %harness,
+                %error,
+                "ck-mc: session: a new summary was stored beside damaged ones; they stay in mc.db until they can be copied"
+            );
+        }
         self.tell_withdrawn(&withdrawn);
         if let Some((publication, committed)) = publication.zip(committed.as_ref()) {
             committed.log_facts(publication);

@@ -851,6 +851,10 @@ pub fn sweep(context_db: &Path, journal: &Journal) {
     let Ok(folders) = std::fs::read_dir(journal::folder(context_db).join("cuts")) else {
         return;
     };
+    let gone = |one: &Prepared| {
+        Connection::open_with_flags(context_db, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .is_ok_and(|conn| chat_gone(&conn, &one.harness, &one.session))
+    };
     for folder in folders.flatten() {
         let cut = folder.file_name().to_string_lossy().into_owned();
         remove_closed_staged(context_db, &contents, &cut);
@@ -873,7 +877,7 @@ pub fn sweep(context_db: &Path, journal: &Journal) {
                 if !file.exists() {
                     continue;
                 }
-                if chat_gone(context_db, one) {
+                if gone(one) {
                     let _ = std::fs::remove_file(&file);
                 } else {
                     waiting = true;
@@ -899,11 +903,8 @@ pub fn sweep(context_db: &Path, journal: &Journal) {
 
 /// Whether nothing a snapshot carries is left of the chat here. A store that
 /// can't be read answers no.
-fn chat_gone(context_db: &Path, one: &Prepared) -> bool {
-    Connection::open_with_flags(context_db, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|error| error.to_string())
-        .and_then(|conn| snapshot::fingerprint(&conn, &one.harness, &one.session))
-        .is_ok_and(|left| left.rows == 0)
+pub(crate) fn chat_gone(conn: &Connection, harness: &str, session: &str) -> bool {
+    snapshot::fingerprint(conn, harness, session).is_ok_and(|left| left.rows == 0)
 }
 
 /// Remove the files of every chat of `cut` that a retire closed (being

@@ -740,7 +740,7 @@ fn publish(db: &ContextDb, job: &Request, summarized: &Summarized) {
         &summarized.validated.compartments,
         summarized.publication.as_ref(),
         &crate::context_db::Recall::default(),
-        None,
+        crate::context_db::Obsolete::default(),
         10,
     )
     .unwrap();

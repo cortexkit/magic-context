@@ -123,9 +123,11 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
     /// `sessions.db`, the move Gate and its workers.
     pub(crate) fn retire_host(&self) -> Option<crate::retire::ModuleHost> {
         let writer = self.inner.search.as_ref()?.context_writer();
+        let context_db = self.inner.db.as_ref()?.path.clone();
         let module = self.clone();
         Some(crate::retire::ModuleHost {
             writer,
+            context_db,
             store: self.inner.store.clone(),
             gate: Arc::clone(self.inner.journal.gate()),
             stop: Box::new(move |session| module.stop_retired(session)),

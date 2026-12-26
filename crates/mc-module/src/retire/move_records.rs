@@ -477,19 +477,8 @@ pub(crate) fn earlier_names(
     harness: &str,
     chat: &str,
 ) -> rusqlite::Result<Vec<(String, String)>> {
-    let mut read =
-        conn.prepare_cached("SELECT value FROM schema_migrations_meta WHERE key = ?1")?;
-    let mut record = |harness: &str, chat: &str| -> rusqlite::Result<Value> {
-        let found = read
-            .query_row([fence_key(harness, chat)], |row| {
-                let raw = row.get_ref(0)?.as_str().unwrap_or_default();
-                Ok(serde_json::from_str::<Value>(raw).unwrap_or_default())
-            })
-            .optional()?;
-        Ok(found.unwrap_or_default())
-    };
     let mut names = Vec::new();
-    let mut arrival = record(harness, chat)?;
+    let mut arrival = name_record(conn, harness, chat)?;
     if pair(&arrival, "harness", "session") != Some((harness, chat)) {
         // The chat never moved, or this is the name it left.
         return Ok(names);
@@ -498,7 +487,7 @@ pub(crate) fn earlier_names(
         let Some((from, source)) = pair(&arrival, "source_harness", "source_session") else {
             break;
         };
-        let mut left = record(from, source)?;
+        let mut left = name_record(conn, from, source)?;
         if let Some(left) = left.as_object_mut() {
             left.remove("late_source");
         }
@@ -508,6 +497,35 @@ pub(crate) fn earlier_names(
         arrival = arrival["previous_move"].take();
     }
     Ok(names)
+}
+
+/// The name, as `(harness, session)`, that the chat `harness`/`chat` got when
+/// it moved to another harness on this computer. `None` when it kept its name.
+/// [`earlier_names`] looks the other way, from a chat's present name back.
+pub(crate) fn left_for(
+    conn: &Connection,
+    harness: &str,
+    chat: &str,
+) -> rusqlite::Result<Option<(String, String)>> {
+    let record = name_record(conn, harness, chat)?;
+    let left = record["state"] == "moved"
+        && record["source_runner_entries"] == true
+        && pair(&record, "source_harness", "source_session") == Some((harness, chat));
+    Ok(pair(&record, "harness", "session")
+        .filter(|name| left && *name != (harness, chat))
+        .map(|(harness, chat)| (harness.to_owned(), chat.to_owned())))
+}
+
+/// The record of the newest move that names the chat `harness`/`chat`.
+fn name_record(conn: &Connection, harness: &str, chat: &str) -> rusqlite::Result<Value> {
+    let found = conn
+        .prepare_cached("SELECT value FROM schema_migrations_meta WHERE key = ?1")?
+        .query_row([fence_key(harness, chat)], |row| {
+            let raw = row.get_ref(0)?.as_str().unwrap_or_default();
+            Ok(serde_json::from_str::<Value>(raw).unwrap_or_default())
+        })
+        .optional()?;
+    Ok(found.unwrap_or_default())
 }
 
 fn text<'a>(record: &'a Value, field: &str) -> Option<&'a str> {

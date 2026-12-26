@@ -121,6 +121,7 @@ Some features depend on the chat, not the platform:
 | `mc.db` | Memories and their history, summaries, notes, the search index of chat messages, git commit index, dreamer runs. |
 | `sessions.db` | The state of each chat Magic Context looks after: what was marked, dropped and counted, and what the next request will contain. |
 | `agent-data/` | A journal and temporary files while a chat moves between computers or is archived. |
+| `damaged-summaries/` | Copies of a chat's summaries that Magic Context could no longer read, made before a new summary replaced them. Deleted with the chat. |
 | `logs/magic-context.<date>.log` | Magic Context's log. |
 | `settings-view.json` | The settings currently applied. |
 

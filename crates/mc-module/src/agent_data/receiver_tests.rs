@@ -1890,3 +1890,12 @@ mod moved_surfaces_tests;
 
 #[path = "receiver_app_read_tests.rs"]
 mod app_read_tests;
+
+#[tokio::test]
+async fn a_start_deletes_the_copies_of_damaged_summaries_of_a_chat_that_is_gone() {
+    let (_, machine) = machines(&[]);
+    let db = machine.module.inner.db.as_ref().unwrap();
+    let file = crate::context_db::damaged_summaries::tests::copy_of(db, HARNESS, "s1");
+    let _machine = machine.restart().await;
+    assert!(!file.exists());
+}

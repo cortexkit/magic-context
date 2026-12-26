@@ -3,6 +3,7 @@
 //! numbers, so storing it deletes them at the latest.
 
 use super::*;
+use crate::context_db::damaged_summaries::tests::{allow, copies, refuse};
 
 const REFUSE: &str = "CREATE TRIGGER refuse BEFORE DELETE ON compartments
     BEGIN SELECT RAISE(ABORT, 'the disk is full'); END;";
@@ -113,6 +114,18 @@ impl Chat {
             .into_iter()
             .map(|row| (row.sequence, row.title))
             .collect()
+    }
+
+    /// [`Self::rows`], also of summaries that can't be decoded.
+    fn titles(&self) -> Vec<(i64, String)> {
+        self.db.with_connection(|conn| {
+            conn.prepare("SELECT sequence, title FROM compartments ORDER BY sequence")
+                .unwrap()
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        })
     }
 
     /// The numbers of the summaries the session holds.
@@ -256,6 +269,113 @@ async fn a_newest_summary_that_cannot_be_decoded_is_written_again() {
 
     chat.summarize(5, 6, 100).await;
     assert_eq!(chat.rows(), rows(&[(0, "Old"), (1, "Old"), (2, "New")]));
+}
+
+/// The next summary takes the damaged one's number, so its row goes. The file
+/// is then the only place that still has its text.
+#[tokio::test(start_paused = true)]
+async fn a_damaged_summary_is_copied_to_a_file_before_the_next_one_replaces_it() {
+    let mut chat = Chat::new();
+    chat.sql(
+        "UPDATE compartments SET importance = 'high', content = 'private words' WHERE sequence = 2",
+    );
+    assert!(chat.session.load_summaries());
+    assert!(copies(&chat.db.path).is_empty(), "reading copies nothing");
+    let capture = crate::test_log::capture();
+    chat.summarize(5, 6, 100).await;
+    let log = capture.text();
+    assert_eq!(chat.rows(), rows(&[(0, "Old"), (1, "Old"), (2, "New")]));
+
+    let kept = copies(&chat.db.path);
+    assert_eq!(kept.len(), 1);
+    let summaries = kept[0]["rows"].as_array().unwrap();
+    assert_eq!(summaries.len(), 1);
+    for (column, value) in [
+        ("sequence", serde_json::json!({"integer": 2})),
+        ("importance", serde_json::json!({"text": "high"})),
+        ("content", serde_json::json!({"text": "private words"})),
+    ] {
+        assert_eq!(summaries[0][column], value, "{column}");
+    }
+    let texts: usize = summaries[0]
+        .as_object()
+        .unwrap()
+        .values()
+        .filter_map(|value| value["text"].as_str())
+        .map(str::len)
+        .sum();
+    let line = log
+        .lines()
+        .find(|line| line.contains("were copied to a file"))
+        .expect("the copy is logged");
+    assert!(line.contains("summary_ids=3 "), "{line}");
+    assert!(line.contains(&format!("text_bytes={texts} ")), "{line}");
+    assert!(!log.contains("private words"), "no stored text is logged");
+}
+
+/// A session has each number once, so the new summary can't be stored beside
+/// the damaged one. It is held, not lost, and stored once a copy succeeds.
+#[tokio::test(start_paused = true)]
+async fn a_damaged_summary_that_cannot_be_copied_is_not_deleted() {
+    let mut chat = Chat::new();
+    chat.sql(
+        "UPDATE compartments SET importance = 'high', content = 'private words' WHERE sequence = 2",
+    );
+    assert!(chat.session.load_summaries());
+    refuse(&chat.db.path);
+    let capture = crate::test_log::capture();
+    chat.summarize(5, 6, 100).await;
+    let log = capture.text();
+    assert!(chat.session.has_pending_publication());
+    assert_eq!(chat.titles(), rows(&[(0, "Old"), (1, "Old"), (2, "Old")]));
+    let held = log
+        .lines()
+        .find(|line| line.contains("holding validated summaries for the next job"))
+        .expect("the held summary is logged");
+    assert!(
+        held.contains("could not be copied, so they are not deleted"),
+        "{held}"
+    );
+    assert!(!log.contains("private words"), "no stored text is logged");
+
+    allow(&chat.db.path);
+    chat.session
+        .retry_summary_publication(&chat.client, 200)
+        .await;
+    assert!(!chat.session.has_pending_publication());
+    assert_eq!(chat.rows(), rows(&[(0, "Old"), (1, "Old"), (2, "New")]));
+    assert_eq!(copies(&chat.db.path).len(), 1);
+}
+
+/// Damaged numbers can leave the next one free.
+#[tokio::test(start_paused = true)]
+async fn a_damaged_summary_that_cannot_be_copied_stays_beside_one_with_another_number() {
+    let mut chat = Chat::new();
+    chat.sql("UPDATE compartments SET importance = 'high', sequence = 3 WHERE sequence = 2");
+    assert!(chat.session.load_summaries());
+    refuse(&chat.db.path);
+    let capture = crate::test_log::capture();
+    chat.summarize(5, 6, 100).await;
+    let log = capture.text();
+    assert!(!chat.session.has_pending_publication());
+    assert_eq!(
+        chat.titles(),
+        rows(&[(0, "Old"), (1, "Old"), (2, "New"), (3, "Old")])
+    );
+    assert!(log.contains("stored beside damaged ones"), "{log}");
+}
+
+/// The person took back the messages of every summary from the reverted one
+/// on. A whole summary of them is deleted without a copy, and so is a damaged.
+#[tokio::test(start_paused = true)]
+async fn a_damaged_summary_a_revert_took_is_not_copied() {
+    let mut chat = Chat::new();
+    chat.sql("UPDATE compartments SET importance = 'high' WHERE sequence = 2");
+    assert!(chat.session.load_summaries());
+    chat.revert_undeleted(4);
+    chat.summarize(3, 4, 100).await;
+    assert_eq!(chat.rows(), rows(&[(0, "Old"), (1, "New")]));
+    assert!(copies(&chat.db.path).is_empty());
 }
 
 #[tokio::test(start_paused = true)]

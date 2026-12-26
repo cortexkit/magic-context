@@ -3,6 +3,7 @@ use super::*;
 use crate::agent_data::journal::{self, Cut, Moving, MovingState, Prepared};
 use crate::agent_data::{source, Journal};
 use crate::app_read::project_removal::{self, receipt, Scope};
+use crate::context_db::damaged_summaries::tests::copy_of;
 use crate::replica::sharing::State;
 use cortexkit_role_agent_data::step::Step;
 
@@ -580,6 +581,48 @@ async fn chat_erase_deletes_a_snapshot_an_aborted_move_kept() {
     let erased = erase_worker(&module, &key).await;
     assert_eq!(erased.unwrap(), json!({"erased": true}));
     assert!(!file.exists());
+}
+
+#[tokio::test]
+async fn project_removal_and_retire_delete_the_copies_of_damaged_summaries() {
+    for retired in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let module = module_in(dir.path());
+        let db = module.inner.db.clone().unwrap();
+        let file = copy_of(&db, "opencode", "a-first");
+        let left = copy_of(&db, "opencode", "elsewhere");
+        let removal = reviewed_chats(&db);
+        if retired {
+            retire_chat(&module, "a-first").await;
+        } else {
+            module
+                .erase_reviewed_project_chats(&db, &removal, BOX_ID)
+                .await
+                .unwrap();
+        }
+        assert!(!file.exists(), "retired: {retired}");
+        assert!(left.exists(), "retired: {retired}");
+    }
+}
+
+/// A copy keeps the name the chat had when it was made.
+#[tokio::test(start_paused = true)]
+async fn chat_erase_deletes_the_copies_of_damaged_summaries_under_every_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let module = module_in(dir.path());
+    let db = module.inner.db.clone().unwrap();
+    let now = SessionRef::new("broca", "broca", "worker-chat");
+    let old = ("pi", "before-switch");
+    let files = [
+        copy_of(&db, &now.harness, &now.session),
+        copy_of(&db, old.0, old.1),
+    ];
+    let namesake = copy_of(&db, "namesake", old.1);
+    switched_from(dir.path(), &db, old, &now);
+    let erased = erase_worker(&module, &now).await;
+    assert_eq!(erased.unwrap(), json!({"erased": true}));
+    assert_eq!(files.each_ref().map(|file| file.exists()), [false, false]);
+    assert!(namesake.exists());
 }
 
 /// Record that the chat `now` had the name `old` before a harness switch,

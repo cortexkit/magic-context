@@ -1469,15 +1469,17 @@ impl Session {
         now_ms: i64,
     ) -> Result<(), crate::context_db::PublishFailed> {
         if let Some(db) = &self.db {
-            let reverted = self.reverted_summaries.map(|reverted| reverted.sequence());
-            let obsolete_from = reverted.into_iter().chain(self.damaged_summaries_from);
+            let obsolete = crate::context_db::Obsolete {
+                reverted_from: self.reverted_summaries.map(|reverted| reverted.sequence()),
+                damaged_from: self.damaged_summaries_from,
+            };
             let stored = db.publish_summaries_with_receipt(
                 &self.key.harness,
                 &self.key.session,
                 &publication.result.validated.compartments,
                 publication.result.publication.as_ref(),
                 &publication.recall,
-                obsolete_from.min(),
+                obsolete,
                 now_ms,
             )?;
             if let Some(telemetry) = &publication.result.telemetry {
