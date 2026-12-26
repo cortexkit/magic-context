@@ -1,5 +1,8 @@
 import { expect, test } from "bun:test";
-import { readReplayEnvelope } from "@magic-context/core/features/magic-context/storage-replay-document";
+import {
+	readReplayEnvelope,
+	updateReplayDocument,
+} from "@magic-context/core/features/magic-context/storage-replay-document";
 import {
 	responsesModel,
 	seedLegacyResponsesTagStrip,
@@ -26,6 +29,10 @@ test("defer replay retains frozen native bytes after an allowed unsigned text re
 			sessionId,
 			signedHistory().providerPayload.items[0],
 		);
+		updateReplayDocument(db, sessionId, (doc) => {
+			doc.piResponsesUnlabelledThroughTag = 2;
+			return true;
+		});
 		const hold = (messages: ReturnType<typeof prepared>) => {
 			const plan = preparePiNativeResponseTags({
 				db,
@@ -33,7 +40,6 @@ test("defer replay retains frozen native bytes after an allowed unsigned text re
 				messages,
 				mayRebuild: false,
 				tagging: true,
-				entryId: () => undefined,
 			});
 			return [
 				(plan.replacements.get(0) ?? messages[0]) as ReturnType<

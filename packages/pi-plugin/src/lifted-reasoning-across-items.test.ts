@@ -1097,7 +1097,6 @@ describe("drops", () => {
 					messages: [labelled],
 					mayRebuild: true,
 					tagging: true,
-					entryId: () => undefined,
 				});
 				const expected = structuredClone(message);
 				itemsOf(expected).forEach((item, index) => {

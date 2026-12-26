@@ -39,7 +39,6 @@ function strippedUnsigned(
 		messages: [message],
 		mayRebuild: false,
 		tagging: true,
-		entryId: () => undefined,
 	});
 	return [(plan.replacements.get(0) ?? message) as typeof message];
 }

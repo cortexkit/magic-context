@@ -13,7 +13,7 @@ const reply = assistantMessage("first reply", 20);
 const second = userMessage("second prompt", 30);
 const raw = [first, reply, second];
 
-function harness(onMainDispatch?: () => void) {
+function harness() {
 	__setPiHarnessKindForTesting("omp");
 	const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
 	const refusals: string[] = [];
@@ -48,7 +48,6 @@ function harness(onMainDispatch?: () => void) {
 			managedMessages = structuredClone(event.messages);
 			return { messages: event.messages };
 		},
-		{ onMainDispatch },
 	);
 	const emit = (name: string, event: unknown = {}) => {
 		const handler = handlers.get(name);
@@ -89,22 +88,6 @@ function harness(onMainDispatch?: () => void) {
 afterEach(() => {
 	clearPiContextReceipt(SESSION);
 	__setPiHarnessKindForTesting(undefined);
-});
-
-test("preparation and a refused continuation cannot publish the native label policy", async () => {
-	let admissions = 0;
-	const h = harness(() => admissions++);
-	h.emit("agent_start");
-	await h.emit("context", { messages: structuredClone(raw) });
-	expect(admissions).toBe(0);
-	h.emit("before_provider_request", {
-		payload: { previous_response_id: "unknown-response", input: [] },
-	});
-	expect(h.stops).toBe(1);
-	expect(admissions).toBe(0);
-	h.refusals.length = 0;
-	await h.prepare(false);
-	expect(admissions).toBe(1);
 });
 
 test("issue 673: a dispatched current pass survives an earlier end before provider fallback", async () => {

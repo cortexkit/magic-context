@@ -282,6 +282,8 @@ export interface PiLkgCoordinator {
 		outputMessages: readonly unknown[];
 		outputEntryIds?: readonly (string | null | undefined)[];
 		cacheBusting: boolean;
+		/** Let the transaction replace the old request along with its replay metadata. */
+		replaceAtomically?: boolean;
 		releaseRecovery?: boolean;
 		hostEnvelopeSignature?: string;
 	}): PiLkgSerializedOutput | undefined;
@@ -1161,7 +1163,7 @@ export function createPiLkgCoordinator(
 			if (captureSlot(plan.sessionId, kept)) state.acceptedSlot = kept;
 			else state.syncCaptureRequired = true;
 		}
-		if (args.cacheBusting && !unchanged) {
+		if (args.cacheBusting && !unchanged && !args.replaceAtomically) {
 			dropSlot(snapshot.sessionId, "lkg_cache_bust_pending_capture");
 			// Replay is invalidated immediately, but detached input fingerprints are
 			// safe for a new capture after exact id/content validation.

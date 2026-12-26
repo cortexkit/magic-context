@@ -2,6 +2,8 @@ import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import {
 	CHAIN_CWD,
 	type ChainTurn,
+	chainGuard,
+	chainReply,
 	chainTurn,
 } from "./__tests__/omp-chain-host";
 import {
@@ -22,8 +24,11 @@ import {
 	foldText,
 	foldUser,
 	holdsMedia,
+	stampFolds,
 } from "./__tests__/omp-fold-shapes";
+import { preparePiNativeResponseTags } from "./native-replay-tags-pi";
 import { __setPiHarnessKindForTesting } from "./pi-harness-kind";
+import { createTestDb } from "./test-utils.test";
 
 // A turn that Oh My Pi continues from the stored response sends only what
 // follows it. The host's own code builds each request here and decides that it
@@ -307,6 +312,81 @@ test("a text-only Codex model gets the whole request for an image of any message
 		else expect(frame).toMatchObject({ input });
 		expect((frame as Body | undefined)?.previous_response_id).toBeUndefined();
 	}
+});
+
+test("Codex sends a whole frame for a newly labelled reply and continues from its next tool response", async () => {
+	const model = foldModel("openai-codex-responses");
+	const guard = chainGuard(host.version, model);
+	const injector = host.reminders();
+	const request = (messages: FoldMessage[]) =>
+		host.encode(
+			injector.transform(
+				{ systemPrompt: ["system"], messages: host.convert(messages, model) },
+				"2026-01-01",
+				CHAIN_CWD,
+			).messages,
+			model,
+		);
+	const itemsOf = (message: FoldMessage) =>
+		(message.providerPayload as { items: unknown[] }).items;
+	const first = stampFolds([
+		foldUser([foldText("<session-history>managed</session-history>")]),
+		foldUser([foldText("first prompt")]),
+	]);
+	const answer = { ...chainReply(model, 0), timestamp: 3 };
+	await guard.pass(first);
+	const firstFrame = await request(first);
+	expect(guard.send(firstFrame).refusal).toBeUndefined();
+	guard.respond(answer);
+
+	const db = createTestDb();
+	let labelled: FoldMessage;
+	try {
+		const content = (answer.content as { text: string }[]).map((part) => ({
+			...part,
+			text: "§2§ done",
+		}));
+		const result = preparePiNativeResponseTags({
+			db,
+			sessionId: "codex-label-chain",
+			messages: [{ ...answer, content }],
+			tagging: true,
+			mayRebuild: true,
+		});
+		const replacement = result.replacements.get(0);
+		if (!replacement) throw new Error("Expected a native label edit");
+		labelled = replacement;
+	} finally {
+		db.close();
+	}
+	const second = stampFolds([
+		...first,
+		labelled,
+		foldUser([foldText("read it")]),
+	]);
+	await guard.pass(second);
+	const secondFrame = await request(second);
+	expect(host.delta(firstFrame, itemsOf(answer), secondFrame)).toBeNull();
+	expect(JSON.stringify(secondFrame.input)).toContain("§2§ done");
+	const whole = guard.send(secondFrame);
+	expect(whole.difference).toBeUndefined();
+	expect(whole.refusal).toBeUndefined();
+
+	// This response has only a tool call, so there is no new text to label on the next turn.
+	const call = { ...chainReply(model, 1), timestamp: 5, responseId: "resp_2" };
+	guard.respond(call);
+	const third = stampFolds([...second, call, RESULT()]);
+	await guard.pass(third);
+	const thirdFrame = await request(third);
+	const delta = host.delta(secondFrame, itemsOf(call), thirdFrame);
+	expect(delta).not.toBeNull();
+	const continued = guard.send({
+		...thirdFrame,
+		input: delta,
+		previous_response_id: "resp_2",
+	});
+	expect(continued.difference).toBeUndefined();
+	expect(continued.refusal).toBeUndefined();
 });
 
 test("a hidden notice of the user's attachment is a developer row, a prompt kind is not", async () => {

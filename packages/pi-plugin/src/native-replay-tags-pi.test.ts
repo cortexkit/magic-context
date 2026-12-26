@@ -8,10 +8,6 @@ import {
 	readReplayEnvelope,
 	updateReplayDocument,
 } from "@magic-context/core/features/magic-context/storage-replay-document";
-import {
-	lkgContentDigestFromFields,
-	lkgContentFields,
-} from "@magic-context/core/hooks/magic-context/lkg-slot";
 import { createTestTempDir } from "@magic-context/core/shared/test-temp-dir";
 import {
 	responsesModel,
@@ -19,7 +15,6 @@ import {
 	signedHistory,
 } from "./__tests__/responses-signed-history";
 import {
-	newPiNativeLabelEntry,
 	preparePiNativeResponseTags,
 	publishPiNativeResponseTags,
 } from "./native-replay-tags-pi";
@@ -27,7 +22,6 @@ import {
 	piPreparedStructure,
 	piPreparedStructureMismatch,
 } from "./pi-dispatch-structure";
-import type { PiLkgPassSnapshot } from "./pi-lkg";
 import { createTestDb } from "./test-utils.test";
 
 const cutoff = "piResponsesUnlabelledThroughTag";
@@ -51,7 +45,6 @@ function prepare(
 		messages,
 		mayRebuild: false,
 		tagging: true,
-		entryId: (message) => (message as Reply).providerPayload.items[0].id,
 		...options,
 	});
 	return {
@@ -65,74 +58,37 @@ function prepare(
 const wire = (messages: Reply[]) =>
 	messages.flatMap(({ providerPayload }) => providerPayload.items);
 
-test("startup evidence is branch-bound and preserves the last saved label policy", () => {
+test("startup holds all older replies and never labels below the highest older number", () => {
 	const db = createTestDb();
-	const raw = reply(2, "Hello");
-	const oldField = lkgContentFields(raw)!;
-	const input: PiLkgPassSnapshot = {
-		sessionId: "resumed",
-		modelKey: "openai/gpt-5",
-		providerKey: "openai",
-		inputs: [
-			{ id: "msg_old", fields: oldField, messageIndex: 0 },
-			{ id: "fresh", fields: [], messageIndex: 1 },
-		],
-		preparationFailure: null,
-		replayFailure: null,
-		replayAnchorInputIndex: 0,
-		pristineTail: [],
-	};
-	const saved = {
-		jsonPrefix: JSON.stringify([raw]),
-		piOutputEntryIds: ["msg_old"],
-		inputIdSeq: ["msg_old"],
-		inputContentDigests: [lkgContentDigestFromFields(oldField)],
-		lastInputMessageId: "msg_old",
-		capturedAt: 1,
-		modelKey: input.modelKey,
-		providerKey: input.providerKey,
-	};
 	try {
-		expect(newPiNativeLabelEntry(saved, input, "fresh")).toBe("fresh");
-		const wrongBranch = {
-			...input,
-			inputs: [{ ...input.inputs[0], id: "other" }, input.inputs[1]],
-		};
-		expect(newPiNativeLabelEntry(saved, wrongBranch, "fresh")).toBeUndefined();
-		publishPiNativeResponseTags(db, "resumed", {
-			observed: undefined,
-			next: 0,
-		});
-		const fresh = reply(4, "New", "New", "fresh");
-		const resumed = prepare(db, "resumed", [raw, fresh], {
-			opening: true,
-			input,
-			saved,
-		});
+		const older = [
+			reply(6, "Hello"),
+			reply(2, "Earlier", "Earlier", "msg_earlier"),
+		];
+		const resumed = prepare(db, "resumed", [
+			...older,
+			reply(7, "New", "New", "msg_new"),
+		]);
 		expect(wire(resumed.messages).map((item) => item.content[0].text)).toEqual([
 			"Hello",
-			"§4§ New",
+			"Earlier",
+			"§7§ New",
 		]);
-		expect(resumed.publication?.next).toBe(2);
-		publishPiNativeResponseTags(db, "resumed", resumed.publication!);
-		const sentLabel = structuredClone(raw);
-		wire([sentLabel])[0].content[0].text = "§2§ Hello";
-		const savedWithLabel = {
-			...saved,
-			jsonPrefix: JSON.stringify([sentLabel]),
-		};
+		expect(resumed.publication?.next).toBe(6);
+		const outOfOrder = prepare(db, "resumed", [
+			...older,
+			reply(4, "New", "New", "msg_new"),
+		]);
+		expect(outOfOrder.publication?.next).toBe(6);
 		expect(
-			wire(
-				prepare(db, "resumed", [raw], { input, saved: savedWithLabel })
-					.messages,
-			)[0].content[0].text,
-		).toBe("§2§ Hello");
+			wire(outOfOrder.messages).map((item) => item.content[0].text),
+		).toEqual(["Hello", "Earlier", "New"]);
 	} finally {
 		db.close();
 	}
 });
 
-test("an upgraded session replays its old bytes, numbers the new reply, then releases the old prefix only on an admitted rebuild", () => {
+test("an upgraded session numbers the new reply and replays its old bytes until a rebuild is saved", () => {
 	const { dir, cleanup } = createTestTempDir("mc-pi-test-", "native-labels");
 	const path = join(dir, "context.db");
 	let db = createTestDb(path);
@@ -146,7 +102,7 @@ test("an upgraded session replays its old bytes, numbers the new reply, then rel
 			return true;
 		});
 		const raw = [old, fresh];
-		const pass = prepare(db, session, raw, { clearlyNew: () => "msg_new" });
+		const pass = prepare(db, session, raw);
 		expect(wire(pass.messages).map((item) => item.content[0].text)).toEqual([
 			"Hello",
 			"§4§ New reply",
@@ -161,23 +117,17 @@ test("an upgraded session replays its old bytes, numbers the new reply, then rel
 		expect(JSON.stringify(wire(held.messages))).toBe(
 			JSON.stringify(wire(pass.messages)),
 		);
-		const refused = prepare(db, session, raw, { mayRebuild: true });
-		expect(refused.rebuilt).toBe(true);
-		expect(wire(refused.messages).map((item) => item.content[0].text)).toEqual([
+		const rebuilt = prepare(db, session, raw, { mayRebuild: true });
+		expect(rebuilt.rebuilt).toBe(true);
+		expect(wire(rebuilt.messages).map((item) => item.content[0].text)).toEqual([
 			"§2§ Hello",
 			"§4§ New reply",
 		]);
-		// A refused pass never calls publish. Close and reopen before retrying.
+		expect(publishPiNativeResponseTags(db, session, rebuilt.publication!)).toBe(
+			true,
+		);
 		db.close();
 		db = createTestDb(path);
-		expect(readReplayEnvelope(db, session)[cutoff]).toBe(2);
-		expect(JSON.stringify(wire(prepare(db, session, raw).messages))).toBe(
-			JSON.stringify(wire(held.messages)),
-		);
-		const admitted = prepare(db, session, raw, { mayRebuild: true });
-		expect(
-			publishPiNativeResponseTags(db, session, admitted.publication!),
-		).toBe(true);
 		expect(readReplayEnvelope(db, session)).toMatchObject({
 			[cutoff]: 0,
 			piNative: { toolInputs: {}, reasoningIds: ["old"] },
@@ -186,7 +136,7 @@ test("an upgraded session replays its old bytes, numbers the new reply, then rel
 			"piResponsesTagStrips",
 		);
 		expect(JSON.stringify(wire(prepare(db, session, raw).messages))).toBe(
-			JSON.stringify(wire(admitted.messages)),
+			JSON.stringify(wire(rebuilt.messages)),
 		);
 		expect(wire(raw).map((item) => item.content[0].text)).toEqual([
 			"§42§ Hello",
@@ -202,13 +152,14 @@ test("a new session labels its first replay; a fork retains its inherited cutoff
 	const db = createTestDb();
 	try {
 		const first = prepare(db, "new", []);
-		expect(publishPiNativeResponseTags(db, "new", first.publication!)).toBe(
-			true,
-		);
+		expect(first.publication).toBeUndefined();
 		const raw = [reply(2, "Hello")];
 		const labelled = prepare(db, "new", raw);
 		expect(wire(labelled.messages)[0].content[0].text).toBe("§2§ Hello");
 		expect(labelled.rebuilt).toBe(false);
+		expect(publishPiNativeResponseTags(db, "new", labelled.publication!)).toBe(
+			true,
+		);
 		expect(JSON.stringify(wire(prepare(db, "new", raw).messages))).toBe(
 			JSON.stringify(wire(labelled.messages)),
 		);
@@ -240,7 +191,7 @@ test("a new session labels its first replay; a fork retains its inherited cutoff
 	}
 });
 
-test("an admitted publication cannot overwrite a cutoff changed by another writer", () => {
+test("a prepared publication cannot overwrite a cutoff changed by another writer", () => {
 	const db = createTestDb();
 	try {
 		const session = "cutoff-race";
