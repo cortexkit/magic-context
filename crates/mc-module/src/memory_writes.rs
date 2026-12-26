@@ -288,6 +288,41 @@ pub(crate) fn inherit_sensitivity(
     Ok(())
 }
 
+/// Give `target`, the memory that merging or replacing `sources` leaves, the
+/// safety assessment it inherits: safety-critical when any source is, not
+/// critical only when every source was assessed so, and unknown otherwise. A
+/// safety-critical one keeps at least [`SAFETY_CRITICAL_MIN_IMPORTANCE`]; any
+/// other keeps its own importance. `target` may be one of `sources`. Run
+/// before recording it in undo history.
+pub(crate) fn inherit_safety(
+    tx: &Transaction<'_>,
+    target: i64,
+    sources: &[i64],
+) -> rusqlite::Result<()> {
+    let mut flags: Vec<Option<i64>> = Vec::new();
+    for id in sources {
+        flags.push(tx.query_row(
+            "SELECT safety_critical FROM memories WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        )?);
+    }
+    let flag = if flags.contains(&Some(1)) {
+        Some(1)
+    } else if !flags.is_empty() && flags.iter().all(|flag| *flag == Some(0)) {
+        Some(0)
+    } else {
+        None
+    };
+    tx.execute(
+        "UPDATE memories SET safety_critical = ?2,
+                importance = CASE WHEN ?2 = 1 THEN MAX(COALESCE(importance, 50), ?3) ELSE importance END
+          WHERE id = ?1",
+        params![target, flag, SAFETY_CRITICAL_MIN_IMPORTANCE],
+    )?;
+    Ok(())
+}
+
 pub(crate) fn background_category_allowed(
     tx: &Transaction<'_>,
     sources: &[i64],
@@ -1222,6 +1257,7 @@ pub(crate) fn mutate_as(
                     .map_err(|error| agent_key_conflict(error, reader.is_some()))?;
             }
             inherit_sensitivity(&tx, survivor.id, &ids)?;
+            inherit_safety(&tx, survivor.id, &ids)?;
             let mut merged_from: std::collections::BTreeSet<i64> = ids.into_iter().collect();
             for source in &sources {
                 if let Some(prior) = source
@@ -1418,3 +1454,7 @@ mod snapshot_tests;
 #[cfg(test)]
 #[path = "memory_merge_end_tests.rs"]
 mod merge_end_tests;
+
+#[cfg(test)]
+#[path = "memory_merge_safety_tests.rs"]
+mod merge_safety_tests;

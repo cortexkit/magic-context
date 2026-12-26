@@ -684,47 +684,6 @@ pub fn revision_failed(
     Ok(failure(tx, &request, reason, retryable)?)
 }
 
-/// The safety assessment a survivor inherits: true when any source is, false
-/// only when every source was assessed false, else unknown; a true one keeps
-/// importance at least 80 (`inheritMemorySafety`). `None` on a store without
-/// the assessment column.
-fn inherited_safety(
-    tx: &Transaction,
-    ids: &[i64],
-    importance: Option<i64>,
-) -> rusqlite::Result<Option<(Option<i64>, Option<i64>)>> {
-    let has_column: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('memories') WHERE name = 'safety_critical')",
-        [],
-        |row| row.get(0),
-    )?;
-    if !has_column {
-        return Ok(None);
-    }
-    let mut flags = Vec::new();
-    for id in ids {
-        let flag: Option<i64> = tx.query_row(
-            "SELECT safety_critical FROM memories WHERE id = ?1",
-            params![id],
-            |row| row.get(0),
-        )?;
-        flags.push(flag);
-    }
-    let safety = if flags.contains(&Some(1)) {
-        Some(1)
-    } else if !flags.is_empty() && flags.iter().all(|flag| *flag == Some(0)) {
-        Some(0)
-    } else {
-        None
-    };
-    let importance = if safety == Some(1) {
-        Some(importance.unwrap_or(50).max(80))
-    } else {
-        importance
-    };
-    Ok(Some((safety, importance)))
-}
-
 /// Commit a revision that passed its gates and checks
 /// (`commitMemoryRevision`), after checking every source is still live at
 /// the revision the decision read; one that moved is a compare-and-swap
@@ -839,20 +798,6 @@ pub(super) fn commit_revision_as(
     if !crate::memory_writes::background_category_allowed(tx, &source_ids, &survivor.category_id)? {
         return Ok(failure(tx, &request, "category_visibility_widened", false)?);
     }
-    let survivor_importance: Option<i64> = tx.query_row(
-        "SELECT importance FROM memories WHERE id = ?1",
-        params![survivor.id],
-        |row| row.get(0),
-    )?;
-    let safety = inherited_safety(
-        tx,
-        &current.iter().map(|source| source.id).collect::<Vec<_>>(),
-        if decision.action == "replaces" {
-            Some(50)
-        } else {
-            survivor_importance
-        },
-    )?;
     let survivor_id = if decision.action == "replaces" {
         let expires: Option<i64> = tx.query_row(
             "SELECT expires_at FROM memories WHERE id = ?1",
@@ -983,24 +928,9 @@ pub(super) fn commit_revision_as(
             )?;
         }
     }
-    match safety {
-        Some((flag, importance)) => {
-            tx.execute(
-                "UPDATE memories SET safety_critical = ?2, importance = ?3 WHERE id = ?1",
-                params![survivor_id, flag, importance],
-            )?;
-        }
-        None => {
-            if decision.action == "replaces" {
-                tx.execute(
-                    "UPDATE memories SET importance = 50 WHERE id = ?1",
-                    params![survivor_id],
-                )?;
-            }
-        }
-    }
     crate::memory_line::stamp(tx, survivor_id, line.as_ref())?;
     crate::memory_writes::inherit_sensitivity(tx, survivor_id, &source_ids)?;
+    crate::memory_writes::inherit_safety(tx, survivor_id, &source_ids)?;
     let mut after: Vec<Option<Value>> = Vec::new();
     for source in &current {
         after.push(history_snapshot(tx, source.id)?);
@@ -1048,3 +978,7 @@ pub(super) fn commit_revision_as(
 #[cfg(test)]
 #[path = "applier_expiry_tests.rs"]
 mod expiry_tests;
+
+#[cfg(test)]
+#[path = "applier_tests.rs"]
+mod tests;
