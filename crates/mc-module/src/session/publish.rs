@@ -372,14 +372,6 @@ impl Session {
         self.save_state(&self.durable())
     }
 
-    fn save_state(&mut self, durable: &crate::store::Durable) -> Result<(), String> {
-        if let Some(store) = &self.store {
-            store.save(&self.key, durable)?;
-        }
-        self.app_save_decisions();
-        Ok(())
-    }
-
     /// Forget queued drops that landed or can never land.
     pub(super) fn forget_queued(&mut self, parts: &[lanes::PartKey]) {
         for part in parts {

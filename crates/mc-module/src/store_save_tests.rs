@@ -65,3 +65,30 @@ fn a_save_writes_only_the_text_references_that_changed() {
         .unwrap();
     assert_eq!(texts, 1, "the text no chat refers to any more is gone");
 }
+
+/// A decision record only the apps read must not keep a chat's state from
+/// being saved with it, and is written by the next save instead.
+#[test]
+fn a_state_is_saved_although_its_view_decisions_cannot_be() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sessions.db");
+    let store = Store::open(&path).unwrap();
+    let key = SessionRef::new("runner", "pi", "one");
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch("CREATE TRIGGER refuse_decision BEFORE INSERT ON view_decisions BEGIN SELECT RAISE(ABORT, 'injected'); END;").unwrap();
+    let record = serde_json::json!({"view_version": 1, "at_ms": crate::app_read::now_ms(), "status": "offered"});
+    let writes = [(DecisionWrite::Offered, &record)];
+    let state = with_head("a history ", 1);
+    let decided = store.save_with_decisions(&key, &state, &writes).unwrap();
+    assert!(decided.unwrap_err().contains("injected"));
+    assert_eq!(store.load(&key), Some(state.clone()));
+    assert!(store.app_decisions(&key).is_empty());
+
+    // The state is stored already: only the decision is left to write.
+    conn.execute_batch("DROP TRIGGER refuse_decision").unwrap();
+    store
+        .save_with_decisions(&key, &state, &writes)
+        .unwrap()
+        .unwrap();
+    assert_eq!(store.app_decisions(&key), [record]);
+}

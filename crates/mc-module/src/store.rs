@@ -304,6 +304,15 @@ struct LastSaved {
     text: [u8; 32],
 }
 
+/// What [`Store::save_state`] did.
+struct SavedState {
+    /// False when the stored row no longer carries the move's receipt: then
+    /// nothing was written.
+    owns_row: bool,
+    /// Whether the view decisions handed along are written too.
+    decisions: Result<(), String>,
+}
+
 // SQLite INTEGER is signed; reject out-of-range values rather than changing
 // their representation on disk.
 pub(crate) fn bind_unsigned(
@@ -619,6 +628,56 @@ fn prune_view_decisions(connection: &Connection, now_ms: u64) -> rusqlite::Resul
     )
 }
 
+/// Write `writes`, the view decision records of `key` that changed, inside
+/// the caller's transaction, and with `prune` delete every expired one. How
+/// many rows were new and how many were updated.
+fn write_view_decisions(
+    connection: &Connection,
+    key: &SessionRef,
+    writes: &[(DecisionWrite, &serde_json::Value)],
+    prune: bool,
+) -> rusqlite::Result<(u64, u64)> {
+    let (mut inserted, mut updated) = (0, 0);
+    let mut insert = connection.prepare_cached(
+        "INSERT INTO view_decisions (runner, harness, session, view_version, at_ms, record)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT (runner, harness, session, view_version)
+         DO UPDATE SET at_ms = excluded.at_ms, record = excluded.record",
+    )?;
+    let mut update = connection.prepare_cached(
+        "UPDATE view_decisions SET record = ?5
+          WHERE runner = ?1 AND harness = ?2 AND session = ?3 AND view_version = ?4",
+    )?;
+    for (write, record) in writes {
+        let Some(version) = record["view_version"].as_u64() else {
+            continue;
+        };
+        let version = bind_unsigned(version)?;
+        let text = record.to_string();
+        match write {
+            DecisionWrite::Offered => {
+                inserted += insert.execute(params![
+                    key.runner,
+                    key.harness,
+                    key.session,
+                    version,
+                    bind_unsigned(record["at_ms"].as_u64().unwrap_or(0))?,
+                    text
+                ])? as u64;
+            }
+            DecisionWrite::StatusChanged => {
+                updated +=
+                    update.execute(params![key.runner, key.harness, key.session, version, text])?
+                        as u64;
+            }
+        }
+    }
+    if prune {
+        prune_view_decisions(connection, crate::app_read::now_ms())?;
+    }
+    Ok((inserted, updated))
+}
+
 /// Version 7: give each record of the per-session decision lists its own
 /// `view_decisions` row, with every field it had, then drop the lists. A
 /// list that is not JSON, and a record with no view version to key it by,
@@ -717,6 +776,13 @@ impl Store {
                 path.display()
             ));
         }
+        // `synchronous` stays at SQLite's default, FULL, which syncs the disk
+        // at every commit. `mc.db` uses NORMAL, where a power cut may take
+        // the last commits: here those can hold a removal or a "Summarize
+        // history" the person asked for and was told is accepted, and nothing
+        // else records it. So the commits are kept few instead (see
+        // `save_with_decisions`).
+        //
         // Let the next job retry a busy write instead of blocking an executor
         // thread shared by other sessions.
         connection
@@ -1216,13 +1282,27 @@ impl Store {
     }
 
     pub fn save(&self, key: &SessionRef, state: &Durable) -> Result<(), String> {
+        self.save_with_decisions(key, state, &[]).map(|_| ())
+    }
+
+    /// [`Self::save`], with the view decisions that changed in the same step
+    /// ([`Self::save_app_decisions`]) in the same transaction, since every
+    /// commit of this store syncs the disk. The state is saved even when the
+    /// decisions can't be written; the inner result says whether they were.
+    pub(crate) fn save_with_decisions(
+        &self,
+        key: &SessionRef,
+        state: &Durable,
+        decisions: &[(DecisionWrite, &serde_json::Value)],
+    ) -> Result<Result<(), String>, String> {
         self.fence(key)?;
-        self.save_state(key, state, None, false).map(|_| ())
+        self.save_state(key, state, None, false, decisions)
+            .map(|saved| saved.decisions)
     }
 
     pub(crate) fn save_cold_stop(&self, key: &SessionRef, state: &Durable) -> Result<(), String> {
         self.fence(key)?;
-        self.save_state(key, state, None, true).map(|_| ())
+        self.save_state(key, state, None, true, &[]).map(|_| ())
     }
 
     /// False means the stored row no longer carries this move's receipt.
@@ -1232,7 +1312,8 @@ impl Store {
             .move_reply
             .as_ref()
             .expect("name-changing moves save a receipt");
-        self.save_state(key, state, Some(&receipt.checksum), false)
+        self.save_state(key, state, Some(&receipt.checksum), false, &[])
+            .map(|saved| saved.owns_row)
     }
 
     pub(crate) fn has_move_receipt(
@@ -1254,15 +1335,25 @@ impl Store {
         state: &Durable,
         move_checksum: Option<&str>,
         cold_stop: bool,
-    ) -> Result<bool, String> {
+        decisions: &[(DecisionWrite, &serde_json::Value)],
+    ) -> Result<SavedState, String> {
         let _timing = crate::notice_cost_timing::span("store.save");
+        // The state is stored already, so the decisions go on their own.
+        let decisions_alone = || SavedState {
+            owns_row: true,
+            decisions: if decisions.is_empty() {
+                Ok(())
+            } else {
+                self.save_app_decisions(key, decisions)
+            },
+        };
         let mut saved = self.last_saved.lock().expect("last saved session state");
         if move_checksum.is_none()
             && saved
                 .as_ref()
                 .is_some_and(|last| last.key == *key && last.state == *state)
         {
-            return Ok(true);
+            return Ok(decisions_alone());
         }
         let mut cached = self.text_cache.lock().expect("store text cache");
         let mut next_cache = cached.clone();
@@ -1295,8 +1386,12 @@ impl Store {
         {
             *saved = Some(last);
             *cached = next_cache;
-            return Ok(true);
+            return Ok(decisions_alone());
         }
+        let mut pruned = (!decisions.is_empty()).then(|| self.lock_decisions_pruned());
+        let prune = pruned
+            .as_ref()
+            .is_some_and(|pruned| pruned.elapsed() >= VIEW_DECISION_PRUNE_EVERY);
         let mut connection = self.lock();
         if move_checksum.is_some() {
             connection
@@ -1309,7 +1404,7 @@ impl Store {
         }
         // A deferred transaction can first read the text refs and then
         // fail to upgrade that snapshot without honoring SQLite's busy wait.
-        let transaction = if move_checksum.is_some() {
+        let mut transaction = if move_checksum.is_some() {
             connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         } else {
             connection.transaction()
@@ -1325,7 +1420,10 @@ impl Store {
                 |row| row.get::<_, bool>(0),
             ).optional().map_err(|error| error.to_string())?;
             if owns_row == Some(false) {
-                return Ok(false);
+                return Ok(SavedState {
+                    owns_row: false,
+                    decisions: Ok(()),
+                });
             }
         }
         for (id, text) in texts {
@@ -1384,8 +1482,20 @@ impl Store {
         );
         #[cfg(test)]
         self.record_write(started);
+        let mut decided = Ok((0, 0));
         let result = result
-            .and_then(|_| transaction.commit())
+            .and_then(|_| {
+                if !decisions.is_empty() {
+                    // In a savepoint: a record that can't be written, which
+                    // only the apps miss, must not cost the chat its state.
+                    decided = transaction.savepoint().and_then(|point| {
+                        let written = write_view_decisions(&point, key, decisions, prune)?;
+                        point.commit()?;
+                        Ok(written)
+                    });
+                }
+                transaction.commit()
+            })
             .map_err(|error| format!("session {}: saving its state failed: {error}", key.session));
         if result.is_ok() {
             *saved = Some(last);
@@ -1405,7 +1515,15 @@ impl Store {
                 }
             }
         }
-        result.map(|_| true)
+        result?;
+        let decisions = self.decisions_written(decided);
+        if let (Some(pruned), true, true) = (&mut pruned, prune, decisions.is_ok()) {
+            **pruned = std::time::Instant::now();
+        }
+        Ok(SavedState {
+            owns_row: true,
+            decisions,
+        })
     }
 
     /// A version-three writer for the migration's step-through fixture. State
@@ -1581,76 +1699,41 @@ impl Store {
         writes: &[(DecisionWrite, &serde_json::Value)],
     ) -> Result<(), String> {
         self.fence(key)?;
-        let mut pruned = self
-            .decisions_pruned
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut pruned = self.lock_decisions_pruned();
         let prune = pruned.elapsed() >= VIEW_DECISION_PRUNE_EVERY;
         let mut connection = self.lock();
         #[cfg(test)]
         let started = std::time::Instant::now();
         let result = (|| -> rusqlite::Result<(u64, u64)> {
             let tx = connection.transaction()?;
-            let (mut inserted, mut updated) = (0, 0);
-            {
-                let mut insert = tx.prepare_cached(
-                    "INSERT INTO view_decisions (runner, harness, session, view_version, at_ms, record)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                     ON CONFLICT (runner, harness, session, view_version)
-                     DO UPDATE SET at_ms = excluded.at_ms, record = excluded.record",
-                )?;
-                let mut update = tx.prepare_cached(
-                    "UPDATE view_decisions SET record = ?5
-                      WHERE runner = ?1 AND harness = ?2 AND session = ?3 AND view_version = ?4",
-                )?;
-                for (write, record) in writes {
-                    let Some(version) = record["view_version"].as_u64() else {
-                        continue;
-                    };
-                    let version = bind_unsigned(version)?;
-                    let text = record.to_string();
-                    match write {
-                        DecisionWrite::Offered => {
-                            inserted += insert.execute(params![
-                                key.runner,
-                                key.harness,
-                                key.session,
-                                version,
-                                bind_unsigned(record["at_ms"].as_u64().unwrap_or(0))?,
-                                text
-                            ])? as u64;
-                        }
-                        DecisionWrite::StatusChanged => {
-                            updated += update.execute(params![
-                                key.runner,
-                                key.harness,
-                                key.session,
-                                version,
-                                text
-                            ])? as u64;
-                        }
-                    }
-                }
-            }
-            if prune {
-                prune_view_decisions(&tx, crate::app_read::now_ms())?;
-            }
+            let written = write_view_decisions(&tx, key, writes, prune)?;
             tx.commit()?;
-            Ok((inserted, updated))
+            Ok(written)
         })();
         #[cfg(test)]
-        {
-            use std::sync::atomic::Ordering::Relaxed;
-            self.record_write(started);
-            if let Ok((inserted, updated)) = result {
-                self.decision_inserts.fetch_add(inserted, Relaxed);
-                self.decision_updates.fetch_add(updated, Relaxed);
-            }
-        }
+        self.record_write(started);
+        let result = self.decisions_written(result);
         if prune && result.is_ok() {
             *pruned = std::time::Instant::now();
         }
         result
+    }
+
+    fn lock_decisions_pruned(&self) -> std::sync::MutexGuard<'_, std::time::Instant> {
+        self.decisions_pruned
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The outcome of a write of view decisions, as its callers take it.
+    fn decisions_written(&self, written: rusqlite::Result<(u64, u64)>) -> Result<(), String> {
+        #[cfg(test)]
+        if let Ok((inserted, updated)) = &written {
+            use std::sync::atomic::Ordering::Relaxed;
+            self.decision_inserts.fetch_add(*inserted, Relaxed);
+            self.decision_updates.fetch_add(*updated, Relaxed);
+        }
+        written
             .map(|_| ())
             .map_err(|error| format!("app decisions: {error}"))
     }
@@ -1871,6 +1954,32 @@ impl Store {
                 }),
             )
             .unwrap();
+    }
+
+    /// The tables each transaction of this store writes and commits from now
+    /// on, in order.
+    #[cfg(test)]
+    pub(crate) fn watch_transactions(&self) -> Arc<Mutex<Vec<BTreeSet<String>>>> {
+        let committed = Arc::new(Mutex::new(Vec::new()));
+        let open = Arc::new(Mutex::new(BTreeSet::new()));
+        let mut connection = self.lock();
+        let tables = Arc::clone(&open);
+        connection
+            .update_hook(Some(
+                move |_: rusqlite::hooks::Action, _: &str, table: &str, _: i64| {
+                    tables.lock().unwrap().insert(table.to_owned());
+                },
+            ))
+            .unwrap();
+        let ended = Arc::clone(&committed);
+        connection
+            .commit_hook(Some(move || {
+                let tables = std::mem::take(&mut *open.lock().unwrap());
+                ended.lock().unwrap().push(tables);
+                false
+            }))
+            .unwrap();
+        committed
     }
 
     #[cfg(test)]

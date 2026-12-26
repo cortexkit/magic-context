@@ -972,6 +972,9 @@ impl Session {
         update
     }
 
+    /// Send the apps what changed. The view decisions that changed are left to
+    /// the save of the session's state that follows ([`Session::save_state`]),
+    /// so that both take one commit.
     pub(crate) fn app_publish_update(&mut self, app: &crate::app_read::AppRead, checkpoint: bool) {
         let _timing = crate::notice_cost_timing::span("app.projection");
         let old_base = self.app_projection.base;
@@ -989,7 +992,6 @@ impl Session {
                     .snapshot_saved
                     .is_none_or(|saved| saved.elapsed() >= std::time::Duration::from_secs(60)));
         self.app_persist_index();
-        self.app_save_decisions();
         if checkpoint {
             self.app_save_snapshot();
         }

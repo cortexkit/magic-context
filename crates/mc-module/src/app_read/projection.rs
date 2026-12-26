@@ -76,8 +76,25 @@ impl Session {
         if self.app_decisions_unsaved.is_empty() {
             return;
         }
-        let writes: Vec<_> = self
-            .app_decisions_unsaved
+        let written = store.save_app_decisions(&self.key, &self.app_changed_decisions());
+        self.app_decisions_written(written);
+    }
+
+    /// Save `durable`, the session's state, and the decision records
+    /// [`Session::app_save_decisions`] would write, in one transaction.
+    /// Nothing is saved, and nothing fails, without a store.
+    pub(crate) fn save_state(&mut self, durable: &crate::store::Durable) -> Result<(), String> {
+        let Some(store) = &self.store else {
+            return Ok(());
+        };
+        let written =
+            store.save_with_decisions(&self.key, durable, &self.app_changed_decisions())?;
+        self.app_decisions_written(written);
+        Ok(())
+    }
+
+    fn app_changed_decisions(&self) -> Vec<(crate::store::DecisionWrite, &serde_json::Value)> {
+        self.app_decisions_unsaved
             .iter()
             .filter_map(|(version, write)| {
                 self.app_decisions
@@ -86,8 +103,11 @@ impl Session {
                     .find(|record| record["view_version"] == *version)
                     .map(|record| (*write, record))
             })
-            .collect();
-        match store.save_app_decisions(&self.key, &writes) {
+            .collect()
+    }
+
+    fn app_decisions_written(&mut self, written: Result<(), String>) {
+        match written {
             Ok(()) => self.app_decisions_unsaved.clear(),
             Err(error) => tracing::warn!(%error, "ck-mc: app reads: saving view decisions failed"),
         }

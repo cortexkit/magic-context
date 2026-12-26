@@ -990,7 +990,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                     continue;
                                 }
                                 if retry_save && held.is_empty() && unread.is_empty() {
-                                    retry_save = !retry_checkpoint(inner.store.as_deref(), session.as_ref(), &mut saved);
+                                    retry_save = !retry_checkpoint(session.as_mut(), &mut saved);
                                 }
                                 let freed = held.is_empty()
                                     && unread.is_empty()
@@ -1825,11 +1825,11 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         // Saved before the answer leaves, as for a pushed
                         // view: the runner may hold it from here on.
                         let mut save_failed = false;
-                        if let (Some(store), Some(session), Some(_)) =
+                        if let (Some(_), Some(session), Some(_)) =
                             (&inner.store, session.as_mut(), view.as_ref())
                         {
                             let durable = session.durable_with_witness();
-                            match store.save(session.key(), &durable) {
+                            match session.save_state(&durable) {
                                 Ok(()) => saved = Some(durable),
                                 Err(error) => {
                                     tracing::warn!(
@@ -1999,11 +1999,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     Job::SummaryLab { .. } => unreachable!("lab input reads bypass work dispatch"),
                     Job::Idle(reply) => {
                         if retry_save {
-                            retry_save = !retry_checkpoint(
-                                inner.store.as_deref(),
-                                session.as_ref(),
-                                &mut saved,
-                            );
+                            retry_save = !retry_checkpoint(session.as_mut(), &mut saved);
                         }
                         let _ = reply.send(());
                         // A barrier changes no session state. The preceding
@@ -2031,7 +2027,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     }
                     session.settle_wrapup_status();
                     session.restore_wrapup_retry_schedule(crate::summary::account_wait::now_ms());
-                    session.publish_app(&inner.app_read, app_checkpoint);
+                    session.app_publish_update(&inner.app_read, app_checkpoint);
                     if refresh_search && session.search_enabled() {
                         if let Some(search) = &inner.search {
                             let key = session.key().clone();
@@ -2070,13 +2066,15 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 if let Some(session) = session.as_mut() {
                     session.refresh_witness();
                 }
-                if let (Some(store), Some(session)) = (
+                if let (Some(_), Some(session)) = (
                     &inner.store,
-                    session.as_ref().filter(|session| session.compacting()),
+                    session.as_mut().filter(|session| session.compacting()),
                 ) {
                     let durable = session.durable();
-                    if saved.as_ref() != Some(&durable) {
-                        match store.save(session.key(), &durable) {
+                    if saved.as_ref() == Some(&durable) {
+                        session.app_save_decisions();
+                    } else {
+                        match session.save_state(&durable) {
                             Ok(()) => {
                                 saved = Some(durable);
                                 retry_save = false;
@@ -2158,15 +2156,14 @@ pub(crate) static COLD_PREVIEW_READS: std::sync::atomic::AtomicUsize =
 
 /// Retry a failed end-of-job write before releasing the live session.
 fn retry_checkpoint(
-    store: Option<&Store>,
-    session: Option<&Session>,
+    session: Option<&mut Session>,
     saved: &mut Option<crate::store::Durable>,
 ) -> bool {
-    let (Some(store), Some(session)) = (store, session.filter(|s| s.compacting())) else {
+    let Some(session) = session.filter(|s| s.compacting()) else {
         return false;
     };
     let durable = session.durable();
-    match store.save(session.key(), &durable) {
+    match session.save_state(&durable) {
         Ok(()) => {
             *saved = Some(durable);
             true

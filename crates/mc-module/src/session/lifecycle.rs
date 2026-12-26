@@ -10,8 +10,12 @@ impl Session {
         )))
     }
 
+    /// [`Session::app_publish_update`] for a test that drives a session
+    /// without a worker, whose save at the end of a job writes the decisions.
+    #[cfg(test)]
     pub(crate) fn publish_app(&mut self, app: &crate::app_read::AppRead, checkpoint: bool) {
         self.app_publish_update(app, checkpoint);
+        self.app_save_decisions();
     }
     pub fn new(
         route: &Route,

@@ -748,6 +748,9 @@ async fn quiet_a_worker_session_is_freed_a_minute_after_its_run_ended() {
 #[path = "quiet_worker_review_tests.rs"]
 mod quiet_worker_review_tests;
 
+#[path = "view_save_worker_tests.rs"]
+mod view_save_worker_tests;
+
 #[path = "search/left_caller_tests.rs"]
 mod left_caller_tests;
 
