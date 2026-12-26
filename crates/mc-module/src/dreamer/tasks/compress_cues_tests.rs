@@ -772,16 +772,27 @@ fn the_manifest_gate_matches_the_archived_vectors() {
             "{text}"
         );
     }
-    // Each memory the batch sent, exactly once, and no other.
+    // The cue of each memory the batch sent, when it got exactly one. A stray
+    // or missing id doesn't discard the others: one id the model makes up
+    // says nothing about the other cues.
+    let none = "cues manifest has no usable cue: memory 4: the reply gives no one cue for it";
     let coverage: Vec<(&str, Result<Vec<ProposedCue>, &str>)> = vec![
-        ("<cues></cues>", Err("cues manifest missing id 4")),
+        ("<cues></cues>", Err(none)),
         (
             r#"<cues><cue id="4">one</cue><cue id="4">two</cue></cues>"#,
-            Err("cues manifest contains duplicate id 4"),
+            Err(none),
+        ),
+        (
+            r#"<cues><cue id="4">one</cue><cue id="4"> one </cue></cues>"#,
+            Ok(vec![cue(4, "one")]),
         ),
         (
             r#"<cues><cue id="4">ok</cue><cue id="99999">stray</cue></cues>"#,
-            Err("cues manifest contains unknown id 99999"),
+            Ok(vec![cue(4, "ok")]),
+        ),
+        (
+            r#"<cues><cue id="99999">stray</cue><cue id="99999999999999999999">stray</cue></cues>"#,
+            Err("cues manifest has no usable cue: memory 99999 is not one this batch sent"),
         ),
         (
             r#"<cues><cue id="4">ok</cue></cues>"#,
@@ -796,7 +807,7 @@ fn the_manifest_gate_matches_the_archived_vectors() {
     ];
     for (text, expected) in coverage {
         assert_eq!(
-            validate_manifest(text, &[4]),
+            validate_manifest(text, &[4]).map(|answers| answers.usable),
             expected.map_err(str::to_owned),
             "{text}"
         );
@@ -807,7 +818,7 @@ fn the_manifest_gate_matches_the_archived_vectors() {
         .iter()
         .find(|(name, _)| *name == "dreamer/compress-cues.output-contract")
         .unwrap();
-    let proposals = validate_manifest(contract, &[7863, 8102]).unwrap();
+    let proposals = validate_manifest(contract, &[7863, 8102]).unwrap().usable;
     assert_eq!(
         proposals,
         [
@@ -823,24 +834,67 @@ fn the_manifest_gate_matches_the_archived_vectors() {
         );
     }
 
-    // A batch accepts exactly its own memories.
+    // A batch accepts a reply that answers any of its own memories.
     let store = store(&(1..=3).map(row).collect::<Vec<_>>());
     let batch = &store.batches()[0];
     let all = [(1, "one"), (2, "two"), (3, "three")];
     assert_eq!(batch.accepts(&manifest(&all)), Ok(()));
-    assert_eq!(
-        batch.accepts(&manifest(&all[1..])),
-        Err("cues manifest missing id 1".to_owned())
+    assert_eq!(batch.accepts(&manifest(&[(2, "two"), (4, "four")])), Ok(()));
+    assert!(batch.accepts(&manifest(&[(4, "four")])).is_err());
+}
+
+#[test]
+fn a_stray_and_a_missing_id_cost_the_batch_none_of_its_other_cues() {
+    let store = store(&(1..=3).map(row).collect::<Vec<_>>());
+    let batch = &store.batches()[0];
+    let text = manifest(&[(1, "one"), (63454, "stray"), (3, "three")]);
+    assert!(
+        batch.repair(&text).is_none(),
+        "a missing cue alone is not worth another turn"
     );
+    let applied = store.apply(batch, &text);
+    // Four to account for, two written: the run is no full success.
+    assert_eq!((applied.proposed, applied.applied), (4, 2));
     assert_eq!(
-        batch.accepts(&manifest(&[
-            (1, "one"),
-            (2, "two"),
-            (3, "three"),
-            (4, "four")
-        ])),
-        Err("cues manifest contains unknown id 4".to_owned())
+        applied.dropped_texts(),
+        [
+            "memory 63454 is not one this batch sent",
+            "memory 2: the reply gives no one cue for it",
+        ]
     );
+    assert_eq!(store.stored(2).3, 0, "a missing cue is no refused cue");
+    assert_eq!(
+        store.batches().iter().flat_map(ids).collect::<Vec<_>>(),
+        [2]
+    );
+}
+
+#[test]
+fn a_repair_asks_for_the_missing_cues_too() {
+    let store = store(&(1..=4).map(row).collect::<Vec<_>>());
+    let batch = &store.batches()[0];
+    let text = manifest(&[(1, "one"), (2, "oops (unbalanced"), (63454, "stray")]);
+    let repair = batch.repair(&text).unwrap();
+    assert!(repair.prompt().contains("memory 2: unbalanced-parens"));
+    for id in [3, 4] {
+        assert!(repair.prompt().contains(&format!("memory {id}: ")), "{id}");
+    }
+    assert!(!repair.prompt().contains("memory 1: "));
+    // The repair answers two of the three, and one it wasn't asked for.
+    let merged = repair
+        .merge(&manifest(&[(1, "changed"), (2, "two"), (3, "three")]))
+        .unwrap();
+    let applied = store.apply(batch, &merged);
+    assert_eq!(applied.applied, 3);
+    assert_eq!(
+        applied.dropped_texts(),
+        [
+            "memory 63454 is not one this batch sent",
+            "memory 4: the reply gives no one cue for it",
+        ]
+    );
+    let cues: Vec<_> = (1..=3).map(|id| store.stored(id).0.unwrap()).collect();
+    assert_eq!(cues, ["one", "two", "three"]);
 }
 
 #[test]

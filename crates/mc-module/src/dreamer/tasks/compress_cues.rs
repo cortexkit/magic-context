@@ -10,19 +10,20 @@
 //! stored "memory" placeholder also needs replacing. The memories go to the
 //! model forty at a time.
 //!
-//! A reply must hold a complete `<cues>` manifest with one cue for each memory
-//! the batch sent. Each cue is checked on its own, and only refused cues go
-//! back to the same child for correction. The row counts runs that still end
-//! in refusal. Starting with the third refusal, the task tries a fallback cut
-//! from the model's last try or from the memory's text. If that still cannot
-//! make a valid cue, any previous cue is left alone.
+//! A reply must hold a complete `<cues>` manifest with a cue for at least one
+//! memory the batch sent. Each cue is checked on its own, and only refused
+//! cues go back to the same child for correction, which is then asked for the
+//! memories it left out too. A memory still without a cue is sent again by a
+//! later run. The row counts runs that still end in refusal. Starting with the
+//! third refusal, the task tries a fallback cut from the model's last try or
+//! from the memory's text. If that still cannot make a valid cue, any previous
+//! cue is left alone.
 //!
 //! A cue is display data derived from the memory, not part of what the
 //! memory says. Writing one records no undo history and no journal row, and
 //! leaves the memory's revision and `updated_at` alone: a summarizer edit
 //! that read the memory before the cue was written must still apply.
 
-use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use regex::Regex;
@@ -347,44 +348,69 @@ pub(crate) fn parse_manifest(text: &str) -> Result<Vec<ProposedCue>, String> {
         .into());
     };
     let body = root.get(1).map_or("", |found| found.as_str());
-    re(&format!(
+    let found = re(&format!(
         r#"<cue{JS_SPACE}+id="([0-9]+)"{JS_SPACE}*>((?s:.)*?)</cue>"#
     ))
     .captures_iter(body)
-    .map(|entry| {
-        let digits = &entry[1];
-        let id = digits
-            .parse()
-            .map_err(|_| format!("cues manifest contains unknown id {digits}"))?;
-        Ok(ProposedCue {
-            id,
-            cue: js_trim(&unescape(&entry[2])).to_owned(),
-        })
+    .map(|entry| ProposedCue {
+        // An id too long to be a memory's is no memory's id.
+        id: entry[1].parse().unwrap_or(i64::MAX),
+        cue: js_trim(&unescape(&entry[2])).to_owned(),
     })
-    .collect()
+    .collect();
+    Ok(found)
 }
 
-/// A reply's manifest when it holds exactly one cue for each memory in
-/// `expected`, and no other.
-pub(crate) fn validate_manifest(text: &str, expected: &[i64]) -> Result<Vec<ProposedCue>, String> {
-    let found = parse_manifest(text)?;
-    let mut seen = HashSet::new();
-    for entry in &found {
-        if !seen.insert(entry.id) {
-            return Err(format!("cues manifest contains duplicate id {}", entry.id));
-        }
+/// What a reply's manifest holds for the memories a batch asked about.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Answers {
+    /// The cue of each memory that got one.
+    pub usable: Vec<ProposedCue>,
+    /// The cues of memories the batch didn't ask about.
+    pub strays: Vec<ProposedCue>,
+    /// The memories without a cue, or with two different ones.
+    pub unanswered: Vec<i64>,
+}
+
+impl Answers {
+    /// Why each part of the reply is left out, for the run's record.
+    fn left_out(&self) -> Vec<Dropped> {
+        let strays = self.strays.iter().map(|stray| {
+            Kind::Unreadable.reason(format!("memory {} is not one this batch sent", stray.id))
+        });
+        let unanswered = self.unanswered.iter().map(|id| {
+            Kind::Unreadable.reason(format!("memory {id}: the reply gives no one cue for it"))
+        });
+        strays.chain(unanswered).collect()
     }
-    for entry in &found {
-        if !expected.contains(&entry.id) {
-            return Err(format!("cues manifest contains unknown id {}", entry.id));
-        }
-    }
+}
+
+/// What a reply's manifest answers of the memories in `expected`. A stray or
+/// missing id doesn't cost the batch its other cues; a reply without a single
+/// usable one is refused.
+pub(crate) fn validate_manifest(text: &str, expected: &[i64]) -> Result<Answers, String> {
+    let (found, strays): (Vec<ProposedCue>, Vec<ProposedCue>) = parse_manifest(text)?
+        .into_iter()
+        .partition(|entry| expected.contains(&entry.id));
+    let mut answers = Answers {
+        usable: Vec::new(),
+        strays,
+        unanswered: Vec::new(),
+    };
     for id in expected {
-        if !seen.contains(id) {
-            return Err(format!("cues manifest missing id {id}"));
+        let mut cues = found.iter().filter(|entry| entry.id == *id);
+        match cues.next() {
+            Some(first) if cues.all(|other| other == first) => answers.usable.push(first.clone()),
+            _ => answers.unanswered.push(*id),
         }
     }
-    Ok(found)
+    if let (true, Some(reason)) = (answers.usable.is_empty(), answers.left_out().first()) {
+        return Err(format!(
+            "cues manifest has no usable cue: {}",
+            reason.text()
+        ));
+    }
+    Ok(answers)
 }
 
 /// The task kind.
@@ -501,8 +527,11 @@ impl CompressCuesBatch {
 
 struct CueRepair {
     prompt: String,
+    /// The first reply's cues, strays included, so the run still records
+    /// those after the repair.
     proposals: Vec<ProposedCue>,
-    refused: Vec<i64>,
+    /// The memories asked for again.
+    asked: Vec<i64>,
 }
 
 impl Repair for CueRepair {
@@ -511,13 +540,13 @@ impl Repair for CueRepair {
     }
 
     fn merge(&self, reply: &str) -> Option<String> {
-        let corrected = validate_manifest(reply, &self.refused).ok()?;
+        let corrected = validate_manifest(reply, &self.asked).ok()?.usable;
         let mut manifest = String::from("<cues>");
-        for proposal in &self.proposals {
-            let cue = corrected
-                .iter()
-                .find(|candidate| candidate.id == proposal.id)
-                .unwrap_or(proposal);
+        let kept = self
+            .proposals
+            .iter()
+            .filter(|proposal| !corrected.iter().any(|cue| cue.id == proposal.id));
+        for cue in kept.chain(&corrected) {
             let escaped = cue
                 .cue
                 .replace('&', "&amp;")
@@ -546,25 +575,38 @@ impl TaskInput for CompressCuesBatch {
     }
 
     fn repair(&self, reply: &str) -> Option<Box<dyn Repair>> {
-        let proposals = validate_manifest(reply, &self.ids()).ok()?;
-        let mut refused = Vec::new();
+        let Answers {
+            usable,
+            strays,
+            unanswered,
+        } = validate_manifest(reply, &self.ids()).ok()?;
+        let mut asked = Vec::new();
         let mut prompt = String::from(
             "Correct only the refused cues listed below, using the original memory pool for their content. Reply with one <cues> manifest containing exactly one corrected <cue> per listed id. Omit all other ids. For a length refusal, the numbers are the measured characters and the maximum.\n\n",
         );
         for memory in &self.sent {
-            let proposal = proposals.iter().find(|proposal| proposal.id == memory.id)?;
+            let Some(proposal) = usable.iter().find(|proposal| proposal.id == memory.id) else {
+                continue;
+            };
             if let Err(reason) = self.validate(memory, &proposal.cue) {
-                refused.push(memory.id);
+                asked.push(memory.id);
                 let _ = writeln!(prompt, "memory {}: {}", memory.id, reason.text());
             }
         }
-        (!refused.is_empty()).then(|| {
-            Box::new(CueRepair {
-                prompt,
-                proposals,
-                refused,
-            }) as Box<dyn Repair>
-        })
+        // A memory that only got no cue is due again anyway, so it isn't
+        // worth a turn of its own; one that is needed asks for it too.
+        if asked.is_empty() {
+            return None;
+        }
+        for id in unanswered {
+            asked.push(id);
+            let _ = writeln!(prompt, "memory {id}: your reply gave no one cue for it");
+        }
+        Some(Box::new(CueRepair {
+            prompt,
+            proposals: usable.into_iter().chain(strays).collect(),
+            asked,
+        }))
     }
 }
 
@@ -580,9 +622,12 @@ impl Batch for CompressCuesBatch {
         reply: &TaskReply,
         _run: i64,
     ) -> Result<(Applied, Vec<CueWrite>), String> {
-        let proposals = validate_manifest(&reply.text, &self.ids())?;
-        self.write(tx, &proposals)
-            .map_err(|error| format!("writing mural cues: {error}"))
+        let answers = validate_manifest(&reply.text, &self.ids())?;
+        let (mut applied, cue_writes) = self
+            .write(tx, &answers.usable)
+            .map_err(|error| format!("writing mural cues: {error}"))?;
+        applied.leave_out(answers.left_out());
+        Ok((applied, cue_writes))
     }
 
     fn stands_alone(&self) -> bool {

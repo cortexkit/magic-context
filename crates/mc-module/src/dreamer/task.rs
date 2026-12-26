@@ -373,6 +373,15 @@ pub struct Applied {
     pub dropped: Vec<super::dropped::Dropped>,
 }
 
+impl Applied {
+    /// Count what a batch's reply could not be used for, so its run doesn't
+    /// read as if every memory it sent had been answered.
+    pub(crate) fn leave_out(&mut self, left_out: Vec<super::dropped::Dropped>) {
+        self.proposed += left_out.len();
+        self.dropped.extend(left_out);
+    }
+}
+
 #[cfg(test)]
 impl Applied {
     pub(crate) fn dropped_texts(&self) -> Vec<String> {

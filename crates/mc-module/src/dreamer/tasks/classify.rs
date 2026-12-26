@@ -11,20 +11,22 @@
 //! text change clears that and sends it again.
 //!
 //! The model proposes and the batch decides. A memory that changed after the
-//! batch read it, or stopped being live, keeps what it has.
+//! batch read it, or stopped being live, keeps what it has. One the reply
+//! leaves out, or answers twice in different ways, is sent again by a later
+//! run.
 //!
 //! The task never writes a memory's scope or shareability. Shareability
 //! decides what leaves the machine under team sync, and ck-mc has no check
 //! for sensitive memory text, so both keep what the memory's writer gave it.
 //! A reply's `scope` and `shareable` attributes are ignored.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use regex::Regex;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde_json::json;
 
-use crate::dreamer::dropped::Kind;
+use crate::dreamer::dropped::{Dropped, Kind};
 use crate::dreamer::run::{TaskInput, TaskReply};
 use crate::dreamer::task::{task_prompts, Applied, Batch, Owner, Task, TaskContext};
 use crate::memory_writes::{
@@ -295,74 +297,87 @@ fn boolean(attributes: &str, name: &str) -> Option<bool> {
         .map(|value| value.eq_ignore_ascii_case("true") || value == "1")
 }
 
-/// Read a reply's `<classify>` manifest. Only `id`, `importance` and
+/// Read a reply's `<classify>` manifest: each entry that names a memory, and
+/// why each other entry is left out. Only `id`, `importance` and
 /// `safety_critical` are read; any other attribute, `scope` and `shareable`
 /// included, is ignored.
-pub(crate) fn parse_manifest(text: &str) -> Result<Vec<Classification>, String> {
+fn parse_manifest(text: &str) -> Result<(Vec<Classification>, Vec<Dropped>), String> {
     let body = body(text, "classify")?;
     let mut found = Vec::new();
+    let mut nameless = Vec::new();
     for entry in re(r"<memory\b([^>]*)/?>").captures_iter(&body) {
         let attributes = &entry[1];
-        let id = attribute(attributes, "id", "[0-9]+", false)
-            .and_then(|value| value.parse().ok())
-            .ok_or("classify manifest entry missing numeric id")?;
+        let Some(id) =
+            attribute(attributes, "id", "[0-9]+", false).and_then(|value| value.parse().ok())
+        else {
+            nameless.push(Kind::Unreadable.reason("an entry names no numeric memory id"));
+            continue;
+        };
         let importance = attribute(attributes, "importance", "[0-9]+", false).map(|value| {
             value
                 .parse::<f64>()
                 .unwrap_or(f64::INFINITY)
                 .clamp(1.0, 100.0) as i64
         });
-        let safety_critical = boolean(attributes, "safety_critical");
-        if importance.is_none() && safety_critical.is_none() {
-            return Err(format!(
-                "classify manifest entry {id} missing classification fields"
-            ));
-        }
         found.push(Classification {
             id,
             importance,
-            safety_critical,
+            safety_critical: boolean(attributes, "safety_critical"),
         });
     }
-    if found.is_empty() && !body.trim().is_empty() {
+    if found.is_empty() && nameless.is_empty() && !body.trim().is_empty() {
         return Err(describe_shape(text, "classify"));
     }
-    let mut seen = HashSet::new();
-    for entry in &found {
-        if !seen.insert(entry.id) {
-            return Err(format!(
-                "classify manifest contains duplicate id {}",
-                entry.id
-            ));
-        }
-    }
-    Ok(found)
+    Ok((found, nameless))
 }
 
-/// A reply's manifest when it classifies exactly the memories in `expected`,
-/// each once.
+/// The usable classifications of a reply's manifest, one for each memory of
+/// `expected` it answers, and why everything else is left out: an entry for
+/// another memory, one that classifies nothing, and a memory with no answer
+/// or two different ones. One bad entry doesn't cost the batch its other
+/// answers; a reply without a single usable one is refused.
 pub(crate) fn validate_manifest(
     text: &str,
     expected: &[i64],
-) -> Result<Vec<Classification>, String> {
-    let found = parse_manifest(text)?;
-    if found.is_empty() && !expected.is_empty() {
+) -> Result<(Vec<Classification>, Vec<Dropped>), String> {
+    let (found, mut left_out) = parse_manifest(text)?;
+    if found.is_empty() && left_out.is_empty() && !expected.is_empty() {
         return Err(describe_shape(text, "classify"));
     }
     for entry in &found {
         if !expected.contains(&entry.id) {
-            return Err(format!(
-                "classify manifest contains unknown id {}",
-                entry.id
-            ));
+            left_out.push(
+                Kind::Unreadable.reason(format!("memory {} is not one this batch sent", entry.id)),
+            );
         }
     }
+    let mut usable = Vec::new();
     for id in expected {
-        if !found.iter().any(|entry| entry.id == *id) {
-            return Err(format!("classify manifest missing id {id}"));
-        }
+        let mut answers = found.iter().filter(|entry| entry.id == *id);
+        let why = match answers.next() {
+            None => "the reply has no entry for it",
+            Some(first) if answers.any(|other| other != first) => {
+                "the reply classifies it in two different ways"
+            }
+            Some(Classification {
+                importance: None,
+                safety_critical: None,
+                ..
+            }) => "its entry holds no classification",
+            Some(first) => {
+                usable.push(first.clone());
+                continue;
+            }
+        };
+        left_out.push(Kind::Unreadable.reason(format!("memory {id}: {why}")));
     }
-    Ok(found)
+    if let (true, Some(reason)) = (usable.is_empty(), left_out.first()) {
+        return Err(format!(
+            "classify manifest has no usable entry: {}",
+            reason.text()
+        ));
+    }
+    Ok((usable, left_out))
 }
 
 /// The task kind.
@@ -473,9 +488,12 @@ impl TaskInput for ClassifyBatch {
 
 impl Batch for ClassifyBatch {
     fn apply(&self, tx: &Transaction<'_>, reply: &TaskReply, run: i64) -> Result<Applied, String> {
-        let proposals = validate_manifest(&reply.text, &self.ids())?;
-        self.write(tx, &proposals, run)
-            .map_err(|error| format!("writing classifications: {error}"))
+        let (proposals, left_out) = validate_manifest(&reply.text, &self.ids())?;
+        let mut applied = self
+            .write(tx, &proposals, run)
+            .map_err(|error| format!("writing classifications: {error}"))?;
+        applied.leave_out(left_out);
+        Ok(applied)
     }
 
     fn stands_alone(&self) -> bool {

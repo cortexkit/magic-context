@@ -788,28 +788,38 @@ fn proposal(id: i64, importance: Option<i64>, safety_critical: Option<bool>) -> 
     }
 }
 
-/// A reply, the ids its batch sent, and what the gate makes of it.
+/// A reply, the ids its batch sent, and what the gate makes of it: the
+/// usable classifications, and why each other part is left out.
 type GateCase = (
     &'static str,
     Vec<i64>,
-    Result<Vec<Classification>, &'static str>,
+    Result<(Vec<Classification>, Vec<&'static str>), &'static str>,
 );
+
+fn texts(left_out: &[Dropped]) -> Vec<&str> {
+    left_out.iter().map(Dropped::text).collect()
+}
 
 #[test]
 fn the_manifest_gate_matches_the_archived_vectors() {
     let zero = "parsed zero entries; expected <classify> with <memory> entries";
-    let missing = "classify manifest entry 1 missing classification fields";
+    let missing =
+        "classify manifest has no usable entry: memory 1: its entry holds no classification";
+    let twice =
+        "classify manifest has no usable entry: memory 1: the reply classifies it in two different ways";
     // The 0.49 module also read `scope` and `shareable`. They are ignored
-    // now, so the archived replies that carry nothing else are missing
-    // their classification fields, and an unknown scope is no error.
+    // now, so the archived replies that carry nothing else hold no
+    // classification, and an unknown scope is no error. It also refused a
+    // whole reply for one bad entry. The good ones are kept now: one id the
+    // model makes up says nothing about the other ninety-nine answers.
     let cases: Vec<GateCase> = vec![
         (
             r#"<classify><memory id="1" importance="0" scope="UNIVERSE" shareable="1"/><memory id="2" importance="999"/></classify>"#,
             vec![1, 2],
-            Ok(vec![
-                proposal(1, Some(1), None),
-                proposal(2, Some(100), None),
-            ]),
+            Ok((
+                vec![proposal(1, Some(1), None), proposal(2, Some(100), None)],
+                vec![],
+            )),
         ),
         (
             r#"<classify><memory id="1" shareable="FALSE"/></classify>"#,
@@ -819,22 +829,45 @@ fn the_manifest_gate_matches_the_archived_vectors() {
         (
             r#"<classify><memory id="1" importance="50"/></classify>"#,
             vec![1, 2],
-            Err("classify manifest missing id 2"),
+            Ok((
+                vec![proposal(1, Some(50), None)],
+                vec!["memory 2: the reply has no entry for it"],
+            )),
+        ),
+        (
+            r#"<classify><memory id="3" importance="50"/><memory id="1" importance="50"/><memory importance="9"/></classify>"#,
+            vec![1],
+            Ok((
+                vec![proposal(1, Some(50), None)],
+                vec![
+                    "an entry names no numeric memory id",
+                    "memory 3 is not one this batch sent",
+                ],
+            )),
+        ),
+        // The same answer twice is one answer; two answers are none.
+        (
+            r#"<classify><memory id="1" importance="50"/><memory id="1" importance="50"/><memory id="2" importance="50"/><memory id="2" importance="60"/></classify>"#,
+            vec![1, 2],
+            Ok((
+                vec![proposal(1, Some(50), None)],
+                vec!["memory 2: the reply classifies it in two different ways"],
+            )),
         ),
         (
             r#"<classify><memory id="3" importance="50"/></classify>"#,
             vec![1],
-            Err("classify manifest contains unknown id 3"),
+            Err("classify manifest has no usable entry: memory 3 is not one this batch sent"),
         ),
         (
             r#"<classify><memory id="1" importance="50"/><memory id="1" scope="project"/></classify>"#,
             vec![1],
-            Err(missing),
+            Err(twice),
         ),
         (
             r#"<classify><memory id="1" importance="50"/><memory id="1" safety_critical="true"/></classify>"#,
             vec![1],
-            Err("classify manifest contains duplicate id 1"),
+            Err(twice),
         ),
         (
             r#"<classify><memory id="1" scope="galaxy"/></classify>"#,
@@ -844,7 +877,7 @@ fn the_manifest_gate_matches_the_archived_vectors() {
         (
             r#"<classify><memory id="1" importance="40" scope="galaxy"/></classify>"#,
             vec![1],
-            Ok(vec![proposal(1, Some(40), None)]),
+            Ok((vec![proposal(1, Some(40), None)], vec![])),
         ),
         (
             r#"<classify><memory id="1"/></classify>"#,
@@ -857,7 +890,7 @@ fn the_manifest_gate_matches_the_archived_vectors() {
             Err("classify manifest missing closing root tag"),
         ),
         ("<classify></classify>", vec![1], Err(zero)),
-        ("<classify></classify>", vec![], Ok(vec![])),
+        ("<classify></classify>", vec![], Ok((vec![], vec![]))),
         (
             r#"<classify><MEMORY id="1" importance="20"/></classify>"#,
             vec![1],
@@ -878,24 +911,28 @@ fn the_manifest_gate_matches_the_archived_vectors() {
         (
             r#"<classify><memory id="1" safety_critical="TRUE"/><memory id="2" safety_critical="0"/></classify>"#,
             vec![1, 2],
-            Ok(vec![
-                proposal(1, None, Some(true)),
-                proposal(2, None, Some(false)),
-            ]),
+            Ok((
+                vec![
+                    proposal(1, None, Some(true)),
+                    proposal(2, None, Some(false)),
+                ],
+                vec![],
+            )),
         ),
         // A value outside true|false|1|0 reads as no value.
         (
             r#"<classify><memory id="1" importance="40" safety_critical="maybe"/></classify>"#,
             vec![1],
-            Ok(vec![proposal(1, Some(40), None)]),
+            Ok((vec![proposal(1, Some(40), None)], vec![])),
         ),
     ];
     for (text, expected_ids, expected) in cases {
-        assert_eq!(
-            validate_manifest(text, &expected_ids),
-            expected.map_err(str::to_owned),
-            "{text}"
-        );
+        let read = validate_manifest(text, &expected_ids);
+        let read = match &read {
+            Ok((usable, left_out)) => Ok((usable.clone(), texts(left_out))),
+            Err(problem) => Err(problem.as_str()),
+        };
+        assert_eq!(read, expected, "{text}");
     }
 
     // The reply the profile's output contract shows, for real ids: only its
@@ -909,26 +946,48 @@ fn the_manifest_gate_matches_the_archived_vectors() {
         .replace("id=\"M\"", "id=\"5\"");
     assert_eq!(
         validate_manifest(&sample, &[4, 5]),
-        Ok(vec![
-            proposal(4, Some(80), Some(true)),
-            proposal(5, Some(20), Some(false)),
-        ])
+        Ok((
+            vec![
+                proposal(4, Some(80), Some(true)),
+                proposal(5, Some(20), Some(false)),
+            ],
+            vec![]
+        ))
     );
 
-    // A batch accepts exactly its own memories.
+    // A batch accepts a reply that answers any of its own memories.
     let store = store(&(1..=10).map(row).collect::<Vec<_>>());
     let batch = &store.batches()[0];
     let all: Vec<(i64, &str)> = (1..=10).map(|id| (id, "importance=\"50\"")).collect();
     assert_eq!(batch.accepts(&manifest(&all)), Ok(()));
+    let mut other = all[1..].to_vec();
+    other.push((11, "importance=\"50\""));
+    assert_eq!(batch.accepts(&manifest(&other)), Ok(()));
+    assert!(batch.accepts(&manifest(&other[9..])).is_err());
+}
+
+#[test]
+fn a_stray_and_a_missing_id_cost_the_batch_none_of_its_other_answers() {
+    let store = apply_pool();
+    let batch = &store.batches()[0];
+    let mut entries = confirmed(2);
+    entries.push((77, r#"importance="50""#));
+    let applied = store.apply(batch, &manifest(&entries), 7);
+    // Eleven to account for, nine written: the run is no full success.
+    assert_eq!((applied.proposed, applied.applied), (11, 9));
     assert_eq!(
-        batch.accepts(&manifest(&all[1..])),
-        Err("classify manifest missing id 1".to_owned())
+        applied.dropped_texts(),
+        [
+            "memory 77 is not one this batch sent",
+            "memory 1: the reply has no entry for it",
+        ]
     );
-    let mut extra = all.clone();
-    extra.push((11, "importance=\"50\""));
+    let classified: Vec<bool> = (1..=10).map(|id| store.stored(id).4).collect();
+    assert_eq!(classified, [vec![false], vec![true; 9]].concat());
+    // Memory 1 is due again.
     assert_eq!(
-        batch.accepts(&manifest(&extra)),
-        Err("classify manifest contains unknown id 11".to_owned())
+        store.batches().iter().flat_map(ids).collect::<Vec<_>>(),
+        [1]
     );
 }
 
