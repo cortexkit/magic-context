@@ -9,7 +9,7 @@
 //! `{items: [{epoch, nonce, ciphertext}]}`, and `fleet.epoch_open_batch
 //! {items: [{epoch, nonce, ciphertext, aad}]}` answers a plaintext or an
 //! `{error: {code, class}}` per item. Bytes are unpadded base64url; a batch
-//! holds 1 to 256 items.
+//! holds 1 to 256 items, and ck-mc ends one early at [`MAX_BATCH_BYTES`].
 //!
 //! [`Claustrum`] makes those calls with the claustrum client's typed fleet
 //! epoch methods, over ck-mc's own SDK consumer. Each call is one attempt,
@@ -41,6 +41,29 @@ use super::wire::{decode, encode};
 
 /// The most items one batch call may carry.
 pub const MAX_BATCH: usize = 256;
+
+/// The most plaintext one batch call carries, unless its only item is
+/// larger. The daemon refuses a reply over 4 MiB, and base64 makes the
+/// answered text a third longer, so 256 long memories don't fit in one. A
+/// refused call seals and opens nothing, and the same items would be tried
+/// again forever.
+pub const MAX_BATCH_BYTES: usize = 2 * 1024 * 1024;
+
+/// How many of the next items, given their plaintext sizes in order, go in
+/// one batch call: as many as [`MAX_BATCH`] and [`MAX_BATCH_BYTES`] allow,
+/// and always at least one, so a large item can't stop the ones after it.
+pub(super) fn batch_len(sizes: impl IntoIterator<Item = usize>) -> usize {
+    let mut total = 0usize;
+    sizes
+        .into_iter()
+        .take(MAX_BATCH)
+        .enumerate()
+        .take_while(|(index, size)| {
+            total += size;
+            *index == 0 || total <= MAX_BATCH_BYTES
+        })
+        .count()
+}
 
 /// One message to seal.
 pub struct SealInput {

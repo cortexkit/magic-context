@@ -94,6 +94,8 @@ pub(crate) fn local_only_outbox_count(conn: &Connection, states: &str) -> rusqli
 #[cfg(test)]
 mod agent_tests;
 #[cfg(test)]
+mod batch_size_tests;
+#[cfg(test)]
 mod capture_tests;
 #[cfg(test)]
 mod claim_race_tests;

@@ -21,6 +21,8 @@
 //!   hub stores it once.
 //! - A change to a row meanwhile raises its revision once and is a new
 //!   outbox row ([`super::schema`]): the message being sent stays as it was.
+//! - One vault call seals at most [`super::seal::MAX_BATCH_BYTES`]. Claimed
+//!   rows past that stay `sending` for the next round.
 //! - An envelope over [`MAX_ENVELOPE_BYTES`] stays in the outbox as
 //!   `too_large`, logged once; a row whose owner can't be named in a hub
 //!   subject stays as `unaddressable`, logged once per owner. Either is
@@ -41,7 +43,7 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{Map, Value};
 use zeroize::Zeroizing;
 
-use super::seal::SealInput;
+use super::seal::{batch_len, SealInput};
 use super::wire::{self, Body, Envelope, Writer, MAX_ENVELOPE_BYTES};
 use super::{join_outbox, snapshot, table, Admission, Replica, RoundError, BATCH};
 
@@ -213,7 +215,7 @@ impl Replica {
         report.sent = self.publish_removals(admission).await?;
         admission.boundary().await?;
         let old_projects = admission.old_projects();
-        let (claimed, unaddressable, changes) = self
+        let (rows, unaddressable, changes) = self
             .db
             .with_connection(|conn| claim(conn, &self.box_id, BATCH, &old_projects))
             .map_err(|error| format!("claiming the outbox: {error}"))?;
@@ -221,16 +223,32 @@ impl Replica {
             self.db.changed(change);
         }
         report.unaddressable = unaddressable;
+        let mut inputs = Vec::with_capacity(rows.len());
+        let mut claimed = Vec::with_capacity(rows.len());
+        for item in rows {
+            let plaintext = Zeroizing::new(item.body.to_bytes());
+            // The envelope holds at least the plaintext in base64. One that
+            // can't fit takes no room in the vault call from the others.
+            let least = plaintext.len().saturating_mul(4).div_ceil(3);
+            if least > MAX_ENVELOPE_BYTES {
+                self.set_aside(&item, least)?;
+                report.too_large += 1;
+                continue;
+            }
+            inputs.push(SealInput {
+                aad: wire::aad(&item.body.global_id, item.body.revision, &item.subject),
+                plaintext,
+            });
+            claimed.push(item);
+        }
+        // Rows past the call's size stay `sending`, as after an unconfirmed
+        // publish, so the next round claims them first.
+        let batch = batch_len(inputs.iter().map(|input| input.plaintext.len()));
+        inputs.truncate(batch);
+        claimed.truncate(batch);
         if claimed.is_empty() {
             return Ok(report);
         }
-        let inputs: Vec<SealInput> = claimed
-            .iter()
-            .map(|item| SealInput {
-                aad: wire::aad(&item.body.global_id, item.body.revision, &item.subject),
-                plaintext: Zeroizing::new(item.body.to_bytes()),
-            })
-            .collect();
         let mut changed_projects = admission
             .checkpoint_changed()
             .await?
@@ -288,20 +306,7 @@ impl Replica {
             }
             .to_bytes();
             if envelope.len() > MAX_ENVELOPE_BYTES {
-                tracing::warn!(
-                    global_id = %item.body.global_id,
-                    revision = %item.body.revision,
-                    bytes = %envelope.len(),
-                    max_bytes = %MAX_ENVELOPE_BYTES,
-                    "ck-mc: replica: the sealed envelope is over the hub's size limit; it stays on this computer"
-                );
-                let changes = self
-                    .db
-                    .with_connection(|conn| unsendable(conn, item, "too_large"))
-                    .map_err(|error| error.to_string())?;
-                for change in changes {
-                    self.db.changed(change);
-                }
+                self.set_aside(item, envelope.len())?;
                 report.too_large += 1;
                 continue;
             }
@@ -336,6 +341,26 @@ impl Replica {
             Some(error) if report.sent == 0 => Err(format!("publishing: {error}").into()),
             _ => Ok(report),
         }
+    }
+
+    /// Leave `item`, whose sealed envelope is `bytes` long or longer, on this
+    /// computer: the hub doesn't take a message of that size.
+    fn set_aside(&self, item: &Claimed, bytes: usize) -> Result<(), RoundError> {
+        tracing::warn!(
+            global_id = %item.body.global_id,
+            revision = %item.body.revision,
+            bytes = %bytes,
+            max_bytes = %MAX_ENVELOPE_BYTES,
+            "ck-mc: replica: the sealed envelope is over the hub's size limit; it stays on this computer"
+        );
+        let changes = self
+            .db
+            .with_connection(|conn| unsendable(conn, item, "too_large"))
+            .map_err(|error| error.to_string())?;
+        for change in changes {
+            self.db.changed(change);
+        }
+        Ok(())
     }
 
     #[cfg(test)]

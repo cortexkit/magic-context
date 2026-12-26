@@ -128,7 +128,19 @@ impl Replica {
         if messages.is_empty() {
             return Ok(0);
         }
-        let (openings, mut auth_failure) = self.open(admission, &messages).await?;
+        for batch in batches(&messages) {
+            self.apply_batch(admission, batch).await?;
+        }
+        Ok(messages.len())
+    }
+
+    /// Open `messages` in one vault call and apply each, in order.
+    async fn apply_batch(
+        &self,
+        admission: &Admission<'_>,
+        messages: &[HubMessage],
+    ) -> Result<(), RoundError> {
+        let (openings, mut auth_failure) = self.open(admission, messages).await?;
         for (message, opening) in messages.iter().zip(openings) {
             if auth_failure && matches!(opening, Opening::Skip(_)) {
                 // Wrong fleet keys also look like an authentication failure.
@@ -171,7 +183,7 @@ impl Replica {
                 );
             }
         }
-        Ok(messages.len())
+        Ok(())
     }
 
     #[cfg(test)]
@@ -521,6 +533,18 @@ impl Replica {
         }
         Ok(restored)
     }
+}
+
+/// `messages` in the runs one vault call opens each. A payload is the
+/// message's plaintext in base64 with its ids, so three quarters of it is
+/// just over the plaintext's size.
+fn batches(mut messages: &[HubMessage]) -> impl Iterator<Item = &[HubMessage]> {
+    std::iter::from_fn(move || {
+        let sizes = messages.iter().map(|message| message.payload.len() * 3 / 4);
+        let (batch, rest) = messages.split_at(super::seal::batch_len(sizes));
+        messages = rest;
+        (!batch.is_empty()).then_some(batch)
+    })
 }
 
 /// The body of an opened message, checked against the envelope and the
