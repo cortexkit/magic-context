@@ -36,7 +36,10 @@
 //! the batch's transaction, with a history row naming the run, so the run
 //! can be undone; an observation about the person joins the queue the global
 //! review reads. The watermark records completed groups after each batch.
-//! Its event ID advances only once every group in the scan is settled.
+//! Its event ID advances only once every group in the scan is settled. A
+//! group whose message fails for a reason of its own is settled too: the
+//! watermark keeps it, and later runs send it alone, after the others, until
+//! it gets an answer or has too few recent events left to send.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -268,10 +271,21 @@ struct Resume {
     done: BTreeSet<(String, String)>,
 }
 
+/// A group whose message failed for a reason of its own.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct Refused {
+    /// Its stable event tag and value.
+    group: (String, String),
+    /// The watermark's event ID when it first failed: its events after this
+    /// one are still new.
+    after: i64,
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Watermark {
     event: i64,
     resume: Option<Resume>,
+    refused: Vec<Refused>,
 }
 
 impl Watermark {
@@ -280,7 +294,23 @@ impl Watermark {
         let resume = serde_json::from_value::<Resume>(value["resume"].clone())
             .ok()
             .filter(|resume| resume.through > event);
-        Self { event, resume }
+        let refused = serde_json::from_value(value["refused"].clone()).unwrap_or_default();
+        Self {
+            event,
+            resume,
+            refused,
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        let mut value = json!({ "event": self.event });
+        if let Some(resume) = &self.resume {
+            value["resume"] = json!(resume);
+        }
+        if !self.refused.is_empty() {
+            value["refused"] = json!(self.refused);
+        }
+        value
     }
 }
 
@@ -300,19 +330,27 @@ fn write_watermark(
     task: &str,
     event: i64,
 ) -> rusqlite::Result<()> {
-    store_watermark(conn, project, task, json!({ "event": event }))
+    store_watermark(
+        conn,
+        project,
+        task,
+        &Watermark {
+            event,
+            ..Watermark::default()
+        },
+    )
 }
 
 fn store_watermark(
     conn: &Connection,
     project: &str,
     task: &str,
-    value: Value,
+    watermark: &Watermark,
 ) -> rusqlite::Result<()> {
     conn.execute(
         "UPDATE dream_schedules SET watermark_json = ?4
           WHERE level = ?1 AND owner_id = ?2 AND task = ?3",
-        params!["project", project, task, value.to_string()],
+        params!["project", project, task, watermark.to_json().to_string()],
     )?;
     Ok(())
 }
@@ -712,22 +750,34 @@ impl ReflectEvents {
                 .filter(|id| *id > after)
                 .max()
         };
-        let mut groups = groups(
-            &kinds,
-            &events,
-            after,
-            since,
-            min_proof(context.declaration),
-        );
-        if let Some(resume) = &watermark.resume {
-            groups.retain(|group| {
-                !resume
-                    .done
-                    .contains(&(kinds[group.kind].tag.clone(), group.value.clone()))
-            });
+        let min_proof = min_proof(context.declaration);
+        let key = |group: &Group| (kinds[group.kind].tag.clone(), group.value.clone());
+        let mut sendable = groups(&kinds, &events, after, since, min_proof);
+        sendable.retain(|group| {
+            let key = key(group);
+            !watermark
+                .resume
+                .as_ref()
+                .is_some_and(|resume| resume.done.contains(&key))
+                && !watermark.refused.iter().any(|refused| refused.group == key)
+        });
+        let mut requests = pack(&kinds, &sendable, Counter::for_model(None));
+        // Each group that failed before goes alone, so it can't take another
+        // group's message down with it again.
+        for refused in &watermark.refused {
+            let again = groups(&kinds, &events, refused.after, since, min_proof)
+                .into_iter()
+                .find(|group| key(group) == refused.group);
+            if let Some(group) = again {
+                requests.push(vec![sendable.len()]);
+                sendable.push(group);
+            }
         }
+        let groups = sendable;
         let skip_to = if groups.is_empty() { newest } else { None };
-        let requests = pack(&kinds, &groups, Counter::for_model(None));
+        // With no new event, a group sent again leaves the watermark's event
+        // where it is.
+        let newest = newest.or_else(|| (!groups.is_empty()).then_some(after));
         Ok(Prepared {
             project: project.clone(),
             task,
@@ -1133,28 +1183,52 @@ impl ReflectBatch {
                 written.refusals.push(None);
             }
         }
-        if self.last {
-            write_watermark(tx, &self.project, &self.task, self.through)?;
+        self.settle(tx, true)?;
+        Ok(written)
+    }
+
+    /// Record in the watermark that the scan is through with this message's
+    /// groups: `answered`, or refused and kept for a later run.
+    fn settle(&self, tx: &Transaction<'_>, answered: bool) -> rusqlite::Result<()> {
+        let mut watermark = stored_watermark(tx, &self.project, &self.task)?;
+        if answered {
+            watermark
+                .refused
+                .retain(|refused| !self.group_keys.contains(&refused.group));
         } else {
-            let watermark = stored_watermark(tx, &self.project, &self.task)?;
+            for group in &self.group_keys {
+                if !watermark
+                    .refused
+                    .iter()
+                    .any(|refused| refused.group == *group)
+                {
+                    watermark.refused.push(Refused {
+                        group: group.clone(),
+                        after: watermark.event,
+                    });
+                }
+            }
+        }
+        if self.last {
+            watermark.event = self.through;
+            watermark.resume = None;
+        } else {
             let mut resume = watermark
                 .resume
+                .take()
                 .filter(|resume| resume.through == self.through)
                 .unwrap_or_else(|| Resume {
                     through: self.through,
                     done: BTreeSet::new(),
                 });
-            resume.done.extend(self.group_keys.iter().cloned());
+            if answered {
+                resume.done.extend(self.group_keys.iter().cloned());
+            }
             // Old builds still read the completed event ID and can replay
             // the scan safely; only new builds skip its completed groups.
-            store_watermark(
-                tx,
-                &self.project,
-                &self.task,
-                json!({ "event": watermark.event, "resume": resume }),
-            )?;
+            watermark.resume = Some(resume);
         }
-        Ok(written)
+        store_watermark(tx, &self.project, &self.task, &watermark)
     }
 
     /// `learning` with its category when every check passes, or why not.
@@ -1406,6 +1480,15 @@ impl Batch for ReflectBatch {
         self.write(tx, &entries, &reply.child, run)
             .map(|written| written.applied)
             .map_err(|error| format!("writing learnings: {error}"))
+    }
+
+    fn stands_alone(&self) -> bool {
+        true
+    }
+
+    fn pass_over(&self, tx: &Transaction<'_>) -> Result<(), String> {
+        self.settle(tx, false)
+            .map_err(|error| format!("keeping the groups for a later run: {error}"))
     }
 }
 

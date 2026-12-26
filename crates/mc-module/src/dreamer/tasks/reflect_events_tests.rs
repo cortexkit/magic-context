@@ -964,7 +964,7 @@ fn reflect_watermarks_preserve_the_legacy_event_id_with_or_without_a_resume() {
         Watermark::read(json!({"event": 4})),
         Watermark {
             event: 4,
-            resume: None
+            ..Watermark::default()
         }
     );
     let value = json!({"event": 4, "resume": {"through": 20, "done": [["incident", "ui"]]}});
@@ -976,7 +976,8 @@ fn reflect_watermarks_preserve_the_legacy_event_id_with_or_without_a_resume() {
             resume: Some(Resume {
                 through: 20,
                 done: [("incident".to_owned(), "ui".to_owned())].into(),
-            })
+            }),
+            ..Watermark::default()
         }
     );
 }
@@ -1117,4 +1118,147 @@ fn a_learning_queues_one_outbox_row_for_what_it_writes() {
         assert_eq!(changed.len(), 1, "{changed:?}");
         assert!(changed[0].starts_with(expected), "{changed:?}");
     }
+}
+
+/// Thirty long incidents on each of four surfaces, each on two days: every
+/// surface is a message of its own, `environment` first.
+fn four_messages(store: &Store) {
+    let long = "x ".repeat(700);
+    let surfaces = ["ui", "provider_sdk", "tool_protocol", "environment"];
+    let summaries: Vec<String> = (0..120)
+        .map(|index| format!("event {index} {long}"))
+        .collect();
+    let stored: Vec<Stored<'_>> = summaries
+        .iter()
+        .enumerate()
+        .map(|(index, summary)| {
+            let day = 1 + (index as i64 / 4) % 2;
+            incident(index as i64 + 1, "ses-a", surfaces[index % 4], summary, day)
+        })
+        .collect();
+    store.events(&stored);
+}
+
+fn surfaces(batches: &[ReflectBatch]) -> Vec<Vec<&str>> {
+    batches
+        .iter()
+        .map(|batch| {
+            batch
+                .groups
+                .iter()
+                .map(|group| group["value"].as_str().unwrap())
+                .collect()
+        })
+        .collect()
+}
+
+fn pass_over(store: &Store, batch: &ReflectBatch) {
+    store.db.with_connection(|conn| {
+        let tx = conn.transaction().unwrap();
+        batch.pass_over(&tx).unwrap();
+        tx.commit().unwrap();
+    });
+}
+
+#[test]
+fn a_refused_group_waits_behind_the_others_and_keeps_its_new_events() {
+    let store = store();
+    four_messages(&store);
+    let batches = store.plan();
+    assert_eq!(
+        surfaces(&batches),
+        [["environment"], ["provider_sdk"], ["tool_protocol"], ["ui"]]
+    );
+    let refused = json!([{"group": ["causal_incident", "environment"], "after": 0}]);
+    pass_over(&store, &batches[0]);
+    // A run cut here still sends the refused group after the open ones.
+    assert_eq!(
+        surfaces(&store.plan()),
+        [["provider_sdk"], ["tool_protocol"], ["ui"], ["environment"]]
+    );
+    for batch in &batches[1..] {
+        store.write(batch, "<learnings></learnings>");
+    }
+    assert_eq!(
+        store.watermark(),
+        Some(json!({"event": 120, "refused": refused}))
+    );
+
+    // Refused again with nothing else to send, it leaves the watermark as
+    // it is.
+    let alone = store.plan();
+    assert_eq!(surfaces(&alone), [["environment"]]);
+    pass_over(&store, &alone[0]);
+    assert_eq!(
+        store.watermark(),
+        Some(json!({"event": 120, "refused": refused}))
+    );
+
+    // New events of another group go first; the refused group still shows
+    // the events the model never answered for as new.
+    store.events(&[
+        incident(121, "ses-a", "ui", "The list flickered", 1),
+        incident(122, "ses-a", "ui", "The list flickered again", 2),
+    ]);
+    let batches = store.plan();
+    assert_eq!(surfaces(&batches), [["ui"], ["environment"]]);
+    assert_eq!(batches[1].groups[0]["new"].as_array().unwrap().len(), 30);
+    for batch in &batches {
+        store.write(batch, "<learnings></learnings>");
+    }
+    assert_eq!(store.watermark(), Some(json!({"event": 122})));
+    assert!(store.plan().is_empty());
+}
+
+#[tokio::test]
+async fn reflection_goes_on_after_a_refused_message() {
+    use crate::dreamer::engine::{Engine, Settings};
+    use crate::dreamer::run::tests::{dispatch_fence::DispatchFence, Client, Ends};
+    use cortexkit_role_llm_runner::run::{RunError, RunResult};
+    use std::sync::Arc;
+
+    let store = store();
+    four_messages(&store);
+    let Store { _dir, db, root } = store;
+    let db = Arc::new(db);
+    let engine = Arc::new(
+        Engine::new("this", vec![Box::new(ReflectEvents)])
+            .with_leases(crate::dreamer::lease_double::SampleLeases::granting()),
+    );
+    let settings = Settings::default();
+    engine.see_project(
+        &db,
+        PROJECT,
+        root.to_str().unwrap(),
+        Arc::new(prompt_profile(None).unwrap()),
+        &settings,
+        1,
+    );
+    db.with_connection(|conn| conn.execute("UPDATE dream_schedules SET next_due_at = 1", []))
+        .unwrap();
+    let nothing = Ends::Reply("<learnings></learnings>");
+    let client = Arc::new(Client::new(
+        &["p/a"],
+        &[
+            Ends::Result(Box::new(RunResult::new("run", "error").with_error(
+                RunError::new(
+                    "permanent",
+                    "the request was refused",
+                    "content_policy_violation",
+                ),
+            ))),
+            nothing.clone(),
+            nothing.clone(),
+            nothing,
+        ],
+    ));
+    DispatchFence::tick(&engine, &db, &client, &settings, now_ms())
+        .settled(&engine)
+        .await;
+    assert_eq!(client.sends.lock().unwrap().len(), 4);
+    let watermark = db
+        .with_connection(|conn| stored_watermark(conn, PROJECT, TASK))
+        .unwrap();
+    assert_eq!(watermark.event, 120);
+    assert_eq!(watermark.refused.len(), 1);
 }

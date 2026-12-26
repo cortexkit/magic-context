@@ -1297,7 +1297,7 @@ async fn a_model_without_a_harness_or_room_for_the_input_is_passed_over_unsent()
         .await
         .unwrap_err();
     assert!(
-        matches!(&error, TaskError::Failed { error, unusable_reply: false, .. } if error.contains("doesn't fit")),
+        matches!(&error, TaskError::Failed { error, unusable_reply: false, request_specific: true, .. } if error.contains("doesn't fit")),
         "{error:?}"
     );
     assert!(client.sends.lock().unwrap().is_empty());

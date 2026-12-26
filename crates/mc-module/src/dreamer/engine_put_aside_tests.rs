@@ -1,0 +1,342 @@
+//! A batch that fails for a reason of its own doesn't keep the run's other
+//! batches from being sent, whichever nightly task it belongs to.
+
+use cortexkit_role_llm_runner::run::{RunError, RunResult};
+
+use super::*;
+use crate::dreamer::tasks::{classify::Classify, compress_cues::CompressCues, curate::Curate};
+
+/// The provider refuses the content of this one request.
+fn refused() -> Ends {
+    Ends::Result(Box::new(RunResult::new("run", states::ERROR).with_error(
+        RunError::new(
+            "permanent",
+            "the request was refused",
+            "content_policy_violation",
+        ),
+    )))
+}
+
+fn leaked(text: String) -> &'static str {
+    Box::leak(text.into_boxed_str())
+}
+
+/// Live memories of the test project, all in one category unless named.
+fn insert(db: &ContextDb, rows: &[(i64, &str, &str, String)]) {
+    db.with_connection(|conn| {
+        let tx = conn.transaction().unwrap();
+        for (id, category, tag, content) in rows {
+            tx.execute(
+                "INSERT INTO memories(id, level, owner_id, category, origin_category, content,
+                                      normalized_hash, first_seen_at, created_at, updated_at, last_seen_at)
+                 VALUES (?1, 'project', ?2, ?3, ?4, ?5, ?6, 0, 0, 0, 0)",
+                params![
+                    id,
+                    PROJECT,
+                    category,
+                    tag,
+                    content,
+                    crate::memory_writes::normalized_hash(content)
+                ],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    });
+}
+
+fn architecture(
+    ids: std::ops::RangeInclusive<i64>,
+) -> Vec<(i64, &'static str, &'static str, String)> {
+    ids.map(|id| {
+        (
+            id,
+            "swe:architecture",
+            "ARCHITECTURE",
+            format!("Fact {id}."),
+        )
+    })
+    .collect()
+}
+
+fn engine_of(db: &ContextDb, task: Box<dyn Task>, settings: &Settings) -> Arc<Engine> {
+    let engine = Arc::new(
+        Engine::new("this", vec![task])
+            .with_leases(crate::dreamer::lease_double::SampleLeases::granting())
+            .with_mural_enabled(Arc::new(|_, _| true)),
+    );
+    engine.see_project(db, PROJECT, FOLDER, profile(), settings, 1);
+    engine
+}
+
+/// One night: the schedule comes due, the runner ends the sends as `ends`
+/// says, and every message sent is returned.
+async fn night(
+    engine: &Arc<Engine>,
+    db: &Arc<ContextDb>,
+    settings: &Settings,
+    ends: &[Ends],
+) -> Vec<String> {
+    make_due(db);
+    let client = Arc::new(Client::new(&["p/a"], ends));
+    DispatchFence::tick(engine, db, &client, settings, now_ms())
+        .settled(engine)
+        .await;
+    let sends = client.sends.lock().unwrap();
+    sends
+        .iter()
+        .map(|(_, request)| request.prompt.clone().unwrap())
+        .collect()
+}
+
+fn outcomes(db: &ContextDb) -> Vec<String> {
+    runs(db).into_iter().map(|run| run.1.unwrap()).collect()
+}
+
+fn count(db: &ContextDb, sql: &str) -> i64 {
+    db.with_connection(|conn| conn.query_row(sql, [], |row| row.get(0)))
+        .unwrap()
+}
+
+fn classified(ids: std::ops::RangeInclusive<i64>) -> Ends {
+    let entries: String = ids
+        .map(|id| format!("<memory id=\"{id}\" importance=\"60\"/>"))
+        .collect();
+    Ends::Reply(leaked(format!("<classify>{entries}</classify>")))
+}
+
+#[tokio::test]
+async fn classify_goes_on_after_a_refused_or_unreadable_batch_and_sends_it_last_next_time() {
+    for failure in [refused(), Ends::Reply("I can't classify these.")] {
+        let (_dir, db) = store();
+        insert(&db, &architecture(1..=120));
+        let settings = Settings::default();
+        let engine = engine_of(&db, Box::new(Classify), &settings);
+        let sent = night(
+            &engine,
+            &db,
+            &settings,
+            &[failure.clone(), classified(101..=120)],
+        )
+        .await;
+        assert_eq!(sent.len(), 2);
+        assert!(sent[1].contains("[101] ARCHITECTURE"));
+        assert_eq!(
+            count(
+                &db,
+                "SELECT COUNT(*) FROM memories WHERE classified_at IS NOT NULL"
+            ),
+            20
+        );
+        assert_eq!(outcomes(&db), ["applied"]);
+
+        insert(&db, &architecture(121..=130));
+        let sent = night(
+            &engine,
+            &db,
+            &settings,
+            &[classified(121..=130), failure.clone()],
+        )
+        .await;
+        assert_eq!(sent.len(), 2);
+        assert!(sent[0].contains("[121] ARCHITECTURE"));
+        assert!(sent[1].contains("[1] ARCHITECTURE"));
+
+        // Nothing but the batch that fails is left: the run says so.
+        night(&engine, &db, &settings, &[failure]).await;
+        assert_eq!(outcomes(&db), ["applied", "applied", "failed"]);
+    }
+}
+
+#[tokio::test]
+async fn a_batch_that_fits_no_model_is_put_aside_unsent() {
+    let (_dir, db) = store();
+    let mut rows = architecture(1..=101);
+    rows[0].3 = "word ".repeat(120_000);
+    insert(&db, &rows);
+    let settings = Settings::default();
+    let engine = engine_of(&db, Box::new(Classify), &settings);
+    make_due(&db);
+    let mut client = Client::new(&["p/a"], &[classified(101..=101)]);
+    client.route_windows = [("p/a", 100_000)].into();
+    let client = Arc::new(client);
+    DispatchFence::tick(&engine, &db, &client, &settings, now_ms())
+        .settled(&engine)
+        .await;
+    assert_eq!(client.sends.lock().unwrap().len(), 1);
+    assert_eq!(
+        count(
+            &db,
+            "SELECT id FROM memories WHERE classified_at IS NOT NULL"
+        ),
+        101
+    );
+}
+
+/// A failure that says nothing about the batch it met ends the run, so the
+/// other batches don't pay for the same failure.
+#[tokio::test]
+async fn a_failure_every_batch_would_meet_still_ends_the_run() {
+    let (_dir, db) = store();
+    insert(&db, &architecture(1..=120));
+    let settings = Settings::default();
+    let engine = engine_of(&db, Box::new(Classify), &settings);
+    let sent = night(
+        &engine,
+        &db,
+        &settings,
+        &[Ends::Error("the connection was reset")],
+    )
+    .await;
+    assert_eq!(sent.len(), 1);
+    assert_eq!(outcomes(&db), ["failed"]);
+}
+
+#[tokio::test]
+async fn compress_cues_goes_on_after_a_refused_batch() {
+    let (_dir, db) = store();
+    insert(&db, &architecture(1..=41));
+    let settings = Settings::default();
+    let engine = engine_of(&db, Box::new(CompressCues), &settings);
+    let sent = night(
+        &engine,
+        &db,
+        &settings,
+        &[
+            refused(),
+            Ends::Reply("<cues><cue id=\"41\">fact 41</cue></cues>"),
+        ],
+    )
+    .await;
+    assert_eq!(sent.len(), 2);
+    assert_eq!(
+        count(&db, "SELECT id FROM memories WHERE mural_cue IS NOT NULL"),
+        41
+    );
+    assert_eq!(outcomes(&db), ["applied"]);
+}
+
+/// Sixty-one rules in two parts of one category, and a name in a later one.
+fn three_parts(db: &ContextDb) {
+    let mut rows: Vec<_> = (1..=61)
+        .map(|id| {
+            (
+                id,
+                "swe:project-rules",
+                "PROJECT_RULES",
+                format!("Rule {id}."),
+            )
+        })
+        .collect();
+    rows.push((62, "swe:naming", "NAMING", "Rule 62.".into()));
+    insert(db, &rows);
+}
+
+fn watermark(db: &ContextDb) -> Option<Value> {
+    db.with_connection(|conn| {
+        conn.query_row("SELECT watermark_json FROM dream_schedules", [], |row| {
+            row.get::<_, Option<String>>(0)
+        })
+    })
+    .unwrap()
+    .map(|text| serde_json::from_str(&text).unwrap())
+}
+
+const NO_CHANGE: Ends = Ends::Reply("<curate></curate>");
+
+#[tokio::test]
+async fn curate_comes_back_once_to_a_part_it_put_aside() {
+    let (_dir, db) = store();
+    three_parts(&db);
+    let settings = Settings::default();
+    let engine = engine_of(&db, Box::new(Curate), &settings);
+    let sent = night(
+        &engine,
+        &db,
+        &settings,
+        &[
+            refused(),
+            NO_CHANGE,
+            NO_CHANGE,
+            Ends::Reply(
+                "<curate><archive id=\"1\" reason=\"one-off\" why=\"a room id\"/></curate>",
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(sent.len(), 4);
+    assert!(sent[1].contains("part=\"2 of 2\""));
+    assert!(sent[2].starts_with("## Curate the `NAMING` memories"));
+    assert_eq!(sent[3], sent[0]);
+    assert_eq!(
+        count(&db, "SELECT id FROM memories WHERE status = 'archived'"),
+        1
+    );
+    assert_eq!(outcomes(&db), ["applied"]);
+    // The second try left the resume point where the last part put it.
+    assert_eq!(watermark(&db), None);
+
+    // Refused both times, it is not sent a third time in the same run. The
+    // sixty rules left are one part now.
+    let sent = night(&engine, &db, &settings, &[refused(), NO_CHANGE, refused()]).await;
+    assert_eq!(sent.len(), 3);
+    assert_eq!(outcomes(&db)[1], "nothing_to_do");
+}
+
+#[tokio::test]
+async fn curate_stopped_after_a_refused_part_resumes_behind_it() {
+    let (_dir, db) = store();
+    three_parts(&db);
+    let small = Settings {
+        budget_tokens: 100,
+        ..Settings::default()
+    };
+    let engine = engine_of(&db, Box::new(Curate), &small);
+    let sent = night(
+        &engine,
+        &db,
+        &small,
+        &[refused(), Ends::Spent("<curate></curate>", 150)],
+    )
+    .await;
+    assert_eq!(sent.len(), 2);
+    assert_eq!(outcomes(&db), ["budget_stopped"]);
+    assert_eq!(
+        watermark(&db),
+        Some(json!({"category": "swe:naming", "part": 1, "after": 0}))
+    );
+    let sent = night(&engine, &db, &small, &[NO_CHANGE]).await;
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].starts_with("## Curate the `NAMING` memories"));
+}
+
+/// Every part is behind the run when it comes back to the refused one, so
+/// waiting for an account then would curate all of them again.
+#[tokio::test]
+async fn curate_does_not_start_over_for_a_wait_at_its_second_try() {
+    let (_dir, db) = store();
+    three_parts(&db);
+    let settings = Settings::default();
+    let engine = engine_of(&db, Box::new(Curate), &settings);
+    let reset = now_ms() + 5 * 60_000;
+    let sent = night(
+        &engine,
+        &db,
+        &settings,
+        &[
+            refused(),
+            NO_CHANGE,
+            NO_CHANGE,
+            Ends::SpentFull(reset as u64, 70),
+        ],
+    )
+    .await;
+    assert_eq!(sent.len(), 4);
+    assert_eq!(outcomes(&db), ["nothing_to_do"]);
+    assert_eq!(schedule(&db).1.as_deref(), Some("nothing_to_do"));
+    assert_eq!(
+        count(&db, "SELECT input_tokens FROM dream_task_runs"),
+        70,
+        "what the second try cost still counts"
+    );
+}

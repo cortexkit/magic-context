@@ -566,3 +566,167 @@ async fn a_lift_moves_no_row_once_its_project_is_refused() {
         (Some("skipped"), None)
     );
 }
+
+/// The memories of a lift too long for one message, placed in batches of
+/// forty: ids 1 to 40, 41 to 80, and 81 to 90.
+fn ninety() -> (tempfile::TempDir, Arc<ContextDb>) {
+    let (dir, db) = store();
+    insert(&db, &(3..=90).map(row).collect::<Vec<_>>());
+    (dir, db)
+}
+
+/// A reply that moves the first memory of `ids` and keeps the others.
+fn places(ids: std::ops::RangeInclusive<i64>) -> &'static str {
+    let first = *ids.start();
+    let entries: String = ids
+        .map(|id| {
+            if id == first {
+                format!(
+                    "<memory id=\"{id}\" level=\"workspace\" reason=\"Holds for every project.\"/>"
+                )
+            } else {
+                format!("<memory id=\"{id}\" level=\"project\"/>")
+            }
+        })
+        .collect();
+    Box::leak(format!("<place>{entries}</place>").into_boxed_str())
+}
+
+/// The messages `client` was sent, each by the first memory it shows.
+fn first_shown(client: &Client) -> Vec<String> {
+    client
+        .sends
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, request)| {
+            let prompt = request.prompt.as_deref().unwrap();
+            let (_, shown) = prompt
+                .split_once("### Memories of this project\n[")
+                .unwrap();
+            shown.split_once(']').unwrap().0.to_owned()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_lift_goes_on_after_a_refused_batch_and_pays_for_the_others_once() {
+    use cortexkit_role_llm_runner::run::{RunError, RunResult};
+
+    let (_dir, db) = ninety();
+    let engine = engine(&db, profile(true), "ws-lift-refusing");
+    let refused = Ends::Result(Box::new(RunResult::new("run", "error").with_error(
+        RunError::new(
+            "permanent",
+            "the request was refused",
+            "content_policy_violation",
+        ),
+    )));
+    let client = client(
+        Some(listing("ws-lift-refusing", &["subc", "magic-context"])),
+        &[
+            Ends::Reply(places(1..=40)),
+            refused.clone(),
+            Ends::Reply(places(81..=90)),
+            refused,
+            Ends::Reply(places(41..=80)),
+        ],
+    );
+    let settings = Settings::default();
+    DispatchFence::tick(&engine, &db, &client, &settings, now_ms())
+        .settled(&engine)
+        .await;
+    assert_eq!(first_shown(&client), ["1", "41", "81"]);
+    // One batch is open, so the task isn't done, and what was placed stays.
+    assert_eq!(record(&db).done_for, None);
+    assert_eq!(level(&db, 1), "workspace");
+    assert_eq!(level(&db, 81), "workspace");
+
+    for (night, done) in [(1, None), (2, Some("ws-lift-refusing"))] {
+        DispatchFence::tick(
+            &engine,
+            &db,
+            &client,
+            &settings,
+            now_ms() + night * ONCE_RETRY_MAX,
+        )
+        .settled(&engine)
+        .await;
+        assert_eq!(record(&db).done_for.as_deref(), done);
+    }
+    assert_eq!(first_shown(&client), ["1", "41", "81", "41", "41"]);
+    assert_eq!(level(&db, 41), "workspace");
+}
+
+#[tokio::test]
+async fn a_token_limit_below_one_lift_gets_it_done_over_several_runs() {
+    let (_dir, db) = ninety();
+    let engine = engine(&db, profile(true), "ws-lift-budget");
+    let client = client(
+        Some(listing("ws-lift-budget", &["subc", "magic-context"])),
+        &[
+            Ends::Spent(places(1..=40), 150),
+            Ends::Spent(places(41..=80), 150),
+            Ends::Spent(places(81..=90), 50),
+        ],
+    );
+    let settings = Settings {
+        budget_tokens: 100,
+        ..Settings::default()
+    };
+    for (night, done) in [(0, None), (1, None), (2, Some("ws-lift-budget"))] {
+        DispatchFence::tick(
+            &engine,
+            &db,
+            &client,
+            &settings,
+            now_ms() + night * ONCE_RETRY_MAX,
+        )
+        .settled(&engine)
+        .await;
+        assert_eq!(record(&db).done_for.as_deref(), done, "night {night}");
+    }
+    assert_eq!(first_shown(&client), ["1", "41", "81"]);
+}
+
+/// The module can end while a lift runs; the run then never records its end.
+#[tokio::test]
+async fn a_lift_cut_short_by_a_restart_keeps_the_batches_it_placed() {
+    let (_dir, db) = ninety();
+    let workspace = "ws-lift-cut";
+    let lift = engine(&db, profile(true), workspace);
+    let client = client(
+        Some(listing(workspace, &["subc", "magic-context"])),
+        &[
+            Ends::Reply(places(1..=40)),
+            Ends::Error("the connection was reset"),
+            Ends::Reply(places(41..=80)),
+            Ends::Reply(places(81..=90)),
+        ],
+    );
+    let settings = Settings::default();
+    DispatchFence::tick(&lift, &db, &client, &settings, now_ms())
+        .settled(&lift)
+        .await;
+    // Put the run's row back as its first batch left it: open, holding only
+    // what that batch wrote with its moves.
+    let cut = db
+        .with_connection(|conn| {
+            conn.execute(
+                "UPDATE dream_task_runs
+                    SET ended_at = NULL, outcome = NULL,
+                        batches_json = json_array(json_object('placed',
+                            json_extract(batches_json, '$[0].placed')))
+                  WHERE kind = 'lift-workspace'",
+                [],
+            )
+        })
+        .unwrap();
+    assert_eq!(cut, 1);
+    let next = engine(&db, profile(true), workspace);
+    DispatchFence::tick(&next, &db, &client, &settings, now_ms() + ONCE_RETRY_MAX)
+        .settled(&next)
+        .await;
+    assert_eq!(first_shown(&client), ["1", "41", "41", "81"]);
+    assert_eq!(record(&db).done_for.as_deref(), Some(workspace));
+}

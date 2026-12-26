@@ -477,6 +477,14 @@ impl Batch for ClassifyBatch {
         self.write(tx, &proposals, run)
             .map_err(|error| format!("writing classifications: {error}"))
     }
+
+    fn stands_alone(&self) -> bool {
+        true
+    }
+
+    fn memory_ids(&self) -> Vec<i64> {
+        self.ids()
+    }
 }
 
 /// The classification fields of a memory row: the ones this task writes.

@@ -712,3 +712,25 @@ fn a_lift_queues_one_outbox_row_for_the_moved_memory() {
         .with_connection(|conn| assert_changes_captured(conn, &before));
     assert_eq!(changed, ["memory:1"]);
 }
+
+#[test]
+fn an_answered_batch_records_what_it_placed_with_its_moves() {
+    let store = store(&[row(1), row(2)]);
+    store.execute(
+        "INSERT INTO dream_task_runs(id, task, kind, level, owner_id, profile, started_at)
+         VALUES (7, 'swe:lift-workspace', 'lift-workspace', 'project', 'pj-lift', 'swe', 1);",
+    );
+    let (_, batches) = store.plan(&three());
+    let text = manifest(&[(1, "level=\"project\""), (2, "level=\"project\"")]);
+    store.apply(&batches[0], &text, 7).unwrap();
+    // The run is still open here: its end would write its whole record.
+    assert!(store.plan(&three()).1.is_empty());
+    // Another workspace asks another question, and a completed lift is over.
+    let elsewhere = WorkspaceMembers {
+        workspace_id: "ws-other".into(),
+        ..three()
+    };
+    assert_eq!(store.plan(&elsewhere).1[0].ids(), [1, 2]);
+    store.execute("UPDATE dream_task_runs SET ended_at = 2, outcome = 'nothing_to_do'");
+    assert_eq!(store.plan(&three()).1[0].ids(), [1, 2]);
+}

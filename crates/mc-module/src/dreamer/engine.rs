@@ -2623,7 +2623,7 @@ impl Engine {
             demand.kind,
             tasks::map_memories::KIND | tasks::verify::VERIFY | tasks::verify::VERIFY_BROAD
         );
-        if can_defer {
+        if can_defer || batches.iter().any(|batch| batch.stands_alone()) {
             match db.with_connection(|conn| store::prior_request_failures(conn, due, run_id)) {
                 Ok(ids) if !ids.is_empty() => batches.sort_by_cached_key(|batch| {
                     batch.memory_ids().iter().any(|id| ids.contains(id))
@@ -2670,14 +2670,26 @@ impl Engine {
         let mut failed_primers = 0;
         let mut first_primer_error = None;
         let mut shared_failures = 0;
-        for (index, batch) in batches.iter().enumerate() {
+        // Whether any batch got an answer, and the first failure of a batch
+        // that was put aside because it stands alone.
+        let mut answered = false;
+        let mut first_put_aside: Option<String> = None;
+        // The batches in the order they are sent, by their place in the plan,
+        // each with whether this is its second try.
+        let mut order: Vec<(usize, bool)> = (0..batches.len()).map(|at| (at, false)).collect();
+        let mut next = 0;
+        while let Some(&(at, again)) = order.get(next) {
+            let index = next;
+            next += 1;
+            let batch = &batches[at];
+            let total = order.len();
             // A later round may have learned that the project the run runs
             // with lost its pack: no further batch is sent.
             if let Some(mut reason) = self.carrier_unavailable(&due.owner, carrier) {
                 reason.technical.push_str(&format!(
                     "; {} of {} batches left unsent",
-                    batches.len() - index,
-                    batches.len()
+                    total - index,
+                    total
                 ));
                 end.skip(reason);
                 return;
@@ -2693,8 +2705,8 @@ impl Engine {
                     "used {} of {} tokens; {} of {} batches left unsent",
                     used,
                     settings.budget_tokens,
-                    batches.len() - index,
-                    batches.len()
+                    total - index,
+                    total
                 ));
                 return;
             }
@@ -2718,8 +2730,8 @@ impl Engine {
                     end.outcome = outcome.into();
                     end.error = Some(format!(
                         "{reason}; {} of {} batches left unsent",
-                        batches.len() - index,
-                        batches.len()
+                        total - index,
+                        total
                     ));
                     return;
                 }
@@ -2781,8 +2793,8 @@ impl Engine {
             let refused = |end: &mut RunEnd, mut reason: SkipReason| {
                 reason.technical.push_str(&format!(
                     "; the batch's answer was discarded; {} of {} batches left unsent",
-                    batches.len() - index - 1,
-                    batches.len()
+                    total - index - 1,
+                    total
                 ));
                 end.skip(reason);
             };
@@ -2798,8 +2810,25 @@ impl Engine {
                 refused(end, reason);
                 return;
             }
+            // A second try is extra: every other batch is behind it and the
+            // task's place is recorded. Waiting for it would start the whole
+            // task over, so the run ends here as it stands.
+            if again
+                && matches!(
+                    result,
+                    Err(TaskError::AccountWait { .. } | TaskError::PackChanged(_))
+                )
+            {
+                end.input_tokens = end.input_tokens.saturating_add(input);
+                end.output_tokens = end.output_tokens.saturating_add(output);
+                end.batches
+                    .push(json!({"input_tokens": input, "output_tokens": output}));
+                break;
+            }
             let records_unusable = batch.records_unusable_reply();
+            let stands_alone = batch.stands_alone();
             if matches!(result, Ok(_) | Err(TaskError::Skipped(_)))
+                || (stands_alone && matches!(result, Err(TaskError::Failed { .. })))
                 || (records_unusable
                     && matches!(
                         result,
@@ -2826,14 +2855,17 @@ impl Engine {
             };
             let write = |reply: Option<&TaskReply>| {
                 self.commit(db, &gate, |tx| match reply {
+                    Some(reply) if again => batch.apply_again(tx, reply, run_id),
                     Some(reply) => batch.apply_with_cue_writes(tx, reply, run_id),
                     None => batch.skip(tx, run_id).map(|applied| (applied, Vec::new())),
                 })
             };
             // The project the run runs with may lose its pack between the
             // check above and the write; the gate then discards the answer.
+            let accepted = result.is_ok();
             let written = match result {
                 Ok(reply) => {
+                    answered = true;
                     shared_failures = 0;
                     record_batch(end, &reply);
                     write(Some(&reply))
@@ -2841,6 +2873,7 @@ impl Engine {
                 // The model left the batch undecided at its step cap: it
                 // counts as skipped, and the run goes on to its next batch.
                 Err(TaskError::Skipped(skipped)) => {
+                    answered = true;
                     record_batch(end, &skipped.reply);
                     if let Some(Value::Object(entry)) = end.batches.last_mut() {
                         entry.insert("skipped".into(), json!(skipped.reason));
@@ -2891,7 +2924,7 @@ impl Engine {
                         used.saturating_add(input).saturating_add(output),
                         settings.budget_tokens,
                         index + 1,
-                        batches.len(),
+                        total,
                     ));
                     return;
                 }
@@ -2903,6 +2936,44 @@ impl Engine {
                     end.outcome = "pack_changed".into();
                     end.error = Some("pack changed".into());
                     return;
+                }
+                Err(TaskError::Failed {
+                    error,
+                    usage,
+                    unusable_reply,
+                    request_specific,
+                }) if stands_alone && (request_specific || unusable_reply) => {
+                    let ids = batch.memory_ids();
+                    let (input, output) = record_usage(end, usage.as_ref());
+                    end.batches.push(json!({
+                        "error": error, "deferred_memory_ids": ids,
+                        "input_tokens": input, "output_tokens": output,
+                    }));
+                    let kind = if unusable_reply {
+                        super::dropped::Kind::Unreadable
+                    } else {
+                        super::dropped::Kind::Deferred
+                    };
+                    let what = if ids.is_empty() {
+                        format!("batch {} of {}", at + 1, batches.len())
+                    } else {
+                        format!("memories {ids:?}")
+                    };
+                    end.dropped.push(kind.reason(format!(
+                        "{what}: put aside, to be tried again after the others: {error}"
+                    )));
+                    first_put_aside.get_or_insert(error);
+                    if again {
+                        continue;
+                    }
+                    if batch.tried_again() {
+                        order.push((at, true));
+                    }
+                    self.commit(db, &gate, |tx| {
+                        batch
+                            .pass_over(tx)
+                            .map(|()| (super::task::Applied::default(), Vec::new()))
+                    })
                 }
                 Err(TaskError::Failed {
                     mut error,
@@ -2991,6 +3062,11 @@ impl Engine {
                             entry.insert("cue_writes".into(), json!(cue_writes));
                         }
                     }
+                    if let (true, Some((name, done)), Some(Value::Object(entry))) =
+                        (accepted, batch.done_record(), end.batches.last_mut())
+                    {
+                        entry.insert(name.into(), done);
+                    }
                     if let (0, Some(primer), Some(Value::Object(entry))) =
                         (applied.applied, batch.primer_id(), end.batches.last_mut())
                     {
@@ -3041,8 +3117,8 @@ impl Engine {
                     end.outcome = "lease_lost".into();
                     end.error = Some(format!(
                         "{closed}; the batch's answer was discarded; {} of {} batches left unsent",
-                        batches.len() - index - 1,
-                        batches.len()
+                        total - index - 1,
+                        total
                     ));
                     return;
                 }
@@ -3052,6 +3128,15 @@ impl Engine {
         // and the run list show it as failed, with the first reason. A child
         // that answered, even with nothing to save, did work.
         if let Some(error) = first_primer_error.filter(|_| failed_primers == batches.len()) {
+            end.outcome = "failed".into();
+            end.failure_class = Some("model".into());
+            end.error = Some(error);
+        }
+        // The same holds for batches that were put aside. A task that runs
+        // once is over when a run completes, so there one batch still open
+        // is enough: only a run that failed is followed by another.
+        let runs_once = self.task(demand.kind).is_some_and(|task| task.once());
+        if let Some(error) = first_put_aside.filter(|_| runs_once || !answered) {
             end.outcome = "failed".into();
             end.failure_class = Some("model".into());
             end.error = Some(error);

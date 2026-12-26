@@ -304,9 +304,45 @@ pub(crate) trait Batch: TaskInput + Send {
         Ok(Applied::default())
     }
     /// The ids of the memories the batch's message asks about, for the line
-    /// the engine logs when the batch is skipped. The default names none.
+    /// the engine logs when the batch is skipped and for sending a batch that
+    /// was put aside last in the next run. The default names none.
     fn memory_ids(&self) -> Vec<i64> {
         Vec::new()
+    }
+    /// Whether the run goes on when this batch fails for a reason of its
+    /// own: the provider refused its message, the message fits no model, or
+    /// no answer to it can be read. The run's other batches don't build on
+    /// its answer then. The engine puts it aside ([`Batch::pass_over`]), and
+    /// a later run that still holds its memories ([`Batch::memory_ids`])
+    /// sends it after the others. The default ends the run.
+    fn stands_alone(&self) -> bool {
+        false
+    }
+    /// Record that the run goes on without this batch, for a task that keeps
+    /// where its runs stopped. The default keeps nothing.
+    fn pass_over(&self, tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
+        let _ = tx;
+        Ok(())
+    }
+    /// Whether the same run sends a batch it put aside once more, after all
+    /// the others: for a task whose next run starts after it.
+    fn tried_again(&self) -> bool {
+        false
+    }
+    /// [`Batch::apply_with_cue_writes`] for that second try, when the run is
+    /// already past the batch.
+    fn apply_again(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        reply: &TaskReply,
+        run: i64,
+    ) -> Result<(Applied, Vec<CueWrite>), String> {
+        self.apply_with_cue_writes(tx, reply, run)
+    }
+    /// What the run's record keeps of a batch that was applied, by name, for
+    /// a task that reads there which of its batches are done.
+    fn done_record(&self) -> Option<(&'static str, Value)> {
+        None
     }
     /// The primer the batch answers. A primer's question stands alone, so
     /// when its child fails the engine records that and goes on to the run's

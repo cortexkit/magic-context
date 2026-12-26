@@ -584,6 +584,14 @@ impl Batch for CompressCuesBatch {
         self.write(tx, &proposals)
             .map_err(|error| format!("writing mural cues: {error}"))
     }
+
+    fn stands_alone(&self) -> bool {
+        true
+    }
+
+    fn memory_ids(&self) -> Vec<i64> {
+        self.ids()
+    }
 }
 
 /// A memory row as a batch finds it when it writes.

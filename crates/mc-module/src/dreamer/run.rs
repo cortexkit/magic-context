@@ -182,9 +182,9 @@ pub enum TaskError {
         /// A child returned an unusable answer and no fallback succeeded.
         /// Failures to start or reach a model don't count as answers.
         unusable_reply: bool,
-        /// Every route that ran explicitly rejected this particular request,
-        /// or, for a task without a step cap, was still working on it at its
-        /// step limit.
+        /// Every route that was tried explicitly rejected this particular
+        /// request, has a window it doesn't fit in, or, for a task without a
+        /// step cap, was still working on it at its step limit.
         request_specific: bool,
     },
     /// The child's run reached its step cap ([`TaskInput::step_cap`]) and
@@ -380,6 +380,7 @@ async fn run_inner<C: RunnerClient + Router>(
     let mut unusable_reply = false;
     let mut total = None;
     let mut only_request_failures = true;
+    let mut unfit = false;
     let mut reselect = Reselect::default();
     let mut next = None;
     let keeper_bench = keeper.as_ref().is_some_and(|run| run.session.is_bench());
@@ -441,7 +442,7 @@ async fn run_inner<C: RunnerClient + Router>(
                         }
                     }
                     return Err(TaskError::Failed {
-                        request_specific: paid_failure.is_some()
+                        request_specific: (paid_failure.is_some() || unfit)
                             && only_request_failures
                             && error.code == "no_route",
                         error: paid_failure
@@ -766,7 +767,7 @@ async fn run_inner<C: RunnerClient + Router>(
         {
             std::borrow::Cow::Owned(prompt)
         } else {
-            only_request_failures = false;
+            unfit = true;
             report(Outcome::Cancelled, &[]).await;
             failure = Some(format!(
                 "the task's input doesn't fit {}",
@@ -1314,7 +1315,7 @@ async fn run_inner<C: RunnerClient + Router>(
         }
     }
     Err(TaskError::Failed {
-        request_specific: paid_failure.is_some() && only_request_failures,
+        request_specific: (paid_failure.is_some() || unfit) && only_request_failures,
         error: paid_failure.or(failure).unwrap_or_default(),
         usage: total,
         unusable_reply,

@@ -14,6 +14,9 @@ use crate::summary::fit::Window;
 #[path = "engine_restart_tests.rs"]
 mod restart_tests;
 
+#[path = "engine_put_aside_tests.rs"]
+mod put_aside_tests;
+
 const PROJECT: &str = "pj-test";
 /// A folder that exists, for a project whose tasks read none of its files:
 /// a run starts only in a folder that exists.

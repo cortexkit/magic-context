@@ -15,6 +15,11 @@
 //! them out of the curate task's archives and merges): the person chose
 //! where those belong. A batch holds forty memories, in id order.
 //!
+//! A run that ends before every batch has an answer (its token budget, a
+//! message the provider refuses) is followed by another. The run records
+//! the memories each answered batch placed, and the runs after it leave
+//! those out, so each batch is paid for once.
+//!
 //! A move keeps the row: the same id and text, its level becomes
 //! `workspace`, its owner the workspace, and the project stays recorded as
 //! its source. Each move is one history decision that names the run and the
@@ -28,7 +33,7 @@ use std::collections::{BTreeSet, HashSet};
 
 use regex::Regex;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
-use serde_json::json;
+use serde_json::{json, Value};
 
 use super::classify::{attribute, body, describe_shape};
 use crate::dreamer::dropped::{Dropped, Kind};
@@ -92,6 +97,31 @@ pub(crate) fn live_memories(
             person: row.get(4)?,
         })
     })?
+    .collect()
+}
+
+/// The memories of `project` that runs of its unfinished lift into
+/// `workspace` already placed, there or with the project: the runs since the
+/// last one that completed a lift.
+fn already_placed(
+    conn: &Connection,
+    project: &str,
+    workspace: &str,
+) -> rusqlite::Result<HashSet<i64>> {
+    conn.prepare(
+        "SELECT placed.value
+           FROM dream_task_runs r,
+                json_each(CASE WHEN json_valid(r.batches_json) THEN r.batches_json ELSE '[]' END) b,
+                json_each(b.value, '$.placed.memory_ids') placed
+          WHERE r.level = 'project' AND r.owner_id = ?1 AND r.kind = ?2
+            AND json_extract(b.value, '$.placed.workspace') = ?3
+            AND placed.type = 'integer'
+            AND r.id > COALESCE((SELECT MAX(done.id) FROM dream_task_runs done
+                                  WHERE done.level = 'project' AND done.owner_id = ?1
+                                    AND done.kind = ?2
+                                    AND done.outcome IN ('applied', 'nothing_to_do')), 0)",
+    )?
+    .query_map(params![project, KIND, workspace], |row| row.get(0))?
     .collect()
 }
 
@@ -273,7 +303,10 @@ impl LiftWorkspace {
         let live = context
             .db
             .with_connection(|conn| {
-                live_memories(conn, project, now_ms(), &context.memory_reader())
+                let placed = already_placed(conn, project, &workspace.workspace_id)?;
+                let mut live = live_memories(conn, project, now_ms(), &context.memory_reader())?;
+                live.retain(|memory| !placed.contains(&memory.id));
+                Ok::<_, rusqlite::Error>(live)
             })
             .map_err(|error| format!("reading the memories of {project}: {error}"))?;
         let pool = Pool::of(live);
@@ -394,11 +427,37 @@ impl Batch for LiftBatch {
         let placed = self
             .place(tx, &verdicts, run)
             .map_err(|error| format!("moving memories to the workspace: {error}"))?;
+        // Kept with the moves, so a run the module's end cuts short still
+        // says what it placed. The run's end writes the same record again.
+        if let Some((name, done)) = self.done_record() {
+            tx.execute(
+                "UPDATE dream_task_runs
+                    SET batches_json = json_insert(COALESCE(batches_json, '[]'), '$[#]', json(?2))
+                  WHERE id = ?1",
+                params![run, json!({name: done}).to_string()],
+            )
+            .map_err(|error| format!("recording the memories a batch placed: {error}"))?;
+        }
         Ok(Applied {
             proposed: placed.proposed,
             applied: placed.moved.len(),
             dropped: placed.refused.into_iter().map(|(_, why)| why).collect(),
         })
+    }
+
+    fn stands_alone(&self) -> bool {
+        true
+    }
+
+    fn memory_ids(&self) -> Vec<i64> {
+        self.ids()
+    }
+
+    fn done_record(&self) -> Option<(&'static str, Value)> {
+        Some((
+            "placed",
+            json!({"workspace": self.workspace, "memory_ids": self.ids()}),
+        ))
     }
 }
 

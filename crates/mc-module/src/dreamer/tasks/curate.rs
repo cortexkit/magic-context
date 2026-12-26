@@ -32,7 +32,10 @@
 //!
 //! A run that stops early (its token budget, a failed model) keeps what it
 //! applied: each applied part moves the schedule's `watermark_json` to the
-//! part after it, and the next run resumes there.
+//! part after it, and the next run resumes there. A part whose own message
+//! fails (the provider refuses it, no answer to it can be read) is passed
+//! over the same way, so the parts after it are still curated, and is sent
+//! once more at the end of the run.
 //!
 //! The same checks and writes curate the memories a workspace shares
 //! ([`super::curate_workspace`]): a [`Scope`] names whose memories a batch
@@ -51,7 +54,7 @@ use crate::count::Counter;
 use crate::dreamer::dropped::{Dropped, Kind};
 use crate::dreamer::run::{TaskInput, TaskReply};
 use crate::dreamer::store::OwnerKey;
-use crate::dreamer::task::{task_prompts, Applied, Batch, Owner, Task, TaskContext};
+use crate::dreamer::task::{task_prompts, Applied, Batch, CueWrite, Owner, Task, TaskContext};
 use crate::memory_levels::{Expiry, NewRow};
 use crate::memory_profile::{Profile, FRAMES};
 use crate::memory_writes::{
@@ -1207,8 +1210,8 @@ pub(crate) struct CurateBatch {
     /// The workspace guidance the message shows, as core served it; empty
     /// when it shows none.
     guidance: String,
-    /// Where the next run starts once this part is applied; `None` after
-    /// the run's last part.
+    /// Where the next run starts once this part is applied or passed over;
+    /// `None` after the run's last part.
     pub(crate) next: Option<Resume>,
 }
 
@@ -1251,6 +1254,33 @@ impl Batch for CurateBatch {
         let entries = parse_list(&reply.text)?;
         self.write(tx, &entries, &reply.child, run)
             .map(|written| written.applied)
+            .map_err(|error| format!("writing curate changes: {error}"))
+    }
+
+    fn stands_alone(&self) -> bool {
+        true
+    }
+
+    fn pass_over(&self, tx: &Transaction<'_>) -> Result<(), String> {
+        self.move_on(tx)
+            .map_err(|error| format!("moving curate past a part: {error}"))
+    }
+
+    fn tried_again(&self) -> bool {
+        true
+    }
+
+    /// The parts after this one are done by now, so the resume point stays
+    /// where they left it.
+    fn apply_again(
+        &self,
+        tx: &Transaction<'_>,
+        reply: &TaskReply,
+        run: i64,
+    ) -> Result<(Applied, Vec<CueWrite>), String> {
+        let entries = parse_list(&reply.text)?;
+        self.write_changes(tx, &entries, &reply.child, run)
+            .map(|written| (written.applied, Vec::new()))
             .map_err(|error| format!("writing curate changes: {error}"))
     }
 }
@@ -1463,6 +1493,33 @@ impl CurateBatch {
         child: &str,
         run: i64,
     ) -> rusqlite::Result<Written> {
+        let written = self.write_changes(tx, entries, child, run)?;
+        self.move_on(tx)?;
+        Ok(written)
+    }
+
+    /// Move the task's resume point past this part.
+    fn move_on(&self, tx: &Transaction<'_>) -> rusqlite::Result<()> {
+        tx.execute(
+            "UPDATE dream_schedules SET watermark_json = ?4
+              WHERE level = ?1 AND owner_id = ?2 AND task = ?3",
+            params![
+                self.scope.level,
+                self.scope.owner,
+                self.task,
+                self.next.as_ref().map(|next| next.to_json().to_string())
+            ],
+        )
+        .map(drop)
+    }
+
+    fn write_changes(
+        &self,
+        tx: &Transaction<'_>,
+        entries: &[Result<Change, Dropped>],
+        child: &str,
+        run: i64,
+    ) -> rusqlite::Result<Written> {
         let mut written = Written {
             applied: Applied {
                 proposed: entries.len(),
@@ -1508,16 +1565,6 @@ impl CurateBatch {
                 }
             }
         }
-        tx.execute(
-            "UPDATE dream_schedules SET watermark_json = ?4
-              WHERE level = ?1 AND owner_id = ?2 AND task = ?3",
-            params![
-                self.scope.level,
-                self.scope.owner,
-                self.task,
-                self.next.as_ref().map(|next| next.to_json().to_string())
-            ],
-        )?;
         Ok(written)
     }
 
