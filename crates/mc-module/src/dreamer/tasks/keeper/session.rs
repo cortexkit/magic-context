@@ -71,8 +71,6 @@ pub(crate) struct Planned {
 pub(crate) struct Recovery {
     pub(crate) key: Key,
     pub(crate) project: String,
-    pub(crate) folder: PathBuf,
-    pub(crate) date: NaiveDate,
 }
 
 /// The project's lines as a pass found them. Owns the project lock, which a
@@ -377,33 +375,25 @@ pub(crate) fn planned(db: &ContextDb, run: &str) -> Result<Vec<Planned>, String>
 
 pub(crate) fn recover_started(db: &ContextDb) -> Result<Vec<Recovery>, String> {
     db.with_connection(|conn| {
-        let mut rows = conn.prepare_cached(
-            "SELECT run_id,session_index,project_id,project_folder,pass_date FROM keeper_sessions
+        let mut rows = conn
+            .prepare_cached(
+                "SELECT run_id,session_index,project_id FROM keeper_sessions
                JOIN keeper_passes USING(run_id) WHERE keeper_sessions.status='started'
                ORDER BY pass_date,run_id,session_index",
-        ).map_err(display)?;
-        let entries = rows
-            .query_map([], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                ))
-            })
+            )
             .map_err(display)?;
-        entries
-            .map(|row| {
-                let (run, index, project, folder, date) = row.map_err(display)?;
+        let sessions = rows
+            .query_map([], |r| {
                 Ok(Recovery {
-                    key: Key { run, index },
-                    project,
-                    folder: folder.into(),
-                    date: date.parse().map_err(display)?,
+                    key: Key {
+                        run: r.get(0)?,
+                        index: r.get(1)?,
+                    },
+                    project: r.get(2)?,
                 })
             })
-            .collect()
+            .map_err(display)?;
+        sessions.collect::<rusqlite::Result<_>>().map_err(display)
     })
 }
 

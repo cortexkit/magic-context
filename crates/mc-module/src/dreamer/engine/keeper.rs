@@ -626,7 +626,16 @@ mod tests {
                 "start keeper test",
             ]);
             let db = Arc::new(ContextDb::create_for_tests(&root.join("context.db")).unwrap());
+            // Running sessions are registered for the whole process, by the
+            // number of their run, and tests run beside each other.
+            static FIXTURES: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+            let runs_before = 1000 * FIXTURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             db.with_connection(|conn| {
+                conn.execute(
+                    "INSERT INTO sqlite_sequence(name, seq) VALUES ('dream_task_runs', ?1)",
+                    [runs_before],
+                )
+                .unwrap();
                 let mut insert = conn.prepare(
                     "INSERT INTO memories(id,level,owner_id,category,origin_category,content,normalized_hash,
                        source_type,revision,first_seen_at,created_at,updated_at,last_seen_at)
@@ -1385,8 +1394,6 @@ mod tests {
         }
     }
 
-    /// The project got another pack before the restart, so a private memory of
-    /// the earlier one is none of its keeper's.
     /// A saved session that can't be ended keeps its own project's keeper from
     /// running and nothing else.
     #[test]
@@ -1410,7 +1417,7 @@ mod tests {
                     ..Settings::default()
                 })
             });
-        assert!(engine.start(&db, now), "no project was seen yet");
+        assert!(engine.start(&db, now));
         for project in ["broken", "sound"] {
             engine.see_project(
                 &db,
@@ -1422,7 +1429,7 @@ mod tests {
             );
         }
         for _ in 0..2 {
-            assert!(engine.start(&db, now), "the round goes on");
+            assert!(engine.start(&db, now));
             let status = db
                 .with_connection(|conn| {
                     conn.prepare("SELECT status FROM keeper_sessions ORDER BY run_id")
@@ -1436,6 +1443,8 @@ mod tests {
         }
     }
 
+    /// The project got another pack before the restart, so a private memory of
+    /// the earlier one is none of its keeper's.
     #[test]
     fn startup_drops_private_verdicts_without_reading_evidence_or_delaying_selection() {
         let dir = tempfile::tempdir().unwrap();

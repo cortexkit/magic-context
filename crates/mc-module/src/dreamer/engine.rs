@@ -518,15 +518,21 @@ impl Engine {
     /// or Run Now can try again, but a successful pass is never repeated.
     pub fn start(&self, db: &ContextDb, now: i64) -> bool {
         let mut state = self.recovery.lock().expect("dreamer recovery");
-        if state.ready {
-            // Before a project's next keeper run: it can't start while an
-            // earlier session of the project stands. One that can't be ended
-            // is tried again each round and stops no other task.
-            if self.recover_keeper(db, now, &mut state.waiting).is_err() {
-                state.failed(RecoveryFailure::Keeper);
-            }
-            return true;
+        if !state.ready && !Self::recover(db, now, &mut state) {
+            return false;
         }
+        // Before a project's next keeper run: it can't start while an earlier
+        // session of the project stands. One that can't be ended is tried
+        // again each round and stops no other task.
+        if self.recover_keeper(db, now, &mut state.waiting).is_err() {
+            state.failed(RecoveryFailure::Keeper);
+        }
+        true
+    }
+
+    /// Close the runs that a stopped process left open, and list the keeper
+    /// sessions it left started.
+    fn recover(db: &ContextDb, now: i64, state: &mut StartupRecovery) -> bool {
         let recovery = db
             .with_connection(|conn| {
                 restart::recover(
@@ -542,8 +548,6 @@ impl Engine {
             })
             .and_then(|recovery| {
                 state.waiting = keeper::left_started(db).map_err(|_| RecoveryFailure::Keeper)?;
-                self.recover_keeper(db, now, &mut state.waiting)
-                    .map_err(|_| RecoveryFailure::Keeper)?;
                 Ok(recovery)
             });
         match recovery {

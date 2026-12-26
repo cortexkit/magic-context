@@ -1081,7 +1081,6 @@ fn restart_from_stored_folder_finalizes_file_evidence_exactly_once() {
         let f = f.reopen();
         let stored = recover_started(&f.db).unwrap();
         assert_eq!(stored.len(), 1);
-        assert_eq!(stored[0].folder, f.folder);
         assert_eq!(stored[0].key, key);
         f.finish(&stored[0].key);
         assert_eq!(f.history_count(), 1);
