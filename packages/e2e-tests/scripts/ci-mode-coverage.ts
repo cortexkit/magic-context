@@ -1,6 +1,6 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { filesForMode, selectHostFiles, selectRustShard } from "./mode-selection";
+import { filesForMode, selectHostFiles } from "./mode-selection";
 import type { Host, ValidationResult } from "./validate-mode-manifest";
 
 type Job = {
@@ -21,7 +21,6 @@ const WORKFLOW_PATH = /^\.github\/workflows\/[\w.-]+\.ya?ml$/;
 const SCRIPT_PATH = /^scripts\/ci\/[\w.-]+\.sh$/;
 const HOST_SHARD_SELECTOR = "scripts/select-host-shard.ts";
 const MANIFEST_SELECTOR = "scripts/validate-mode-manifest.ts";
-const RUST_RUNNER = "scripts/run-rust-hermetic-e2e.sh";
 
 export function readCiSources(root: string): CiSources {
     const read = (path: string) => {
@@ -69,7 +68,6 @@ export function ciModeCoverage(validation: ValidationResult, sources: CiSources)
     const ci = workflows.get(CI);
     const release = workflows.get(RELEASE);
     const allCommands = [...workflows.values()].flatMap((jobs) => Object.values(jobs).flatMap(commands));
-    const runner = sources.read(RUST_RUNNER) ?? "";
     const covered = new Set<string>();
     const add = (files: string[]) => { for (const file of files) covered.add(file); };
     const invokes = (job: Job | undefined, path: string) => commands(job).some((run) => literal(run, path));
@@ -95,17 +93,6 @@ export function ciModeCoverage(validation: ValidationResult, sources: CiSources)
         }
         const selectsHost = (run: string) => literal(run, MANIFEST_SELECTOR) && literal(run, `--mode ts --harness ${host}`);
         if (selectsHost(wrapper) || commands(release?.[id]).some(selectsHost)) add(filesForMode(validation, "ts", host));
-    }
-    const rustJob = ci?.["e2e-rust-hermetic"];
-    const rustScript = "scripts/ci/e2e-rust-hermetic-run-manifest-shard.sh";
-    if (rustJob && invokes(rustJob, rustScript) && literal(sources.read(rustScript) ?? "", RUST_RUNNER) &&
-        literal(runner, "$E2E_DIR/scripts/select-rust-shard.ts")) {
-        for (const spec of shardSpecs(rustJob, "e2e-rust-hermetic")) {
-            add(selectRustShard(filesForMode(validation, "rust"), spec));
-        }
-    }
-    if (invokes(release?.["e2e-rust-hermetic"], RUST_RUNNER) && literal(runner, "--mode rust --harness all")) {
-        add(filesForMode(validation, "rust"));
     }
 
     // Tests with runs_in name the CI file that invokes them. A test path in

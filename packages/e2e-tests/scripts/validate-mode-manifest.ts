@@ -399,8 +399,6 @@ if (import.meta.main) {
         const { mode, harness, allowEmptyRustSelection } = parseArgs(Bun.argv.slice(2));
         const validation = validateModeManifest();
         if (allowEmptyRustSelection) {
-            // scripts/run-rust-hermetic-e2e.sh asks this when its selection is
-            // empty: exit 0 only for a retired Rust lane, otherwise fail.
             if (!emptyRustSelectionAllowed(validation, filesForMode(validation, "rust"))) {
                 console.error("Error: Rust e2e manifest selected zero test files");
                 process.exit(1);

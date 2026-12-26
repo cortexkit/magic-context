@@ -171,7 +171,7 @@ test("artifact consumers check out the source and verify artifacts before runnin
         expect(job.steps.some((step) => step.uses === "./.github/actions/restore-ci-dists" || step.uses === "./.github/actions/wait-ci-artifact")).toBe(true);
         const gate = job.steps.findIndex((step) => step.uses === "./.github/actions/restore-ci-dists" || step.uses === "./.github/actions/wait-ci-artifact");
         for (const [index, step] of job.steps.entries()) {
-            if (step.run && (/cargo (test |nextest run )|bun (test |run --cwd .*? test\b)|run-rust-hermetic-e2e\.sh/.test(step.run) || step.name?.startsWith("Smoke"))) {
+            if (step.run && (/cargo (test |nextest run )|bun (test |run --cwd .*? test\b)/.test(step.run) || step.name?.startsWith("Smoke"))) {
                 expect(index).toBeGreaterThan(gate);
             }
         }
@@ -225,7 +225,7 @@ test("same-run artifact downloads retry transient failures and guard consumers",
         const downloadIndex = job.steps.findIndex((step) => step.run?.includes("scripts/download-ci-artifact.py"));
         const download = job.steps[downloadIndex]!;
         const guardIndex = job.steps.findIndex((step) => step.run?.includes("artifact not downloaded"));
-        const testIndex = job.steps.findIndex((step) => /cargo nextest run|run-rust-hermetic-e2e\.sh|test-rust-raw-replay\.sh/.test(step.run ?? ""));
+        const testIndex = job.steps.findIndex((step) => /cargo nextest run|test-rust-raw-replay\.sh/.test(step.run ?? ""));
         expect(download.run).toContain("--artifact-id");
         expect(download.env!.GH_TOKEN).toBe("${{ github.token }}");
         expect(guardIndex).toBeGreaterThan(downloadIndex);

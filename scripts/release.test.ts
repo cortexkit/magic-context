@@ -116,16 +116,11 @@ function fixture(existingDists = true) {
     }
     const consumerShim = `#!/usr/bin/env bash
 set -eu
-printf '%s\\n' "{\\"name\\":\\"$1\\",\\"args\\":[],\\"cwd\\":\\"$PWD\\"}" >> "$COMMAND_LOG"
+printf '%s\\n' "{\\"name\\":\\"docker-consumer\\",\\"args\\":[],\\"cwd\\":\\"$PWD\\"}" >> "$COMMAND_LOG"
 test "$(cat packages/plugin/dist/index.js)" = 'release build'
 test "$(cat packages/pi-plugin/dist/index.js)" = 'release build'
 `;
-    for (const [file, name] of [
-        ["release-e2e-docker.sh", "docker-consumer"],
-        ["run-rust-hermetic-e2e.sh", "rust-consumer"],
-    ]) {
-        put(join(repo, "scripts", file), consumerShim.replaceAll("$1", name), true);
-    }
+    put(join(repo, "scripts", "release-e2e-docker.sh"), consumerShim, true);
     put(join(bin, "bun"), bunShim, true);
     put(
         join(bin, "python3"),
@@ -243,16 +238,15 @@ describe("release build worktree", () => {
         test.assertCleaned();
     });
 
-    it("runs local gates and downstream host consumers in the detached checkout", () => {
+    it("runs local gates and the host consumer in the detached checkout without a daemon", () => {
         const test = fixture();
         const result = test.run(false);
         expect(result.status).toBe(1);
         expect(result.output).toContain("Fixture stopped before release edits");
         expectLiveDists(test.repo);
         expectDetachedBuilds(test);
-        for (const name of ["docker-consumer", "rust-consumer"]) {
-            expect(test.commands().filter((command) => command.name === name)).toHaveLength(1);
-        }
+        expect(test.commands().filter((command) => command.name === "docker-consumer")).toHaveLength(1);
+        expect(test.commands().some((command) => command.args.some((arg) => arg.endsWith("check-rust-prerequisites.ts")))).toBe(false);
         for (const action of ["lint", "typecheck", "test"]) {
             expect(test.commands().filter((command) => command.args.at(-1) === action)).toHaveLength(3);
         }

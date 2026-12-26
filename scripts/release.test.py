@@ -39,10 +39,9 @@ class ReleaseTests(unittest.TestCase):
         scripts.mkdir()
         for name in ("release.sh", "ci-gate.py", "check-release-bump.py", "version-sync.mjs", "workspace_crates.py"):
             shutil.copyfile(SCRIPTS / name, scripts / name)
-        for name in ("run-rust-hermetic-e2e.sh", "release-e2e-docker.sh"):
-            path = scripts / name
-            path.write_text("#!/bin/sh\necho 'Unexpected local e2e gate' >&2\nexit 42\n")
-            path.chmod(0o755)
+        docker_gate = scripts / "release-e2e-docker.sh"
+        docker_gate.write_text("#!/bin/sh\necho 'Unexpected local e2e gate' >&2\nexit 42\n")
+        docker_gate.chmod(0o755)
         for package in ("plugin", "pi-plugin", "cli"):
             path = self.repo / "packages" / package
             path.mkdir(parents=True)
@@ -179,7 +178,7 @@ class ReleaseTests(unittest.TestCase):
     def test_green_exact_sha_skips_all_local_gates_but_builds_and_checks_artifacts(self):
         run = self.run_script(sha=self.base[:12])
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-        self.assertIn("host and Rust legs: covered by CI", run.stdout)
+        self.assertIn("host tests: covered by CI", run.stdout)
         runners = self.commands("bun")
         self.assertEqual(sum(args[-1] == "build" for args in runners), 3)
         self.assertTrue(any(args[-1] == "audit:packed-packages" for args in runners))

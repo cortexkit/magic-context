@@ -13,7 +13,6 @@
     "test": "bun scripts/check-bun.mjs && bun run --cwd packages/plugin test && bun run --cwd packages/pi-plugin test && bun run --cwd packages/cli test && bun run --cwd packages/retina-local-fs test",
     "test:e2e": "bun run --cwd packages/e2e-tests test",
     "test:e2e-opencode2": "bun run --cwd packages/e2e-tests test:opencode2",
-    "test:rust-e2e": "bun run --cwd packages/e2e-tests test:rust-e2e",
     "test:e2e-docker": "tests/docker/run-e2e.sh",
     "lint": "bun scripts/check-bun.mjs && bun run --cwd packages/plugin lint && bun run --cwd packages/pi-plugin lint && bun run --cwd packages/cli lint && bun run --cwd packages/retina-local-fs lint",
     "lint:fix": "bun run --cwd packages/plugin lint:fix && bun run --cwd packages/pi-plugin lint:fix",

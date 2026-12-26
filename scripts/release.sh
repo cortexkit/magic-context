@@ -296,7 +296,6 @@ run_e2e_group() {
   # --max-concurrency=1: the hermetic stacks spawn real daemons/servers per
   # test file; parallel stacks on one box cross-contaminate (ports, module
   # sockets, timing drills) and produce flaky failures that pass serially.
-  # This matches the dedicated test:rust-e2e script's serial invocation.
   output=$(cd "$E2E_DIR" && MC_E2E_MODE="$mode" NODE_ENV="" bun test --timeout 600000 --max-concurrency=1 $files 2>&1) || status=$?
   echo "$output"
   # Same SIGPIPE-safe counting as run_package_tests (see the note there).
@@ -442,14 +441,10 @@ run_host_e2e() {
   run_e2e_group "ts" "pi" "$E2E_PI_FILES"
 }
 
-# Rust stays on the host because the hermetic daemon and its module are spawned as
-# native processes by the end-to-end scenarios. The shared runner selects the manifest
-# tests, checks prerequisites, and requires a positive test summary just like release CI.
 if [[ -n "$CI_GATE_SHA" ]]; then
-  echo "  [e2e] host and Rust legs: covered by CI on $CI_GATE_SHA"
+  echo "  [e2e] host tests: covered by CI on $CI_GATE_SHA"
 else
   run_host_e2e
-  "$SCRIPT_DIR/run-rust-hermetic-e2e.sh"
 fi
 )
 
