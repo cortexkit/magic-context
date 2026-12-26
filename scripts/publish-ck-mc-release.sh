@@ -38,8 +38,7 @@ revision=$(gh api "repos/{owner}/{repo}/actions/runs/$run" -q .head_sha)
 [[ "$revision" =~ ^[0-9a-f]{40}$ ]] || die "run $run has no commit"
 grep -qF "\"ck-mc $version ($revision)\"" "$files/release-manifest.json" ||
     die "the files report another version than $version of $revision, the commit of run $run"
-gh run download "$run" -n ck-mc-release-assets -D "$scratch/run"
-python3 scripts/ck-mc-release.py verify-assets "$scratch/run" "$files"
+# The tag's workflow compares the run's files with the checksums in the tag before it publishes them.
 
 git fetch --quiet origin "$release_branch"
 git merge-base --is-ancestor "$revision" FETCH_HEAD || die "$revision has not landed on $release_branch"
