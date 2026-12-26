@@ -657,9 +657,9 @@ fn without_a_record_a_summary_sits_at_its_own_messages() {
         summary(&db, "opencode2", 0, (1, "a"), (2, "b"));
         summary(&db, "opencode2", 1, (3, "c"), (4, "d"));
         if conflicting {
-            // One message under two numbers: such a record can't be used.
-            source_ordinal(&db, "opencode", 3, "d");
-            source_ordinal(&db, "opencode2", 4, "d");
+            // In another order than the chat: such a record can't be used.
+            source_ordinal(&db, "opencode2", 3, "d");
+            source_ordinal(&db, "opencode2", 4, "c");
         }
         let list = list_with_a_restored_prompt();
         let positions = positions(&db, "opencode2", &list, None).unwrap();
@@ -678,6 +678,9 @@ fn a_shifted_summary_without_proof_is_refused() {
         let db = snapshot();
         summary(&db, "opencode2", 0, (1, "a"), (2, "b"));
         summary(&db, "opencode2", 1, (3, start), (4, end));
+        // A newest summary with a missing message is left out, so it needs
+        // one after it.
+        summary(&db, "opencode2", 2, (5, "e"), (5, "e"));
         assert_cause(
             positions(&db, "opencode2", &list_with_a_restored_prompt(), None),
             ListMismatchCause::OrdinalUnanchored,
