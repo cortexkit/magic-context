@@ -371,8 +371,28 @@ fn a_delete_hands_back_the_facts_its_open_second_turns_held() {
             .unwrap()
         };
         let attempts = of_other(&conn).1;
+        // The other chat's own running turn keeps the fact it works on.
+        conn.execute(
+            "INSERT INTO memory_pending_facts (project_path, publication_id, fact_index, category,
+                 content, state, reserved_stage_key)
+             SELECT project_path, publication_id, 99, category, content, 'in_flight', 'own'
+             FROM memory_pending_facts WHERE id = ?1",
+            [other_fact],
+        )
+        .unwrap();
+        let own_fact = conn.last_insert_rowid();
+        stage(&conn, "own", state, &[own_fact], &[]);
 
         delete_session(&mut conn, everything(HARNESS, GONE)).unwrap();
+
+        let own: (String, Option<String>) = conn
+            .query_row(
+                "SELECT state, reserved_stage_key FROM memory_pending_facts WHERE id = ?1",
+                [own_fact],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(own, ("in_flight".into(), Some("own".into())), "{state}");
 
         assert_eq!(
             of_other(&conn),
