@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -16,6 +16,7 @@ import { promptIO } from "../lib/prompts";
 import {
     applyMigrateSession,
     assertMigrateSessionIsSafeToRehome,
+    findGitCheckout,
     type MigrateSessionDeps,
     type MigrateSessionSafetyModule,
     planMigrateSession,
@@ -173,7 +174,7 @@ function makeDeps(oc: Database, ctx: Database, targetIsGit = true): MigrateSessi
         opencodeDb: oc,
         contextDb: ctx,
         resolveIdentity: (dir) => (dir.includes("benchmarks") ? TO : FROM),
-        hasGitDir: () => targetIsGit,
+        findGitCheckout: (dir) => (targetIsGit ? { topLevel: dir, mainFolder: dir } : null),
         realpath: (p) => p,
         now: 1000,
     };
@@ -228,7 +229,7 @@ describe("planMigrateSession", () => {
         const oc = makeOpencodeDb();
         const ctx = makeContextDb();
         seedSession(oc, ctx);
-        // hasGitDir=true but no per-worktree project row → OpenCode would use
+        // A git checkout but no per-worktree project row → OpenCode would use
         // global (empty repo, no commit/remote). Must NOT dead-end.
         const plan = planMigrateSession(SID, "/home/u/unregistered", makeDeps(oc, ctx, true));
         expect(plan.ocProjectId).toBe("global");
@@ -245,6 +246,91 @@ describe("planMigrateSession", () => {
         expect(plan.ocWorktree).toBe("/");
         expect(plan.sessionPath).toBe("home/u/benchmarks");
         expect(plan.targetIsGit).toBe(false);
+    });
+
+    describe("a folder in a repository", () => {
+        let root: string;
+        let main: string;
+        let worktree: string;
+        let oc: Database;
+        let ctx: Database;
+
+        const git = (cwd: string, ...args: string[]) => {
+            const run = spawnSync(
+                "git",
+                [
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    ...args,
+                ],
+                { cwd, encoding: "utf8", windowsHide: true },
+            );
+            expect(run.status, run.stderr).toBe(0);
+        };
+        const plan = (target: string) =>
+            planMigrateSession(SID, target, { ...makeDeps(oc, ctx), findGitCheckout });
+        const register = (id: string, folder: string) =>
+            oc.prepare("INSERT INTO project (id, worktree) VALUES (?, ?)").run(id, folder);
+
+        beforeEach(() => {
+            root = realpathSync(createTestTempDirFromPath(join(tmpdir(), "mc-migrate-repo-")));
+            main = join(root, "main");
+            worktree = join(root, "linked");
+            mkdirSync(join(main, "packages", "app"), { recursive: true });
+            writeFileSync(join(main, "packages", "app", "a.txt"), "a");
+            git(main, "init", "-q");
+            git(main, "add", ".");
+            git(main, "commit", "-qm", "first");
+            git(main, "worktree", "add", "-q", worktree);
+            oc = makeOpencodeDb();
+            ctx = makeContextDb();
+            seedSession(oc, ctx);
+        });
+        afterEach(() => rmSync(root, { recursive: true, force: true }));
+
+        it("joins the repository's project from a subfolder and a linked worktree", () => {
+            register("proj_repo", main);
+            for (const [target, sessionPath] of [
+                [join(main, "packages", "app"), "packages/app"],
+                [worktree, ""],
+                [join(worktree, "packages", "app"), "packages/app"],
+            ] as const) {
+                const result = plan(target);
+                expect(result.ocProjectId, target).toBe("proj_repo");
+                expect(result.ocProjectResolvedFromRow, target).toBe(true);
+                expect(result.sessionPath, target).toBe(sessionPath);
+            }
+        });
+
+        it("finds a project that OpenCode registered in a linked worktree", () => {
+            // From the same checkout by its folder, from the main one by the stored id.
+            register("proj_repo", worktree);
+            expect(plan(join(worktree, "packages", "app")).ocProjectId).toBe("proj_repo");
+            expect(plan(main).ocProjectId).toBe("global");
+            writeFileSync(join(main, ".git", "opencode"), "proj_repo\n");
+            expect(plan(main).ocProjectId).toBe("proj_repo");
+            expect(plan(main).sessionPath).toBe("");
+        });
+
+        it("reports a folder in an unregistered repository as git, also without git's help", () => {
+            const app = join(main, "packages", "app");
+            // An empty repository can be stored as the folder of the shared project.
+            oc.prepare("UPDATE project SET worktree = ? WHERE id = 'global'").run(main);
+            for (const target of [main, app, worktree]) {
+                const result = plan(target);
+                expect(result.ocProjectId, target).toBe("global");
+                expect(result.targetIsGit, target).toBe(true);
+                expect(result.ocProjectResolvedFromRow, target).toBe(false);
+            }
+            // Git refuses a damaged repository.
+            rmSync(join(main, ".git", "HEAD"));
+            expect(findGitCheckout(app)).toEqual({ topLevel: main, mainFolder: main });
+            expect(findGitCheckout(root)).toBeNull();
+        });
     });
 
     it("throws for an unknown session", () => {
@@ -822,6 +908,74 @@ describe("runMigrateSessionCli under Node", () => {
 });
 
 describe("runMigrateSessionCli --yes", () => {
+    it("warns that a subfolder of an unregistered repository goes to the shared project", async () => {
+        const root = realpathSync(createTestTempDirFromPath(join(tmpdir(), "mc-migrate-warn-")));
+        const target = join(root, "repo", "packages", "app");
+        const storeDir = join(root, "data", "cortexkit", "magic-context");
+        const env = {
+            XDG_CONFIG_HOME: join(root, "config"),
+            XDG_DATA_HOME: join(root, "data"),
+            MAGIC_CONTEXT_TEST_DATA_DIR: join(root, "data"),
+            OPENCODE_DB: join(root, "opencode.db"),
+        };
+        const saved = Object.fromEntries(Object.keys(env).map((key) => [key, process.env[key]]));
+        const warnings: string[] = [];
+        const callSpy = spyOn(SubcModuleTransport.prototype, "call").mockResolvedValue({
+            row_version: null,
+        });
+        const warnSpy = spyOn(promptIO.log, "warn").mockImplementation((message) => {
+            warnings.push(message);
+        });
+        try {
+            for (const dir of [target, env.XDG_CONFIG_HOME, storeDir]) {
+                mkdirSync(dir, { recursive: true });
+            }
+            expect(
+                spawnSync("git", ["init", "-q"], { cwd: join(root, "repo"), windowsHide: true })
+                    .status,
+            ).toBe(0);
+            Object.assign(process.env, env);
+            const opencodeDb = new Database(env.OPENCODE_DB);
+            opencodeDb.exec(`
+                CREATE TABLE session (id TEXT PRIMARY KEY, project_id TEXT, directory TEXT, path TEXT);
+                CREATE TABLE project (id TEXT PRIMARY KEY, worktree TEXT NOT NULL);
+                INSERT INTO project (id, worktree) VALUES ('global', '/');
+            `);
+            opencodeDb
+                .prepare("INSERT INTO session (id, project_id, directory) VALUES (?, 'global', ?)")
+                .run(SID, root);
+            opencodeDb.close();
+            const contextDb = new Database(join(storeDir, "context.db"));
+            initializeDatabase(contextDb);
+            runMigrations(contextDb);
+            contextDb.close();
+
+            expect(
+                await runMigrateSessionCli([
+                    "--session",
+                    SID,
+                    "--to",
+                    target,
+                    "--memories",
+                    "leave",
+                    "--dry-run",
+                ]),
+            ).toBe(0);
+            const warning = warnings.find((message) => message.includes("'global' project"));
+            expect(warning).toContain(`${target} is in a git repository`);
+            expect(warning).toContain("would not list it");
+            expect(warning).not.toContain("empty repo");
+        } finally {
+            callSpy.mockRestore();
+            warnSpy.mockRestore();
+            for (const [key, value] of Object.entries(saved)) {
+                if (value === undefined) delete process.env[key];
+                else process.env[key] = value;
+            }
+            rmSync(root, { recursive: true, force: true });
+        }
+    });
+
     it("skips the 'OpenCode stopped?' confirmation and re-homes the session", async () => {
         const root = createTestTempDirFromPath(join(tmpdir(), "mc-migrate-session-yes-"));
         const source = join(root, "source");

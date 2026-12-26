@@ -5,8 +5,9 @@
  * OpenCode (`opencode.db`):
  *   - UPDATE session SET project_id, directory, path, workspace_id=NULL.
  *   - The target project row must ALREADY exist (we never fabricate OpenCode
- *     rows): non-git target → the shared `global` project; git target → the
- *     repo's project row (open OpenCode in the dir once so it registers).
+ *     rows): non-git target → the shared `global` project; a target anywhere in
+ *     a git repo, also a subfolder or a linked worktree → the repo's project row
+ *     (open OpenCode in the repo once so it registers).
  *
  * Magic Context (`context.db`):
  *   - Session-scoped state (tags, compartments, session_meta) is keyed by
@@ -20,7 +21,8 @@
  * V1 is OpenCode-only. Pi sessions are JSONL (a different re-home mechanism).
  */
 
-import { existsSync, realpathSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import path, { join } from "node:path";
 import { loadPluginConfig } from "@magic-context/core/config";
@@ -69,13 +71,23 @@ const VALID_MEMORY_ACTIONS: ReadonlySet<string> = new Set<MemoryAction>([
     "leave",
 ]);
 
+/** The git repository that a folder belongs to. */
+export interface GitCheckout {
+    /** The top folder of the checkout that holds the folder: a linked worktree has its own. */
+    topLevel: string;
+    /** The repository's main folder, the same for all its worktrees. */
+    mainFolder: string;
+    /** The project id that OpenCode keeps in the repository's git folder. */
+    openCodeProjectId?: string;
+}
+
 export interface MigrateSessionDeps {
     opencodeDb: DatabaseLike;
     contextDb: DatabaseLike;
     /** Resolve a directory to the Magic Context project identity (git:<sha> | dir:<hash>). */
     resolveIdentity: (directory: string) => string;
-    /** Whether `<dir>/.git` exists. */
-    hasGitDir: (directory: string) => boolean;
+    /** The repository around a folder, or null when it is in none. */
+    findGitCheckout: (directory: string) => GitCheckout | null;
     /** Canonicalize a path (realpath). */
     realpath: (p: string) => string;
     now?: number;
@@ -88,15 +100,16 @@ export interface MigrateSessionPlan {
     /** OpenCode project id the session will attach to. */
     ocProjectId: string;
     ocWorktree: string;
-    /** True when a dedicated per-worktree OpenCode project row was found;
-     *  false when we fell back to the shared `global` project. */
+    /** True when a dedicated OpenCode project row was found for the target or its
+     *  repository; false when we fell back to the shared `global` project. */
     ocProjectResolvedFromRow: boolean;
-    /** session.path = relative(worktree, directory). */
+    /** session.path = relative(top folder of the checkout, directory), with `/`. */
     sessionPath: string;
     /** Magic Context identity the session is currently keyed under. */
     fromMcIdentity: string;
     /** Magic Context identity the session will be keyed under after the move. */
     toMcIdentity: string;
+    /** The target is a git repository or a folder in one. */
     targetIsGit: boolean;
     /** Injectable (active + permanent) memory count under fromMcIdentity. */
     injectableMemoryCount: number;
@@ -176,6 +189,42 @@ export async function assertMigrateSessionIsSafeToRehome(args: {
     return { warnings: [] };
 }
 
+interface ProjectRow {
+    id: string;
+    worktree: string;
+}
+
+/**
+ * Find OpenCode's project for a folder. OpenCode has one project for a repository
+ * and stores the folder where it was first opened, which can be a linked worktree.
+ * It also keeps the project's id in the repository's git folder.
+ *
+ * An empty repository can be stored as the folder of `global`; that is not a
+ * project of its own.
+ */
+function findProjectRow(
+    opencodeDb: DatabaseLike,
+    targetDirectory: string,
+    checkout: GitCheckout | null,
+): ProjectRow | undefined {
+    const byFolder = opencodeDb.prepare(
+        "SELECT id, worktree FROM project WHERE worktree = ? AND id <> 'global'",
+    );
+    const byId = opencodeDb.prepare(
+        "SELECT id, worktree FROM project WHERE id = ? AND id <> 'global'",
+    );
+    // `.get()` returns undefined (node:sqlite) or null (bun:sqlite) for no row.
+    let row = byFolder.get(targetDirectory) as ProjectRow | null | undefined;
+    if (!row && checkout) {
+        if (checkout.openCodeProjectId) {
+            row = byId.get(checkout.openCodeProjectId) as ProjectRow | null | undefined;
+        }
+        row ??= byFolder.get(checkout.mainFolder) as ProjectRow | null | undefined;
+        row ??= byFolder.get(checkout.topLevel) as ProjectRow | null | undefined;
+    }
+    return row ?? undefined;
+}
+
 /**
  * Resolve everything the move needs and validate it WITHOUT writing. Throws a
  * clear, actionable error on any precondition failure.
@@ -193,23 +242,19 @@ export function planMigrateSession(
     }
 
     const targetDirectory = deps.realpath(rawTargetDirectory);
-    const targetIsGit = deps.hasGitDir(targetDirectory);
+    const checkout = deps.findGitCheckout(targetDirectory);
 
     // Resolve the OpenCode project the session will attach to from OpenCode's
-    // ACTUAL registration — we never fabricate project rows. A per-worktree row
+    // ACTUAL registration — we never fabricate project rows. A dedicated row
     // exists only for a repo OpenCode could derive a non-global id for (remote,
     // cached repo id, or ≥1 commit); a plain dir AND an empty `git init` repo
     // (no commits/remote) both resolve to the shared `global` project. So we
-    // look up the worktree row regardless of `.git` and fall back to `global`,
-    // rather than branching on `.git` existence (which would dead-end an
-    // init-without-commit repo: `.git` present but no project row).
-    const projectRow = deps.opencodeDb
-        .prepare("SELECT id, worktree FROM project WHERE worktree = ?")
-        .get(targetDirectory) as { id: string; worktree: string } | undefined;
+    // look the row up and fall back to `global`, rather than branching on
+    // whether the target is in a repo.
+    const projectRow = findProjectRow(deps.opencodeDb, targetDirectory, checkout);
     let ocProjectId: string;
     let ocWorktree: string;
-    // `.get()` returns null (node:sqlite) or undefined (bun:sqlite) for no row.
-    const ocProjectResolvedFromRow = projectRow != null;
+    const ocProjectResolvedFromRow = projectRow !== undefined;
     if (projectRow) {
         ocProjectId = projectRow.id;
         ocWorktree = projectRow.worktree;
@@ -227,8 +272,11 @@ export function planMigrateSession(
         ocWorktree = globalRow.worktree || "/";
     }
 
-    // session.path = path.relative(worktree, directory).
-    const sessionPath = path.relative(ocWorktree, targetDirectory);
+    // OpenCode lists a folder's chats by this path. It is relative to the checkout
+    // that holds the folder, not to the project's main folder: a linked worktree has
+    // the same paths as the main one.
+    const pathBase = projectRow && checkout ? checkout.topLevel : ocWorktree;
+    const sessionPath = path.relative(pathBase, targetDirectory).replaceAll("\\", "/");
 
     // The Magic Context identity this session is CURRENTLY keyed under is the
     // authoritative session_projects row if present (what MC actually used),
@@ -268,7 +316,7 @@ export function planMigrateSession(
         sessionPath,
         fromMcIdentity,
         toMcIdentity,
-        targetIsGit,
+        targetIsGit: checkout !== null,
         injectableMemoryCount,
         originatedMemoryCount,
     };
@@ -475,12 +523,54 @@ function defaultContextDbPath(): string {
     return join(getMagicContextStorageDir(), "context.db");
 }
 
+function readOpenCodeProjectId(gitFolder: string): string | undefined {
+    try {
+        return readFileSync(join(gitFolder, "opencode"), "utf8").trim() || undefined;
+    } catch {
+        // OpenCode has not opened this repository, or an older version did.
+        return undefined;
+    }
+}
+
+export function findGitCheckout(directory: string): GitCheckout | null {
+    try {
+        const [topLevel = "", commonDir = ""] = execFileSync(
+            "git",
+            ["rev-parse", "--show-toplevel", "--git-common-dir"],
+            {
+                cwd: directory,
+                encoding: "utf8",
+                timeout: 5_000,
+                stdio: ["ignore", "pipe", "ignore"],
+                windowsHide: true,
+            },
+        ).split(/\r?\n/u);
+        const top = path.resolve(directory, topLevel);
+        const gitFolder = path.resolve(directory, commonDir);
+        return {
+            topLevel: top,
+            // The git folder of a submodule or a bare repository is not in its checkout.
+            mainFolder: path.basename(gitFolder) === ".git" ? path.dirname(gitFolder) : top,
+            openCodeProjectId: readOpenCodeProjectId(gitFolder),
+        };
+    } catch {
+        // Not a repository, or git is missing or refuses to read it. The nearest
+        // `.git` still tells the person's repository from a plain folder.
+        for (let current = directory; ; current = path.dirname(current)) {
+            if (existsSync(join(current, ".git"))) {
+                return { topLevel: current, mainFolder: current };
+            }
+            if (path.dirname(current) === current) return null;
+        }
+    }
+}
+
 function realDeps(opencodeDb: DatabaseLike, contextDb: DatabaseLike): MigrateSessionDeps {
     return {
         opencodeDb,
         contextDb,
         resolveIdentity: resolveProjectIdentity,
-        hasGitDir: (dir) => existsSync(join(dir, ".git")),
+        findGitCheckout,
         realpath: (p) => realpathSync(p),
     };
 }
@@ -627,16 +717,14 @@ export async function runMigrateSessionCli(args: string[]): Promise<number> {
             "Session move plan",
         );
 
-        // A git working dir with no dedicated OpenCode project row means an
-        // empty/no-remote repo that OpenCode resolves to the shared `global`
-        // project. Attaching there is rarely what the user wants for a git
-        // project — warn and let them abort to make a commit / add a remote
-        // and open OpenCode once first.
+        // OpenCode lists chats by project, so a chat of a repository that lands in
+        // the shared `global` project is not listed when the person opens the
+        // repository. Warn and let them abort to register the repository first.
         if (plan.targetIsGit && !plan.ocProjectResolvedFromRow) {
             promptIO.log.warn(
-                `${plan.targetDirectory} is a git repo, but OpenCode has no dedicated project for it ` +
-                    `(an empty repo with no commits/remote resolves to the shared 'global' project). ` +
-                    `For a dedicated project: make a commit (or add a remote), open OpenCode there once, then re-run.`,
+                `${plan.targetDirectory} is in a git repository that has no project in OpenCode yet, ` +
+                    `so the session would go to the shared 'global' project and OpenCode would not list it for the repository. ` +
+                    `For a dedicated project: make sure the repository has a commit or a remote, open OpenCode there once, then re-run.`,
             );
             if (!dryRun) {
                 if (skipConfirm) {
@@ -647,7 +735,9 @@ export async function runMigrateSessionCli(args: string[]): Promise<number> {
                         false,
                     );
                     if (!proceed) {
-                        promptIO.log.warn("Aborted. Make a commit / add a remote, then re-run.");
+                        promptIO.log.warn(
+                            "Aborted. Open OpenCode in the repository once, then re-run.",
+                        );
                         return 1;
                     }
                 }
