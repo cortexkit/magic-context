@@ -688,6 +688,82 @@ describe("migrateOpenCodeSessionToPi — token & magic-context bridging", () => 
         expect(entries[2].message.usage).toBeUndefined();
     });
 
+    it("leaves hidden notices out and keeps every summary around them", () => {
+        const db = makeDb();
+        const { sessionId } = insertSyntheticSession(db);
+        const insertNotice = (id: string, timeCreated: number, extraPart?: object) => {
+            db.prepare(
+                "INSERT INTO message (id, session_id, time_created, data) VALUES (?, ?, ?, ?)",
+            ).run(id, sessionId, timeCreated, JSON.stringify({ role: "user" }));
+            for (const [index, part] of [
+                { type: "text", text: `HIDDEN-NOTICE ${id}`, ignored: true },
+                ...(extraPart ? [extraPart] : []),
+            ].entries()) {
+                db.prepare(
+                    "INSERT INTO part (id, message_id, session_id, time_created, data) VALUES (?, ?, ?, ?, ?)",
+                ).run(`prt_${id}_${index}`, id, sessionId, timeCreated, JSON.stringify(part));
+            }
+        };
+        // At the start of the chat, between two summaries, and beside visible text.
+        insertNotice("msg_0", 500);
+        insertNotice("msg_2a", 2500);
+        insertNotice("msg_4", 4000, { type: "text", text: "visible", ignored: false });
+
+        const ck = makeCortexkitDb();
+        const insertCompartment = ck.prepare(
+            "INSERT INTO compartments (session_id, sequence, start_message, end_message, start_message_id, end_message_id, title, content, created_at, harness) VALUES (?, ?, ?, ?, ?, ?, ?, 'summary', 5, 'opencode')",
+        );
+        insertCompartment.run(sessionId, 0, 1, 3, "msg_0", "msg_2", "First");
+        insertCompartment.run(sessionId, 1, 4, 5, "msg_2a", "msg_3", "Second");
+
+        const result = migrateOpenCodeSessionToPi({
+            db,
+            cortexkitDb: ck,
+            sessionId,
+            piSessionsRoot: join(tempDir(), "sessions"),
+            now: new Date("2026-04-30T11:46:47.422Z"),
+        });
+
+        const entries = readJsonl(result.outputPath);
+        expect(JSON.stringify(entries)).not.toContain("HIDDEN-NOTICE");
+        const idOf = (text: string) =>
+            entries.find((entry) => entry.message?.content?.[0]?.text === text)?.id;
+        expect(idOf("visible")).toBeString();
+
+        const rows = ck
+            .prepare(
+                "SELECT title, start_message AS start, end_message AS end, start_message_id AS startId FROM compartments WHERE session_id = ? ORDER BY sequence",
+            )
+            .all(result.piSessionId) as Array<{
+            title: string;
+            start: number;
+            end: number;
+            startId: string;
+        }>;
+        expect(rows.map((row) => [row.title, row.startId])).toEqual([
+            ["First", idOf("hello")],
+            ["Second", idOf("next")],
+        ]);
+        expect(rows[1]!.start).toBeGreaterThan(rows[0]!.end);
+    });
+
+    it("still drops a summary that starts before the migrated messages", () => {
+        const db = makeDb();
+        const { sessionId } = insertSyntheticSession(db);
+        const ck = makeCortexkitDb();
+        ck.prepare(
+            "INSERT INTO compartments (session_id, sequence, start_message, end_message, start_message_id, end_message_id, title, content, created_at, harness) VALUES (?, 0, 1, 3, 'msg_1', 'msg_3', 'Partly migrated', 'summary', 5, 'opencode')",
+        ).run(sessionId);
+        const result = migrateOpenCodeSessionToPi({
+            db,
+            cortexkitDb: ck,
+            sessionId,
+            maxMessages: 1,
+            piSessionsRoot: join(tempDir(), "sessions"),
+        });
+        expect(result.compartmentsCopied).toBe(0);
+    });
+
     it("copies compartments and facts under harness='pi' with remapped Pi entry IDs", () => {
         const db = makeDb();
         const { sessionId } = insertSyntheticSession(db);

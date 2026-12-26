@@ -184,6 +184,8 @@ type OpenCodeMessageData = {
 type OpenCodePartData = {
     type?: string;
     text?: string;
+    /** Shown to the person but never sent to the model, such as a Magic Context notice. */
+    ignored?: boolean;
     filename?: string;
     name?: string;
     tool?: string;
@@ -677,6 +679,9 @@ function convertPartToEntries(ctx: ConvertPartContext): PiJson[] {
         case "patch":
             return [];
         case "text":
+            // Pi has no such mark. As an ordinary message, the notice would reach the
+            // model as if the person had written it.
+            if (part.ignored === true) return [];
             return part.text
                 ? [makeMessageEntry(ctx.role, part.text, ctx.timestamp, ctx.parentId, ctx.usage)]
                 : [];
@@ -903,6 +908,8 @@ function fetchRows(db: DatabaseLike, sessionId: string, maxMessages: number | un
  *      FIRST Pi entry derived from the source message and an END boundary to
  *      the LAST, so a source message that expands into several Pi entries
  *      stays fully inside the compartment on both sides.
+ *      A START message without an entry of its own is handled before this:
+ *      see remapEmptyStart.
  *   2. Otherwise find the nearest source message whose chronological
  *      position is at-or-before the missing one and use ITS LAST Pi entry —
  *      the closest point still at-or-before the missing boundary, for start
@@ -941,6 +948,32 @@ function remapBoundaryId(
     const piEntryId = messageIdToLastPiEntryId.get(nearestAtOrBefore);
     if (piEntryId === undefined) return undefined;
     return { piEntryId, exact: false };
+}
+
+/**
+ * A compartment can start with a message that has no Pi entry, such as a hidden
+ * notice after the previous turn. Its history then starts at the next message that
+ * has one. The nearest earlier entry belongs to the compartment before it, and at
+ * the start of a chat there is none, which would drop the first compartment.
+ *
+ * Returns undefined when the compartment starts before the migrated messages or
+ * has no message with an entry.
+ */
+function remapEmptyStart(
+    startMessageId: string,
+    endMessageId: string,
+    firstSourceMessageId: string | undefined,
+    messageIdToFirstPiEntryId: Map<string, string>,
+    orderedSourceMessageIds: readonly string[],
+): { piEntryId: string; exact: boolean } | undefined {
+    if (messageIdToFirstPiEntryId.has(startMessageId)) return undefined;
+    if (firstSourceMessageId === undefined || startMessageId < firstSourceMessageId) {
+        return undefined;
+    }
+    const next = orderedSourceMessageIds.find((id) => id > startMessageId);
+    if (next === undefined || next > endMessageId) return undefined;
+    const piEntryId = messageIdToFirstPiEntryId.get(next);
+    return piEntryId === undefined ? undefined : { piEntryId, exact: false };
 }
 
 interface CopyMagicContextStateResult {
@@ -1055,6 +1088,8 @@ function copyMagicContextState(args: {
     messageIdToFirstPiEntryId: Map<string, string>;
     messageIdToLastPiEntryId: Map<string, string>;
     orderedSourceMessageIds: readonly string[];
+    /** The oldest migrated source message, whether or not it has an entry. */
+    firstSourceMessageId: string | undefined;
     now: number;
     dryRun: boolean;
 }): CopyMagicContextStatePlan {
@@ -1080,13 +1115,21 @@ function copyMagicContextState(args: {
     const remappedCompartments: RemappedCompartment[] = [];
 
     for (const c of sourceCompartments) {
-        const startRemap = remapBoundaryId(
-            c.start_message_id,
-            "start",
-            args.messageIdToFirstPiEntryId,
-            args.messageIdToLastPiEntryId,
-            args.orderedSourceMessageIds,
-        );
+        const startRemap =
+            remapEmptyStart(
+                c.start_message_id,
+                c.end_message_id,
+                args.firstSourceMessageId,
+                args.messageIdToFirstPiEntryId,
+                args.orderedSourceMessageIds,
+            ) ??
+            remapBoundaryId(
+                c.start_message_id,
+                "start",
+                args.messageIdToFirstPiEntryId,
+                args.messageIdToLastPiEntryId,
+                args.orderedSourceMessageIds,
+            );
         const endRemap = remapBoundaryId(
             c.end_message_id,
             "end",
@@ -1490,6 +1533,7 @@ export function migrateOpenCodeSessionToPi(
                 messageIdToFirstPiEntryId: buildResult.messageIdToFirstPiEntryId,
                 messageIdToLastPiEntryId: buildResult.messageIdToLastPiEntryId,
                 orderedSourceMessageIds: buildResult.orderedSourceMessageIds,
+                firstSourceMessageId: messages[0]?.id,
                 now: now.getTime(),
                 dryRun: Boolean(opts.dryRun),
             });
