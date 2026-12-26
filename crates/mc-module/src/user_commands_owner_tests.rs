@@ -1234,6 +1234,88 @@ async fn notes_are_edited_dismissed_and_deleted_within_their_project() {
     assert_eq!(refused.detail.unwrap()["ids"], json!([theirs]));
 }
 
+/// A move that freezes a note's chat after the command has read the note,
+/// and before it writes, leaves the note as the move found it.
+#[tokio::test]
+async fn a_note_command_does_not_write_into_a_chat_a_move_just_froze() {
+    use crate::agent_data::journal::{Cut, Moving, MovingState};
+    use cortexkit_role_agent_data::step::Step;
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
+
+    for (id, key) in [("note_edit", "id"), ("note_dismiss", "ids")] {
+        let owner = Owner::new();
+        let conn = owner.conn();
+        let row = note(&conn, PROJECT, "Check the fold.");
+        let args = if key == "id" {
+            json!({"id": row, "content": "Check the fold twice."})
+        } else {
+            json!({"ids": row.to_string()})
+        };
+        let preview = owner.preview(id, project(), args.clone()).await.unwrap();
+        assert_eq!(preview["available"], true, "{id}: {preview}");
+        let journal = Arc::clone(owner.module.journal());
+        let mut freeze = Some(move || {
+            journal
+                .change(|contents| {
+                    contents.cuts.insert(
+                        "move-out".into(),
+                        Cut {
+                            step: Step::Prepared,
+                            ..Cut::default()
+                        },
+                    );
+                    contents.session_mut("test", "mock", "s1").moving = Some(Moving {
+                        cut: "move-out".into(),
+                        state: MovingState::Frozen,
+                    });
+                })
+                .unwrap();
+        });
+        let (froze, frozen) = std::sync::mpsc::channel();
+        owner
+            .module
+            .context_store()
+            .unwrap()
+            .with_connection(|conn| {
+                conn.authorizer(Some(move |context: AuthContext<'_>| {
+                    if matches!(
+                        context.action,
+                        AuthAction::Transaction {
+                            operation: TransactionOperation::Begin
+                        }
+                    ) {
+                        if let Some(freeze) = freeze.take() {
+                            freeze();
+                            froze.send(()).unwrap();
+                        }
+                    }
+                    Authorization::Allow
+                }))
+            })
+            .unwrap();
+        let answer = owner
+            .run(
+                id,
+                project(),
+                args,
+                preview["version"].as_str().unwrap(),
+                "during-a-move",
+            )
+            .await
+            .unwrap();
+        frozen.try_recv().expect("the move came between");
+        assert_eq!(answer["outcome"], "preview_stale", "{id}: {answer}");
+        let left: (String, String, i64) = conn
+            .query_row(
+                "SELECT content, status, updated_at FROM notes WHERE id = ?1",
+                [row],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(left, ("Check the fold.".into(), "active".into(), 5), "{id}");
+    }
+}
+
 /// An import brings a project's notes before a chat of the project is set up
 /// here. The person can already change them; the dreamer, which such a
 /// project doesn't have yet, still doesn't know it.

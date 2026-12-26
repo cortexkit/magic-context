@@ -111,15 +111,23 @@ fn project_notes(
 /// Apply `write` to each note in one transaction. `write` changes a note only
 /// while it still has the update time and status the preview read, and
 /// answers how many rows it changed; any other count rolls everything back
-/// and answers `preview_stale`.
+/// and answers `preview_stale`. A move that took a note's chat after the
+/// preview read it does the same: the copy left here must stay as the move
+/// found it, so the gate is asked again while the write lock is held.
 fn write_notes(
     db: &ContextDb,
+    gate: Option<&crate::agent_data::Gate>,
     notes: &[Note],
     write: impl Fn(&rusqlite::Transaction, &Note) -> rusqlite::Result<usize>,
 ) -> Result<(), Refused> {
     db.with_connection(|conn| {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         for note in notes {
+            if let (Some(gate), Some((harness, session))) = (gate, &note.session) {
+                if gate.check_any_runner(harness, session).is_err() {
+                    return Ok(false);
+                }
+            }
             if write(&tx, note)? != 1 {
                 return Ok(false);
             }
@@ -162,12 +170,7 @@ pub(super) fn delete(
     if !approval.matches_notes(request_id, project, notes) {
         return Err(Refused::Reply(RunReply::new("preview_stale")));
     }
-    write_notes(db, notes, |tx, note| {
-        if let (Some(gate), Some((harness, session))) = (gate, &note.session) {
-            if gate.check_any_runner(harness, session).is_err() {
-                return Ok(0);
-            }
-        }
+    write_notes(db, gate, notes, |tx, note| {
         let (harness, session) = match &note.session {
             Some((harness, session)) => (Some(harness), Some(session)),
             None => (None, None),
@@ -237,7 +240,7 @@ pub(super) fn plan<'a>(
                 preview,
                 Box::new(move || {
                     let now = crate::memory_writes::now_ms();
-                    write_notes(db, std::slice::from_ref(&note), |tx, note| {
+                    write_notes(db, gate, std::slice::from_ref(&note), |tx, note| {
                         tx.execute(
                             "UPDATE notes SET content = ?5, updated_at = ?6
                               WHERE id = ?1 AND project_path = ?2 AND updated_at = ?3 AND status = ?4",
@@ -279,7 +282,7 @@ pub(super) fn plan<'a>(
                 preview,
                 Box::new(move || {
                     let now = crate::memory_writes::now_ms();
-                    write_notes(db, &open, |tx, note| {
+                    write_notes(db, gate, &open, |tx, note| {
                         tx.execute(
                             "UPDATE notes SET status = 'dismissed', updated_at = ?5
                               WHERE id = ?1 AND project_path = ?2 AND updated_at = ?3 AND status = ?4",
