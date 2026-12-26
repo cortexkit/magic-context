@@ -593,6 +593,36 @@ fn reconcile_takes_a_tools_result_over_without_rewriting_the_answers_text() {
     assert_eq!(conn.total_changes(), changes);
 }
 
+/// A dated search leaves out a message whose map entry has no time.
+#[test]
+fn reconcile_fills_in_a_missing_time_when_it_takes_a_tools_result_over() {
+    let store = Store::new();
+    let mut conn = store.writer(&[answer(1, "zirconium one", None)]);
+    conn.execute("UPDATE message_fts_rowid_map SET message_time_ms=NULL", [])
+        .unwrap();
+    assert!(search_hits(&conn).is_empty());
+    let rows = text_rows(&conn);
+    reconcile(
+        &mut conn,
+        &IndexGeneration::default(),
+        "mock",
+        "s",
+        &[answer(1, "zirconium one", Some("the file"))],
+    )
+    .unwrap();
+
+    let time: Option<i64> = conn
+        .query_row(
+            "SELECT message_time_ms FROM message_fts_rowid_map",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(time, Some(1));
+    assert_eq!(text_rows(&conn), rows, "the text row stays as it is");
+    assert_eq!(search_hits(&conn).len(), 1);
+}
+
 /// The digest alone must not be taken over where the stored text is missing or
 /// may be another one: nothing would look at the message again.
 #[test]

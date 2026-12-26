@@ -631,14 +631,21 @@ fn reconcile_batch_size(rows: usize, held: Duration) -> usize {
 /// longer be the one the hash names. A message with words but without its text
 /// row, one without words but with such a row, and a number held by two
 /// messages are repaired by writing everything again.
+///
+/// The map entry can lack the message's time: text imported from the plugin
+/// has none when the plugin never knew it, and the clean-up of the map leaves
+/// it empty. It is filled in here, because the digest taken over makes the
+/// message count as up to date, and a dated search leaves out a message
+/// without a time.
 fn same_text(
     tx: &Connection,
     name: &StorageName,
     prepared: &PreparedEntry<'_>,
 ) -> rusqlite::Result<bool> {
     let entry = prepared.entry;
-    tx.prepare_cached(
-        "UPDATE message_history_source SET source_version=?4
+    let taken_over =
+        tx.prepare_cached(
+            "UPDATE message_history_source SET source_version=?4
          WHERE session_id=?1 AND message_ordinal=?2 AND message_id=?3 AND source_version<>''
            AND normalized_content_hash=?5 AND role=?6
            AND NOT EXISTS (SELECT 1 FROM message_history_source other
@@ -646,17 +653,28 @@ fn same_text(
            AND ?7=EXISTS (SELECT 1 FROM message_fts_rowid_map map CROSS JOIN message_history_fts fts
                WHERE map.session_id=?1 AND map.message_ordinal=?2
                  AND fts.rowid=map.fts_rowid AND fts.session_id=?1)",
-    )?
-    .execute(params![
-        name.id(),
-        entry.ordinal as i64,
-        entry.mid,
-        entry.digest.to_string(),
-        content_hash(&prepared.content),
-        role_name(entry),
-        !prepared.content.is_empty()
-    ])
-    .map(|changed| changed > 0)
+        )?
+        .execute(params![
+            name.id(),
+            entry.ordinal as i64,
+            entry.mid,
+            entry.digest.to_string(),
+            content_hash(&prepared.content),
+            role_name(entry),
+            !prepared.content.is_empty()
+        ])? > 0;
+    if taken_over {
+        tx.prepare_cached(
+            "UPDATE message_fts_rowid_map SET message_time_ms=?3
+             WHERE session_id=?1 AND message_ordinal=?2 AND message_time_ms IS NOT ?3",
+        )?
+        .execute(params![
+            name.id(),
+            entry.ordinal as i64,
+            entry.written_at as i64
+        ])?;
+    }
+    Ok(taken_over)
 }
 
 fn replace_reconciled(
