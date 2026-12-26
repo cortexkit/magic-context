@@ -171,3 +171,140 @@ fn keeper_saturation_leaves_two_readers_for_live_searches() {
         drop(keeper);
     });
 }
+
+/// Hints whose callers leave while every reader is taken. Each gives up its
+/// place at once: it reads nothing, and it doesn't turn to the connection
+/// every other call uses.
+#[test]
+fn a_search_nobody_waits_for_gives_up_its_place_in_the_queue() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc::channel;
+
+    const HINTS: usize = 3;
+    // Only ends a test that fails.
+    let too_long = Duration::from_secs(30);
+    let (_dir, db, _, _) = store();
+    let (left, asked, read) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicUsize::new(0)),
+        AtomicUsize::new(0),
+    );
+    std::thread::scope(|scope| {
+        // Dropping the senders lets the readers go, also when an assertion
+        // below fails.
+        let (held, holding) = channel();
+        let releases: Vec<_> = (0..4)
+            .map(|_| {
+                let (release, released) = channel::<()>();
+                let (db, held) = (&db, held.clone());
+                scope.spawn(move || {
+                    db.with_search_reader(|conn, _| {
+                        assert!(conn.is_readonly("main").unwrap());
+                        held.send(()).unwrap();
+                        let _ = released.recv();
+                    });
+                });
+                release
+            })
+            .collect();
+        for _ in &releases {
+            holding.recv_timeout(too_long).expect("four live readers");
+        }
+        let (answer, answers) = channel();
+        for _ in 0..HINTS {
+            let (db, read, answer) = (&db, &read, answer.clone());
+            let (left, asked) = (Arc::clone(&left), Arc::clone(&asked));
+            scope.spawn(move || {
+                let stop = move || {
+                    asked.fetch_add(1, Ordering::SeqCst);
+                    left.load(Ordering::SeqCst)
+                };
+                let found = db.with_search_reader_until(stop, |_, _| {
+                    read.fetch_add(1, Ordering::SeqCst);
+                });
+                let _ = answer.send(found);
+            });
+        }
+        let started = Instant::now();
+        while asked.load(Ordering::SeqCst) < HINTS {
+            assert!(
+                started.elapsed() < too_long,
+                "a waiting search never asked whether it is wanted"
+            );
+            std::thread::yield_now();
+        }
+        assert!(answers.try_recv().is_err(), "a fifth live reader");
+        db.with_connection(|_| {
+            left.store(true, Ordering::SeqCst);
+            for _ in 0..HINTS {
+                let found = answers
+                    .recv_timeout(too_long)
+                    .expect("the search still waits for a connection");
+                assert_eq!(found, None);
+            }
+        });
+        assert_eq!(read.load(Ordering::SeqCst), 0);
+        drop(releases);
+    });
+    // The readers they waited for serve the next search.
+    assert_eq!(db.with_search_reader_until(|| false, |_, _| 7), Some(7));
+}
+
+/// A search in words waits for a reader once. Looking memories up by id is a
+/// read of its own, and only a query of ids makes it.
+#[tokio::test]
+async fn a_search_in_words_takes_one_reader() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static BEGUN: AtomicUsize = AtomicUsize::new(0);
+
+    let (_dir, db, root, memory) = store();
+    // The pool keeps this connection, and the searches below read on it.
+    db.with_keeper_search_reader_until(Instant::now() + Duration::from_secs(60), |conn, _| {
+        conn.trace_v2(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(|event: TraceEvent<'_>| {
+                if let TraceEvent::Stmt(statement, _) = event {
+                    if statement.sql().starts_with("BEGIN") {
+                        BEGUN.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            }),
+        )
+        .unwrap();
+    })
+    .expect("a reader");
+    let mut session = Session::tools_only(&route("searching", &root), Some(db.clone()));
+    for (query, reads, found) in [
+        (
+            "how does the store keep memories".to_owned(),
+            1,
+            "row per memory",
+        ),
+        (memory.to_string(), 1, "row per memory"),
+        // No memory has this id, so it is searched for as a word.
+        ("987654".to_owned(), 2, "results found for \"987654\""),
+    ] {
+        BEGUN.store(0, Ordering::SeqCst);
+        let answer = session
+            .tool(
+                &Client::default(),
+                &Settings::default(),
+                "ctx_search",
+                &json!({"query": query}),
+            )
+            .await
+            .unwrap();
+        assert!(answer.contains(found), "{query}: {answer}");
+        assert_eq!(BEGUN.load(Ordering::SeqCst), reads, "{query}");
+    }
+    let refused = session
+        .tool(
+            &Client::default(),
+            &Settings::default(),
+            "ctx_search",
+            &json!({"query": "  "}),
+        )
+        .await;
+    assert_eq!(refused, Err("Error: 'query' is required.".into()));
+}

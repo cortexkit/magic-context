@@ -218,9 +218,11 @@ impl Session {
                     &self.search_scope(settings, &empty),
                 ));
                 timing.mark("scope");
-                let (by_ids, stamps) = {
+                // Any other query would wait for a reader only to learn that
+                // it names no ids, and then wait again to search.
+                if crate::search::may_answer_by_ids(input) {
                     let (db, scope, input) = (Arc::clone(&db), Arc::clone(&scope), input.clone());
-                    on_blocking_thread(move || {
+                    let (by_ids, stamps) = on_blocking_thread(move || {
                         db.with_search_reader(|conn, _| {
                             let mut stamps = crate::tool_timing::Stamps::default();
                             stamps.mark("ids_wait");
@@ -229,11 +231,11 @@ impl Session {
                             (answer, stamps)
                         })
                     })
-                    .await
-                };
-                timing.append(&stamps);
-                if let Some(answer) = by_ids {
-                    return answer;
+                    .await;
+                    timing.append(&stamps);
+                    if let Some(answer) = by_ids {
+                        return answer;
+                    }
                 }
                 // Embedded once, before the store is touched, so the request
                 // to the endpoint never holds the connection.

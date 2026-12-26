@@ -707,6 +707,12 @@ fn parse(input: &Value) -> Result<Request<'_>, String> {
     })
 }
 
+/// Whether [`by_ids`] has anything to say to this call: its query is made only
+/// of memory ids, or its arguments are refused.
+pub(crate) fn may_answer_by_ids(input: &Value) -> bool {
+    !parse(input).is_ok_and(|request| id_query(request.query).is_none())
+}
+
 /// The answer to a query made only of memory ids, or `None` when the query
 /// is not one or names no current memory; then the full search runs.
 pub fn by_ids(conn: &Connection, scope: &Scope, input: &Value) -> Option<Result<String, String>> {

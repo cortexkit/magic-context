@@ -1012,35 +1012,45 @@ impl ContextDb {
         &self,
         read: impl FnOnce(&Connection, &mut crate::search::messages::Coverage) -> T,
     ) -> T {
-        self.with_live_search_reader(|conn, coverage| read(conn, coverage))
+        self.with_live_search_reader(readers::Wanted::Live, |conn, coverage| read(conn, coverage))
+            .expect("only a search that can be stopped goes unanswered")
     }
 
     /// [`Self::with_search_reader`] for a search that `stop` can end. Its SQL
     /// is interrupted as soon as `stop` says so, and the connection is free
-    /// again. `None` when the search was cut short: that is not an empty
-    /// result.
+    /// again; while it still waits for a connection, it gives up its place.
+    /// `None` when the search was cut short: that is not an empty result.
     pub(crate) fn with_search_reader_until<T>(
         &self,
         stop: impl Fn() -> bool + Clone + Send + 'static,
         read: impl FnOnce(&Connection, &mut crate::search::messages::Coverage) -> T,
     ) -> Option<T> {
-        self.with_live_search_reader(|conn, coverage| {
+        let due = stop.clone();
+        self.with_live_search_reader(readers::Wanted::LiveUnless(&due), |conn, coverage| {
             // Setting the handler fails only on a connection this process
             // does not own, which the store never uses.
             interrupt_when(conn, stop, |conn| read(conn, coverage))
                 .ok()
                 .flatten()
         })
+        .flatten()
     }
 
+    /// `None` when `wanted` was over before a connection was free.
     fn with_live_search_reader<T>(
         &self,
+        wanted: readers::Wanted<'_>,
         read: impl FnOnce(&mut Connection, &mut crate::search::messages::Coverage) -> T,
-    ) -> T {
-        if let Some(lease) = self.search_snapshot(None) {
-            return self.read_snapshot(lease, read);
+    ) -> Option<T> {
+        if let Some(lease) = self.search_snapshot(wanted) {
+            return Some(self.read_snapshot(lease, read));
         }
-        self.with_connection(|conn| {
+        // The shared connection stands in for a reader that can't be opened,
+        // not for one that nobody waits for any more.
+        if wanted.is_over() {
+            return None;
+        }
+        Some(self.with_connection(|conn| {
             let began = conn.is_autocommit() && conn.execute_batch("BEGIN DEFERRED").is_ok();
             #[cfg(test)]
             self.pause_search_read();
@@ -1049,7 +1059,7 @@ impl ContextDb {
                 end_read(conn);
             }
             value
-        })
+        }))
     }
 
     /// Wait until `deadline` for a search reader within the memory keeper's
@@ -1060,7 +1070,7 @@ impl ContextDb {
         deadline: Instant,
         read: impl FnOnce(&mut Connection, &mut crate::search::messages::Coverage) -> T,
     ) -> Option<T> {
-        let lease = self.search_snapshot(Some(deadline))?;
+        let lease = self.search_snapshot(readers::Wanted::Keeper(deadline))?;
         Some(self.read_snapshot(lease, read))
     }
 
@@ -1072,14 +1082,17 @@ impl ContextDb {
         self.readers.keeper_session_stopped();
     }
 
-    fn search_snapshot(&self, deadline: Option<Instant>) -> Option<readers::Lease<'_>> {
-        let mut lease = self.readers.lease(&self.path, deadline)?;
+    fn search_snapshot(&self, wanted: readers::Wanted<'_>) -> Option<readers::Lease<'_>> {
+        let mut lease = self.readers.lease(&self.path, wanted)?;
         let (conn, coverage) = lease.parts();
         let (generation, began) = self
             .message_index
-            .snapshot(|| deadline.is_none_or(|at| Instant::now() < at) && begin_read(conn));
+            .snapshot(|| !wanted.is_over() && begin_read(conn));
         if !began {
-            lease.discard();
+            // A search that is over says nothing against its connection.
+            if !wanted.is_over() {
+                lease.discard();
+            }
             return None;
         }
         coverage.for_snapshot(generation);

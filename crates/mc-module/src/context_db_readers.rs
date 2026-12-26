@@ -31,6 +31,39 @@ const KEEPER_LIMIT: usize = 6;
 /// After a read-only connection could not be opened, searches read on the
 /// shared connection for this long before another one is tried.
 const RETRY_AFTER: Duration = Duration::from_secs(60);
+/// How often a search waiting for a reader asks whether it is still wanted.
+/// Nothing wakes it when its caller leaves.
+const STILL_WANTED_EVERY: Duration = Duration::from_millis(20);
+
+/// Who asks for a reader, and how long it waits for one.
+#[derive(Clone, Copy)]
+pub(super) enum Wanted<'a> {
+    /// A search that is answered however long it takes.
+    Live,
+    /// A search that waits until this says that nobody wants it any more.
+    LiveUnless(&'a dyn Fn() -> bool),
+    /// The memory keeper, within its own quota, until this deadline.
+    Keeper(Instant),
+}
+
+impl Wanted<'_> {
+    pub(super) fn is_over(self) -> bool {
+        match self {
+            Self::Live => false,
+            Self::LiveUnless(stop) => stop(),
+            Self::Keeper(deadline) => Instant::now() >= deadline,
+        }
+    }
+
+    /// The longest to sleep before asking [`Self::is_over`] again.
+    fn nap(self) -> Option<Duration> {
+        match self {
+            Self::Live => None,
+            Self::LiveUnless(_) => Some(STILL_WANTED_EVERY),
+            Self::Keeper(deadline) => Some(deadline.saturating_duration_since(Instant::now())),
+        }
+    }
+}
 
 /// One read-only connection and the coverage proof it last made.
 pub(super) struct Reader {
@@ -145,13 +178,12 @@ impl Readers {
     }
 
     /// An idle connection, a new one, or the next eligible one given back.
-    /// Memory keeper callers pass a deadline and share the keeper quota.
-    /// `None` when no connection can be opened or the deadline expires.
-    pub(super) fn lease(&self, path: &Path, keeper_deadline: Option<Instant>) -> Option<Lease<'_>> {
-        let keeper = keeper_deadline.is_some();
+    /// `None` when no connection can be opened or the wait is over.
+    pub(super) fn lease(&self, path: &Path, wanted: Wanted<'_>) -> Option<Lease<'_>> {
+        let keeper = matches!(wanted, Wanted::Keeper(_));
         let mut pool = self.lock();
         loop {
-            if keeper_deadline.is_some_and(|at| Instant::now() >= at) {
+            if wanted.is_over() {
                 return None;
             }
             let eligible = pool.eligible(keeper);
@@ -203,9 +235,9 @@ impl Readers {
                     }
                 };
             }
-            pool = if let Some(at) = keeper_deadline {
+            pool = if let Some(nap) = wanted.nap() {
                 self.returned
-                    .wait_timeout(pool, at.saturating_duration_since(Instant::now()))
+                    .wait_timeout(pool, nap)
                     .unwrap_or_else(PoisonError::into_inner)
                     .0
             } else {
