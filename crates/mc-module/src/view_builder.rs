@@ -77,7 +77,7 @@ impl ValidationCache {
         new_signed: Option<String>,
     ) -> View {
         use sha2::{Digest, Sha256};
-        let _timing = crate::notice_cost_timing::span("view.checksum");
+        let _timing = crate::build_timing::stage("view.checksum");
         let mut hash = Sha256::new();
         if self.hash_anchor != built_through {
             self.hash_prefix.clear();
@@ -536,7 +536,7 @@ pub(crate) fn next_view_with_riders(
     validation: &mut ValidationCache,
     riders: RideDrops<'_>,
 ) -> Result<Option<View>, ViewRefusal> {
-    let _timing = crate::notice_cost_timing::span("view.next");
+    let _timing = crate::build_timing::stage("view.next");
     let ViewPolicy {
         rules,
         version,
@@ -688,23 +688,26 @@ pub(crate) fn next_view_with_riders(
     let floor = signed_floor
         .as_deref()
         .map_or(rules::Floor::none(), rules::Floor::through);
-    loop {
-        let invalid = rules::invalid_signed_parts(entries, &edits, rules, floor);
-        if invalid.is_empty() {
-            break;
+    {
+        let _timing = crate::build_timing::stage("view.signed_parts");
+        loop {
+            let invalid = rules::invalid_signed_parts(entries, &edits, rules, floor);
+            if invalid.is_empty() {
+                break;
+            }
+            edits.extend(invalid.into_iter().map(|(mid, part)| {
+                Edit::new(
+                    version,
+                    EditOp::Drop {
+                        mid,
+                        part: Some(part),
+                    },
+                )
+            }));
         }
-        edits.extend(invalid.into_iter().map(|(mid, part)| {
-            Edit::new(
-                version,
-                EditOp::Drop {
-                    mid,
-                    part: Some(part),
-                },
-            )
-        }));
     }
     let view = validation.seal(version, edits, built_through, new_signed);
-    let _timing = crate::notice_cost_timing::span("view.check");
+    let _timing = crate::build_timing::stage("view.check");
     {
         let _timing = crate::notice_cost_timing::span("view.check_carried");
         view::check_carried(previous, &view)?;

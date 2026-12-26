@@ -45,8 +45,10 @@ impl Session {
     /// The view that answers a ride, if any. When the ride's request does not
     /// fit even then, a summary is asked for ([`Session::refusal_summary`]).
     pub fn ride(&mut self, settings: &Settings, ride: &RideRequest) -> Option<View> {
+        crate::build_timing::begin(&self.key);
         let view = self.ride_view(settings, ride);
         self.settle_refusal();
+        crate::build_timing::built("ride", view.as_ref());
         view
     }
 
@@ -557,14 +559,17 @@ impl Session {
         keep: Option<&BTreeSet<lanes::PartKey>>,
         flush: bool,
     ) -> (Option<View>, u64) {
-        self.build_as(
+        crate::build_timing::begin(&self.key);
+        let (view, freed) = self.build_as(
             settings,
             over_limit,
             prefix_changes,
             keep,
             flush,
             BuildCause::Ordinary,
-        )
+        );
+        crate::build_timing::built("notice", view.as_ref());
+        (view, freed)
     }
 
     fn build_as(
@@ -691,7 +696,7 @@ impl Session {
         };
         let keep = self.next_keep.as_ref().or(self.pending_keep.as_ref());
         let flush = self.next_flush;
-        let lanes_timing = crate::notice_cost_timing::span("build.lanes");
+        let lanes_timing = crate::build_timing::stage("build.lanes");
         let edited = self.edited(cut);
         let (context, usable, cutoff) = Self::lane_context(
             &self.index,
@@ -1180,7 +1185,7 @@ impl Session {
         if self.recovery_in_flight() {
             return Sealed::Done(None);
         }
-        let _timing = crate::notice_cost_timing::span("build.seal");
+        let _timing = crate::build_timing::stage("build.seal");
         let version = self.version + 1;
         ops.retain(|op| !self.render_failed.excludes(op));
         let mut covered = self.renderable_covered(&ops, covered);
@@ -1341,7 +1346,7 @@ impl Session {
     /// not sent, the runner keeps the view it has, and the queued drops it
     /// carried are forgotten, as for any view that fails ck-mc's own checks.
     pub(super) fn refuse_oversized(&mut self, view: &View) -> bool {
-        let _timing = crate::notice_cost_timing::span("publish.size_check");
+        let _timing = crate::build_timing::stage("publish.size_check");
         let size = self.view_validation.encoded_size(view);
         if size <= MAX_VIEW_BYTES {
             return false;

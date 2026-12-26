@@ -134,7 +134,12 @@ impl Session {
     /// The summary an over-limit ride asked for, if one can start. It goes
     /// through the ordinary decision with every wait and limit, and counts
     /// the refusal as emergency usage for that decision alone.
+    ///
+    /// The worker asks after every ride, once its answer has left. The view
+    /// is saved before that, so this is also where a slow ride is logged:
+    /// writing the line keeps no runner waiting.
     pub(crate) fn refusal_summary(&mut self, settings: &Settings) -> Option<run::Request> {
+        crate::build_timing::saved("ride", &self.key, None);
         if !std::mem::take(&mut self.refusal_summary_due) {
             return None;
         }

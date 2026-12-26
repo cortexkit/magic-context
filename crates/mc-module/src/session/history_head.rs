@@ -222,7 +222,7 @@ impl Session {
         prepared_stretches: Option<&[crate::summary::stretch::HistoryStretch]>,
         record_fold_time: bool,
     ) -> Vec<EditOp> {
-        let _timing = crate::notice_cost_timing::span("head.render");
+        let _timing = crate::build_timing::stage("head.render");
         self.release_summary_bodies();
         // A manual flush refreshes only the delta. A missing baseline waits
         // for the normal first render, which is the path allowed to create it
@@ -243,6 +243,7 @@ impl Session {
         let reader =
             crate::memory_profile::visibility::Reader::for_session(self.memory_context.as_ref());
         let mut rows = Vec::new();
+        let reading = crate::build_timing::stage("head.memories");
         if let Some(db) = self.db.clone() {
             let project = self.memory_project();
             // The session's workspace is Entorhinal's, from its memory context.
@@ -306,6 +307,7 @@ impl Session {
                 }
             }
         }
+        drop(reading);
         let classes = self
             .head_classes
             .get_or_insert_with(|| crate::head_memories::classes_for(self.memory_context.as_ref()))
@@ -339,6 +341,7 @@ impl Session {
         // Shown memories that left the active set get their rows, which say
         // whether they were archived or merged.
         let gone_from = |base: &Baseline| -> Result<crate::head_memories::DeltaRows, String> {
+            let _timing = crate::build_timing::stage("head.memories");
             let missing: Vec<i64> = base
                 .shown_ids()
                 .into_iter()
@@ -359,12 +362,15 @@ impl Session {
         let mut folded = |summaries: &mut [StoredCompartment]| -> Result<Baseline, String> {
             let stretches = match prepared_stretches {
                 Some(stretches) => std::borrow::Cow::Borrowed(stretches),
-                None => std::borrow::Cow::Owned(
-                    self.summary_store()
-                        .map(|(db, harness, session)| db.history_stretches(harness, session))
-                        .transpose()?
-                        .unwrap_or_default(),
-                ),
+                None => {
+                    let _timing = crate::build_timing::stage("head.stretches");
+                    std::borrow::Cow::Owned(
+                        self.summary_store()
+                            .map(|(db, harness, session)| db.history_stretches(harness, session))
+                            .transpose()?
+                            .unwrap_or_default(),
+                    )
+                }
             };
             if prepared_stretches.is_none() {
                 self.date_summaries(summaries);
@@ -373,6 +379,7 @@ impl Session {
                 .project
                 .as_ref()
                 .map(|project| {
+                    let _timing = crate::build_timing::stage("head.docs");
                     crate::project_docs::read_project_docs_canonical(&project.root).rendered_block
                 })
                 .unwrap_or_default();
@@ -383,15 +390,18 @@ impl Session {
             };
             // The writer may not have checked externally changed summaries yet.
             // Validate the cut against the rows this fold will actually render.
-            let run = Run::new(
-                &stretches,
-                summaries,
-                inputs.history_local_budget_tokens as f64,
-                inputs.counter,
-                self.summaries.undated_counts(),
-                self.baseline.as_ref().is_some_and(|base| base.printed_once),
-            )
-            .checked(summaries);
+            let run = {
+                let _timing = crate::build_timing::stage("head.stretch_choice");
+                Run::new(
+                    &stretches,
+                    summaries,
+                    inputs.history_local_budget_tokens as f64,
+                    inputs.counter,
+                    self.summaries.undated_counts(),
+                    self.baseline.as_ref().is_some_and(|base| base.printed_once),
+                )
+                .checked(summaries)
+            };
             let chosen = head::chosen_at_fold(&inputs);
             let mural = drawn.get_or_insert_with(|| {
                 self.draw_mural(
@@ -421,7 +431,7 @@ impl Session {
                 fresh_fold = false;
                 baseline.as_ref().clone()
             }
-            _ => match self.summary_rows() {
+            _ => match self.folded_rows() {
                 Ok(mut summaries) => match folded(&mut summaries) {
                     Ok(base) => base,
                     Err(error) => {
@@ -473,7 +483,7 @@ impl Session {
             && !self.fold_due
             && head::needs_refold(&base, pressure, history_budget_tokens, fold_inputs.counter)
         {
-            let mut summaries = match self.summary_rows() {
+            let mut summaries = match self.folded_rows() {
                 Ok(summaries) => summaries,
                 Err(unread) => return self.head_as_shown_for(unread),
             };
@@ -542,6 +552,12 @@ impl Session {
         ops
     }
 
+    /// Every summary's row, for a fold.
+    fn folded_rows(&self) -> Result<Vec<StoredCompartment>, UnreadSummaries> {
+        let _timing = crate::build_timing::stage("head.summaries");
+        self.summary_rows()
+    }
+
     /// Do not offer a view if a move landed between the renderer's input
     /// reads. Keep both key lookups outside the CPU-heavy render itself.
     pub(super) fn check_move_after_head(&mut self) -> bool {
@@ -605,7 +621,7 @@ impl Session {
     /// a summary for the first time.
     pub(super) fn date_summaries(&self, rows: &mut [StoredCompartment]) {
         use std::collections::{BTreeSet, HashMap};
-        let _timing = crate::notice_cost_timing::span("head.dates");
+        let _timing = crate::build_timing::stage("head.dates");
         let held = |mid: &str| {
             self.index
                 .ordinal_of(mid)
@@ -744,6 +760,7 @@ impl Session {
         {
             return None;
         }
+        let _timing = crate::build_timing::stage("head.mural");
         let (db, project) = (self.db.as_ref()?, self.project.as_ref()?);
         let memories: Vec<StoredMemory> = rows
             .iter()

@@ -24,12 +24,15 @@ impl Session {
         view: View,
     ) -> (bool, Option<crate::store::Durable>) {
         if self.suspended || self.transcript_behind.is_some() || self.refuse_oversized(&view) {
+            crate::build_timing::saved("notice", &self.key, Some(view.version));
             return (false, None);
         }
         self.accept(view.clone());
         self.refresh_witness();
         let durable = self.durable();
-        if let Err(error) = self.save_state(&durable) {
+        let saved = self.save_state(&durable);
+        crate::build_timing::saved("notice", &self.key, Some(view.version));
+        if let Err(error) = saved {
             tracing::warn!(%error, "ck-mc: session: failed to save view state");
             self.roll_back(view.version, false, None);
             return (false, None);
@@ -428,7 +431,7 @@ impl Session {
 
     pub(super) fn accept(&mut self, view: View) {
         let flush = std::mem::take(&mut self.next_flush);
-        let _timing = crate::notice_cost_timing::span("publish.accept");
+        let _timing = crate::build_timing::stage("publish.accept");
         self.app_record_view(&view);
         let covered = std::mem::take(&mut self.next_covered);
         let mut cut_covered = Vec::new();

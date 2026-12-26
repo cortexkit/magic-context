@@ -549,8 +549,11 @@ pub(crate) fn fold_with_run(
     counts: &HistoryCounts,
     run: Run<'_>,
 ) -> Baseline {
-    let _timing = crate::notice_cost_timing::span("head.fold");
-    let history = print::render_fold(inputs.summaries, inputs.counter, counts, run);
+    let _timing = crate::build_timing::stage("head.fold");
+    let history = {
+        let _timing = crate::build_timing::stage("head.history");
+        print::render_fold(inputs.summaries, inputs.counter, counts, run)
+    };
     let blocks = head_memories::render(inputs.rows, shown, inputs.categories);
     let mut sections = Vec::new();
     if !inputs.docs.is_empty() {
@@ -645,6 +648,7 @@ impl Chosen {
 /// The rendering function's choice for a fold of `inputs`, among every row,
 /// at the time the fold renders.
 pub fn chosen_at_fold(inputs: &Inputs) -> Chosen {
+    let _timing = crate::build_timing::stage("head.memory_choice");
     let (memory, profile) = inputs.memory_budgets();
     let selection = head_memories::choose(
         inputs.rows,
@@ -1052,7 +1056,7 @@ pub(crate) fn delta_with_visibility(
     newer: &NewerSummaries,
     hidden: &BTreeSet<i64>,
 ) -> (String, Baseline, u64) {
-    let _timing = crate::notice_cost_timing::span("head.delta");
+    let _timing = crate::build_timing::stage("head.delta");
     let tokens = |text: &str| inputs.counter.count(text);
     let line_tokens = |lines: &[String]| line_tokens(lines, inputs.counter);
     let mut next = baseline.clone();
@@ -1185,6 +1189,7 @@ pub fn needs_refold(
     if pressure_tokens == 0 {
         return false;
     }
+    let _timing = crate::build_timing::stage("head.refold_check");
     let m1_tokens = pressure_tokens as f64;
     let m0_tokens = counter.count(&baseline.m0);
     m1_tokens > history_budget_tokens as f64 * M1_ABSOLUTE_CAP_RATIO

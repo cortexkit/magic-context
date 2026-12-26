@@ -53,6 +53,8 @@ pub mod app_read;
 /// What each child session ck-mc starts is for, for Astrocyte's spend
 /// attribution.
 pub(crate) mod attribution;
+/// Which stage of a slow view build took how long.
+pub(crate) mod build_timing;
 pub mod bus;
 mod bus_subject;
 pub mod calibration;

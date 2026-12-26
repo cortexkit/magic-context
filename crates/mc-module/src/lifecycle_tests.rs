@@ -33,6 +33,9 @@ mod refused_request_tests;
 #[path = "ride_cause_tests.rs"]
 mod ride_cause_tests;
 
+#[path = "ride_cost_tests.rs"]
+mod ride_cost_tests;
+
 #[path = "stale_reading_tests.rs"]
 mod stale_reading_tests;
 

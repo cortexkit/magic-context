@@ -27,7 +27,7 @@ use serde_json::Value;
 pub const SLOW: Duration = Duration::from_millis(500);
 /// From this the line is a warning, as the slow-answer line is: runners
 /// give ck-mc's per-step hook 1,500 ms before they go on without it.
-const WARN: Duration = Duration::from_millis(1_500);
+pub(crate) const WARN: Duration = Duration::from_millis(1_500);
 
 /// How many stamps a call keeps; later ones are dropped. A search takes
 /// about twenty.
