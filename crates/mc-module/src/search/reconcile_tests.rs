@@ -502,6 +502,139 @@ fn reconcile_rechecks_the_time_budget_between_rows() {
     assert_eq!(batches.iter().map(|b| b.rows).sum::<usize>(), 5);
 }
 
+/// An answer with a tool call: with no words, with `words`, and with the
+/// call's result once it came.
+fn answer(ordinal: u64, words: &str, output: Option<&str>) -> Entry {
+    use cortexkit_role_compaction::part::{ToolPart, ToolStatus};
+    let status = if output.is_some() {
+        ToolStatus::Completed
+    } else {
+        ToolStatus::Running
+    };
+    let mut call = ToolPart::new("call", "read", serde_json::json!({"path": "a.rs"}), status);
+    call.output = output.map(Into::into);
+    call.output_bytes = output.map(|output| output.len() as u64);
+    let mut parts = vec![Part::new("tool", PartBody::Tool(call))];
+    if !words.is_empty() {
+        parts.insert(
+            0,
+            Part::new(
+                "p",
+                PartBody::Text {
+                    text: words.to_owned().into(),
+                },
+            ),
+        );
+    }
+    Entry::new(
+        ordinal,
+        format!("m{ordinal}"),
+        Role::Assistant,
+        ordinal,
+        parts,
+    )
+}
+
+fn text_rows(conn: &Connection) -> Vec<(i64, i64)> {
+    conn.prepare("SELECT message_ordinal, fts_rowid FROM message_fts_rowid_map ORDER BY 1")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+fn source_versions(conn: &Connection) -> Vec<String> {
+    conn.prepare("SELECT source_version FROM message_history_source ORDER BY message_ordinal")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+#[test]
+fn reconcile_takes_a_tools_result_over_without_rewriting_the_answers_text() {
+    let running = [
+        answer(1, "zirconium one", None),
+        answer(2, "", None),
+        answer(3, "zirconium three", None),
+    ];
+    let done = [
+        answer(1, "zirconium one", Some("the file")),
+        answer(2, "", Some("the file")),
+        answer(3, "zirconium three", Some("the file")),
+    ];
+    let store = Store::new();
+    let mut conn = store.writer(&running);
+    let rows = text_rows(&conn);
+    assert_eq!(rows.len(), 2, "the answer without words has no text row");
+    let changes = conn.total_changes();
+    let generation = IndexGeneration::default();
+    reconcile(&mut conn, &generation, "mock", "s", &done).unwrap();
+
+    assert_eq!(
+        source_versions(&conn),
+        done.iter()
+            .map(|entry| entry.digest.to_string())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(text_rows(&conn), rows);
+    assert_eq!(
+        conn.total_changes() - changes,
+        3,
+        "one written row for each message"
+    );
+    assert_eq!(generation.snapshot(|| ()).0, 0);
+
+    // Once taken over, the next look writes nothing.
+    let changes = conn.total_changes();
+    reconcile(&mut conn, &generation, "mock", "s", &done).unwrap();
+    assert_eq!(conn.total_changes(), changes);
+}
+
+/// The digest alone must not be taken over where the stored text is missing or
+/// may be another one: nothing would look at the message again.
+#[test]
+fn reconcile_writes_the_text_again_when_the_stored_one_is_not_certain() {
+    let running = [answer(1, "zirconium one", None), answer(2, "later", None)];
+    let done = [
+        answer(1, "zirconium one", Some("the file")),
+        answer(2, "later", Some("the file")),
+    ];
+    for (case, damage) in [
+        (
+            "no map entry",
+            "DELETE FROM message_history_fts WHERE rowid IN
+                 (SELECT fts_rowid FROM message_fts_rowid_map WHERE message_ordinal=1);
+             DELETE FROM message_fts_rowid_map WHERE message_ordinal=1;",
+        ),
+        (
+            "a map entry without its text",
+            "DELETE FROM message_history_fts WHERE rowid IN
+                 (SELECT fts_rowid FROM message_fts_rowid_map WHERE message_ordinal=1);",
+        ),
+        (
+            "a text a mover joined",
+            "UPDATE message_history_source SET source_version='' WHERE message_ordinal=1;",
+        ),
+    ] {
+        let store = Store::new();
+        let mut conn = store.writer(&running);
+        conn.execute_batch(damage).unwrap();
+        let before = text_rows(&conn);
+        reconcile(&mut conn, &IndexGeneration::default(), "mock", "s", &done).unwrap();
+        let after = text_rows(&conn);
+        assert_eq!(after.len(), 2, "{case}");
+        assert_ne!(after[0], *before.first().unwrap(), "{case}");
+        assert_eq!(
+            app_page(&conn, &StorageId::own("s"), "zirconium", 0, 10).len(),
+            1,
+            "{case}"
+        );
+    }
+}
+
 #[test]
 fn reconcile_batch_size_adapts_to_the_measured_lock_hold() {
     assert_eq!(reconcile_batch_size(100, Duration::from_millis(50)), 50);
@@ -510,11 +643,13 @@ fn reconcile_batch_size_adapts_to_the_measured_lock_hold() {
     assert_eq!(reconcile_batch_size(1, Duration::from_millis(50)), 1);
 }
 
+// The texts differ too: a message whose digest alone changed is not written
+// again, and this probe times whole rewrites.
 #[test]
 #[ignore = "manual timing on a 30,000-entry disk-backed WAL store"]
 fn reconcile_cost_probe() {
     let store = Store::new();
-    let make = |seal: Seal| {
+    let make = |seal: Seal, word: &str| {
         (1..=30_000)
             .map(|i| {
                 Entry::new(
@@ -534,7 +669,7 @@ fn reconcile_cost_probe() {
                         Part::new(
                             "p",
                             PartBody::Text {
-                                text: format!("zirconium answer for indexed message number {i}")
+                                text: format!("zirconium {word} for indexed message number {i}")
                                     .into(),
                             },
                         ),
@@ -543,12 +678,12 @@ fn reconcile_cost_probe() {
             })
             .collect::<Vec<_>>()
     };
-    let old = make(Seal::Signed);
-    let changed = make(Seal::Encrypted);
+    let old = make(Seal::Signed, "answer");
+    let changed = make(Seal::Encrypted, "result");
     assert!(old
         .iter()
         .zip(&changed)
-        .all(|(old, new)| old.digest != new.digest && content_of(old) == content_of(new)));
+        .all(|(old, new)| old.digest != new.digest && content_of(old) != content_of(new)));
     let mut conn = store.writer(&old);
     let begin = Instant::now();
     let batches = sampled(&mut conn, |conn| {

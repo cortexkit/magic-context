@@ -621,6 +621,43 @@ fn reconcile_batch_size(rows: usize, held: Duration) -> usize {
     proposed.clamp(1, (rows * 2).min(RECONCILE_MAX_ROWS) as u128) as usize
 }
 
+/// Take over the new digest of a message whose searchable text is as stored,
+/// and leave its text row and map entry alone. `false` when there is more to
+/// write. An answer is indexed while its tool call runs, and the call's result
+/// changes its digest but not its words.
+///
+/// A mover that joined texts stores an empty version, because the text no
+/// longer is the one the hash names. A message with words but without its text
+/// row, one without words but with such a row, and a number held by two
+/// messages are repaired by writing everything again.
+fn same_text(
+    tx: &Connection,
+    name: &StorageName,
+    prepared: &PreparedEntry<'_>,
+) -> rusqlite::Result<bool> {
+    let entry = prepared.entry;
+    tx.prepare_cached(
+        "UPDATE message_history_source SET source_version=?4
+         WHERE session_id=?1 AND message_ordinal=?2 AND message_id=?3 AND source_version<>''
+           AND normalized_content_hash=?5 AND role=?6
+           AND NOT EXISTS (SELECT 1 FROM message_history_source other
+               WHERE other.session_id=?1 AND other.message_ordinal=?2 AND other.message_id<>?3)
+           AND ?7=EXISTS (SELECT 1 FROM message_fts_rowid_map map CROSS JOIN message_history_fts fts
+               WHERE map.session_id=?1 AND map.message_ordinal=?2
+                 AND fts.rowid=map.fts_rowid AND fts.session_id=?1)",
+    )?
+    .execute(params![
+        name.id(),
+        entry.ordinal as i64,
+        entry.mid,
+        entry.digest.to_string(),
+        content_hash(&prepared.content),
+        role_name(entry),
+        !prepared.content.is_empty()
+    ])
+    .map(|changed| changed > 0)
+}
+
 fn replace_reconciled(
     tx: &Connection,
     name: &StorageName,
@@ -629,6 +666,9 @@ fn replace_reconciled(
 ) -> rusqlite::Result<bool> {
     let entry = prepared.entry;
     let number = entry.ordinal as i64;
+    if same_text(tx, name, prepared)? {
+        return Ok(false);
+    }
     let mut index_changed = delete_mapped(tx, name.id(), number, number)?;
     index_changed |= legacy.delete(tx, name.id(), number, number, usize::MAX)?.1;
     tx.execute(
