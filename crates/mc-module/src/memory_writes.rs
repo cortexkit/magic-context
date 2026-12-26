@@ -808,8 +808,19 @@ fn immediate(conn: &mut Connection) -> rusqlite::Result<Transaction<'_>> {
     conn.transaction_with_behavior(TransactionBehavior::Immediate)
 }
 
+/// Whether memory `id` has passed its end date: every read leaves it out,
+/// though its row is still live and holds its text's place in the category.
+pub(crate) fn has_ended(conn: &Connection, id: i64) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT COALESCE(expires_at <= ?2, 0) FROM memories WHERE id = ?1",
+        params![id, now_ms()],
+        |row| row.get(0),
+    )
+}
+
 /// Save a memory the agent asked for in the session's project. A memory with
-/// the same text in the category bumps that memory's seen count instead.
+/// the same text in the category bumps that memory's seen count instead, and
+/// is shown again if it had ended.
 pub fn save(
     conn: &mut Connection,
     who: &Writer,
@@ -914,9 +925,24 @@ pub(crate) fn save_at_as(
             return Ok(receipt);
         }
     }
+    // What the undo history records of a memory this save shows again.
+    let mut before = None;
     let memory = match &matched {
         Some(memory) => {
             let now = now_ms();
+            if has_ended(&tx, memory.id)? {
+                // No second row can hold the text, so the one that ended takes
+                // the end date a new one would have had. That is a change of
+                // the memory, so its revision rises, first, as for any other.
+                before = history_snapshot(&tx, memory.id)?;
+                tx.execute(
+                    "UPDATE memories SET revision = revision + 1 WHERE id = ?1",
+                    params![memory.id],
+                )?;
+                person::carry_evidence(&tx, memory.id, memory.revision, memory.revision + 1)?;
+                crate::memory_levels::Expiry::of_category(who.categories(), category)
+                    .write(&tx, memory.id)?;
+            }
             tx.execute(
                 "UPDATE memories SET seen_count = seen_count + 1, last_seen_at = ?2, updated_at = ?2 WHERE id = ?1",
                 params![memory.id, now],
@@ -957,6 +983,29 @@ pub(crate) fn save_at_as(
         &who.mark_receipt(json!({"state": "applied", "reason": reason, "memoryId": memory.id, "inserted": matched.is_none(), "adoptionClass": null}), workspace),
         true,
     )?;
+    if before.is_some() {
+        let after = history_snapshot(&tx, memory.id)?;
+        let decision = record_history(
+            &tx,
+            &History {
+                key: &key,
+                project: &memory.owner_id,
+                writer: "ctx_memory",
+                operation: "save",
+                reason: "ctx_memory_write",
+                now: now_ms(),
+                before: &[before],
+                after: &[after],
+                source_ids: &[memory.id],
+                survivor_id: None,
+                evidence: json!([]),
+            },
+        )?;
+        tx.execute(
+            "UPDATE memory_journal SET before_json = ?2, after_json = ?2 WHERE decision_key = ?1",
+            params![key, history_json(&decision)],
+        )?;
+    }
     tx.commit()?;
     Ok(Receipt {
         applied: true,
@@ -1464,3 +1513,7 @@ mod merge_end_tests;
 #[cfg(test)]
 #[path = "memory_merge_safety_tests.rs"]
 mod merge_safety_tests;
+
+#[cfg(test)]
+#[path = "memory_save_ended_tests.rs"]
+mod save_ended_tests;

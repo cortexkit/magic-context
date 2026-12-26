@@ -381,9 +381,10 @@ fn carry_evidence(tx: &Transaction, snapshot: &Value) -> rusqlite::Result<()> {
 
 /// Admit a candidate fact (`applyMemoryAdmission` for `new` and `conflict`):
 /// a live memory with the same text in the category is seen once more
-/// instead of a new one; an archived match, a byte-identical memory of
-/// another category, or a conflict with itself leaves the fact pending. A
-/// conflict links the two memories and advances the other one's revision.
+/// instead of a new one, and shown again if it had ended; an archived match,
+/// a byte-identical memory of another category, or a conflict with itself
+/// leaves the fact pending. A conflict links the two memories and advances
+/// the other one's revision.
 /// Admission changes no existing text, so it writes no mutation-log row.
 pub fn admit(conn: &mut Connection, admission: &Admission<'_>) -> Result<Receipt, Error> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -518,12 +519,25 @@ pub(super) fn admit_as(
         };
         let memory_id = match &matched {
             Some(matched) => {
+                let ended = crate::memory_writes::has_ended(tx, matched.id)?;
                 tx.execute(
                     "UPDATE memories SET seen_count = seen_count + 1, last_seen_at = ?2, updated_at = ?2,
                             revision = revision + 1
                      WHERE id = ?1",
                     params![matched.id, now_ms()],
                 )?;
+                // No second row can hold the text, so the one that ended takes
+                // the end date a new one would have had.
+                if ended {
+                    crate::memory_levels::Expiry::of_category(
+                        crate::memory_levels::categories(admission.authority),
+                        admission.category,
+                    )
+                    .write(tx, matched.id)?;
+                    if let Some(date) = admission.expires {
+                        set_end_date(tx, matched.id, date)?;
+                    }
+                }
                 matched.id
             }
             None => {

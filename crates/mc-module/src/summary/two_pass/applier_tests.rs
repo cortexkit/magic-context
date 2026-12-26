@@ -200,3 +200,63 @@ fn a_revision_may_take_the_text_of_a_memory_it_archives() {
     assert_eq!(archived.status, "archived");
     assert_eq!(archived.superseded_by_memory_id, Some(replacement));
 }
+
+fn end(conn: &Connection, id: i64) -> Option<i64> {
+    conn.query_row(
+        "SELECT expires_at FROM memories WHERE id = ?1",
+        [id],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+/// The summarizer learns a fact again after its memory's end date. The row
+/// still holds the text, so it is shown again, until the date the fact states
+/// or for good, and undo history keeps the old end.
+#[test]
+fn a_fact_whose_memory_has_ended_shows_it_again() {
+    let text = "Uploads are capped at 5 MB.";
+    let stated = super::super::envelope::end_of_date_ms("2090-05-01").unwrap();
+    for (date, expected) in [(None, None), (Some("2090-05-01"), Some(stated))] {
+        let mut conn = crate::context_db::ContextDb::fresh_in_memory();
+        let id = memory(&mut conn, text);
+        conn.execute("UPDATE memories SET expires_at = 1 WHERE id = ?1", [id])
+            .unwrap();
+        let again = Admission {
+            expires: date,
+            ..admission("again", text)
+        };
+        let receipt = admit(&mut conn, &again).unwrap();
+        assert_eq!(
+            (receipt.reason.as_str(), receipt.memory_id),
+            ("live_match", Some(id))
+        );
+        assert_eq!(end(&conn, id), expected);
+        let entry = crate::memory_writes::person::entry(&conn, id, 2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.before.unwrap()["expiresAt"], json!(1));
+        assert_eq!(entry.after["expiresAt"], json!(expected));
+    }
+}
+
+/// A memory that is still shown keeps the end it has when the fact is seen
+/// again.
+#[test]
+fn a_fact_whose_memory_has_not_ended_leaves_its_end() {
+    let text = "Uploads are capped at 5 MB.";
+    let mut conn = crate::context_db::ContextDb::fresh_in_memory();
+    let id = memory(&mut conn, text);
+    let later = now_ms() + 86_400_000;
+    conn.execute(
+        "UPDATE memories SET expires_at = ?2 WHERE id = ?1",
+        params![id, later],
+    )
+    .unwrap();
+    let again = Admission {
+        expires: Some("2090-05-01"),
+        ..admission("again", text)
+    };
+    admit(&mut conn, &again).unwrap();
+    assert_eq!(end(&conn, id), Some(later));
+}
