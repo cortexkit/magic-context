@@ -766,8 +766,8 @@ fn start_over(tx: &Connection, old_projects: &join_outbox::OldProjects) -> rusql
     // These name messages by their sequence in the old stream. The new one
     // is read from its start, and what it holds is judged again then.
     tx.execute(
-        "DELETE FROM replica_rejects WHERE reason GLOB ?1",
-        [apply::UNREAD_GLOB],
+        &format!("DELETE FROM replica_rejects WHERE {}", apply::UNREAD),
+        [],
     )?;
     tx.execute_batch(
         "UPDATE replica_state

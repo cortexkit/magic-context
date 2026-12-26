@@ -106,6 +106,20 @@ struct Rejection {
 /// ([`unread`]).
 pub(super) const UNREAD_GLOB: &str = "unread by ck-mc *: *";
 
+/// The records of messages to read again: those some build couldn't read
+/// ([`unread`]), and those of builds from before the mark, which recorded the
+/// bare reason. The bare ones are the reasons [`decode`], the envelope and a
+/// removal give for a kind, a value or a field a build doesn't know. This
+/// build still records one of them for a message that isn't a JSON object;
+/// such a message is read once more at each start until its record ages out.
+pub(super) const UNREAD: &str = "(reason GLOB 'unread by ck-mc *: *'
+    OR reason GLOB 'unknown kind *'
+    OR reason GLOB 'a * body on a * subject'
+    OR reason GLOB 'the snapshot*'
+    OR reason IN ('not a sealed envelope', 'not a message body', 'no snapshot',
+                  'invalid project removal tombstone',
+                  'inconsistent project removal tombstone'))";
+
 /// `reason`, marked with the build that couldn't read the message. The mark
 /// is part of the text, because a record holds nothing else that could tell
 /// a later build to read the message again.
@@ -592,15 +606,12 @@ impl Replica {
         let sequences = self
             .db
             .with_connection(|conn| -> rusqlite::Result<Vec<i64>> {
-                conn.prepare(
+                conn.prepare(&format!(
                     "SELECT DISTINCT stream_seq FROM replica_rejects
-                      WHERE reason GLOB ?1 AND reason NOT GLOB ?2 AND stream_seq > ?3
-                      ORDER BY stream_seq LIMIT ?4",
-                )?
-                .query_map(
-                    params![UNREAD_GLOB, unread("*"), after, BATCH as i64],
-                    |row| row.get(0),
-                )?
+                      WHERE {UNREAD} AND reason NOT GLOB ?1 AND stream_seq > ?2
+                      ORDER BY stream_seq LIMIT ?3"
+                ))?
+                .query_map(params![unread("*"), after, BATCH as i64], |row| row.get(0))?
                 .collect()
             })
             .map_err(|error| error.to_string())?;
@@ -619,11 +630,12 @@ impl Replica {
                     self.db
                         .with_connection(|conn| {
                             conn.execute(
-                                "UPDATE replica_rejects SET reason = ?3
-                                  WHERE stream_seq = ?1 AND reason GLOB ?2",
+                                &format!(
+                                    "UPDATE replica_rejects SET reason = ?2
+                                      WHERE stream_seq = ?1 AND {UNREAD}"
+                                ),
                                 params![
                                     seq,
-                                    UNREAD_GLOB,
                                     "the hub no longer holds this message, which an earlier build could not read"
                                 ],
                             )
@@ -655,7 +667,8 @@ impl Replica {
                     Opening::Skip(rejection) if rejection.reason.starts_with(&unread("")) => {
                         Some(Err(rejection))
                     }
-                    // It opened before, so its mark still says the truth.
+                    // The message no longer opens, or doesn't open now. Its
+                    // record names what was found when it did, so it stays.
                     Opening::Skip(_) | Opening::Hold { .. } => None,
                 };
                 if let Some(body) = body {
@@ -878,8 +891,8 @@ fn reread_message(
 ) -> rusqlite::Result<Vec<Change>> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute(
-        "DELETE FROM replica_rejects WHERE stream_seq = ?1 AND reason GLOB ?2",
-        params![message.seq as i64, UNREAD_GLOB],
+        &format!("DELETE FROM replica_rejects WHERE stream_seq = ?1 AND {UNREAD}"),
+        [message.seq as i64],
     )?;
     let removed = match &body {
         Ok(Incoming::Row(body)) => removed_unread(&tx, box_id, body)?,

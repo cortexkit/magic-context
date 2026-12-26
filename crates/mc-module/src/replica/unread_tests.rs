@@ -125,6 +125,47 @@ async fn a_memory_an_earlier_build_could_not_read_arrives_after_its_update() {
     assert_eq!(b.replica.position().unwrap(), 2);
 }
 
+/// The builds before the mark recorded the bare reason.
+#[tokio::test]
+async fn a_memory_a_build_before_the_mark_could_not_read_arrives_after_its_update() {
+    let hub = InMemoryHub::new();
+    let (a, mut b) = (Computer::new(&hub, 1), Computer::new(&hub, 2));
+    memory(&a, "pj-a", "Sent by a newer build.");
+    a.sync().await;
+    let subject = super::wire::subject("memory", Some("project"), "pj-a").unwrap();
+    hub.inject(
+        &subject,
+        Some("later-envelope"),
+        br#"{"global_id":"store.m1","later":1}"#.to_vec(),
+    );
+    EarlierBuild::runs(
+        &mut b,
+        &hub,
+        2,
+        EarlierBuild::without_the_level_of("Sent by a newer build."),
+    );
+    b.sync().await;
+    let unmark = format!(
+        "UPDATE replica_rejects SET reason = replace(reason, '{}', '')",
+        unread("")
+    );
+    b.execute(&unmark);
+    let left = rejects(&b);
+    assert_eq!(left.len(), 2);
+    assert!(left[0].starts_with("1:the snapshot's level is not one of"));
+    assert_eq!(left[1], "2:not a sealed envelope");
+
+    update(&mut b, &hub, 2);
+    b.sync().await;
+    assert_eq!(b.live(), ["Sent by a newer build."]);
+    // The one this build can't read either has its mark now, in place of the
+    // bare record, so the next start doesn't read it again.
+    assert_eq!(
+        rejects(&b),
+        [format!("2:{}", unread("not a sealed envelope"))]
+    );
+}
+
 #[tokio::test]
 async fn a_message_the_updated_build_cannot_read_either_waits_for_the_next_one() {
     let hub = InMemoryHub::new();
