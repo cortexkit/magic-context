@@ -26,7 +26,7 @@ pub(crate) fn insert_values(row: &str) -> String {
         .replace("%h", &format!("{row}.harness"))
         .replace("%s", &format!("{row}.session_id"));
     format!(
-        "{row}.id, mc_cjk_split({row}.title), mc_cjk_split({}), {scope}",
+        "{row}.id, mc_cjk_split(CAST({row}.title AS TEXT)), mc_cjk_split({}), {scope}",
         body(row)
     )
 }

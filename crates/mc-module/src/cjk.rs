@@ -1,7 +1,7 @@
 use std::{borrow::Cow, sync::OnceLock};
 
 use regex::Regex;
-use rusqlite::{functions::FunctionFlags, Connection};
+use rusqlite::{functions::FunctionFlags, types::ValueRef, Connection};
 
 const SEPARATOR: char = '\u{2063}';
 
@@ -78,9 +78,14 @@ pub(crate) fn register(conn: &Connection) -> rusqlite::Result<()> {
             | FunctionFlags::SQLITE_DETERMINISTIC
             | FunctionFlags::SQLITE_INNOCUOUS,
         |ctx| {
-            Ok(ctx
-                .get::<Option<String>>(0)?
-                .map(|text| cjk_split(&text).into_owned()))
+            // SQLite TEXT can contain invalid UTF-8. Leave the stored value
+            // untouched for summary repair, but make its postings writable
+            // and deletable rather than stopping the whole transaction.
+            let text = match ctx.get_raw(0) {
+                ValueRef::Text(bytes) => Some(String::from_utf8_lossy(bytes)),
+                _ => ctx.get::<Option<String>>(0)?.map(Cow::Owned),
+            };
+            Ok(text.map(|text| cjk_split(&text).into_owned()))
         },
     )?;
     conn.create_scalar_function(

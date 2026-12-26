@@ -44,13 +44,28 @@ fn others(all: &BTreeMap<String, Vec<String>>) -> BTreeMap<String, Vec<String>> 
 /// Tables whose rows the comparison by text can't attribute: the replica's
 /// outbox for deleted observations, the classification items whose excerpt
 /// is cleared, and the links between facts and blocks, which name neither
-/// session (each is counted above instead).
+/// session (each is checked separately).
 const WRITTEN_BY_THE_DELETE: &[&str] = &[
     "replica_outbox",
     "replica_ids",
     "memory_classification_items",
     "memory_fact_block_links",
+    "compartments_fts",
 ];
+
+fn summary_postings(conn: &Connection, session: &str, harness: &str) -> Vec<i64> {
+    let scope = crate::context_migrations::summary_search_123::SCOPE
+        .replace("%h", "?1")
+        .replace("%s", "?2");
+    conn.prepare(&format!(
+        "SELECT rowid FROM compartments_fts WHERE compartments_fts MATCH ('chat : ' || {scope}) ORDER BY rowid"
+    ))
+    .unwrap()
+    .query_map([harness, session], |row| row.get(0))
+    .unwrap()
+    .collect::<rusqlite::Result<_>>()
+    .unwrap()
+}
 
 #[test]
 fn workspace_head_retire_deletes_only_its_owned_memories_and_staged_work() {
@@ -257,7 +272,12 @@ fn a_retire_deletes_the_sessions_rows_and_keeps_project_property_and_other_sessi
     let dir = tempfile::tempdir().unwrap();
     let mut conn = seeded(dir.path());
     let before = dump(&conn);
+    let other_postings = summary_postings(&conn, OTHER, HARNESS);
+    assert_eq!(other_postings.len(), 3);
+    assert_eq!(summary_postings(&conn, GONE, HARNESS).len(), 3);
     let removed = delete_session(&mut conn, everything(HARNESS, GONE)).unwrap();
+    assert_eq!(summary_postings(&conn, OTHER, HARNESS), other_postings);
+    assert!(summary_postings(&conn, GONE, HARNESS).is_empty());
     let after = dump(&conn);
     assert!(removed.rows > 0);
 
@@ -388,7 +408,14 @@ fn a_delete_removes_the_chat_under_every_harness() {
     seed_session(&conn, GONE, "opencode", 2);
     seed_session(&conn, OTHER, HARNESS, 2);
     let before = dump(&conn);
+    let other_postings = summary_postings(&conn, OTHER, HARNESS);
+    assert_eq!(other_postings.len(), 2);
+    assert_eq!(summary_postings(&conn, GONE, HARNESS).len(), 2);
+    assert_eq!(summary_postings(&conn, GONE, "opencode").len(), 2);
     delete_session(&mut conn, everything(HARNESS, GONE)).unwrap();
+    assert_eq!(summary_postings(&conn, OTHER, HARNESS), other_postings);
+    assert!(summary_postings(&conn, GONE, HARNESS).is_empty());
+    assert!(summary_postings(&conn, GONE, "opencode").is_empty());
     for (table, _) in session_tables(&conn) {
         let left: i64 = conn
             .query_row(

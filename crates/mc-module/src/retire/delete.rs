@@ -287,6 +287,9 @@ fn delete_chat_rows(
     mut harnesses: BTreeSet<String>,
     search_owners: &SearchOwnerWarnings,
 ) -> Result<Removed, String> {
+    // A resumed retire can use a fresh connection. Deleting its compartments
+    // also deletes their postings, which requires the same CJK tokenizer.
+    crate::cjk::register(conn).map_err(|error| error.to_string())?;
     let before: i64 = conn
         .pragma_query_value(None, "secure_delete", |row| row.get(0))
         .map_err(|e| e.to_string())?;
