@@ -511,7 +511,7 @@ impl Engine {
                 _ => RecoveryFailure::StoreRead,
             })
             .and_then(|recovery| {
-                self.recover_keeper(db, now)
+                self.recover_keeper(db, now, None)
                     .map_err(|_| RecoveryFailure::Keeper)?;
                 Ok(recovery)
             });
@@ -2039,6 +2039,9 @@ impl Engine {
         run: Option<i64>,
         end: &RunEnd,
     ) -> Option<i64> {
+        if end.panicked {
+            self.recover_keeper_after_panic(db, &due.owner);
+        }
         self.route_retries
             .lock()
             .expect("dreamer route waits")

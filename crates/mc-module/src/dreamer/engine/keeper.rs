@@ -137,11 +137,21 @@ impl Engine {
         }
     }
 
-    pub(super) fn recover_keeper(&self, db: &ContextDb, now: i64) -> Result<(), String> {
+    /// End the keeper sessions that were left started, `project`'s only when
+    /// one is named, and apply the verdicts they saved.
+    pub(super) fn recover_keeper(
+        &self,
+        db: &ContextDb,
+        now: i64,
+        project: Option<&str>,
+    ) -> Result<(), String> {
         let Some(read) = &self.keeper_settings else {
             return Ok(());
         };
         for saved in session::recover_started(db)? {
+            if project.is_some_and(|project| project != saved.project) {
+                continue;
+            }
             let branches = read()
                 .and_then(|settings| settings.branches.get(&saved.project).cloned())
                 .unwrap_or_default();
@@ -160,6 +170,39 @@ impl Engine {
             )?;
         }
         Ok(())
+    }
+
+    /// End the keeper session a panicked run of `owner` left started, as
+    /// startup ends one a stopped process left: while it stands, the project
+    /// can start no other. Called while the run still holds `owner`'s lock,
+    /// without which the session could be another process's own.
+    pub(super) fn recover_keeper_after_panic(&self, db: &ContextDb, owner: &OwnerKey) {
+        if owner.level != "project" {
+            return;
+        }
+        let now = now_ms();
+        let held = db.with_connection(|conn| {
+            store::renew_all(
+                conn,
+                std::slice::from_ref(owner),
+                &self.holder,
+                now + LOCK_MS,
+            )
+        });
+        if !matches!(held, Ok(true)) {
+            return;
+        }
+        // The verdicts themselves may be what panicked. The run has to be
+        // settled and its lock let go all the same.
+        let recovered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.recover_keeper(db, now, Some(&owner.owner_id))
+        }));
+        if !matches!(recovered, Ok(Ok(()))) {
+            tracing::warn!(
+                project = %owner.owner_id,
+                "ck-mc: dreamer: ending a keeper session after a panic failed; the project's keeper stays blocked until the next start"
+            );
+        }
     }
 
     pub(super) async fn run_keeper<C: RunnerClient + Router>(
@@ -709,6 +752,66 @@ mod tests {
         });
         assert!(fixture.mirror().join("main").is_dir());
         let _ = std::fs::remove_dir_all(fixture.mirror());
+    }
+
+    /// A panic in a session leaves it recorded as started, and a project has
+    /// at most one such session. It is ended with the run that panicked, so the
+    /// next run judges the memories that are left.
+    #[tokio::test]
+    async fn a_keeper_run_that_panicked_leaves_the_keeper_free_for_the_next_one() {
+        let mut fixture = KeeperFixture::new(240);
+        fixture.engine = Arc::new(
+            Engine::new("keeper", crate::dreamer::tasks())
+                .with_leases(crate::dreamer::lease_double::SampleLeases::granting())
+                .with_keeper_settings(|| Some(Settings::default())),
+        );
+        let root = crate::dreamer::git_path::canonicalize_for_git(fixture._dir.path()).unwrap();
+        fixture.engine.see_project(
+            &fixture.db,
+            &fixture.project,
+            root.to_str().unwrap(),
+            Arc::new(crate::memory_profile::bundled_swe().unwrap()),
+            &fixture.settings,
+            now_ms(),
+        );
+        // Another project's session is not this run's to end.
+        assert!(fixture.engine.start(&fixture.db, now_ms()));
+        fixture.db.with_connection(|conn| {
+            conn.execute_batch(
+                "INSERT INTO keeper_passes (run_id,project_id,pass_date,project_folder)
+                    VALUES ('other','other-project','2026-12-10','/other');
+                 INSERT INTO keeper_sessions (run_id,session_index,status) VALUES ('other',0,'started');",
+            )
+            .unwrap();
+        });
+        let mut ends = vec![Ends::Panics];
+        ends.extend(std::iter::repeat_n(Ends::Reply("done"), 3));
+        let mut client = Client::new(&["p/a"], &ends);
+        client.plans = vec!["ra", "rb"];
+        client.catalog = Ok(vec![("read", &["code.read/v1"])]);
+        let client = Arc::new(client);
+        let started = |run: &str| -> i64 {
+            fixture.db.with_connection(|conn| {
+                conn.query_row(
+                    "SELECT count(*) FROM keeper_sessions WHERE status='started' AND run_id LIKE ?1",
+                    [run],
+                    |row| row.get(0),
+                )
+                .unwrap()
+            })
+        };
+        let (outcome, _, error, _) = fixture.run(&client).await;
+        assert_eq!(
+            (outcome.as_str(), error.as_deref()),
+            ("failed", Some("the run panicked"))
+        );
+        assert_eq!(client.sends.lock().unwrap().len(), 1);
+        assert_eq!((started("%"), started("other")), (1, 1));
+
+        let (_, _, error, _) = fixture.run(&client).await;
+        let _ = std::fs::remove_dir_all(fixture.mirror());
+        assert_eq!(client.sends.lock().unwrap().len(), 4, "{error:?}");
+        assert_eq!(started("%"), 1);
     }
 
     /// A pass that will run no session copies none of the project's files:
