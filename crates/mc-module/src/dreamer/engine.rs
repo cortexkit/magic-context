@@ -77,9 +77,11 @@ use roots::RootProgress;
 
 /// What a log line calls a run that panicked.
 const RUN_JOB: &str = "dreamer run";
-/// The same for one batch of a run.
+/// What a log line calls a panicked check whether a workspace gets schedules.
+const CHECK_JOB: &str = "dreamer workspace check";
+/// What a log line calls a batch of a run that panicked.
 const BATCH_JOB: &str = "dreamer batch";
-/// What the run's record says of such a batch.
+/// What the run's record says of a batch that panicked.
 const BATCH_PANICKED: &str = "the batch panicked";
 
 /// How long a lock lasts without renewal: longer than one model batch.
@@ -1380,25 +1382,30 @@ impl Engine {
             let engine = Arc::clone(self);
             let (db, client) = (Arc::clone(db), Arc::clone(client));
             self.spawn(async move {
-                if let Lookup::Members(members) =
-                    crate::workspace_members::workspace_members(&*client, &workspace).await
-                {
-                    if members.members.len() >= 2 {
-                        let owner = OwnerKey::workspace(&workspace);
-                        if let Err(error) = db.with_connection(|conn| {
-                            for (task, schedule) in &tasks {
-                                store::ensure_schedule(conn, &owner, task, schedule, now)?;
+                let check = async {
+                    if let Lookup::Members(members) =
+                        crate::workspace_members::workspace_members(&*client, &workspace).await
+                    {
+                        if members.members.len() >= 2 {
+                            let owner = OwnerKey::workspace(&workspace);
+                            if let Err(error) = db.with_connection(|conn| {
+                                for (task, schedule) in &tasks {
+                                    store::ensure_schedule(conn, &owner, task, schedule, now)?;
+                                }
+                                Ok::<_, rusqlite::Error>(())
+                            }) {
+                                tracing::warn!(
+                                    %workspace,
+                                    %error,
+                                    "ck-mc: dreamer: scheduling a workspace failed"
+                                );
                             }
-                            Ok::<_, rusqlite::Error>(())
-                        }) {
-                            tracing::warn!(
-                                %workspace,
-                                %error,
-                                "ck-mc: dreamer: scheduling a workspace failed"
-                            );
                         }
                     }
-                }
+                };
+                // A check that panicked is over too: a workspace left marked
+                // as being checked would get no schedule until a restart.
+                crate::job_panic::caught(CHECK_JOB, &workspace, check).await;
                 engine
                     .checking
                     .lock()

@@ -231,6 +231,32 @@ async fn a_shared_workspace_gets_one_curate_schedule_and_its_projects_none() {
     assert_eq!(schedule.schedule, "0 5 * * *");
 }
 
+/// A check that panics ends like any other, so a later round checks the
+/// workspace again and gives it its schedule.
+#[tokio::test]
+async fn a_workspace_whose_check_panicked_is_checked_again() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let (_dir, db) = store();
+    let workspace = "ws-cw-panics";
+    let engine = engine(
+        &db,
+        vec![Box::new(CurateWorkspace)],
+        workspace,
+        &["magic-context", "subc"],
+    );
+    let client = client(Some(listing(workspace, &["magic-context", "subc"])), &[]);
+    client.entorhinal_panics.store(true, SeqCst);
+    round(&engine, &db, &client).await;
+    assert!(schedules(&db).is_empty());
+    client.entorhinal_panics.store(false, SeqCst);
+    round(&engine, &db, &client).await;
+    assert_eq!(
+        schedules(&db),
+        [row("workspace", workspace, "swe:curate-workspace")]
+    );
+}
+
 #[tokio::test]
 async fn a_workspace_of_one_project_or_without_an_answer_gets_no_schedule() {
     let (_dir, db) = store();
