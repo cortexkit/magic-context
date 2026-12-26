@@ -116,6 +116,8 @@ pub(crate) struct TestHost {
     pub discard_answers: Mutex<VecDeque<Result<serde_json::Value, crate::client::DoorRefusal>>>,
     /// Every session ref a discard was asked for.
     pub discarded: Mutex<Vec<String>>,
+    /// The sessions a move put into a stream on Engram's door.
+    pub streamed: Mutex<Vec<SessionRef>>,
     /// What the move journal's activated imports answer.
     pub imports: Mutex<Imports>,
     /// Run once, after the first read of a chat's `sessions.db` holders has
@@ -156,6 +158,7 @@ impl TestHost {
             on_stop: Mutex::default(),
             discard_answers: Mutex::default(),
             discarded: Mutex::default(),
+            streamed: Mutex::default(),
             imports: Mutex::new(Imports::Read(Vec::new())),
             after_holders: Mutex::default(),
             after_write: Mutex::default(),
@@ -247,6 +250,12 @@ impl Host for Arc<TestHost> {
     fn imports(&self) -> Imports {
         self.observe(|| HostEvent::Imports);
         self.imports.lock().unwrap().clone()
+    }
+
+    fn streamed(&self, names: &[(String, String)]) -> Vec<SessionRef> {
+        let mut streamed = self.streamed.lock().unwrap().clone();
+        streamed.retain(|one| names.contains(&(one.harness.clone(), one.session.clone())));
+        streamed
     }
 }
 

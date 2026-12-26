@@ -49,6 +49,8 @@ const FAMILIES: &[(&str, Class)] = &[
     ("retire_scrub:", Retire),
     (super::rows::PLAN_EPOCH_KEY, Retire),
     (super::rows::UNKNOWN_MEMBER_KEY, Retire),
+    // Ids of an erased chat, for the discard still to ask Engram for.
+    (super::rows::ERASED_DISCARD_PREFIX, Retire),
     ("ck_mc_chunk_cursor:", Global),
     (crate::summary::two_pass::stored_text::CURSOR, Global),
     (crate::child_scopes::STORE_KEY_PREFIX, Global),

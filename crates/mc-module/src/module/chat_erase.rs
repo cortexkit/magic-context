@@ -20,6 +20,12 @@ pub(crate) const METHOD: &str = "chat.erase";
 /// grammar: lowercase letters, digits and hyphens only.
 pub(crate) const WORKERS_PROVIDES: &str = "magic-context-chat-erase-workers/v1";
 const WAIT: Duration = Duration::from_secs(5);
+/// The waits between the tries of [`Module::discard_erased_streams`].
+const DISCARD_AGAIN_AFTER: [Duration; 3] = [
+    Duration::from_secs(60),
+    Duration::from_secs(600),
+    Duration::from_secs(3600),
+];
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -221,6 +227,7 @@ impl<C: RunnerClient + Router> Module<C> {
             .ok_or_else(|| group_error("no context store is open".into()))?;
         let gate = self.journal().gate().clone();
         let mut failures = Vec::new();
+        let mut finished = false;
         let reviewed = chats
             .iter()
             .map(|chat| (chat.harness.clone(), chat.session_id.clone()))
@@ -363,6 +370,11 @@ impl<C: RunnerClient + Router> Module<C> {
                 let holders = host.holders(&session).map_err(ProjectChatFailure::store)?;
                 // While the chat's rows and move records still prove what is
                 // to be erased, so that a failure here is tried again.
+                let names = all_names(&harness, &session, &earlier);
+                let streams = retire::erased_streams(&host, &session, &names);
+                retire::on_writer(&host, move |conn| {
+                    rows::record_erased_streams(conn, &streams).map_err(|error| error.to_string())
+                }).await.map_err(ProjectChatFailure::store)?;
                 host.remove_kept_files(None, &session).map_err(ProjectChatFailure::store)?;
                 retire::clear_earlier_names(&host, &earlier).map_err(ProjectChatFailure::store)?;
                 let erased_session = session.clone();
@@ -394,9 +406,13 @@ impl<C: RunnerClient + Router> Module<C> {
             {
                 gate.release_erasing(&session);
             }
-            if let Err(error) = result {
-                failures.push(error);
+            match result {
+                Ok(()) => finished = true,
+                Err(error) => failures.push(error),
             }
+        }
+        if finished {
+            self.discard_erased_streams();
         }
         if !failures.is_empty() {
             return Err(failures);
@@ -562,7 +578,11 @@ impl<C: RunnerClient + Router> Module<C> {
             .map_err(unavailable)?;
         retire::clear_earlier_names(&host, &earlier).map_err(unavailable)?;
         let held = request.clone();
+        let names = all_names(&request.harness, &request.session, &earlier);
+        let streams = retire::erased_streams(&host, &request.session, &names);
+        let had_streams = !streams.is_empty();
         retire::on_writer(&host, move |conn| {
+            rows::record_erased_streams(conn, &streams).map_err(|error| error.to_string())?;
             retire::delete::erase_chat(conn, &held.session, held.harness, evidence.stamp.as_ref())?;
             // Deleted text must not be left in the checkpointed WAL if the
             // store is idle. On a busy reader the normal checkpoint still runs.
@@ -580,8 +600,37 @@ impl<C: RunnerClient + Router> Module<C> {
             );
         }
         host.reset_sessions_log().map_err(unavailable)?;
+        if had_streams {
+            self.discard_erased_streams();
+        }
         Ok(json!({"erased": true}))
     }
+
+    /// Ask Engram in the background for the discards an erase left due. The
+    /// first try may find the chat's stream still held, so there are a few
+    /// more; what is due after them waits for the retire's next round.
+    fn discard_erased_streams(&self) {
+        let Some(retire) = self.retire() else {
+            return;
+        };
+        tokio::spawn(async move {
+            for wait in DISCARD_AGAIN_AFTER {
+                if !retire.discard_pending().await {
+                    return;
+                }
+                tokio::time::sleep(wait).await;
+            }
+            retire.discard_pending().await;
+        });
+    }
+}
+
+/// The chat's present name and the ones it had before, as
+/// `(harness, session)`.
+fn all_names(harness: &str, session: &str, earlier: &[(String, String)]) -> Vec<(String, String)> {
+    std::iter::once((harness.to_owned(), session.to_owned()))
+        .chain(earlier.iter().cloned())
+        .collect()
 }
 
 /// What a closed chat id still has in the stores.
@@ -763,3 +812,7 @@ fn index_ownership(
 #[cfg(test)]
 #[path = "chat_erase_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "chat_erase_discard_tests.rs"]
+mod discard_tests;

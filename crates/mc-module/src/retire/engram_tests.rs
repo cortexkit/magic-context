@@ -259,6 +259,109 @@ async fn a_chat_left_stored_is_never_discarded() {
     assert!(host.discarded.lock().unwrap().is_empty());
 }
 
+/// A stream of the erased chat [`GONE`], under `session`.
+fn erased(session: &str) -> rows::ErasedStream {
+    rows::ErasedStream {
+        chat: GONE.into(),
+        runner: RUNNER.into(),
+        harness: HARNESS.into(),
+        session: session.into(),
+    }
+}
+
+/// The id [`GONE`] had before a harness switch.
+const BEFORE: &str = "before-switch";
+
+/// A store that remembers the streams of the erased chat under both ids.
+fn after_an_erase() -> (
+    Arc<Retire<Arc<super::support_tests::Listed>, Arc<TestHost>>>,
+    Arc<TestHost>,
+    tempfile::TempDir,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = store(dir.path());
+    rows::record_erased_streams(&conn, &[erased(GONE), erased(BEFORE)]).unwrap();
+    let host = Arc::new(TestHost::new(conn, dir.path()));
+    *host.streamed.lock().unwrap() = [GONE, BEFORE]
+        .map(|session| SessionRef::new(RUNNER, HARNESS, session))
+        .into();
+    let retire = Retire::new(super::support_tests::nothing_listed(), Arc::clone(&host));
+    (retire, host, dir)
+}
+
+/// The ids whose streams still wait for their discard.
+fn erased_pending(host: &TestHost) -> Vec<String> {
+    rows::erased_streams(&host.conn.lock().unwrap())
+        .unwrap()
+        .into_iter()
+        .map(|(session_ref, stream)| {
+            assert_eq!(session_ref, engram_ref(RUNNER, HARNESS, &stream.session));
+            stream.session
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn an_erased_chats_streams_are_discarded_and_a_refused_one_is_asked_again() {
+    let (retire, host, _dir) = after_an_erase();
+    host.discard_answers
+        .lock()
+        .unwrap()
+        .extend([Err(refusal("lease_unavailable")), Ok(json!({"floor": 7}))]);
+    assert!(retire.discard_pending().await, "one still waits");
+    let asked = host.discarded.lock().unwrap().clone();
+    let left = erased_pending(&host);
+    assert_eq!((asked.len(), left.len()), (2, 1));
+    assert_eq!(asked[0], engram_ref(RUNNER, HARNESS, &left[0]));
+
+    for _ in 0..2 {
+        assert!(!retire.discard_pending().await);
+        assert!(erased_pending(&host).is_empty());
+        assert_eq!(host.discarded.lock().unwrap().len(), 3);
+    }
+}
+
+/// The id of an erased chat can come back, unlike a retired one's. While its
+/// stream may be in use, here or on another computer, it is not discarded.
+#[tokio::test]
+async fn a_stream_in_use_again_is_not_discarded() {
+    for (case, asked) in [
+        ("served here again", Some(BEFORE)),
+        ("held by a move", Some(BEFORE)),
+        ("released to another computer", Some(BEFORE)),
+        ("the project's removal is not through", None),
+    ] {
+        let (retire, host, _dir) = after_an_erase();
+        match case {
+            "served here again" => {
+                keep_state(&host.store, &SessionRef::new(RUNNER, HARNESS, GONE));
+            }
+            "held by a move" => {
+                host.frozen.lock().unwrap().insert(GONE.into());
+            }
+            "released to another computer" => {
+                let mut streamed = host.streamed.lock().unwrap();
+                streamed.retain(|one| one.session != GONE);
+            }
+            _ => {
+                let conn = host.conn.lock().unwrap();
+                conn.execute(
+                    "INSERT INTO project_removal_chats (removal_id, computer, session, state)
+                     VALUES (?1, ?2, ?3, 'started')",
+                    ["b".repeat(32), "a".repeat(32), GONE.into()],
+                )
+                .unwrap();
+            }
+        }
+        assert!(!retire.discard_pending().await, "{case}");
+        let wanted: Vec<String> = asked
+            .iter()
+            .map(|session| engram_ref(RUNNER, HARNESS, session))
+            .collect();
+        assert_eq!(*host.discarded.lock().unwrap(), wanted, "{case}");
+    }
+}
+
 fn sample(text: &str) -> Value {
     serde_json::from_str(text).unwrap()
 }

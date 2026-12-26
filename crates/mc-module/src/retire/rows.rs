@@ -316,6 +316,80 @@ pub(crate) fn discarded(
     Ok(())
 }
 
+/// One key for each Engram session ref to discard after an erase, in the
+/// shared metadata table: a project removal or `chat.erase` has no
+/// `retire_chats` row to keep them in.
+pub(crate) const ERASED_DISCARD_PREFIX: &str = "engram_discard:";
+
+/// A stream of an erased chat. The chat had the name of the stream then, or
+/// earlier, before it moved to another harness.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ErasedStream {
+    /// The id the chat was erased under.
+    pub chat: String,
+    pub runner: String,
+    pub harness: String,
+    pub session: String,
+}
+
+/// Record, before chat `session` is erased, the streams to discard once it
+/// is gone. Recording one again changes nothing.
+pub(crate) fn record_erased_streams(
+    conn: &Connection,
+    streams: &[ErasedStream],
+) -> rusqlite::Result<()> {
+    let mut statement = conn.prepare_cached(
+        "INSERT INTO schema_migrations_meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+    )?;
+    for stream in streams {
+        let session_ref = super::engram_ref(&stream.runner, &stream.harness, &stream.session);
+        statement.execute(params![
+            format!("{ERASED_DISCARD_PREFIX}{session_ref}"),
+            serde_json::to_string(stream).expect("a stream is JSON")
+        ])?;
+    }
+    Ok(())
+}
+
+/// The streams still to discard of chats that were erased, with their Engram
+/// session refs. A chat whose project removal is not through is left out.
+pub(crate) fn erased_streams(conn: &Connection) -> rusqlite::Result<Vec<(String, ErasedStream)>> {
+    let end = format!("{};", ERASED_DISCARD_PREFIX.trim_end_matches(':'));
+    let rows = conn
+        .prepare(
+            "SELECT meta.key, meta.value FROM schema_migrations_meta AS meta
+               LEFT JOIN project_removal_chats AS removing
+                 ON removing.session = json_extract(meta.value, '$.chat')
+                AND removing.state = 'started'
+              WHERE meta.key >= ?1 AND meta.key < ?2 AND removing.session IS NULL
+              ORDER BY meta.key",
+        )?
+        .query_map([ERASED_DISCARD_PREFIX, &end], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(key, value)| {
+            let session_ref = key.strip_prefix(ERASED_DISCARD_PREFIX)?.to_owned();
+            Some((session_ref, serde_json::from_str(&value).ok()?))
+        })
+        .collect())
+}
+
+/// Engram discarded the erased chat's stream `session_ref`.
+pub(crate) fn erased_stream_discarded(
+    conn: &Connection,
+    session_ref: &str,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM schema_migrations_meta WHERE key = ?1",
+        [format!("{ERASED_DISCARD_PREFIX}{session_ref}")],
+    )?;
+    Ok(())
+}
+
 /// Record that chat id `session` of retired agent `agent` is left stored,
 /// for `reason`, with nothing else changed. A chat being deleted, deleted
 /// or parked keeps its record; one left stored before takes the new reason.

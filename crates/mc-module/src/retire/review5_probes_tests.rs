@@ -1759,10 +1759,10 @@ async fn review5_control_q5_exact_statement_and_call_counts_when_nobody_is_retir
             round_writes.load(Ordering::SeqCst)
         ),
         // the schema version the store-known answer is reused under,
-        // deleting, pending discards, the recorded unknown list member,
-        // retire_refs, left_stored; 0 writes
-        (6, 0),
-        "1 round with nobody retired executes 4 SELECTs (deleting, pending_discards, retire_refs, left_stored) and 0 writes"
+        // deleting, pending discards, the streams of erased chats, the
+        // recorded unknown list member, retire_refs, left_stored; 0 writes
+        (7, 0),
+        "1 round with nobody retired executes 5 SELECTs (deleting, pending_discards, erased_streams, retire_refs, left_stored) and 0 writes"
     );
 
     // 3. Start: `Retire::run` bumps once, and the marker watch's first report

@@ -170,13 +170,16 @@ async fn chat_erase_times_out_without_deleting_under_a_running_worker() {
     .await;
 }
 
-const BOX_ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+pub(super) const BOX_ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 fn reviewed_chats(db: &ContextDb) -> receipt::Receipt {
     reviewed_chats_in(db, None)
 }
 
-fn reviewed_chats_in(db: &ContextDb, sessions: Option<&std::path::Path>) -> receipt::Receipt {
+pub(super) fn reviewed_chats_in(
+    db: &ContextDb,
+    sessions: Option<&std::path::Path>,
+) -> receipt::Receipt {
     db.with_connection(|conn| conn.execute_batch(
         "INSERT INTO session_projects(session_id,harness,project_path,updated_at) VALUES
             ('a-first', 'opencode', 'pj-remove', 1), ('b-other', 'opencode', 'pj-remove', 1);
@@ -620,6 +623,19 @@ fn kept_snapshot(dir: &std::path::Path, journal: &Journal, key: &SessionRef) -> 
 
 /// A module over the stores in `dir`, with its move journal on disk.
 fn module_in(dir: &std::path::Path) -> Module<crate::transport::SubcRunnerClient> {
+    module_with(
+        dir,
+        crate::transport::SubcRunnerClient::new(
+            dir.join("unused.sock"),
+            Arc::new(crate::child_scopes::ChildScopes::new("test")),
+        ),
+    )
+}
+
+pub(super) fn module_with<C: RunnerClient + Router + 'static>(
+    dir: &std::path::Path,
+    client: C,
+) -> Module<C> {
     let path = dir.join("mc.db");
     let db = if path.exists() {
         ContextDb::open(&path)
@@ -627,10 +643,7 @@ fn module_in(dir: &std::path::Path) -> Module<crate::transport::SubcRunnerClient
         ContextDb::create_for_tests(&path)
     };
     Module::with_journal(
-        crate::transport::SubcRunnerClient::new(
-            dir.join("unused.sock"),
-            Arc::new(crate::child_scopes::ChildScopes::new("test")),
-        ),
+        client,
         Settings::default(),
         Some(db.unwrap()),
         Some(crate::store::Store::open(&dir.join("sessions.db")).unwrap()),
@@ -651,8 +664,8 @@ async fn retire_chat(module: &Module<crate::transport::SubcRunnerClient>, sessio
 }
 
 /// The erase of a worker's chat, without the clock running out on the disk.
-async fn erase_worker(
-    module: &Module<crate::transport::SubcRunnerClient>,
+pub(super) async fn erase_worker<C: RunnerClient + Router + 'static>(
+    module: &Module<C>,
     key: &SessionRef,
 ) -> Result<Value, Refusal> {
     let store = module.retire_host().unwrap().store.unwrap();
@@ -936,6 +949,90 @@ async fn project_removal_and_retire_clear_the_earlier_name_of_a_switched_chat() 
             }
             let namesake = i64::from(old.1 != now.session);
             assert_eq!(left_of(dir.path(), old), (0, namesake), "{way} {old:?}");
+        }
+    }
+}
+
+/// Let the move journal say that a move put `key` into a stream.
+pub(super) fn moved_once(journal: &Journal, key: &SessionRef, released: bool) {
+    journal
+        .change(|contents| {
+            contents
+                .session_mut(&key.runner, &key.harness, &key.session)
+                .released = released.then(|| journal::Released {
+                cut: "cut-out".into(),
+                holder: "elsewhere".into(),
+                holder_box: None,
+                archive: None,
+            });
+        })
+        .unwrap();
+}
+
+/// The Engram session refs of erased chats that still wait for a discard.
+fn streams_to_discard(db: &ContextDb) -> BTreeSet<String> {
+    db.with_connection(|conn| rows::erased_streams(conn))
+        .unwrap()
+        .into_iter()
+        .map(|(session_ref, _)| session_ref)
+        .collect()
+}
+
+/// Engram keeps a snapshot of every chat that was moved or archived. When
+/// the chat is deleted here, those are to go too, also the ones it left under
+/// the name it had before a harness switch. Only the journal names them; one
+/// that feeds another computer or an archive stays.
+#[tokio::test(start_paused = true)]
+async fn an_erase_remembers_which_streams_of_the_chat_engram_is_to_discard() {
+    let old = SessionRef::new("thalamus", "pi", "before-switch");
+    for way in ["removal", "retire", "chat.erase"] {
+        for moved in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let module = module_in(dir.path());
+            let db = module.inner.db.clone().unwrap();
+            let now = if way == "chat.erase" {
+                SessionRef::new("broca", "broca", "worker-chat")
+            } else {
+                SessionRef::new("thalamus", "opencode", "a-first")
+            };
+            switched_from(dir.path(), &db, (&old.harness, &old.session), &now);
+            if moved {
+                let journal = module.journal();
+                moved_once(journal, &now, false);
+                moved_once(journal, &old, false);
+                let archived = SessionRef::new("another-runner", "pi", "before-switch");
+                moved_once(journal, &archived, true);
+                let other = SessionRef::new("thalamus", "namesake", "before-switch");
+                moved_once(journal, &other, false);
+            }
+            match way {
+                "removal" => {
+                    let sessions = dir.path().join("sessions.db");
+                    let removal = reviewed_chats_in(&db, Some(&sessions));
+                    crate::embedding::circuit_tests::without_auto_advance(
+                        "project removal",
+                        module.erase_reviewed_project_chats(&db, &removal, BOX_ID),
+                    )
+                    .await
+                    .unwrap();
+                }
+                "retire" => retire_chat(&module, &now.session).await,
+                _ => {
+                    let erased = erase_worker(&module, &now).await;
+                    assert_eq!(erased.unwrap(), json!({"erased": true}));
+                }
+            }
+            let wanted = match (moved, way) {
+                (false, _) => vec![],
+                // The retire keeps the ref of the present name in its own row.
+                (true, "retire") => vec![&old],
+                (true, _) => vec![&old, &now],
+            };
+            let wanted = wanted
+                .into_iter()
+                .map(|key| retire::engram_ref(&key.runner, &key.harness, &key.session))
+                .collect();
+            assert_eq!(streams_to_discard(&db), wanted, "{way}, moved: {moved}");
         }
     }
 }

@@ -98,6 +98,9 @@ pub(crate) trait Host: Send + Sync + 'static {
     /// The sessions the move journal's activated imports installed here,
     /// with the refs of their moves.
     fn imports(&self) -> crate::agent_data::journal::Imports;
+    /// The sessions among `names` that have a stream on Engram's door
+    /// ([`crate::agent_data::Journal::streamed`]).
+    fn streamed(&self, names: &[(String, String)]) -> Vec<SessionRef>;
 }
 
 /// The answer [`Host::discard`] waits for.
@@ -173,6 +176,24 @@ pub(crate) fn clear_earlier_names<H: Host>(
         }
     }
     Ok(rows)
+}
+
+/// The streams on Engram's door of chat `session` under `names`, its present
+/// name and the ones it had before a harness switch.
+pub(crate) fn erased_streams<H: Host>(
+    host: &H,
+    session: &str,
+    names: &[(String, String)],
+) -> Vec<rows::ErasedStream> {
+    host.streamed(names)
+        .into_iter()
+        .map(|stream| rows::ErasedStream {
+            chat: session.to_owned(),
+            runner: stream.runner,
+            harness: stream.harness,
+            session: stream.session,
+        })
+        .collect()
 }
 
 /// Wall-clock milliseconds, as the retire's tables keep times.
@@ -317,58 +338,99 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
     }
 
     /// Ask Engram to discard this module's stream in every session of a
-    /// deleted chat that still waits for it. A discard never blocks or undoes
-    /// the local delete: one refused or unanswered stays pending and is asked
-    /// again at the next start or marker change. A session where this module
-    /// wrote no stream answers success with floor 0, so no record of which
-    /// sessions have a stream is kept.
-    pub(crate) async fn discard_pending(&self) {
-        let pending = match on_writer(&self.host, |conn| {
-            rows::pending_discards(conn).map_err(|e| e.to_string())
+    /// deleted chat that still waits for it, retired or erased. A discard
+    /// never blocks or undoes the local delete: one refused or unanswered
+    /// stays pending and is asked again at the next start or marker change. A
+    /// session where this module wrote no stream answers success with floor
+    /// 0, so a retire keeps no record of which sessions have a stream.
+    /// Returns whether one is worth asking for again soon.
+    pub(crate) async fn discard_pending(&self) -> bool {
+        let pending = on_writer(&self.host, |conn| {
+            let read = || Ok((rows::pending_discards(conn)?, rows::erased_streams(conn)?));
+            read().map_err(|e: rusqlite::Error| e.to_string())
         })
-        .await
-        {
+        .await;
+        let (retired, erased) = match pending {
             Ok(pending) => pending,
             Err(error) => {
                 tracing::warn!(%error, "ck-mc: retire: reading the Engram discards still to do failed; they are tried at the next check");
-                return;
+                return true;
             }
         };
-        for (session, refs) in pending {
+        let mut waiting = false;
+        for (session, refs) in retired {
             for session_ref in refs {
-                let answer =
-                    tokio::time::timeout(DISCARD_BUDGET, self.host.discard(session_ref.clone()))
-                        .await
-                        .unwrap_or_else(|_| {
-                            Err(crate::client::DoorRefusal::unavailable("no answer in time"))
-                        });
-                match discard_outcome(&answer) {
-                    Discard::Done => {
-                        let (session, session_ref) = (session.clone(), session_ref.clone());
-                        let _ = on_writer(&self.host, move |conn| {
-                            rows::discarded(conn, &session, &session_ref).map_err(|e| e.to_string())
-                        })
-                        .await;
-                    }
-                    Discard::Later => {}
-                    Discard::RestoreRecoveryPending => {
-                        if self
-                            .discard_recovery_warned
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .insert(session_ref.clone())
-                        {
-                            tracing::warn!(session = %session_ref, "ck-mc: retire: Engram did not discard a deleted chat's stream; the discard stays pending until the operator repairs Engram's restore recovery");
-                        }
-                    }
-                    Discard::Unrecognised(why) => {
-                        if !self.discard_warned.swap(true, Ordering::SeqCst) {
-                            tracing::warn!(session = %session, reason = %why, "ck-mc: retire: Engram did not discard a deleted chat's stream and gave an answer this build does not know; it stays pending and is asked again at the next start or change");
-                        }
-                    }
+                if !self.discard(&session, &session_ref).await {
+                    waiting = true;
+                    continue;
+                }
+                let session = session.clone();
+                let _ = on_writer(&self.host, move |conn| {
+                    rows::discarded(conn, &session, &session_ref).map_err(|e| e.to_string())
+                })
+                .await;
+            }
+        }
+        for (session_ref, stream) in erased {
+            if !self.nothing_uses(&stream) {
+                continue;
+            }
+            if !self.discard(&stream.session, &session_ref).await {
+                waiting = true;
+                continue;
+            }
+            let _ = on_writer(&self.host, move |conn| {
+                rows::erased_stream_discarded(conn, &session_ref).map_err(|e| e.to_string())
+            })
+            .await;
+        }
+        waiting
+    }
+
+    /// An erased chat's id can be served again, unlike a retired one's: by a
+    /// move back to this computer, for one. Its stream is then in use again,
+    /// here or, after another move, elsewhere.
+    fn nothing_uses(&self, stream: &rows::ErasedStream) -> bool {
+        let name = [(stream.harness.clone(), stream.session.clone())];
+        let released = !self
+            .host
+            .streamed(&name)
+            .iter()
+            .any(|one| one.runner == stream.runner);
+        let held = self.host.holders(&stream.session).map_or(true, |holders| {
+            holders.contains(&(stream.runner.clone(), stream.harness.clone()))
+        });
+        !released && !held && !self.host.frozen(&stream.session)
+    }
+
+    /// Ask for one discard. Returns whether Engram did it.
+    async fn discard(&self, session: &str, session_ref: &str) -> bool {
+        let answer =
+            tokio::time::timeout(DISCARD_BUDGET, self.host.discard(session_ref.to_owned()))
+                .await
+                .unwrap_or_else(|_| {
+                    Err(crate::client::DoorRefusal::unavailable("no answer in time"))
+                });
+        match discard_outcome(&answer) {
+            Discard::Done => return true,
+            Discard::Later => {}
+            Discard::RestoreRecoveryPending => {
+                if self
+                    .discard_recovery_warned
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(session_ref.to_owned())
+                {
+                    tracing::warn!(session = %session_ref, "ck-mc: retire: Engram did not discard a deleted chat's stream; the discard stays pending until the operator repairs Engram's restore recovery");
+                }
+            }
+            Discard::Unrecognised(why) => {
+                if !self.discard_warned.swap(true, Ordering::SeqCst) {
+                    tracing::warn!(session = %session, reason = %why, "ck-mc: retire: Engram did not discard a deleted chat's stream and gave an answer this build does not know; it stays pending and is asked again at the next start or change");
                 }
             }
         }
+        false
     }
 
     /// Entorhinal's agent-identity marker changed: check again. A change
@@ -848,6 +910,13 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
                 Ok(names)
             })
             .await?;
+            let streams = erased_streams(&self.host, session, &names);
+            if !streams.is_empty() {
+                on_writer(&self.host, move |conn| {
+                    rows::record_erased_streams(conn, &streams).map_err(|error| error.to_string())
+                })
+                .await?;
+            }
             state_rows += clear_earlier_names(&self.host, &names)?;
         }
         let removed = {
@@ -1080,5 +1149,9 @@ impl Host for ModuleHost {
 
     fn imports(&self) -> crate::agent_data::journal::Imports {
         self.journal.activated_imports()
+    }
+
+    fn streamed(&self, names: &[(String, String)]) -> Vec<SessionRef> {
+        self.journal.streamed(names)
     }
 }

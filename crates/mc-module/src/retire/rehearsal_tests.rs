@@ -429,6 +429,15 @@ impl Host for Arc<RehearsalHost> {
             None => Imports::Read(Vec::new()),
         }
     }
+
+    fn streamed(
+        &self,
+        names: &[(String, String)],
+    ) -> Vec<cortexkit_role_compaction::read::SessionRef> {
+        self.journal
+            .as_ref()
+            .map_or_else(Vec::new, |journal| journal.streamed(names))
+    }
 }
 
 /// The rows of the chosen chats, named by what keys them. Filled before the

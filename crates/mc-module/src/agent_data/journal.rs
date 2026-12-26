@@ -718,6 +718,27 @@ impl Journal {
             .collect()
     }
 
+    /// The sessions among `names` (`(harness, session)`) whose data a move
+    /// has put into a stream of theirs on Engram's door. One that was
+    /// released is left out: its stream feeds another machine or an archive.
+    pub(crate) fn streamed(&self, names: &[(String, String)]) -> Vec<SessionRef> {
+        let current = self.contents.lock().expect("agent-data journal");
+        let Some(contents) = current.as_ref() else {
+            return Vec::new();
+        };
+        contents
+            .sessions
+            .iter()
+            .filter(|entry| entry.released.is_none())
+            .filter(|entry| {
+                names.iter().any(|(harness, session)| {
+                    *harness == entry.harness && *session == entry.session
+                })
+            })
+            .map(|entry| SessionRef::new(&entry.runner, &entry.harness, &entry.session))
+            .collect()
+    }
+
     /// Run `look` while holding the journal lock, so the Gate's move holds
     /// it reads are the journal's as last made durable, and no change is
     /// half made.

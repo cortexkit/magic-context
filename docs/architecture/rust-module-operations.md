@@ -80,6 +80,8 @@ After a permanent delete is cancelled or refused as busy, trying again starts a 
 
 `chat.erase` answers `absent` only when nothing of the chat is left in the stores. When an earlier deletion of the chat failed, the call tries it once more; if it fails again, the refusal is `store_unavailable` and the caller can ask again later.
 
+When a chat was once moved to another computer or archived, Engram holds a copy of what Magic Context stored of it. `chat.erase`, a project's removal and the retirement of an agent also ask Engram to discard that copy, for the name a chat had before a harness switch too. The request is written down before the chat is deleted and asked again until Engram has done it. The copy that an archive or another computer still uses is left alone.
+
 Removing a project deletes the chats that are in the project now: the project a chat was last set up in counts, and the project its newest summary was written for counts only for a chat without a saved state.
 
 ## `memories.fit`
