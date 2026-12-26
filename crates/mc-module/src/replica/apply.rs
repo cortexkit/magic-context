@@ -140,7 +140,10 @@ impl Replica {
             }
             let body = match opening {
                 Opening::Body(body) => Ok(Incoming::Row(body)),
-                Opening::Removal(body) => Ok(Incoming::Removal(body)),
+                Opening::Removal(body) => {
+                    let reviewed_writer = self.reviewed_writer(admission, &body).await?;
+                    Ok(Incoming::Removal(body, reviewed_writer))
+                }
                 Opening::Skip(rejection) => Err(rejection),
                 Opening::Hold {
                     why,
@@ -176,6 +179,67 @@ impl Replica {
         self.follow_admitted(&Admission::ungated())
             .await
             .map_err(RoundError::ungated)
+    }
+
+    /// Whether the row `removal` names is here only as the removed copy
+    /// itself: this computer is not in the removal's list, but the row holds
+    /// the reviewed content, and the message that decided it came from a
+    /// computer that is. A computer added after a removal reads the removed
+    /// row from the stream's history and then the removal, whose list can't
+    /// name it. The row doesn't record its writer, so its deciding message
+    /// is read again. One that is gone from the hub or no longer opens
+    /// leaves the writer unknown, and the row is kept; a hub or vault that
+    /// doesn't answer ends the round, since a kept row is sent to every
+    /// computer again.
+    async fn reviewed_writer(
+        &self,
+        admission: &Admission<'_>,
+        removal: &super::removal::Tombstone,
+    ) -> Result<bool, RoundError> {
+        if removal.shared_with.contains(&self.box_id) {
+            return Ok(false);
+        }
+        let deciding = self
+            .db
+            .with_connection(|conn| -> rusqlite::Result<Option<u64>> {
+                let Some(found) = known(conn, &removal.global_id)? else {
+                    return Ok(None);
+                };
+                let (Some(local), Some(seq)) = (found.local, found.seq) else {
+                    return Ok(None);
+                };
+                let current = super::removal::settled_digest(
+                    conn,
+                    &removal.row_kind,
+                    local,
+                    &removal.global_id,
+                )?;
+                Ok((current.as_deref() == Some(removal.digest.as_str())).then_some(seq as u64))
+            })
+            .map_err(|error| error.to_string())?;
+        let Some(seq) = deciding else {
+            return Ok(false);
+        };
+        admission.checkpoint().await?;
+        let message = self
+            .hub
+            .get(seq)
+            .await
+            .map_err(|error| format!("reading message {seq} again: {error}"))?;
+        let Some(message) = message else {
+            return Ok(false);
+        };
+        let (openings, auth_failure) = self.open(admission, std::slice::from_ref(&message)).await?;
+        if auth_failure {
+            // Wrong fleet keys look the same, and keeping the row is final.
+            admission.boundary().await?;
+        }
+        Ok(matches!(
+            openings.first(),
+            Some(Opening::Body(body))
+                if body.global_id == removal.global_id
+                    && removal.shared_with.contains(&body.writer.box_id)
+        ))
     }
 
     /// Hold the stream at a message that may open later: log `why` once,
@@ -608,7 +672,9 @@ enum Applied {
 
 enum Incoming {
     Row(Body),
-    Removal(super::removal::Tombstone),
+    /// A removal, and whether the row it names was last written by one of
+    /// the computers it lists ([`Replica::reviewed_writer`]).
+    Removal(super::removal::Tombstone, bool),
 }
 
 /// Apply one message, count a routine skip, or record a bad message;
@@ -624,7 +690,9 @@ fn apply_message(
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute("INSERT INTO replica_applying (applying) VALUES (1)", [])?;
     let changes = match body {
-        Ok(Incoming::Removal(body)) => apply_removal(&tx, box_id, &message.subject, &body)?,
+        Ok(Incoming::Removal(body, reviewed_writer)) => {
+            apply_removal(&tx, box_id, &message.subject, &body, reviewed_writer)?
+        }
         Ok(Incoming::Row(body)) => {
             match apply_body(&tx, box_id, message.seq, &message.subject, &body)? {
                 Applied::Changed(changes) => changes,
@@ -1028,6 +1096,7 @@ fn apply_removal(
     box_id: &str,
     subject: &str,
     body: &super::removal::Tombstone,
+    reviewed_writer: bool,
 ) -> rusqlite::Result<Vec<Change>> {
     if tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM project_removal_tombstones WHERE removal_id = ?1 AND global_id = ?2 AND computer = ?3)",
@@ -1044,7 +1113,9 @@ fn apply_removal(
         Some(local) if exists(tx, table, local)? => Some(local),
         _ => None,
     };
-    let covered = body.shared_with.iter().any(|id| id == box_id);
+    // The list protects a copy on a computer the person did not review. A row
+    // whose last change came from a listed computer is no copy of that kind.
+    let covered = reviewed_writer || body.shared_with.iter().any(|id| id == box_id);
     let mut changes = Vec::new();
     let mut state = "kept";
     if let Some(local) = local {

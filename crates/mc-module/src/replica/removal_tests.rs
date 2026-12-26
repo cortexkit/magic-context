@@ -225,7 +225,7 @@ async fn project_removal_winning_own_echo_without_a_row_keeps_the_replay_guard()
 }
 
 #[tokio::test]
-async fn project_removal_deletes_only_covered_matching_copies() {
+async fn project_removal_deletes_the_reviewed_copy_on_listed_and_later_computers() {
     let hub = InMemoryHub::new();
     let (a, b) = (Computer::new(&hub, 1), Computer::new(&hub, 2));
     let local = memory(&a, PROJECT, "Reviewed original.");
@@ -240,13 +240,77 @@ async fn project_removal_deletes_only_covered_matching_copies() {
         1
     );
 
+    // The removal's list can't name a computer added after it. That one
+    // knows the row only from the stream's history, so it holds the removed
+    // copy itself, and keeping it would bring the memory back on every
+    // computer with the first edit there.
     let late = Computer::new(&hub, 3);
     late.sync().await;
-    assert_eq!(contents(&late), ["Reviewed original."]);
+    assert!(contents(&late).is_empty());
+    assert_eq!(
+        late.texts("SELECT state FROM project_removal_tombstones"),
+        ["applied"]
+    );
+    late.execute("UPDATE memories SET content = 'Edited on the later computer.'");
+    late.sync().await;
     a.sync().await;
     b.sync().await;
     assert!(contents(&a).is_empty());
     assert!(contents(&b).is_empty());
+}
+
+#[tokio::test]
+async fn project_removal_keeps_a_matching_copy_an_unlisted_computer_wrote_last() {
+    let hub = InMemoryHub::new();
+    let (a, b, writer) = (
+        Computer::new(&hub, 1),
+        Computer::new(&hub, 2),
+        Computer::new(&hub, 3),
+    );
+    let local = memory(&a, PROJECT, "Reviewed original.");
+    a.sync().await;
+    writer.sync().await;
+    writer.execute("UPDATE memories SET content = 'Rewrite.'");
+    writer.sync().await;
+    writer.execute("UPDATE memories SET content = 'Reviewed original.'");
+    writer.sync().await;
+    a.sync().await;
+    b.sync().await;
+    issue(&a, local, &[box_of(1), box_of(2)]);
+    a.sync().await;
+    b.sync().await;
+    writer.sync().await;
+    assert_eq!(contents(&writer), ["Reviewed original."]);
+    assert_eq!(
+        writer.texts("SELECT state FROM project_removal_tombstones"),
+        ["kept"]
+    );
+    // The kept copy is sent again, and the computers that removed that very
+    // content pass it over.
+    a.sync().await;
+    b.sync().await;
+    assert!(contents(&a).is_empty());
+    assert!(contents(&b).is_empty());
+}
+
+#[tokio::test]
+async fn project_removal_keeps_a_matching_copy_whose_writer_can_no_longer_be_read() {
+    let hub = InMemoryHub::new();
+    let (a, late) = (Computer::new(&hub, 1), Computer::new(&hub, 3));
+    let local = memory(&a, PROJECT, "Reviewed original.");
+    a.sync().await;
+    let deciding = hub.messages().last().unwrap().seq;
+    memory(&a, "pj-other", "Another project's fact.");
+    a.sync().await;
+    late.sync().await;
+    hub.forget(deciding);
+    issue(&a, local, &[box_of(1), box_of(2)]);
+    a.sync().await;
+    late.sync().await;
+    assert_eq!(
+        contents(&late),
+        ["Reviewed original.", "Another project's fact."]
+    );
 }
 
 #[tokio::test]
@@ -261,16 +325,15 @@ async fn project_removal_accepts_a_revert_after_applying_different_content() {
     a.sync().await;
     b.sync().await;
     editor.sync().await;
+    // The editor changes its copy before the removal reaches it, so the
+    // removal finds a change of its own there and keeps the row.
+    editor.execute("UPDATE memories SET content = 'Rewrite.'");
     issue(&a, local, &[box_of(1), box_of(2)]);
-    a.sync().await;
-    b.sync().await;
-    editor.sync().await;
     a.sync().await;
     b.sync().await;
     assert!(contents(&a).is_empty());
     assert!(contents(&b).is_empty());
 
-    editor.execute("UPDATE memories SET content = 'Rewrite.'");
     editor.sync().await;
     a.sync().await;
     b.sync().await;
