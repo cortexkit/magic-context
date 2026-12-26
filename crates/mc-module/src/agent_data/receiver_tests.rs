@@ -30,7 +30,7 @@ const BACK: &str = "fedcba9876543210fedcba9876543210";
 const THIRD: &str = "00112233445566778899aabbccddeeff";
 const RUNNER: &str = "thalamus-harness";
 const HARNESS: &str = "pi";
-const PROJECT: &str = "pj-0123456789abcdef";
+const PROJECT: &str = "git:proj";
 const OTHER_PROJECT: &str = "git:other";
 
 #[path = "receiver_samples_tests.rs"]

@@ -8,7 +8,9 @@ model was a stand-in and every word is invented.
   the parts numbered 41 to 100.
 - `old-store.sql`: the chat's rows in the plugin's store (schema 95), without
   the original texts of its dropped parts. It has two summaries, of the messages
-  1 to 21 and 22 to 45, and 59 numbered parts.
+  1 to 21 and 22 to 45, and 59 numbered parts. The store's triggers have made
+  the chat's `session_meta` row by the time it is inserted, so that row replaces
+  theirs.
 
 Pi's compaction markers and status lines are in the session file and not in the
 list: they are no messages, and the plugin counted none of them.

@@ -5,6 +5,9 @@
 
 use super::*;
 
+/// A project of today: `projects.list` leaves the old keys out.
+const PROJECT: &str = "pj-0123456789abcdef";
+
 fn occipital() -> subc_protocol::Principal {
     subc_protocol::Principal::Reserved {
         module_id: "occipital".into(),

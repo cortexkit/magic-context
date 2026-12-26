@@ -1,0 +1,44 @@
+{
+  "name": "projects-list",
+  "request": {
+    "method": "projects.list",
+    "params": {}
+  },
+  "response": {
+    "as_of_ms": 1700000000000,
+    "op": "projects.list",
+    "projects": [
+      {
+        "changed_at": 1700864000000,
+        "memories": {
+          "active": 0,
+          "archived": 0,
+          "permanent": 0
+        },
+        "notes": 1,
+        "project": "pj-notes-only"
+      },
+      {
+        "changed_at": 1700777600000,
+        "memories": {
+          "active": 1,
+          "archived": 1,
+          "permanent": 0
+        },
+        "notes": 1,
+        "project": "pj-removed"
+      },
+      {
+        "changed_at": 1700003690000,
+        "memories": {
+          "active": 5,
+          "archived": 2,
+          "permanent": 1
+        },
+        "notes": 4,
+        "project": "pj-sample"
+      }
+    ],
+    "schema": 1
+  }
+}
