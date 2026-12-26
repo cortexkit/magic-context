@@ -294,6 +294,19 @@ pub struct Store {
     pub(crate) path: PathBuf,
 }
 
+/// Lock what the store remembers of its last saves. A panic while one chat's
+/// state was encoded or written leaves the lock poisoned. What was remembered
+/// then only saves work, so it starts empty again, and the next chat's save
+/// goes on instead of failing with the chat that panicked.
+fn lock_memory<T: Default>(memory: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    memory.lock().unwrap_or_else(|poisoned| {
+        memory.clear_poison();
+        let mut held = poisoned.into_inner();
+        *held = T::default();
+        held
+    })
+}
+
 /// The state the store saved last, and whose it is.
 struct LastSaved {
     key: SessionRef,
@@ -1066,8 +1079,8 @@ impl Store {
     }
 
     fn clear_session_with(&self, key: &SessionRef, overwrite: bool) -> Result<u64, String> {
-        let mut saved = self.last_saved.lock().expect("last saved session state");
-        let mut cached = self.text_cache.lock().expect("store text cache");
+        let mut saved = lock_memory(&self.last_saved);
+        let mut cached = lock_memory(&self.text_cache);
         let mut connection = self.lock();
         let removed = if overwrite {
             let before: i64 = connection
@@ -1161,8 +1174,8 @@ impl Store {
             why,
             damaged: false,
         })?;
-        let mut saved = self.last_saved.lock().expect("last saved session state");
-        let mut cached = self.text_cache.lock().expect("store text cache");
+        let mut saved = lock_memory(&self.last_saved);
+        let mut cached = lock_memory(&self.text_cache);
         let mut connection = self.lock();
         let set_aside = saved_state::set_aside(&mut connection, key)?;
         // Both may name rows that have just changed or are known to be gone.
@@ -1367,7 +1380,7 @@ impl Store {
                 self.save_app_decisions(key, decisions)
             },
         };
-        let mut saved = self.last_saved.lock().expect("last saved session state");
+        let mut saved = lock_memory(&self.last_saved);
         if move_checksum.is_none()
             && saved
                 .as_ref()
@@ -1375,7 +1388,7 @@ impl Store {
         {
             return Ok(decisions_alone());
         }
-        let mut cached = self.text_cache.lock().expect("store text cache");
+        let mut cached = lock_memory(&self.text_cache);
         let mut next_cache = cached.clone();
         #[cfg(test)]
         let legacy = self.legacy_v3;

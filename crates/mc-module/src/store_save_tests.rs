@@ -92,3 +92,29 @@ fn a_state_is_saved_although_its_view_decisions_cannot_be() {
         .unwrap();
     assert_eq!(store.app_decisions(&key), [record]);
 }
+
+/// A panic while one chat's state is saved holds every lock of the store. The
+/// other chats are saved as before, and so is that chat's next state.
+#[test]
+fn a_panic_in_one_chats_save_leaves_the_other_chats_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+    let one = SessionRef::new("runner", "pi", "one");
+    let two = SessionRef::new("runner", "pi", "two");
+    let head = with_head("shared history ", 1);
+    store.save(&one, &head).unwrap();
+    BEFORE_SAVE.set(Some(Box::new(|_| panic!("the save of one chat"))));
+    let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        store.save(&one, &with_head("shared history ", 2))
+    }));
+    assert!(ended.is_err());
+    assert!(store.last_saved.is_poisoned() && store.text_cache.is_poisoned());
+
+    store.save(&two, &head).unwrap();
+    assert_eq!(store.load(&two), Some(head));
+    let newer = with_head("newer history ", 3);
+    store.save(&one, &newer).unwrap();
+    assert_eq!(store.load(&one), Some(newer));
+    assert!(!store.last_saved.is_poisoned() && !store.text_cache.is_poisoned());
+    store.clear_session(&two).unwrap();
+}

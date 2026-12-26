@@ -57,8 +57,19 @@ fn reference(text: &str) -> Option<Value> {
     })
 }
 
-pub(crate) fn encode(
-    state: &crate::store::Durable,
+/// Empties this thread's encoder slot when a save's encoding ends, also when
+/// serializing the state panicked: the thread goes on with other chats' saves,
+/// which need the slot free.
+struct EmptiesSlot;
+
+impl Drop for EmptiesSlot {
+    fn drop(&mut self) {
+        ENCODER.with(|slot| drop(slot.borrow_mut().take()));
+    }
+}
+
+pub(crate) fn encode<T: Serialize>(
+    state: &T,
     cache: &mut Cache,
 ) -> (String, Vec<(String, String)>, BTreeSet<String>) {
     ENCODER.with(|slot| {
@@ -69,6 +80,7 @@ pub(crate) fn encode(
             used: BTreeSet::new(),
         });
     });
+    let _emptied = EmptiesSlot;
     let text = serde_json::to_string(state).expect("state serializes");
     let encoding = ENCODER.with(|slot| slot.borrow_mut().take().unwrap());
     *cache = encoding.cache;
@@ -353,4 +365,26 @@ pub(crate) fn migrate(connection: &Connection) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Panics;
+
+    impl Serialize for Panics {
+        fn serialize<S: Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+            panic!("a state that can't be serialized");
+        }
+    }
+
+    #[test]
+    fn a_state_that_panics_leaves_the_encoder_free_for_the_next_one() {
+        let ended = std::panic::catch_unwind(|| encode(&Panics, &mut Cache::default()));
+        assert!(ended.is_err());
+        assert!(!encoding());
+        assert_eq!(encode(&"next", &mut Cache::default()).0, "\"next\"");
+        assert!(!encoding());
+    }
 }
