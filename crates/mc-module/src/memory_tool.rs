@@ -727,12 +727,20 @@ fn mutate(
             },
             changed,
         }),
-        Err(MutationError::Refused(Refused::Duplicate(id))) => Err(match operation {
-            Operation::Merge => format!(
-                "Error: Memory content already exists as ID {id}; update or archive existing duplicates instead."
-            ),
-            _ => format!("Error: Memory content already exists as ID {id}; merge or archive duplicates instead."),
-        }),
+        Err(MutationError::Refused(Refused::Duplicate(id))) => {
+            // Nobody reads a memory that has ended, so merging with it or
+            // archiving it would not make the text visible.
+            let ended = memory_writes::has_ended(conn, id).map_err(store)?;
+            Err(match operation {
+                _ if ended => format!(
+                    "Error: Memory content already exists as ID {id}, which has ended and is not shown; save the text with action 'write' to show it again."
+                ),
+                Operation::Merge => format!(
+                    "Error: Memory content already exists as ID {id}; update or archive existing duplicates instead."
+                ),
+                _ => format!("Error: Memory content already exists as ID {id}; merge or archive duplicates instead."),
+            })
+        }
         Err(MutationError::Refused(Refused::MissingTarget(id))) => Err(missing_target(operation, id)),
         Err(MutationError::Refused(Refused::Pending(reason))) => Err(match operation {
             Operation::Update => format!("Error: {reason}; memory [ID: {}] is unchanged.", ids[0]),

@@ -28,8 +28,9 @@ use crate::memory_writes::{
 /// don't let a new row be filed under its tag.
 pub const NOT_IN_PROFILE: &str = "category_not_in_profile";
 
-/// The reason a revision is refused whose text another live memory of the
-/// category already has. The receipt names that memory.
+/// The reason a revision is refused whose text another memory of the category
+/// already has, one that readers still see or one hidden from this session.
+/// The receipt names that memory.
 pub const TEXT_REPEATS: &str = "text_already_stored";
 
 /// What a decision did, in the plugin's `ApplierReceipt` shape, so either
@@ -379,6 +380,17 @@ fn carry_evidence(tx: &Transaction, snapshot: &Value) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Count memory `id` as seen once more, at its next revision.
+fn seen_again(tx: &Transaction, id: i64) -> rusqlite::Result<()> {
+    tx.execute(
+        "UPDATE memories SET seen_count = seen_count + 1, last_seen_at = ?2, updated_at = ?2,
+                revision = revision + 1
+         WHERE id = ?1",
+        params![id, now_ms()],
+    )?;
+    Ok(())
+}
+
 /// Admit a candidate fact (`applyMemoryAdmission` for `new` and `conflict`):
 /// a live memory with the same text in the category is seen once more
 /// instead of a new one, and shown again if it had ended; an archived match,
@@ -520,12 +532,7 @@ pub(super) fn admit_as(
         let memory_id = match &matched {
             Some(matched) => {
                 let ended = crate::memory_writes::has_ended(tx, matched.id)?;
-                tx.execute(
-                    "UPDATE memories SET seen_count = seen_count + 1, last_seen_at = ?2, updated_at = ?2,
-                            revision = revision + 1
-                     WHERE id = ?1",
-                    params![matched.id, now_ms()],
-                )?;
+                seen_again(tx, matched.id)?;
                 // No second row can hold the text, so the one that ended takes
                 // the end date a new one would have had.
                 if ended {
@@ -709,9 +716,11 @@ pub fn revision_failed(
 /// rewrites the survivor and archives the other sources as superseded by
 /// it; `replaces` inserts a new memory and archives the source as superseded
 /// by it. A text another live memory of the category already has is refused,
-/// and the fact stays pending with that memory named. Kept clauses keep their
-/// evidence, and the survivor inherits the sources' safety assessment. An
-/// `edit` or `replaces` writes the fact the summarized session learned, so its
+/// and the fact stays pending with that memory named. When that memory has
+/// passed its end, so that nobody reads it, it is shown again instead and
+/// becomes the survivor that every source is archived for. Kept clauses keep
+/// their evidence, and the survivor inherits the sources' safety assessment.
+/// An `edit` or `replaces` writes the fact the summarized session learned, so its
 /// memory records `line`, that session folder's git line; a `merge` survivor
 /// carries the line its sources share, or none ([`crate::memory_line`]). It
 /// ends when the last of its sources would, unless the merged text states an
@@ -833,7 +842,22 @@ pub(super) fn commit_revision_as(
     )?
     // The other sources are archived below, before the text is written.
     .filter(|id| !source_ids.contains(id));
-    if let Some(repeated) = repeated {
+    // A repeat that has ended is hidden from every reader. Refusing the
+    // decision would keep the old text in the memory block and the right one
+    // out of it, and the receipt is final. So the ended memory is shown again
+    // and takes the sources' place, unless this session may not see it.
+    let ended = match repeated {
+        Some(id) if crate::memory_writes::has_ended(tx, id)? => match reader {
+            Some(reader) => crate::memory_writes::get_agent_memory(tx, id, reader)?,
+            None => get_memory(tx, id)?,
+        },
+        _ => None,
+    };
+    let ended_before = match &ended {
+        Some(ended) => history_snapshot(tx, ended.id)?,
+        None => None,
+    };
+    if let Some(repeated) = repeated.filter(|_| ended.is_none()) {
         return Ok(record(
             tx,
             &request,
@@ -849,7 +873,9 @@ pub(super) fn commit_revision_as(
     // the survivor takes. Each memory's revision rises before the rest of its
     // change, so the whole change is captured for the user's other computers
     // under that one new revision ([`crate::replica`]).
-    let replaced = |source: &Source| decision.action == "replaces" || source.id != survivor.id;
+    let replaced = |source: &Source| {
+        ended.is_some() || decision.action == "replaces" || source.id != survivor.id
+    };
     for source in current.iter().filter(|source| replaced(source)) {
         let row = get_memory(tx, source.id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
         tx.execute(
@@ -862,7 +888,29 @@ pub(super) fn commit_revision_as(
             params![source.id],
         )?;
     }
-    let survivor_id = if decision.action == "replaces" {
+    let survivor_id = if let Some(ended) = &ended {
+        seen_again(tx, ended.id)?;
+        if let Some(before) = &ended_before {
+            carry_evidence(tx, before)?;
+        }
+        // It ends when the last source would, as any survivor does. If the
+        // sources have ended too, that would hide it again, so it takes the
+        // end a new memory would have.
+        let expiry = match crate::memory_levels::Expiry::replacing_rows(tx, &source_ids)? {
+            crate::memory_levels::Expiry::At(end) if end <= now_ms() => {
+                crate::memory_levels::Expiry::of_category(
+                    crate::memory_levels::categories(authority),
+                    &survivor.category,
+                )
+            }
+            expiry => expiry,
+        };
+        crate::memory_writes::renew_end(tx, ended.id, expiry)?;
+        if let Some(date) = &decision.expires {
+            set_end_date(tx, ended.id, date)?;
+        }
+        ended.id
+    } else if decision.action == "replaces" {
         let expires: Option<i64> = tx.query_row(
             "SELECT expires_at FROM memories WHERE id = ?1",
             params![survivor.id],
@@ -905,7 +953,9 @@ pub(super) fn commit_revision_as(
     } else {
         survivor.id
     };
-    let survivor_revision = if decision.action == "replaces" {
+    let survivor_revision = if let Some(ended) = &ended {
+        ended.revision + 1
+    } else if decision.action == "replaces" {
         1
     } else {
         decision
@@ -967,8 +1017,9 @@ pub(super) fn commit_revision_as(
             .filter_map(|(_, json)| serde_json::from_str(json).ok())
             .collect();
         if !evidence.is_empty() {
+            // A memory shown again kept the evidence it had for its text.
             tx.execute(
-                "INSERT INTO memory_clause_evidence(memory_id, revision, clause_ordinal, text_hash, evidence_json)
+                "INSERT OR IGNORE INTO memory_clause_evidence(memory_id, revision, clause_ordinal, text_hash, evidence_json)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![survivor_id, survivor_revision, clause.ordinal as i64, hash, Value::from(evidence).to_string()],
             )?;
@@ -976,13 +1027,19 @@ pub(super) fn commit_revision_as(
     }
     crate::memory_line::stamp(tx, survivor_id, line.as_ref())?;
     crate::memory_writes::inherit_sensitivity(tx, survivor_id, &source_ids)?;
-    crate::memory_writes::inherit_safety(tx, survivor_id, &source_ids)?;
+    // A memory shown again keeps the assessment it had, besides the sources'.
+    let assessed: Vec<i64> = source_ids
+        .iter()
+        .copied()
+        .chain(ended.iter().map(|ended| ended.id))
+        .collect();
+    crate::memory_writes::inherit_safety(tx, survivor_id, &assessed)?;
     let mut after: Vec<Option<Value>> = Vec::new();
     for source in &current {
         after.push(history_snapshot(tx, source.id)?);
     }
     if !current.iter().any(|source| source.id == survivor_id) {
-        before.push(None);
+        before.push(ended_before);
         after.push(history_snapshot(tx, survivor_id)?);
     }
     let scope = if crate::memory_levels::is_agent_staging_key(request.project)

@@ -240,3 +240,51 @@ fn a_memory_whose_category_ended_it_loses_an_undated_condition_too() {
     assert_eq!(text.matches("Uploads are capped").count(), 2, "{text}");
     assert!(!text.contains("until:"), "{text}");
 }
+
+/// An agent's update, merge or restore to a text whose memory has ended names
+/// a memory it can't see, so the answer says how to make it visible, and that
+/// works.
+#[test]
+fn an_answer_that_names_an_ended_memory_says_how_to_show_it() {
+    let tool = |conn: &mut Connection, input: Value| crate::memory_tool::run(conn, &WHO, &input);
+    let text = "Uploads are capped at 5 MB.";
+    for action in ["update", "merge", "restore"] {
+        let mut conn = ContextDb::fresh_in_memory();
+        let ids = ["The cap is 1 MB.", "There is a cap."].map(|text| {
+            save(&mut conn, &WHO, "CONSTRAINTS", text)
+                .unwrap()
+                .memory_id
+                .unwrap()
+        });
+        let input = match action {
+            "update" => json!({"action": action, "ids": ids[..1], "content": text}),
+            "merge" => json!({"action": action, "ids": ids, "content": text}),
+            _ => {
+                // The archived one held the text first.
+                let write = json!({"action": "update", "ids": ids[..1], "content": text});
+                tool(&mut conn, write).unwrap();
+                tool(&mut conn, json!({"action": "archive", "ids": ids[..1]})).unwrap();
+                let update = json!({"action": "update", "ids": ids[1..], "content": text});
+                tool(&mut conn, update).unwrap();
+                json!({"action": action, "ids": ids[..1]})
+            }
+        };
+        let holder = if action == "restore" {
+            ids[1]
+        } else {
+            write(&mut conn, &WHO)
+        };
+        let refused = tool(&mut conn, input.clone()).unwrap_err();
+        assert!(!refused.contains("has ended"), "{refused}");
+        set_end(&conn, holder, 1);
+        let refused = tool(&mut conn, input).unwrap_err();
+        assert!(
+            refused.contains(&format!("as ID {holder}, which has ended"))
+                && refused.contains("action 'write' to show it again"),
+            "{action}: {refused}"
+        );
+        let write = json!({"action": "write", "category": "CONSTRAINTS", "content": text});
+        tool(&mut conn, write).unwrap();
+        assert_eq!(end(&conn, holder), None, "{action}");
+    }
+}

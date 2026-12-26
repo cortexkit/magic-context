@@ -104,6 +104,11 @@ pub(crate) fn restore(
         {
             return Err(refuse("this text is already stored"));
         }
+        if super::has_ended(&tx, duplicate).map_err(store)? {
+            return Err(refuse(&format!(
+                "the same text is stored as ID {duplicate}, which has ended and is not shown; save the text with action 'write' to show it again"
+            )));
+        }
         return Err(refuse(&format!("the same text is live as ID {duplicate}")));
     }
 
