@@ -117,7 +117,7 @@ export const COMMAND_HELP: Readonly<Record<string, CommandHelp>> = {
         description: `Alias for doctor merge-identities. ${mergeIdentityHelp.description}`,
     },
     "doctor migrate": {
-        description: "Copy an OpenCode 1 session into a new Pi or Oh My Pi session.",
+        description: "Copy an OpenCode session into a new Pi or Oh My Pi session.",
         writes: "Creates a session JSONL file and copies Magic Context summaries and facts into context.db under the new session ID.",
         details:
             "Keeps text, reasoning text, tool calls and results, and token counts. It omits file contents and reasoning signatures. If interrupted, the next migration or plain doctor run resumes or cleans up the incomplete copy.",

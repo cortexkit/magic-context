@@ -2,7 +2,10 @@ import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, renameSync, unlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { getMagicContextStorageDir } from "@magic-context/core/shared/data-path";
-import { assertOpenCodeStoreGeneration } from "@magic-context/core/shared/opencode-db-path";
+import {
+    assertOpenCodeStoreGeneration,
+    isOpenCodeV2Store,
+} from "@magic-context/core/shared/opencode-db-path";
 import type { Database as DatabaseType } from "@magic-context/core/shared/sqlite";
 import { writeFileAtomic } from "../lib/atomic-write";
 import { helpHint, renderHelp } from "../lib/cli-help";
@@ -14,20 +17,27 @@ import {
     openExistingDatabase,
 } from "../lib/database-access";
 import { getOpenCodeDatabasePath, projectPathToPiSessionSlug } from "../lib/migration-paths";
+import {
+    type SourceMessageRow as OpenCodeMessageRow,
+    type SourcePartRow as OpenCodePartRow,
+    type SourceSessionRow as OpenCodeSessionRow,
+    readSourceChat,
+    type SourceChat,
+} from "../lib/opencode-chat";
 import { getOmpSessionsRoot, getPiSessionsRoot } from "../lib/paths";
 import { assertNoUnmigratedAuthority } from "../lib/single-store-safety";
 
 export interface MigrateOpenCodeSessionToPiOptions {
     /**
-     * OpenCode source DB handle. Read-only operations: session, message,
-     * part rows. Owns nothing about Magic Context state — that lives in
-     * the cortexkit DB below.
+     * OpenCode source DB handle, only read. A chat that OpenCode 2 holds is read
+     * through a second connection, so its store must be a file. Owns nothing
+     * about Magic Context state — that lives in the cortexkit DB below.
      */
     db?: DatabaseLike;
     /**
      * Magic Context shared-DB handle (`~/.local/share/cortexkit/magic-context/context.db`).
-     * The migrator reads source compartments + facts under
-     * `harness='opencode'` keyed by source session_id and writes copies
+     * The migrator reads source compartments + facts under both OpenCode
+     * labels keyed by source session_id and writes copies
      * keyed by the new session_id under the target harness. When omitted,
      * the migrator opens the canonical path read-write.
      *
@@ -142,27 +152,6 @@ type StatementLike<T = unknown> = {
     run(...params: unknown[]): unknown;
 };
 
-type OpenCodeSessionRow = {
-    id: string;
-    title?: string;
-    directory?: string;
-    path?: string | null;
-    time_created: number;
-};
-
-type OpenCodeMessageRow = {
-    id: string;
-    time_created: number;
-    data: string;
-};
-
-type OpenCodePartRow = {
-    id: string;
-    message_id: string;
-    time_created: number;
-    data: string;
-};
-
 type PiJson = Record<string, unknown>;
 
 type OpenCodeMessageTokens = {
@@ -238,7 +227,6 @@ const DEFAULT_PROVIDER = "openai-codex";
 const DEFAULT_MODEL = "gpt-5.5";
 const MIGRATION_COMPACTION_SUMMARY =
     "Magic Context compacted prior conversation. See <session-history> block for the structured summary.";
-const PART_LOOKUP_CHUNK_SIZE = 900;
 /**
  * Directory name for staged migration JSONL, created as a SIBLING of the
  * target sessions root (e.g. `~/.pi/agent/.mc-migrations` for the default Pi
@@ -845,51 +833,17 @@ function buildPiEntries(params: {
     };
 }
 
-function fetchRows(db: DatabaseLike, sessionId: string, maxMessages: number | undefined) {
+function fetchRows(
+    db: DatabaseLike,
+    sessionId: string,
+    maxMessages: number | undefined,
+): SourceChat {
     db.exec("PRAGMA busy_timeout=5000");
     db.exec("BEGIN DEFERRED");
     try {
-        const session = stmt<OpenCodeSessionRow>(
-            db,
-            "SELECT id, title, directory, path, time_created FROM session WHERE id = ?",
-        ).get(sessionId);
-        if (!session) throw new Error(`OpenCode session not found: ${sessionId}`);
-
-        const sourceMessageCount =
-            stmt<{ count: number }>(
-                db,
-                "SELECT COUNT(*) AS count FROM message WHERE session_id = ?",
-            ).get(sessionId)?.count ?? 0;
-
-        const limitClause = maxMessages ? "LIMIT ?" : "";
-        const params = maxMessages ? [sessionId, maxMessages] : [sessionId];
-        const newestFirst = stmt<OpenCodeMessageRow>(
-            db,
-            `SELECT id, time_created, data FROM message WHERE session_id = ? ORDER BY time_created DESC, id DESC ${limitClause}`,
-        ).all(...params);
-        const messages = newestFirst.reverse();
-        const ids = messages.map((row) => row.id);
-        const parts: OpenCodePartRow[] = [];
-        // Keep every lookup inside this deferred transaction while bounding each
-        // IN list below SQLite's conservative 999-variable configurations.
-        for (let offset = 0; offset < ids.length; offset += PART_LOOKUP_CHUNK_SIZE) {
-            const chunk = ids.slice(offset, offset + PART_LOOKUP_CHUNK_SIZE);
-            parts.push(
-                ...stmt<OpenCodePartRow>(
-                    db,
-                    `SELECT id, message_id, time_created, data FROM part WHERE message_id IN (${chunk.map(() => "?").join(",")})`,
-                ).all(...chunk),
-            );
-        }
-        parts.sort((left, right) => {
-            if (left.time_created !== right.time_created) {
-                return left.time_created - right.time_created;
-            }
-            return left.id < right.id ? -1 : left.id > right.id ? 1 : 0;
-        });
-
+        const chat = readSourceChat(db, sessionId, maxMessages);
         db.exec("COMMIT");
-        return { session, sourceMessageCount, messages, parts };
+        return chat;
     } catch (error) {
         try {
             db.exec("ROLLBACK");
@@ -1093,23 +1047,32 @@ function copyMagicContextState(args: {
     now: number;
     dryRun: boolean;
 }): CopyMagicContextStatePlan {
+    // A chat that went on in OpenCode 2 has the older rows under `opencode` and the newer
+    // ones under `opencode2`. One sequence counts through both.
     const sourceCompartments = stmt<CortexkitCompartmentRow>(
         args.cortexkitDb,
         `SELECT sequence, start_message, end_message, start_message_id, end_message_id,
               title, content, created_at,
               p1, p2, p3, p4, importance, episode_type, legacy
          FROM compartments
-        WHERE session_id = ? AND harness = 'opencode'
+        WHERE session_id = ? AND harness IN ('opencode', 'opencode2')
      ORDER BY sequence ASC`,
     ).all(args.sourceSessionId);
 
+    const seenFacts = new Set<string>();
     const sourceFacts = stmt<CortexkitSessionFactRow>(
         args.cortexkitDb,
         `SELECT category, content, created_at, updated_at
          FROM session_facts
-        WHERE session_id = ? AND harness = 'opencode'
+        WHERE session_id = ? AND harness IN ('opencode', 'opencode2')
      ORDER BY category ASC, id ASC`,
-    ).all(args.sourceSessionId);
+    )
+        .all(args.sourceSessionId)
+        .filter((fact) => {
+            // Both labels can hold the same fact.
+            const key = JSON.stringify([fact.category, fact.content]);
+            return !seenFacts.has(key) && Boolean(seenFacts.add(key));
+        });
 
     const source: SourceMessageMap = {
         messageIds: args.sourceMessageIds,
@@ -1418,7 +1381,7 @@ export function migrateOpenCodeSessionToPi(
     if (db === null) {
         throw new Error(`OpenCode database not found at ${opencodeDbPath}; nothing to migrate.`);
     }
-    assertOpenCodeStoreGeneration(db, "v1", opencodeDbPath);
+    if (!isOpenCodeV2Store(db)) assertOpenCodeStoreGeneration(db, "v1", opencodeDbPath);
 
     // Cortexkit DB: when not provided explicitly, open the canonical
     // shared DB read-write (we'll INSERT into compartments + session_facts).
