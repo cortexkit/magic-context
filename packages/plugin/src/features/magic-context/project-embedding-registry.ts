@@ -11,6 +11,7 @@ import { drainBackgroundBatches } from "../../shared/background-batch-drain";
 import { isEmbeddingHostBusy } from "../../shared/embedding-activity";
 import { log } from "../../shared/logger";
 import type { Database, Statement as PreparedStatement } from "../../shared/sqlite";
+import { isTransientSqliteError, withSqliteBackgroundWriter } from "../../shared/sqlite";
 import { logSlowWriteTransaction } from "../../shared/write-transaction-timing";
 import { createChunkEmbeddingWriter } from "./chunk-embedding-writer";
 import {
@@ -112,6 +113,7 @@ const COMMIT_DRAIN_BATCH_SIZE = 16;
 const COMMIT_DRAIN_MAX_PER_SWEEP = 500;
 const CHUNK_DRAIN_BATCH_SIZE = 8;
 const CHUNK_DRAIN_MAX_PER_SWEEP = CHUNK_DRAIN_BATCH_SIZE;
+const EMBEDDING_IDENTITY_REFRESH_MS = 24 * 60 * 60 * 1000;
 const EMBEDDING_IDENTITY_GC_GRACE_MS = 14 * 24 * 60 * 60 * 1000;
 const STALE_EMBEDDING_GC_BATCH_SIZE = 25;
 // Hard cap on embedding-window texts sent in ONE provider call. Deliberately
@@ -960,7 +962,9 @@ function getUpsertActiveIdentityStatement(db: Database): PreparedStatement {
             `INSERT INTO embedding_identity_active (project_path, scope, model_id, last_active_at)
              VALUES (?, ?, ?, ?)
              ON CONFLICT(project_path, scope, model_id) DO UPDATE SET
-                 last_active_at = excluded.last_active_at`,
+                  last_active_at = excluded.last_active_at
+             WHERE embedding_identity_active.last_active_at <=
+                  excluded.last_active_at - ${EMBEDDING_IDENTITY_REFRESH_MS}`,
         );
         upsertActiveIdentityStatements.set(db, stmt);
     }
@@ -1022,6 +1026,36 @@ function recordScopeActiveIdentity(
     getUpsertActiveIdentityStatement(db).run(projectIdentity, scope, modelId, now);
 }
 
+function refreshActiveEmbeddingIdentities(
+    db: Database,
+    projectIdentity: string,
+    due: Array<{ scope: EmbeddingIdentityScope; model: string }>,
+    now: number,
+): boolean {
+    if (due.length === 0) return false;
+    try {
+        // Check the cutoff again under the write lock: another host may have refreshed it.
+        return withSqliteBackgroundWriter(
+            () =>
+                db
+                    .prepare(
+                        `UPDATE embedding_identity_active SET last_active_at = ?
+                         WHERE project_path = ? AND last_active_at <= ?
+                           AND (scope, model_id) IN (VALUES ${due.map(() => "(?, ?)").join(", ")})`,
+                    )
+                    .run(
+                        now,
+                        projectIdentity,
+                        now - EMBEDDING_IDENTITY_REFRESH_MS,
+                        ...due.flatMap(({ scope, model }) => [scope, model]),
+                    ).changes > 0,
+        );
+    } catch (error) {
+        if (isTransientSqliteError(error)) return false;
+        throw error;
+    }
+}
+
 const legacyDiscoveryComplete = new WeakMap<Database, Set<string>>();
 const CHUNK_SCOPE_REPAIR_INTERVAL_MS = 15 * 60 * 1000;
 const chunkScopeRepairComplete = new WeakMap<
@@ -1045,8 +1079,15 @@ function recordActiveEmbeddingIdentity(
     if (features.memoryEnabled) scopes.push(["memory", currentProviderIdentity]);
     if (features.gitCommitEnabled) scopes.push(["commit", currentProviderIdentity]);
     const active = db.prepare(
-        "SELECT 1 FROM embedding_identity_active WHERE project_path = ? AND scope = ? AND model_id = ?",
+        "SELECT last_active_at FROM embedding_identity_active WHERE project_path = ? AND scope = ? AND model_id = ?",
     );
+    const markers = scopes.map(([scope, model]) => ({
+        scope,
+        model,
+        lastActiveAt: (
+            active.get(projectIdentity, scope, model) as { last_active_at: number } | null
+        )?.last_active_at,
+    }));
     let discovered = legacyDiscoveryComplete.get(db);
     if (!discovered) {
         discovered = new Set();
@@ -1059,13 +1100,12 @@ function recordActiveEmbeddingIdentity(
     // after its discovery query returned no rows; while the query still returns
     // rows, the scope is queried again on the next registration. The set lives
     // in memory, so a restarted process starts discovery over.
-    const legacy = scopes
+    const legacy = markers
         .filter(
-            ([scope, model]) =>
-                !discovered.has(discoveryKey(scope, model)) ||
-                !active.get(projectIdentity, scope, model),
+            ({ scope, model, lastActiveAt }) =>
+                !discovered.has(discoveryKey(scope, model)) || lastActiveAt === undefined,
         )
-        .map(([scope, model]) => ({
+        .map(({ scope, model }) => ({
             scope,
             model,
             rows: getBackfillActiveIdentityStatement(db, scope).all(
@@ -1101,16 +1141,20 @@ function recordActiveEmbeddingIdentity(
         if (completed.size >= 256) completed.delete(completed.keys().next().value as string);
         completed.set(repairKey, { revision: repairRevision, completedAt: chunkScopeRepairNow() });
     }
+    const now = Date.now();
     if (
         legacy.every(({ rows }) => rows.length === 0) &&
-        scopes.every(([scope, model]) => active.get(projectIdentity, scope, model)) &&
+        markers.every(({ lastActiveAt }) => lastActiveAt !== undefined) &&
         repairIds.length === 0
     ) {
         for (const { scope, model } of legacy) discovered.add(discoveryKey(scope, model));
-        return false;
+        const due = markers.filter(
+            ({ lastActiveAt }) =>
+                lastActiveAt !== undefined && lastActiveAt <= now - EMBEDDING_IDENTITY_REFRESH_MS,
+        );
+        return refreshActiveEmbeddingIdentities(db, projectIdentity, due, now);
     }
 
-    const now = Date.now();
     db.exec("BEGIN IMMEDIATE");
     const transactionStartedAt = performance.now();
     try {

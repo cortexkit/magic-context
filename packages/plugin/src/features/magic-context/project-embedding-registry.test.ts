@@ -1415,6 +1415,106 @@ describe("project embedding registry", () => {
         expect(loadAllEmbeddings(db, projectIdentity, restored.modelId).has(memory.id)).toBe(true);
     });
 
+    describe("embedding identity activity", () => {
+        const DAY_MS = 24 * 60 * 60 * 1000;
+        const now = Date.UTC(2026, 11, 26, 10);
+        const features = { memoryEnabled: true, gitCommitEnabled: true };
+
+        const register = (db: Database, project: string, model = "original") =>
+            registerProjectEmbedding(db, project, localConfig(model), features, "/repo");
+        const activity = (db: Database, project: string) =>
+            db
+                .prepare(
+                    "SELECT last_active_at FROM embedding_identity_active WHERE project_path = ? ORDER BY scope",
+                )
+                .all(project)
+                .map((row) => (row as { last_active_at: number }).last_active_at);
+
+        it("refreshes a 13-day-old active identity and preserves its vectors after a switch", () => {
+            const db = useTempDb();
+            const project = "git:refresh-active";
+            const clock = spyOn(Date, "now").mockReturnValue(now - 13 * DAY_MS);
+            try {
+                const original = register(db, project);
+                const memory = insertMemory(db, {
+                    projectPath: project,
+                    category: "CONSTRAINTS",
+                    content: "Keep the vectors for the model that has been in use.",
+                });
+                saveEmbedding(db, memory.id, Float32Array.of(1, 0), original.modelId);
+
+                clock.mockReturnValue(now);
+                expect(register(db, project).generation).toBe(original.generation);
+                expect(activity(db, project)).toEqual([now, now, now]);
+
+                const switchedAt = now + 2 * DAY_MS;
+                clock.mockReturnValue(switchedAt);
+                register(db, project, "fallback");
+                expect(sweepStaleEmbeddingIdentitiesForProject(db, project, switchedAt)).toEqual({
+                    memoryRowsDeleted: 0,
+                    commitRowsDeleted: 0,
+                    chunkRowsDeleted: 0,
+                    trackingRowsDeleted: 0,
+                });
+                expect(loadAllEmbeddings(db, project, original.modelId).has(memory.id)).toBe(true);
+            } finally {
+                clock.mockRestore();
+            }
+        });
+
+        it("registers the same identity later that day without a write", () => {
+            const db = useTempDb();
+            const project = "git:refresh-read-only";
+            const clock = spyOn(Date, "now").mockReturnValue(now);
+            try {
+                register(db, project);
+                const totalChanges = db.prepare("SELECT total_changes() AS count");
+                const before = totalChanges.get();
+                const exec = spyOn(db, "exec");
+                try {
+                    clock.mockReturnValue(now + DAY_MS / 2);
+                    register(db, project);
+                    expect(activity(db, project)).toEqual([now, now, now]);
+                    expect(totalChanges.get()).toEqual(before);
+                    expect(exec.mock.calls).toEqual([]);
+                } finally {
+                    exec.mockRestore();
+                }
+            } finally {
+                clock.mockRestore();
+            }
+        });
+
+        it("defers a due identity refresh on a busy database without stopping registration", () => {
+            const db = useTempDb();
+            const project = "git:refresh-busy";
+            const originalActivity = now - 2 * DAY_MS;
+            const clock = spyOn(Date, "now").mockReturnValue(originalActivity);
+            const locker = new Database(getDatabasePath(db)!);
+            try {
+                const original = register(db, project);
+                clock.mockReturnValue(now);
+                const timeout = db.prepare("PRAGMA busy_timeout").get();
+                locker.exec("BEGIN IMMEDIATE");
+                const exec = spyOn(db, "exec");
+                try {
+                    expect(register(db, project).generation).toBe(original.generation);
+                    expect(activity(db, project)).toEqual(Array(3).fill(originalActivity));
+                    expect(exec).toHaveBeenCalledWith("PRAGMA busy_timeout=25");
+                    expect(db.prepare("PRAGMA busy_timeout").get()).toEqual(timeout);
+                } finally {
+                    exec.mockRestore();
+                    locker.exec("ROLLBACK");
+                }
+                register(db, project);
+                expect(activity(db, project)).toEqual([now, now, now]);
+            } finally {
+                locker.close();
+                clock.mockRestore();
+            }
+        });
+    });
+
     it("garbage-collects only stale inactive embedding identities after the grace window", async () => {
         const db = useTempDb();
         const projectIdentity = "git:gc";
