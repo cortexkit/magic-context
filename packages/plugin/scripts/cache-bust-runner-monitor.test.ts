@@ -852,7 +852,10 @@ test("rate break lists at most eight cold sessions in newest-first order", async
     expect(alert?.detail.split("cold returns (3h): ")[1]).toBe(expected.join(", "));
 });
 
-test("cursor expiry restarts from retained feed, records a gap, and old rows build state without waking", async () => {
+test.each([
+    "cursor_expired",
+    "invalid_request",
+])("a cursor refused with %s restarts from retained feed, records a gap, and old rows build state without waking", async (code) => {
     const s = scan([]);
     s.state.cursor = "too-old";
     const calls: (string | undefined)[] = [];
@@ -860,7 +863,7 @@ test("cursor expiry restarts from retained feed, records a gap, and old rows bui
         id: "astrocyte",
         read: async (after) => {
             calls.push(after);
-            if (after === "too-old") throw { code: "cursor_expired" };
+            if (after === "too-old") throw { code };
             return {
                 rows: after
                     ? []

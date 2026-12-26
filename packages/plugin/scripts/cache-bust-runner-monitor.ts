@@ -417,8 +417,13 @@ export async function scanRunnerFeed(args: {
         try {
             page = await source.read(state.cursor, Math.max(1, Math.min(2000, deadline - clock())));
         } catch (error) {
+            // `invalid_request` with a cursor means the same: an older Astrocyte
+            // refuses one that is ahead of its ledger, after a restored backup or
+            // an undone update.
             if (
-                (error as { code?: string }).code === "cursor_expired" &&
+                ["cursor_expired", "invalid_request"].includes(
+                    (error as { code?: string }).code ?? "",
+                ) &&
                 state.cursor !== undefined
             ) {
                 delete state.cursor;
