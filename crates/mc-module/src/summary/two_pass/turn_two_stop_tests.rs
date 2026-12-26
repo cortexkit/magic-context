@@ -964,7 +964,11 @@ async fn a_restart_during_a_check_is_free_and_the_check_is_found_again() {
                 .collect::<rusqlite::Result<_>>()
         })
         .unwrap();
-    assert_eq!(named, [Some(1), Some(1)], "one fact for each answered check");
+    assert_eq!(
+        named,
+        [Some(1), Some(1)],
+        "one fact for each answered check"
+    );
     let (sent, found) = (before.sends.lock().unwrap(), after.sends.lock().unwrap());
     assert_eq!(found.len(), 2, "the open check and the next one");
     assert_eq!(found[0].0, sent[1].0);
