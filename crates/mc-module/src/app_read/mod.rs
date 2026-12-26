@@ -772,6 +772,19 @@ impl AppRead {
         self.anew.take(key)
     }
 
+    /// Whether [`Self::wants_whole`] would answer yes, without answering for
+    /// any update.
+    pub(crate) fn asks_whole(&self, key: &SessionRef) -> bool {
+        self.anew.asked(key)
+    }
+
+    /// Name who tells a session's worker that its whole projection is wanted.
+    /// Called on the app-read thread, once for each time the session is asked
+    /// for it. The module sets this once, when it is built.
+    pub(crate) fn on_whole_wanted(&self, wake: Box<dyn Fn(&SessionRef) + Send + Sync>) {
+        self.anew.wake_with(wake);
+    }
+
     pub(crate) fn update_with_summarizer(
         &self,
         update: Update,

@@ -11,22 +11,35 @@ const IDLE_LIMIT: usize = 8;
 /// brings every row; until then the session's reads are refused. Shared with
 /// the workers, which take a session out when they send all of it.
 #[derive(Clone, Default)]
-pub(super) struct Anew(Arc<std::sync::Mutex<HashSet<SessionRef>>>);
+pub(super) struct Anew {
+    asked: Arc<std::sync::Mutex<HashSet<SessionRef>>>,
+    /// Tells a session's worker that it is asked, so the answer does not wait
+    /// for the session's next job, which may be the person's next message.
+    wake: Arc<std::sync::OnceLock<Wake>>,
+}
+
+type Wake = Box<dyn Fn(&SessionRef) + Send + Sync>;
 
 impl Anew {
     fn set(&self) -> std::sync::MutexGuard<'_, HashSet<SessionRef>> {
-        self.0
+        self.asked
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
     pub(super) fn ask(&self, key: SessionRef) {
-        self.set().insert(key);
+        let first = self.set().insert(key.clone());
+        if let Some(wake) = self.wake.get().filter(|_| first) {
+            wake(&key);
+        }
     }
     pub(super) fn asked(&self, key: &SessionRef) -> bool {
         self.set().contains(key)
     }
     pub(super) fn take(&self, key: &SessionRef) -> bool {
         self.set().remove(key)
+    }
+    pub(super) fn wake_with(&self, wake: Wake) {
+        let _ = self.wake.set(wake);
     }
 }
 

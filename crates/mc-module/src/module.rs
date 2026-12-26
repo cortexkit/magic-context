@@ -307,7 +307,9 @@ enum Job {
         cut: Option<String>,
         cause: Option<Dropped>,
     },
-    /// A timer queues a checkpoint job without owning the session or writing to storage.
+    /// A timer queues a checkpoint job without owning the session or writing to
+    /// storage. The app-read thread queues one when it wants the session's
+    /// whole projection.
     AppCheckpoint {
         flush: Option<oneshot::Sender<()>>,
     },
@@ -637,6 +639,19 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         None => Err(crate::context_read::transcript_pending()),
                     }
                 })
+            }));
+        let own = Arc::downgrade(&module.inner);
+        module
+            .inner
+            .app_read
+            .on_whole_wanted(Box::new(move |session: &SessionRef| {
+                let Some(inner) = own.upgrade() else { return };
+                let Ok(workers) = inner.workers.lock() else {
+                    return;
+                };
+                if let Some(Slot::Running(worker)) = workers.get(session) {
+                    let _ = worker.send(Job::AppCheckpoint { flush: None });
+                }
             }));
         module
     }
@@ -1635,6 +1650,14 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     }
                     Job::AppCheckpoint { flush } => {
                         if let Some(session) = &mut session {
+                            // A move that holds the chat owns its saved rows,
+                            // which a whole projection replaces: the request
+                            // then waits for the chat's next job.
+                            if inner.app_read.asks_whole(&held_key)
+                                && inner.journal.gate().check(&held_key).is_ok()
+                            {
+                                session.app_publish_update(&inner.app_read, false);
+                            }
                             session.app_checkpoint_if_due(flush.is_some());
                         }
                         if let Some(reply) = flush {

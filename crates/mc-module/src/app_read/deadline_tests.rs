@@ -300,3 +300,32 @@ async fn app_read_shutdown_flush_saves_dirty_sessions_and_cancels_deadlines() {
         "a clean session needs no shutdown checkpoint"
     );
 }
+
+/// Saved rows that can't be read are replaced right after the change that met
+/// them, although the chat has no further job.
+#[tokio::test]
+async fn app_read_unreadable_rows_are_replaced_without_another_notice() {
+    let f = Fixture::new().await;
+    let app = &f.module.inner.app_read;
+    f.change(1).await;
+    f.module.flush_app_snapshots().await;
+    assert_eq!(f.writes(), 1);
+    // The reader holds none of the chat's rows, as after an eviction, and the
+    // saved ones are damaged.
+    app.forget_session(&f.key, crate::app_read::ForgetScope::Runner);
+    rusqlite::Connection::open(&f.store().path)
+        .unwrap()
+        .execute("UPDATE app_read_messages SET row=X'01'", [])
+        .unwrap();
+    f.change(2).await;
+    let params = json!({"session":f.key,"message_ids":["m1","m2"]});
+    // Answered only after the reader took the change, so by then the worker
+    // has the request in its queue, before the barrier.
+    let _ = app.read("context.states", params.clone()).await;
+    f.module.idle(&f.key).await.unwrap();
+    let reply = app.read("context.states", params).await.unwrap();
+    assert_eq!(reply["messages"][0]["state"], "raw", "{reply}");
+    assert_eq!(reply["messages"][1]["state"], "raw", "{reply}");
+    assert!(!app.asks_whole(&f.key));
+    f.assert_restarted_row("m1").await;
+}
