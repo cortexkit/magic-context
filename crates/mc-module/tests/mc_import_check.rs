@@ -206,7 +206,7 @@ async fn stored_harness_name_outside_the_listing_map_is_not_found() {
 }
 
 #[tokio::test]
-async fn check_reports_done_across_keys_and_only_a_tombstone_reports_retired() {
+async fn check_reports_done_across_keys_and_a_tombstone_only_until_the_chat_is_gone() {
     let stores = Stores::new();
     let params = request();
     stores.module.with_connection(|conn| {
@@ -240,7 +240,22 @@ async fn check_reports_done_across_keys_and_only_a_tombstone_reports_retired() {
         )
         .unwrap();
     });
-    assert_refusal(stores.call(params).await.unwrap_err(), "chat_retired", None);
+    let retire = |state: &str| {
+        stores.module.with_connection(|conn| {
+            conn.execute("UPDATE retire_chats SET state = ?1", [state])
+                .unwrap()
+        })
+    };
+    for state in ["deleting", "parked"] {
+        retire(state);
+        assert_refusal(
+            stores.call(params.clone()).await.unwrap_err(),
+            "chat_retired",
+            None,
+        );
+    }
+    retire("deleted");
+    assert_reply(stores.call(params).await.unwrap(), 0, 0);
 }
 
 #[tokio::test]

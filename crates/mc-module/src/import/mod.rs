@@ -59,7 +59,7 @@ mod retire_tests {
     use super::{
         list::ImportList,
         records,
-        run::{FirstView, RunEngine, RunList},
+        run::{FirstView, RunEngine, RunList, ViewInputs},
         wire::Request,
     };
     use crate::{
@@ -74,7 +74,7 @@ mod retire_tests {
     };
 
     #[tokio::test(start_paused = true)]
-    async fn retiring_a_successful_import_erases_its_view_and_refuses_replay() {
+    async fn a_retired_import_leaves_nothing_refuses_replay_and_can_come_as_a_new_chat() {
         const TEXT: &str = "Imported history that must not outlive retirement";
         const DIGEST: &str = "same decoded request";
 
@@ -98,44 +98,37 @@ mod retire_tests {
             panic!("expected a run request")
         };
         request.list.messages = 0;
+        let list = || async {
+            Ok(RunList {
+                list: ImportList {
+                    messages: vec![],
+                    newest: None,
+                    tag_floor: None,
+                },
+                opencode_db: None,
+            })
+        };
+        let view = |_: ViewInputs<'_>| {
+            Ok(FirstView {
+                view: View::seal(
+                    1,
+                    vec![Edit::new(
+                        1,
+                        EditOp::Insert {
+                            at: InsertAt::Start,
+                            message: InsertedMessage::new("history", Role::User, vec![TEXT.into()]),
+                        },
+                    )],
+                ),
+                durable: Durable {
+                    version: 1,
+                    ..Durable::default()
+                },
+                queued_drops_applied: 0,
+            })
+        };
         let bytes = engine
-            .run(
-                request.clone(),
-                DIGEST.into(),
-                || async {
-                    Ok(RunList {
-                        list: ImportList {
-                            messages: vec![],
-                            newest: None,
-                            tag_floor: None,
-                        },
-                        opencode_db: None,
-                    })
-                },
-                |_| {
-                    Ok(FirstView {
-                        view: View::seal(
-                            1,
-                            vec![Edit::new(
-                                1,
-                                EditOp::Insert {
-                                    at: InsertAt::Start,
-                                    message: InsertedMessage::new(
-                                        "history",
-                                        Role::User,
-                                        vec![TEXT.into()],
-                                    ),
-                                },
-                            )],
-                        ),
-                        durable: Durable {
-                            version: 1,
-                            ..Durable::default()
-                        },
-                        queued_drops_applied: 0,
-                    })
-                },
-            )
+            .run(request.clone(), DIGEST.into(), list, view)
             .await
             .unwrap();
         assert!(std::str::from_utf8(&bytes).unwrap().contains(TEXT));
@@ -197,12 +190,55 @@ mod retire_tests {
             .unwrap_err();
         assert_eq!(error.code, "chat_retired");
 
-        request.destination.session = "different-destination".into();
-        let error = engine
-            .load_reply(&request)
+        // The old chat can come again, as a new one with an id of its own.
+        let first = request.clone();
+        request.import_id = "import-after-the-deletion".into();
+        request.destination.session = "second-chat".into();
+        assert!(engine.load_reply(&request).await.unwrap().is_none());
+        engine
+            .run(request.clone(), DIGEST.into(), list, view)
             .await
-            .err()
-            .expect("retired source refused");
+            .unwrap();
+        let record = records::find(&host.conn.lock().unwrap(), &request.source)
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.state, "done");
+        assert_eq!(record.target.session, "second-chat");
+        assert_eq!(record.import_id, request.import_id);
+        // A late repeat of the first import doesn't bring the deleted chat back.
+        let error = engine.load_reply(&first).await.err().unwrap();
         assert_eq!(error.code, "chat_retired");
+    }
+
+    /// A project's removal deletes a chat without closing its id, so only the
+    /// record tells a late repeat of the first import from a new one.
+    #[test]
+    fn a_repeat_of_the_first_import_never_brings_the_deleted_chat_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ContextDb::create_for_tests(&dir.path().join("mc.db")).unwrap();
+        let Request::Run(mut request) = Request::decode(include_bytes!(
+            "../../testdata/mc-import-v1/run.request.json"
+        ))
+        .unwrap() else {
+            panic!("expected a run request")
+        };
+        db.with_connection(|conn| {
+            conn.execute(
+                "INSERT INTO mc_import_records (source_harness, source_session,
+                     destination_harness, destination_session, state)
+                 VALUES (?1, ?2, ?3, ?4, 'retired')",
+                [
+                    &request.source.harness,
+                    &request.source.session,
+                    &request.destination.harness,
+                    &request.destination.session,
+                ],
+            )
+            .unwrap();
+            let refused = records::retirement(conn, &request).unwrap_err();
+            assert_eq!(refused.code, "chat_retired");
+            request.destination.session = "second-chat".into();
+            assert_eq!(records::retirement(conn, &request).unwrap(), None);
+        });
     }
 }

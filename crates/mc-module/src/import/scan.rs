@@ -564,8 +564,9 @@ fn merge(
         .with_connection(|conn| {
             let tx = conn.transaction()?;
             let closed = crate::retire::rows::closed_sql("destination_session");
+            let deleted = super::records::CHAT_DELETED;
             let mut records = tx.prepare(&format!(
-                "SELECT state, agent_id, session_ref, completed_at_ms, {closed}
+                "SELECT state, agent_id, session_ref, completed_at_ms, {closed}, {deleted}
              FROM mc_import_records
              WHERE source_harness = ?1 AND source_session = ?2"
             ))?;
@@ -899,7 +900,10 @@ fn scan_chat(
         let record = records
             .query_row([&listed.harness, &chat.session], |row| {
                 let state: String = row.get(0)?;
-                if state == "retired" || row.get::<_, bool>(4)? {
+                if row.get(5)? {
+                    // As if it had never been imported.
+                    Ok((None, None))
+                } else if state == "retired" || row.get::<_, bool>(4)? {
                     Ok((Some(ScanReason::Retired), None))
                 } else if state == "done" {
                     Ok((

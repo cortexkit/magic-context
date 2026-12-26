@@ -321,7 +321,11 @@ impl RunEngine {
                 {
                     return Ok((Action::Reply(matching(reply, digest)?), None));
                 }
-                let record = records::find(db, source).map_err(db_error)?;
+                // `saved_reply` let a tombstone pass only when its chat is
+                // deleted to the end: then this is a first import again.
+                let record = records::find(db, source)
+                    .map_err(db_error)?
+                    .filter(|record| record.state != "retired");
                 let durable = record.as_ref().map(|record| record.target.session.clone());
                 let mut requested = request.destination.session.clone();
                 let action = match record {

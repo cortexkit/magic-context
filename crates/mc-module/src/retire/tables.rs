@@ -255,8 +255,9 @@ pub(crate) enum ImportAction {
 }
 
 /// Scrub by `destination_session`. Project replies have no destination and
-/// stay; chat records keep their source and destination identities so the
-/// same legacy chat cannot be imported again.
+/// stay; chat records keep their source and destination identities until the
+/// same legacy chat is imported again, so that a late repeat of the first
+/// import cannot bring the deleted chat back.
 pub(crate) const IMPORT_SCRUB: &[ImportScrub] = &[
     ImportScrub {
         table: "mc_import_replies",
@@ -303,10 +304,9 @@ impl ImportScrub {
 
 /// Identity evidence: the rows a finished retire keeps of a chat on purpose.
 /// The stamp in [`STAMP_TABLE`] records who started the chat, and a finished
-/// [`IMPORT_SCRUB`] tombstone stops the same legacy chat being imported
-/// again. Each entry is a table and the SQL condition (columns prefixed with
-/// `prefix`) that selects its evidence rows. Anything else a chat still has
-/// is content.
+/// [`IMPORT_SCRUB`] tombstone says which legacy chat it came from. Each entry
+/// is a table and the SQL condition (columns prefixed with `prefix`) that
+/// selects its evidence rows. Anything else a chat still has is content.
 pub(crate) fn identity_evidence(prefix: &str) -> Vec<(&'static str, String)> {
     std::iter::once((STAMP_TABLE, "1".to_owned()))
         .chain(

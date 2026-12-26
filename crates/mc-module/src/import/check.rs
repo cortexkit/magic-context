@@ -97,14 +97,18 @@ fn read_history(conn: &Connection, session: &str, mapped: &[&str]) -> rusqlite::
 }
 
 fn check_record(conn: &Connection, source: &Source) -> rusqlite::Result<Option<Refusal>> {
+    let deleted = super::records::CHAT_DELETED;
     conn.query_row(
-        "SELECT state, import_id, agent_id, session_ref
-         FROM mc_import_records
-         WHERE source_harness = ?1 AND source_session = ?2",
+        &format!(
+            "SELECT state, import_id, agent_id, session_ref, {deleted}
+             FROM mc_import_records
+             WHERE source_harness = ?1 AND source_session = ?2"
+        ),
         params![source.harness, source.session],
         |row| {
             let state: String = row.get(0)?;
             match state.as_str() {
+                "retired" if row.get(4)? => Ok(None),
                 "retired" => Ok(Some(Refusal::new(
                     "chat_retired",
                     "The imported chat was retired.",

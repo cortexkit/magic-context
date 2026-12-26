@@ -111,16 +111,33 @@ pub(super) fn claimed(conn: &Connection, source: &Source, id: &str) -> rusqlite:
     )
 }
 
+/// The condition on a record whose chat was deleted, by its agent's
+/// retirement or with its project, and left nothing here but the tombstone.
+/// Its source can then be imported again, as a new chat with an id of its
+/// own. While the deletion runs, or after it failed, part of the chat can
+/// still be here.
+pub(super) const CHAT_DELETED: &str = "(mc_import_records.state = 'retired'
+    AND NOT EXISTS (SELECT 1 FROM retire_chats
+        WHERE retire_chats.session = mc_import_records.destination_session
+          AND retire_chats.state IN ('deleting', 'parked'))
+    AND NOT EXISTS (SELECT 1 FROM project_removal_chats
+        WHERE project_removal_chats.session = mc_import_records.destination_session
+          AND project_removal_chats.state = 'started'))";
+
+/// Refuse a run into a chat that was deleted here, and a source whose chat is
+/// not deleted to its end. Otherwise the chat that the record names now, if
+/// the source has one.
 pub(super) fn retirement(
     conn: &Connection,
     request: &RunParams,
 ) -> Result<Option<String>, Refusal> {
     use crate::retire::rows::closed_sql;
 
-    let (closed, recorded): (bool, Option<String>) = conn
+    let (closed, recorded, deleted, closing): (bool, Option<String>, bool, bool) = conn
         .query_row(
             &format!(
-                "SELECT {} OR coalesce(state='retired' OR {}, 0), destination_session
+                "SELECT {}, destination_session, coalesce({CHAT_DELETED}, 0),
+                    coalesce(state='retired' OR {}, 0)
          FROM (SELECT 1) LEFT JOIN mc_import_records ON source_harness=?2 AND source_session=?3",
                 closed_sql("?1"),
                 closed_sql("destination_session")
@@ -130,13 +147,17 @@ pub(super) fn retirement(
                 request.source.harness,
                 request.source.session
             ],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .map_err(db_error)?;
-    if closed {
-        return Err(chat_retired());
+    // A late repeat of the first import still names the chat it made. It must
+    // not bring that chat back.
+    let same_chat = recorded.as_deref() == Some(request.destination.session.as_str());
+    match (closed, deleted) {
+        (false, true) if !same_chat => Ok(None),
+        (false, false) if !closing => Ok(recorded),
+        _ => Err(chat_retired()),
     }
-    Ok(recorded)
 }
 
 pub(super) fn reply(
@@ -213,14 +234,15 @@ fn store_reply(conn: &Connection, values: impl rusqlite::Params) -> rusqlite::Re
 
 pub(super) fn begin(conn: &Connection, request: &RunParams) -> rusqlite::Result<()> {
     let dest = &request.destination;
-    conn.execute("INSERT INTO mc_import_records (source_harness, source_session, destination_harness,
+    conn.execute(&format!("INSERT INTO mc_import_records (source_harness, source_session, destination_harness,
         destination_session, destination_runner, state, import_id, agent_id, session_ref, list_checksum)
         VALUES (?1,?2,?3,?4,?5,'in_progress',?6,?7,?8,?9)
         ON CONFLICT(source_harness, source_session) DO UPDATE SET
           destination_harness=excluded.destination_harness, destination_session=excluded.destination_session,
           destination_runner=excluded.destination_runner, import_id=excluded.import_id,
-          agent_id=excluded.agent_id, session_ref=excluded.session_ref, list_checksum=excluded.list_checksum
-        WHERE state='in_progress'",
+          agent_id=excluded.agent_id, session_ref=excluded.session_ref, list_checksum=excluded.list_checksum,
+          state=excluded.state
+        WHERE mc_import_records.state='in_progress' OR {CHAT_DELETED}"),
         params![request.source.harness, request.source.session, dest.harness, dest.session, dest.runner,
             request.import_id, request.agent_id, dest.session_ref, request.list.sha256]).and_then(one)
 }

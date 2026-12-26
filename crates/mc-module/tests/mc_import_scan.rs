@@ -1176,11 +1176,34 @@ async fn identical_requests_see_new_chats_and_finished_imports() {
         )
         .unwrap()
     });
-    let tombstoned = stores.page(&listing, None, None).await;
-    let row = chat(&tombstoned, "mixed");
-    assert!(!row.importable);
-    assert_eq!(row.reason, Some(ScanReason::Retired));
-    assert!(row.imported.is_none());
+    // Once the chat is deleted to the end, its old chat can come again.
+    for (state, importable) in [
+        (
+            "INSERT INTO retire_chats (session, agent_id, state, state_at)
+          VALUES ('target-session', 'agent:1', 'deleting', 200)",
+            false,
+        ),
+        ("UPDATE retire_chats SET state = 'parked'", false),
+        ("UPDATE retire_chats SET state = 'deleted'", true),
+        // A project's removal deletes a chat without a retirement.
+        ("DELETE FROM retire_chats", true),
+        (
+            "INSERT INTO project_removal_chats (removal_id, computer, session, state)
+          VALUES ('b', 'a', 'target-session', 'started')",
+            false,
+        ),
+        ("UPDATE project_removal_chats SET state = 'done'", true),
+    ] {
+        stores
+            .module
+            .with_connection(|conn| conn.execute_batch(state).unwrap());
+        let tombstoned = stores.page(&listing, None, None).await;
+        let row = chat(&tombstoned, "mixed");
+        assert_eq!(row.importable, importable, "{state}");
+        let reason = (!importable).then_some(ScanReason::Retired);
+        assert_eq!(row.reason, reason, "{state}");
+        assert!(row.imported.is_none());
+    }
     stores.module.with_connection(|conn| {
         assert_eq!(
             conn.query_row("SELECT count(*) FROM mc_import_replies", [], |row| row
