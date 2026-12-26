@@ -162,14 +162,20 @@ fn a_converted_summary_in_list_numbering_anchors_by_its_recorded_ids() {
 }
 
 #[test]
-fn a_converted_summary_without_recorded_history_keeps_the_plugin_refusal() {
+fn a_converted_summary_without_recorded_history_anchors_by_its_own_ids() {
+    let summaries = [(1, 1, 2, "m1", "m2"), (2, 3, 5, "m3", "m5")];
+    assert_eq!(
+        converted(&V1, &list(&LISTED), &summaries, &[]).unwrap(),
+        [row(1, 2, "m1", "m2"), row(3, 5, "m3", "m5")]
+    );
+    // An id that isn't listed proves nothing: the plugin's refusal stands.
+    let summaries = [
+        (1, 1, 2, "m1", "m2"),
+        (2, 3, 4, "m3", "gone"),
+        (3, 5, 5, "m5", "m5"),
+    ];
     assert_refused(
-        converted(
-            &V1,
-            &list(&LISTED),
-            &[(1, 1, 2, "m1", "m2"), (2, 3, 5, "m3", "m5")],
-            &[],
-        ),
+        converted(&V1, &list(&LISTED), &summaries, &[]),
         ListMismatchCause::OrdinalUnanchored,
         "Summary 2 boundary ids",
     );
@@ -236,10 +242,11 @@ fn a_converted_summary_ending_on_its_split_row_covers_that_row() {
 }
 
 #[test]
-fn a_converted_stored_end_on_the_next_ordinary_row_still_refuses() {
+fn a_converted_stored_end_on_the_next_ordinary_row_ends_at_its_id() {
     // The stored end 3 names m4, the row right after the end id's m3. Only a
     // row the conversion split off m3 belongs to m3; m4 is a message of its
-    // own, so the summary's ids and ordinals disagree.
+    // own, so the summary's ids and ordinals disagree. The ids decide, and m4
+    // stays uncovered.
     let v1 = ["m1", "c", "m3", "m4", "m5"];
     let listed = [
         ("m1", Some(1)),
@@ -248,7 +255,7 @@ fn a_converted_stored_end_on_the_next_ordinary_row_still_refuses() {
         ("m5", Some(4)),
     ];
     let recorded = [("m1", 1), ("m3", 2), ("m4", 3), ("m5", 4)];
-    assert_refused(
+    assert_eq!(
         converted(
             &v1,
             &list(&listed),
@@ -258,9 +265,13 @@ fn a_converted_stored_end_on_the_next_ordinary_row_still_refuses() {
                 (3, 4, 4, "m5", "m5"),
             ],
             &recorded,
-        ),
-        ListMismatchCause::OrdinalUnanchored,
-        "Summary 2 boundary ids",
+        )
+        .unwrap(),
+        [
+            row(1, 1, "m1", "m1"),
+            row(2, 2, "m3", "m3"),
+            row(4, 4, "m5", "m5")
+        ]
     );
 }
 
@@ -387,22 +398,16 @@ fn only_a_finished_summary_of_the_old_store_has_no_number() {
         // Nothing recorded the numbers: a chat nobody opened since 0.49 began
         // to keep them.
         let db = snapshot("opencode", &summaries, &[]);
-        let result = build(&db, &source(), &list, Some(&database));
-        if has_number {
-            assert_refused(
-                result.map(|positions| mapped(&positions)),
-                ListMismatchCause::OrdinalUnanchored,
-                "",
-            );
-            continue;
-        }
-        let positions = result.unwrap();
+        let positions = build(&db, &source(), &list, Some(&database)).unwrap();
         assert_eq!(
             mapped(&positions),
             [row(1, 2, "m1", "m2"), row(3, 5, "m3", "m5")],
             "{data}"
         );
-        // Also behind the last summary: a note's anchor, a search passage.
-        assert_eq!(positions.ordinal("opencode", 5), Some(5));
+        // A bare number, such as a note's anchor or a search passage, has a
+        // place only while the plugin's numbering fits. With a number for `c`
+        // it doesn't, and the summaries lie where their ids are.
+        let expected = (!has_number).then_some(5);
+        assert_eq!(positions.ordinal("opencode", 5), expected, "{data}");
     }
 }
