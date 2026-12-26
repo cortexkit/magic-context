@@ -69,6 +69,13 @@ impl Session {
     /// it can't name the signed thinking that the new messages in front of it
     /// invalidate. The signed-thinking hold doesn't apply, because the first
     /// turn alone can outgrow [`FIRST_HEAD_TOKENS`].
+    ///
+    /// In a project with nothing to show yet, the first thing to show can be a
+    /// memory the chat itself just saved. The head then goes out in the middle
+    /// of the turn, and up to [`FIRST_HEAD_TOKENS`] are written to the cache
+    /// again for a memory the model already knows. That is accepted: it
+    /// happens at most once in a chat, never for a person with a profile line,
+    /// and telling such a memory apart would need a rule of its own.
     fn first_head_due(&mut self, settings: &Settings) -> bool {
         if !self.features.summarizer
             || !self.awaits_first_view()
