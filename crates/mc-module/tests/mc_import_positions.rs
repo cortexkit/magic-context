@@ -738,19 +738,22 @@ fn an_opencode1_chat_with_a_gap_in_its_numbers_keeps_its_summaries_by_their_ids(
         row("m3", Some(3)),
         row("tail", Some(4)),
     ]);
-    for recorded in [false, true] {
+    // Only a usable record can place a bare number. One in another order than
+    // the chat isn't usable.
+    for (record, third) in [
+        (&[][..], None),
+        (&[(1, "m1"), (2, "m2"), (3, "m3")][..], Some(3)),
+        (&[(1, "m1"), (2, "m3"), (3, "m2")][..], None),
+    ] {
         let db = snapshot();
         summary(&db, "opencode", 1, (1, "m1"), (3, "m2"));
         summary(&db, "opencode", 2, (4, "m3"), (4, "m3"));
-        if recorded {
-            for (ordinal, mid) in [(1, "m1"), (2, "m2"), (3, "m3")] {
-                source_ordinal(&db, "opencode", ordinal, mid);
-            }
+        for (ordinal, mid) in record {
+            source_ordinal(&db, "opencode", *ordinal, mid);
         }
         let mapped = positions(&db, "opencode2", &list, Some(&database)).unwrap();
         assert_eq!(bounds(&mapped), [(1, 2, "opencode"), (3, 3, "opencode")]);
-        // Only the record can place a bare number.
-        assert_eq!(mapped.ordinal("opencode", 3), recorded.then_some(3));
+        assert_eq!(mapped.ordinal("opencode", 3), third);
     }
 
     // The ids are in another order than the chat, so nothing proves the place.
