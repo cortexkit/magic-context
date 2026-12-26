@@ -103,7 +103,8 @@ pub(crate) enum SearchFailure {
     Unavailable,
     TimedOut,
     Failed,
-    Budget,
+    /// A spending limit refused the call.
+    Budget(crate::spend::Limit),
 }
 
 /// Why no vectors came back for a batch of stored texts.
@@ -333,8 +334,8 @@ impl Provider {
                 let (vector, timing) = http.embed_search_query_traced(query).await;
                 let vector = vector.ok_or(match timing {
                     "timeout" | "timeout,probe" => SearchFailure::TimedOut,
-                    crate::spend::SKIPPED => SearchFailure::Budget,
-                    _ => SearchFailure::Failed,
+                    _ => crate::spend::Limit::from_reason(timing)
+                        .map_or(SearchFailure::Failed, SearchFailure::Budget),
                 });
                 (vector, timing)
             }
@@ -691,7 +692,7 @@ impl Http {
             Ok(Err(RequestFailure::RateLimited)) => {
                 (None, outcome("rate_limited", "rate_limited,probe"))
             }
-            Ok(Err(RequestFailure::Budget)) => (None, crate::spend::SKIPPED),
+            Ok(Err(RequestFailure::Budget(blocked))) => (None, blocked.reason()),
             // The endpoint works, it only won't take these texts, so this
             // doesn't count against it: several long texts in a row must not
             // stop the requests of every other text and search.
@@ -769,7 +770,7 @@ impl Http {
             )
             .await
             .map_err(|error| match error {
-                crate::spend::SendError::Budget => RequestFailure::Budget,
+                crate::spend::SendError::Budget(blocked) => RequestFailure::Budget(blocked),
                 crate::spend::SendError::Http(error) => RequestFailure::of(error),
             })?;
         let status = response.status();
@@ -805,7 +806,7 @@ impl Http {
 }
 
 enum RequestFailure {
-    Budget,
+    Budget(crate::spend::Blocked),
     /// The endpoint refused what a request for stored texts carries, with
     /// this HTTP status.
     Refused(u16),

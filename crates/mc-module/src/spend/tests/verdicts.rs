@@ -4,9 +4,13 @@ use cortexkit_role_budget as contract;
 pub(crate) const ALLOW: &str = r#"{"result":{"decision":"allow","hold_id":"example-hold","hold_expires_at_ms":1767342600000}}"#;
 pub(crate) const REFUSE: &str = r#"{"result":{"decision":"refuse","limit":{"scope":"project","period":"day","limit_nanos":1000,"spent_nanos":1000,"resets_at_ms":1767398400000}}}"#;
 
+pub(crate) const REFUSE_OVERALL: &str = r#"{"result":{"decision":"refuse","limit":{"scope":"overall","period":"month","limit_nanos":1000,"spent_nanos":1000,"resets_at_ms":1767398400000}}}"#;
+pub(crate) const REFUSE_CREDENTIAL: &str = r#"{"result":{"decision":"refuse","limit":{"scope":"sign_in","id":"apikey:voyage","period":"day","limit_nanos":1000,"spent_nanos":1000,"resets_at_ms":1767398400000}}}"#;
+
 pub(crate) enum Answer {
     Reply(&'static str),
     Absent,
+    Down,
     Hang,
 }
 
@@ -32,6 +36,7 @@ impl budget::Route for Tracker {
         match answer {
             Answer::Reply(bytes) => Ok(bytes.as_bytes().to_vec()),
             Answer::Absent => Err(budget::RouteFailure::NotInstalled),
+            Answer::Down => Err(budget::RouteFailure::Unavailable),
             Answer::Hang => std::future::pending().await,
         }
     }
@@ -230,7 +235,7 @@ async fn absent_tracker_still_sends_and_does_not_invent_a_hold() {
 }
 
 #[tokio::test]
-async fn an_old_tracker_blocks_retrieval_and_logs_its_card_refusal_once() {
+async fn an_old_tracker_lets_searches_go_ahead_and_logs_its_card_refusal_once() {
     const OLD: &str =
         r#"{"code":"malformed","message":"Malformed budget request","detail":{"field":"card"}}"#;
     let endpoint = Endpoint::hanging().await;
@@ -239,14 +244,162 @@ async fn an_old_tracker_blocks_retrieval_and_logs_its_card_refusal_once() {
     let (embedding, _) = configured(&endpoint, &reporter, true).await;
     let capture = crate::test_log::capture();
     for _ in 0..2 {
-        assert_eq!(
-            embedding.search_query_outcome("query").await.0,
-            Err(crate::embedding::SearchFailure::Budget)
-        );
+        endpoint.respond(200, EMBED, false);
+        assert!(embedding.embed_search_query("query").await.is_some());
         assert_eq!(budget.try_recv().unwrap()["params"]["card"], "never");
     }
     assert_eq!(capture.count("Spending Tracker rejected card=never"), 1);
-    assert_eq!(endpoint.connections.load(Ordering::SeqCst), 0);
+    assert_eq!(capture.count(NO_ANSWER), 0, "this tracker did answer");
+    assert_eq!(endpoint.connections.load(Ordering::SeqCst), 2);
+}
+
+const NO_ANSWER: &str = "Spending Tracker did not answer a spending check";
+
+#[tokio::test]
+async fn a_silent_tracker_lets_searches_go_ahead_and_each_outage_is_logged_once() {
+    let endpoint = Endpoint::hanging().await;
+    let reporter = Reporter::default();
+    let answers = [
+        Answer::Hang,
+        Answer::Reply("not an answer"),
+        Answer::Reply(r#"{"code":"internal","message":"broken"}"#),
+        Answer::Down,
+        Answer::Reply(ALLOW),
+        Answer::Down,
+    ];
+    let outages = [1, 1, 1, 1, 1, 2];
+    let mut budget = tracker(&reporter, answers);
+    let mut spend = record(&reporter);
+    let (embedding, _) = configured(&endpoint, &reporter, true).await;
+    let capture = crate::test_log::capture();
+    for outages in outages {
+        endpoint.respond(200, EMBED, false);
+        assert!(embedding.embed_search_query("query").await.is_some());
+        assert_eq!(capture.count(NO_ANSWER), outages);
+        // The tracker may have placed a hold before its answer got lost.
+        assert_eq!(
+            received(&mut spend).await["params"]["budget_request_id"],
+            budget.try_recv().unwrap()["params"]["request_id"]
+        );
+    }
+}
+
+/// When the limits that [`REFUSE`] and [`REFUSE_OVERALL`] name end.
+const ENDS: u64 = 1_767_398_400_000;
+
+#[tokio::test]
+async fn a_refusal_holds_through_silence_until_its_period_ends_or_an_allow_comes() {
+    use crate::{embedding::SearchFailure, spend::Limit};
+    const NEEDS_PRICE: &str = r#"{"code":"malformed","message":"Malformed budget request","detail":{"field":"est_cost_nanos"}}"#;
+    // Not a decision this build knows, and it isn't an allow.
+    const LATER: &str = r#"{"result":{"decision":"paused"}}"#;
+    let before = ENDS - 1;
+    for (name, last, limit, now, holds) in [
+        ("project", REFUSE, Limit::Project, before, true),
+        ("overall", REFUSE_OVERALL, Limit::Overall, before, true),
+        ("its period is over", REFUSE, Limit::Project, ENDS, false),
+        ("no period named", LATER, Limit::Other, ENDS, true),
+    ] {
+        for silence in [
+            Answer::Down,
+            Answer::Reply("not an answer"),
+            Answer::Reply(NEEDS_PRICE),
+        ] {
+            let endpoint = Endpoint::hanging().await;
+            let reporter = Reporter::default();
+            let _budget = tracker(
+                &reporter,
+                [
+                    Answer::Reply(last),
+                    silence,
+                    Answer::Absent,
+                    Answer::Reply(last),
+                    Answer::Reply(ALLOW),
+                    Answer::Down,
+                ],
+            );
+            let (embedding, _) = configured(&endpoint, &reporter, true).await;
+            let ask = async || {
+                endpoint.respond(200, EMBED, false);
+                embedding.search_query_outcome("query").await.0
+            };
+            crate::clock_note::set_test_now(Some(now));
+            let held = Err(SearchFailure::Budget(limit));
+            let spent = Ok(vec![1.0, 0.0]);
+            assert_eq!(ask().await, held, "{name}");
+            let silent = ask().await;
+            assert_eq!(
+                silent,
+                if holds { held.clone() } else { spent.clone() },
+                "{name}"
+            );
+            // The daemon knows that no tracker is installed: nobody has limits.
+            assert_eq!(ask().await, spent, "{name}");
+            assert_eq!(ask().await, held, "{name}");
+            assert_eq!(ask().await, spent, "{name}");
+            assert_eq!(ask().await, spent, "{name}: an allow lifts the refusal");
+            crate::clock_note::set_test_now(None);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_held_refusal_is_the_projects_own_and_only_for_its_kind_of_call() {
+    let endpoint = Endpoint::hanging().await;
+    let reporter = Reporter::default();
+    let _budget = tracker(
+        &reporter,
+        [
+            Answer::Reply(REFUSE),
+            Answer::Down,
+            Answer::Down,
+            Answer::Down,
+        ],
+    );
+    let (embedding, rerank) = configured(&endpoint, &reporter, true).await;
+    let Reranker::Remote(rerank) = rerank else {
+        panic!("expected a remote reranker")
+    };
+    crate::clock_note::set_test_now(Some(ENDS - 1));
+    assert!(embedding.embed_search_query("query").await.is_none());
+    assert!(embedding.embed_search_query("query").await.is_none());
+    endpoint.respond(200, RERANK, false);
+    assert!(remote_scores(&rerank, "query", &["doc".into()])
+        .await
+        .is_ok());
+    let mut other = embedding.clone();
+    other.set_spend_project(Some("pj-other"));
+    endpoint.respond(200, EMBED, false);
+    assert!(other.embed_search_query("query").await.is_some());
+    crate::clock_note::set_test_now(None);
+}
+
+#[tokio::test]
+async fn background_embedding_waits_for_a_silent_tracker() {
+    for answer in [
+        Answer::Hang,
+        Answer::Reply("not an answer"),
+        Answer::Reply(
+            r#"{"code":"malformed","message":"Malformed budget request","detail":{"field":"card"}}"#,
+        ),
+        Answer::Down,
+    ] {
+        let endpoint = Endpoint::hanging().await;
+        let reporter = Reporter::default();
+        let _budget = tracker(&reporter, [answer]);
+        let (embedding, _) = configured(&endpoint, &reporter, true).await;
+        let capture = crate::test_log::capture();
+        assert!(embedding
+            .embed_documents(&["memory".into()])
+            .await
+            .is_none());
+        assert_eq!(endpoint.connections.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            capture.count("Spending Tracker deferred background embedding"),
+            1
+        );
+        assert_eq!(capture.count(NO_ANSWER), 0, "nothing went ahead");
+    }
 }
 
 #[tokio::test]

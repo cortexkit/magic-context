@@ -6,15 +6,16 @@ const METAL: &str = "gte-reranker-modernbert-base-metal";
 #[tokio::test]
 async fn budget_refused_lab_searches_return_words_without_a_paid_rerank() {
     use crate::embedding::circuit_tests::Endpoint;
-    use crate::spend::tests::verdicts::{tracker, Answer, REFUSE};
+    use crate::spend::tests::verdicts::{tracker, Answer, REFUSE, REFUSE_OVERALL};
+    use crate::spend::Limit;
     let endpoint = Endpoint::hanging().await;
     let reporter = crate::spend::Reporter::default();
     let mut verdicts = tracker(
         &reporter,
         [
             Answer::Reply(REFUSE),
-            Answer::Reply(REFUSE),
-            Answer::Reply(REFUSE),
+            Answer::Reply(REFUSE_OVERALL),
+            Answer::Reply(REFUSE_OVERALL),
         ],
     );
     let (embedding, rerank) = crate::spend::tests::configured(&endpoint, &reporter, true).await;
@@ -25,13 +26,13 @@ async fn budget_refused_lab_searches_return_words_without_a_paid_rerank() {
     lab.ranking = ranking::Runtime::new(Arc::new(Client::new(&[], &[])), rerank);
     let lab = Arc::new(lab);
     let query = json!({"query": "how does sharedterm work here"});
-    for (tool, token) in [
-        ("memory_search", "id=7"),
-        ("history_search", "indexed project message"),
+    for (tool, token, limit) in [
+        ("memory_search", "id=7", Limit::Project),
+        ("history_search", "indexed project message", Limit::Overall),
     ] {
         let output = lab.clone().tool(tool, query.clone()).await.unwrap();
         assert!(output.contains(token), "{output}");
-        assert_eq!(output.matches(crate::spend::NOTICE).count(), 1, "{output}");
+        assert_eq!(output.matches(limit.notice()).count(), 1, "{output}");
         assert_eq!(verdicts.try_recv().unwrap()["params"]["kind"], "embedding");
     }
     assert!(
@@ -42,7 +43,11 @@ async fn budget_refused_lab_searches_return_words_without_a_paid_rerank() {
     lab.embedding = None;
     let output = Arc::new(lab).tool("history_search", query).await.unwrap();
     assert!(output.contains("indexed project message"), "{output}");
-    assert_eq!(output.matches(crate::spend::NOTICE).count(), 1, "{output}");
+    assert_eq!(
+        output.matches(Limit::Overall.notice()).count(),
+        1,
+        "{output}"
+    );
     assert_eq!(verdicts.try_recv().unwrap()["params"]["kind"], "search");
     assert_eq!(
         endpoint

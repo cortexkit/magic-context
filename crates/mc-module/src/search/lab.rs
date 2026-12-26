@@ -283,8 +283,11 @@ fn render_memories(hits: &[Memory], query: &str) -> (String, Vec<i64>) {
 }
 
 fn search_fits(reply: &str, footer: &str) -> bool {
-    // Leave room for the caller's notice when the embedding budget is exhausted.
-    crate::tool_output::fits(&format!("{reply}{footer}\n{}", crate::spend::NOTICE))
+    // Leave room for the caller's notice when a spending limit stopped the
+    // embedding, whichever limit it was.
+    crate::spend::Limit::ALL
+        .iter()
+        .all(|limit| crate::tool_output::fits(&format!("{reply}{footer}\n{}", limit.notice())))
 }
 
 fn checked_query<'a>(tool: &str, input: &'a Value, extra: &[&str]) -> Result<&'a str, String> {

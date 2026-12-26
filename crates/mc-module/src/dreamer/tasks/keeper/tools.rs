@@ -378,7 +378,7 @@ impl Attempt {
             drop(self.admit()?);
             return Ok(reply);
         }
-        let budget_blocked = embedded.budget_blocked;
+        let limited_by = embedded.limited_by;
         let name = name.to_owned();
         let work = tokio::task::spawn_blocking(move || match name.as_str() {
             "submit" => self.submit(args, deadline),
@@ -407,7 +407,7 @@ impl Attempt {
             .await
             .map_err(display)?
             .map_err(display)?
-            .map(|answer| crate::spend::with_notice(answer, budget_blocked))
+            .map(|answer| crate::spend::with_notice(answer, limited_by))
     }
 
     fn read_until<T>(

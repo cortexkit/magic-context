@@ -1304,8 +1304,8 @@ pub async fn remote_scores(
                 .await
             {
                 Ok(response) => response,
-                Err(crate::spend::SendError::Budget) => {
-                    return Sent::Answered(Err(skipped(crate::spend::SKIPPED)))
+                Err(crate::spend::SendError::Budget(blocked)) => {
+                    return Sent::Answered(Err(skipped(blocked.reason())))
                 }
                 Err(crate::spend::SendError::Http(error)) if error.is_timeout() => {
                     return Sent::Answered(Err(skipped("timeout")))

@@ -24,15 +24,15 @@ mod budget;
 mod catalog;
 #[cfg(test)]
 pub(crate) mod tests;
-pub(crate) use budget::{too_old, Retrieval, Route as BudgetRoute, RouteFailure, NOTICE, SKIPPED};
+pub(crate) use budget::{too_old, Blocked, Limit, Retrieval, Route as BudgetRoute, RouteFailure};
 pub(crate) use catalog::{
     ReadFailure as CatalogReadFailure, Route as CatalogRoute, MODULE as CATALOG_MODULE,
 };
 
-pub(crate) fn with_notice(mut answer: String, budget_blocked: bool) -> String {
-    if budget_blocked {
+pub(crate) fn with_notice(mut answer: String, limited_by: Option<Limit>) -> String {
+    if let Some(limit) = limited_by {
         answer.push('\n');
-        answer.push_str(NOTICE);
+        answer.push_str(limit.notice());
     }
     answer
 }
@@ -330,7 +330,7 @@ impl Context {
                 if let Some(allow) = budget
                     .check(report, work, &receipt.reporter.0.catalog)
                     .await
-                    .map_err(|()| SendError::Budget)?
+                    .map_err(SendError::Budget)?
                 {
                     report.budget_request_id = Some(allow.request_id);
                     receipt.hold = allow.hold;
@@ -354,7 +354,7 @@ impl Context {
 
 #[derive(Debug)]
 pub(crate) enum SendError {
-    Budget,
+    Budget(Blocked),
     Http(reqwest::Error),
 }
 

@@ -3,16 +3,28 @@ use crate::embedding::circuit_tests::{without_auto_advance, Endpoint};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-const BUDGET_NOTICE: &str =
+const PROJECT_NOTICE: &str =
     "Matched by words only: meaning search was skipped because of the project's spending limit.";
 
-#[tokio::test(start_paused = true)]
-async fn budget_refuse_and_timeout_return_only_full_text_with_one_notice() {
-    use crate::spend::tests::verdicts::{tracker, Answer, REFUSE};
-    for (answer, hangs) in [(Answer::Reply(REFUSE), false), (Answer::Hang, true)] {
+#[tokio::test]
+async fn a_spending_limit_returns_only_full_text_with_one_notice_that_names_the_limit() {
+    use crate::spend::tests::verdicts::{
+        tracker, Answer, REFUSE, REFUSE_CREDENTIAL, REFUSE_OVERALL,
+    };
+    for (refusal, notice) in [
+        (REFUSE, PROJECT_NOTICE),
+        (
+            REFUSE_OVERALL,
+            "Matched by words only: meaning search was skipped because of the spending limit for all projects.",
+        ),
+        (
+            REFUSE_CREDENTIAL,
+            "Matched by words only: meaning search was skipped because of a spending limit.",
+        ),
+    ] {
         let endpoint = Endpoint::hanging().await;
         let reporter = crate::spend::Reporter::default();
-        let mut verdicts = tracker(&reporter, [answer]);
+        let mut verdicts = tracker(&reporter, [Answer::Reply(refusal)]);
         let (embedding, rerank) = crate::spend::tests::configured(&endpoint, &reporter, true).await;
         let (mut session, client, _, _, mut settings) = fixture();
         let _dir = budget_search_store(&mut session, &embedding);
@@ -20,28 +32,51 @@ async fn budget_refuse_and_timeout_return_only_full_text_with_one_notice() {
         settings.rerank = rerank;
         let input =
             serde_json::json!({"query": "how does the zebra parser work", "sources": ["memory"]});
-        let output = without_auto_advance("search after a tracker refusal or timeout", async {
-            let search = session.tool(&client, &settings, "ctx_search", &input);
-            tokio::pin!(search);
-            tokio::select! {
-                result = verdicts.recv() => assert_eq!(result.unwrap()["method"], "budget.verdict"),
-                _ = &mut search => panic!("the search never asked for a verdict"),
-            }
-            if hangs {
-                tokio::time::advance(Duration::from_millis(299)).await;
-                assert!(futures_util::poll!(&mut search).is_pending());
-                tokio::time::advance(Duration::from_millis(1)).await;
-            }
-            search.await.unwrap()
-        })
-        .await;
-        assert_budget_word_answer(&output);
+        let output = session
+            .tool(&client, &settings, "ctx_search", &input)
+            .await
+            .unwrap();
+        assert_budget_word_answer(&output, notice);
+        assert_eq!(verdicts.try_recv().unwrap()["method"], "budget.verdict");
         assert_eq!(endpoint.connections.load(Ordering::SeqCst), 0);
         assert!(
             verdicts.try_recv().is_err(),
             "no paid rerank after a refused embedding"
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_tracker_that_never_answers_costs_a_search_300_ms_and_not_its_meaning() {
+    use crate::spend::tests::verdicts::{tracker, Answer};
+    let endpoint = Endpoint::hanging().await;
+    let reporter = crate::spend::Reporter::default();
+    let mut verdicts = tracker(&reporter, [Answer::Hang]);
+    let (embedding, _) = crate::spend::tests::configured(&endpoint, &reporter, true).await;
+    let (mut session, client, _, _, mut settings) = fixture();
+    let _dir = budget_search_store(&mut session, &embedding);
+    settings.embedding = Some(embedding);
+    settings.rerank = crate::search::rerank::Reranker::Off;
+    endpoint.respond(200, r#"{"data":[{"embedding":[1,0]}]}"#, false);
+    let input = serde_json::json!({"query": "zebra parser", "sources": ["memory"]});
+    let output = without_auto_advance("search with a tracker that never answers", async {
+        let search = session.tool(&client, &settings, "ctx_search", &input);
+        tokio::pin!(search);
+        tokio::select! {
+            result = verdicts.recv() => assert_eq!(result.unwrap()["method"], "budget.verdict"),
+            _ = &mut search => panic!("the search never asked for a verdict"),
+        }
+        tokio::time::advance(Duration::from_millis(299)).await;
+        assert!(futures_util::poll!(&mut search).is_pending());
+        assert_eq!(endpoint.connections.load(Ordering::SeqCst), 0);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        search.await.unwrap()
+    })
+    .await;
+    assert!(output.contains("zebra parser survives keyword fallback"));
+    assert!(output.contains("cadmium velvet container"), "{output}");
+    assert!(!output.contains("Matched by words only"), "{output}");
+    assert_eq!(endpoint.connections.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -62,19 +97,19 @@ async fn budget_refused_rerank_discards_an_already_embedded_search() {
         .tool(&client, &settings, "ctx_search", &input)
         .await
         .unwrap();
-    assert_budget_word_answer(&output);
+    assert_budget_word_answer(&output, PROJECT_NOTICE);
     assert_eq!(verdicts.try_recv().unwrap()["params"]["kind"], "embedding");
     assert_eq!(verdicts.try_recv().unwrap()["params"]["kind"], "search");
     assert_eq!(endpoint.connections.load(Ordering::SeqCst), 1);
 }
 
-fn assert_budget_word_answer(output: &str) {
+fn assert_budget_word_answer(output: &str, notice: &str) {
     assert!(
         output.contains("zebra parser survives keyword fallback"),
         "{output}"
     );
     assert!(!output.contains("cadmium velvet container"), "{output}");
-    assert_eq!(output.matches(BUDGET_NOTICE).count(), 1, "{output}");
+    assert_eq!(output.matches(notice).count(), 1, "{output}");
 }
 
 fn budget_search_store(

@@ -921,7 +921,7 @@ impl Lab {
         )
         .await
         .map_err(|_| TIMEOUT.to_owned())?;
-        let budget_blocked = embedded.budget_blocked;
+        let limited_by = embedded.limited_by;
         self.read_frozen(deadline, TIMEOUT, move |lab, conn| {
             crate::search::lab::memory_search(
                 FrozenMemoryRead(conn),
@@ -931,7 +931,7 @@ impl Lab {
             )
         })
         .await
-        .map(|answer| crate::spend::with_notice(answer, budget_blocked))
+        .map(|answer| crate::spend::with_notice(answer, limited_by))
     }
 
     async fn history_search(
@@ -977,7 +977,7 @@ impl Lab {
             },
         );
         let embedded = embedded.map_err(|_| HISTORY_SEARCH_TIMEOUT.to_owned())?;
-        let mut budget_blocked = embedded.budget_blocked;
+        let mut limited_by = embedded.limited_by;
         let input = Arc::new(input);
         let prepare = |embedded, pool| {
             let input = input.clone();
@@ -998,25 +998,25 @@ impl Lab {
                     })
                 })
         };
-        let pool = (!budget_blocked)
+        let pool = limited_by
+            .is_none()
             .then(|| scorer.as_ref().ok().map(ranking::Scorer::pool))
             .flatten();
         let mut prepared = prepare(embedded, pool).await?;
-        if !budget_blocked {
+        if limited_by.is_none() {
             if let Ok(scorer) = &scorer {
-                if scorer.apply(&query, &mut prepared, deadline).await {
-                    budget_blocked = true;
+                limited_by = scorer.apply(&query, &mut prepared, deadline).await;
+                if limited_by.is_some() {
                     prepared = prepare(QueryEmbedding::default(), None).await?;
                 }
             }
         }
-        let reason = if budget_blocked {
-            crate::spend::SKIPPED
-        } else {
-            scorer
+        let reason = match limited_by {
+            Some(limit) => limit.reason(),
+            None => scorer
                 .as_ref()
                 .err()
-                .map_or("no_candidates", |reason| reason.0.as_str())
+                .map_or("no_candidates", |reason| reason.0.as_str()),
         };
         let mut record = self.history_record.lock().expect("lab history record");
         let result = prepared.render(
@@ -1041,7 +1041,7 @@ impl Lab {
             },
         )?;
         record.shown.extend(result.shown);
-        Ok(crate::spend::with_notice(result.text, budget_blocked))
+        Ok(crate::spend::with_notice(result.text, limited_by))
     }
 
     async fn read_history<T: Send + 'static>(
@@ -1214,7 +1214,8 @@ impl Lab {
 #[derive(Default)]
 pub(crate) struct QueryEmbedding {
     vector: Option<(Vec<f32>, String, String)>,
-    pub(crate) budget_blocked: bool,
+    /// The spending limit that kept the query from being embedded.
+    pub(crate) limited_by: Option<crate::spend::Limit>,
 }
 
 pub(crate) async fn embed(
@@ -1225,14 +1226,15 @@ pub(crate) async fn embed(
         return QueryEmbedding::default();
     };
     let (result, _) = provider.search_query_outcome(query).await;
-    let budget_blocked = result
-        .as_ref()
-        .is_err_and(|reason| *reason == crate::embedding::SearchFailure::Budget);
+    let limited_by = match result {
+        Err(crate::embedding::SearchFailure::Budget(limit)) => Some(limit),
+        _ => None,
+    };
     QueryEmbedding {
         vector: result
             .ok()
             .map(|vector| (vector, provider.model_id(), provider.chunk_model_id())),
-        budget_blocked,
+        limited_by,
     }
 }
 

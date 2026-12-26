@@ -239,7 +239,7 @@ impl Session {
                 // Embedded once, before the store is touched, so the request
                 // to the endpoint never holds the connection.
                 let query = input.get("query").and_then(Value::as_str).unwrap_or("");
-                let mut budget_blocked = false;
+                let mut limited_by = None;
                 let (embedded, meaning_note) = match &settings.embedding {
                     Some(provider)
                         if crate::search::needs_embedding(
@@ -255,8 +255,8 @@ impl Session {
                                 Some((vector, provider.model_id(), provider.chunk_model_id())),
                                 None,
                             ),
-                            Err(crate::embedding::SearchFailure::Budget) => {
-                                budget_blocked = true;
+                            Err(crate::embedding::SearchFailure::Budget(limit)) => {
+                                limited_by = Some(limit);
                                 (None, None)
                             }
                             Err(reason) => (None, Some(meaning_skipped(reason))),
@@ -277,7 +277,7 @@ impl Session {
                     scope,
                     embedded,
                     meaning_note,
-                    budget_blocked,
+                    limited_by,
                     input,
                     fork,
                     timing,
@@ -352,7 +352,7 @@ impl Session {
         scope: Arc<crate::search::OwnedScope>,
         embedded: Option<(Vec<f32>, String, String)>,
         meaning_note: Option<&str>,
-        mut budget_blocked: bool,
+        mut limited_by: Option<crate::spend::Limit>,
         input: &Value,
         fork: bool,
         timing: &mut crate::tool_timing::ToolTiming,
@@ -363,8 +363,9 @@ impl Session {
             .and_then(Value::as_str)
             .unwrap_or("")
             .trim();
-        let prose =
-            !budget_blocked && settings.rerank != Reranker::Off && rerank::is_prose_query(query);
+        let prose = limited_by.is_none()
+            && settings.rerank != Reranker::Off
+            && rerank::is_prose_query(query);
         // Synapse's model is pinned before any lane is read, so a missing
         // Synapse costs no extra retrieval. Only the module the settings name
         // is asked, here and for the scores.
@@ -460,10 +461,12 @@ impl Session {
             match (scored, &settings.rerank) {
                 (Ok(scores), _) => prepared.reorder(&scores),
                 (Err(skip), Reranker::Synapse(_)) => skipped_note = Some(skip.local_line()),
-                (Err(Skipped(reason)), Reranker::Remote(_)) if reason == crate::spend::SKIPPED => {
+                (Err(Skipped(reason)), Reranker::Remote(_))
+                    if crate::spend::Limit::from_reason(&reason).is_some() =>
+                {
                     // The initial pool may contain semantic hits. A budget
                     // refusal returns the same results as a keyword-only read.
-                    budget_blocked = true;
+                    limited_by = crate::spend::Limit::from_reason(&reason);
                     let (words, stamps) = prepare(None, None).await;
                     timing.append(&stamps);
                     prepared = words?;
@@ -477,10 +480,9 @@ impl Session {
             }
         }
         timing.results(prepared.results());
-        let notices = if budget_blocked {
-            [Some(crate::spend::NOTICE), None]
-        } else {
-            [meaning_note, skipped_note.as_deref()]
+        let notices = match limited_by {
+            Some(limit) => [Some(limit.notice()), None],
+            None => [meaning_note, skipped_note.as_deref()],
         };
         let mut footer = String::new();
         for line in notices.into_iter().flatten() {
@@ -911,7 +913,7 @@ fn meaning_skipped(reason: crate::embedding::SearchFailure) -> &'static str {
         SearchFailure::Failed => {
             "Matched by words only: the meaning search provider refused or failed."
         }
-        SearchFailure::Budget => crate::spend::NOTICE,
+        SearchFailure::Budget(limit) => limit.notice(),
     }
 }
 
