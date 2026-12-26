@@ -22,8 +22,30 @@ use crate::{
     store::Durable,
 };
 
+/// The chat id and the session ref that Third-Party Harnesses gives a chat it
+/// installs (`testdata/thalamus-import-again-v1`).
+fn installed(reply: &[u8]) -> (String, String) {
+    let reply: serde_json::Value = serde_json::from_slice(reply).unwrap();
+    let field = |name: &str| {
+        let value = &reply["result"]["installed"][name];
+        value.as_str().unwrap().to_owned()
+    };
+    (field("session_id_new"), field("session_ref_new"))
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_retired_import_leaves_nothing_refuses_replay_and_can_come_as_a_new_chat() {
+    imported_deleted_and_imported_again(Some("import-after-the-deletion")).await;
+}
+
+/// The key of an import is its source and its own id, so a deleted chat's
+/// second import may have the id of the first.
+#[tokio::test(start_paused = true)]
+async fn a_deleted_chat_can_come_again_under_the_same_import_id() {
+    imported_deleted_and_imported_again(None).await;
+}
+
+async fn imported_deleted_and_imported_again(second_import_id: Option<&str>) {
     const TEXT: &str = "Imported history that must not outlive retirement";
     const DIGEST: &str = "same decoded request";
 
@@ -47,6 +69,9 @@ async fn a_retired_import_leaves_nothing_refuses_replay_and_can_come_as_a_new_ch
         panic!("expected a run request")
     };
     request.list.messages = 0;
+    (request.destination.session, request.destination.session_ref) = installed(include_bytes!(
+        "../../testdata/thalamus-import-again-v1/first-install.reply.json"
+    ));
     let list = || async {
         Ok(RunList {
             list: ImportList {
@@ -141,8 +166,12 @@ async fn a_retired_import_leaves_nothing_refuses_replay_and_can_come_as_a_new_ch
 
     // The old chat can come again, as a new one with an id of its own.
     let first = request.clone();
-    request.import_id = "import-after-the-deletion".into();
-    request.destination.session = "second-chat".into();
+    if let Some(id) = second_import_id {
+        request.import_id = id.into();
+    }
+    (request.destination.session, request.destination.session_ref) = installed(include_bytes!(
+        "../../testdata/thalamus-import-again-v1/second-install.reply.json"
+    ));
     assert!(engine.load_reply(&request).await.unwrap().is_none());
     engine
         .run(request.clone(), DIGEST.into(), list, view)
@@ -152,7 +181,7 @@ async fn a_retired_import_leaves_nothing_refuses_replay_and_can_come_as_a_new_ch
         .unwrap()
         .unwrap();
     assert_eq!(record.state, "done");
-    assert_eq!(record.target.session, "second-chat");
+    assert_eq!(record.target.session, request.destination.session);
     assert_eq!(record.import_id, request.import_id);
     // A late repeat of the first import doesn't bring the deleted chat back.
     let error = engine.load_reply(&first).await.err().unwrap();
