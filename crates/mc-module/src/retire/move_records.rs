@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 
 use crate::move_in::{fence_key, rekey_progress_key, runner_progress_key};
@@ -247,6 +247,18 @@ impl MoveRecords {
             .map(|r| r.key.as_str())
     }
 
+    /// The harnesses under which a move's own record names chat id `chat`.
+    pub(crate) fn harnesses(&self, chat: &str) -> Vec<String> {
+        let suffix = format!(":{chat}");
+        self.keys(chat)
+            .filter_map(|key| {
+                key.strip_prefix(crate::move_in::FENCE_PREFIX)?
+                    .strip_suffix(&suffix)
+            })
+            .map(str::to_owned)
+            .collect()
+    }
+
     pub(crate) fn remove(&self, tx: &Connection, chat: &str) -> Result<u64, String> {
         let mut deleted = 0;
         for record in self.by_chat.get(chat).into_iter().flatten() {
@@ -447,6 +459,55 @@ pub(crate) fn source_is_applying<'a>(
         }
     }
     Ok(false)
+}
+
+/// The names, as `(harness, session)`, that the chat `harness`/`chat` had
+/// before moves to another harness on this computer. A move leaves the state
+/// saved under the old name in `sessions.db`, so an erase asks here for the
+/// names to clear, before it deletes the move records themselves.
+///
+/// The new name's record names the old one, and holds the record of the move
+/// before it. That alone does not prove that the old name is still this
+/// chat's: once it was erased, a new chat can have it. So a name counts only
+/// while its own record says that it left in this very move. The two are
+/// written together and alike, except that the old name's can also list rows
+/// that arrived late.
+pub(crate) fn earlier_names(
+    conn: &Connection,
+    harness: &str,
+    chat: &str,
+) -> rusqlite::Result<Vec<(String, String)>> {
+    let mut read =
+        conn.prepare_cached("SELECT value FROM schema_migrations_meta WHERE key = ?1")?;
+    let mut record = |harness: &str, chat: &str| -> rusqlite::Result<Value> {
+        let found = read
+            .query_row([fence_key(harness, chat)], |row| {
+                let raw = row.get_ref(0)?.as_str().unwrap_or_default();
+                Ok(serde_json::from_str::<Value>(raw).unwrap_or_default())
+            })
+            .optional()?;
+        Ok(found.unwrap_or_default())
+    };
+    let mut names = Vec::new();
+    let mut arrival = record(harness, chat)?;
+    if pair(&arrival, "harness", "session") != Some((harness, chat)) {
+        // The chat never moved, or this is the name it left.
+        return Ok(names);
+    }
+    while arrival["state"] == "moved" && arrival["source_runner_entries"] == true {
+        let Some((from, source)) = pair(&arrival, "source_harness", "source_session") else {
+            break;
+        };
+        let mut left = record(from, source)?;
+        if let Some(left) = left.as_object_mut() {
+            left.remove("late_source");
+        }
+        if (from, source) != (harness, chat) && left == arrival {
+            names.push((from.to_owned(), source.to_owned()));
+        }
+        arrival = arrival["previous_move"].take();
+    }
+    Ok(names)
 }
 
 fn text<'a>(record: &'a Value, field: &str) -> Option<&'a str> {

@@ -154,6 +154,26 @@ pub(crate) async fn on_writer<H: Host, T: Send + 'static>(
         .map_err(|_| "the background writer dropped the job".to_owned())?
 }
 
+/// Delete the state in `sessions.db` and the kept snapshots of the names
+/// ([`move_records::earlier_names`]) an erased chat had before it moved to
+/// another harness; how many rows went. A name's other harnesses are other
+/// chats.
+pub(crate) fn clear_earlier_names<H: Host>(
+    host: &H,
+    names: &[(String, String)],
+) -> Result<u64, String> {
+    let mut rows = 0;
+    for (harness, session) in names {
+        host.remove_kept_snapshots(Some(harness), session)?;
+        for (runner, held) in host.holders(session)? {
+            if held == *harness {
+                rows += host.clear_sessions_db(&runner, &held, session)?;
+            }
+        }
+    }
+    Ok(rows)
+}
+
 /// Wall-clock milliseconds, as the retire's tables keep times.
 pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()
@@ -750,9 +770,9 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
     }
 
     /// Delete chat id `session`, already `deleting`, whole: the snapshots an
-    /// aborted move kept of it, then its `mc.db` rows, then its state in
-    /// `sessions.db` under every runner and harness, then mark it `deleted`.
-    /// Every step can run again.
+    /// aborted move kept of it and what it left under earlier names, then its
+    /// `mc.db` rows, then its state in `sessions.db` under every runner and
+    /// harness, then mark it `deleted`. Every step can run again.
     async fn finish(
         self: &Arc<Self>,
         agent: &str,
@@ -772,6 +792,24 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
             None => BTreeSet::new(),
         };
         self.host.remove_kept_snapshots(None, session)?;
+        // Before the delete below takes the move records that name them.
+        let mut state_rows = 0;
+        let moved_as = move_records.harnesses(session);
+        if !moved_as.is_empty() {
+            let chat = session.to_owned();
+            let names = on_writer(&self.host, move |conn| {
+                let mut names = Vec::new();
+                for harness in moved_as {
+                    names.extend(
+                        move_records::earlier_names(conn, &harness, &chat)
+                            .map_err(|error| error.to_string())?,
+                    );
+                }
+                Ok(names)
+            })
+            .await?;
+            state_rows += clear_earlier_names(&self.host, &names)?;
+        }
         let removed = {
             let (session, agent) = (session.to_owned(), agent.to_owned());
             on_writer(&self.host, move |conn| {
@@ -788,7 +826,6 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
             })
             .await?
         };
-        let mut state_rows = 0;
         for (runner, harness) in self.host.holders(session)? {
             state_rows += self.host.clear_sessions_db(&runner, &harness, session)?;
         }

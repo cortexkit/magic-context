@@ -446,6 +446,12 @@ fn read_chat_rows(
     if let Some(sessions) = sessions {
         use crate::store::chat_rows::Table;
 
+        // A chat that moved to another harness left saved state under its
+        // earlier names. The erase clears that too, so list it with the chat.
+        let [harness, session] = chat.map(str::to_owned);
+        let mut names = crate::retire::move_records::earlier_names(context, &harness, &session)?;
+        names.push((harness, session));
+        let keys = &json!({ "pairs": names }).to_string();
         let belongs = chat_pair("r.harness", "r.session");
         for &(_, table, _) in tables::DELETED_ELSEWHERE
             .iter()
@@ -463,14 +469,16 @@ fn read_chat_rows(
                 "view_decisions" => Some(Table::ViewDecisions),
                 _ => None,
             } {
-                scan_query(
-                    sessions,
-                    table,
-                    |select| chat_table.select(select),
-                    chat,
-                    group,
-                    None,
-                )?;
+                for (harness, session) in &names {
+                    scan_query(
+                        sessions,
+                        table,
+                        |select| chat_table.select(select),
+                        [harness, session],
+                        group,
+                        None,
+                    )?;
+                }
             } else {
                 scan(sessions, table, &belongs, keys, group, None)?;
             }

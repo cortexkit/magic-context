@@ -301,6 +301,7 @@ impl<C: RunnerClient + Router> Module<C> {
                 }
             }
             let result = async {
+                let earlier = earlier_names(&host, &harness, &session).await.map_err(ProjectChatFailure::store)?;
                 if !started {
                     if host.frozen(&session) {
                         return Err(ProjectChatFailure::new(Failure::Frozen, "a move froze a reviewed chat"));
@@ -313,7 +314,8 @@ impl<C: RunnerClient + Router> Module<C> {
                         Imports::Unreadable(error) => return Err(ProjectChatFailure::new(Failure::ImportUnreadable, error)),
                     }
                     host.stop(&session).await;
-                    let holders = host.holders(&session).map_err(ProjectChatFailure::store)?;
+                    let mut holders = host.holders(&session).map_err(ProjectChatFailure::store)?;
+                    holders.retain(|(_, held)| !is_earlier(&earlier, held, &session));
                     let harnesses = retire::holders::context_harnesses(&host, &session).await.map_err(ProjectChatFailure::store)?;
                     let unique = harnesses.iter().all(|one| *one == chat.harness)
                         && holders.iter().all(|(runner, harness)| {
@@ -358,9 +360,10 @@ impl<C: RunnerClient + Router> Module<C> {
                     }
                 }
                 let holders = host.holders(&session).map_err(ProjectChatFailure::store)?;
-                // While the chat's rows still prove what is to be erased, so
-                // that a failure here is tried again.
+                // While the chat's rows and move records still prove what is
+                // to be erased, so that a failure here is tried again.
                 host.remove_kept_snapshots(None, &session).map_err(ProjectChatFailure::store)?;
+                retire::clear_earlier_names(&host, &earlier).map_err(ProjectChatFailure::store)?;
                 let erased_session = session.clone();
                 retire::on_writer(&host, move |conn| {
                     retire::delete::erase_project_chat(conn, &erased_session, harness)?;
@@ -499,7 +502,10 @@ impl<C: RunnerClient + Router> Module<C> {
             Imports::Busy | Imports::Unreadable(_) => return Err(chat_live()),
         }
 
-        saved_evidence(&host, &request, &mut evidence)?;
+        let earlier = earlier_names(&host, &request.harness, &request.session)
+            .await
+            .map_err(unavailable)?;
+        saved_evidence(&host, &request, &earlier, &mut evidence)?;
         read_context_evidence(&host, &request, &mut evidence).await?;
         if !evidence.approved(&request)? {
             return Ok(json!({"erased": false, "reason": "absent"}));
@@ -515,13 +521,14 @@ impl<C: RunnerClient + Router> Module<C> {
         }
         // A worker might have checkpointed while it stopped. Enumerate the
         // saved rows again, both to check their preset and to erase them.
-        let keys = saved_evidence(&host, &request, &mut evidence)?;
+        let keys = saved_evidence(&host, &request, &earlier, &mut evidence)?;
         read_context_evidence(&host, &request, &mut evidence).await?;
         evidence.approved(&request)?;
-        // While the chat's rows still prove what is to be erased, so that a
-        // failure here is tried again.
+        // While the chat's rows and move records still prove what is to be
+        // erased, so that a failure here is tried again.
         host.remove_kept_snapshots(None, &request.session)
             .map_err(unavailable)?;
+        retire::clear_earlier_names(&host, &earlier).map_err(unavailable)?;
         let held = request.clone();
         retire::on_writer(&host, move |conn| {
             retire::delete::erase_chat(conn, &held.session, held.harness, evidence.stamp.as_ref())?;
@@ -573,12 +580,35 @@ fn project_chat_progress(
     .optional()
 }
 
+async fn earlier_names(
+    host: &retire::ModuleHost,
+    harness: &str,
+    session: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let (harness, session) = (harness.to_owned(), session.to_owned());
+    retire::on_writer(host, move |conn| {
+        retire::move_records::earlier_names(conn, &harness, &session)
+            .map_err(|error| error.to_string())
+    })
+    .await
+}
+
+/// A move to another harness can keep the session id. The state it left
+/// under the old harness is then not another holder of the id.
+fn is_earlier(earlier: &[(String, String)], harness: &str, session: &str) -> bool {
+    earlier
+        .iter()
+        .any(|(left, id)| left == harness && id == session)
+}
+
 fn saved_evidence(
     host: &retire::ModuleHost,
     request: &Request,
+    earlier: &[(String, String)],
     evidence: &mut Evidence,
 ) -> Result<Vec<(String, String)>, Refusal> {
-    let keys = host.holders(&request.session).map_err(unavailable)?;
+    let mut keys = host.holders(&request.session).map_err(unavailable)?;
+    keys.retain(|(_, held)| !is_earlier(earlier, held, &request.session));
     if let Some(store) = &host.store {
         for (runner, harness) in &keys {
             evidence.owner(request, runner, harness)?;

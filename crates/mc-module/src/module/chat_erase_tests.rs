@@ -172,6 +172,10 @@ async fn chat_erase_times_out_without_deleting_under_a_running_worker() {
 const BOX_ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 fn reviewed_chats(db: &ContextDb) -> receipt::Receipt {
+    reviewed_chats_in(db, None)
+}
+
+fn reviewed_chats_in(db: &ContextDb, sessions: Option<&std::path::Path>) -> receipt::Receipt {
     db.with_connection(|conn| conn.execute_batch(
         "INSERT INTO session_projects(session_id,harness,project_path,updated_at) VALUES
             ('a-first', 'opencode', 'pj-remove', 1), ('b-other', 'opencode', 'pj-remove', 1);
@@ -180,7 +184,7 @@ fn reviewed_chats(db: &ContextDb) -> receipt::Receipt {
             ('session','active','other','opencode','b-other','pj-remove',1,1);",
     )).unwrap();
     let kept =
-        project_removal::review(db, None, "pj-remove", BOX_ID, State::Disabled, 100).unwrap();
+        project_removal::review(db, sessions, "pj-remove", BOX_ID, State::Disabled, 100).unwrap();
     let removal = receipt::Receipt {
         removal_id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
         project_id: "pj-remove".into(),
@@ -576,6 +580,152 @@ async fn chat_erase_deletes_a_snapshot_an_aborted_move_kept() {
     let erased = erase_worker(&module, &key).await;
     assert_eq!(erased.unwrap(), json!({"erased": true}));
     assert!(!file.exists());
+}
+
+/// Record that the chat `now` had the name `old` before a harness switch,
+/// with a state saved under `old` and a text that both names refer to. A
+/// chat of a third harness with the old id is not part of it.
+fn switched_from(dir: &std::path::Path, db: &ContextDb, old: (&str, &str), now: &SessionRef) {
+    let fence = json!({
+        "version": 3, "state": "moved", "source_runner_entries": true,
+        "source_harness": old.0, "source_session": old.1,
+        "runner": now.runner, "harness": now.harness, "session": now.session,
+    })
+    .to_string();
+    db.with_connection(|conn| {
+        for (harness, session) in [old, (now.harness.as_str(), now.session.as_str())] {
+            conn.execute(
+                "INSERT INTO schema_migrations_meta(key,value) VALUES (?1,?2)",
+                [crate::move_in::fence_key(harness, session), fence.clone()],
+            )
+            .unwrap();
+        }
+    });
+    let sessions = rusqlite::Connection::open(dir.join("sessions.db")).unwrap();
+    sessions
+        .execute(
+            "INSERT INTO sessions(runner,harness,session,state) VALUES ('thalamus',?1,?2,'{}')",
+            [old.0, old.1],
+        )
+        .unwrap();
+    let now_as = (
+        now.runner.as_str(),
+        now.harness.as_str(),
+        now.session.as_str(),
+    );
+    let old_as = ("thalamus", old.0, old.1);
+    for (id, (runner, harness, session)) in [("old", old_as), ("both", old_as), ("both", now_as)] {
+        sessions
+            .execute(
+                "INSERT OR IGNORE INTO state_texts(id,text) VALUES (?1,'words of the chat')",
+                [id],
+            )
+            .unwrap();
+        sessions
+            .execute(
+                "INSERT INTO state_text_refs(runner,harness,session,id) VALUES (?1,?2,?3,?4)",
+                [runner, harness, session, id],
+            )
+            .unwrap();
+    }
+    if old.1 != now.session {
+        sessions
+            .execute(
+                "INSERT INTO sessions(runner,harness,session,state) VALUES ('broca','namesake',?1,'{}')",
+                [old.1],
+            )
+            .unwrap();
+    }
+}
+
+/// How many rows of the name `old` and of the chats' texts are saved, and how
+/// many of the chat of a third harness with that id.
+fn left_of(dir: &std::path::Path, old: (&str, &str)) -> (i64, i64) {
+    rusqlite::Connection::open(dir.join("sessions.db"))
+        .unwrap()
+        .query_row(
+            "SELECT (SELECT count(*) FROM sessions WHERE harness=?1 AND session=?2)
+                  + (SELECT count(*) FROM state_text_refs WHERE harness=?1 AND session=?2)
+                  + (SELECT count(*) FROM state_texts),
+                    (SELECT count(*) FROM sessions WHERE harness='namesake' AND session=?2)",
+            [old.0, old.1],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+}
+
+/// The review counts what a switched chat left under its earlier name as the
+/// chat's own, and the removal deletes it, also when an earlier run of the
+/// removal stopped after it had begun with the chat.
+#[tokio::test]
+async fn project_removal_and_retire_clear_the_earlier_name_of_a_switched_chat() {
+    let now = SessionRef::new("thalamus", "opencode", "a-first");
+    for way in ["removal", "resumed removal", "retire"] {
+        // A switch can also keep the session id.
+        for old in [("pi", "before-switch"), ("pi", "a-first")] {
+            let dir = tempfile::tempdir().unwrap();
+            let module = module_in(dir.path());
+            let db = module.inner.db.clone().unwrap();
+            switched_from(dir.path(), &db, old, &now);
+            let removal = reviewed_chats_in(&db, Some(&dir.path().join("sessions.db")));
+            let listed: (i64, i64) = db.with_connection(|conn| {
+                conn.query_row(
+                    "SELECT count(DISTINCT c.value ->> 'session_id'),
+                            count(*) FILTER (WHERE i.value ->> 'kind' IN
+                                ('sessions','state_text_refs','state_texts'))
+                       FROM project_removal_reviews, json_each(groups_json) g,
+                            json_each(g.value, '$.chats') c, json_each(c.value, '$.items') i",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap()
+            });
+            assert_eq!(listed, (2, 6), "{way} {old:?}");
+            assert_eq!(left_of(dir.path(), old).0, 5, "{way} {old:?}");
+            if way == "retire" {
+                retire_chat(&module, &now.session).await;
+            } else {
+                if way == "resumed removal" {
+                    db.with_connection(|conn| {
+                        set_project_chat_progress(
+                            conn,
+                            &removal.removal_id,
+                            BOX_ID,
+                            &now.session,
+                            "started",
+                        )
+                        .unwrap()
+                    });
+                    module.hold_closed_chats().unwrap();
+                }
+                module
+                    .erase_reviewed_project_chats(&db, &removal, BOX_ID)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    chat_progress(&db),
+                    ("done".into(), 2, 0),
+                    "{way} {old:?}: the review matches what is stored"
+                );
+            }
+            let namesake = i64::from(old.1 != now.session);
+            assert_eq!(left_of(dir.path(), old), (0, namesake), "{way} {old:?}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn chat_erase_clears_the_earlier_name_of_a_switched_chat() {
+    let now = SessionRef::new("broca", "broca", "worker-chat");
+    for old in [("pi", "before-switch"), ("pi", "worker-chat")] {
+        let dir = tempfile::tempdir().unwrap();
+        let module = module_in(dir.path());
+        switched_from(dir.path(), module.inner.db.as_ref().unwrap(), old, &now);
+        let erased = erase_worker(&module, &now).await;
+        assert_eq!(erased.unwrap(), json!({"erased": true}), "{old:?}");
+        let namesake = i64::from(old.1 != now.session);
+        assert_eq!(left_of(dir.path(), old), (0, namesake), "{old:?}");
+    }
 }
 
 #[tokio::test]

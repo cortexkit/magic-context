@@ -199,6 +199,43 @@ fn only_the_owned_source_fence_and_corroborated_runner_progress_are_removed() {
 }
 
 #[test]
+fn earlier_names_are_those_whose_own_record_names_the_same_move() {
+    use crate::retire::move_records::earlier_names;
+    let dir = tempfile::tempdir().unwrap();
+    let conn = store(dir.path());
+    let first = runner_fence("one", "two");
+    let mut second = runner_fence("two", "three");
+    second["source_harness"] = "opencode2".into();
+    second["harness"] = "codex".into();
+    second["previous_move"] = first.clone();
+    // The old name's record can also list rows that arrived late.
+    let mut left = first;
+    left["late_source"] = json!({"rows": {"notes": 1}});
+    put(&conn, &fence_key("pi", "one"), &left);
+    put(&conn, &fence_key("opencode2", "two"), &second);
+    put(&conn, &fence_key("codex", "three"), &second);
+
+    let names = |harness, chat| earlier_names(&conn, harness, chat).unwrap();
+    let (one, two) = (
+        ("pi".to_owned(), "one".to_owned()),
+        ("opencode2".to_owned(), "two".to_owned()),
+    );
+    assert_eq!(names("codex", "three"), [two.clone(), one]);
+    assert!(names("opencode2", "two").is_empty(), "a name it left");
+    assert!(names("codex", "never-moved").is_empty());
+
+    // The first name was erased, and another chat moved into it since.
+    let key = fence_key("pi", "one");
+    conn.execute("DELETE FROM schema_migrations_meta WHERE key = ?1", [&key])
+        .unwrap();
+    assert_eq!(names("codex", "three"), [two.clone()]);
+    let mut new_chat = runner_fence("elsewhere", "one");
+    new_chat["harness"] = "pi".into();
+    put(&conn, &key, &new_chat);
+    assert_eq!(names("codex", "three"), [two]);
+}
+
+#[test]
 fn a_runner_progress_target_that_disagrees_is_left_stored_and_counted() {
     let dir = tempfile::tempdir().unwrap();
     let mut conn = store(dir.path());
