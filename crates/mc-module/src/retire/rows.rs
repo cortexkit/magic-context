@@ -449,8 +449,10 @@ pub(crate) fn failed_attempt(
     .map(Option::unwrap_or_default)
 }
 
-/// Park the delete of chat id `session`: it is no longer tried, its chat id
-/// stays closed, and `ck doctor` reports it. In the same transaction the
+/// Park the delete of chat id `session`: the retire no longer tries it by
+/// itself, its chat id stays closed, and `ck doctor` reports it. Its data may
+/// still be stored, so an erase of the chat takes the delete up again
+/// ([`unpark`]). In the same transaction the
 /// fence comes down when no other chat is being deleted: it exists to keep
 /// writes off a chat while its rows go, and a parked chat stays closed
 /// through the Gate and [`closed_sql`], so the fence would only slow every other
@@ -467,6 +469,32 @@ pub(crate) fn park(conn: &mut Connection, session: &str, now_ms: i64) -> rusqlit
     }
     tx.commit()?;
     Ok(parked)
+}
+
+/// Mark the parked delete of chat id `session` as being deleted again, with
+/// the fence a running delete needs, in one transaction: a restart part way
+/// finishes it as any other delete it finds cut off. The count of failed
+/// attempts stays, so one more failure parks it again. Returns the agent it
+/// is deleted for, or `None` when no delete of the chat is parked.
+pub(crate) fn unpark(
+    conn: &mut Connection,
+    session: &str,
+    now_ms: i64,
+) -> rusqlite::Result<Option<String>> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let agent = tx
+        .query_row(
+            "UPDATE retire_chats SET state = 'deleting', state_at = ?2
+              WHERE session = ?1 AND state = 'parked' RETURNING agent_id",
+            params![session, now_ms],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if agent.is_some() {
+        crate::context_migrations::retire_114::create_fence(&tx)?;
+    }
+    tx.commit()?;
+    Ok(agent)
 }
 
 /// Mark chat id `session` deleted, the last step of deleting its data, and

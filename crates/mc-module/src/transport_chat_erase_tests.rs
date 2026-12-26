@@ -469,6 +469,7 @@ async fn chat_erase_refuses_even_a_same_key_delegated_agent_stamp() {
 /// retryable, because the retire finishes that delete itself; once the
 /// retire deleted it the chat is gone, so the erase answers absent instead
 /// of answering chat_live, which would ask for a retry that can never succeed.
+/// While content of the chat is left it is not gone, whatever the gate says.
 #[tokio::test]
 async fn chat_erase_on_a_chat_id_a_retire_holds_closed() {
     use crate::agent_data::gate::Retired;
@@ -486,12 +487,100 @@ async fn chat_erase_on_a_chat_id_a_retire_holds_closed() {
     assert_eq!(f.rows(QUICK), before);
 
     gate.hold_retired(QUICK, Retired::Deleted);
+    let left = f.call(1, &request(QUICK)).await;
+    assert_eq!(left["error"]["code"], "store_unavailable", "{left}");
+    assert_eq!(f.rows(QUICK), before);
+
+    f.handler
+        .module
+        .store_db()
+        .unwrap()
+        .with_connection(|conn| assert!(rows::begin_delete(conn, QUICK, "agent", 1).unwrap()));
+    f.handler.module.retire().unwrap().resume().await;
     assert_eq!(
         f.call(1, &request(QUICK)).await,
         json!({"result": {"erased": false, "reason": "absent"}})
     );
     assert_eq!(gate.retired(QUICK), Some(Retired::Deleted));
-    assert_eq!(f.rows(QUICK), before);
+    assert_eq!(f.rows(QUICK), ([None, None, None], None));
+}
+
+/// A retire that failed three times gave up on the chat's delete, and its
+/// text is still stored. The erase tries the delete once more: it says that
+/// it failed while it fails, and that the chat is erased once it is.
+#[tokio::test]
+async fn chat_erase_tries_a_parked_delete_again_and_never_calls_it_gone() {
+    use crate::agent_data::gate::Retired;
+    let f = Fixture::new();
+    f.bind(1, "prefrontal").await;
+    let session = "parked-worker";
+    f.seed(session, Some(Preset::Worker), HistorySource::Subagent);
+    f.seed_archive(session);
+    let module = &f.handler.module;
+    let retire = module.retire().unwrap();
+    let on_writer = |sql: &'static str| {
+        crate::retire::on_writer(&retire.host, move |conn| {
+            conn.execute_batch(sql).map_err(|error| error.to_string())
+        })
+    };
+    // A temporary trigger on the connection that deletes: one stored in the
+    // file is unknown to the build and would stop the delete before it starts.
+    on_writer(
+        "CREATE TEMP TRIGGER stuck BEFORE DELETE ON notes
+         BEGIN SELECT RAISE(ABORT, 'the disk refused'); END;",
+    )
+    .await
+    .unwrap();
+    module
+        .store_db()
+        .unwrap()
+        .with_connection(|conn| assert!(rows::begin_delete(conn, session, "agent", 1).unwrap()));
+    for _ in 0..rows::PARK_AFTER {
+        retire.resume().await;
+    }
+    let state = || {
+        module
+            .store_db()
+            .unwrap()
+            .with_connection(|conn| rows::decided(conn, session).unwrap().unwrap().0)
+    };
+    let notes = || {
+        module.store_db().unwrap().with_connection(|conn| {
+            conn.query_row(
+                "SELECT count(*) FROM notes WHERE session_id = ?1",
+                [session],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+        })
+    };
+    assert_eq!(state(), "parked");
+    assert_eq!(
+        module.journal().gate().retired(session),
+        Some(Retired::Deleted)
+    );
+
+    for _ in 0..2 {
+        let refused = f.call(1, &request(session)).await;
+        assert_eq!(refused["error"]["code"], "store_unavailable", "{refused}");
+        let message = refused["error"]["message"].as_str().unwrap();
+        assert!(message.contains("deletion failed"), "{message}");
+        assert_eq!(state(), "parked");
+        assert_eq!(notes(), 1);
+    }
+
+    on_writer("DROP TRIGGER temp.stuck").await.unwrap();
+    assert_eq!(
+        f.call(1, &request(session)).await,
+        json!({"result": {"erased": true}})
+    );
+    assert_eq!(state(), "deleted");
+    assert_eq!(notes(), 0);
+    assert_eq!(f.rows(session), ([None, None, None], None));
+    assert_eq!(
+        f.call(1, &request(session)).await,
+        json!({"result": {"erased": false, "reason": "absent"}})
+    );
 }
 
 /// The saved state says the chat is a head, which may not be erased. When it

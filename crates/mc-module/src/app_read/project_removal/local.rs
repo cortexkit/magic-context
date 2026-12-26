@@ -428,6 +428,22 @@ impl ReviewedChat {
     }
 }
 
+/// Whether neither store holds any content of the chat. What a finished
+/// retire keeps on purpose to say whose chat it was doesn't count.
+pub(crate) fn chat_gone(
+    context: &Connection,
+    sessions: Option<&std::path::Path>,
+    harness: &str,
+    session: &str,
+) -> rusqlite::Result<bool> {
+    let sessions = sessions
+        .map(|path| Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY))
+        .transpose()?;
+    // A chat that is gone belongs to no project, so none is named.
+    let left = inventory::read_chat(context, sessions.as_ref(), "", harness, session)?;
+    Ok(matches!(left, inventory::CurrentChat::Gone))
+}
+
 pub(crate) fn reviewed_chats(
     db: &ContextDb,
     receipt: &Receipt,

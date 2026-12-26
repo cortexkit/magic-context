@@ -98,11 +98,12 @@ impl ProjectChatFailure {
 }
 
 /// Taking the erase hold either holds the chat id with the live evidence
-/// the erase then scans, or finds the chat already gone: a retire that
-/// deleted it holds the id closed, so there is nothing to erase.
+/// the erase then scans, or finds a retire's delete of the chat ended. That
+/// delete removed the chat, or failed too often and was parked with part of
+/// the chat still stored.
 enum Begin {
     Held(Hold, Evidence),
-    Gone,
+    Closed,
 }
 
 #[derive(Default)]
@@ -450,16 +451,13 @@ impl<C: RunnerClient + Router> Module<C> {
         let setups = self.inner.set_up.lock().expect("setup sessions");
         let gate = self.journal().gate().clone();
         if !gate.try_hold_erasing(&request.session) {
-            // A retire that deleted the chat holds its id closed for ever:
-            // the chat is gone, so the erase answers absent instead of
-            // answering chat_live, which would ask for a retry that can
-            // never succeed. Every other holder still finishes on its
-            // own — a retire still deciding or deleting, another erase,
-            // a move's prepare — so the caller retries. A deleted id stays
-            // deleted: only a deciding hold is ever released, and a delete
-            // that keeps failing is parked as deleted too.
+            // A retire that ended closed the chat id for ever: chat_live
+            // would promise that a holder still finishes, and none does.
+            // Every other holder does finish on its own (a retire still
+            // deciding or deleting, another erase, a move's prepare), so
+            // the caller retries.
             if gate.retired(&request.session) == Some(Retired::Deleted) {
-                return Ok(Begin::Gone);
+                return Ok(Begin::Closed);
             }
             return Err(chat_live());
         }
@@ -485,13 +483,42 @@ impl<C: RunnerClient + Router> Module<C> {
         Ok(Begin::Held(hold, evidence))
     }
 
+    /// Answer the erase of a chat whose id a retire closed, from what the
+    /// stores hold. A retire that parked its delete closed the id too, with
+    /// part of the chat still stored, so that delete is tried once more.
+    async fn erase_closed(&self, request: &Request) -> Result<Value, Refusal> {
+        let retire = self
+            .retire()
+            .ok_or_else(|| unavailable("no context store is open"))?;
+        let mut left = left_of(&retire.host, request).await?;
+        let mut retried = false;
+        if left == Left::Parked {
+            retried = retire.retry_parked(&request.session).await;
+            left = left_of(&retire.host, request).await?;
+        }
+        match left {
+            Left::Nothing if retried => {
+                // As after any erase: deleted text must not stay in a log.
+                let _ = retire::on_writer(&retire.host, |conn| retire::wal::try_reset(conn)).await;
+                let _ = retire.host.reset_sessions_log();
+                Ok(json!({"erased": true}))
+            }
+            Left::Nothing => Ok(json!({"erased": false, "reason": "absent"})),
+            // Another caller's try is still running.
+            Left::Deleting => Err(chat_live()),
+            Left::Parked | Left::Content => Err(unavailable(
+                "its deletion failed, and part of it may still be stored here",
+            )),
+        }
+    }
+
     async fn erase_held(
         &self,
         request: Request,
         reply: &oneshot::Sender<Result<Value, Refusal>>,
     ) -> Result<Value, Refusal> {
         let (_hold, mut evidence) = match self.begin_erase(&request)? {
-            Begin::Gone => return Ok(json!({"erased": false, "reason": "absent"})),
+            Begin::Closed => return self.erase_closed(&request).await,
             Begin::Held(hold, evidence) => (hold, evidence),
         };
         let host = self
@@ -555,6 +582,46 @@ impl<C: RunnerClient + Router> Module<C> {
         host.reset_sessions_log().map_err(unavailable)?;
         Ok(json!({"erased": true}))
     }
+}
+
+/// What a closed chat id still has in the stores.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Left {
+    /// The retire deleted the chat and no content of it is left.
+    Nothing,
+    /// A delete of the chat is running.
+    Deleting,
+    /// The retire gave up on the delete.
+    Parked,
+    /// Content is left that no delete is known to be taking away.
+    Content,
+}
+
+async fn left_of(host: &retire::ModuleHost, request: &Request) -> Result<Left, Refusal> {
+    let request = request.clone();
+    let sessions = host.store.as_ref().map(|store| store.path.clone());
+    retire::on_writer(host, move |conn| {
+        let look = || -> rusqlite::Result<Left> {
+            let state = rows::decided(conn, &request.session)?.map(|(state, _)| state);
+            Ok(match state.as_deref() {
+                Some("deleting") => Left::Deleting,
+                Some("parked") => Left::Parked,
+                _ if crate::app_read::project_removal::local::chat_gone(
+                    conn,
+                    sessions.as_deref(),
+                    &request.harness,
+                    &request.session,
+                )? =>
+                {
+                    Left::Nothing
+                }
+                _ => Left::Content,
+            })
+        };
+        look().map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(unavailable)
 }
 
 fn set_project_chat_progress(

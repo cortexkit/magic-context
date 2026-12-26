@@ -537,6 +537,44 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
         }
     }
 
+    /// Try the parked delete of chat id `session` once more, as a round
+    /// finishes a delete that was cut off: a caller asked for this chat to be
+    /// erased, and a parked delete may have left part of its data stored.
+    /// Another failure parks it again. `false` when the chat is not deleted
+    /// afterwards, for whatever reason (already logged).
+    pub(crate) async fn retry_parked(self: &Arc<Self>, session: &str) -> bool {
+        // A round deletes nothing either while a store has unknown tables.
+        if !self.store_known().await {
+            return false;
+        }
+        let chat = session.to_owned();
+        let agent = match on_writer(&self.host, move |conn| {
+            rows::unpark(conn, &chat, now_ms()).map_err(|e| e.to_string())
+        })
+        .await
+        {
+            Ok(Some(agent)) => agent,
+            // Another call took the delete up first and is still at it.
+            Ok(None) => return false,
+            Err(error) => {
+                tracing::warn!(session = %session, %error, "ck-mc: retire: a parked delete could not be tried again");
+                return false;
+            }
+        };
+        let search_owners = Arc::new(delete::SearchOwnerWarnings::default());
+        let finished = self
+            .finish_counting(
+                &agent,
+                session,
+                &self.move_record_snapshot().await,
+                &search_owners,
+            )
+            .await
+            .is_ok();
+        search_owners.log();
+        finished
+    }
+
     /// After deletes: try to reset both stores' write-ahead logs, which
     /// still hold older versions of the pages the deletes overwrote. Each
     /// try waits for no lock; a store whose log a reader or writer is using
@@ -582,7 +620,8 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
     /// whatever its error and whenever it happens, so a delete that keeps
     /// failing always ends: after [`rows::PARK_AFTER`] it is parked, which
     /// stops it holding the fence up and making every nightly run be thrown
-    /// away; `ck doctor` reports it. Until then the next attempt in this
+    /// away; `ck doctor` reports it, and only an erase of the chat tries it
+    /// again ([`Self::retry_parked`]). Until then the next attempt in this
     /// process waits [`ATTEMPT_RETRY`].
     pub(crate) async fn finish_counting(
         self: &Arc<Self>,
