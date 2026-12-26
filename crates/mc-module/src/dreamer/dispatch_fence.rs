@@ -123,6 +123,7 @@ impl<C: RunnerClient> RunnerClient for DispatchClient<C> {
         fn clock_note_delivery(session: &SessionRef) -> Option<Vec<cortexkit_role_llm_runner::delivery_order::Mode>>;
         fn child_cache_policy(child: &Child) -> bool;
         fn child_session_class(child: &Child) -> bool;
+        fn child_on_spend_limit(child: &Child) -> bool;
         fn child_temperature(child: &Child) -> bool;
         fn child_plans(child: &Child) -> bool;
         fn end_worker_scope(scope: &WorkerScope) -> Result<(), ClientError>;

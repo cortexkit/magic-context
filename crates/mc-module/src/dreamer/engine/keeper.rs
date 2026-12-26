@@ -572,6 +572,7 @@ mod tests {
     use crate::dreamer::run::tests::{dispatch_fence::DispatchFence, Client, Ends};
     use crate::dreamer::tasks::keeper::lines::Lines;
     use chrono::TimeZone;
+    use cortexkit_role_llm_runner::run::{states as run_states, RunResult};
 
     fn at(day: u32, hour: u32) -> i64 {
         Local
@@ -750,6 +751,42 @@ mod tests {
         assert_eq!(observed(), (1, vec!["waiting".into(), "waiting".into()]));
         assert_eq!(client.selects.lock().unwrap().len(), 2);
         assert!(client.sends.lock().unwrap().is_empty());
+    }
+
+    /// A send can wait in line and then end at a spending limit. Its words
+    /// never ran, so the night's budget keeps the memories it held.
+    #[tokio::test]
+    async fn keeper_sends_that_end_at_a_spending_limit_release_their_slots() {
+        use cortexkit_role_llm_runner::send::{states, SendReply, REASON_SPEND_LIMIT_REACHED};
+
+        let fixture = KeeperFixture::new(3);
+        let mut client = Client::new(
+            &["p/a"],
+            &[Ends::Result(Box::new(RunResult::new(
+                "run",
+                run_states::ERROR,
+            )))],
+        );
+        client.plans = vec!["ra"];
+        client.catalog = Ok(vec![("read", &["code.read/v1"])]);
+        client.send_replies.get_mut().unwrap().extend([
+            SendReply::new(states::PENDING),
+            SendReply::new(states::NOT_DELIVERED)
+                .with_run_id("run")
+                .with_reason(REASON_SPEND_LIMIT_REACHED),
+        ]);
+        let (outcome, ..) = fixture.run(&Arc::new(client)).await;
+        assert_eq!(outcome, "waiting");
+        let held: i64 = fixture.db.with_connection(|conn| {
+            conn.query_row(
+                "SELECT COALESCE(sum(charged_count),0) FROM keeper_daily_slot_counts",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        });
+        assert_eq!(held, 0);
+        let _ = std::fs::remove_dir_all(fixture.mirror());
     }
 
     #[tokio::test]

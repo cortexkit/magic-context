@@ -10,8 +10,8 @@ const NOW: i64 = SAME_SEND_WAIT_NOW;
 const MINUTE: i64 = 60_000;
 const HOUR: i64 = 60 * MINUTE;
 
-/// `run.result` while the limit, which starts anew at `resets_at_ms`, holds.
-pub(crate) fn paused(resets_at_ms: i64, reason: Option<RefuseReason>) -> RunResult {
+/// The limit that starts anew at `resets_at_ms`, as every answer names it.
+fn reached(resets_at_ms: i64, reason: Option<RefuseReason>) -> SpendLimitReached {
     let mut limit = SpendLimit::new(
         Scope::Overall,
         Period::Day,
@@ -20,9 +20,36 @@ pub(crate) fn paused(resets_at_ms: i64, reason: Option<RefuseReason>) -> RunResu
         resets_at_ms as u64,
     );
     limit.reason = reason;
+    SpendLimitReached::new(limit)
+}
+
+/// `run.result` while the limit, which starts anew at `resets_at_ms`, holds.
+pub(crate) fn paused(resets_at_ms: i64, reason: Option<RefuseReason>) -> RunResult {
     let mut paused = RunResult::new("r1", states::PAUSED);
     paused.reason = Some(RunReason::SpendLimit.into());
-    paused.with_spend_limit(SpendLimitReached::new(limit).with_card_id("example-card"))
+    paused.with_spend_limit(reached(resets_at_ms, reason).with_card_id("example-card"))
+}
+
+/// The refusal of a send that asked not to wait.
+pub(crate) fn refused(resets_at_ms: i64) -> ClientError {
+    let mut error = ClientError::refused(SPEND_LIMIT_REACHED, "the limit is reached");
+    error.detail = Some(serde_json::to_value(reached(resets_at_ms, None)).unwrap());
+    error
+}
+
+/// The end of a run whose send asked not to wait.
+fn ended_at(resets_at_ms: i64) -> RunResult {
+    let mut error = RunError::new("permanent", "the limit is reached", SPEND_LIMIT_REACHED);
+    error.detail = refused(resets_at_ms).detail;
+    let mut ended = RunResult::new("r1", states::ERROR);
+    ended.error = Some(error);
+    ended
+}
+
+fn never_delivered() -> SendReply {
+    SendReply::new(send_states::NOT_DELIVERED)
+        .with_run_id("r1")
+        .with_reason(REASON_SPEND_LIMIT_REACHED)
 }
 
 /// A runner with this answer, and routing without another route.
@@ -266,4 +293,107 @@ async fn another_models_failure_is_still_a_failure() {
         panic!("the failure was hidden: {result:?}");
     };
     assert!(error.contains("invalid turn-one reply"), "{error}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_send_asks_to_refuse_only_where_the_runner_can() {
+    for (declared, word) in [(true, Some("refuse")), (false, None)] {
+        let client = Runner {
+            refuses_at_limit: declared,
+            ..Runner::ended(completed("summary"))
+        };
+        assert_eq!(sent(&client).await.unwrap().text, "summary");
+        let body: Value = serde_json::from_slice(&client.sent_bodies.lock().unwrap()[0]).unwrap();
+        assert_eq!(body.get("on_spend_limit").and_then(Value::as_str), word);
+    }
+}
+
+/// However the runner refuses, the work waits as it does for a paused run,
+/// and there is no run to cancel.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_at_the_limit_holds_the_summary_as_a_pause_does() {
+    let reset = NOW + 9 * HOUR;
+    let base = || runner(ended_at(reset));
+    let answers = |answer| Mutex::new(VecDeque::from([answer]));
+    let mut awaits_person = ended_at(reset);
+    awaits_person.awaits = Some(RunAwaits::new(AwaitParty::Person, 0));
+    for (case, client) in [
+        (
+            "the send",
+            Runner {
+                send_answers: answers(Err(refused(reset))),
+                ..base()
+            },
+        ),
+        (
+            "a send that waited",
+            Runner {
+                send_answers: answers(Ok(never_delivered())),
+                ..base()
+            },
+        ),
+        ("in the middle of the run", base()),
+        ("a run that names the person", runner(awaits_person)),
+        (
+            "a withdrawn send that had ended by itself",
+            Runner {
+                queued: true,
+                already_started: true,
+                send_status_answer: Some(Ok(never_delivered())),
+                ..base()
+            },
+        ),
+        (
+            "a repeated send whose first answer was lost",
+            Runner {
+                send_answers: Mutex::new(VecDeque::from([
+                    Err(ClientError::unanswered("lost")),
+                    Err(refused(reset)),
+                ])),
+                send_status_answer: Some(Ok(never_delivered())),
+                ..base()
+            },
+        ),
+    ] {
+        let result = TEST_NOW_MS
+            .scope(NOW, run(&client, None, &account_wait_send_tests::job()))
+            .await;
+        let Err(SummaryError::AccountWait(wait)) = result else {
+            panic!("{case}: no wait: {result:?}");
+        };
+        assert_eq!(wait.code, "spend_limit", "{case}");
+        assert_eq!(wait.until_ms, NOW + HOUR, "{case}");
+        assert_eq!(wait.spend_limit().unwrap().ends_ms, reset, "{case}");
+        assert!(client.cancel_calls.lock().unwrap().is_empty(), "{case}");
+        assert_eq!(
+            *client.reports.lock().unwrap(),
+            [Outcome::Cancelled],
+            "{case}"
+        );
+    }
+}
+
+/// The receipt alone says that a limit was reached. Which one stays unknown
+/// when the run's error can't be read, or is about something else.
+#[tokio::test(start_paused = true)]
+async fn an_undelivered_send_without_the_limits_detail_is_tried_again_after_an_hour() {
+    let mut other = ended_at(NOW + 9 * HOUR);
+    other.error.as_mut().unwrap().provider_code = "provider_error".into();
+    for client in [
+        runner(other),
+        Runner {
+            result_refusal: Some(ClientError::new("unreadable")),
+            ..runner(ended_at(NOW + 9 * HOUR))
+        },
+    ] {
+        *client.send_answers.lock().unwrap() = VecDeque::from([Ok(never_delivered())]);
+        let result = TEST_NOW_MS
+            .scope(NOW, run(&client, None, &account_wait_send_tests::job()))
+            .await;
+        let Err(SummaryError::AccountWait(wait)) = result else {
+            panic!("no wait: {result:?}");
+        };
+        assert_eq!(wait.until_ms, NOW + HOUR);
+        assert_eq!(wait.spend_limit().unwrap().ends_ms, NOW + HOUR);
+    }
 }

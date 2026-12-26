@@ -18,24 +18,27 @@
 //! unresolved facts for a later summary's second turn, and the session's next
 //! summary does not wait for them.
 //!
-//! A spending limit the person set doesn't end a run either: the runner
-//! pauses it before its next model step and would hold it until the limit
-//! starts anew. Nothing is on its way to a provider then, so we cancel the
-//! run and ask routing for another route: a subscription or a local model may
-//! have no limit. The limited route counts as one of the ordinary fallbacks,
+//! A spending limit the person set doesn't fail the work either. Our sends ask
+//! the runner to refuse at the limit, since nobody waits in front of them and
+//! a card would ask the person about work that is long over. An older runner
+//! pauses the run before its next model step and would hold it until the limit
+//! starts anew; nothing is on its way to a provider then, so we cancel the
+//! run. Either way we ask routing for another route: a subscription or a local
+//! model may have no limit. The limited route counts as one of the ordinary fallbacks,
 //! not as a failure. Without another route the work waits. The person can
 //! raise the limit at any time and nothing reports that, so it asks again
 //! every hour until the limit starts anew.
 
 use std::time::Duration;
 
-use cortexkit_role_budget::RefuseReason;
+use cortexkit_role_budget::{RefuseReason, SpendLimitReached};
 use cortexkit_role_llm_runner::awaits::AwaitParty;
 use cortexkit_role_llm_runner::errors;
 use cortexkit_role_llm_runner::live::run_reasons;
 use cortexkit_role_llm_runner::run::{states, RunError, RunReason, RunResult};
 use cortexkit_role_routing::report::Outcome;
 use cortexkit_role_routing::select::{SelectAnswer, SelectRequest};
+use serde::Deserialize as _;
 use serde_json::Value;
 use tokio::time::{timeout_at, Instant};
 
@@ -369,14 +372,17 @@ impl AccountWait {
 
     /// The wait a refused `session.send` names, from the error body's outer
     /// `code` and its `detail`. Only the outer code decides whether it is a
-    /// wait (an account wait or routing's full capacity); the detail only
-    /// says how long.
+    /// wait (an account wait, routing's full capacity or a spending limit);
+    /// the detail only says how long.
     pub fn of_refusal(
         code: &str,
         detail: Option<&Value>,
         send: SendKind,
         now_ms: i64,
     ) -> Option<Self> {
+        if code == errors::SPEND_LIMIT_REACHED {
+            return Some(Self::of_spend_limit(detail, send, now_ms));
+        }
         if !errors::is_wait(code) {
             return None;
         }
@@ -398,9 +404,12 @@ impl AccountWait {
 
     /// The wait the error of a run that ended `error` names: a send the
     /// runner accepted and then refused at the run's own admission, or a run
-    /// whose account ran out, or whose route was at full capacity, on the
-    /// way.
+    /// whose account ran out, whose route was at full capacity, or which
+    /// reached a spending limit, on the way.
     pub fn of_run_error(error: &RunError, send: SendKind, now_ms: i64) -> Option<Self> {
+        if error.provider_code == errors::SPEND_LIMIT_REACHED {
+            return Some(Self::of_spend_limit(error.detail.as_ref(), send, now_ms));
+        }
         if !errors::is_wait(&error.provider_code) {
             return None;
         }
@@ -459,6 +468,15 @@ impl AccountWait {
     }
 
     pub fn of_ended_run(run: &RunResult, send: SendKind, now_ms: i64) -> Option<Self> {
+        // Only the person can lift a limit, but the work doesn't wait for
+        // them as it does for a sign-in.
+        if let Some(error) = run
+            .error
+            .as_ref()
+            .filter(|error| error.provider_code == errors::SPEND_LIMIT_REACHED)
+        {
+            return Self::of_run_error(error, send, now_ms);
+        }
         Self::of_person(run, send, now_ms).or_else(|| {
             let mut wait = Self::of_run_error(run.error.as_ref()?, send, now_ms)?;
             if let Some(next) = caller_next_ms(run) {
@@ -468,12 +486,20 @@ impl AccountWait {
         })
     }
 
-    /// A run paused for a spending limit. The limit's own reset is when the
+    /// The runner refused a send, or ended its run, at a spending limit, and
+    /// `detail` names the limit. Without a readable one the hourly try finds
+    /// out.
+    pub(super) fn of_spend_limit(detail: Option<&Value>, send: SendKind, now_ms: i64) -> Self {
+        let reached = detail.and_then(|detail| SpendLimitReached::deserialize(detail).ok());
+        Self::of_reached(reached.as_ref(), send, now_ms)
+    }
+
+    /// Work held back by a spending limit. The limit's own reset is when the
     /// wait ends, except when only the totals were unreadable: that passes
     /// long before the reset. A reason we don't know counts as a limit that
     /// is reached; the hourly try corrects it.
-    fn of_spend_limit(paused: &RunResult, send: SendKind, now_ms: i64) -> Self {
-        let limit = paused.spend_limit.as_ref().map(|reached| &reached.limit);
+    fn of_reached(reached: Option<&SpendLimitReached>, send: SendKind, now_ms: i64) -> Self {
+        let limit = reached.map(|reached| &reached.limit);
         let totals_unsynced =
             limit.is_some_and(|limit| *limit.effective_reason() == RefuseReason::TotalsUnsynced);
         let next_try = now_ms.saturating_add(SPEND_LIMIT_RETRY_MS);
@@ -512,7 +538,7 @@ impl AccountWait {
     ) -> Option<Self> {
         let reason = paused.reason.clone().map(RunReason::from);
         if reason == Some(RunReason::SpendLimit) {
-            return Some(Self::of_spend_limit(paused, send, now_ms));
+            return Some(Self::of_reached(paused.spend_limit.as_ref(), send, now_ms));
         }
         if let Some(wait) = Self::of_person(paused, send, now_ms) {
             return Some(wait);

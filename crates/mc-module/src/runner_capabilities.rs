@@ -135,6 +135,20 @@ impl RunnerCapabilities {
             .contains(cortexkit_role_llm_runner::capabilities::SESSION_CLASS)
     }
 
+    /// A send can ask that its run ends at a spending limit instead of
+    /// waiting for the person.
+    pub async fn on_spend_limit(
+        &self,
+        runner: &str,
+        connection_epoch: u64,
+        describe: impl Future<Output = Result<Value, ClientError>>,
+    ) -> bool {
+        self.declared(runner, connection_epoch, describe)
+            .await
+            .capabilities
+            .contains(cortexkit_role_llm_runner::capabilities::ON_SPEND_LIMIT)
+    }
+
     pub async fn temperature(
         &self,
         runner: &str,

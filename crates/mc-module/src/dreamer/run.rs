@@ -603,7 +603,8 @@ async fn run_inner<C: RunnerClient + Router>(
             // Revoke tool admission before cancelling or selecting any other
             // route. A dispatch already holding this write gate finishes first.
             drop(registered);
-            // Such a wait is only answered once the run's cancel was confirmed.
+            // Such a wait is only answered when no run is left: the runner
+            // refused the send, ended the run, or confirmed our cancel.
             let spend_limited = matches!(&sent, Ok(Err(SummaryError::AccountWait(wait)))
                 if wait.spend_limit().is_some());
             let cancelled = if spend_limited {

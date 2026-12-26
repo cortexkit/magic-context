@@ -48,6 +48,8 @@ struct Runner {
     status_answers: Mutex<VecDeque<SendReply>>,
     queried_sends: Mutex<Vec<String>>,
     cache_policy: bool,
+    /// Declares `on_spend_limit`.
+    refuses_at_limit: bool,
     polled_ids: Mutex<Vec<String>>,
     status_ids: Mutex<Vec<Option<String>>>,
     withdrawn: Mutex<Vec<String>>,
@@ -88,6 +90,7 @@ impl Runner {
             status_answers: Mutex::default(),
             queried_sends: Mutex::default(),
             cache_policy: false,
+            refuses_at_limit: false,
             polled_ids: Mutex::default(),
             status_ids: Mutex::default(),
             withdrawn: Mutex::new(Vec::new()),
@@ -115,6 +118,9 @@ impl Runner {
 impl RunnerClient for Runner {
     async fn child_cache_policy(&self, _: &Child) -> bool {
         self.cache_policy
+    }
+    async fn child_on_spend_limit(&self, _: &Child) -> bool {
+        self.refuses_at_limit
     }
 
     async fn read(

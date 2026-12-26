@@ -272,9 +272,11 @@ fn erased(session: &str) -> rows::ErasedStream {
 /// The id [`GONE`] had before a harness switch.
 const BEFORE: &str = "before-switch";
 
+type NothingListed = Arc<super::support_tests::Listed>;
+
 /// A store that remembers the streams of the erased chat under both ids.
 fn after_an_erase() -> (
-    Arc<Retire<Arc<super::support_tests::Listed>, Arc<TestHost>>>,
+    Arc<Retire<NothingListed, Arc<TestHost>>>,
     Arc<TestHost>,
     tempfile::TempDir,
 ) {

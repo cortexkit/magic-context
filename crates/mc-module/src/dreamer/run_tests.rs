@@ -1458,6 +1458,23 @@ async fn a_task_run_waits_when_every_route_is_spend_limited() {
     assert_eq!(client.cancels.lock().unwrap().len(), 2);
 }
 
+/// A runner that refuses at the limit needs no cancel, and another route does
+/// the work at once.
+#[tokio::test(start_paused = true)]
+async fn a_send_refused_at_a_spending_limit_goes_to_another_route() {
+    let mut client = Client::new(&["metered/m", "subscription/m"], &[Ends::Reply("ok")]);
+    client.send_errors.get_mut().unwrap().push_back(
+        crate::summary::run::run_awaits_tests::spend_limit_tests::refused(now_ms() + 60_000),
+    );
+    let reply = run(&client, &job(), &Task { fits: true }).await.unwrap();
+    assert_eq!(reply.model.provider, "subscription");
+    assert!(client.cancels.lock().unwrap().is_empty());
+    assert_eq!(
+        *client.reports.lock().unwrap(),
+        ["decision-m cancelled", "decision-m completed"]
+    );
+}
+
 fn verify() -> TaskRun<'static> {
     TaskRun {
         demand: DREAM_DEMANDS

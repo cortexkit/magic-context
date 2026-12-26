@@ -12,12 +12,15 @@ use std::time::Duration;
 use cortexkit_role_compaction::read::SessionRef;
 use cortexkit_role_compaction::setup::ModelRef;
 use cortexkit_role_llm_runner::awaits::AwaitParty;
+use cortexkit_role_llm_runner::errors::SPEND_LIMIT_REACHED;
 use cortexkit_role_llm_runner::finish::Finish;
 use cortexkit_role_llm_runner::run::{
     states, RunError, RunResult, RunResultRequest, RunStatusRequest,
 };
 use cortexkit_role_llm_runner::send::states as send_states;
-use cortexkit_role_llm_runner::send::{SendReply, SendRequest};
+use cortexkit_role_llm_runner::send::{
+    OnSpendLimit, SendReply, SendRequest, REASON_SPEND_LIMIT_REACHED,
+};
 use cortexkit_role_llm_runner::send_status::SendStatusRequest;
 use serde_json::{json, Map, Value};
 use tokio::time::{timeout_at, Instant};
@@ -2245,17 +2248,12 @@ impl ObservedSend {
                 self.never_delivered = true;
                 None
             }
-            Retraction::CatalogNotDelivered(run_id) => {
+            Retraction::NotDelivered(why, run_id) => {
                 self.never_delivered = true;
-                let wait = catalog_not_delivered(
-                    client,
-                    child,
-                    run_id.as_deref(),
-                    SendKind::Dream,
-                    deadline,
-                )
-                .await;
-                Some(Err(SummaryError::NeverRan(wait)))
+                let error = why
+                    .error(client, child, run_id.as_deref(), SendKind::Dream, deadline)
+                    .await;
+                Some(Err(error))
             }
             Retraction::Started(run_id) => Some(
                 follow_after_withdrawal(
@@ -2361,9 +2359,13 @@ async fn send_and_wait_inner<C: RunnerClient>(
     if tokio::time::Instant::now() >= how.deadline {
         return Err(TIMED_OUT.to_owned().into());
     }
-    let (with_temperature, session_class, retention_policy, cache) =
+    let (with_temperature, at_spend_limit, session_class, retention_policy, cache) =
         tokio::time::timeout_at(how.deadline, async {
             let with_temperature = client.child_temperature(child).await;
+            let at_spend_limit = client
+                .child_on_spend_limit(child)
+                .await
+                .then_some(OnSpendLimit::Refuse);
             let session_class = if how.creates_child && client.child_session_class(child).await {
                 Some(how.send.session_class().to_owned())
             } else {
@@ -2397,7 +2399,13 @@ async fn send_and_wait_inner<C: RunnerClient>(
             } else {
                 None
             };
-            (with_temperature, session_class, retention_policy, cache)
+            (
+                with_temperature,
+                at_spend_limit,
+                session_class,
+                retention_policy,
+                cache,
+            )
         })
         .await
         .map_err(|_| TIMED_OUT.to_owned())?;
@@ -2412,6 +2420,9 @@ async fn send_and_wait_inner<C: RunnerClient>(
     if let Some(tier) = service_tier {
         request.service_tier = Some(tier);
     }
+    // Nobody waits in front of this run to answer a card, and another route
+    // or a later try does its work.
+    request.on_spend_limit = at_spend_limit;
     request.session_class = session_class;
     request.cache = cache;
     request.retention_policy = retention_policy;
@@ -2513,26 +2524,24 @@ async fn send_and_wait_inner<C: RunnerClient>(
                         record_lab_refusal(observed, &error);
                     }
                 }
-                let error = match resolve_permanent_refusal(
-                    client,
-                    child,
-                    &request.send_id,
-                    error,
-                    how.deadline,
-                )
-                .await
-                {
-                    Ok(run_id) => break Ok(run_id),
-                    // A submission left queued could still run after another
-                    // child was asked for the same work, so withdraw it.
-                    Err(SummaryError::Uncertain(reason)) if submission.is_some() => {
-                        break Err(QueuedExit::Refused(reason));
-                    }
-                    Err(error) => error,
-                };
+                let error =
+                    match resolve_permanent_refusal(client, child, &request.send_id, error, how)
+                        .await
+                    {
+                        Ok(run_id) => break Ok(run_id),
+                        // A submission left queued could still run after another
+                        // child was asked for the same work, so withdraw it.
+                        Err(SummaryError::Uncertain(reason)) if submission.is_some() => {
+                            break Err(QueuedExit::Refused(reason));
+                        }
+                        Err(error) => error,
+                    };
                 if let Some(observed) = reported.as_deref_mut() {
                     observed.queued_request = None;
-                    observed.never_delivered |= matches!(error, SummaryError::Failed(_));
+                    observed.never_delivered |= matches!(
+                        error,
+                        SummaryError::Failed(_) | SummaryError::AccountWait(_)
+                    );
                 }
                 return Err(error.into());
             }
@@ -2608,20 +2617,19 @@ async fn send_and_wait_inner<C: RunnerClient>(
                 observed.not_sent += 1;
                 observed.sent_at = None;
             }
-            if reply.reason.as_deref() == Some(CATALOG_WITHDRAWN) {
+            if let Some(why) = NotDelivered::of(&reply) {
                 if let Some(observed) = reported.as_deref_mut() {
+                    // A pending answer may have come first. The words never
+                    // ran, so nothing of this send stays charged.
+                    observed.accepted = false;
                     observed.never_delivered = true;
                     observed.queued_request = None;
                 }
-                let wait = catalog_not_delivered(
-                    client,
-                    child,
-                    reply.run_id.as_deref(),
-                    how.send,
-                    how.deadline,
-                )
-                .await;
-                return Err(SummaryError::NeverRan(wait).into());
+                let run_id = reply.run_id.as_deref();
+                let error = why
+                    .error(client, child, run_id, how.send, how.deadline)
+                    .await;
+                return Err(error.into());
             }
             // A host that refused the words themselves (an unreadable
             // attachment, invalid host configuration, an unsupported host
@@ -3063,16 +3071,11 @@ async fn queued_timeout<C: RunnerClient>(
                 }
                 return Err(error);
             }
-            Retraction::CatalogNotDelivered(run_id) => {
-                let refusal = catalog_not_delivered(
-                    client,
-                    child,
-                    run_id.as_deref(),
-                    wait.send,
-                    stop.unwrap_or(cleanup),
-                )
-                .await;
-                let error = SummaryError::NeverRan(refusal);
+            Retraction::NotDelivered(why, run_id) => {
+                let deadline = stop.unwrap_or(cleanup);
+                let error = why
+                    .error(client, child, run_id.as_deref(), wait.send, deadline)
+                    .await;
                 if let Some(reading) = wait.reading.filter(|_| stop.is_some()) {
                     reading.completed(Outcome::Finished);
                     return Err(error.interrupted_by_stop());
@@ -3104,7 +3107,7 @@ async fn queued_timeout<C: RunnerClient>(
 
 enum Retraction {
     Retracted,
-    CatalogNotDelivered(Option<String>),
+    NotDelivered(NotDelivered, Option<String>),
     Started(String),
     StartedWithoutId,
     Refused,
@@ -3150,10 +3153,8 @@ async fn retract_queued<C: RunnerClient>(
             })
             .await;
             if let Ok(Ok(reply)) = reply {
-                if reply.state == send_states::NOT_DELIVERED
-                    && reply.reason.as_deref() == Some(CATALOG_WITHDRAWN)
-                {
-                    return Retraction::CatalogNotDelivered(reply.run_id);
+                if let Some(why) = NotDelivered::of(&reply) {
+                    return Retraction::NotDelivered(why, reply.run_id);
                 }
                 if let Some(run_id) = named_send_run(&reply) {
                     return Retraction::Started(run_id.to_owned());
@@ -3262,7 +3263,7 @@ async fn resolve_permanent_refusal<C: RunnerClient>(
     child: &Child,
     send_id: &str,
     error: ClientError,
-    deadline: Instant,
+    how: &Model<'_>,
 ) -> Result<String, SummaryError> {
     let detail = error.detail.as_ref().unwrap_or(&Value::Null);
     tracing::warn!(
@@ -3274,7 +3275,7 @@ async fn resolve_permanent_refusal<C: RunnerClient>(
     );
     let reason = send_error(&error);
     match timeout_at(
-        deadline,
+        how.deadline,
         client.child_send_status(child, SendStatusRequest::new(send_id)),
     )
     .await
@@ -3286,7 +3287,15 @@ async fn resolve_permanent_refusal<C: RunnerClient>(
             let status = reply.reason.as_deref().unwrap_or(&reply.state);
             let reason = format!("{reason}; send status: {status}");
             if reply.state == send_states::NOT_DELIVERED {
-                Err(SummaryError::Failed(reason))
+                // A spending limit is a permanent refusal of this send, but
+                // not a failure of its work.
+                let wait = AccountWait::of_refusal(
+                    error.code.as_deref().unwrap_or_default(),
+                    error.detail.as_ref(),
+                    how.send,
+                    now_ms(),
+                );
+                Err(wait.map_or(SummaryError::Failed(reason), SummaryError::AccountWait))
             } else {
                 Err(SummaryError::Uncertain(reason))
             }
@@ -3361,33 +3370,62 @@ fn catalog_error(result: &RunResult) -> Option<&RunError> {
         .filter(|error| result.state == states::ERROR && error.provider_code == CATALOG_WITHDRAWN)
 }
 
-async fn catalog_not_delivered<C: RunnerClient>(
-    client: &C,
-    child: &Child,
-    run_id: Option<&str>,
-    send: SendKind,
-    deadline: Instant,
-) -> AccountWait {
-    // The receipt proves these words did not run, but only the paired run
-    // error carries the cause. If that read fails, use the longer wait.
-    let result = if let Some(run_id) = run_id {
-        timeout_at(
-            deadline.min(Instant::now() + CLEANUP_GRACE),
-            client.child_result(child, RunResultRequest::new(run_id)),
-        )
-        .await
-        .ok()
-        .and_then(Result::ok)
-    } else {
-        None
-    };
-    catalog_wait(
-        result
-            .as_ref()
-            .and_then(catalog_error)
-            .and_then(|error| error.cause.as_deref()),
-        send,
-    )
+/// Why a send was never delivered, where that names a wait.
+#[derive(Clone, Copy)]
+enum NotDelivered {
+    CatalogWithdrawn,
+    SpendLimit,
+}
+
+impl NotDelivered {
+    fn of(reply: &SendReply) -> Option<Self> {
+        match reply.reason.as_deref()? {
+            _ if reply.state != send_states::NOT_DELIVERED => None,
+            CATALOG_WITHDRAWN => Some(Self::CatalogWithdrawn),
+            REASON_SPEND_LIMIT_REACHED => Some(Self::SpendLimit),
+            _ => None,
+        }
+    }
+
+    /// The receipt proves that the words did not run, but only the error of
+    /// the paired run carries the cause or the limit. If that read fails, the
+    /// wait is the longer one.
+    async fn error<C: RunnerClient>(
+        self,
+        client: &C,
+        child: &Child,
+        run_id: Option<&str>,
+        send: SendKind,
+        deadline: Instant,
+    ) -> SummaryError {
+        let result = if let Some(run_id) = run_id {
+            timeout_at(
+                deadline.min(Instant::now() + CLEANUP_GRACE),
+                client.child_result(child, RunResultRequest::new(run_id)),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+        } else {
+            None
+        };
+        match self {
+            Self::CatalogWithdrawn => SummaryError::NeverRan(catalog_wait(
+                result
+                    .as_ref()
+                    .and_then(catalog_error)
+                    .and_then(|error| error.cause.as_deref()),
+                send,
+            )),
+            Self::SpendLimit => {
+                let error = result.as_ref().and_then(|result| result.error.as_ref());
+                let detail = error
+                    .filter(|error| error.provider_code == SPEND_LIMIT_REACHED)
+                    .and_then(|error| error.detail.as_ref());
+                SummaryError::AccountWait(AccountWait::of_spend_limit(detail, send, now_ms()))
+            }
+        }
+    }
 }
 
 #[cfg(test)]

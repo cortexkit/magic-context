@@ -1267,6 +1267,20 @@ impl RunnerClient for SubcRunnerClient {
             .await
     }
 
+    async fn child_on_spend_limit(&self, child: &Child) -> bool {
+        let epoch = match self.consumer().await {
+            Ok(consumer) => consumer.current_epoch(),
+            Err(_) => 0,
+        };
+        self.child_capabilities()
+            .on_spend_limit(
+                &declarer(&child.session),
+                epoch,
+                self.child_call(child, "role.describe", &json!({})),
+            )
+            .await
+    }
+
     async fn child_temperature(&self, child: &Child) -> bool {
         let epoch = match self.consumer().await {
             Ok(consumer) => consumer.current_epoch(),
@@ -5062,6 +5076,7 @@ mod config_tests {
                 "cache_policy" => client.child_cache_policy(child).await,
                 caps::SESSION_CLASS => client.child_session_class(child).await,
                 caps::TEMPERATURE => client.child_temperature(child).await,
+                caps::ON_SPEND_LIMIT => client.child_on_spend_limit(child).await,
                 caps::PLANS => client.child_plans(child).await,
                 caps::SESSION_RETENTION => client.child_session_retention(child).await.is_some(),
                 caps::RUN_CANCEL => client.cancel_child_run(child, "run").await.unwrap(),
@@ -5083,6 +5098,7 @@ mod config_tests {
             "cache_policy",
             caps::SESSION_CLASS,
             caps::TEMPERATURE,
+            caps::ON_SPEND_LIMIT,
             caps::PLANS,
             caps::SESSION_RETENTION,
             caps::RUN_CANCEL,

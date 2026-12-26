@@ -185,6 +185,11 @@ pub trait RunnerClient: Send + Sync + 'static {
     fn child_session_class(&self, _child: &Child) -> impl Future<Output = bool> + Send {
         async { false }
     }
+    /// Whether this child runner ends a run at a spending limit when the send
+    /// asks for it. An older runner may refuse the member, so it gets none.
+    fn child_on_spend_limit(&self, _child: &Child) -> impl Future<Output = bool> + Send {
+        async { false }
+    }
     /// Whether this child runner declares sampling temperature support.
     /// Older or undiscoverable runners keep their own sampling defaults.
     fn child_temperature(&self, _child: &Child) -> impl Future<Output = bool> + Send {
