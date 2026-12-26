@@ -647,6 +647,7 @@ pub(crate) enum State {
     Refused(Refusal),
 }
 
+/// Record the verdict on a memory; the answer is the date of its next look.
 pub(crate) fn write_state(
     tx: &Transaction<'_>,
     project: &str,
@@ -654,7 +655,7 @@ pub(crate) fn write_state(
     saved: &Saved,
     today: NaiveDate,
     state: State,
-) -> Result<(), String> {
+) -> Result<NaiveDate, String> {
     let has_end = metadata(row.memory.metadata_json.as_deref())
         .get("until")
         .and_then(|until| until["condition"].as_str())
@@ -691,6 +692,38 @@ pub(crate) fn write_state(
              last_revision=excluded.last_revision,watched_files_json=excluded.watched_files_json,too_large_revision=NULL",
         params![row.memory.id,project,next.to_string(),days.max(1) as i64,verdict,saved.verdict.confidence,row.memory.revision,watched],
     ).map_err(display)?;
+    Ok(next)
+}
+
+/// The metadata key of [`write_kept`]'s mark.
+pub(super) const KEPT: &str = "keeper_kept";
+
+/// Mark on the memory itself that somebody kept its present text, so that no
+/// computer's keeper asks about it before `until`. The mark holds only while
+/// the memory has that text.
+pub(super) fn write_kept(
+    tx: &Transaction<'_>,
+    row: &Row,
+    until: NaiveDate,
+    now: i64,
+) -> Result<(), String> {
+    let mut metadata = metadata(row.memory.metadata_json.as_deref());
+    metadata.insert(
+        KEPT.into(),
+        json!({"text": row.memory.normalized_hash, "until": until.to_string()}),
+    );
+    tx.execute(
+        "UPDATE memories SET verified_at=?2, metadata_json=?3 WHERE id=?1",
+        params![row.memory.id, now, Value::Object(metadata).to_string()],
+    )
+    .map_err(display)?;
+    // On a computer that shares memories, the write above raised the revision.
+    tx.execute(
+        "UPDATE keeper_memory_state
+            SET last_revision=(SELECT revision FROM memories WHERE id=?1) WHERE memory_id=?1",
+        [row.memory.id],
+    )
+    .map_err(display)?;
     Ok(())
 }
 

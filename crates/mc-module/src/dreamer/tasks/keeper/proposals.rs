@@ -428,12 +428,7 @@ pub(crate) fn keep(
     if let Some(number) = number {
         close(&tx, number, "declined")?;
     }
-    tx.execute(
-        "UPDATE memories SET verified_at=?2 WHERE id=?1",
-        params![memory, policy.now],
-    )
-    .map_err(display)?;
-    finalize::write_state(
+    let next = finalize::write_state(
         &tx,
         project,
         &row,
@@ -455,6 +450,7 @@ pub(crate) fn keep(
         policy.today,
         State::Judged,
     )?;
+    finalize::write_kept(&tx, &row, next, policy.now)?;
     tx.commit().map_err(display)?;
     Ok(match number {
         Some(number) => format!("Declined proposal {number}; kept memory [ID: {memory}]."),

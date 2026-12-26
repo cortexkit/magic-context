@@ -24,7 +24,9 @@ use super::schema::{Table, MEMORIES};
 /// - `archive_reason`, `promoted_at`, `identity_merge_original_hash`, the
 ///   verify task's `dreamerVerifiedAt`, `dreamerVerifiedCommit`,
 ///   `dreamerCheckedAt` and `dreamerVerifiedSpans` (a confirmation's cited
-///   lines, by project-relative path), and the reflect task's `source`.
+///   lines, by project-relative path), the reflect task's `source`, and
+///   `keeper_kept`, so that no computer's memory keeper asks again about a
+///   text that somebody kept.
 pub(crate) const LOCAL_METADATA_KEYS: [&str; 6] = [
     // The id the row had in the user-memory table migration 106 removed.
     "user_memory_id",

@@ -65,6 +65,17 @@ impl Fixture {
                  params![id, PROJECT, verdict, revision, due.to_string(), json!(watches).to_string()]);
     }
 
+    /// Somebody other than the keeper rewrote the memory's text.
+    fn rewritten(&self, id: i64) {
+        self.sql(
+            "INSERT INTO memory_history(memory_id,revision,previous_text,after_text,applied_at,reason,
+                 evidence_json,source_ids_json,decision_key)
+             SELECT id,revision,'An earlier text',content,1,'test','[]','[]','test:'||id FROM memories WHERE id=?1",
+            [id],
+        );
+        self.sql("UPDATE memories SET revision=revision+1 WHERE id=?1", [id]);
+    }
+
     fn lines(&self) -> Lines {
         Lines {
             live: vec![],
@@ -114,6 +125,7 @@ fn all_five_classes_order_contiguously_and_exclusions_do_not_use_slots() {
         (15, 1),
         (16, 1),
         (17, 1),
+        (18, 1),
     ] {
         f.memory(id, created);
     }
@@ -133,7 +145,13 @@ fn all_five_classes_order_contiguously_and_exclusions_do_not_use_slots() {
     f.state(7, "keep", 1, day(8), &[]);
     f.state(8, "keep", 1, day(9), &[]);
     f.state(17, "keep", 0, day(30), &[]);
-    f.sql("UPDATE memories SET revision=2 WHERE id=4", []);
+    f.rewritten(4);
+    // Other nightly tasks and memory sharing raise a revision over the same text.
+    f.state(18, "keep", 1, day(30), &[]);
+    f.sql(
+        "UPDATE memories SET revision=2,importance=90 WHERE id=18",
+        [],
+    );
     f.sql("UPDATE memories SET safety_critical=1 WHERE id=9", []);
     f.sql(
         "UPDATE memories SET category='base:constraints' WHERE id=10",
@@ -167,28 +185,53 @@ fn all_five_classes_order_contiguously_and_exclusions_do_not_use_slots() {
         })
         .unwrap();
     assert_eq!(remaining, HashSet::from([3, 2, 4, 17, 5, 6, 7, 8]));
-    f.sql("UPDATE memories SET revision=2 WHERE id=15", []);
+    f.rewritten(15);
     assert_eq!(f.ranked(day(10), &lines), [15]);
 }
 
 #[test]
-fn a_keeper_only_survivor_bump_is_not_a_foreign_change() {
+fn only_a_text_that_somebody_else_wrote_makes_a_memory_due_early() {
     let f = Fixture::new();
     f.memory(1, 1);
     f.state(1, "keep", 1, day(30), &[]);
-    let write = |writer, key| {
+    let write = |writer, key: &str, verdict: Value| {
         f.db.with_connection(|conn| {
             let tx = conn.transaction().unwrap();
-            let verdict = serde_json::from_value(json!({"id":1,"verdict":"end","confidence":95,"note":"temporary","until":"Upgrade"})).unwrap();
-            finalize::write_change(&tx, finalize::Change { verdict: &verdict, key, project: PROJECT, evidence: json!({}), today: day(10), now: noon(day(10)), writer }).unwrap().unwrap();
+            let verdict = serde_json::from_value(verdict).unwrap();
+            finalize::write_change(
+                &tx,
+                finalize::Change {
+                    verdict: &verdict,
+                    key,
+                    project: PROJECT,
+                    evidence: json!({}),
+                    today: day(10),
+                    now: noon(day(10)),
+                    writer,
+                },
+            )
+            .unwrap()
+            .unwrap();
             tx.commit().unwrap();
         });
     };
-    write(finalize::Writer::Keeper, "keeper-first");
-    write(finalize::Writer::Keeper, "keeper-second");
+    let end =
+        || json!({"id":1,"verdict":"end","confidence":95,"note":"temporary","until":"Upgrade"});
+    let rewrite = |text: &str| json!({"id":1,"verdict":"rewrite","confidence":95,"note":"shorter","new_text":text});
+    write(finalize::Writer::Keeper, "keeper-end", end());
+    write(
+        finalize::Writer::Keeper,
+        "keeper-text",
+        rewrite("The keeper's text."),
+    );
+    write(finalize::Writer::Accept, "accepted-end", end());
     assert!(f.ranked(day(10), &f.lines()).is_empty());
-    write(finalize::Writer::Accept, "accepted");
-    write(finalize::Writer::Keeper, "keeper-later");
+    write(
+        finalize::Writer::Accept,
+        "accepted-text",
+        rewrite("An accepted text."),
+    );
+    write(finalize::Writer::Keeper, "keeper-later", end());
     assert_eq!(f.ranked(day(10), &f.lines()), [1]);
 }
 

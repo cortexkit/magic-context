@@ -71,13 +71,13 @@ Engram's `magic-context/context-db` entry keeps its ID. A backup generation can 
 
 ### Memory keeper storage
 
-Schema 116 adds these tables to `mc.db`. They stay on the keeper's computer: chat moves, agent-data archives and memory sharing do not carry them. Dates are the keeper host's local `YYYY-MM-DD`; deadlines are Unix milliseconds. A pass keeps its start date even if a session resumes after midnight.
+Schema 116 adds these tables to `mc.db`. They stay on the keeper's computer: chat moves, agent-data archives and memory sharing do not carry them. One thing does travel: `keep`, with or without a proposal number, also writes `keeper_kept` into the memory's metadata, with the hash of its text and the date of the next look. The keeper of another computer then leaves that text alone until the same date. Dates are the keeper host's local `YYYY-MM-DD`; deadlines are Unix milliseconds. A pass keeps its start date even if a session resumes after midnight.
 
 A legacy project rekey leaves keeper records under the original key, and the keeper judges memories under the new key afresh.
 
 | Table | Key and state |
 | --- | --- |
-| `keeper_memory_state` | `memory_id`. Next look, interval, the last verdict, confidence and revision, a revision-specific too-large deferral, and watched files. |
+| `keeper_memory_state` | `memory_id`. Next look, interval, the last verdict, confidence and revision, a revision-specific too-large deferral, and watched files. A memory is due before its next look when somebody other than the keeper changed its text or a watched file changed; a new importance or a checked date raises its revision without making it due. |
 | `keeper_passes` | `run_id`. Stores the project, start date and project folder (for recovery before Setup). `open` can run sessions; `finalized` finished normally, including an empty pass; `closed` will start no more sessions. |
 | `keeper_sessions` | `(run_id, session_index)`. `planned` has not shown its group of memories; `started` has shown it and can be recovered; `finalized` finished processing saved verdicts; `closed` does not run or finalize further work. Stores the deadline, shown lines (name, worktree path and commit), facts submitted for later sessions of the pass, and the number of memories judged without an embedding vector from the configured model. |
 | `keeper_session_memories` | `(run_id, session_index, memory_id)`. A position identifies a memory selected for judgement, with a slot reserved until shown or released. A null position is search-only. `shown` means the keeper sent that memory to its model session for judgement; `revision` is the recorded revision, and `conflicting` marks a different revision observed later. |

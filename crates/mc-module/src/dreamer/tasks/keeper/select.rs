@@ -6,6 +6,7 @@ use std::{collections::HashSet, path::Path};
 use chrono::NaiveDate;
 use rusqlite::{params, Connection};
 
+use super::finalize::KEPT;
 use super::gate;
 use super::lines::Lines;
 use super::mirror::WatchedFile;
@@ -112,29 +113,35 @@ struct Candidate {
     due: Option<String>,
     watches: Option<String>,
     changed: bool,
+    kept_until: Option<String>,
 }
 
 fn read_candidates(conn: &Connection, night: &Night<'_>) -> Result<Vec<Candidate>, String> {
     let date = night.date.to_string();
     let categories = serde_json::to_string(gate::categories()).map_err(display)?;
     let eligibility = eligible_sql();
-    // History records the revision before each change. To rule out a foreign
-    // change, every intervening revision must have a recorded keeper write.
+    // A revision rises for much that the review doesn't judge: a new
+    // importance, a checked date, a mark for the prompt's picture. Only a text
+    // that somebody else wrote since the last verdict makes a memory due
+    // early. Each writer of a memory's text records both texts in the history,
+    // under the revision before the change.
     let mut stmt = conn
         .prepare_cached(&format!(
             "SELECT m.id, m.created_at, k.last_verdict, k.next_look_date, k.watched_files_json,
                 CASE
                   WHEN k.last_revision IS NULL OR k.last_revision = m.revision THEN 0
                   WHEN k.last_revision = 0 OR k.last_revision > m.revision THEN 1
-                  ELSE m.revision - k.last_revision <> (
-                    SELECT COUNT(DISTINCT h.revision) FROM memory_history h
-                    JOIN memory_journal j USING (decision_key)
+                  ELSE EXISTS (
+                    SELECT 1 FROM memory_history h LEFT JOIN memory_journal j USING (decision_key)
                     WHERE h.memory_id=m.id AND h.revision>=k.last_revision AND h.revision<m.revision
-                      AND CASE WHEN json_valid(h.after_json) AND json_valid(j.after_json) THEN
-                           json_extract(h.after_json,'$.snapshot.revision')=h.revision+1
-                           AND json_extract(j.after_json,'$.writer')='dreamer:keeper' ELSE 0 END
+                      AND h.previous_text IS NOT h.after_text
+                      AND CASE WHEN json_valid(j.after_json)
+                               THEN json_extract(j.after_json,'$.writer') END IS NOT 'dreamer:keeper'
                   )
-                END
+                END,
+                CASE WHEN json_valid(m.metadata_json)
+                      AND json_extract(m.metadata_json,'$.{KEPT}.text') = m.normalized_hash
+                     THEN json_extract(m.metadata_json,'$.{KEPT}.until') END
            FROM memories m LEFT JOIN keeper_memory_state k
              ON k.memory_id=m.id AND k.project_id=m.owner_id
           WHERE {eligibility}
@@ -165,6 +172,7 @@ fn read_candidates(conn: &Connection, night: &Night<'_>) -> Result<Vec<Candidate
                     due: row.get(3)?,
                     watches: row.get(4)?,
                     changed: row.get(5)?,
+                    kept_until: row.get(6)?,
                 })
             },
         )
@@ -179,6 +187,11 @@ fn ranked(db: &ContextDb, night: &Night<'_>) -> Result<Vec<i64>, String> {
     // other database users while it reads the worktrees.
     let mut ranked = Vec::new();
     for candidate in candidates {
+        // The keeper's own state stays on its computer. An answer comes with
+        // the memory, also to a computer that never judged it.
+        if !candidate.changed && candidate.kept_until.is_some_and(|until| until > date) {
+            continue;
+        }
         let class = match candidate.last.as_deref() {
             None => Class::NeverJudged,
             Some(_) if candidate.changed => Class::Changed,

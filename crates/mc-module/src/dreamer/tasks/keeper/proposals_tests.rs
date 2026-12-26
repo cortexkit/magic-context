@@ -984,3 +984,103 @@ async fn keeper_answers_with_no_keeper_list_follow_the_dreamer_projects() {
         assert_eq!(f.status(number), expected);
     }
 }
+
+/// The memories a night at `date` would give to the keeper.
+fn due(db: &crate::context_db::ContextDb, date: &str) -> Vec<i64> {
+    use super::super::lines::Line;
+    let folder = std::env::temp_dir();
+    let lines = Lines {
+        live: vec![],
+        shown: vec![Line {
+            name: "main".into(),
+            worktree: folder.clone(),
+            commit: "fixture".into(),
+        }],
+    };
+    let night = super::super::select::Night {
+        run: "night",
+        project: PROJECT,
+        folder: &folder,
+        date: date.parse().unwrap(),
+        now: NOW,
+        lines: &lines,
+        reader: &reader(),
+    };
+    super::super::select::candidates(db, &night).unwrap()
+}
+
+#[test]
+fn keeping_a_memory_on_a_computer_that_shares_it_is_no_change_of_its_text() {
+    let mut f = Fixture::new();
+    f.memory(1, "swe:architecture", "This boundary still applies.");
+    crate::replica::test_support::mark_sent(&f.conn);
+    let number = f.proposal(1, "retire", json!({}), &[]);
+    let confirm = json!({"action":"keep","content":"","category":"","ids":[1]});
+    for (input, next) in [
+        (keep_call(1, number), "2026-12-24"),
+        (confirm, "2027-01-07"),
+    ] {
+        let before = f.row(1).revision;
+        f.call(input).unwrap();
+        // What sharing sends rises by one revision, and the keeper's record
+        // follows it. Behind it, the next interval would start over.
+        assert_eq!(f.row(1).revision, before + 1);
+        assert_eq!(
+            f.scalar::<i64>(
+                "SELECT last_revision FROM keeper_memory_state WHERE memory_id=1",
+                []
+            ),
+            before + 1
+        );
+        assert_eq!(
+            f.scalar::<String>(
+                "SELECT next_look_date FROM keeper_memory_state WHERE memory_id=1",
+                []
+            ),
+            next
+        );
+        crate::replica::test_support::mark_sent(&f.conn);
+    }
+    assert!(due(&f.db(), "2027-01-06").is_empty());
+    assert_eq!(due(&f.db(), "2027-01-07"), [1]);
+}
+
+#[tokio::test]
+async fn a_kept_memory_is_left_alone_by_the_keeper_of_every_computer_until_its_text_changes() {
+    use crate::replica::hub::InMemoryHub;
+    use crate::replica::test_support::{memory, Computer};
+    let hub = InMemoryHub::new();
+    let (here, other) = (Computer::new(&hub, 1), Computer::new(&hub, 2));
+    let id = memory(&here, PROJECT, "The parser rejects empty input.");
+    here.sync().await;
+    other.sync().await;
+    let there: i64 = other.value("SELECT id FROM memories");
+    let call = |computer: &Computer, input: Value| {
+        computer.db.with_connection(|conn| {
+            memory_tool::call_with_keeper(conn, &WRITER, &input, None, &reader(), Some(&policy()))
+                .unwrap();
+        });
+    };
+    assert_eq!(due(&other.db, "2026-12-11"), [there]);
+
+    call(
+        &here,
+        json!({"action":"keep","content":"","category":"","ids":[id]}),
+    );
+    here.sync().await;
+    other.sync().await;
+    for (db, id) in [(&here.db, id), (&other.db, there)] {
+        assert!(due(db, "2026-12-23").is_empty());
+        assert_eq!(due(db, "2026-12-24"), [id]);
+    }
+
+    call(
+        &other,
+        json!({"action":"update","content":"The parser accepts empty input.","ids":[there]}),
+    );
+    other.sync().await;
+    here.sync().await;
+    for (db, id) in [(&here.db, id), (&other.db, there)] {
+        assert_eq!(due(db, "2026-12-11"), [id]);
+    }
+}
