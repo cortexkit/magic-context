@@ -170,6 +170,39 @@ fn old_settled_rows_lose_their_texts_and_nothing_else() {
 }
 
 #[test]
+fn a_cleared_text_is_gone_from_the_file() {
+    let (_dir, db) = store();
+    // Longer than a page, so that clearing the row frees whole pages.
+    let request = json!({"prompt": "only in this prompt ".repeat(1_000)}).to_string();
+    let row = Row {
+        key: "old",
+        stage: "turn_two",
+        state: "resolved",
+        session: "chat",
+        sent_at: OLD,
+        request: &request,
+    };
+    db.with_connection(|conn| row.insert(conn));
+    let in_file = || {
+        db.with_connection(|conn| {
+            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                row.get::<_, i64>(0)
+            })
+        })
+        .unwrap();
+        let file = std::fs::read(&db.path).unwrap();
+        let text = b"only in this prompt";
+        file.windows(text.len()).any(|bytes| bytes == text)
+    };
+    assert!(in_file());
+
+    run(&db.path, &nobody_moved, NOW).unwrap();
+
+    assert!(!holds_text(&db, "old"));
+    assert!(!in_file());
+}
+
+#[test]
 fn an_old_check_loses_its_prompt_and_keeps_its_verdicts() {
     let (_dir, db) = store();
     let verdicts = json!([{"id": "[42,1,1]", "verdict": "yes"}]);

@@ -180,6 +180,11 @@ pub(crate) fn spawn(path: PathBuf, journal: Arc<Journal>) {
 
 fn run(path: &Path, moved: &dyn Fn() -> Option<String>, now_ms: i64) -> Result<(), String> {
     let db = ContextDb::open_background(path)?;
+    // The first walk can free hundreds of megabytes at once, and it may take
+    // the store long to use those pages again. Without zeros in them the texts
+    // could be read in the file even after their chat was erased.
+    db.with_connection(|conn| conn.pragma_update(None, "secure_delete", 1))
+        .map_err(|error| error.to_string())?;
     let started = Instant::now();
     let (mut rows_read, mut rows_cleared) = (0, 0);
     for walk in &WALKS {
