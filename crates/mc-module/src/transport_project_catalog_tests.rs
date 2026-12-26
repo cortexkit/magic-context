@@ -672,7 +672,8 @@ async fn project_refusal_logs_only_state_changes_and_a_valid_view_applies_again(
     let start = TestInstant::now();
     let answer = fixture.request(1, &request).await;
     assert_elapsed(start, 0);
-    assert_memory_tool(answer, true);
+    // The last good settings switched memory off, and still do.
+    assert_memory_tool(answer, false);
 
     let logs = capture.text();
     let changes: Vec<_> = logs

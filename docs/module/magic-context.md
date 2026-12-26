@@ -124,6 +124,7 @@ Some features depend on the chat, not the platform:
 | `damaged-summaries/` | Copies of a chat's summaries that Magic Context could no longer read, made before a new summary replaced them. Deleted with the chat. |
 | `logs/magic-context.<date>.log` | Magic Context's log. |
 | `settings-view.json` | The settings currently applied. |
+| `settings-project-views.json` | The settings last applied for each project. |
 
 The stores are ordinary files, not encrypted on disk. The search index contains the text of your chats. On macOS and Linux, `ck doctor` reports files that others can read, and `ck doctor --fix` tightens them after asking.
 
@@ -138,7 +139,7 @@ A newer version upgrades the stores when it starts. An older one refuses a store
 - *Apps.* On your computer, only the Alfonso app can read from Magic Context: the CortexKit service checks who asks, and other programs are refused. Your phone reads through its paired connection.
 - *Deleting for good.* Before memories or notes are deleted for good, CortexKit asks you to confirm.
 
-A project's or a workspace's settings cover only part of the keys, and cannot widen what Magic Context may do. Either can switch search reranking off for its projects, for example, but neither can change where search text is sent.
+A project's or a workspace's settings cover only part of the keys, and cannot widen what Magic Context may do. Either can switch search reranking off for its projects, for example, but neither can change where search text is sent. While a project's settings file has a mistake in it, the project keeps the settings it had before, also after a restart.
 
 **Known limits.**
 

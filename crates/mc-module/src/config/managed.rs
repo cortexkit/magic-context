@@ -6,7 +6,11 @@
 //! effective settings as a view. ck-mc never reads the user file directly
 //! then, except through `config_files` when the daemon is too old to have a
 //! config gate. Project views are kept separately, with their original tiers,
-//! so each session can apply ck-mc's rules for its model and window.
+//! so each session can apply ck-mc's rules for its model and window. Each
+//! project's last good view is saved too and stays in force while the daemon
+//! refuses a newer one or hasn't answered: a setting such as memory switched
+//! off for one project must not turn into the person's general setting
+//! because of a typing mistake or a restart.
 //!
 //! The user tier comes from, in order:
 //! 1. the view the daemon delivered this run;
@@ -28,7 +32,7 @@
 //! refuse that shape and name the plugin's settings as mistakes, so ck-mc
 //! then declares no settings ([`Loader::beside_the_plugin`]).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -52,6 +56,10 @@ pub const FIRST_STATE_WAIT: Duration = Duration::from_secs(5);
 
 /// The file in ck-mc's data folder that holds the last applied view.
 pub const VIEW_FILE: &str = "settings-view.json";
+
+/// The file beside [`VIEW_FILE`] that holds each project's last good view. A
+/// file of its own, so that an older build still reads the one it knows.
+pub const PROJECT_VIEWS_FILE: &str = "settings-project-views.json";
 
 /// The folder in ck-mc's data folder that keeps a user file's bytes from
 /// before its conversion.
@@ -93,14 +101,74 @@ impl State {
 
 enum ProjectState {
     /// The first catalog to find the project missing starts its fallback clock.
-    Waiting {
-        fallback_at: AsyncInstant,
+    Waiting { fallback_at: AsyncInstant },
+    /// The project's last good view.
+    View {
+        tiers: Tiers,
+        /// Whether this run's daemon delivered it; otherwise a previous run
+        /// saved it.
+        delivered: bool,
+        /// The daemon's refusal of the settings since then.
+        refused: Option<ProjectRefusal>,
     },
-    View(Tiers),
-    Refused {
-        code: String,
-        message: String,
-    },
+    /// The daemon refused the settings, and no good view of them is known.
+    Refused(ProjectRefusal),
+}
+
+#[derive(PartialEq)]
+struct ProjectRefusal {
+    code: String,
+    message: String,
+}
+
+impl ProjectState {
+    fn tiers(&self) -> Option<&Tiers> {
+        match self {
+            Self::View { tiers, .. } => Some(tiers),
+            _ => None,
+        }
+    }
+
+    fn refusal(&self) -> Option<&ProjectRefusal> {
+        match self {
+            Self::View { refused, .. } => refused.as_ref(),
+            Self::Refused(refusal) => Some(refusal),
+            Self::Waiting { .. } => None,
+        }
+    }
+
+    /// Whether the daemon still has to be asked for the project's settings
+    /// as they are now.
+    fn out_of_date(&self) -> bool {
+        !matches!(
+            self,
+            Self::View {
+                delivered: true,
+                refused: None,
+                ..
+            }
+        )
+    }
+}
+
+/// The layers of a project view as the daemon delivered them, by the name of
+/// each layer: what [`PROJECT_VIEWS_FILE`] keeps of a project.
+type SavedLayers = BTreeMap<String, Value>;
+
+/// The tiers of a project's layers. A layer this build doesn't know is an
+/// error.
+fn project_layers(layers: &SavedLayers) -> Result<Tiers, String> {
+    let mut tiers = Tiers::default();
+    for (name, value) in layers {
+        let tier = UserTier::from_managed(value.clone());
+        match name.as_str() {
+            "user" => tiers.user = Some(tier),
+            "workspace" => tiers.overlays[0] = Some(tier.into_value()),
+            "project" => tiers.overlays[1] = Some(tier.into_value()),
+            _ => return Err(format!("an unknown settings layer {name}")),
+        }
+    }
+    Ok(tiers)
 }
 
 type QueueProject = dyn Fn(&str) -> bool + Send + Sync;
@@ -207,6 +275,8 @@ struct FirstWaitClock {
 pub struct Managed {
     state: Mutex<State>,
     projects: Mutex<HashMap<String, ProjectState>>,
+    /// What `project_views_path` holds.
+    saved_projects: Mutex<BTreeMap<String, SavedLayers>>,
     fit_refresh: FitRefresh,
     projects_unsupported: AtomicBool,
     projects_advertised: AtomicBool,
@@ -216,6 +286,8 @@ pub struct Managed {
     project_changed: tokio::sync::Notify,
     /// Where an applied view is saved.
     view_path: PathBuf,
+    /// Where each project's last good view is saved.
+    project_views_path: PathBuf,
     /// Whether a resolution may wait for the daemon: never for a command
     /// that runs without one.
     wait: bool,
@@ -228,7 +300,9 @@ pub struct Managed {
 }
 
 impl Managed {
-    fn new(view_path: PathBuf, wait: bool) -> Self {
+    fn new(data_dir: &Path, wait: bool) -> Self {
+        let view_path = data_dir.join(VIEW_FILE);
+        let project_views_path = data_dir.join(PROJECT_VIEWS_FILE);
         let mut warned_nightly_tasks = HashSet::new();
         let state = match load_view(&view_path) {
             Ok(Some((mut tier, generation))) => {
@@ -249,16 +323,27 @@ impl Managed {
                 State::Waiting { since: None }
             }
         };
+        let (saved_projects, projects) =
+            load_project_views(&project_views_path).unwrap_or_else(|why| {
+                tracing::warn!(
+                    path = %project_views_path.display(),
+                    reason = %why,
+                    "ck-mc: the saved settings of the projects cannot be read; each project's settings apply once the daemon delivers them"
+                );
+                Default::default()
+            });
         Self {
             source: AtomicU8::new(state.source() as u8),
             state: Mutex::new(state),
-            projects: Mutex::new(HashMap::new()),
+            projects: Mutex::new(projects),
+            saved_projects: Mutex::new(saved_projects),
             fit_refresh: FitRefresh::default(),
             projects_unsupported: AtomicBool::new(false),
             projects_advertised: AtomicBool::new(false),
             changed: Condvar::new(),
             project_changed: tokio::sync::Notify::new(),
             view_path,
+            project_views_path,
             wait,
             plugins_file: false,
             logged: AtomicBool::new(false),
@@ -479,16 +564,22 @@ impl Managed {
         let project_pending = if project_settings_available {
             let projects = self.projects.lock().unwrap_or_else(PoisonError::into_inner);
             let state = projects.get(id);
-            if let Some(ProjectState::View(tiers)) = state {
+            if let Some(ProjectState::View { tiers, .. }) =
+                state.filter(|state| !state.out_of_date())
+            {
                 return Some((tiers.clone(), true));
             }
             // Hold the view map until the enqueue decision is made so a
             // just-delivered view cannot leave a redundant request behind.
-            !self.fit_refresh.use_fallback(
+            let fallback = self.fit_refresh.use_fallback(
                 id,
                 now,
-                matches!(state, Some(ProjectState::Refused { .. })),
-            )
+                state.is_some_and(|state| state.refusal().is_some()),
+            );
+            if let Some(tiers) = state.and_then(ProjectState::tiers) {
+                return Some((tiers.clone(), true));
+            }
+            !fallback
         } else {
             false
         };
@@ -546,15 +637,12 @@ impl Managed {
         if self.projects_unsupported.load(Ordering::Relaxed) {
             return None;
         }
-        match self
-            .projects
+        self.projects
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .get(id)
-        {
-            Some(ProjectState::View(tiers)) => Some(tiers.clone()),
-            _ => None,
-        }
+            .get(id)?
+            .tiers()
+            .cloned()
     }
 
     /// Use the user tier only when the daemon has ruled out a project view.
@@ -568,8 +656,8 @@ impl Managed {
         {
             let projects = self.projects.lock().unwrap_or_else(PoisonError::into_inner);
             match projects.get(id) {
-                Some(ProjectState::View(tiers)) => return Some(tiers.clone()),
-                Some(ProjectState::Refused { .. }) => {}
+                Some(ProjectState::View { tiers, .. }) => return Some(tiers.clone()),
+                Some(ProjectState::Refused(_)) => {}
                 Some(ProjectState::Waiting { .. }) | None => return None,
             }
         }
@@ -585,7 +673,7 @@ impl Managed {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .get(id),
-            Some(ProjectState::View(_) | ProjectState::Refused { .. })
+            Some(ProjectState::View { .. } | ProjectState::Refused(_))
         )
     }
 
@@ -598,47 +686,87 @@ impl Managed {
             .or_insert_with(|| ProjectState::Waiting {
                 fallback_at: now + FIRST_STATE_WAIT,
             }) {
-            ProjectState::View(_) => None,
-            // Use the user settings for now, but still queue another project read.
-            ProjectState::Refused { .. } => Some(now),
             ProjectState::Waiting { fallback_at } => Some(*fallback_at),
+            // Use the last good view, or the user settings without one, for
+            // now, but still queue another project read.
+            state => state.out_of_date().then_some(now),
         }
     }
 
     fn apply_project(&self, id: &str, view: &ConfigView) -> Result<(), Vec<String>> {
-        let mut tiers = Tiers::default();
+        let mut layers = SavedLayers::new();
         for snapshot in &view.layers {
             let Some(bytes) = &snapshot.bytes else {
                 continue;
             };
-            let tier =
-                UserTier::from_managed(super::review::parse_layer(bytes).map_err(|why| {
-                    vec![format!(
-                        "ck-mc could not decode the settings layer for {id}: {why}"
-                    )]
-                })?);
-            match snapshot.layer.known_layer() {
-                Some(Layer::User) => tiers.user = Some(tier),
-                Some(Layer::Workspace) => tiers.overlays[0] = Some(tier.into_value()),
-                Some(Layer::Project) => tiers.overlays[1] = Some(tier.into_value()),
+            let value = super::review::parse_layer(bytes).map_err(|why| {
+                vec![format!(
+                    "ck-mc could not decode the settings layer for {id}: {why}"
+                )]
+            })?;
+            let name = match snapshot.layer.known_layer() {
+                Some(Layer::User) => "user",
+                Some(Layer::Workspace) => "workspace",
+                Some(Layer::Project) => "project",
                 _ => {
                     return Err(vec![format!(
                         "ck-mc received an unknown settings layer for {id}"
                     )])
                 }
-            }
+            };
+            layers.insert(name.to_owned(), value);
         }
+        let tiers = project_layers(&layers).map_err(|why| vec![format!("{id}: {why}")])?;
+        self.save_project(id, Some(layers));
         let previous = self
             .projects
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(id.to_owned(), ProjectState::View(tiers));
-        if matches!(previous, Some(ProjectState::Refused { .. })) {
+            .insert(
+                id.to_owned(),
+                ProjectState::View {
+                    tiers,
+                    delivered: true,
+                    refused: None,
+                },
+            );
+        if previous.is_some_and(|previous| previous.refusal().is_some()) {
             tracing::info!(project_id = %id, "ck-mc: the project's settings apply again");
         }
         self.project_changed.notify_waiters();
         self.fit_refresh.view(id);
         Ok(())
+    }
+
+    /// Keep `layers` as the project's last good view for the next run, or
+    /// forget the project. Settings that can't be saved still apply in this
+    /// run: they can be what keeps a project's memory switched off.
+    fn save_project(&self, id: &str, layers: Option<SavedLayers>) {
+        let mut saved = self
+            .saved_projects
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if saved.get(id) == layers.as_ref() {
+            return;
+        }
+        let mut next = saved.clone();
+        match layers {
+            Some(layers) => next.insert(id.to_owned(), layers),
+            None => next.remove(id),
+        };
+        let record = json!({"format": 1, "projects": next});
+        let written = serde_json::to_vec_pretty(&record)
+            .map_err(std::io::Error::from)
+            .and_then(|bytes| write_atomically(&self.project_views_path, &bytes, None));
+        match written {
+            Ok(()) => *saved = next,
+            Err(error) => tracing::warn!(
+                path = %self.project_views_path.display(),
+                project_id = %id,
+                %error,
+                "ck-mc: a project's settings could not be saved for the next start; they apply until then"
+            ),
+        }
     }
 
     fn config_error(&self, error: &ConfigError) -> bool {
@@ -661,25 +789,32 @@ impl Managed {
         let ConfigError::Refused(body) = error else {
             return;
         };
+        let refusal = ProjectRefusal {
+            code: body.code,
+            message: body.message,
+        };
+        let gone = refusal.code == "unknown_project";
+        if gone {
+            self.save_project(&id, None);
+        }
         let mut projects = self.projects.lock().unwrap_or_else(PoisonError::into_inner);
-        if matches!(projects.get(&id), Some(ProjectState::Refused { code, message })
-            if code == &body.code && message == &body.message)
-        {
+        if projects.get(&id).and_then(ProjectState::refusal) == Some(&refusal) {
             return;
         }
         tracing::warn!(
             project_id = %id,
-            code = %body.code,
-            daemon_message = %body.message,
+            code = %refusal.code,
+            daemon_message = %refusal.message,
             "ck-mc: the project's settings file is ignored until it is fixed"
         );
-        projects.insert(
-            id,
-            ProjectState::Refused {
-                code: body.code,
-                message: body.message,
-            },
-        );
+        match projects.get_mut(&id) {
+            // The settings that were good stay in force: the person's general
+            // settings could switch on what this project had switched off.
+            Some(ProjectState::View { refused, .. }) if !gone => *refused = Some(refusal),
+            _ => {
+                projects.insert(id, ProjectState::Refused(refusal));
+            }
+        }
         drop(projects);
         self.project_changed.notify_waiters();
     }
@@ -700,6 +835,13 @@ impl Managed {
         let mut state = self.lock();
         read_file();
         self.set_state(&mut state, State::Files);
+        drop(state);
+        // Without a gate nobody delivers project settings any more, so the
+        // saved ones would never change again.
+        self.projects
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
 
     /// A refusal that leaves no approved view ends the first run's wait with
@@ -762,6 +904,35 @@ fn load_view(path: &Path) -> Result<Option<(UserTier, u64)>, String> {
         UserTier::from_view(&record["effective"], &sources),
         generation,
     )))
+}
+
+type ProjectViews = (BTreeMap<String, SavedLayers>, HashMap<String, ProjectState>);
+
+/// The project views a previous run saved, as saved and as they apply.
+fn load_project_views(path: &Path) -> Result<ProjectViews, String> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
+        Err(error) => return Err(error.to_string()),
+    };
+    let mut record: Value = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+    if record["format"] != 1 {
+        return Err("not the saved views of projects".into());
+    }
+    let saved: BTreeMap<String, SavedLayers> =
+        serde_json::from_value(record["projects"].take()).map_err(|error| error.to_string())?;
+    let projects = saved
+        .iter()
+        .map(|(id, layers)| -> Result<(String, ProjectState), String> {
+            let state = ProjectState::View {
+                tiers: project_layers(layers)?,
+                delivered: false,
+                refused: None,
+            };
+            Ok((id.clone(), state))
+        })
+        .collect::<Result<_, _>>()?;
+    Ok((saved, projects))
 }
 
 /// Write `bytes` to `path` through a temporary file beside it and a rename,
@@ -920,7 +1091,7 @@ impl Loader {
     /// Take the user tier from the daemon's managed settings, saving each
     /// applied view in `data_dir`.
     pub fn managed(mut self, data_dir: &Path) -> Self {
-        self.managed = Some(Arc::new(Managed::new(data_dir.join(VIEW_FILE), true)));
+        self.managed = Some(Arc::new(Managed::new(data_dir, true)));
         self
     }
 
@@ -939,7 +1110,7 @@ impl Loader {
     /// or the defaults when there is none, and a project's settings come from
     /// its own file.
     fn beside_the_plugin(mut self, data_dir: &Path) -> Self {
-        let mut managed = Managed::new(data_dir.join(VIEW_FILE), false);
+        let mut managed = Managed::new(data_dir, false);
         managed.plugins_file = true;
         managed.projects_unsupported = AtomicBool::new(true);
         let state = managed
@@ -962,7 +1133,7 @@ impl Loader {
     /// [`Self::managed`] for a command that runs without the daemon: the
     /// saved view, or the defaults when none is saved. It never waits.
     pub fn managed_offline(mut self, data_dir: &Path) -> Self {
-        self.managed = Some(Arc::new(Managed::new(data_dir.join(VIEW_FILE), false)));
+        self.managed = Some(Arc::new(Managed::new(data_dir, false)));
         self
     }
 

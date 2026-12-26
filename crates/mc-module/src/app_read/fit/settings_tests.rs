@@ -154,6 +154,34 @@ mod managed {
         assert_eq!(result["limit"]["source"], "setting");
     }
 
+    /// The kept view answers at once, and the daemon is still asked for the
+    /// settings as they are now.
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_and_a_restart_keep_the_projects_budget_and_ask_again() {
+        let fixture = fit_fixture();
+        let first = config(&fixture);
+        apply_project(&first, memory_settings(PROJECT_BUDGET));
+        first.loader().unwrap().on_project_config_error(
+            PROJECT.into(),
+            ConfigError::Refused(subc_protocol::ErrorBody::new("value_invalid", "a typo")),
+        );
+        let restarted = Arc::new(Config::Files(managed_loader(&fixture)));
+        for (config, asked) in [(first, false), (restarted, true)] {
+            let mut refreshes = refreshes(&config);
+            let reader = reader(&fixture, config, false).await;
+            let result = fit_work(&reader, json!({"project":PROJECT})).await.unwrap();
+            assert_eq!(
+                result["limit"],
+                json!({"tokens":PROJECT_BUDGET,"source":"setting"})
+            );
+            // A refusal has only just been given, so that ask waits.
+            if asked {
+                assert_refresh(&mut refreshes);
+            }
+            assert!(refreshes.try_recv().is_err());
+        }
+    }
+
     #[tokio::test]
     async fn an_empty_project_layer_still_counts_as_a_project_view() {
         let fixture = fit_fixture();
@@ -474,8 +502,9 @@ mod managed {
     async fn managed_labels_follow_the_view_not_the_folder_and_keep_override() {
         let fixture = fit_fixture();
         let reader = fixture_reader(&fixture).await;
-        // Reuse the stores and the user view; a fresh loader isolates project
-        // views, refusals, and outstanding refreshes between cases.
+        // Reuse the stores and the user view; a fresh loader without saved
+        // project views isolates views, refusals, and outstanding refreshes
+        // between cases.
         drop(config(&fixture));
         for seen in [false, true] {
             if seen {
@@ -490,6 +519,12 @@ mod managed {
                 "refused",
                 "unsupported",
             ] {
+                let _ = std::fs::remove_file(
+                    fixture
+                        .dir
+                        .path()
+                        .join(crate::config::managed::PROJECT_VIEWS_FILE),
+                );
                 let config = Arc::new(Config::Files(managed_loader(&fixture)));
                 let loader = config.loader().unwrap();
                 let mut refreshes = (state != "no_link").then(|| refreshes(&config));

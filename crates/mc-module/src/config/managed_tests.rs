@@ -403,6 +403,120 @@ fn only_an_unsupported_config_refusal_falls_back_globally() {
     }
 }
 
+fn refused(code: &str) -> ConfigError {
+    ConfigError::Refused(subc_protocol::ErrorBody::new(code, "invalid file"))
+}
+
+const MEMORY_OFF: &[(ConfigLayer, &str)] = &[
+    (ConfigLayer::User, r#"{"memory":{"enabled":true}}"#),
+    (
+        ConfigLayer::Project,
+        "{ // no memories in this project\n\"memory\":{\"enabled\":false},}",
+    ),
+];
+
+/// A project's settings outlive a restart, whether the daemon then refuses
+/// the file or hasn't answered, until a good view replaces them.
+#[test]
+fn a_projects_last_good_view_is_saved_for_the_next_start() {
+    let home = home(&file_at_80());
+    let start = || Loader::with_user_path(home.user.clone()).managed(&home.data);
+    let memory = |loader: &Loader, id: &str| project_config(loader, id).memory_enabled;
+    let first = start();
+    first.config_apply(&view(json!({}), 1)).unwrap();
+    first
+        .config_apply(&project_view("pj-a", MEMORY_OFF))
+        .unwrap();
+    assert!(!memory(&first, "pj-a"));
+    // The general view stays as an older build reads it.
+    let general: Value =
+        serde_json::from_slice(&fs::read(home.data.join(VIEW_FILE)).unwrap()).unwrap();
+    assert_eq!(general["format"], 1);
+    assert!(general.get("projects").is_none());
+
+    let next = start();
+    assert!(!memory(&next, "pj-a"), "before the daemon answers");
+    assert!(
+        memory(&next, "pj-b"),
+        "another project has its own settings"
+    );
+    assert!(!memory(
+        &Loader::with_user_path(home.user.clone()).managed_offline(&home.data),
+        "pj-a"
+    ));
+    next.on_project_config_error("pj-a".into(), refused("value_invalid"));
+    assert!(!memory(&next, "pj-a"), "after a refusal");
+    assert!(!memory(&start(), "pj-a"), "a refusal is not saved");
+
+    next.config_apply(&project_view(
+        "pj-a",
+        &[(ConfigLayer::Project, r#"{"memory":{"enabled":true}}"#)],
+    ))
+    .unwrap();
+    assert!(memory(&next, "pj-a"));
+    assert!(memory(&start(), "pj-a"));
+}
+
+#[test]
+fn a_project_the_daemon_does_not_know_leaves_no_settings_behind() {
+    let home = home(&file_at_80());
+    let start = || Loader::with_user_path(home.user.clone()).managed(&home.data);
+    let loader = start();
+    loader.config_apply(&view(json!({}), 1)).unwrap();
+    for id in ["pj-a", "pj-b"] {
+        loader.config_apply(&project_view(id, MEMORY_OFF)).unwrap();
+    }
+    loader.on_project_config_error("pj-a".into(), refused("unknown_project"));
+    for loader in [loader, start()] {
+        assert!(project_config(&loader, "pj-a").memory_enabled);
+        assert!(!project_config(&loader, "pj-b").memory_enabled);
+    }
+}
+
+/// An unreadable file counts as no saved view, with one warning, and the
+/// next good view replaces it.
+#[test]
+fn unreadable_saved_project_views_count_as_absent() {
+    let home = home(&file_at_80());
+    let path = home.data.join(PROJECT_VIEWS_FILE);
+    for damaged in ["{", r#"{"format": 2, "projects": {}}"#] {
+        fs::write(&path, damaged).unwrap();
+        let logs = crate::test_log::capture();
+        let loader = Loader::with_user_path(home.user.clone()).managed(&home.data);
+        loader.config_apply(&view(json!({}), 1)).unwrap();
+        assert!(project_config(&loader, "pj-a").memory_enabled);
+        assert_eq!(
+            logs.count("the saved settings of the projects cannot be read"),
+            1,
+            "{}",
+            logs.text()
+        );
+        drop(logs);
+        loader
+            .config_apply(&project_view("pj-a", MEMORY_OFF))
+            .unwrap();
+        let next = Loader::with_user_path(home.user.clone()).managed(&home.data);
+        assert!(!project_config(&next, "pj-a").memory_enabled);
+    }
+}
+
+/// A daemon without managed settings delivers nothing for a project either,
+/// so what an earlier one delivered must not stay in force for good.
+#[test]
+fn a_daemon_without_a_config_gate_ends_the_saved_project_views() {
+    let home = home(&file_at_80());
+    Loader::with_user_path(home.user.clone())
+        .managed(&home.data)
+        .config_apply(&project_view("pj-a", MEMORY_OFF))
+        .unwrap();
+    let loader = Loader::with_user_path(home.user.clone()).managed(&home.data);
+    assert!(!project_config(&loader, "pj-a").memory_enabled);
+    loader.config_files();
+    let settings = project_config(&loader, "pj-a");
+    assert!(settings.memory_enabled);
+    assert_eq!(settings.execute_threshold_percentage, 80.0);
+}
+
 #[test]
 fn a_broken_project_file_keeps_last_good_and_other_projects_still_resolve() {
     let home = home(&file_at_80());
@@ -418,21 +532,17 @@ fn a_broken_project_file_keeps_last_good_and_other_projects_still_resolve() {
             "pj-a",
             &[(
                 ConfigLayer::Project,
-                r#"{"execute_threshold_percentage":{"default":85}}"#,
+                r#"{"execute_threshold_percentage":{"default":85},"memory":{"enabled":false}}"#,
             )],
         ))
         .unwrap();
     for code in ["value_invalid", "bound_violated", "layer_forbidden"] {
-        loader.on_config_error(&ConfigError::Refused(subc_protocol::ErrorBody::new(
-            code,
-            "invalid file",
-        )));
+        loader.on_project_config_error("pj-a".into(), refused(code));
     }
     assert!(loader.project_settings_available());
-    assert_eq!(
-        project_config(&loader, "pj-a").execute_threshold_percentage,
-        85.0
-    );
+    let kept = project_config(&loader, "pj-a");
+    assert_eq!(kept.execute_threshold_percentage, 85.0);
+    assert!(!kept.memory_enabled, "memory stays off for the project");
     assert_eq!(
         project_config(&loader, "pj-b").execute_threshold_percentage,
         70.0
