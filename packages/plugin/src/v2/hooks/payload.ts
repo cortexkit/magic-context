@@ -11,6 +11,7 @@ import { modelAcceptsEmptyContent } from "../../hooks/magic-context/sentinel";
 import { markServedShapeRepair } from "../../hooks/magic-context/served-shape-repair";
 import { getEmptyImageParts } from "../../hooks/magic-context/strip-content";
 import type { MessageLike } from "../../hooks/magic-context/tag-messages";
+import { markUnnumberedTexts } from "../../hooks/magic-context/unnumbered-replies";
 import { log, sessionLog } from "../../shared/logger";
 import { isRecord } from "../../shared/record-type-guard";
 import { type CutOffParts, markCutOffParts } from "../fold/cut-off-rows";
@@ -499,6 +500,7 @@ export function adaptPayload(
         const noteOwner = sessionOriginNoteOwner(message, draft.messages[index + 1]);
         const parts: Part[] = [];
         const copiedTagOnly: Array<{ index: number; text: string }> = [];
+        const unnumbered: number[] = [];
         const cutOff = message.id ? cutOffNotes.get(message.id) : undefined;
         const cutOffParts: CutOffParts = {
             seq: cutOff?.seq ?? -1,
@@ -527,6 +529,7 @@ export function adaptPayload(
                     stripCopiedTagNotation(part.text).trim().length === 0
                 )
                     copiedTagOnly.push({ index: parts.length, text: part.text });
+                if (!part.text.includes("\u00a7")) unnumbered.push(parts.length);
                 part.text = stripCopiedTagNotation(
                     part.text,
                     modelAcceptsEmptyContent(draft.model.providerID),
@@ -595,6 +598,7 @@ export function adaptPayload(
         if (message.role === "system" && instruction)
             markHostInstructionRow(mapped.info, instruction);
         markServedShapeRepair(mapped.info, copiedTagOnly);
+        markUnnumberedTexts(mapped.info, unnumbered);
         // The transform decides whether a restored covered instruction is served.
         if (isCoveredInstructionRow(message)) markCoveredInstructionRow(mapped.info);
         const instructionSource = instructionRowSource(message);

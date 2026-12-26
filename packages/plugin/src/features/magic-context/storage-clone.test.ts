@@ -9,6 +9,7 @@ import { encodePiContentDecision } from "./pi-content-decisions";
 import { type CloneSessionStateFilter, copySessionStateForClone } from "./storage-clone";
 import { initializeDatabase } from "./storage-db";
 import { applyStrippedPlaceholderDelta, getHiddenSeamPlaceholderIds } from "./storage-meta";
+import { readReplayEnvelope, updateReplayDocument } from "./storage-replay-document";
 import { freezeTemporalDecisions, getTemporalDecisions } from "./temporal-decisions";
 
 const SOURCE = "ses_source";
@@ -124,6 +125,31 @@ describe("copySessionStateForClone", () => {
             hiddenSeamIds: ["msg_seam_clone"],
         });
         expect([...getHiddenSeamPlaceholderIds(db, DESTINATION)]).toEqual(["msg_seam_clone"]);
+    });
+
+    it("copies the choice of a reply without a number only for a reply that the fork has", () => {
+        const db = createDb();
+        insertTag(db, SOURCE, "msg_a:p0", 1);
+        seedSessionMeta(db, SOURCE);
+        updateReplayDocument(db, SOURCE, (doc) => {
+            doc.version = 2;
+            doc.unnumberedTexts = { msg_a: [0], msg_after_fork: [0] };
+            return true;
+        });
+
+        copySessionStateForClone(
+            db,
+            SOURCE,
+            DESTINATION,
+            identityFilter({
+                includeMessageId: (id) => id === "msg_a",
+                mapMessageId: (id) => id.replace("msg_a", "msg_fork"),
+            }),
+        );
+
+        expect(readReplayEnvelope(db, DESTINATION).unnumberedTexts).toEqual({
+            msg_fork: [0],
+        });
     });
 
     it("never binds more SQL variables than node:sqlite allows for a large session", () => {

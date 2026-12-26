@@ -1,4 +1,5 @@
 import { isReservedLedgerControlEntry } from "../../hooks/magic-context/tool-sweep-policy";
+import { keptTexts } from "../../hooks/magic-context/unnumbered-replies";
 import { getHarness } from "../../shared/harness";
 import type { Database } from "../../shared/sqlite";
 import { logSlowWriteTransaction } from "../../shared/write-transaction-timing";
@@ -454,6 +455,16 @@ function cloneReplayDocument(
         trailingBlank.set(destinationId, decision);
     }
     document.trailingBlank = Object.fromEntries(trailingBlank);
+    if (document.unnumberedTexts !== undefined) {
+        document.unnumberedTexts = Object.fromEntries(
+            Object.entries(keptTexts(document.unnumberedTexts)).flatMap(([sourceId, positions]) => {
+                const destinationId = filter.includeMessageId(sourceId)
+                    ? mapMessageId(filter, sourceId)
+                    : null;
+                return destinationId === null ? [] : [[destinationId, positions]];
+            }),
+        );
+    }
     if (document.version === 1 || document.piNative === undefined) return document;
 
     const nativeReplay = getNativeReplayState(db, sourceSessionId);
