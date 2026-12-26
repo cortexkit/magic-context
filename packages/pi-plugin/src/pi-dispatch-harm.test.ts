@@ -1,5 +1,6 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import { lkgContentFields } from "@magic-context/core/hooks/magic-context/lkg-slot";
+import { piNativeDropWireDifference } from "./native-replay-pi";
 import { PI_OMP_GLYPH_NOTICE, piEncodeGlyphText } from "./pi-dispatch-glyph";
 import { piDispatchHarm } from "./pi-dispatch-harm";
 import { piHarmCapturePrepared } from "./pi-dispatch-harm-text";
@@ -450,6 +451,99 @@ test("removed text can still cross into the beginning of a touched long row", ()
 			before: snapshots([result(newPart + prefix.slice(0, 101))]),
 		})?.kind,
 	).toBe("removed-text");
+});
+
+test("removed text can cross from a kept long row into what the host appended", () => {
+	const prefix = sample(1200);
+	const appended = sample(100, generate(66));
+	expect(
+		piDispatchHarm({
+			payload: anthropic([user(prefix + appended)]),
+			returned: [user(prefix)],
+			before: snapshots([result(prefix.slice(-150) + appended)]),
+		})?.kind,
+	).toBe("removed-text");
+});
+
+test("a removed text that the prepared request also holds elsewhere may appear in a touched row", () => {
+	const quoted = sample(60);
+	const kept = user(`The tool printed ${quoted}, so the test passed`);
+	expect(
+		piDispatchHarm({
+			payload: anthropic([user(`${kept.content}. Host note`)]),
+			returned: [kept],
+			before: snapshots([result(quoted), kept]),
+		}),
+	).toBeUndefined();
+});
+
+test("a removed text with fewer than 40 letters doesn't count, however long it is", () => {
+	const list = [...sample(30)].join(", ");
+	expect(list.length).toBeGreaterThan(40);
+	expect(
+		piDispatchHarm({
+			payload: anthropic([user(`${list}. ${sample(50, generate(67))}`)]),
+			returned: [],
+			before: snapshots([result(list)]),
+		}),
+	).toBeUndefined();
+});
+
+test("a dropped reply that went out again stops at any length", () => {
+	expect(
+		piDispatchHarm({
+			payload: anthropic([user(prompt)]),
+			returned: [user(prompt)],
+			nativeReplayChars: 12,
+		}),
+	).toEqual({ kind: "removed-text", size: 12, unit: "characters" });
+});
+
+test("only the dropped text in place of its placeholder counts as sent out again", () => {
+	const drop = {
+		message: 1,
+		textOrdinal: 0,
+		placeholder: "[dropped §5§]",
+		stale: "the old reply",
+	};
+	const difference = (...texts: string[]) =>
+		piNativeDropWireDifference(
+			{
+				input: texts.map((text) => ({
+					role: "assistant",
+					content: [{ type: "output_text", text }],
+				})),
+			},
+			[drop],
+		);
+	const detail = "message=1 comparison=native_drop";
+	expect(difference(drop.placeholder)).toBeUndefined();
+	expect(difference("another reply")).toEqual({ detail });
+	expect(difference(drop.placeholder, drop.stale)).toEqual({ detail });
+	expect(difference(drop.stale)).toEqual({ detail, replayedChars: 13 });
+});
+
+test("arguments sent as a JSON string are compared by their values, not their escapes", () => {
+	const content = [1, 2, 3]
+		.map((seed) => sample(20, generate(seed)))
+		.join("\n");
+	const call = { type: "toolCall", name: "write", arguments: { content } };
+	expect(
+		piDispatchHarm({
+			payload: {
+				input: [
+					{
+						type: "function_call",
+						call_id: "call_1",
+						name: "write",
+						arguments: JSON.stringify({ content }),
+					},
+				],
+			},
+			returned: [user(prompt)],
+			before: snapshots([{ role: "assistant", content: [call] }]),
+		}),
+	).toEqual({ kind: "removed-text", size: 60, unit: "letters" });
 });
 
 test("the 40-letter minimum counts Unicode letters, not bytes or UTF-16 halves", () => {
