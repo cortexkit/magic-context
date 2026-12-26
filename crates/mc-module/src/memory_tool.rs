@@ -542,17 +542,24 @@ fn write_workspace(
         );
     };
     // The memory context's project is the one whose membership makes the
-    // workspace the session's, so a context that names none can't vouch for
-    // the workspace either.
-    let project = !who.project.trim().is_empty()
-        && who
+    // workspace the session's, so a context that names none, or another one
+    // than this call belongs to, can't vouch for the workspace.
+    if who.own_agent().is_none() {
+        let member = who
             .authority
-            .is_some_and(|authority| authority.project_id.is_some());
-    if !project && who.own_agent().is_none() {
-        return Err(
-            "Error: A workspace memory needs the session's project, and this session has none; memory was not saved."
-                .into(),
-        );
+            .and_then(|authority| authority.project_id.as_deref())
+            .filter(|_| !who.project.trim().is_empty());
+        match member {
+            None => return Err(
+                "Error: A workspace memory needs the session's project, and this session has none; memory was not saved."
+                    .into(),
+            ),
+            Some(member) if member != who.project => return Err(
+                "Error: It is not known yet which workspace this session's project is in; memory was not saved."
+                    .into(),
+            ),
+            Some(_) => {}
+        }
     }
     if !workspace_allows(who, category) {
         return Err(not_allowed_at_workspace(category));

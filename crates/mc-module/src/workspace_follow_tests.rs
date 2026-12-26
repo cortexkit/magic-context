@@ -91,9 +91,8 @@ fn a_session_follows_its_project_to_another_workspace_and_keeps_it_stored() {
     let mut session = session_with(Some(Arc::clone(&store)));
     session.set_memory_context(stored);
 
-    // The same workspace, or an answer about another project, changes nothing.
+    // The same workspace changes nothing.
     assert!(!session.follow_workspace(Some("pj-a"), Some("team".into())));
-    assert!(!session.follow_workspace(Some("pj-b"), Some("other".into())));
     assert_eq!(
         store
             .memory_context(&key)
@@ -126,6 +125,30 @@ fn a_session_follows_its_project_to_another_workspace_and_keeps_it_stored() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An answer that names another project, or none, ends the workspace. It
+/// gives the session no workspace of that other project, and leaves its
+/// project and pack alone.
+#[test]
+fn a_session_whose_folder_left_its_project_leaves_the_workspace_too() {
+    for named in [Some("pj-b"), None] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(crate::store::Store::open(&dir.path().join("sessions.db")).unwrap());
+        let key = SessionRef::new("test", "mock", "s1");
+        let before = store.keep_memory_context(&key, context(Some("team")));
+        let mut session = session_with(Some(Arc::clone(&store)));
+        session.set_memory_context(before.clone());
+        assert!(session.follow_workspace(named, Some("other".into())));
+        assert!(session.authority.as_ref().unwrap().workspace_id.is_none());
+        let after = store.memory_context(&key).unwrap();
+        assert_eq!(after.workspace_id, None, "{named:?}");
+        assert_eq!(after.project_id, before.project_id);
+        assert_eq!(after.profile, before.profile);
+        assert!(!session.follow_workspace(named, Some("other".into())));
+        // The folder is the project's again.
+        assert!(session.follow_workspace(Some("pj-a"), Some("team".into())));
+    }
+}
+
 #[test]
 fn a_session_without_a_memory_context_follows_nothing() {
     let mut session = session_with(None);
@@ -151,7 +174,7 @@ fn the_same_workspace_answer_retries_a_departure_blocked_on_disk() {
         Some("team")
     );
     blocker.execute_batch("ROLLBACK").unwrap();
-    // A reply for another project cannot persist a workspace change here.
+    // Neither answer finds the workspace still set, and both retry the save.
     assert!(!session.follow_workspace(Some("pj-b"), None));
     assert!(!session.follow_workspace(Some("pj-a"), None));
 

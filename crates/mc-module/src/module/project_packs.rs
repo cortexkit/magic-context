@@ -475,17 +475,29 @@ pub(super) async fn ensure<C: RunnerClient + Send + Sync + 'static>(
         return;
     }
     // A folder may have been reassigned before this route is stamped again.
-    // Its new project's pack cannot authorize writes to the former project.
-    let answer = match &answer {
-        ContextAnswer::Answer(project)
-            if stamped.is_some() && project.project_id.as_deref() != stamped =>
-        {
-            ContextAnswer::NotAnswering
+    // Its new project's pack cannot authorize writes to the former project,
+    // and the former project's workspace no longer reaches this folder.
+    let reassigned = match &answer {
+        ContextAnswer::Answer(project) if stamped.is_some() => {
+            (project.project_id.as_deref() != stamped).then(|| project.project_id.clone())
         }
-        _ => answer,
+        _ => None,
     };
+    if let Some(now) = reassigned {
+        session.follow_workspace(now.as_deref(), None);
+        answer = ContextAnswer::NotAnswering;
+    }
+    // Without an answer a chat keeps what it knows. A Setup can put the chat
+    // in another project, though, and then the pack and the workspace of the
+    // former one are not its own.
+    let known = session.current_memory_context().is_some_and(|context| {
+        !at_setup
+            || context.project_id.is_none()
+            || stamped.is_none()
+            || context.project_id.as_deref() == stamped
+    });
     if !matches!(&answer, ContextAnswer::Answer(_))
-        && session.has_memory_context()
+        && known
         && head.is_none()
         && !had_workspace_head
         && reserved_project.is_none()

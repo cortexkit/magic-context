@@ -287,13 +287,16 @@ impl Session {
     }
 
     /// Switch the session to the workspace Entorhinal now places its project
-    /// in (`project` is the project that answer was for; an answer for another
-    /// project changes nothing). A head runs for months, so a move of its
-    /// project to another workspace has to reach it. No fold is forced: the
-    /// old workspace's memories leave the head and the new one's arrive as
-    /// memory-update lines in `m[1]`, like any memory change, and the next
-    /// fold chooses again. The profile pin stays as it was fixed. Returns
-    /// whether the workspace changed.
+    /// in. `project` is the project that answer named: an answer that names
+    /// another one, or none, says the chat's folder no longer belongs to the
+    /// project whose membership gave the chat its workspace, so the workspace
+    /// ends. The pack and the project stay as they are until the next Setup.
+    ///
+    /// A head runs for months, so a move of its project to another workspace
+    /// has to reach it. No fold is forced: the old workspace's memories leave
+    /// the head and the new one's arrive as memory-update lines in `m[1]`,
+    /// like any memory change, and the next fold chooses again. The profile
+    /// pin stays as it was fixed. Returns whether the workspace changed.
     pub fn follow_workspace(&mut self, project: Option<&str>, workspace: Option<String>) -> bool {
         if self.workspace_head().is_some() {
             return false;
@@ -301,9 +304,13 @@ impl Session {
         let Some(context) = self.memory_context.as_mut() else {
             return false;
         };
-        if context.project_id.as_deref() != project {
-            return false;
+        let same_project = context.project_id.as_deref() == project;
+        if !same_project {
+            // A pack load that began before this answer still carries the
+            // workspace; it must not bring it back.
+            self.last_project_read += 1;
         }
+        let workspace = workspace.filter(|_| same_project);
         let changed = context.workspace_id != workspace;
         if changed {
             tracing::info!(

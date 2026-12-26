@@ -8,12 +8,10 @@ use crate::memory_context::ContextAnswer;
 use crate::memory_levels::Authority;
 use crate::memory_profile::MemoryContext;
 
-/// The session's project, as its memories name it.
-const PROJECT: &str = "pj-a";
-/// The workspace Entorhinal's recorded answer puts the project in.
+/// The session's project, which Entorhinal's recorded answer names.
+const PROJECT: &str = "served-project";
+/// The workspace that answer puts the project in.
 const WORKSPACE: &str = "served-workspace";
-/// Entorhinal's id for the project in that answer.
-const PROJECT_ID: &str = "served-project";
 
 fn database() -> (tempfile::TempDir, Connection) {
     let dir = tempfile::tempdir().unwrap();
@@ -45,7 +43,7 @@ fn context() -> MemoryContext {
 fn authority() -> Authority {
     let authority = Authority::from_context(&context()).unwrap();
     assert_eq!(authority.workspace_id.as_deref(), Some(WORKSPACE));
-    assert_eq!(authority.project_id.as_deref(), Some(PROJECT_ID));
+    assert_eq!(authority.project_id.as_deref(), Some(PROJECT));
     authority
 }
 
@@ -206,7 +204,7 @@ fn a_workspace_write_belongs_to_the_workspace_and_names_its_project() {
     assert_eq!(
         count(
             &conn,
-            "SELECT count(*) FROM memories WHERE level = 'project' AND owner_id = 'pj-a'"
+            "SELECT count(*) FROM memories WHERE level = 'project' AND owner_id = 'served-project'"
         ),
         1
     );
@@ -257,6 +255,16 @@ fn a_workspace_write_is_refused_without_a_workspace_a_project_or_an_allowed_cate
     assert_eq!(
         call(&mut conn, &writer(Some(&unnamed)), &input, None).unwrap_err(),
         no_project
+    );
+
+    // The context is another project's: its workspace is not this one's.
+    let elsewhere = Writer {
+        project: "pj-elsewhere",
+        ..writer(Some(&authority))
+    };
+    assert_eq!(
+        call(&mut conn, &elsewhere, &input, None).unwrap_err(),
+        "Error: It is not known yet which workspace this session's project is in; memory was not saved."
     );
 
     // A profile whose naming category stays at the project level.
@@ -345,7 +353,7 @@ fn a_global_write_is_passed_to_the_review_and_saves_no_memory() {
             content.to_owned(),
             "PREFERENCES".to_owned(),
             "s1".to_owned(),
-            Some(PROJECT_ID.to_owned()),
+            Some(PROJECT.to_owned()),
             Some(WORKSPACE.to_owned()),
             Some("@cortexkit/memory-swe".to_owned()),
             Some(42),

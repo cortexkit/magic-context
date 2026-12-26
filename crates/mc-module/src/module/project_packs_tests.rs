@@ -453,6 +453,149 @@ async fn probe_steady_hint_stream_rounds_and_writes() {
     assert!(settled <= rounds + 1, "no rounds without hints");
 }
 
+const TEAM: &str = "ws-team";
+
+/// Entorhinal's answer that a folder belongs to `project` in `workspace`.
+fn placed(project: Option<&str>, workspace: Option<&str>) -> Value {
+    let rows: Vec<Value> = serde_json::from_str(include_str!(
+        "../../testdata/entorhinal-memory/pre-1.4/memory-context-v1/context-project.json"
+    ))
+    .unwrap();
+    let mut reply = rows[2]["reply"].clone();
+    reply["result"]["project_id"] = json!(project);
+    reply["result"]["workspace_id"] = json!(workspace);
+    reply
+}
+
+async fn write_for_workspace(
+    module: &Module<Client>,
+    route: &Route,
+    content: &str,
+) -> Result<String, ModuleError> {
+    module
+        .tool(
+            route,
+            "ctx_memory",
+            json!({"action":"write","level":"workspace","category":"CONSTRAINTS","content":content}),
+        )
+        .await
+}
+
+fn workspace_memories(module: &Module<Client>) -> Vec<(String, String)> {
+    module.context_store().unwrap().with_connection(|conn| {
+        conn.prepare("SELECT owner_id, content FROM memories WHERE level = 'workspace' ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    })
+}
+
+/// Entorhinal says that the chat's folder is another project's now, or no
+/// project's. The chat leaves the former workspace at once, however the
+/// answer reaches it, and keeps its project and pack. No answer at all
+/// changes nothing.
+#[tokio::test(start_paused = true)]
+async fn a_folder_that_left_its_project_takes_the_chat_out_of_the_workspace() {
+    for way in ["live", "setup", "tool"] {
+        for now in [Some("pj-other"), None] {
+            let fixture = Fixture::new(Reply::NoPin);
+            let folder = fixture.route.workdir.clone().unwrap();
+            fixture.folder_reply(&folder, Some(placed(Some(PROJECT), Some(TEAM))));
+            let mut module = fixture.start();
+            fixture.setup(&module).await;
+            let key = &fixture.route.session;
+            write_for_workspace(&module, &fixture.route, "Releases need two approvals.")
+                .await
+                .unwrap();
+            let before = saved(&module, key);
+            assert_eq!(before.workspace_id.as_deref(), Some(TEAM));
+
+            fixture.folder_reply(&folder, None);
+            refresh(&module, &[key]).await;
+            fixture.setup(&module).await;
+            assert_eq!(saved(&module, key), before, "{way}: no answer");
+
+            fixture.folder_reply(&folder, Some(placed(now, Some("ws-other"))));
+            match way {
+                "live" => refresh(&module, &[key]).await,
+                "setup" => {
+                    fixture.setup(&module).await;
+                }
+                // The first call of a new process asks again.
+                _ => {
+                    drop(module);
+                    module = fixture.start();
+                }
+            }
+            assert_eq!(
+                write_for_workspace(&module, &fixture.route, "Filed too late.").await,
+                Err(ModuleError::Tool(
+                    "Error: This session's project is in no workspace; memory was not saved."
+                        .into()
+                )),
+                "{way} {now:?}"
+            );
+            assert_eq!(
+                workspace_memories(&module),
+                [(TEAM.into(), "Releases need two approvals.".into())]
+            );
+            let after = saved(&module, key);
+            assert_eq!(after.workspace_id, None, "{way} {now:?}");
+            assert_eq!(after.project_id.as_deref(), Some(PROJECT));
+            assert_eq!(after.profile, before.profile);
+            assert!(fixture.write(&module).await.is_ok(), "{way} {now:?}");
+        }
+    }
+}
+
+/// A chat that is set up in another project while Entorhinal gives no answer
+/// keeps neither the pack nor the workspace it had in the former one.
+#[tokio::test(start_paused = true)]
+async fn a_chat_set_up_in_another_project_without_an_answer_leaves_the_former_context() {
+    for restarted in [false, true] {
+        let fixture = Fixture::new(Reply::NoPin);
+        let folder = fixture.route.workdir.clone().unwrap();
+        fixture.folder_reply(&folder, Some(placed(Some(PROJECT), Some(TEAM))));
+        let mut module = fixture.start();
+        fixture.setup(&module).await;
+        let key = &fixture.route.session;
+        assert_eq!(saved(&module, key).project_id.as_deref(), Some(PROJECT));
+
+        if restarted {
+            drop(module);
+            module = fixture.start();
+        }
+        fixture.folder_reply(&folder, None);
+        let mut other = fixture.route.clone();
+        other.project.as_mut().unwrap().id = "pj-other".into();
+        fixture.setup_route(&module, &other).await;
+        let silent = saved(&module, key);
+        assert_eq!(
+            (silent.project_id, silent.workspace_id),
+            (None, None),
+            "restarted: {restarted}"
+        );
+        assert!(
+            write_for_workspace(&module, &other, "Filed in the wrong workspace.")
+                .await
+                .is_err()
+        );
+        assert!(workspace_memories(&module).is_empty());
+
+        fixture.folder_reply(&folder, Some(placed(Some("pj-other"), Some("ws-other"))));
+        refresh(&module, &[key]).await;
+        write_for_workspace(&module, &other, "Filed in its own workspace.")
+            .await
+            .unwrap();
+        assert_eq!(
+            workspace_memories(&module),
+            [("ws-other".into(), "Filed in its own workspace.".into())]
+        );
+    }
+}
+
 async fn refresh(module: &Module<Client>, keys: &[&SessionRef]) {
     module.observe_workspace_reads();
     module.registry_changed();
