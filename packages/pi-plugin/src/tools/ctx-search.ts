@@ -33,6 +33,7 @@ import {
 	unifiedSearch,
 } from "@magic-context/core/features/magic-context/search";
 import type { ContextDatabase } from "@magic-context/core/features/magic-context/storage";
+import { searchMessageHistoryOffThread } from "@magic-context/core/hooks/magic-context/auto-search-worker-client";
 import { getVisibleMemoryIds } from "@magic-context/core/hooks/magic-context/inject-compartments";
 import { CTX_SEARCH_DESCRIPTION } from "@magic-context/core/tools/ctx-search/constants";
 import {
@@ -274,6 +275,8 @@ export function createCtxSearchTool(
 					// (parity with OpenCode's ctx_search). Pi auto-search leaves
 					// this off to protect its latency budget.
 					explicitSearch: true,
+					searchMessageHistory: (request) =>
+						searchMessageHistoryOffThread(deps.db, request),
 					rerankConnectionFile: deps.rerankConnectionFile,
 					rerankConfig: deps.rerankConfig,
 					// A cancelled call stops building the history-chunk pool

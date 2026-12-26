@@ -1,7 +1,9 @@
 /// <reference types="bun-types" />
 
 import { describe, expect, it } from "bun:test";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import {
     getMessageSearchWorkerFallbacks,
     searchMessageHistoryOffThread,
@@ -223,6 +225,40 @@ describe("message search off the serving thread", () => {
             );
         } finally {
             db.close();
+        }
+    });
+
+    it("returns the original reply if a started message worker exits without results", async () => {
+        const { dir, cleanup } = createTestTempDir("mc-message-worker-exit-");
+        const db = new Database(join(dir, "context.db"));
+        try {
+            initializeDatabase(db);
+            seed(db);
+            const entry = join(dir, "exit.mjs");
+            writeFileSync(
+                entry,
+                `import { parentPort } from "node:worker_threads";
+                 parentPort.postMessage({ kind: "accepted" });
+                 parentPort.close();`,
+            );
+            const before = getMessageSearchWorkerFallbacks().get("exited") ?? 0;
+            const results = await unifiedSearch(
+                db,
+                SESSION,
+                "git:off-thread",
+                QUERY,
+                options({
+                    searchMessageHistory: (request) =>
+                        searchMessageHistoryOffThread(db, request, pathToFileURL(entry)),
+                }),
+            );
+            expect(getMessageSearchWorkerFallbacks().get("exited")).toBe(before + 1);
+            expect(results).toEqual(
+                await unifiedSearch(db, SESSION, "git:off-thread", QUERY, options()),
+            );
+        } finally {
+            db.close();
+            cleanup();
         }
     });
 });
