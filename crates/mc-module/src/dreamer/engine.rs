@@ -75,6 +75,9 @@ use crate::summary::account_wait::ROUTING_NOT_READY;
 use crate::workspace_members::{Lookup, WorkspaceMembers};
 use roots::RootProgress;
 
+/// What a log line calls a run that panicked.
+const RUN_JOB: &str = "dreamer run";
+
 /// How long a lock lasts without renewal: longer than one model batch.
 /// A stalled writer can still be alive when its lock expires.
 const LOCK_MS: i64 = run::RUN_TIMEOUT.as_millis() as i64 + 5 * 60_000;
@@ -1249,11 +1252,10 @@ impl Engine {
             let (db, client, settings) = (Arc::clone(db), Arc::clone(client), settings.clone());
             self.spawn(async move {
                 let owner = due.owner.clone();
-                engine
-                    .run_due(
-                        &db, &*client, &settings, due, &carrier, &root, &profile, retry,
-                    )
-                    .await;
+                let run = engine.run_due(
+                    &db, &*client, &settings, due, &carrier, &root, &profile, retry,
+                );
+                crate::job_panic::caught(RUN_JOB, &owner.owner_id, run).await;
                 engine.release(std::slice::from_ref(&owner));
             });
         }
@@ -1448,17 +1450,16 @@ impl Engine {
                 let (db, client, settings) = (Arc::clone(db), Arc::clone(client), settings.clone());
                 let (project, seen, workspace) = (project.clone(), seen.clone(), workspace.clone());
                 self.spawn(async move {
-                    engine
-                        .run_once(
-                            &db,
-                            &*client,
-                            &settings,
-                            &project,
-                            &workspace,
-                            &seen,
-                            &declaration,
-                        )
-                        .await;
+                    let run = engine.run_once(
+                        &db,
+                        &*client,
+                        &settings,
+                        &project,
+                        &workspace,
+                        &seen,
+                        &declaration,
+                    );
+                    crate::job_panic::caught(RUN_JOB, &project, run).await;
                     engine.release(&owners);
                 });
                 // One run per project at a time: another such task waits for
@@ -1604,25 +1605,25 @@ impl Engine {
                     %workspace,
                     "ck-mc: dreamer: a project task run started in a workspace"
                 );
-                let end = self
-                    .run_task(
-                        db,
-                        client,
-                        settings,
-                        &due,
-                        project,
-                        kind,
-                        declaration,
-                        &seen.root,
-                        &seen.profile,
-                        run_id,
-                        Some(&*members),
-                        &locks,
-                        None,
-                        &leases,
-                        &RootProgress::default(),
-                    )
-                    .await;
+                let progress = RootProgress::default();
+                let work = self.run_task(
+                    db,
+                    client,
+                    settings,
+                    &due,
+                    project,
+                    kind,
+                    declaration,
+                    &seen.root,
+                    &seen.profile,
+                    run_id,
+                    Some(&*members),
+                    &locks,
+                    None,
+                    &leases,
+                    &progress,
+                );
+                let end = ended(&due, work).await;
                 log_run_skip(run_id, &due, &end);
                 (Some(run_id), end)
             }
@@ -1897,25 +1898,23 @@ impl Engine {
         };
         let (run, end) = match run {
             Ok(run_id) => {
-                let end = self
-                    .run_for_roots(
-                        db,
-                        client,
-                        settings,
-                        &due,
-                        carrier,
-                        &kind,
-                        &declaration,
-                        &roots,
-                        profile,
-                        run_id,
-                        members.as_deref(),
-                        std::slice::from_ref(&due.owner),
-                        reader.as_ref(),
-                        &leases,
-                    )
-                    .await;
-                (Some(run_id), end)
+                let work = self.run_for_roots(
+                    db,
+                    client,
+                    settings,
+                    &due,
+                    carrier,
+                    &kind,
+                    &declaration,
+                    &roots,
+                    profile,
+                    run_id,
+                    members.as_deref(),
+                    std::slice::from_ref(&due.owner),
+                    reader.as_ref(),
+                    &leases,
+                );
+                (Some(run_id), ended(&due, work).await)
             }
             Err(error) => (
                 None,
@@ -2299,46 +2298,51 @@ impl Engine {
             kind.to_owned(),
         );
         self.spawn(async move {
-            // A project run of a task that also reads its workspace is given
-            // the workspace as a scheduled run is; a project run never
-            // refuses for want of one.
-            let members = engine
-                .members_for(&*client, &due.owner, &kind)
-                .await
-                .ok()
-                .flatten();
-            let end = match roots.reader(&*client, &kind, &declaration).await {
-                Ok(reader) => match engine.take_leases(std::slice::from_ref(&due.owner)).await {
-                    Ok(leases) => {
-                        let end = engine
-                            .run_for_roots(
-                                &db,
-                                &*client,
-                                &settings,
-                                &due,
-                                &due.owner.owner_id,
-                                &kind,
-                                &declaration,
-                                &roots,
-                                &profile,
-                                run_id,
-                                members.as_deref(),
-                                std::slice::from_ref(&due.owner),
-                                reader.as_ref(),
-                                &leases,
-                            )
-                            .await;
-                        close(leases).await;
-                        end
+            let end = ended(&due, async {
+                // A project run of a task that also reads its workspace is given
+                // the workspace as a scheduled run is; a project run never
+                // refuses for want of one.
+                let members = engine
+                    .members_for(&*client, &due.owner, &kind)
+                    .await
+                    .ok()
+                    .flatten();
+                match roots.reader(&*client, &kind, &declaration).await {
+                    Ok(reader) => {
+                        match engine.take_leases(std::slice::from_ref(&due.owner)).await {
+                            Ok(leases) => {
+                                let end = engine
+                                    .run_for_roots(
+                                        &db,
+                                        &*client,
+                                        &settings,
+                                        &due,
+                                        &due.owner.owner_id,
+                                        &kind,
+                                        &declaration,
+                                        &roots,
+                                        &profile,
+                                        run_id,
+                                        members.as_deref(),
+                                        std::slice::from_ref(&due.owner),
+                                        reader.as_ref(),
+                                        &leases,
+                                    )
+                                    .await;
+                                close(leases).await;
+                                end
+                            }
+                            // The run is already recorded, so it ends as skipped,
+                            // as one whose tools are missing does.
+                            Err(reason) => end_skipped(run_id, &due, reason),
+                        }
                     }
-                    // The run is already recorded, so it ends as skipped,
-                    // as one whose tools are missing does.
-                    Err(reason) => end_skipped(run_id, &due, reason),
-                },
-                // The run is already recorded, so it ends as skipped, which
-                // settles its schedule as a scheduled run's skip does.
-                Err(missing) => end_skipped(run_id, &due, missing),
-            };
+                    // The run is already recorded, so it ends as skipped, which
+                    // settles its schedule as a scheduled run's skip does.
+                    Err(missing) => end_skipped(run_id, &due, missing),
+                }
+            })
+            .await;
             engine.finish_due(&db, &due, Some(run_id), &end);
             engine.release(std::slice::from_ref(&due.owner));
         });
@@ -3297,6 +3301,18 @@ async fn close(leases: Vec<Lease>) {
     for lease in leases {
         lease.close().await;
     }
+}
+
+/// How `work`, a run of `due`, ended. A run that panicked failed: its schedule
+/// moves on, instead of starting the same run again at every round.
+async fn ended(due: &store::Due, work: impl std::future::Future<Output = RunEnd>) -> RunEnd {
+    crate::job_panic::caught(RUN_JOB, &due.owner.owner_id, work)
+        .await
+        .unwrap_or_else(|| RunEnd {
+            outcome: "failed".into(),
+            error: Some("the run panicked".into()),
+            ..RunEnd::default()
+        })
 }
 
 /// End run `run_id`, already recorded, as skipped for `reason`: a run the

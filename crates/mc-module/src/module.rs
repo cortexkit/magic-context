@@ -392,6 +392,14 @@ enum Slot {
     Quiet(Box<Quiet>),
 }
 
+impl Slot {
+    /// Whether the slot's worker is gone although it never gave the slot up,
+    /// as after a panic.
+    fn ended(&self) -> bool {
+        matches!(self, Self::Running(worker) if worker.is_closed())
+    }
+}
+
 /// What a worker keeps of the session it freed.
 struct Quiet {
     carry: crate::session::QuietCarry,
@@ -711,12 +719,16 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
     /// would otherwise make a worker after the move's last collection of
     /// workers, and that worker would outlive the move. With nothing held
     /// the read is one atomic load. An existing slot is returned as it is;
-    /// its jobs meet the gate in the worker.
+    /// its jobs meet the gate in the worker. The slot of a worker that a
+    /// panic ended is made anew: no job would ever leave its queue.
     fn worker_slot<'w>(
         &self,
         workers: &'w mut HashMap<SessionRef, Slot>,
         key: &SessionRef,
     ) -> Result<&'w mut Slot, crate::agent_data::gate::Gated> {
+        if workers.get(key).is_some_and(Slot::ended) {
+            workers.remove(key);
+        }
         match workers.entry(key.clone()) {
             std::collections::hash_map::Entry::Occupied(slot) => Ok(slot.into_mut()),
             std::collections::hash_map::Entry::Vacant(slot) => {
@@ -803,18 +815,23 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
     }
 
     /// The sender of the worker in `slot`, `key`'s, started again from what
-    /// it kept when the session went quiet. Called under the `workers` lock.
+    /// it kept when the session went quiet, or anew when a panic ended it.
+    /// Called under the `workers` lock.
     fn running(
         &self,
         slot: &mut Slot,
         key: &SessionRef,
     ) -> Result<mpsc::UnboundedSender<Job>, crate::agent_data::Gated> {
+        let gate = self.inner.journal.gate();
+        if slot.ended() {
+            gate.check(key)?;
+            *slot = self.spawn_worker(key.clone());
+        }
         if let Slot::Running(worker) = slot {
             return Ok(worker.jobs.clone());
         }
         // A quiet slot is not a live worker at claim time. Do not wake it
         // behind an import that now owns its rows.
-        let gate = self.inner.journal.gate();
         if gate.import_held(&key.harness, &key.session) {
             gate.check(key)?;
         }
@@ -848,7 +865,16 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         let inner = Arc::clone(&self.inner);
         // Weak, so the worker's own handle never keeps it alive.
         let own = jobs.downgrade();
-        tokio::spawn(wrapup_timer::inherit_clock(async move {
+        // The kind of the job the worker runs, for the line that says which
+        // one panicked.
+        let running = Arc::new(Mutex::new("start"));
+        let watched = (
+            Arc::clone(&inner),
+            key.clone(),
+            own.clone(),
+            running.clone(),
+        );
+        let worker = async move {
             let held_key = key.clone();
             let mut search_guard = inner
                 .search
@@ -1080,6 +1106,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 }
                 let taken = std::time::Instant::now();
                 jobs_run.started(job_kind(&job), taken);
+                *running.lock().expect("running job") = job_kind(&job);
                 if let Job::Tool { timing, .. } = &mut job {
                     timing.mark_at("queue", taken);
                 }
@@ -2127,7 +2154,38 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     start_registered_summary(&inner, own.clone(), request, &held_key, Some(work));
                 }
             }
+        };
+        tokio::spawn(wrapup_timer::inherit_clock(async move {
+            if crate::job_panic::catch(worker).await.is_none() {
+                let (inner, key, own, running) = watched;
+                let job = *running.lock().expect("running job");
+                Self::worker_panicked(&inner, &key, &own, job);
+            }
         }));
+    }
+
+    /// A panic in `job` ended `key`'s worker. Give up its slot and forget the
+    /// chat's Setup, as when a chat is dropped after being idle for long: the
+    /// runner is asked to set the chat up again, and the next worker starts
+    /// from the stored state. Without the second part, that worker would take
+    /// notices for a chat it never read.
+    fn worker_panicked(
+        inner: &Inner<C>,
+        key: &SessionRef,
+        own: &mpsc::WeakUnboundedSender<Job>,
+        job: &str,
+    ) {
+        crate::job_panic::log(job, &key.session);
+        let mut set_up = inner.set_up.lock().expect("setup sessions");
+        let mut workers = inner.workers.lock().expect("worker map");
+        let ours = own.upgrade().is_some_and(|own| {
+            matches!(workers.get(key), Some(Slot::Running(worker)) if worker.same_channel(&own))
+        });
+        if ours {
+            workers.remove(key);
+            inner.app_read.release(key);
+        }
+        Self::forget_setup(inner, &mut set_up, key, SessionDrop::Idle);
     }
 }
 
@@ -2637,20 +2695,30 @@ fn start_registered_summary<C: RunnerClient + Router + Send + Sync + 'static>(
             &request,
             telemetry,
         );
-        let result = match registered {
-            Some(work) => work.run(run).await,
-            None => {
-                inner
-                    .stop_sessions
-                    .track(
-                        &request.session,
-                        crate::stop_session::Kind::Summary,
-                        None,
-                        run,
-                    )
-                    .await
+        let tracked = async {
+            match registered {
+                Some(work) => work.run(run).await,
+                None => {
+                    inner
+                        .stop_sessions
+                        .track(
+                            &request.session,
+                            crate::stop_session::Kind::Summary,
+                            None,
+                            run,
+                        )
+                        .await
+                }
             }
         };
+        // The chat waits for this run's end, whatever ends it.
+        let result = crate::job_panic::caught("summary", &request.session.session, tracked)
+            .await
+            .unwrap_or_else(|| {
+                Err(run::SummaryError::Failed(
+                    "the summary run panicked".to_owned(),
+                ))
+            });
         if let Some(worker) = worker.upgrade() {
             let _ = worker.send(Job::SummaryFinished(Box::new(result), counted));
         }
@@ -2677,14 +2745,14 @@ fn start_turn_two<C: RunnerClient + Router + Send + Sync + 'static>(
     let authority = session.live_pack_authority();
     let inner = Arc::clone(inner);
     tokio::spawn(async move {
-        let outcome = crate::summary::two_pass::turn_two::run_live(
+        let run = crate::summary::two_pass::turn_two::run_live(
             inner.client.as_ref(),
             &db,
             &job,
             inner.stop_sessions.clone(),
             authority,
-        )
-        .await;
+        );
+        let outcome = crate::job_panic::caught("turn_two", &job.owner.session, run).await;
         // Turn two reserves and settles the project's candidate facts and
         // writes its memories; one notice after it covers all of them.
         if let Some(project) = job.actual_project() {
@@ -2701,12 +2769,14 @@ fn start_turn_two<C: RunnerClient + Router + Send + Sync + 'static>(
                 });
             }
         }
-        tracing::info!(
-            session = %job.owner.session,
-            ?outcome,
-            "ck-mc: session: turn two finished"
-        );
-        if let crate::summary::two_pass::turn_two::Outcome::AccountWait(wait) = outcome {
+        if let Some(outcome) = &outcome {
+            tracing::info!(
+                session = %job.owner.session,
+                ?outcome,
+                "ck-mc: session: turn two finished"
+            );
+        }
+        if let Some(crate::summary::two_pass::turn_two::Outcome::AccountWait(wait)) = outcome {
             if let Some(worker) = worker.upgrade() {
                 let _ = worker.send(Job::AccountWait(wait));
             }

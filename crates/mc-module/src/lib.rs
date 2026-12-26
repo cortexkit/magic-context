@@ -96,6 +96,8 @@ mod historian_telemetry_reader;
 pub mod import;
 pub mod index;
 pub mod injection;
+/// What a panic in work on a task of its own leaves behind.
+mod job_panic;
 pub mod js_text;
 pub mod keeper_protect;
 pub mod lanes;

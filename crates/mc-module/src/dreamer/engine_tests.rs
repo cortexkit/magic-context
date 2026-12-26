@@ -2351,3 +2351,70 @@ async fn each_missing_declaration_skip_logs_the_technical_reason_once() {
     .await;
     assert_eq!(capture.count(technical), 3);
 }
+
+/// [`Fake`], but the call named in `panics_in` panics.
+struct Faulty {
+    panics_in: Arc<std::sync::Mutex<&'static str>>,
+}
+
+impl Faulty {
+    fn may_panic(&self, call: &str) {
+        // The lock is released first, so the test can still use it.
+        let panics = *self.panics_in.lock().unwrap() == call;
+        assert!(!panics, "the words of a memory");
+    }
+}
+
+impl Task for Faulty {
+    fn kind(&self) -> &'static str {
+        self.may_panic("kind");
+        "classify-memories"
+    }
+    fn batches(&self, context: &TaskContext<'_>) -> Result<Vec<Box<dyn Batch>>, String> {
+        self.may_panic("batches");
+        Fake { batches: 1 }.batches(context)
+    }
+}
+
+/// A run that panics is over: its project's tasks can start again, and the
+/// run is recorded as failed, so its schedule moves on.
+#[tokio::test]
+async fn a_run_that_panicked_leaves_its_project_free_for_the_next_one() {
+    let (_dir, db) = store();
+    let panics_in = Arc::new(std::sync::Mutex::new(""));
+    let task = Faulty {
+        panics_in: panics_in.clone(),
+    };
+    let engine = Arc::new(
+        Engine::new("this", vec![Box::new(task)])
+            .with_leases(crate::dreamer::lease_double::SampleLeases::granting()),
+    );
+    let settings = Settings::default();
+    engine.see_project(&db, PROJECT, FOLDER, profile(), &settings, 1);
+    make_due(&db);
+    let client = Arc::new(Client::new(&["p/a"], &[Ends::Reply("ok")]));
+    *panics_in.lock().unwrap() = "batches";
+    DispatchFence::tick(&engine, &db, &client, &settings, now_ms())
+        .settled(&engine)
+        .await;
+    assert_eq!(runs(&db)[0].1.as_deref(), Some("failed"));
+    let (_, status, error, due) = schedule(&db);
+    assert_eq!(status.as_deref(), Some("failed"));
+    assert_eq!(error.as_deref(), Some("the run panicked"));
+    assert!(due.is_some_and(|due| due > 1));
+    assert_eq!(locks(&db), 0);
+
+    // Also when it panics before anything of the run is recorded.
+    make_due(&db);
+    *panics_in.lock().unwrap() = "";
+    let fence = DispatchFence::tick(&engine, &db, &client, &settings, now_ms());
+    *panics_in.lock().unwrap() = "kind";
+    fence.settled(&engine).await;
+    assert_eq!(runs(&db).len(), 1);
+
+    *panics_in.lock().unwrap() = "";
+    DispatchFence::tick(&engine, &db, &client, &settings, now_ms())
+        .settled(&engine)
+        .await;
+    assert_eq!(runs(&db)[1].1.as_deref(), Some("applied"));
+}

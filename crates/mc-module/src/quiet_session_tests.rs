@@ -41,6 +41,16 @@ struct Client {
     notes: Mutex<Notes>,
     route_reset_ms: Mutex<Option<i64>>,
     route_selects: Mutex<usize>,
+    /// The call that panics: "read", "select" or none.
+    panics_in: Mutex<&'static str>,
+}
+
+impl Client {
+    fn may_panic(&self, call: &str) {
+        // The lock is released first, so the test can still use it.
+        let panics = *self.panics_in.lock().unwrap() == call;
+        assert!(!panics, "the words of a chat");
+    }
 }
 
 fn cursor(entry: &Entry) -> Cursor {
@@ -50,6 +60,7 @@ fn cursor(entry: &Entry) -> Cursor {
 impl RunnerClient for Client {
     async fn read(&self, _: &SessionRef, request: ReadRequest) -> Result<ReadPage, ClientError> {
         *self.reads.lock().unwrap() += 1;
+        self.may_panic("read");
         if *self.fail_reads.lock().unwrap() {
             return Err(ClientError::new("connection lost"));
         }
@@ -127,6 +138,7 @@ impl Router for Client {
         &self,
         _: cortexkit_role_routing::select::SelectRequest,
     ) -> Result<cortexkit_role_routing::select::SelectAnswer, crate::routing::RouteError> {
+        self.may_panic("select");
         let reset_at_ms = self
             .route_reset_ms
             .lock()
@@ -765,6 +777,9 @@ mod left_caller_tests;
 #[path = "session/idle_send_tests.rs"]
 mod idle_send_tests;
 use idle_send_tests::Notes;
+
+#[path = "module/job_panic_tests.rs"]
+mod job_panic_tests;
 
 #[tokio::test(start_paused = true)]
 async fn quiet_a_head_session_waits_its_whole_quiet_time_after_its_run_ended() {
