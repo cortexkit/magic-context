@@ -2541,6 +2541,7 @@ const DESKTOP_ONLY_RELAYED_APP_METHODS: &[&str] = &[
     "dreamer.run",
     "sessions.page",
     "notes.page",
+    "projects.list",
     crate::app_read::project_removal::REVIEW,
     crate::app_read::project_removal::STATUS,
 ];
@@ -5534,6 +5535,7 @@ mod app_read_tests {
                 ("observations.page".into(), "query".into()),
                 ("project.removal_review".into(), "query".into()),
                 ("project.removal_status".into(), "query".into()),
+                ("projects.list".into(), "query".into()),
                 ("session_data.read".into(), "query".into()),
                 ("sessions.page".into(), "query".into()),
             ]

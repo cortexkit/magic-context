@@ -335,7 +335,7 @@ impl Replica {
     /// (`idx_notes_session_status`) instead of walking every note of the
     /// project. Without table statistics SQLite would otherwise take the
     /// project index for any read naming more than one session.
-    fn listed_notes(&self, project: &str, by_session: bool) -> (String, Vec<Sql>) {
+    pub(super) fn listed_notes(&self, project: &str, by_session: bool) -> (String, Vec<Sql>) {
         let mut sql = String::from(if by_session {
             "+project_path = ?"
         } else {

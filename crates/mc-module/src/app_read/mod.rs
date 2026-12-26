@@ -29,6 +29,7 @@ mod memories;
 mod open;
 pub(crate) mod operation_copy;
 mod pages;
+mod projects;
 pub(crate) mod persistence;
 pub(crate) mod project_removal;
 pub(crate) mod row;
@@ -1477,6 +1478,7 @@ impl Replica {
             ],
             "memories.get" | "dreamer.run" => &["id"],
             "observations.page" => &["cursor", "limit"],
+            "projects.list" => &[],
             "facts.page" => &["project", "session", "cursor", "limit"],
             "dreamer.status" => &["project"],
             "dreamer.runs" => &["project", "task", "cursor", "limit"],
@@ -1505,6 +1507,7 @@ impl Replica {
             "dreamer.run" => Some(self.dreamer_run(p)),
             "sessions.page" => Some(self.sessions_page(p)),
             "notes.page" => Some(self.notes_page(p)),
+            "projects.list" => Some(self.projects_list()),
             _ => None,
         };
         if let Some(result) = owner_read {
@@ -2012,6 +2015,9 @@ mod memories_tests;
 
 #[cfg(test)]
 pub(crate) mod dreamer_tests;
+
+#[cfg(test)]
+mod projects_tests;
 
 #[cfg(test)]
 mod sessions_tests;

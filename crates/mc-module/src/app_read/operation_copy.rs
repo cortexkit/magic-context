@@ -100,6 +100,11 @@ const COPY: [(&str, &str, &str); 21] = [
         "Shows how far the deletion of a removed project's data has come.",
     ),
     (
+        "projects.list",
+        "List projects with memories or notes",
+        "Lists the projects that have memories or notes on this computer, removed ones too, and counts them.",
+    ),
+    (
         "session_data.read",
         "See a chat's context",
         "Shows a chat's summaries, notes and memories, and whether a summary is being written.",

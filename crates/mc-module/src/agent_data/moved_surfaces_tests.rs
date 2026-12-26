@@ -52,7 +52,8 @@ impl Machine {
         sessions
     }
 
-    /// The session of each session note `notes.page` lists for [`PROJECT`].
+    /// The session of each session note `notes.page` lists for [`PROJECT`],
+    /// which `projects.list` counts.
     async fn noted(&self) -> Vec<String> {
         let page = self
             .module
@@ -66,6 +67,18 @@ impl Machine {
             .map(|row| row["session"]["session"].as_str().unwrap().to_owned())
             .collect();
         sessions.sort();
+        let reply = self
+            .module
+            .app_request("projects.list", json!({}))
+            .await
+            .unwrap();
+        let counted = reply["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["project"] == PROJECT)
+            .map_or(0, |row| row["notes"].as_u64().unwrap());
+        assert_eq!(counted, sessions.len() as u64);
         sessions
     }
 

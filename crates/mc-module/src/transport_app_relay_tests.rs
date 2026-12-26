@@ -108,7 +108,7 @@ fn shared_reads() -> [(&'static str, Value); 5] {
     ]
 }
 
-fn desktop_reads() -> [(&'static str, Value); 14] {
+fn desktop_reads() -> [(&'static str, Value); 15] {
     let session = head();
     [
         ("context.head", json!({"session": session})),
@@ -137,6 +137,7 @@ fn desktop_reads() -> [(&'static str, Value); 14] {
         ("dreamer.run", json!({"id": 2})),
         ("sessions.page", json!({"project": PROJECT, "limit": 1})),
         ("notes.page", json!({"project": PROJECT, "limit": 1})),
+        ("projects.list", json!({})),
     ]
 }
 

@@ -242,7 +242,7 @@ fn search_predicate(words: &[&str], indexed: bool, sql: &mut String, binds: &mut
 }
 
 impl Replica {
-    fn context(&self) -> Result<&Connection, Refusal> {
+    pub(super) fn context(&self) -> Result<&Connection, Refusal> {
         self.context.as_ref().ok_or_else(pages::store_unavailable)
     }
 
