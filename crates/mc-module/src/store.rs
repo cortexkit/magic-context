@@ -1307,7 +1307,7 @@ impl Store {
                 )
                 .map_err(|e| e.to_string())?;
         }
-        let retired = {
+        let held = {
             let mut stmt = transaction
                 .prepare(
                     "SELECT id FROM state_text_refs WHERE runner=?1 AND harness=?2 AND session=?3",
@@ -1318,17 +1318,15 @@ impl Store {
                     r.get::<_, String>(0)
                 })
                 .map_err(|e| e.to_string())?
-                .collect::<Result<Vec<_>, _>>()
+                .collect::<Result<BTreeSet<_>, _>>()
                 .map_err(|e| e.to_string())?;
             rows
         };
-        transaction
-            .execute(
-                "DELETE FROM state_text_refs WHERE runner=?1 AND harness=?2 AND session=?3",
-                params![key.runner, key.harness, key.session],
-            )
-            .map_err(|e| e.to_string())?;
-        for id in &used {
+        // The long texts are the summaries and memories at the start of the
+        // prompt (the history head), and change only when it is rebuilt.
+        // Writing a reference again that is there already would put its table
+        // page and both index pages into every save.
+        for id in used.difference(&held) {
             transaction
                 .execute(
                     "INSERT INTO state_text_refs VALUES (?1,?2,?3,?4)",
@@ -1339,7 +1337,13 @@ impl Store {
         // Only the retiring session's old references need checking. An index
         // on id finds strings still referenced by another session or by the
         // saved state needed if the runner refuses an unconfirmed view.
-        for id in retired.iter().filter(|id| !used.contains(*id)) {
+        for id in held.difference(&used) {
+            transaction
+                .execute(
+                    "DELETE FROM state_text_refs WHERE runner=?1 AND harness=?2 AND session=?3 AND id=?4",
+                    params![key.runner, key.harness, key.session, id],
+                )
+                .map_err(|e| e.to_string())?;
             transaction.execute("DELETE FROM state_texts WHERE id=?1 AND NOT EXISTS (SELECT 1 FROM state_text_refs WHERE id=?1)",[id]).map_err(|e|e.to_string())?;
         }
         #[cfg(test)]
@@ -2501,6 +2505,10 @@ mod tests {
 #[cfg(test)]
 #[path = "store_view_decisions_tests.rs"]
 mod view_decisions_tests;
+
+#[cfg(test)]
+#[path = "store_save_tests.rs"]
+mod save_tests;
 
 /// Remove the retire feature's mark (`agent_gone`) from every stored memory
 /// context in the `sessions.db` at `path`, as part of rolling `mc.db`

@@ -1,0 +1,67 @@
+//! What one save of a chat's state writes to `sessions.db`.
+
+use super::*;
+
+/// Count the rows of `table` a save inserts, updates and deletes from now
+/// on, through triggers added on a connection of the test's own.
+fn count_rows(conn: &Connection, table: &str) {
+    conn.execute_batch(&format!(
+        "CREATE TABLE IF NOT EXISTS row_writes (what TEXT NOT NULL);
+         CREATE TRIGGER count_insert_{table} AFTER INSERT ON {table} BEGIN INSERT INTO row_writes VALUES ('insert {table}'); END;
+         CREATE TRIGGER count_update_{table} AFTER UPDATE ON {table} BEGIN INSERT INTO row_writes VALUES ('update {table}'); END;
+         CREATE TRIGGER count_delete_{table} AFTER DELETE ON {table} BEGIN INSERT INTO row_writes VALUES ('delete {table}'); END;"
+    ))
+    .unwrap();
+}
+
+/// The row writes counted since the last call.
+fn take_rows(conn: &Connection) -> Vec<String> {
+    let rows = conn
+        .prepare("SELECT what FROM row_writes ORDER BY rowid")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    conn.execute_batch("DELETE FROM row_writes").unwrap();
+    rows
+}
+
+fn with_head(text: &str, version: u64) -> Durable {
+    Durable {
+        version,
+        baseline: Some(Arc::new(Baseline {
+            m0: text.repeat(1_000).into(),
+            ..Baseline::default()
+        })),
+        ..Durable::default()
+    }
+}
+
+#[test]
+fn a_save_writes_only_the_text_references_that_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sessions.db");
+    let store = Store::open(&path).unwrap();
+    let key = SessionRef::new("runner", "pi", "one");
+    store.save(&key, &with_head("old history ", 1)).unwrap();
+    let conn = Connection::open(&path).unwrap();
+    count_rows(&conn, "state_text_refs");
+
+    let same_head = with_head("old history ", 2);
+    store.save(&key, &same_head).unwrap();
+    assert_eq!(take_rows(&conn), Vec::<String>::new());
+    assert_eq!(store.load(&key), Some(same_head));
+
+    let new_head = with_head("new history ", 3);
+    store.save(&key, &new_head).unwrap();
+    assert_eq!(
+        take_rows(&conn),
+        ["insert state_text_refs", "delete state_text_refs"]
+    );
+    assert_eq!(store.load(&key), Some(new_head));
+    let texts: i64 = conn
+        .query_row("SELECT count(*) FROM state_texts", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(texts, 1, "the text no chat refers to any more is gone");
+}
