@@ -264,7 +264,7 @@
           "type": "boolean",
           "default": true,
           "title": "Save memories from summaries",
-          "description": "After each summary, the summarizer saves the new or changed project memories it found. Off: only agents and the memory keeper change memories.",
+          "description": "After each summary, the summarizer saves the new or changed project memories it found. Off: only agents and these background tasks change memories: the memory keeper, the weekly tidy-up and learning from corrections.",
           "x-ck-level": "simple",
           "x-ck-apply": "live",
           "x-ck-layers": [

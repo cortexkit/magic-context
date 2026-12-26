@@ -18,6 +18,12 @@ macro_rules! condition_sql {
 }
 pub(crate) use condition_sql;
 
+/// [`condition_sql`] for a row that is already read.
+pub(crate) fn condition(metadata_json: Option<&str>) -> Option<String> {
+    let metadata: serde_json::Value = serde_json::from_str(metadata_json?).ok()?;
+    Some(metadata["until"]["condition"].as_str()?.to_owned())
+}
+
 pub(crate) fn append<'a>(text: impl Into<Cow<'a, str>>, condition: Option<&str>) -> Cow<'a, str> {
     let text = text.into();
     let Some(condition) = condition.filter(|condition| !condition.trim().is_empty()) else {

@@ -208,7 +208,7 @@ Default: on. Set by: you, a workspace or a project. Level: Simple.
 
 ### `/memory/auto_promote`
 
-**Save memories from summaries.** After each summary, the summarizer saves the new or changed project memories it found. Off: only agents and the memory keeper change memories.
+**Save memories from summaries.** After each summary, the summarizer saves the new or changed project memories it found. Off: only agents and these background tasks change memories: the memory keeper, the weekly tidy-up and learning from corrections.
 
 Default: on. Set by: you, a workspace or a project. Level: Simple.
 

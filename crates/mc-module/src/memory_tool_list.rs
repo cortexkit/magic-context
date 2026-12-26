@@ -12,7 +12,7 @@
 use rusqlite::{params, Connection};
 use serde_json::Value;
 
-use super::{text, utc_date, Level};
+use super::{text, until, utc_date, Level};
 use crate::memory_writes::{self, Writer};
 
 /// Rows on one page.
@@ -36,6 +36,7 @@ struct Row {
     importance: Option<i64>,
     created_at: i64,
     content: String,
+    until: Option<String>,
 }
 
 /// `offset` as a row number: absent means the first row.
@@ -90,6 +91,10 @@ fn preview(content: &str) -> String {
 }
 
 fn line(row: &Row) -> String {
+    // The end condition stands after the cut text, so a long memory shows its
+    // own too, and on the same line, so that a row stays one line.
+    let until = row.until.as_deref().map(preview);
+    let text = until::append(preview(&row.content), until.as_deref()).replace('\n', " ");
     format!(
         "{} | {} | {} | {} | {}",
         row.id,
@@ -97,7 +102,7 @@ fn line(row: &Row) -> String {
         row.importance
             .map_or_else(|| "-".to_owned(), |importance| importance.to_string()),
         utc_date(row.created_at),
-        preview(&row.content)
+        text
     )
 }
 
@@ -125,8 +130,9 @@ pub(super) fn list(
         .map_err(store)?;
     let rows = tx
         .prepare(&format!(
-            "SELECT id, origin_category, importance, created_at, content {LISTED}
-              ORDER BY id LIMIT ?6 OFFSET ?7"
+            "SELECT id, origin_category, importance, created_at, content, {} {LISTED}
+              ORDER BY id LIMIT ?6 OFFSET ?7",
+            until::condition_sql!()
         ))
         .and_then(|mut statement| {
             statement
@@ -147,6 +153,7 @@ pub(super) fn list(
                             importance: row.get(2)?,
                             created_at: row.get(3)?,
                             content: row.get(4)?,
+                            until: row.get(5)?,
                         })
                     },
                 )?

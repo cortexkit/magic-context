@@ -19,7 +19,7 @@ use rusqlite::Connection;
 use serde_json::Value;
 
 use crate::app_read::Change;
-use crate::dreamer::tasks::keeper::{page, proposals};
+use crate::dreamer::tasks::keeper::{page, proposals, until};
 use crate::memory_categories::Categories;
 use crate::memory_dates;
 use crate::memory_writes::{self, MutationError, Operation, Refused, SaveLevel, Writer};
@@ -175,11 +175,13 @@ fn format_list(
                 shown_verification(memory),
                 utc_date(dates.created_at),
                 dates.text_changed_at.map_or_else(|| "-".into(), utc_date),
-                memory
-                    .content
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" "),
+                until::append(
+                    memory.content.as_str(),
+                    until::condition(memory.metadata_json.as_deref()).as_deref(),
+                )
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" "),
             ])
         })
         .collect::<rusqlite::Result<_>>()?;
@@ -1242,6 +1244,42 @@ mod tests {
             "2  | PROJECT_RULES | active | unverified | 1970-01-02 | -          | Ask before every push.\n",
             "1  | ARCHITECTURE  | active | unverified | 1970-01-01 | 1970-01-04 | Retries are mandatory."
         ));
+    }
+
+    #[test]
+    fn a_row_ends_with_the_memorys_end_condition() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = test_store(&dir);
+        let ids = [
+            (
+                r#"{"until":{"condition":"The release\nships","date":"2026-12-31"}}"#,
+                "until: The release ships",
+            ),
+            (r#"{"until":{"condition":"  "}}"#, "ends."),
+            (r#"{"until":{"condition":7}}"#, "ends."),
+            ("{}", "ends."),
+        ]
+        .map(|(metadata, end)| {
+            let text = format!("Memory with {metadata} ends.");
+            let id = write_memory(&mut conn, &text, "ARCHITECTURE");
+            conn.execute(
+                "UPDATE memories SET metadata_json = ?2 WHERE id = ?1",
+                rusqlite::params![id, metadata],
+            )
+            .unwrap();
+            (id, end)
+        });
+        for action in ["get", "list"] {
+            let input = json!({"action": action, "ids": ids.map(|(id, _)| id)});
+            let reply = run(&mut conn, &WRITER, &input).unwrap();
+            for (id, end) in ids {
+                let row = reply
+                    .lines()
+                    .find(|line| line.starts_with(&format!("{id} ")))
+                    .unwrap();
+                assert!(row.ends_with(end), "{action}: {row}");
+            }
+        }
     }
 
     #[test]
