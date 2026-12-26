@@ -7,6 +7,7 @@ import {
 	cleanupTestTempDir,
 	createTestTempDirFromPath,
 } from "@magic-context/core/shared/test-temp-dir";
+import { observePiComparison } from "./__tests__/dispatch-comparison-probe";
 import {
 	clearPiContextReceipt,
 	piBlockedDispatches,
@@ -251,6 +252,7 @@ function guard() {
 	__setPiHarnessKindForTesting("omp");
 	const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
 	const refusals: string[] = [];
+	const differences: string[] = [];
 	let prepared: unknown[] = [];
 	let started = false;
 	const ctx = {
@@ -274,6 +276,7 @@ function guard() {
 	};
 	return {
 		refusals,
+		differences,
 		get stops() {
 			return piBlockedDispatches(ctx);
 		},
@@ -286,9 +289,11 @@ function guard() {
 		/** Admitted requests must reach the provider as the host built them. */
 		send(body: Body) {
 			const before = JSON.stringify(body);
-			expect(emit("before_provider_request", { payload: body })).toBe(
-				undefined,
+			const { result, difference } = observePiComparison(() =>
+				emit("before_provider_request", { payload: body }),
 			);
+			if (difference) differences.push(difference.detail);
+			expect(result).toBeUndefined();
 			expect(JSON.stringify(body)).toBe(before);
 		},
 		respond(message: unknown) {
@@ -413,7 +418,7 @@ test("a tool result that arrives two days later carries one reminder and is admi
 	expect(mc.stops).toBe(0);
 });
 
-test("a provider retry of the midnight continuation is admitted, a changed one is not", async () => {
+test("a date-only retry change is noticed without stopping the continuation", async () => {
 	const { mc, step } = await started();
 	const midnight = await step(second, "2026-01-02");
 	mc.send(midnight);
@@ -422,7 +427,7 @@ test("a provider retry of the midnight continuation is admitted, a changed one i
 		...midnight,
 		input: [midnight.input[0], reminder("2026-01-03")],
 	});
-	expect(mc.stops).toBe(1);
+	expect(mc.differences).toHaveLength(1);
 });
 
 test("a full resend with the reminder is admitted in the same step and in the next one", async () => {
@@ -564,7 +569,7 @@ const refused: Record<string, unknown[]> = {
 	"the system role": [sent, { ...day, role: "system" }],
 };
 for (const [name, input] of Object.entries(refused)) {
-	test(`refused behind a tool result: ${name}`, async () => {
+	test(`exact comparison notices a difference behind a tool result: ${name}`, async () => {
 		const { mc } = await started();
 		await mc.pass(second);
 		mc.send({
@@ -575,8 +580,8 @@ for (const [name, input] of Object.entries(refused)) {
 			input: structuredClone(input),
 			previous_response_id: "resp_1",
 		});
-		expect(mc.stops).toBe(1);
-		expect(mc.refusals[0]).toContain(
+		expect(mc.differences).toHaveLength(1);
+		expect(mc.differences[0]).toContain(
 			"delta differs from the prepared provider input tail",
 		);
 	});
@@ -611,9 +616,9 @@ test("without a new prompt the reminder stands behind the last row, never behind
 		if (accepted) expect(frame.input).toEqual(behind);
 		else expect(frame.input).not.toEqual(behind);
 		mc.send({ ...frame, input: behind });
-		expect(mc.stops).toBe(accepted ? 0 : 1);
+		expect(mc.differences).toHaveLength(accepted ? 0 : 1);
 		if (!accepted)
-			expect(mc.refusals[0]).toContain(
+			expect(mc.differences[0]).toContain(
 				"delta differs from the prepared provider input tail",
 			);
 		clearPiContextReceipt(session);
@@ -730,8 +735,8 @@ test("a reminder in a prompt is found behind it, never in a developer row", asyn
 			},
 		],
 	);
-	expect(refusal.stops).toBe(1);
-	expect(refusal.refusals[0]).toContain(
+	expect(refusal.differences).toHaveLength(1);
+	expect(refusal.differences[0]).toContain(
 		"delta differs from the prepared provider input tail",
 	);
 });
@@ -831,8 +836,8 @@ test("a prompt that itself begins with the reminder's text is never shortened", 
 		[own, inputText("edited")],
 	]) {
 		const mc = await sendPrompt(asked, [userRow(...content)]);
-		expect(mc.stops).toBe(1);
-		expect(mc.refusals[0]).toContain(changed);
+		expect(mc.differences).toHaveLength(1);
+		expect(mc.differences[0]).toContain(changed);
 		clearPiContextReceipt(session);
 	}
 	// A prompt that is nothing but the line.
@@ -840,7 +845,7 @@ test("a prompt that itself begins with the reminder's text is never shortened", 
 	expect(only.refusals).toEqual([]);
 	clearPiContextReceipt(session);
 	const emptied = await sendPrompt(spoken(own.text), [userRow()]);
-	expect(emptied.refusals[0]).toContain(changed);
+	expect(emptied.differences[0]).toContain(changed);
 });
 
 const asked = inputText("§3§ second prompt");
@@ -885,10 +890,10 @@ const refusedPrompt: Record<string, unknown[]> = {
 	"the developer role": [{ ...userRow(today, asked), role: "developer" }],
 };
 for (const [name, input] of Object.entries(refusedPrompt)) {
-	test(`refused with a new prompt: ${name}`, async () => {
+	test(`exact comparison notices a difference with a new prompt: ${name}`, async () => {
 		const mc = await sendPrompt(day2, input);
-		expect(mc.stops).toBe(1);
-		expect(mc.refusals[0]).toContain(
+		expect(mc.differences).toHaveLength(1);
+		expect(mc.differences[0]).toContain(
 			"delta differs from the prepared provider input tail",
 		);
 	});
@@ -920,8 +925,8 @@ test("a tool result and a prompt together admit one reminder, in the newest prom
 			input: structuredClone(input),
 			previous_response_id: "resp_1",
 		});
-		expect(mc.stops).toBe(1);
-		expect(mc.refusals[0]).toContain(
+		expect(mc.differences).toHaveLength(1);
+		expect(mc.differences[0]).toContain(
 			"delta differs from the prepared provider input tail",
 		);
 		clearPiContextReceipt(session);
@@ -968,7 +973,7 @@ test("a reminder in a prompt is accepted on Codex and plain Responses, not on Az
 				if (content.length === 1 || api !== "azure-openai-responses")
 					expect(mc.refusals).toEqual([]);
 				else
-					expect(mc.refusals[0]).toContain(
+					expect(mc.differences[0]).toContain(
 						"delta differs from the prepared provider input tail",
 					);
 				clearPiContextReceipt(session);

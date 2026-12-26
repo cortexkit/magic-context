@@ -1,4 +1,4 @@
-import { afterAll, expect, setSystemTime, test } from "bun:test";
+import { afterAll, expect, setSystemTime, spyOn, test } from "bun:test";
 import { mkdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -221,10 +221,22 @@ test("issue 820: real OMP 18.13.2 replies after simulated local midnight", async
 	expect(result.refusals).not.toContain("prepared turn structure");
 }, 30000);
 
-test("issue 820: real OMP still refuses leaked session content after midnight", async () => {
-	const result = await run(true);
-	expect(result.calls).toBe(2);
-	expect(result.replies).toBe(1);
-	expect(result.refusals).toContain("prepared turn structure");
-	expect(result.refusals).toContain("foreign rule=3 reason=session-content");
+test("issue 820: real OMP sends and logs a second copy of the kept prompt after midnight", async () => {
+	const logger = await import("@magic-context/core/shared/logger");
+	const log = spyOn(logger, "log");
+	try {
+		const result = await run(true);
+		expect(result.calls).toBe(2);
+		expect(result.replies).toBe(2);
+		expect(result.refusals).toBe("[]");
+		const notices = log.mock.calls.filter(([line]) =>
+			line.includes("OMP request sent with a difference"),
+		);
+		expect(notices).toHaveLength(1);
+		expect(notices[0][0]).toContain(
+			"foreignRule=3 foreignReason=session-content",
+		);
+	} finally {
+		log.mockRestore();
+	}
 }, 30000);

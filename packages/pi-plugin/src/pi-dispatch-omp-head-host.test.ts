@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { lkgContentFields } from "@magic-context/core/hooks/magic-context/lkg-slot";
 import { listOpenFiles } from "../../plugin/src/shared/test-open-files";
 import { createTestTempDirFromPath } from "../../plugin/src/shared/test-temp-dir";
-import { assertPiRefusedDispatch } from "./__tests__/dispatch-probe";
+import { observePiComparison } from "./__tests__/dispatch-comparison-probe";
 import {
 	exerciseOmpLoggerFiles,
 	pinOmpLoggerFiles,
@@ -198,12 +198,24 @@ function harness(host: (typeof hosts)[number]) {
 	const session = `omp-head-${host.version}`;
 	const handlers = new Map();
 	const refusals: string[] = [];
+	const differences: string[] = [];
 	let aborts = 0;
 	let prepared: unknown[] = [];
 	const ctx = { ...fakeContext(session), model, abort: () => aborts++ };
 	registerPiGuardedContext(
 		{
-			on: (name: string, fn: unknown) => handlers.set(name, [fn]),
+			on: (name: string, fn: (...args: unknown[]) => unknown) =>
+				handlers.set(name, [
+					name === "before_provider_request"
+						? (...args: unknown[]) => {
+								const { result, difference } = observePiComparison(() =>
+									fn(...args),
+								);
+								if (difference) differences.push(difference.detail);
+								return result;
+							}
+						: fn,
+				]),
 			appendEntry: (_: string, data: { message: string }) =>
 				refusals.push(data.message),
 		} as never,
@@ -225,6 +237,7 @@ function harness(host: (typeof hosts)[number]) {
 	};
 	return {
 		refusals,
+		differences,
 		get aborts() {
 			return aborts;
 		},
@@ -443,7 +456,7 @@ for (const host of hosts) {
 			}
 		});
 	}
-	test(`${host.version}: a wrong steering envelope still refuses`, async () => {
+	test(`${host.version}: the exact comparison notices a wrong steering envelope without stopping the request`, async () => {
 		const h = harness(host);
 		try {
 			const initial = [...pair(100), user("read", 1000)];
@@ -475,13 +488,13 @@ for (const host of hosts) {
 				previous_response_id: "resp_1",
 				input: tail,
 			});
-			expect(h.refusals[0]).toContain(
+			expect(h.differences[0]).toContain(
 				"delta differs from the prepared provider input tail",
 			);
-			// A refusal at dispatch no longer aborts the session: the runner gets
-			// a payload that fails as soon as the provider serializes it.
+			// Only the wrapper changed; the continuation still has its history.
 			expect(h.aborts).toBe(0);
-			assertPiRefusedDispatch(sent, h.refusals[0] as string);
+			expect(h.refusals).toEqual([]);
+			expect(JSON.parse(JSON.stringify(sent)).input).toEqual(tail);
 		} finally {
 			h.close();
 		}

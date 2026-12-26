@@ -183,18 +183,19 @@ for (const host of kiroHosts) {
 		messages: () => Message[],
 		options: Options,
 		reason: string,
+		harmful = false,
 	) =>
-		test(`refuses ${name}`, async () => {
+		test(`exact comparison reports ${name}${harmful ? " and the request stops without its history" : " without stopping the request"}`, async () => {
 			const untouched = await run(host, messages());
 			expect(untouched.notices).toEqual([]);
 			const reply = await run(host, messages(), options);
-			expect(reply.sent).toBe(false);
-			expect(reply.notices).toHaveLength(1);
-			expect(reply.notices[0]).toContain(reason);
-			expect(reply.notices[0]).toContain("provider API=kiro-api");
-			// The refusal names a place and a kind, never conversation text.
+			expect(reply.difference?.detail).toContain(reason);
+			expect(reply.sent).toBe(!harmful);
+			expect(reply.notices).toHaveLength(harmful ? 1 : 0);
+			if (harmful) expect(reply.notices[0]).toContain("provider API=kiro-api");
+			// The comparison names a place and a kind, never conversation text.
 			for (const secret of ["read the files", "Built the parser", "intruder"])
-				expect(reply.notices[0]).not.toContain(secret);
+				expect(reply.difference?.detail).not.toContain(secret);
 		});
 
 	describe(`Oh My Pi ${host.version} Kiro converter`, () => {
@@ -677,7 +678,7 @@ for (const host of kiroHosts) {
 			"comparison=content; Kiro user text",
 		);
 
-		test("recognises a retry and refuses another conversation as one", async () => {
+		test("recognises a retry and notices changed result text without stopping a small edit", async () => {
 			const session = kiroSession(host);
 			await session.pass(parallel());
 			const one = await session.send({ tools });
@@ -698,11 +699,9 @@ for (const host of kiroHosts) {
 					).userInputMessageContext.toolResults[0].content[0].text = "other";
 				},
 			});
-			expect(other.sent).toBe(false);
-			expect(session.notices).toHaveLength(1);
-			expect(session.notices[0]).toContain(
-				"provider request does not match this pass's managed dispatch;",
-			);
+			expect(other.sent).toBe(true);
+			expect(session.notices).toEqual([]);
+			expect(other.difference?.kind).toBe("retry");
 		});
 
 		refuses(
@@ -710,12 +709,14 @@ for (const host of kiroHosts) {
 			second,
 			{ messages: (messages) => messages.slice(1) },
 			"missing current receipt signature",
+			true,
 		);
 		refuses(
 			"a request whose head lost its second message",
 			second,
 			{ messages: (messages) => [messages[0], ...messages.slice(2)] },
 			"comparison=content; Kiro user text: missing prepared text",
+			true,
 		);
 		refuses(
 			"an old head with the same marker",
@@ -834,11 +835,11 @@ for (const host of kiroHosts) {
 				"the prepared history has no Kiro plan",
 			],
 		] as const)
-			test(`refuses ${name}`, async () => {
+			test(`exact comparison reports ${name}; no history loss is proven`, async () => {
 				const reply = await run(host, [...second(), message]);
-				expect(reply.sent).toBe(false);
-				expect(reply.notices).toHaveLength(1);
-				expect(reply.notices[0]).toContain(reason);
+				expect(reply.sent).toBe(true);
+				expect(reply.notices).toEqual([]);
+				expect(reply.difference?.detail).toContain(reason);
 			});
 		refuses(
 			"changed assistant text",
@@ -1238,11 +1239,11 @@ for (const host of kiroHosts) {
 				"request has an unknown field",
 			],
 		] as const)
-			test(`refuses an unknown field in ${place}`, async () => {
+			test(`exact comparison reports an unknown field in ${place}; no removed text returns`, async () => {
 				const reply = await run(host, parallel(), { payload: change });
-				expect(reply.sent).toBe(false);
-				expect(reply.notices).toHaveLength(1);
-				expect(reply.notices[0]).toContain(
+				expect(reply.sent).toBe(true);
+				expect(reply.notices).toEqual([]);
+				expect(reply.difference?.detail).toContain(
 					`unreadable Kiro request: ${reason}`,
 				);
 			});
@@ -1261,6 +1262,9 @@ test("the Kiro shape stays unknown on any other provider", async () => {
 	expect(reply.payload.conversationState.history).toHaveLength(
 		payload.conversationState.history?.length ?? 0,
 	);
-	expect(reply.sent).toBe(false);
-	expect(session.notices[0]).toContain("missing current receipt signature");
+	expect(reply.sent).toBe(true);
+	expect(session.notices).toEqual([]);
+	expect(reply.difference?.detail).toContain(
+		"missing current receipt signature",
+	);
 });

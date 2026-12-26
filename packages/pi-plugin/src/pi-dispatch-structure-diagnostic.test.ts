@@ -174,7 +174,7 @@ test("dispatch divergence: an exception reports its comparison stage and error c
 		for (const secret of secrets) expect(detail).not.toContain(secret);
 });
 
-test("dispatch divergence: provider refusal appends safe detail without message text, tool names, arguments or IDs", async () => {
+test("dispatch divergence: a harmless call ID change logs safe detail without message text, tool names, arguments or IDs", async () => {
 	__setPiHarnessKindForTesting("omp");
 	const logs: string[] = [];
 	spyOn(logger, "log").mockImplementation((message, data) => {
@@ -202,15 +202,13 @@ test("dispatch divergence: provider refusal appends safe detail without message 
 	const changed = payload();
 	(changed.messages[1].content as { id: string }[])[0].id = secrets[2];
 	emit("before_provider_request", { payload: changed });
-	expect(refusals).toHaveLength(1);
-	expect(refusals[0]).toContain(
-		"provider request does not match this pass's managed dispatch (prepared turn structure); row=1 expectedRows=4 actualRows=4 expectedRole=assistant actualRole=assistant expectedCalls=1 actualCalls=1 expectedResults=0 actualResults=0 comparison=call id",
-	);
-	const refusalLog =
-		logs.find((line) => line.includes("CONTEXT REFUSED")) ?? "";
-	expect(refusalLog).toContain(refusals[0]);
+	expect(refusals).toEqual([]);
+	const sentLog =
+		logs.find((line) => line.includes("OMP request sent with a difference")) ??
+		"";
+	expect(sentLog).toContain("row=1 ");
+	expect(sentLog).toContain("comparison=call id");
 	for (const secret of secrets) {
-		expect(refusals[0]).not.toContain(secret);
-		expect(refusalLog).not.toContain(secret);
+		expect(sentLog).not.toContain(secret);
 	}
 });

@@ -105,7 +105,7 @@ for (const api of APIS)
 				}, 60_000);
 		}
 
-		test("a tail that differs in any row, text, role or attachment is refused", async () => {
+		test("the exact comparison notices any different row, text, role or attachment in a tail", async () => {
 			const accepted: string[] = [];
 			let refused = 0;
 			for (const [input, compat] of [
@@ -125,11 +125,11 @@ for (const api of APIS)
 						change: (items) => (sent = structuredClone(items)),
 					});
 					for (const [change, items] of changes(sent)) {
-						const { refusal } = await chainTurn(host, model, {
+						const { difference } = await chainTurn(host, model, {
 							...turn,
 							change: () => items,
 						});
-						if (refusal) refused++;
+						if (difference) refused++;
 						else accepted.push(`${name}: ${change}`);
 					}
 				}
@@ -138,7 +138,7 @@ for (const api of APIS)
 			expect(refused).toBeGreaterThan(500);
 		}, 120_000);
 
-		test("a reminder of another date form, folder or place is refused", async () => {
+		test("the exact comparison notices a reminder of another date form, folder or place", async () => {
 			const prompt = foldUser([foldText("go on")]);
 			for (const compat of [separate, {}])
 				for (const [prepared, calls] of [
@@ -168,7 +168,7 @@ for (const api of APIS)
 									...turn,
 									change: () => JSON.parse(body),
 								})
-							).refusal,
+							).difference,
 						).toContain("delta differs");
 					}
 					// The host puts one reminder in one place.
@@ -188,17 +188,17 @@ for (const api of APIS)
 					])
 						expect(
 							(await chainTurn(host, model, { ...turn, change: () => items }))
-								.refusal,
+								.difference,
 						).toBeDefined();
 				}
 		}, 60_000);
 
-		test("a reminder that names another folder than the session's is refused", async () => {
-			const { refusal } = await chainTurn(host, foldModel(api), {
+		test("the exact comparison notices a reminder naming another folder", async () => {
+			const { difference } = await chainTurn(host, foldModel(api), {
 				prepared: [foldUser([foldText("go on")])],
 				cwd: "/elsewhere",
 			});
-			expect(refusal).toContain("delta differs");
+			expect(difference).toContain("delta differs");
 		});
 	});
 
@@ -274,7 +274,7 @@ test("shell commands and summaries read as each host version writes them", async
 	}
 });
 
-test("the date reminder is accepted on Codex and plain Responses, and refused on Azure", async () => {
+test("the exact comparison models the date reminder on Codex and plain Responses, but not on Azure", async () => {
 	// Azure never continues a stored response; a request that claims to is judged
 	// all the same.
 	const prepared = [foldUser([foldText("go on")])];
@@ -283,11 +283,12 @@ test("the date reminder is accepted on Codex and plain Responses, and refused on
 		["openai-responses", true],
 		["azure-openai-responses", false],
 	] as const) {
-		const { refusal } = await chainTurn(host, foldModel(api), {
+		const { difference, refusal } = await chainTurn(host, foldModel(api), {
 			prepared,
 			dates: MIDNIGHT,
 		});
-		expect(refusal === undefined).toBe(accepted);
+		expect(difference === undefined).toBe(accepted);
+		expect(refusal).toBeUndefined();
 		expect(
 			(await chainTurn(host, foldModel(api), { prepared })).refusal,
 		).toBeUndefined();
@@ -368,7 +369,7 @@ test("media of several tool results stands in one message behind the last", asyn
 				];
 				expect(
 					(await chainTurn(host, model, { ...turn, change: () => apart }))
-						.refusal,
+						.difference,
 				).toContain("delta differs");
 			}
 });

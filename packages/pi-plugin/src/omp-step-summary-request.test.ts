@@ -171,9 +171,8 @@ test("OMP admits a step caption without changing the prepared main pass", async 
 	expect(h.refusals).toEqual([]);
 });
 
-test("OMP still refuses main dispatch with changed instructions and no receipt", async () => {
+test("OMP still refuses main dispatch with changed instructions and no context pass", async () => {
 	const h = fence();
-	await h.prepare();
 	h.dispatch({
 		...summaryChat,
 		messages: [
@@ -183,7 +182,7 @@ test("OMP still refuses main dispatch with changed instructions and no receipt",
 	});
 	expect(h.stops).toBe(1);
 	expect(h.refusals).toHaveLength(1);
-	expect(h.refusals[0]).toContain("missing current receipt signature");
+	expect(h.refusals[0]).toContain("no context pass ran for this operation");
 	// An existing main refusal must not block a real caption on the same session.
 	h.dispatch(summaryChat);
 	expect(h.stops).toBe(1);

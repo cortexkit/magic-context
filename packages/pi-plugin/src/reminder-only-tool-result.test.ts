@@ -2,7 +2,7 @@
 // read, so it is sent whole on every pass, as on OpenCode. Releases up to
 // 0.49.155 sent it without its text and saved nothing about it. A session they
 // wrote keeps those bytes until a pass that rebuilds the cached prefix anyway.
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import {
 	getPiContentDecisions,
 	readToolReminderCutoff,
@@ -12,6 +12,7 @@ import { getEmergencyInputSample } from "@magic-context/core/features/magic-cont
 import { saveNativeToolInputs } from "@magic-context/core/features/magic-context/storage-native-replay";
 import { readUnservedRewrite } from "@magic-context/core/features/magic-context/storage-unserved-rewrite";
 import { dropSlot } from "@magic-context/core/hooks/magic-context/lkg-slot";
+import * as logger from "@magic-context/core/shared/logger";
 import {
 	argsOf,
 	codex,
@@ -696,7 +697,7 @@ describe("Codex turns with stored native items on Oh My Pi", () => {
 		expect(sentKinds).toEqual(["full", "full", "continued"]);
 	});
 
-	test("a delta that continues the emptied history is still refused after the text returned", async () => {
+	test("a delta that continues the emptied history sends and logs the still-missing result", async () => {
 		const session = "reminder-websocket-stale";
 		const { f, history } = await oldSession(session);
 		const second = reply("resp_2", "it is empty");
@@ -705,11 +706,22 @@ describe("Codex turns with stored native items on Oh My Pi", () => {
 		await f.emit("assistant_message", { message: structuredClone(second) });
 		await f.flush();
 		const served = await f.pass(0, [...history, second, user("go on")]);
-		await expect(
-			send(f, {
+		// The provider still has the short placeholder. No removed text came back.
+		const log = spyOn(logger, "log");
+		try {
+			await send(f, {
 				...frameFor(undefined, inputOf(served).slice(-1)),
 				previous_response_id: "resp_2",
-			}),
-		).rejects.toThrow();
+			});
+			expect(
+				log.mock.calls.some(([line]) =>
+					line.includes(
+						"OMP request sent with a difference: kind=chained continuation",
+					),
+				),
+			).toBe(true);
+		} finally {
+			log.mockRestore();
+		}
 	});
 });

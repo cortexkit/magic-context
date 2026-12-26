@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { observePiComparison } from "./__tests__/dispatch-comparison-probe";
 import {
 	clearPiContextReceipt,
 	piBlockedDispatches,
@@ -95,6 +96,7 @@ function harness(messages: unknown[] = prepared()) {
 	__setPiHarnessKindForTesting("omp");
 	const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
 	const refusals: string[] = [];
+	const differences: string[] = [];
 	let aborts = 0;
 	const ctx = { ...fakeContext(session), model, abort: () => aborts++ };
 	registerPiGuardedContext(
@@ -113,6 +115,7 @@ function harness(messages: unknown[] = prepared()) {
 	};
 	return {
 		refusals,
+		differences,
 		get stops() {
 			return aborts + piBlockedDispatches(ctx);
 		},
@@ -121,7 +124,10 @@ function harness(messages: unknown[] = prepared()) {
 			await emit("context", { messages: [userMessage("current prompt", 2)] });
 		},
 		dispatch(body: unknown) {
-			emit("before_provider_request", { payload: body });
+			const { difference } = observePiComparison(() =>
+				emit("before_provider_request", { payload: body }),
+			);
+			if (difference) differences.push(difference.detail);
 		},
 	};
 }
@@ -149,35 +155,35 @@ for (const [name, index] of [
 	["cached commentary", 2],
 	["completion-lane answer", 3],
 ] as const) {
-	test(`issue 686 Responses text-item guard: dropped ${name} refuses`, async () => {
+	test(`issue 686 Responses text-item guard: dropped ${name} differs in the exact comparison`, async () => {
 		const h = harness();
 		await h.prepare();
 		const body = payload();
 		body.input.splice(index, 1);
 		h.dispatch(body);
-		expect(h.stops).toBe(1);
-		expect(h.refusals[0]).toContain("comparison=assistant text");
+		expect(h.differences).toHaveLength(1);
+		expect(h.differences[0]).toContain("comparison=assistant text");
 	});
 }
 
-test("issue 686 Responses text-item guard: reordered text refuses", async () => {
+test("issue 686 Responses text-item guard: reordered text differs in the exact comparison", async () => {
 	const h = harness();
 	await h.prepare();
 	const body = payload();
 	[body.input[1], body.input[2]] = [body.input[2], body.input[1]];
 	h.dispatch(body);
-	expect(h.stops).toBe(1);
-	expect(h.refusals[0]).toContain("comparison=assistant text");
+	expect(h.differences).toHaveLength(1);
+	expect(h.differences[0]).toContain("comparison=assistant text");
 });
 
-test("issue 686 Responses text-item guard: changed phase refuses", async () => {
+test("issue 686 Responses text-item guard: changed phase differs in the exact comparison", async () => {
 	const h = harness();
 	await h.prepare();
 	const body = payload();
 	body.input[1] = item("§2§ signed commentary", "final_answer");
 	h.dispatch(body);
-	expect(h.stops).toBe(1);
-	expect(h.refusals[0]).toContain("comparison=assistant text");
+	expect(h.differences).toHaveLength(1);
+	expect(h.differences[0]).toContain("comparison=assistant text");
 });
 
 for (const field of [
@@ -189,7 +195,7 @@ for (const field of [
 	"text",
 	"native-phase",
 ] as const) {
-	test(`issue 686 Responses native replay guard: mismatched ${field} refuses`, async () => {
+	test(`issue 686 Responses native replay guard: mismatched ${field} differs in the exact comparison`, async () => {
 		const messages = prepared();
 		const cached = messages[2] as ReturnType<typeof cache>;
 		if (field === "api") cached.api = "openai-completions";
@@ -212,12 +218,12 @@ for (const field of [
 		if (field === "native-phase")
 			body.input[2] = item("cached commentary", "final_answer");
 		h.dispatch(body);
-		expect(h.stops).toBe(1);
-		expect(h.refusals[0]).toContain("comparison=assistant text");
+		expect(h.differences).toHaveLength(1);
+		expect(h.differences[0]).toContain("comparison=assistant text");
 	});
 }
 
-test("issue 686 Responses native replay guard: truncated text payload refuses", async () => {
+test("issue 686 Responses native replay guard: truncated text payload differs in the exact comparison", async () => {
 	const messages = prepared();
 	(messages[2] as ReturnType<typeof cache>).providerPayload.items = [];
 	const h = harness(messages);
@@ -225,12 +231,12 @@ test("issue 686 Responses native replay guard: truncated text payload refuses", 
 	const body = payload();
 	body.input.splice(2, 1);
 	h.dispatch(body);
-	expect(h.stops).toBe(1);
-	expect(h.refusals[0]).toContain("comparison=assistant text");
+	expect(h.differences).toHaveLength(1);
+	expect(h.differences[0]).toContain("comparison=assistant text");
 });
 
 for (const boundary of ["user", "toolResult"] as const) {
-	test(`issue 686 Responses grouping guard: merging across ${boundary} refuses`, async () => {
+	test(`issue 686 Responses grouping guard: merging across ${boundary} differs in the exact comparison`, async () => {
 		const messages = [
 			prepared()[0],
 			{
@@ -279,8 +285,8 @@ for (const boundary of ["user", "toolResult"] as const) {
 				{ role: "user", content: "current prompt" },
 			],
 		});
-		expect(h.stops).toBe(1);
-		expect(h.refusals[0]).toContain("prepared turn structure");
+		expect(h.differences).toHaveLength(1);
+		expect(h.differences[0]).toContain("prepared turn structure");
 	});
 }
 
@@ -294,7 +300,7 @@ test("issue 686 Responses text-item guard: raw request still refuses", async () 
 	expect(h.refusals[0]).toContain("missing current receipt signature");
 });
 
-test("issue 686 Responses text-item guard: latest turn and ordered call IDs remain required", async () => {
+test("issue 686 Responses text-item guard: latest turn and ordered call IDs differ in the exact comparison", async () => {
 	for (const change of ["latest", "call", "result"] as const) {
 		const h = harness();
 		await h.prepare();
@@ -314,8 +320,8 @@ test("issue 686 Responses text-item guard: latest turn and ordered call IDs rema
 				output: "answer",
 			};
 		h.dispatch(body);
-		expect(h.stops).toBe(1);
-		expect(h.refusals[0]).toContain("prepared turn structure");
+		expect(h.differences).toHaveLength(1);
+		expect(h.differences[0]).toContain("prepared turn structure");
 	}
 });
 
@@ -439,8 +445,8 @@ test("issue 686 Responses grouping guard: thinking exemption retains every prepa
 				{ role: "user", content: "current prompt" },
 			],
 		});
-		expect(h.stops).toBe(1);
-		expect(h.refusals[0]).toContain("comparison=assistant text");
+		expect(h.differences).toHaveLength(1);
+		expect(h.differences[0]).toContain("comparison=assistant text");
 	}
 });
 

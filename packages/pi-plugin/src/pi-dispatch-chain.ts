@@ -67,11 +67,10 @@ export interface PiPreparedHistory {
 /** An admitted managed request: the full input it carried and the pass that prepared it. */
 export interface PiChainRequest {
 	/**
-	 * Every input item the provider holds for this request, chains expanded, as
-	 * the checks read them (piWithoutMarkupSpaces). Nothing is sent from here.
+	 * Every input item the provider holds for this request, chains expanded.
 	 */
 	input: readonly unknown[];
-	prepared: PiPreparedHistory;
+	prepared?: PiPreparedHistory;
 }
 
 /** The provider's completed response to the latest admitted managed request. */
@@ -81,8 +80,7 @@ export interface PiChainAnchor extends PiChainRequest {
 	responseItems: readonly unknown[];
 	/**
 	 * The context pass whose request was admitted after this response. Only
-	 * that pass may still continue from it, and only by resending its own
-	 * already-admitted chained frame unchanged (a provider retry).
+	 * that pass may still continue from it, by retrying its admitted continuation.
 	 */
 	supersededBy?: object;
 }
@@ -346,14 +344,15 @@ export function piExpandChainedRequest(
 		resend: boolean;
 		/** The session folder Oh My Pi's date reminder must name; without it none is accepted. */
 		cwd?: string;
+		/** Admission can judge a difference when the provider's full history is known. */
+		includeKnownDifference?: boolean;
 	},
 ):
-	| { payload: Record<string, unknown>; input: unknown[] }
+	| { payload: Record<string, unknown>; input: unknown[]; difference?: string }
 	| { refusal: string } {
 	if (!anchor) return { refusal: PI_CHAIN_NO_COMPLETED_RESPONSE };
 	// After a later admitted request the response is stale, except for that
-	// request's own pass resending its admitted continuation; the fence's byte
-	// identity check then requires the resend to be unchanged.
+	// request's own pass retrying its admitted continuation.
 	if (
 		anchor.supersededBy !== undefined &&
 		(anchor.supersededBy !== pass.current || !pass.resend)
@@ -366,8 +365,14 @@ export function piExpandChainedRequest(
 			refusal:
 				"continuation does not follow the last managed request's response",
 		};
-	if (!prepared)
-		return { refusal: "this pass's prepared history was not recorded" };
+	if (!prepared || !anchor.prepared)
+		return knownChainDifference(
+			payload,
+			anchor,
+			chained.delta,
+			pass,
+			"this pass's prepared history was not recorded",
+		);
 	// The provider holds exactly the previous request plus its response, so this
 	// pass must have prepared that same history followed by the response itself.
 	const carried = anchor.prepared.snapshots.length;
@@ -375,26 +380,42 @@ export function piExpandChainedRequest(
 		exactReusablePrefix(prepared.snapshots, anchor.prepared.snapshots) !==
 		carried
 	)
-		return {
-			refusal: "prepared history does not extend the previous managed request",
-		};
+		return knownChainDifference(
+			payload,
+			anchor,
+			chained.delta,
+			pass,
+			"prepared history does not extend the previous managed request",
+		);
 	if (prepared.responseIds[carried] !== anchor.responseId)
-		return {
-			refusal:
-				"prepared history does not continue from the previous managed response",
-		};
+		return knownChainDifference(
+			payload,
+			anchor,
+			chained.delta,
+			pass,
+			"prepared history does not continue from the previous managed response",
+		);
 	const continuation = prepared.continuation;
 	if (!continuation && prepared.continuationRefusal)
-		return { refusal: prepared.continuationRefusal };
+		return knownChainDifference(
+			payload,
+			anchor,
+			chained.delta,
+			pass,
+			prepared.continuationRefusal,
+		);
 	if (
 		!continuation ||
 		continuation.index !== carried ||
 		!isDeepStrictEqual(continuation.responseItems, anchor.responseItems)
 	)
-		return {
-			refusal:
-				"prepared response or tail encoding cannot continue the recorded response",
-		};
+		return knownChainDifference(
+			payload,
+			anchor,
+			chained.delta,
+			pass,
+			"prepared response or tail encoding cannot continue the recorded response",
+		);
 	// When the date or the folder changes, the host adds a reminder after the
 	// context hook, so the prepared tail cannot hold it. The whole tail is then
 	// predicted again with that reminder at the host's place for it, and compared
@@ -406,10 +427,13 @@ export function piExpandChainedRequest(
 			? continuation.delta
 			: continuation.withHostText(undefined, glyphNotice);
 	if (!delta)
-		return {
-			refusal:
-				"prepared response or tail encoding cannot continue the recorded response",
-		};
+		return knownChainDifference(
+			payload,
+			anchor,
+			chained.delta,
+			pass,
+			"prepared response or tail encoding cannot continue the recorded response",
+		);
 	const mismatch = piChainDeltaMismatch(delta, chained.delta);
 	if (
 		mismatch &&
@@ -418,8 +442,28 @@ export function piExpandChainedRequest(
 			return reminded && !piChainDeltaMismatch(reminded, chained.delta);
 		})
 	)
-		return { refusal: mismatch };
-	const input = [...anchor.input, ...anchor.responseItems, ...chained.delta];
+		return knownChainDifference(payload, anchor, chained.delta, pass, mismatch);
+	return expandChain(payload, anchor, chained.delta);
+}
+
+function knownChainDifference(
+	payload: Record<string, unknown>,
+	anchor: PiChainAnchor,
+	delta: readonly unknown[],
+	pass: { includeKnownDifference?: boolean },
+	difference: string,
+) {
+	return pass.includeKnownDifference
+		? { ...expandChain(payload, anchor, delta), difference }
+		: { refusal: difference };
+}
+
+function expandChain(
+	payload: Record<string, unknown>,
+	anchor: PiChainAnchor,
+	delta: readonly unknown[],
+) {
+	const input = [...anchor.input, ...anchor.responseItems, ...delta];
 	const { previous_response_id: _previous, ...rest } = payload;
 	return { payload: { ...rest, input }, input };
 }

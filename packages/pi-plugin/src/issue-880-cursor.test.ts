@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { observePiComparison } from "./__tests__/dispatch-comparison-probe";
 import { registerPiGuardedContext } from "./pi-context-refusal";
 import { piCursorManagedRoots } from "./pi-dispatch-cursor";
 import {
@@ -77,11 +78,11 @@ test("Cursor inline JSON: managed history and active action participate in signa
 	expect(piConversationFields(invalid)).toBeUndefined();
 });
 
-test("Cursor managed signature passes the plugin fence; missing signature and unknown shapes fail closed with API diagnostics", async () => {
-	for (const [payload, refused] of [
-		[request(), false],
-		[request("raw"), true],
-		[{ mystery: [] }, true],
+test("Cursor stops a known conversation missing the history; an unknown shape without removed text can send", async () => {
+	for (const [payload, refused, differs] of [
+		[request(), false, false],
+		[request("raw"), true, true],
+		[{ mystery: [] }, false, true],
 	] as const) {
 		__setPiHarnessKindForTesting("omp");
 		const handlers = new Map<
@@ -108,7 +109,12 @@ test("Cursor managed signature passes the plugin fence; missing signature and un
 			}),
 		);
 		await handlers.get("context")?.({ messages: [userMessage("raw", 1)] }, ctx);
-		const result = handlers.get("before_provider_request")?.({ payload }, ctx);
+		const { result, difference } = observePiComparison(() =>
+			handlers.get("before_provider_request")?.({ payload }, ctx),
+		);
+		expect(Boolean(difference)).toBe(differs);
+		if (differs)
+			expect(difference?.detail).toContain("Cursor root hash did not match");
 		if (refused) {
 			expect(() => JSON.stringify(result)).toThrow(
 				"Magic Context could not safely prepare",

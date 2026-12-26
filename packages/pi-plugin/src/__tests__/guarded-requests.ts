@@ -1,5 +1,6 @@
 import { registerPiGuardedContext } from "../pi-context-refusal";
 import { fakeContext } from "../test-utils.test";
+import { observePiComparison } from "./dispatch-comparison-probe";
 import { asOmp } from "./kiro-host";
 
 // biome-ignore lint/suspicious/noExplicitAny: foreign wire shape
@@ -19,6 +20,7 @@ export function guardedRequests(
 	type Handler = (event: unknown, ctx: unknown) => unknown;
 	const handlers = new Map<string, Handler>();
 	const refusals: string[] = [];
+	let difference: ReturnType<typeof observePiComparison>["difference"];
 	let prepared: Message[] = [];
 	const base = fakeContext(crypto.randomUUID(), cwd);
 	const ctx = {
@@ -45,10 +47,18 @@ export function guardedRequests(
 			async () => ({ messages: prepared }) as never,
 		),
 	);
-	const dispatch = (payload: Body): Body =>
-		handlers.get("before_provider_request")?.({ payload }, ctx);
+	const dispatch = (payload: Body): Body => {
+		const observed = observePiComparison(() =>
+			handlers.get("before_provider_request")?.({ payload }, ctx),
+		);
+		difference = observed.difference;
+		return observed.result;
+	};
 	return {
 		refusals,
+		get difference() {
+			return difference?.detail;
+		},
 		/** One context pass; what it returns is what the host goes on with. */
 		async pass(messages: Message[]): Promise<Message[]> {
 			prepared = messages;

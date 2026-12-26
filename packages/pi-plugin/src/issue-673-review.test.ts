@@ -1,5 +1,7 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import type { ContextEvent } from "@earendil-works/pi-coding-agent";
+import * as logger from "@magic-context/core/shared/logger";
+import { observePiComparison } from "./__tests__/dispatch-comparison-probe";
 import {
 	clearPiContextReceipt,
 	piBlockedDispatches,
@@ -35,6 +37,7 @@ function harness(messages = input) {
 	let managed: ContextEvent["messages"] = [];
 	let aborts = 0;
 	const refusals: string[] = [];
+	const differences: string[] = [];
 	const ctx = {
 		...fakeContext(id),
 		isIdle: () => false,
@@ -57,7 +60,9 @@ function harness(messages = input) {
 				refusals.push(data.message),
 		} as never,
 		async (event) => {
-			event.messages.unshift(userMessage("<memory>managed</memory>", 1));
+			event.messages.unshift(
+				userMessage("<session-history>managed</session-history>", 1),
+			);
 			managed = structuredClone(event.messages);
 			return { messages: event.messages };
 		},
@@ -70,6 +75,7 @@ function harness(messages = input) {
 	return {
 		emit,
 		refusals,
+		differences,
 		get stops() {
 			return aborts + piBlockedDispatches(ctx);
 		},
@@ -78,7 +84,10 @@ function harness(messages = input) {
 		},
 		payload: (): Body => ({ messages: structuredClone(managed) }),
 		dispatch(body: Body) {
-			emit("before_provider_request", { payload: body });
+			const { difference } = observePiComparison(() =>
+				emit("before_provider_request", { payload: body }),
+			);
+			if (difference) differences.push(difference.detail);
 		},
 		async prepare(body?: (managed: Body) => Body) {
 			emit("agent_start");
@@ -120,7 +129,7 @@ test("issue 673 print: first chat-completions dispatch admits the renderer instr
 	}
 });
 
-test("issue 673 print: a chat instruction prefix cannot hide a missing prepared turn", async () => {
+test("issue 673 print: a chat instruction prefix cannot hide a missing turn from the exact comparison", async () => {
 	const h = harness();
 	h.emit("agent_start");
 	await h.emit("context", { messages: structuredClone(input) });
@@ -130,11 +139,11 @@ test("issue 673 print: a chat instruction prefix cannot hide a missing prepared 
 			...(h.payload().messages as unknown[]).slice(0, -1),
 		],
 	});
-	expect(h.stops).toBe(1);
-	expect(h.refusals[0]).toContain("prepared turn structure");
+	expect(h.stops).toBe(0);
+	expect(h.differences[0]).toContain("prepared turn structure");
 });
 
-test("issue 673 print: retained chat dispatch still binds the instruction prefix content", async () => {
+test("issue 673 print: a retry's changed system instructions are noticed but sent", async () => {
 	const h = harness();
 	const first = await h.prepare((body) => ({
 		messages: [
@@ -148,11 +157,11 @@ test("issue 673 print: retained chat dispatch still binds the instruction prefix
 	const changed = structuredClone(first);
 	(changed.messages as { content: string }[])[0].content = "Different system";
 	h.dispatch(changed);
-	expect(h.stops).toBe(1);
-	expect(h.refusals[0]).toContain("managed dispatch");
+	expect(h.stops).toBe(0);
+	expect(h.differences[0]).toContain("managed dispatch");
 });
 
-test("review safety: retained Responses instructions and conversation are bound", async () => {
+test("review safety: exact Responses identity notices changed instructions and conversation ID", async () => {
 	for (const field of ["instructions", "conversation"]) {
 		const h = harness();
 		const body = await h.prepare((managed) => ({
@@ -162,8 +171,8 @@ test("review safety: retained Responses instructions and conversation are bound"
 		}));
 		h.retain();
 		h.dispatch({ ...body, [field]: "stale conversation" });
-		expect(h.stops).toBe(1);
-		expect(h.refusals[0]).toContain("does not match");
+		expect(h.stops).toBe(0);
+		expect(h.differences[0]).toContain("does not match");
 	}
 });
 
@@ -184,7 +193,7 @@ test("review identity: nested cache metadata and reasoning items are compared", 
 			items[items.length - 1].encrypted_content = "stale";
 		else items[0][change === "cache" ? "cache_control" : "metadata"] = "new";
 		h.dispatch(retry);
-		expect(h.stops).toBe(1);
+		expect(h.differences).toHaveLength(1);
 	}
 });
 
@@ -243,7 +252,7 @@ test("review regression: dropping Anthropic cache breakpoints admits unchanged t
 	expect(h.refusals).toEqual([]);
 });
 
-test("review regression: retained Responses receipt refuses a changed prompt template", async () => {
+test("review regression: a retained Responses receipt notices a template edit but still requires the history head", async () => {
 	const h = harness();
 	const body = await h.prepare((managed) => ({
 		input: (managed.messages as Body[]).map((message) => ({
@@ -263,13 +272,13 @@ test("review regression: retained Responses receipt refuses a changed prompt tem
 		...body,
 		prompt: { id: "pmpt_other", variables: { transcript: "RAW_UNPREPARED" } },
 	});
-	expect(h.stops).toBe(1);
-	expect(h.refusals[0]).toContain("does not match");
+	expect(h.stops).toBe(0);
+	expect(h.differences[0]).toContain("does not match");
 	h.dispatch({
 		...body,
 		input: [{ role: "user", content: "changed raw input" }],
 	});
-	expect(h.stops).toBe(2);
+	expect(h.stops).toBe(1);
 	expect(h.refusals[0]).toContain("does not match");
 });
 
@@ -306,19 +315,29 @@ test("review regression: a completed overlapping pass refuses the prior raw requ
 	expect(h.refusals[0]).toContain("missing current receipt signature");
 });
 
-test("review regression: an older managed body cannot be the replacement pass's first send", async () => {
-	const h = harness();
-	const earlier = await h.prepare();
-	const next = [...input, userMessage("newest user turn", 40)];
-	h.native = structuredClone(next);
-	h.emit("agent_start");
-	await h.emit("context", { messages: structuredClone(next) });
-	h.dispatch(earlier);
-	expect(h.stops).toBe(1);
-	expect(h.refusals[0]).toContain("does not match");
+test("review regression: an older managed body missing only the new turn is sent and logged", async () => {
+	const log = spyOn(logger, "log");
+	try {
+		const h = harness();
+		const earlier = await h.prepare();
+		const next = [...input, userMessage("newest user turn", 40)];
+		h.native = structuredClone(next);
+		h.emit("agent_start");
+		await h.emit("context", { messages: structuredClone(next) });
+		h.dispatch(earlier);
+		expect(h.stops).toBe(0);
+		expect(h.differences[0]).toContain("does not match");
+		expect(
+			log.mock.calls.filter(([line]) =>
+				line.includes("OMP request sent with a difference"),
+			),
+		).toHaveLength(1);
+	} finally {
+		log.mockRestore();
+	}
 });
 
-test("review regression: first-send tool IDs bind the newest tool result", async () => {
+test("review regression: exact comparison notices the wrong ID of the newest tool result", async () => {
 	const messages = [
 		userMessage("tool prompt", 10),
 		assistantToolCall("latest-call", "Read", { path: "example" }, 20),
@@ -331,11 +350,11 @@ test("review regression: first-send tool IDs bind the newest tool result", async
 	const rows = stale.messages as Body[];
 	rows[rows.length - 1].toolCallId = "older-call";
 	h.dispatch(stale);
-	expect(h.stops).toBe(1);
-	expect(h.refusals[0]).toContain("prepared turn structure");
+	expect(h.stops).toBe(0);
+	expect(h.differences[0]).toContain("prepared turn structure");
 });
 
-test("review regression: a first send with unreadable comparison data fails closed", async () => {
+test("review regression: the exact comparison cannot read a cyclic body", async () => {
 	const h = harness();
 	h.emit("agent_start");
 	await h.emit("context", { messages: structuredClone(input) });
@@ -343,19 +362,18 @@ test("review regression: a first send with unreadable comparison data fails clos
 	const messages = body.messages as Body[];
 	messages[messages.length - 1].metadata = body;
 	h.dispatch(body);
-	expect(h.stops).toBe(1);
-	expect(h.refusals[0]).toContain("identity could not be established");
+	expect(h.differences[0]).toContain("identity could not be established");
 });
 
-test("review regression: ordinary retries compare the full conversation without a delayed end", async () => {
+test("review regression: a slightly changed retry is noticed without a delayed end", async () => {
 	const h = harness();
 	const body = await h.prepare();
 	const retry = structuredClone(body);
 	const messages = retry.messages as Body[];
 	messages[messages.length - 1].content = "changed newest user turn";
 	h.dispatch(retry);
-	expect(h.stops).toBe(1);
-	expect(h.refusals[0]).toContain("does not match");
+	expect(h.stops).toBe(0);
+	expect(h.differences[0]).toContain("does not match");
 });
 
 test("review regression: equivalent message object key order is admitted", async () => {

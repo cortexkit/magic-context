@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { createTestTempDirFromPath } from "@magic-context/core/shared/test-temp-dir";
 import { registerPiGuardedContext } from "../pi-context-refusal";
 import { __setPiHarnessKindForTesting } from "../pi-harness-kind";
+import { observePiComparison } from "./dispatch-comparison-probe";
 import type { CustomHost } from "./omp-custom-host";
 import {
 	type FoldMessage,
@@ -82,13 +83,20 @@ export function chainGuard(version: string, model: FoldModel) {
 			});
 		},
 		/** What the hook returns for the request, and why it is refused. */
-		send(body: Body): { refusal?: string; frame: unknown } {
+		send(body: Body): {
+			refusal?: string;
+			difference?: string;
+			frame: unknown;
+		} {
 			const before = refusals.length;
-			const frame = emit("before_provider_request", {
-				payload: structuredClone(body),
-			});
+			const { result: frame, difference } = observePiComparison(() =>
+				emit("before_provider_request", {
+					payload: structuredClone(body),
+				}),
+			);
 			return {
 				frame,
+				difference: difference?.detail,
 				...(refusals.length > before ? { refusal: refusals.at(-1) } : {}),
 			};
 		},
@@ -172,6 +180,7 @@ export async function chainTurn(
 	continued: boolean;
 	input: Body[];
 	refusal?: string;
+	difference?: string;
 	/** What the hook returned instead of letting the request go out as it is. */
 	frame: unknown;
 }> {

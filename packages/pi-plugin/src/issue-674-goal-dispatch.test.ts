@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { observePiComparison } from "./__tests__/dispatch-comparison-probe";
 import {
 	clearPiContextReceipt,
 	piBlockedDispatches,
@@ -75,7 +76,9 @@ function harness(persisted = input.length) {
 				refusals.push(data.message),
 		} as never,
 		async (event, _ctx, budget) => {
-			event.messages.unshift(userMessage("<memory/>", 1));
+			event.messages.unshift(
+				userMessage("<session-history>managed goal</session-history>", 1),
+			);
 			managed = structuredClone(event.messages);
 			budget.stage = "LKG/served publication";
 			return { messages: event.messages };
@@ -100,7 +103,9 @@ function harness(persisted = input.length) {
 		},
 		payload: () => ({ messages: structuredClone(managed) }),
 		dispatch(payload?: unknown) {
-			emit("before_provider_request", { payload: payload ?? this.payload() });
+			return observePiComparison(() =>
+				emit("before_provider_request", { payload: payload ?? this.payload() }),
+			).difference;
 		},
 		async prepare() {
 			emit("agent_start");
@@ -214,12 +219,14 @@ test("issue 674: raw history cannot borrow a receipt retained after an earlier e
 	);
 });
 
-test("issue 674: changed provider system content cannot borrow a retained receipt", async () => {
+test("issue 674: the comparison notices changed system instructions, which do not replace the managed head", async () => {
 	const h = harness();
 	await h.prepare();
 	h.emit("agent_end", { messages: structuredClone([first, reply]) });
-	h.dispatch({ ...h.payload(), system: "different request" });
-	expect(h.stops).toBe(1);
+	expect(
+		h.dispatch({ ...h.payload(), system: "different request" })?.kind,
+	).toBe("retry");
+	expect(h.stops).toBe(0);
 });
 
 test("issue 674: retry controls can change while the managed conversation stays identical", async () => {
@@ -234,7 +241,7 @@ test("issue 674: retry controls can change while the managed conversation stays 
 	expect(h.stops).toBe(0);
 });
 
-test("issue 674: unknown provider shapes cannot use a retained receipt", async () => {
+test("issue 674: a recognized string conversation without the managed head is refused", async () => {
 	const h = harness();
 	await h.prepare();
 	h.emit("agent_end", { messages: structuredClone([first, reply]) });

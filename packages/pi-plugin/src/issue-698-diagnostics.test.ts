@@ -133,7 +133,7 @@ __setPiHarnessKindForTesting('omp');
 const handlers = new Map();
 const entries = [];
 let aborts = 0;
-let blocked = 0;
+let sent = 0;
 const ctx = { signal: new AbortController().signal, sessionManager: { getSessionId: () => '698-log', getBranch: () => [] }, abort: () => aborts++ };
 const managed = [
  { role: 'user', content: '<session-history>PRIVATE_MESSAGE_TEXT</session-history>', timestamp: 1 },
@@ -144,12 +144,9 @@ registerPiGuardedContext({ on: (name, fn) => handlers.set(name, fn), appendEntry
 const emit = (name, event = {}) => {
  const result = handlers.get(name)(event, ctx);
  if (name === 'before_provider_request') {
-  try { JSON.stringify(result); } catch (error) {
-   if (error.message !== entries[0].message) throw error;
-   blocked++;
-   return;
-  }
-  throw new Error('refused payload reached mock provider');
+  if (JSON.stringify(result ?? event.payload) !== JSON.stringify(event.payload))
+   throw new Error('the request changed before reaching the mock provider');
+  sent++;
  }
  return result;
 };
@@ -160,10 +157,10 @@ changed[1].content[0].id = 'PRIVATE_ACTUAL_ID';
 emit('before_provider_request', { payload: { messages: changed } });
 emit('before_provider_request', { payload: { messages: changed } });
 flushLogger();
-console.log(JSON.stringify({ path: getLogFilePath(), aborts, blocked, entries: entries.length }));
+console.log(JSON.stringify({ path: getLogFilePath(), aborts, sent, entries: entries.length }));
 `;
 
-test("issue 698: dispatch refusal persists one sanitized full divergence line to magic-context.log", async () => {
+test("issue 698: a harmless call ID change is sent and persists one sanitized divergence line", async () => {
 	const directory = root();
 	const child = Bun.spawn({
 		cmd: [process.execPath, "--eval", scenario],
@@ -199,13 +196,16 @@ test("issue 698: dispatch refusal persists one sanitized full divergence line to
 	expect(exit, stderr).toBe(0);
 	const result = JSON.parse(stdout.trim());
 	expect(result.aborts).toBe(0);
-	expect(result.blocked).toBe(2);
-	expect(result.entries).toBe(1);
+	expect(result.sent).toBe(2);
+	expect(result.entries).toBe(0);
 	const lines = readFileSync(result.path, "utf8").trim().split("\n");
-	const refusals = lines.filter((line) => line.includes("CONTEXT REFUSED"));
-	expect(refusals).toHaveLength(1);
-	expect(refusals[0]).toContain(
-		"row=1 expectedRows=3 actualRows=3 expectedRole=assistant actualRole=assistant expectedCalls=1 actualCalls=1 expectedResults=0 actualResults=0 comparison=call id",
+	const differences = lines.filter((line) =>
+		line.includes("OMP request sent with a difference"),
 	);
+	expect(differences).toHaveLength(1);
+	expect(differences[0]).toContain("row=1 ");
+	expect(differences[0]).toContain("expectedCurrent role=assistant ");
+	expect(differences[0]).toContain("actualCurrent role=assistant ");
+	expect(differences[0]).toContain("comparison=call id");
 	expect(lines.join("\n")).not.toContain("PRIVATE_");
 });

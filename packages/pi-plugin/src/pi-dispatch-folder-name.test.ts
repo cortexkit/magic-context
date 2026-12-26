@@ -149,6 +149,7 @@ const twoRequests = async (
 		remind("2026-01-01", folder),
 	);
 	const refusals = [session.send(before)];
+	const differences = [session.difference];
 	await session.answered(history[early.length]);
 	session.move(moved);
 	await session.pass(history);
@@ -164,6 +165,7 @@ const twoRequests = async (
 		after = { ...whole, input, previous_response_id: "resp_call_2" };
 	}
 	refusals.push(session.send(after));
+	differences.push(session.difference);
 	if (third !== undefined) {
 		const later = [
 			...history,
@@ -179,8 +181,9 @@ const twoRequests = async (
 			remind("2026-01-02", named),
 		);
 		refusals.push(session.send(last));
+		differences.push(session.difference);
 	}
-	return { before, after, refusals };
+	return { before, after, refusals, differences };
 };
 const CHAINED = ["openai-responses", "openai-codex-responses"] as const;
 
@@ -272,17 +275,17 @@ test("a message that quotes the reminder and the notice is not a reminder", asyn
 
 // Goes red when the structure that expects the notice behind a message does not
 // know the session's folder: a reminder with any folder would pass.
-test("a reminder that names another folder is refused, also next to the notice", async () => {
+test("the exact comparison notices that a reminder names another folder, also next to an icon notice", async () => {
 	for (const api of latest.apis) {
 		// The rows Oh My Pi adds to a Kiro request are not compared.
 		if (api === "kiro-api") continue;
 		for (const second of ["plain", `answer ${ICON}`])
 			for (const folder of Object.values(FOLDERS)) {
-				const { refusals } = await twoRequests(api, folder, {
+				const { differences } = await twoRequests(api, folder, {
 					second,
 					named: "/work/other",
 				});
-				expect([api, second, folder, refusals]).toEqual([
+				expect([api, second, folder, differences]).toEqual([
 					api,
 					second,
 					folder,
@@ -291,10 +294,10 @@ test("a reminder that names another folder is refused, also next to the notice",
 			}
 	}
 	for (const api of CHAINED) {
-		const { refusals } = await twoRequests(api, FOLDERS.icon, {
+		const { differences } = await twoRequests(api, FOLDERS.icon, {
 			named: "/work/other",
 			continues: true,
 		});
-		expect(refusals).toEqual([undefined, expect.any(String)]);
+		expect(differences).toEqual([undefined, expect.any(String)]);
 	}
 });

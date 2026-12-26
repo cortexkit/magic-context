@@ -6,6 +6,7 @@ import { createTestTempDirFromPath } from "../../../plugin/src/shared/test-temp-
 import { registerPiGuardedContext } from "../pi-context-refusal";
 import { __setPiHarnessKindForTesting } from "../pi-harness-kind";
 import { fakeContext } from "../test-utils.test";
+import { observePiComparison } from "./dispatch-comparison-probe";
 import { pinOmpLoggerFiles } from "./omp-log-files";
 
 /*
@@ -170,10 +171,20 @@ export function kiroSession(
 		ui: { notify: (message: string) => notices.push(message) },
 	};
 	let prepared: Message[] = [];
+	let difference: ReturnType<typeof observePiComparison>["difference"];
 	asOmp(host.version, () =>
 		registerPiGuardedContext(
 			{
-				on: (name: string, handler: unknown) => handlers.set(name, [handler]),
+				on: (name: string, handler: (...args: unknown[]) => unknown) =>
+					handlers.set(name, [
+						name === "before_provider_request"
+							? (...args: unknown[]) => {
+									const observed = observePiComparison(() => handler(...args));
+									difference = observed.difference;
+									return observed.result;
+								}
+							: handler,
+					]),
 				appendEntry: () => {},
 			} as never,
 			async () => ({ messages: structuredClone(prepared) }) as never,
@@ -263,7 +274,7 @@ export function kiroSession(
 			if (!captured)
 				throw new Error(`the converter made no payload: ${reply.errorMessage}`);
 			if (errors.length) throw new Error(JSON.stringify(errors));
-			return { payload: captured, sent: bodies === 1 };
+			return { payload: captured, sent: bodies === 1, difference };
 		},
 	};
 }

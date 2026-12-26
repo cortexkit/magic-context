@@ -22,7 +22,7 @@ import {
 } from "@magic-context/core/shared/sqlite";
 import {
 	type PiNativeDropExpectation,
-	piNativeDropWireMismatch,
+	piNativeDropWireDifference,
 } from "./native-replay-pi";
 import { isOmpDumpContext } from "./omp-diagnostic-context";
 import {
@@ -39,7 +39,7 @@ import {
 	PiContextDeadlineError,
 	PiContextSupersededError,
 } from "./pi-context-budget";
-import { piCheckPreparedDispatch } from "./pi-dispatch-acceptance";
+import { piCompareDispatch } from "./pi-dispatch-acceptance";
 import {
 	PI_CHAIN_NO_COMPLETED_RESPONSE,
 	type PiChainState,
@@ -70,13 +70,12 @@ import {
 	piOmpEncodesGlyphs,
 	piWithGlyphNotice,
 } from "./pi-dispatch-glyph";
+import { piDispatchHarm } from "./pi-dispatch-harm";
 import {
-	piConversationFields as conversationFields,
-	piDispatchShape,
-	piHasManagedSignature,
-	piManagedSignature,
-} from "./pi-dispatch-identity";
-import { readPiKiroRequest } from "./pi-dispatch-kiro";
+	type PiHarmPreparedRow,
+	piHarmSnapshot,
+} from "./pi-dispatch-harm-text";
+import { piDispatchShape, piManagedSignature } from "./pi-dispatch-identity";
 import { piRefusedPayload } from "./pi-dispatch-refused";
 import {
 	type PiPreparedStructure,
@@ -98,6 +97,7 @@ const RETRY_MESSAGE =
 export const PI_OMP_CAPTURE_REFUSAL =
 	"Magic Context does not send OMP's auto-learn capture: it carries the raw, unmanaged conversation.";
 const MAX_UNSENDABLE_NONCES_PER_SESSION = 32;
+const MAX_SENT_DIFFERENCES_PER_SESSION = 16;
 
 export { PiContextSupersededError } from "./pi-context-budget";
 
@@ -126,6 +126,9 @@ interface Operation {
 	// request within the same pass.
 	dispatchFields?: readonly LkgContentField[];
 	chainDispatchFields?: readonly LkgContentField[];
+	fullSent?: boolean;
+	chainSent?: boolean;
+	harmRows?: readonly PiHarmPreparedRow[];
 	managedSignature?: string;
 	cursorRoots?: readonly string[];
 	refusalMessage?: string;
@@ -190,6 +193,9 @@ function releasePiOperationPayloads(operation: Operation): void {
 	operation.inputBranch = undefined;
 	operation.dispatchFields = undefined;
 	operation.chainDispatchFields = undefined;
+	operation.fullSent = undefined;
+	operation.chainSent = undefined;
+	operation.harmRows = undefined;
 	operation.managedSignature = undefined;
 	operation.cursorRoots = undefined;
 	operation.preparedStructure = undefined;
@@ -290,6 +296,35 @@ function messageSnapshots(messages: unknown[]): LkgInputSnapshot[] | undefined {
 		snapshots.push({ id, fields });
 	}
 	return snapshots.length ? snapshots : undefined;
+}
+
+/** Read the matching original block only if a stale native drop cannot be paired by its signature. */
+function nativeDropOriginal(
+	active: Operation,
+	{ message, textOrdinal }: PiNativeDropExpectation,
+): string | undefined {
+	const prepared = active.harmRows?.[message];
+	const key = messageKey(prepared);
+	const snapshots = active.inputMessages;
+	if (!key || !snapshots) return undefined;
+	const matches = snapshots.filter((snapshot) => snapshot.id === key);
+	if (matches.length !== 1) return undefined;
+	type TextPart = { type?: string; text?: string };
+	const texts = (row: unknown) => {
+		const content = (row as { content?: unknown } | undefined)?.content;
+		return Array.isArray(content)
+			? (content.filter(
+					(part: TextPart) =>
+						part?.type === "text" && typeof part.text === "string",
+				) as TextPart[])
+			: [];
+	};
+	const original = texts(piHarmSnapshot(matches[0].fields));
+	if (original.length !== prepared?.visible.length) return undefined;
+	const text = original[textOrdinal]?.text;
+	if (!text || active.harmRows?.some((row) => row.visible.includes(text)))
+		return undefined;
+	return text;
 }
 
 type BranchEntry = ReturnType<
@@ -635,6 +670,8 @@ export function registerPiGuardedContext(
 	receiptMaps.add(unsendableNonces);
 	const structureWarnings = new Map<string | object, boolean>();
 	receiptMaps.add(structureWarnings);
+	const sentDifferences = new Map<string | object, Set<string>>();
+	receiptMaps.add(sentDifferences);
 	const imageTrimNotices = new Map<string | object, boolean>();
 	receiptMaps.add(imageTrimNotices);
 	const foreignNotices = new Map<string | object, boolean>();
@@ -930,7 +967,6 @@ export function registerPiGuardedContext(
 			try {
 				if (restored && (signal ? signal.aborted : budget.isCancelled()))
 					throw new Error("request cancelled before full input was restored");
-				if (restored?.error) throw restored.error;
 				if (!active.pass)
 					throw new Error("no context pass ran for this operation");
 				// Judge this operation's latest pass from operation state only, not
@@ -971,6 +1007,9 @@ export function registerPiGuardedContext(
 				const chained = piChainedRequest(managed);
 				let checked: unknown = managed;
 				let chainInput: readonly unknown[] | undefined;
+				let difference = restored?.error
+					? { kind: "restored input", detail: restored.error.message }
+					: undefined;
 				if (chained) {
 					// The host goes on with what this returns, so it is made of the
 					// request as it is.
@@ -995,7 +1034,8 @@ export function registerPiGuardedContext(
 						active.preparedHistory,
 						{
 							current: active.pass,
-							resend: active.chainDispatchFields !== undefined,
+							resend: active.chainSent === true,
+							includeKnownDifference: true,
 							// The two APIs the host continues a stored response on.
 							cwd: ["openai-codex-responses", "openai-responses"].includes(
 								String(ctx.model?.api),
@@ -1015,123 +1055,99 @@ export function registerPiGuardedContext(
 					// The stored reply can hold such spaces, too: a model repeats them.
 					checked = piWithoutMarkupSpaces(expanded.payload);
 					chainInput = expanded.input;
+					if (expanded.difference)
+						difference = {
+							kind: "chained continuation",
+							detail: `provider request does not match this pass's managed dispatch (chained continuation: ${expanded.difference})`,
+						};
 				}
-				if (ctx.model?.api === "kiro-api") {
-					const kiro = readPiKiroRequest(checked);
-					if ("unreadable" in kiro)
-						throw new Error(
-							`provider request does not match this pass's managed dispatch (unreadable Kiro request: ${kiro.unreadable})`,
-						);
-					// Every other check below may be skipped for a history without a
-					// plan. This route has no weaker mode: without a plan it refuses.
-					if (!active.preparedStructure?.kiro)
-						throw new Error(
-							"provider request does not match this pass's managed dispatch (the prepared history has no Kiro plan)",
-						);
-				}
-				if (
-					!piHasManagedSignature(
-						checked,
-						active.managedSignature,
-						active.cursorRoots,
-						ctx.model?.api,
-					)
-				)
-					throw new Error(
-						ctx.model?.api === "cursor-agent"
-							? "provider request does not match this pass's managed dispatch (Cursor root hash did not match and active message has no current receipt signature)"
-							: "provider request does not match this pass's managed dispatch (missing current receipt signature)",
-					);
-				const fields = conversationFields(payload, ctx.model?.api);
-				if (!fields)
-					throw new Error(
-						"provider conversation identity could not be established",
-					);
-				// A dropped part whose native item Oh My Pi replays unchanged would go
-				// out as its original text. Read the request for each dropped part's
-				// placeholder, so the check holds whether Oh My Pi replayed or rebuilt
-				// the turn, and even when the turn structure below cannot be compared.
-				const nativeDrop = piNativeDropWireMismatch(
+				const comparison = piCompareDispatch(
+					payload,
 					checked,
-					active.nativeDrops,
+					active,
+					ctx.model?.api,
+					!!chained,
+					difference,
+					(counts) => {
+						if (imageTrimNotices.has(key)) return;
+						imageTrimNotices.set(key, true);
+						log(
+							`[magic-context][pi] OMP provider images trimmed: planned=${counts.planned} actual=${counts.actual} trimmed=${counts.trimmed}`,
+						);
+					},
 				);
-				if (nativeDrop)
-					throw new Error(
-						`provider request does not match this pass's managed dispatch (prepared turn structure); ${nativeDrop}`,
-					);
-				// Compare turns and tool IDs only when we can predict the provider's
-				// serialization. Comparing one row per original message with Responses
-				// items, for example, would always refuse legitimate requests. Skipping
-				// that comparison does not skip the managed-head opener check above, run
-				// ownership checks, or byte-for-byte comparison of subsequent retries.
-				// The opener proves managed content, not freshness: stale prepared requests
-				// are not detected on this pass when no structural plan can be built.
-				const body = checked as { messages?: unknown; input?: unknown };
-				const skipReason = piCursorConversation(checked)
-					? "Cursor history blob IDs do not expose prepared turn structure"
-					: active.preparedStructure
-						? (active.preparedStructure.structuralSkipReason ??
-							(active.preparedStructure.api &&
-							body?.messages === undefined &&
-							Array.isArray(body?.input) &&
-							!active.preparedStructure.responsesMessages
-								? "provider selected Responses items without a matching history plan"
-								: undefined))
-						: "prepared history representation is not modeled";
-				if (chained && skipReason)
-					throw new Error(
-						"provider request does not match this pass's managed dispatch (chained continuation requires a modeled prepared history)",
-					);
-				if (skipReason && !structureWarnings.has(key)) {
+				const { fields, nativeDrop, skipReason, foreign } = comparison;
+				difference = comparison.difference;
+				if (!difference && skipReason && !structureWarnings.has(key)) {
 					structureWarnings.set(key, true);
 					log(
 						`[magic-context][pi] OMP structural comparison skipped: ${skipReason}; stale prepared requests are not detected on this pass; session=${String(key)}`,
 					);
 				}
-				const structure = skipReason
-					? {}
-					: piCheckPreparedDispatch(
-							checked,
-							active.preparedStructure,
-							active.foreignEvidence,
-							(counts) => {
-								if (imageTrimNotices.has(key)) return;
-								imageTrimNotices.set(key, true);
-								log(
-									`[magic-context][pi] OMP provider images trimmed: planned=${counts.planned} actual=${counts.actual} trimmed=${counts.trimmed}`,
-								);
-							},
-						);
-				if (structure.mismatch) {
-					logPiDispatchMismatch(
-						checked,
-						active.preparedStructure,
-						structure.mismatch,
-					);
-					throw new Error(
-						`provider request does not match this pass's managed dispatch (prepared turn structure); ${structure.mismatch}`,
-					);
-				}
-				if (structure.foreign && !foreignNotices.has(key)) {
+				if (foreign && !foreignNotices.has(key)) {
 					foreignNotices.set(key, true);
-					const { count, chars, before } = structure.foreign;
+					const { count, chars, before } = foreign;
 					log(
 						`[magic-context][pi] foreign context rows accepted: count=${count} chars=${chars} beforePreparedRow0=${before[0] ?? -1} beforePreparedRow1=${before[1] ?? -1} beforePreparedRow2=${before[2] ?? -1} beforePreparedRow3=${before[3] ?? -1}; inserted by another extension after Magic Context's pass, outside managed history`,
 					);
 				}
-				const admittedFields = chained
-					? active.chainDispatchFields
-					: active.dispatchFields;
-				if (
-					admittedFields &&
-					exactReusablePrefix(
-						[{ id: "conversation", fields }],
-						[{ id: "conversation", fields: admittedFields }],
-					) !== 1
-				)
-					throw new Error(
-						"provider request does not match this pass's managed dispatch",
-					);
+				const body = checked as { messages?: unknown; input?: unknown };
+				if (difference) {
+					const cursor =
+						ctx.model?.api === "cursor-agent"
+							? piCursorConversation(checked)
+							: undefined;
+					const replay =
+						nativeDrop?.replayedChars ??
+						(nativeDrop
+							? piNativeDropWireDifference(
+									checked,
+									active.nativeDrops,
+									(drop) => nativeDropOriginal(active, drop),
+								)?.replayedChars
+							: undefined);
+					const harm = piDispatchHarm({
+						payload: checked,
+						prepared: active.harmRows,
+						before: active.inputMessages,
+						contextWindow: ctx.model?.contextWindow,
+						unknownConversation: fields === undefined,
+						knownCursorRoot: cursor?.rootIds.some((id) =>
+							active.cursorRoots?.includes(id),
+						),
+						nativeReplayChars: replay,
+					});
+					if (harm) {
+						logPiDispatchMismatch(
+							checked,
+							active.preparedStructure,
+							difference.detail,
+							log,
+							{ harm },
+						);
+						throw new Error(difference.detail);
+					}
+					let notices = sentDifferences.get(key);
+					if (!notices) {
+						notices = new Set();
+						sentDifferences.set(key, notices);
+					}
+					if (
+						notices.size < MAX_SENT_DIFFERENCES_PER_SESSION &&
+						!notices.has(difference.kind)
+					) {
+						notices.add(difference.kind);
+						logPiDispatchMismatch(
+							checked,
+							active.preparedStructure,
+							difference.detail,
+							log,
+							{
+								sent: { kind: difference.kind, sessionId: String(key) },
+							},
+						);
+					}
+				}
 				// Record the host's last message entry ID once that prompt is persisted,
 				// only if its history exactly matches the input captured before rewriting.
 				// This reads in-memory history, never SQLite or provider payload bytes.
@@ -1151,8 +1167,13 @@ export function registerPiGuardedContext(
 					)
 						active.inputBranch = persisted;
 				}
-				if (chained) active.chainDispatchFields ??= fields;
-				else active.dispatchFields ??= fields;
+				if (chained && !active.chainSent) {
+					active.chainDispatchFields = fields;
+					active.chainSent = true;
+				} else if (!chained && !active.fullSent) {
+					active.dispatchFields = fields;
+					active.fullSent = true;
+				}
 				active.dispatched = true;
 				// This request now owns the provider's next response. Record what it
 				// carried so a continuation of that response can be expanded and checked.
@@ -1160,12 +1181,26 @@ export function registerPiGuardedContext(
 				const chain = chains.get(key);
 				if (chain?.anchor && active.pass)
 					chain.anchor.supersededBy ??= active.pass;
+				// Store the host's actual input, not the version with zero-width spaces
+				// stripped for comparison. The next expansion reads the provider's copy.
+				const actual = (
+					seen === payload ? managed : piWithoutOmpJuice(payload, ctx.model)
+				) as typeof body;
 				const sentInput =
-					chainInput ??
-					(Array.isArray(body?.input) && body.messages === undefined
-						? [...body.input]
+					(chained &&
+					seen !== payload &&
+					chain?.anchor &&
+					Array.isArray(actual?.input)
+						? [
+								...chain.anchor.input,
+								...chain.anchor.responseItems,
+								...actual.input,
+							]
+						: chainInput) ??
+					(Array.isArray(actual?.input) && actual.messages === undefined
+						? [...actual.input]
 						: undefined);
-				if (sentInput && active.preparedHistory)
+				if (sentInput && piChainCapableApi(ctx.model?.api))
 					chains.set(key, {
 						anchor: chain?.anchor,
 						awaiting: { input: sentInput, prepared: active.preparedHistory },
@@ -1327,6 +1362,7 @@ export function registerPiGuardedContext(
 					fenceEnabled,
 					ctx.cwd,
 					ompVersion,
+					fenceEnabled && !budget.sideTurn,
 				);
 				if (prepared.messages !== result.messages)
 					result.messages = prepared.messages;
@@ -1371,6 +1407,7 @@ export function registerPiGuardedContext(
 						prepared.structure,
 					);
 				active.nativeDrops = prepared.nativeDrops;
+				active.harmRows = prepared.harmRows;
 				if (
 					fenceEnabled &&
 					!budget.sideTurn &&

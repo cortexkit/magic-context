@@ -61,22 +61,17 @@ OMO is broadly compatible with Magic Context — most of its features work fine 
 
 **Resolution:** Setup offers to disable these three hooks. Doctor detects them and offers the same fix. All other OMO hooks and features are unaffected.
 
-## Settings that can block turns
+## Oh My Pi settings and the request check
 
-These settings don't make Magic Context disable itself, but they can stop turns from going through. `doctor --harness omp` warns when it finds one in your OMP settings files.
+`doctor --harness omp` can warn about settings that change a request after Magic Context prepares it. They don't make Magic Context disable itself.
 
 ### OMP Hide Secrets
 
 **Key:** `secrets.enabled` in OMP's `config.yml` (shown as **Hide Secrets** in OMP's settings; off by default)
 
-**What happens:** With Hide Secrets on, OMP replaces secrets in message text after Magic Context has prepared the request. The request then no longer matches what Magic Context checked, so Magic Context refuses to send it and shows "Magic Context could not safely prepare this turn; send your message again." Sending again usually hits the same refusal, because OMP masks the same text the same way. This happens when:
+**What happens:** With Hide Secrets on, Oh My Pi replaces secrets in message text after Magic Context has prepared the request. Magic Context notes the difference in its log and normally sends the request. It stops a request if removed text comes back, the history summary is missing, or the conversation becomes much larger than what Magic Context prepared.
 
-- **A reply from the agent contains a secret** and your model uses OpenAI's Responses API (OMP API types `openai-responses`, `azure-openai-responses` and `openai-codex-responses`). Every turn in that session is refused after you restart OMP.
-- **A tool result contains a secret** and the tool call that produced it is no longer in the conversation. Most providers are affected.
-
-Secrets in your own messages, and in tool results whose tool call is still in the conversation, don't cause refusals.
-
-**Workaround:** Turn Hide Secrets off for sessions that Magic Context manages. If a session is already stuck, start a new session.
+**If a session is already stuck:** Older versions of Magic Context could stop a turn when Oh My Pi masked text in an agent reply or a tool result. Update Magic Context and restart Oh My Pi before retrying. You do not need to turn Hide Secrets off to allow ordinary masking.
 
 ## What "Magic Context disabled itself" looks like
 

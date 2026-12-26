@@ -3,6 +3,7 @@ import { mkdirSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { createTestTempDir } from "@magic-context/core/shared/test-temp-dir";
+import { observePiComparison } from "./__tests__/dispatch-comparison-probe";
 import {
 	piBlockedDispatches,
 	registerPiGuardedContext,
@@ -198,7 +199,9 @@ function harness(model: unknown) {
 			return result.messages;
 		},
 		send(payload: unknown) {
-			emit("before_provider_request", { payload });
+			return observePiComparison(() =>
+				emit("before_provider_request", { payload }),
+			).difference;
 		},
 	};
 }
@@ -271,7 +274,7 @@ for (const host of hosts)
 			],
 		];
 		for (const [name, change] of altered)
-			test(`a Juice item with ${name} is still refused`, async () => {
+			test(`the exact comparison notices a Juice item with ${name}; the extra reminder is harmless`, async () => {
 				const h = harness(gpt(host));
 				h.emit("agent_start");
 				const prepared = await h.pass([prompt("hello")]);
@@ -280,19 +283,20 @@ for (const host of hosts)
 					reasoning: "medium",
 				});
 				change(built.params.input);
-				h.send(built.params);
-				expect(h.blocked).toBe(1);
-				expect(h.entries.at(-1)).toContain("prepared turn structure");
+				expect(h.send(built.params)?.detail).toContain(
+					"prepared turn structure",
+				);
+				expect(h.blocked).toBe(0);
 			});
 
-		test("a Juice item is refused for a model whose catalog does not ask for it", async () => {
+		test("the exact comparison notices a Juice item for a model whose catalog does not ask for it", async () => {
 			const h = harness(plain(host));
 			h.emit("agent_start");
 			const prepared = await h.pass([prompt("hello")]);
 			const built = request(host, plain(host), prepared);
 			built.params.input.push(juiceItem(8));
-			h.send(built.params);
-			expect(h.blocked).toBe(1);
+			expect(h.send(built.params)?.detail).toContain("prepared turn structure");
+			expect(h.blocked).toBe(0);
 		});
 
 		test("a chained continuation ending in the Juice item is admitted", () => {

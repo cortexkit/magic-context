@@ -123,7 +123,8 @@ const send = async (
 	const session = guardedRequests(host.version, model, entries);
 	await session.pass(messages);
 	const body = change(await host.request(sent, model as never, request));
-	return { body, session, refusal: session.send(body) };
+	const refusal = session.send(body);
+	return { body, session, refusal, difference: session.difference };
 };
 /** `body` with `change` on its JSON, which must change it. */
 const edit = (from: string | RegExp, to: string) => (body: Body) => {
@@ -217,13 +218,15 @@ const run = async (
 	const delta = host.delta(first, items, second);
 	if (!delta) throw new Error("the host does not continue this request");
 	const input = change(delta);
+	const refusal = session.send({
+		...second,
+		input,
+		previous_response_id: "resp_1",
+	});
 	return {
 		input: JSON.stringify(input),
-		refusal: session.send({
-			...second,
-			input,
-			previous_response_id: "resp_1",
-		}),
+		refusal,
+		difference: session.difference,
 	};
 };
 
@@ -300,7 +303,7 @@ for (const host of hosts)
 		});
 	});
 
-describe("what the check still refuses", () => {
+describe("text changes the exact comparison notices", () => {
 	const value = "the tag <think> is";
 	const removed = [..."secret words"].join(SPACE);
 	const cases: [string, string][] = [
@@ -324,10 +327,14 @@ describe("what the check still refuses", () => {
 				const model = gateway(api);
 				const messages = conversation(model, value);
 				expect((await send(latest, model, messages)).refusal).toBeUndefined();
-				const { refusal } = await send(latest, model, messages, {
+				const { difference, refusal } = await send(latest, model, messages, {
 					change: edit(`${own} the`, own + changed),
 				});
-				expect([api, refusal]).toEqual([api, expect.any(String)]);
+				expect([api, difference, refusal]).toEqual([
+					api,
+					expect.any(String),
+					undefined,
+				]);
 			}
 		});
 
@@ -338,7 +345,10 @@ describe("what the check still refuses", () => {
 		const messages = conversation(model, value);
 		const { session, body } = await send(latest, model, messages);
 		expect(session.send(structuredClone(body))).toBeUndefined();
-		expect(session.send(edit(`<${SPACE}think>`, "<think>")(body))).toBeString();
+		expect(
+			session.send(edit(`<${SPACE}think>`, "<think>")(body)),
+		).toBeUndefined();
+		expect(session.difference).toBeString();
 	});
 });
 
@@ -468,7 +478,7 @@ describe("a session message among the rows of another extension", () => {
 		["with its spaces taken out", sprinkled, words],
 		["behind white space", words, words.replace("old", `${SPACE}old`)],
 	] as const)
-		test(`a copy ${name} is refused`, async () => {
+		test(`a short copy ${name} is noticed by the exact comparison`, async () => {
 			for (const api of ["anthropic-messages", "openai-responses"] as const) {
 				const model = gateway(api);
 				const messages = conversation(model, "plain");
@@ -481,11 +491,12 @@ describe("a session message among the rows of another extension", () => {
 					}),
 				]) {
 					const row = { ...make(added), timestamp: 99 };
-					const { refusal } = await send(latest, model, messages, {
+					const { difference, refusal } = await send(latest, model, messages, {
 						sent: [...messages, row],
 						entries: [make(saved)],
 					});
-					expect(refusal).toContain("reason=session-content");
+					expect(difference).toContain("reason=session-content");
+					expect(refusal).toBeUndefined();
 				}
 			}
 		});
@@ -688,17 +699,17 @@ describe("a continued request", () => {
 		expect(refusal).toBeUndefined();
 	});
 
-	test("another added character is refused", async () => {
+	test("the exact comparison notices another added character", async () => {
 		const model = gateway("openai-responses");
 		for (const added of ["\u200c", ".", [..."secret"].join(SPACE)]) {
-			const { refusal } = await run(
+			const { difference } = await run(
 				latest,
 				model,
 				"the tag <think> is",
 				undefined,
 				edit("the tag", `the${added} tag`),
 			);
-			expect(refusal).toBeString();
+			expect(difference).toBeString();
 		}
 	});
 

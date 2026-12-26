@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { observePiComparison } from "./__tests__/dispatch-comparison-probe";
 import {
 	clearPiContextReceipt,
 	piBlockedDispatches,
@@ -126,6 +127,7 @@ function harness(messages: unknown[]) {
 	__setPiHarnessKindForTesting("omp");
 	const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
 	const refusals: string[] = [];
+	const differences: string[] = [];
 	let aborts = 0;
 	const ctx = { ...fakeContext(session), model, abort: () => aborts++ };
 	registerPiGuardedContext(
@@ -144,6 +146,7 @@ function harness(messages: unknown[]) {
 	};
 	return {
 		refusals,
+		differences,
 		get stops() {
 			return aborts + piBlockedDispatches(ctx);
 		},
@@ -152,7 +155,10 @@ function harness(messages: unknown[]) {
 			await emit("context", { messages: [userMessage("current prompt", 2)] });
 		},
 		dispatch(body: unknown) {
-			emit("before_provider_request", { payload: body });
+			const { difference } = observePiComparison(() =>
+				emit("before_provider_request", { payload: body }),
+			);
+			if (difference) differences.push(difference.detail);
 		},
 	};
 }
@@ -234,7 +240,7 @@ test("issue 714 Codex native replay: whitespace-only final_answer that OMP drops
 	expect(h.stops).toBe(0);
 });
 
-test("issue 714 Codex native replay guard: cached text the prepared block does not own refuses", async () => {
+test("issue 714 Codex native replay guard: cached text the prepared block does not own differs in the exact comparison", async () => {
 	const turn = codexToolTurn({
 		items: [
 			reasoningItem("rs_own"),
@@ -246,11 +252,11 @@ test("issue 714 Codex native replay guard: cached text the prepared block does n
 		prepared(turn),
 		wire(nativeWire("UNMANAGED cached text")),
 	);
-	expect(h.stops).toBe(1);
-	expect(h.refusals[0]).toContain("comparison=assistant text");
+	expect(h.differences).toHaveLength(1);
+	expect(h.differences[0]).toContain("comparison=assistant text");
 });
 
-test("issue 714 Codex native replay guard: an extra cached message refuses", async () => {
+test("issue 714 Codex native replay guard: an extra cached message differs in the exact comparison", async () => {
 	const turn = codexToolTurn({
 		items: [
 			reasoningItem("rs_own"),
@@ -264,11 +270,11 @@ test("issue 714 Codex native replay guard: an extra cached message refuses", asy
 		prepared(turn),
 		wire([reasoning, text, wireText("UNMANAGED extra", "final_answer"), call]),
 	);
-	expect(h.stops).toBe(1);
-	expect(h.refusals[0]).toContain("comparison=assistant text");
+	expect(h.differences).toHaveLength(1);
+	expect(h.differences[0]).toContain("comparison=assistant text");
 });
 
-test("issue 714 Codex native replay guard: a cached user item refuses", async () => {
+test("issue 714 Codex native replay guard: a cached user item differs in the exact comparison", async () => {
 	const turn = codexToolTurn({
 		items: [
 			{
@@ -292,17 +298,17 @@ test("issue 714 Codex native replay guard: a cached user item refuses", async ()
 			...nativeWire(),
 		]),
 	);
-	expect(h.stops).toBe(1);
-	expect(h.refusals[0]).toContain("prepared turn structure");
+	expect(h.differences).toHaveLength(1);
+	expect(h.differences[0]).toContain("prepared turn structure");
 });
 
-test("issue 714 Codex native replay guard: a replacement cache without dt refuses", async () => {
+test("issue 714 Codex native replay guard: a replacement cache without dt differs in the exact comparison", async () => {
 	const h = await dispatch(prepared(codexToolTurn({ dt: false })), wire());
-	expect(h.stops).toBe(1);
-	expect(h.refusals[0]).toContain("comparison=assistant text");
+	expect(h.differences).toHaveLength(1);
+	expect(h.differences[0]).toContain("comparison=assistant text");
 });
 
-test("issue 714 Codex native replay guard: a cached call the prepared turn lacks refuses", async () => {
+test("issue 714 Codex native replay guard: a cached call the prepared turn lacks differs in the exact comparison", async () => {
 	const turn = codexToolTurn({
 		items: [
 			reasoningItem("rs_own"),
@@ -323,8 +329,8 @@ test("issue 714 Codex native replay guard: a cached call the prepared turn lacks
 			},
 		]),
 	);
-	expect(h.stops).toBe(1);
-	expect(h.refusals[0]).toContain("prepared turn structure");
+	expect(h.differences).toHaveLength(1);
+	expect(h.differences[0]).toContain("prepared turn structure");
 });
 
 // An assistant turn from another model with thinking and a phase-signed text.
@@ -360,11 +366,11 @@ test("issue 714 cross-model Responses history: demoted thinking and phase-free t
 	expect(h.stops).toBe(0);
 });
 
-test("issue 714 cross-model Responses history guard: a phase OMP never sends refuses", async () => {
+test("issue 714 cross-model Responses history guard: a phase OMP never sends differs in the exact comparison", async () => {
 	const h = await dispatch(
 		prepared(foreign),
 		wire(foreignWire("final_answer")),
 	);
-	expect(h.stops).toBe(1);
-	expect(h.refusals[0]).toContain("comparison=assistant text");
+	expect(h.differences).toHaveLength(1);
+	expect(h.differences[0]).toContain("comparison=assistant text");
 });

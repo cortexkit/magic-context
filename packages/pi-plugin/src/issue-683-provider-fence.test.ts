@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { observePiComparison } from "./__tests__/dispatch-comparison-probe";
 import {
 	clearPiContextReceipt,
 	piBlockedDispatches,
@@ -70,6 +71,7 @@ function harness() {
 	__setPiHarnessKindForTesting("omp");
 	const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
 	const refusals: string[] = [];
+	const differences: string[] = [];
 	let aborts = 0;
 	const ctx = { ...fakeContext(session), abort: () => aborts++ };
 	registerPiGuardedContext(
@@ -88,6 +90,7 @@ function harness() {
 	};
 	return {
 		refusals,
+		differences,
 		get stops() {
 			return aborts + piBlockedDispatches(ctx);
 		},
@@ -96,7 +99,10 @@ function harness() {
 			await emit("context", { messages: [userMessage("current prompt", 2)] });
 		},
 		dispatch(payload: Body) {
-			return emit("before_provider_request", { payload });
+			const { difference } = observePiComparison(() =>
+				emit("before_provider_request", { payload }),
+			);
+			if (difference) differences.push(difference.detail);
 		},
 	};
 }
@@ -132,23 +138,23 @@ for (const [api, transport] of Object.entries(transports)) {
 		expect(h.stops).toBe(1);
 		expect(h.refusals[0]).toContain("missing current receipt signature");
 	});
-	test(`issue 683 ${api}: missing prepared turn is refused despite a managed marker`, async () => {
+	test(`issue 683 ${api}: missing prepared turn differs in the exact comparison despite a managed marker`, async () => {
 		const h = harness();
 		await h.prepare();
 		h.dispatch(native(managed.slice(0, 1)));
-		expect(h.stops).toBe(1);
-		expect(h.refusals[0]).toContain("prepared turn structure");
+		expect(h.differences).toHaveLength(1);
+		expect(h.differences[0]).toContain("prepared turn structure");
 	});
-	test(`issue 683 ${api}: changed retry content is refused`, async () => {
+	test(`issue 683 ${api}: changed retry content differs in the exact comparison`, async () => {
 		const h = harness();
 		await h.prepare();
 		h.dispatch(native(managed));
 		const changed = [managed[0], userMessage("another prompt", 2)];
 		h.dispatch(native(changed));
-		expect(h.stops).toBe(1);
-		expect(h.refusals[0]).toContain("does not match");
+		expect(h.differences).toHaveLength(1);
+		expect(h.differences[0]).toContain("does not match");
 	});
-	test(`issue 683 ${api}: changed retry instructions are refused`, async () => {
+	test(`issue 683 ${api}: changed retry instructions differ in the exact comparison`, async () => {
 		const h = harness();
 		await h.prepare();
 		const payload = native(managed);
@@ -157,7 +163,7 @@ for (const [api, transport] of Object.entries(transports)) {
 			JSON.stringify(payload).replace("instructions", "other instructions"),
 		);
 		h.dispatch(changed);
-		expect(h.stops).toBe(1);
+		expect(h.differences).toHaveLength(1);
 	});
 }
 

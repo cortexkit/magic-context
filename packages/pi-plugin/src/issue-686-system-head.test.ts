@@ -146,11 +146,18 @@ test("issue 686: a prepared system row inside the conversation is counted, not s
 	).toBe(false);
 });
 
-test("issue 686: an injected session dispatches its managed result but raw history still refuses", async () => {
+test("issue 686: raw history is refused without the injected user head, not because of host instructions", async () => {
 	__setPiHarnessKindForTesting("omp");
 	const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
 	const refusals: string[] = [];
 	let aborts = 0;
+	const instructions = {
+		role: "system",
+		content: "You are a coding agent.",
+		timestamp: 0,
+	};
+	const synthetic = heads.map((head) => ({ ...head, role: "user" }));
+	let prepared = [instructions, ...synthetic, prompt];
 	const ctx = { ...fakeContext("issue-686"), abort: () => aborts++ };
 	registerPiGuardedContext(
 		{
@@ -159,7 +166,7 @@ test("issue 686: an injected session dispatches its managed result but raw histo
 			appendEntry: (_type: string, data: { message: string }) =>
 				refusals.push(data.message),
 		} as never,
-		async () => ({ messages: structuredClone([...heads, prompt]) as never }),
+		async () => ({ messages: structuredClone(prepared) as never }),
 	);
 	const emit = (name: string, event: unknown = {}) => {
 		const handler = handlers.get(name);
@@ -169,7 +176,7 @@ test("issue 686: an injected session dispatches its managed result but raw histo
 	emit("agent_start");
 	await emit("context", { messages: [prompt] });
 	emit("before_provider_request", {
-		payload: { messages: [...heads, prompt] },
+		payload: { messages: prepared },
 	});
 	expect(aborts).toBe(0);
 	expect(refusals).toEqual([]);
@@ -178,4 +185,13 @@ test("issue 686: an injected session dispatches its managed result but raw histo
 	});
 	expect(aborts + piBlockedDispatches(ctx)).toBe(1);
 	expect(refusals[0]).toContain("missing current receipt signature");
+
+	// These tags are only quoted by the host; no synthetic history is missing.
+	prepared = [...heads, prompt];
+	await emit("context", { messages: [prompt] });
+	emit("before_provider_request", {
+		payload: { messages: [instructions, prompt] },
+	});
+	expect(aborts + piBlockedDispatches(ctx)).toBe(1);
+	expect(refusals).toHaveLength(1);
 });

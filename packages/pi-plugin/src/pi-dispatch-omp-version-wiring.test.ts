@@ -4,6 +4,7 @@ import { rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createTestTempDirFromPath } from "../../plugin/src/shared/test-temp-dir";
+import { observePiComparison } from "./__tests__/dispatch-comparison-probe";
 import {
 	clearPiContextReceipt,
 	piBlockedDispatches,
@@ -142,6 +143,7 @@ function harness(
 	__setPiHarnessKindForTesting("omp");
 	const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
 	const refusals: string[] = [];
+	const differences: string[] = [];
 	let aborts = 0;
 	let prepared: unknown[] = [];
 	let started = false;
@@ -167,6 +169,7 @@ function harness(
 	};
 	return {
 		refusals,
+		differences,
 		get stops() {
 			return aborts + piBlockedDispatches(ctx);
 		},
@@ -177,9 +180,13 @@ function harness(
 			await emit("context", { messages: [userMessage("input", 99)] });
 		},
 		send(body: unknown) {
-			return emit("before_provider_request", {
-				payload: structuredClone(body),
-			});
+			const { result, difference } = observePiComparison(() =>
+				emit("before_provider_request", {
+					payload: structuredClone(body),
+				}),
+			);
+			if (difference) differences.push(difference.detail);
+			return result;
 		},
 		respond(message: unknown) {
 			emit("assistant_message", { message: structuredClone(message) });
@@ -282,7 +289,8 @@ test("the host version decides the role of an incoming agent message on Anthropi
 		expect(h.stops).toBe(0);
 		await h.pass(history);
 		h.send(body(other));
-		expect(h.stops).toBe(1);
+		expect(h.differences).toHaveLength(1);
+		expect(h.stops).toBe(0);
 		clearPiContextReceipt(session);
 	}
 });
@@ -348,10 +356,10 @@ test("the host version and the model's switch decide whether a steered message i
 			[refused, 1],
 		] as const)
 			for (const body of bodies) {
-				const before = h.stops;
+				const before = h.differences.length;
 				await h.pass(history);
 				h.send(body);
-				expect(h.stops - before).toBe(stops);
+				expect(h.differences.length - before).toBe(stops);
 			}
 		clearPiContextReceipt(session);
 	}
@@ -475,7 +483,8 @@ test("OMP 19.2 restores a full chained text-only image turn and records its full
 	expect(h.refusals).toEqual([]);
 	expect(h.stops).toBe(0);
 	const changed = h.send(request([...prefix, output, ...delta]));
-	expect(() => JSON.stringify(changed)).toThrow(
+	expect(changed).toBeUndefined();
+	expect(h.differences.at(-1)).toContain(
 		"does not match this pass's managed dispatch",
 	);
 });
@@ -490,16 +499,17 @@ test("the converted image frame refuses if OMP serializes it before restoring in
 	expect(h.refusals).toHaveLength(1);
 });
 
-test("the converted image frame refuses a restored body that fails full structural acceptance", async () => {
+test("the exact comparison notices missing rows in a restored image frame, which still has its history", async () => {
 	const { h, prefix } = await imageContinuation("19.4.3", "tail");
 	const frame = h.send(request([userItem("next")], "resp_1")) as ReturnType<
 		typeof request
 	>;
-	expect(() => {
+	const { difference } = observePiComparison(() => {
 		frame.input = prefix;
-	}).toThrow("prepared turn structure");
-	expect(() => JSON.stringify(frame)).toThrow("prepared turn structure");
-	expect(h.refusals).toHaveLength(1);
+	});
+	expect(difference?.detail).toContain("prepared turn structure");
+	expect(JSON.parse(JSON.stringify(frame))).toEqual(request(prefix));
+	expect(h.refusals).toEqual([]);
 });
 
 test.each([
@@ -537,9 +547,9 @@ test.each([
 			...exact.content.slice(1),
 		],
 	};
-	const refusal = h.send(request([changed], "resp_1"));
-	expect(() => JSON.stringify(refusal)).toThrow("chained continuation");
-	expect(h.refusals).toHaveLength(1);
+	expect(h.send(request([changed], "resp_1"))).toBeUndefined();
+	expect(h.differences.at(-1)).toContain("chained continuation");
+	expect(h.refusals).toEqual([]);
 });
 
 test("the host version reaches the Cursor managed roots: an 18.x host formats a steered managed row", async () => {

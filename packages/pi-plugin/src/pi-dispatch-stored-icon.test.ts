@@ -110,7 +110,12 @@ const send = async (
 	const session = guardedRequests(host.version, model, messages);
 	await session.pass(messages);
 	const body = change(await host.request(messages, model));
-	return { sent: JSON.stringify(body), refusal: session.send(body) };
+	const refusal = session.send(body);
+	return {
+		sent: JSON.stringify(body),
+		refusal,
+		difference: session.difference,
+	};
 };
 const replaced = (from: string, to: string) => (body: Body) => {
 	const before = JSON.stringify(body);
@@ -214,7 +219,8 @@ describe("a stored reply", () => {
 					messages,
 					replaced('"phase":"commentary"', '"phase":"final_answer"'),
 				);
-				expect(other.refusal).toBeString();
+				expect(other.difference).toBeString();
+				expect(other.refusal).toBeUndefined();
 			}
 		}
 	});
@@ -296,7 +302,7 @@ describe("a stored reply", () => {
 	});
 
 	// Goes red when a copy passes that is not this reply's.
-	test("that no longer is the reply is refused", async () => {
+	test("that no longer matches the reply differs in the exact comparison", async () => {
 		const long = `answer ${ICON} with old words`;
 		for (const api of APIS) {
 			const target = glyphModel(api);
@@ -311,7 +317,7 @@ describe("a stored reply", () => {
 						// The label of another message in front of the text.
 						`answer §3§ ${ICON} with old words`,
 					]) {
-						const { refusal } = await send(
+						const { difference } = await send(
 							latest,
 							target,
 							around(
@@ -322,7 +328,7 @@ describe("a stored reply", () => {
 								}),
 							),
 						);
-						expect([api, stored, unsigned, own, refusal]).toEqual([
+						expect([api, stored, unsigned, own, difference]).toEqual([
 							api,
 							stored,
 							unsigned,
@@ -334,7 +340,7 @@ describe("a stored reply", () => {
 	});
 
 	// Goes red when a dropped part is looked for only in the reply.
-	test("with a dropped part has to carry the placeholder", async () => {
+	test("with a dropped part missing its placeholder is sent if the original text is not proven", async () => {
 		const messages = around(
 			replyOf(
 				model,
@@ -343,17 +349,16 @@ describe("a stored reply", () => {
 			),
 		);
 		expect((await send(latest, model, messages)).refusal).toBeUndefined();
-		for (const back of [`old words ${ICON}`, `old words ${TOKEN}`])
-			expect(
-				(
-					await send(
-						latest,
-						model,
-						messages,
-						replaced('"text":"[dropped §3§]"', `"text":"${back}"`),
-					)
-				).refusal,
-			).toBeString();
+		for (const back of [`old words ${ICON}`, `old words ${TOKEN}`]) {
+			const { difference, refusal } = await send(
+				latest,
+				model,
+				messages,
+				replaced('"text":"[dropped §3§]"', `"text":"${back}"`),
+			);
+			expect(difference).toBeString();
+			expect(refusal).toBeUndefined();
+		}
 	});
 
 	// Goes red when one of the two forms is accepted for the other, or when the
@@ -364,7 +369,7 @@ describe("a stored reply", () => {
 			[ICON, String.fromCodePoint(0xf0298)],
 			[TOKEN, "⟦Uf0298⟧"],
 		]) {
-			const { refusal } = await send(
+			const { difference, refusal } = await send(
 				latest,
 				model,
 				around(
@@ -375,10 +380,11 @@ describe("a stored reply", () => {
 				),
 				replaced(`"answer ${stored}"`, `"answer ${other}"`),
 			);
-			expect([stored, other, refusal]).toEqual([
+			expect([stored, other, difference, refusal]).toEqual([
 				stored,
 				other,
 				expect.any(String),
+				undefined,
 			]);
 		}
 	});
@@ -488,16 +494,22 @@ describe("a request that continues a stored reply with an icon", () => {
 				const whole = await latest.request(history(served), model);
 				const input = latest.delta(before, answer.providerPayload.items, whole);
 				if (!input) throw new Error("the host does not continue this request");
-				return session.send({
+				const refusal = session.send({
 					...whole,
 					input,
 					previous_response_id: "resp_1",
 				});
+				return { refusal, difference: session.difference };
 			};
 			for (const stored of [ICON, TOKEN]) {
-				expect([stored, await run(stored)]).toEqual([stored, undefined]);
-				expect(await run(stored, "[dropped §3§]")).toBeString();
-				expect(await run(stored, "answer")).toBeString();
+				expect([stored, (await run(stored)).refusal]).toEqual([
+					stored,
+					undefined,
+				]);
+				expect((await run(stored, "[dropped §3§]")).refusal).toBeString();
+				const shorter = await run(stored, "answer");
+				expect(shorter.difference).toBeString();
+				expect(shorter.refusal).toBeUndefined();
 			}
 		});
 });

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as logger from "@magic-context/core/shared/logger";
 import { createTestTempDirFromPath } from "../../plugin/src/shared/test-temp-dir";
+import { observePiComparison } from "./__tests__/dispatch-comparison-probe";
 import {
 	clearPiContextReceipt,
 	piBlockedDispatches,
@@ -161,6 +162,7 @@ function harness(api = model.api) {
 	__setPiHarnessKindForTesting("omp");
 	const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
 	const refusals: string[] = [];
+	const differences: string[] = [];
 	const notices: string[] = [];
 	let aborts = 0;
 	let prepared: unknown[] = [];
@@ -187,6 +189,7 @@ function harness(api = model.api) {
 	};
 	return {
 		refusals,
+		differences,
 		notices,
 		get stops() {
 			return aborts + piBlockedDispatches(ctx);
@@ -200,7 +203,10 @@ function harness(api = model.api) {
 			await emit("context", { messages: [user("input", 99)] });
 		},
 		send(body: unknown) {
-			emit("before_provider_request", { payload: structuredClone(body) });
+			const { difference } = observePiComparison(() =>
+				emit("before_provider_request", { payload: structuredClone(body) }),
+			);
+			if (difference) differences.push(difference.detail);
 		},
 		respond(message: unknown) {
 			emit("assistant_message", { message: structuredClone(message) });
@@ -267,7 +273,7 @@ test("issue 686 WebSocket continuation: a hidden resumed custom notice is encode
 	expect(h.stops).toBe(0);
 });
 
-test("issue 686 WebSocket continuation: changed hidden custom notice text refuses before admission", async () => {
+test("issue 686 WebSocket continuation: changed hidden custom notice text differs in the exact comparison", async () => {
 	const h = await toolTurn();
 	const notice = {
 		role: "custom",
@@ -287,8 +293,8 @@ test("issue 686 WebSocket continuation: changed hidden custom notice text refuse
 			},
 		]),
 	);
-	expect(h.stops).toBe(1);
-	expect(h.refusals[0]).toContain(
+	expect(h.differences).toHaveLength(1);
+	expect(h.differences[0]).toContain(
 		"delta differs from the prepared provider input tail",
 	);
 });
@@ -359,7 +365,7 @@ for (const [field, before, after] of [
 }
 
 for (const field of ["completedAt", "contextSnapshot"]) {
-	test(`WebSocket continuation guard: changing a nested ${field} tool argument refuses`, async () => {
+	test(`WebSocket continuation guard: changing a nested ${field} tool argument differs in the exact comparison`, async () => {
 		const h = harness();
 		const call = {
 			...callItem("call_1"),
@@ -408,8 +414,8 @@ for (const field of ["completedAt", "contextSnapshot"]) {
 			true,
 		);
 		h.send(chained("resp_2", [userItem("§5§ next turn")]));
-		expect(h.stops).toBe(1);
-		expect(h.refusals[0]).toContain(
+		expect(h.differences).toHaveLength(1);
+		expect(h.differences[0]).toContain(
 			"prepared history does not extend the previous managed request",
 		);
 	});
@@ -432,7 +438,7 @@ test("issue 686 WebSocket continuation: a full SSE fallback after the continuati
 	expect(h.stops).toBe(0);
 });
 
-test("issue 686 WebSocket continuation guard: a history mutation breaks the chain", async () => {
+test("issue 686 WebSocket continuation guard: a history mutation differs in the exact comparison", async () => {
 	const h = harness();
 	await h.pass(m1);
 	h.send(full(w1));
@@ -441,8 +447,8 @@ test("issue 686 WebSocket continuation guard: a history mutation breaks the chai
 	// stored context no longer matches what this pass prepared.
 	await h.pass([head, user("§1§ read the other file", 2), a1.prepared, r1]);
 	h.send(chained("resp_1", [outputItem("call_1", "§3§ file body")]));
-	expect(h.stops).toBe(1);
-	expect(h.refusals[0]).toContain(
+	expect(h.differences).toHaveLength(1);
+	expect(h.differences[0]).toContain(
 		"prepared history does not extend the previous managed request",
 	);
 });
@@ -490,7 +496,7 @@ for (const changed of [
 	"user timestamp",
 	"m0 image",
 ] as const) {
-	test(`issue 791: a real ${changed} change still refuses a chained pass`, async () => {
+	test(`issue 791: the exact comparison notices a real ${changed} change in a chained pass`, async () => {
 		const h = harness();
 		const initial = [...injectedPair(100), u1];
 		await h.pass(initial);
@@ -515,8 +521,8 @@ for (const changed of [
 			});
 		await h.pass(next);
 		h.send(chained("resp_1", [outputItem("call_1", "§3§ file body")]));
-		expect(h.stops).toBe(1);
-		expect(h.refusals[0]).toContain(
+		expect(h.differences).toHaveLength(1);
+		expect(h.differences[0]).toContain(
 			"prepared history does not extend the previous managed request",
 		);
 	});
@@ -676,7 +682,7 @@ test("issue 686 WebSocket continuation guard: malformed chain ids cannot fall th
 	}
 });
 
-test("issue 686 WebSocket continuation guard: an unknown prefix before the delta refuses", async () => {
+test("issue 686 WebSocket continuation guard: an unknown prefix before the delta differs in the exact comparison", async () => {
 	const h = harness();
 	await h.pass(m1);
 	h.send(full(w1));
@@ -692,22 +698,22 @@ test("issue 686 WebSocket continuation guard: an unknown prefix before the delta
 	});
 	await h.pass([...m1, other.prepared, r1]);
 	h.send(chained("resp_1", [outputItem("call_1", "§3§ file body")]));
-	expect(h.stops).toBe(1);
-	expect(h.refusals[0]).toContain(
+	expect(h.differences).toHaveLength(1);
+	expect(h.differences[0]).toContain(
 		"prepared history does not continue from the previous managed response",
 	);
 });
 
-test("issue 686 WebSocket continuation guard: a delta answering another call refuses", async () => {
+test("issue 686 WebSocket continuation guard: a delta answering another call differs in the exact comparison", async () => {
 	const h = await toolTurn();
 	h.send(chained("resp_1", [outputItem("call_other", "§3§ file body")]));
-	expect(h.stops).toBe(1);
-	expect(h.refusals[0]).toContain(
+	expect(h.differences).toHaveLength(1);
+	expect(h.differences[0]).toContain(
 		"delta differs from the prepared provider input tail",
 	);
 });
 
-test("issue 686 WebSocket continuation guard: a delta with an unprepared extra item refuses", async () => {
+test("issue 686 WebSocket continuation guard: a delta with an unprepared extra item differs in the exact comparison", async () => {
 	const h = await toolTurn();
 	h.send(
 		chained("resp_1", [
@@ -715,18 +721,18 @@ test("issue 686 WebSocket continuation guard: a delta with an unprepared extra i
 			userItem("UNMANAGED appended prompt"),
 		]),
 	);
-	expect(h.stops).toBe(1);
-	expect(h.refusals[0]).toContain(
+	expect(h.differences).toHaveLength(1);
+	expect(h.differences[0]).toContain(
 		"delta differs from the prepared provider input tail",
 	);
 });
 
-test("issue 686 WebSocket continuation guard: an altered resend of the admitted continuation refuses", async () => {
+test("issue 686 WebSocket continuation guard: an altered resend of the admitted continuation differs in the exact comparison", async () => {
 	const h = await toolTurn();
 	h.send(chained("resp_1", [outputItem("call_1", "§3§ file body")]));
 	h.send(chained("resp_1", [outputItem("call_1", "§3§ altered body")]));
-	expect(h.stops).toBe(1);
-	expect(h.refusals[0]).toContain(
+	expect(h.differences).toHaveLength(1);
+	expect(h.differences[0]).toContain(
 		"provider request does not match this pass's managed dispatch",
 	);
 });
@@ -849,11 +855,11 @@ test("issue 686 WebSocket continuation guard: after an aborted response the earl
 	);
 });
 
-test("issue 686 WebSocket continuation guard: altered tool-result text on the first delta refuses", async () => {
+test("issue 686 WebSocket continuation guard: altered tool-result text on the first delta differs in the exact comparison", async () => {
 	const h = await toolTurn();
 	h.send(chained("resp_1", [outputItem("call_1", "§3§ edited body")]));
-	expect(h.stops).toBe(1);
-	expect(h.refusals[0]).toContain(
+	expect(h.differences).toHaveLength(1);
+	expect(h.differences[0]).toContain(
 		"delta differs from the prepared provider input tail",
 	);
 });
@@ -866,7 +872,7 @@ test("issue 686 WebSocket continuation parity: full requests retain their existi
 	expect(h.stops).toBe(0);
 });
 
-test("issue 686 WebSocket continuation guard: altered user and todo-reminder text refuses", async () => {
+test("issue 686 WebSocket continuation guard: altered user and todo-reminder text differs in the exact comparison", async () => {
 	const answer = response({ id: "resp_1", text: "done", tag: 2, timestamp: 3 });
 	for (const tail of [user("§3§ next turn", 4), todoReminder(4)]) {
 		const h = harness();
@@ -882,15 +888,15 @@ test("issue 686 WebSocket continuation guard: altered user and todo-reminder tex
 				},
 			]),
 		);
-		expect(h.stops).toBe(1);
-		expect(h.refusals[0]).toContain(
+		expect(h.differences).toHaveLength(1);
+		expect(h.differences[0]).toContain(
 			"delta differs from the prepared provider input tail",
 		);
 		clearPiContextReceipt(session);
 	}
 });
 
-test("issue 686 WebSocket continuation guard: altered native response with the same id refuses", async () => {
+test("issue 686 WebSocket continuation guard: altered native response with the same id differs in the exact comparison", async () => {
 	const h = harness();
 	await h.pass(m1);
 	h.send(full(w1));
@@ -902,8 +908,8 @@ test("issue 686 WebSocket continuation guard: altered native response with the s
 	};
 	await h.pass([...m1, changed, r1]);
 	h.send(chained("resp_1", [outputItem("call_1", "§3§ file body")]));
-	expect(h.stops).toBe(1);
-	expect(h.refusals[0]).toContain(
+	expect(h.differences).toHaveLength(1);
+	expect(h.differences[0]).toContain(
 		"prepared response or tail encoding cannot continue",
 	);
 });

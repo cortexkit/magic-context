@@ -501,16 +501,21 @@ test("issue 686 unmodeled Responses skips incomparable rows once per session but
 				input: [...body.input, { role: "user", content: "changed retry" }],
 			},
 		});
-		expect(h.stops).toBe(1);
+		expect(h.stops).toBe(0);
+		expect(
+			log.mock.calls.some(([line]) =>
+				line.includes("OMP request sent with a difference: kind=retry"),
+			),
+		).toBe(true);
 		await h.prepare();
 		h.emit("before_provider_request", {
 			payload: { input: [{ role: "user", content: "raw without head" }] },
 		});
-		expect(h.stops).toBe(2);
+		expect(h.stops).toBe(1);
 		await h.prepare();
 		h.emit("agent_end", { messages: [] });
 		h.emit("before_provider_request", { payload: body });
-		expect(h.stops).toBe(3);
+		expect(h.stops).toBe(2);
 	} finally {
 		log.mockRestore();
 	}

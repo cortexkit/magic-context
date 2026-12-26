@@ -49,6 +49,10 @@ import {
 	piGoogleToolImageRow,
 } from "./pi-dispatch-google";
 import {
+	type PiHarmPreparedRow,
+	piHarmCapturePrepared,
+} from "./pi-dispatch-harm-text";
+import {
 	type PiImageBudgetPlan,
 	type PiImageRun,
 	type PiInputImage,
@@ -957,13 +961,16 @@ export function preparePiDispatch<T>(
 	omp: boolean,
 	cwd?: string,
 	ompHostVersion?: string,
+	captureHarm = false,
 ): {
 	messages: T[];
 	structure: PiPreparedStructure | undefined;
 	/** Dropped parts the dispatch hook must find as placeholders in the request. */
 	nativeDrops?: readonly PiNativeDropExpectation[];
+	harmRows?: PiHarmPreparedRow[];
 } {
 	let output = messages;
+	let harmRows: PiHarmPreparedRow[] | undefined = captureHarm ? [] : undefined;
 	const structure = buildPiPreparedStructure(
 		messages,
 		model,
@@ -980,7 +987,13 @@ export function preparePiDispatch<T>(
 			: undefined,
 		omp ? "omp" : "pi",
 		ompHostVersion,
+		harmRows
+			? (index) => harmRows?.push(piHarmCapturePrepared(output[index]))
+			: undefined,
 	);
+	// An oversized list has no comparison plan, but its text can still be checked.
+	if (harmRows && harmRows.length < output.length)
+		harmRows = output.map(piHarmCapturePrepared);
 	setReminderCwd(
 		structure,
 		piWithoutMarkupSpaces(
@@ -996,6 +1009,7 @@ export function preparePiDispatch<T>(
 	return {
 		messages: output,
 		structure,
+		harmRows,
 		...(nativeDrops.length ? { nativeDrops } : {}),
 	};
 }
@@ -1045,12 +1059,14 @@ function buildPiPreparedStructure(
 	prepareUser?: (index: number, source: Record<string, unknown>) => void,
 	host: PiDispatchHost = "omp",
 	ompHostVersion?: string,
+	capture?: (index: number) => void,
 ): PiPreparedStructure | undefined {
 	if (!messages.length || messages.length > MAX_MESSAGES) return undefined;
 	for (let index = 0; index < messages.length; index++) {
 		const source = object(messages[index]);
 		if (source?.role === "user" || source?.role === "compactionSummary")
 			prepareUser?.(index, source);
+		capture?.(index);
 	}
 	const encoded =
 		host === "omp" && piOmpEncodesGlyphs(model, ompHostVersion)
@@ -3085,7 +3101,7 @@ export function piDispatchMismatchDiagnostic(
 		wireRoles: PiWireRoleKind[];
 	};
 } {
-	const row = Number(/^row=(\d+) /u.exec(mismatch)?.[1] ?? 0);
+	const row = Number(/(?:^|; )row=(\d+) /u.exec(mismatch)?.[1] ?? 0);
 	const summarize = (
 		rows: readonly MessageStructure[] | undefined,
 		index: number,

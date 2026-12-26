@@ -95,17 +95,17 @@ for (const host of kiroHosts)
 			const session = kiroSession(host, claude);
 			await session.pass(messages);
 			expect((await session.send()).sent).toBe(true);
-			// A repeat of the same request is accepted, and one with another text
-			// is not.
+			// Changing an icon keeps the history, but differs in the exact comparison.
 			expect((await session.send()).sent).toBe(true);
-			const { sent } = await session.send({
+			const { sent, difference } = await session.send({
 				payload: ({ conversationState: { history = [] } }) => {
 					const [{ userInputMessage: first }] = history;
 					first.content = first.content.replace("⟦Uf0297⟧", "⟦Uf0298⟧");
 				},
 			});
-			expect(sent).toBe(false);
-			expect(session.notices).toHaveLength(1);
+			expect(sent).toBe(true);
+			expect(difference).toBeDefined();
+			expect(session.notices).toEqual([]);
 		});
 	});
 
@@ -129,7 +129,7 @@ describe("the marker of a managed request", () => {
 
 // The rows with the notice are predicted only when the request is there. Goes
 // red when they are read from messages another extension has edited by then.
-test("text another extension puts back in place is refused", async () => {
+test("another extension's in-place edit stops only when it puts back removed text", async () => {
 	type Block = { type: string; text: string };
 	const orphan = (...texts: string[]): Message => ({
 		role: "toolResult",
@@ -162,25 +162,44 @@ test("text another extension puts back in place is refused", async () => {
 			},
 		],
 	];
+	const removed =
+		`The content of this old tool result was dropped from the conversation. ${ICON} `.repeat(
+			8,
+		);
 	for (const api of ["openai-responses", "anthropic-messages"] as const)
-		for (const [name, row, change] of edits) {
+		for (const [name, row, change] of [
+			...edits,
+			[
+				"the original result",
+				orphan("[dropped]"),
+				(row: Message) => {
+					row.content = orphan(removed).content;
+				},
+			],
+		] as typeof edits) {
 			const model = glyphModel(api);
-			const session = guardedRequests(latest.version, model);
-			const messages = await session.pass(
-				stamp([
-					user("<session-history>\nplain\n</session-history>"),
-					user("§1§ first"),
-					structuredClone(row),
-					answer(model, "plain answer"),
-					user(`§2§ last ${ICON}`),
-				]),
-			);
+			const prepared = stamp([
+				user("<session-history>\nplain\n</session-history>"),
+				user("§1§ first"),
+				structuredClone(row),
+				answer(model, "plain answer"),
+				user(`§2§ last ${ICON}`),
+			]);
+			const original = structuredClone(prepared);
+			original[2].content = orphan(removed).content;
+			const session = guardedRequests(latest.version, model, original);
+			const messages = await session.pass(prepared);
 			change(messages[2]);
 			const refusal = session.send(await latest.request(messages, model));
-			expect([api, name, refusal]).toEqual([
+			expect([api, name, session.difference]).toEqual([
 				api,
 				name,
 				name === "nothing" ? undefined : expect.any(String),
+			]);
+			expect([api, name, refusal]).toEqual([
+				api,
+				name,
+				name === "the original result" ? expect.any(String) : undefined,
 			]);
 		}
 });
@@ -200,12 +219,20 @@ describe("rows another extension adds behind the plugin", () => {
 		insert: (messages: Message[]) => Message[],
 		request?: GlyphRequest,
 		entries?: Message[],
+		readComparison = false,
 	) => {
 		const model = glyphModel(api);
 		const messages = history(model);
 		const session = guardedRequests(latest.version, model, entries ?? messages);
 		await session.pass(messages);
-		return session.send(await latest.request(insert(messages), model, request));
+		const refusal = session.send(
+			await latest.request(insert(messages), model, request),
+		);
+		if (readComparison) {
+			expect(refusal).toBeUndefined();
+			return session.difference;
+		}
+		return refusal;
 	};
 	const at = (index: number, row: Message) => (messages: Message[]) => [
 		...messages.slice(0, index),
@@ -262,7 +289,7 @@ describe("rows another extension adds behind the plugin", () => {
 
 		// Goes red when session content is recognised only by its text with the
 		// icon: the copy would pass as another extension's row.
-		test(`${api}: a copy of a session message is refused, with or without the notice`, async () => {
+		test(`${api}: the exact comparison notices a short copy of a session message, with or without the notice`, async () => {
 			const old = user(`an old prompt with ${ICON} in it`);
 			// The host builds this one from the list, not from the content.
 			const rich = {
@@ -271,8 +298,14 @@ describe("rows another extension adds behind the plugin", () => {
 			};
 			for (const row of [old, rich])
 				for (const index of [2, 6]) {
-					const refusal = await run(api, at(index, row), undefined, [row]);
-					expect(refusal).toContain("reason=session-content");
+					const difference = await run(
+						api,
+						at(index, row),
+						undefined,
+						[row],
+						true,
+					);
+					expect(difference).toContain("reason=session-content");
 				}
 		});
 	}

@@ -1,0 +1,395 @@
+import { describe, expect, test } from "bun:test";
+import { lkgContentFields } from "@magic-context/core/hooks/magic-context/lkg-slot";
+import { PI_OMP_GLYPH_NOTICE, piEncodeGlyphText } from "./pi-dispatch-glyph";
+import { piDispatchHarm } from "./pi-dispatch-harm";
+import { piHarmCapturePrepared } from "./pi-dispatch-harm-text";
+
+const user = (content: string) => ({ role: "user", content });
+const modelReply = (content: string) => ({ role: "assistant", content });
+const result = (content: string) => ({
+	role: "toolResult",
+	content,
+	toolCallId: "call_1",
+});
+const m0 = `<session-history>${"The deployment was tested on a separate machine. ".repeat(12)}\ue0a0</session-history>`;
+const m1 =
+	"<session-history-since>Verified the rollback had no effect on saved data.</session-history-since>";
+const prompt = "The user's next question";
+const prepared = [user(m0), user(m1), result("[dropped §5§]"), user(prompt)];
+
+function snapshots(messages: unknown[]) {
+	return messages.map((message, index) => {
+		const fields = lkgContentFields(message);
+		if (!fields) throw new Error("test message must be representable");
+		return { id: String(index), fields };
+	});
+}
+
+function generate(seed: number) {
+	return (bound: number) => {
+		seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+		return (seed >>> 8) % bound;
+	};
+}
+function sample(length: number, draw = generate(60)) {
+	return Array.from({ length }, () => String.fromCharCode(97 + draw(26))).join(
+		"",
+	);
+}
+
+const removed = sample(370);
+const secret = sample(250, generate(24));
+const before = snapshots([
+	result(removed),
+	{
+		role: "assistant",
+		content: [
+			{
+				type: "thinking",
+				thinkingSignature: JSON.stringify({
+					type: "reasoning",
+					encrypted_content: secret,
+				}),
+			},
+		],
+	},
+	user(prompt),
+]);
+
+type Row = { role: string; content: string; id?: string };
+function anthropic(rows: Row[]) {
+	return {
+		messages: rows.map(({ content, ...row }) => ({
+			...row,
+			content: [{ type: "text", text: content }],
+		})),
+	};
+}
+function responses(rows: Row[]) {
+	return {
+		input: rows.map(({ role, content, id }) =>
+			role === "toolResult"
+				? {
+						type: "function_call_output",
+						call_id: id ?? "call_1",
+						output: content,
+					}
+				: { role, id, content: [{ type: "input_text", text: content }] },
+		),
+	};
+}
+function kiro(rows: Row[]) {
+	const history = rows.map(({ role, content }) =>
+		role === "assistant"
+			? { assistantResponseMessage: { content } }
+			: {
+					userInputMessage:
+						role === "toolResult"
+							? {
+									content: "",
+									userInputMessageContext: {
+										toolResults: [{ content: [{ text: content }] }],
+									},
+								}
+							: { content },
+				},
+	);
+	return {
+		conversationState: {
+			history: history.slice(0, -1),
+			currentMessage: history.at(-1),
+		},
+	};
+}
+
+const formats: Record<string, (rows: Row[]) => Record<string, unknown>> = {
+	Anthropic: anthropic,
+	Responses: responses,
+	chat: (messages) => ({ messages }),
+	Google: (rows) => ({
+		request: {
+			contents: rows.map(({ role, content }) => ({
+				role,
+				parts: [{ text: content }],
+			})),
+		},
+	}),
+	Bedrock: (rows) => ({
+		inferenceConfig: {},
+		messages: rows.map(({ role, content }) => ({
+			role,
+			content:
+				role === "toolResult"
+					? [{ toolResult: { content: [{ text: content }] } }]
+					: [{ text: content }],
+		})),
+	}),
+	Kiro: kiro,
+	"expanded continuation": (rows) => responses(rows),
+};
+
+for (const [format, transport] of Object.entries(formats)) {
+	describe(format, () => {
+		const check = (rows: Row[], returned: readonly unknown[] = prepared) =>
+			piDispatchHarm({
+				payload: transport(rows),
+				returned,
+				before,
+			});
+		test("sends edits, missing or moved rows and changed roles or IDs", () => {
+			for (const rows of [
+				[...prepared.slice(0, 3), user("A slightly different question")],
+				[...prepared, modelReply("a short reminder")],
+				[...prepared.slice(0, 2), user(prompt)],
+				[prepared[0], prepared[2], prepared[1], prepared[3]],
+				[...prepared.slice(0, 3), { ...modelReply(prompt), id: "different" }],
+			])
+				expect(check(rows)).toBeUndefined();
+		});
+		test("stops returning text as a row, JSON, split across rows, trimmed, or with icons", () => {
+			for (const pieces of [
+				[removed],
+				[JSON.stringify({ nested: [removed] })],
+				[removed.slice(0, 101), removed.slice(101)],
+				[removed.slice(71, 271)],
+				[
+					piEncodeGlyphText(
+						`${removed.slice(0, 150)}\ue0a0${removed.slice(150)}`,
+					),
+				],
+			]) {
+				expect(
+					check([...prepared.slice(0, 2), ...pieces.map(result), user(prompt)]),
+				).toEqual({ kind: "removed-text", size: 200, unit: "letters" });
+			}
+		});
+		test("stops removed encrypted reasoning and allows an extra copy of kept text", () => {
+			expect(check([...prepared, modelReply(secret)])?.kind).toBe(
+				"removed-text",
+			);
+			const kept = [...prepared, user(`kept around ${removed} in another row`)];
+			expect(check([...prepared, result(removed)], kept)).toBeUndefined();
+		});
+	});
+}
+
+test("generated single harmless edits send and one reinserted piece stops at any insertion site", () => {
+	const draw = generate(1387);
+	for (let run = 0; run < 120; run++) {
+		const piece = sample(200 + draw(370), draw);
+		const returned = [user(m0), user(m1), user("last turn")];
+		for (let n = 0; n < 8; n++)
+			returned.splice(2, 0, user(sample(30 + draw(370), draw)));
+		const index = 2 + draw(returned.length - 2);
+		const body = returned.slice();
+		body[index] = user(`${returned[index].content} ! host note`);
+		const inputs = snapshots([...returned.slice(2), result(piece)]);
+		const check = () =>
+			piDispatchHarm({ payload: { messages: body }, returned, before: inputs });
+		expect(check()).toBeUndefined();
+		body.splice(draw(body.length + 1), 0, user(piece));
+		expect(check()?.kind).toBe("removed-text");
+	}
+});
+
+test("missing or halved history stops; rewritten icons and a few rewritten words send", () => {
+	const check = (first: string, second: string) =>
+		piDispatchHarm({
+			payload: { messages: [user(first), user(second), user(prompt)] },
+			returned: prepared,
+		});
+	expect(check("", "")?.kind).toBe("summary-missing");
+	expect(check(m0.slice(0, m0.length / 2), m1)?.kind).toBe("summary-missing");
+	expect(check(m0, m1.slice(0, m1.length / 2))?.kind).toBe("summary-missing");
+	expect(
+		check(`${piEncodeGlyphText(m0)}\n\n${PI_OMP_GLYPH_NOTICE}`, m1),
+	).toBeUndefined();
+	expect(check(m0.replace("deployment", "release"), m1)).toBeUndefined();
+});
+
+test("size uses both strict bounds and charges 1,600 tokens per extra image", () => {
+	const returned = [user("before")];
+	const decision = (extra: number, contextWindow?: number, images = 0) =>
+		piDispatchHarm({
+			payload: {
+				messages: [
+					user(`before${"x".repeat(extra * 4)}`),
+					...Array.from({ length: images }, () => ({
+						type: "input_image",
+						image_url: "data:image/png;base64,very large",
+					})),
+				],
+			},
+			returned,
+			contextWindow,
+		});
+	expect(decision(1999)).toBeUndefined();
+	expect(decision(2000, 30_000)).toBeUndefined();
+	expect(decision(2001, 30_000)?.size).toBe(2001);
+	expect(decision(3999, 200_000)).toBeUndefined();
+	expect(decision(4000, 200_000)).toBeUndefined();
+	expect(decision(4001, 200_000)?.size).toBe(4001);
+	expect(decision(401, undefined)?.kind).toBeUndefined();
+	expect(decision(400, undefined, 1)).toBeUndefined();
+	expect(decision(401, undefined, 1)?.size).toBe(2001);
+	const image = { type: "image", data: "synthetic", mimeType: "image/png" };
+	expect(
+		piDispatchHarm({
+			payload: { messages: [user("before" + "x".repeat(8004))] },
+			returned: [...returned, image],
+		})?.size,
+	).toBe(2001);
+});
+
+test("the unknown envelope checks for returning text, not for history or growth", () => {
+	const check = (value: string) =>
+		piDispatchHarm({
+			payload: { unforeseenEnvelope: { value, tooLarge: "x".repeat(15_000) } },
+			returned: prepared,
+			before,
+			unknownConversation: true,
+		});
+	expect(check("new short text")).toBeUndefined();
+	expect(check(removed)?.kind).toBe("removed-text");
+});
+
+test("190 kept letters beside 10 added letters are not 200 returned letters", () => {
+	const partlyKept = sample(200);
+	const returned = [user(partlyKept.slice(0, 190))];
+	expect(
+		piDispatchHarm({
+			payload: { messages: [...returned, user(partlyKept.slice(190))] },
+			returned,
+			before: snapshots([result(partlyKept)]),
+		}),
+	).toBeUndefined();
+});
+
+test("the 40-letter minimum counts Unicode letters, not bytes or UTF-16 halves", () => {
+	const run = (count: number) => {
+		const piece = "𐐷".repeat(count);
+		return piDispatchHarm({
+			payload: { messages: [user([...piece].join("▫"))] },
+			returned: [],
+			before: snapshots([result(piece)]),
+		});
+	};
+	expect(run(39)).toBeUndefined();
+	expect(run(40)).toEqual({ kind: "removed-text", size: 40, unit: "letters" });
+});
+
+test("JSON argument values are read even when the keys resemble protocol fields", () => {
+	const earlier = {
+		role: "assistant",
+		content: [{ type: "toolCall", name: "read", arguments: { role: removed } }],
+	};
+	const kept = {
+		role: "assistant",
+		content: [{ type: "toolCall", name: "read", arguments: {} }],
+	};
+	for (const args of [{ role: removed }, JSON.stringify({ role: removed })]) {
+		expect(
+			piDispatchHarm({
+				payload: {
+					input: [{ type: "function_call", name: "read", arguments: args }],
+				},
+				returned: [kept],
+				before: snapshots([earlier]),
+			})?.kind,
+		).toBe("removed-text");
+	}
+});
+
+test("system and developer rows, protocol IDs and media bytes are not conversation text", () => {
+	const payload = {
+		messages: [
+			...prepared,
+			{ role: "system", content: `${removed}${"x".repeat(15_000)}` },
+			{ role: "developer", content: removed },
+			{
+				role: "user",
+				id: removed,
+				content: [{ type: "image", source: { data: removed } }],
+			},
+		],
+	};
+	expect(
+		piDispatchHarm({ payload, returned: prepared, before }),
+	).toBeUndefined();
+});
+
+test("large request checks avoid reading removed snapshots for a tiny change", () => {
+	const retainedText =
+		"No change to the response that has already been prepared. ".repeat(54_000);
+	const rawText =
+		"Prior command output that was removed from this conversation. ".repeat(
+			330_000,
+		);
+	const returned = [user(m0), user(m1), modelReply(retainedText)];
+	const preparedRows = returned.map(piHarmCapturePrepared);
+	const [snapshot] = snapshots([result(rawText)]);
+	let reads = 0;
+	const inputs = [
+		{
+			id: snapshot.id,
+			get fields() {
+				reads++;
+				return snapshot.fields;
+			},
+		},
+	];
+	const check = (edit: string) =>
+		piDispatchHarm({
+			payload: { messages: [...returned, user(edit)] },
+			prepared: preparedRows,
+			before: inputs,
+		});
+	let started = performance.now();
+	expect(check("Tiny host notice")).toBeUndefined();
+	const tiny = performance.now() - started;
+	expect(reads).toBe(0);
+	started = performance.now();
+	expect(check(sample(250))).toBeUndefined();
+	const large = performance.now() - started;
+	expect(reads).toBe(1);
+	if (process.env.MC_PI_HARM_BENCH)
+		console.log(
+			`Harm check: ${tiny.toFixed(2)} ms for a tiny change; ${large.toFixed(2)} ms with a 20 MB snapshot`,
+		);
+	// CI machines can suspend the process. The read counts above pin the tiny
+	// path; run with MC_PI_HARM_BENCH=1 to measure both paths on the same host.
+});
+
+test("prepared snapshots retain only the values needed after the host changes a part", () => {
+	const messages = Array.from({ length: 5_000 }, (_, index) =>
+		index % 2
+			? {
+					role: "toolResult",
+					toolCallId: `call_${index}`,
+					content: [{ type: "text", text: `output ${index}` }],
+				}
+			: {
+					role: "assistant",
+					content: [
+						{
+							type: "toolCall",
+							id: `call_${index + 1}`,
+							name: "read",
+							arguments: { path: "test.txt", nested: [{ name: "test" }] },
+						},
+					],
+				},
+	);
+	const started = performance.now();
+	const snapshot = messages.map(piHarmCapturePrepared);
+	const time = performance.now() - started;
+	if (process.env.MC_PI_HARM_BENCH)
+		console.log(
+			`Prepared text snapshots for 5000 messages: ${time.toFixed(2)} ms`,
+		);
+	const last = messages.at(-1)?.content[0];
+	if (!last || !("text" in last))
+		throw new Error("missing fixture tool result");
+	last.text = "mutated after the pass";
+	expect(snapshot.at(-1)?.values.texts).toEqual(["output 4999"]);
+});

@@ -1,4 +1,6 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
+import * as logger from "@magic-context/core/shared/logger";
+import { observePiComparison } from "./__tests__/dispatch-comparison-probe";
 import {
 	clearPiContextReceipt,
 	piBlockedDispatches,
@@ -82,6 +84,7 @@ function harness(messages: unknown[], target: object = model) {
 	let current = messages;
 	let aborts = 0;
 	const refusals: string[] = [];
+	const differences: string[] = [];
 	const ctx = { ...fakeContext(SESSION), model: target, abort: () => aborts++ };
 	registerPiGuardedContext(
 		{
@@ -99,6 +102,7 @@ function harness(messages: unknown[], target: object = model) {
 	};
 	return {
 		refusals,
+		differences,
 		get stops() {
 			return aborts + piBlockedDispatches(ctx);
 		},
@@ -108,7 +112,10 @@ function harness(messages: unknown[], target: object = model) {
 			await emit("context", { messages: [prompt] });
 		},
 		dispatch(messages: unknown[]) {
-			emit("before_provider_request", { payload: { messages } });
+			const { difference } = observePiComparison(() =>
+				emit("before_provider_request", { payload: { messages } }),
+			);
+			if (difference) differences.push(difference.detail);
 		},
 	};
 }
@@ -131,7 +138,7 @@ test("issue 683 chat history: empty and unsupported same-model reasoning rows di
 	expect(h.refusals).toEqual([]);
 });
 
-test("issue 683 chat history: a dropped non-empty assistant must refuse", async () => {
+test("issue 683 chat history: a dropped non-empty assistant differs in the exact comparison", async () => {
 	const source = [
 		header,
 		assistant([{ type: "text", text: "must survive" }], 2),
@@ -140,8 +147,8 @@ test("issue 683 chat history: a dropped non-empty assistant must refuse", async 
 	const h = harness(source);
 	await h.prepare();
 	h.dispatch([header, prompt]);
-	expect(h.stops).toBe(1);
-	expect(h.refusals[0]).toContain("prepared turn structure");
+	expect(h.differences).toHaveLength(1);
+	expect(h.differences[0]).toContain("prepared turn structure");
 });
 
 test("issue 683 chat history: supported or foreign reasoning cannot be silently omitted", () => {
@@ -178,7 +185,7 @@ test("issue 683 chat history: latest prepared user remains required after empty-
 	const h = harness([header, assistant([], 2), prompt]);
 	await h.prepare();
 	h.dispatch([header]);
-	expect(h.stops).toBe(1);
+	expect(h.differences).toHaveLength(1);
 });
 
 test("issue 683 chat history: exact tool images follow the complete consecutive result run", async () => {
@@ -214,12 +221,12 @@ test("issue 683 chat history: exact tool images follow the complete consecutive 
 	expect(h.refusals).toEqual([]);
 });
 
-test("issue 683 chat history: an image row in the wrong place must refuse", async () => {
+test("issue 683 chat history: an image row in the wrong place differs in the exact comparison", async () => {
 	const h = harness([header, call, result, prompt]);
 	await h.prepare();
 	h.dispatch([header, wireCall, image, wireResult, prompt]);
-	expect(h.stops).toBe(1);
-	expect(h.refusals[0]).toContain("prepared turn structure");
+	expect(h.differences).toHaveLength(1);
+	expect(h.differences[0]).toContain("prepared turn structure");
 });
 
 test("issue 683 chat history: image caption and bytes remain exact", () => {
@@ -270,7 +277,7 @@ test("issue 683 chat history: orphan note uses OMP's exact template from the man
 	expect(h.refusals).toEqual([]);
 });
 
-test("issue 683 chat history: an orphan note differing by one byte must refuse", async () => {
+test("issue 683 chat history: an orphan note differing by one byte differs in the exact comparison", async () => {
 	const h = harness([header, orphan, prompt]);
 	await h.prepare();
 	h.dispatch([
@@ -278,10 +285,10 @@ test("issue 683 chat history: an orphan note differing by one byte must refuse",
 		{ role: "user", content: note.replace("exact", "exAct") },
 		prompt,
 	]);
-	expect(h.stops).toBe(1);
-	expect(h.refusals[0]).toContain("comparison=content");
+	expect(h.differences).toHaveLength(1);
+	expect(h.differences[0]).toContain("comparison=content");
 	for (const privateValue of ["retired", "orphan", "old output"])
-		expect(h.refusals[0]).not.toContain(privateValue);
+		expect(h.differences[0]).not.toContain(privateValue);
 });
 
 test("issue 683 chat history: orphan error attribute and Unicode rendering match native bytes", () => {
@@ -317,7 +324,7 @@ test("issue 683 chat history: an older pass's orphan note cannot establish curre
 	await h.prepare();
 	await h.prepare([header, { ...orphan, toolCallId: "replacement" }, prompt]);
 	h.dispatch([header, { role: "user", content: note }, prompt]);
-	expect(h.stops).toBe(1);
+	expect(h.differences).toHaveLength(1);
 });
 
 test("issue 683 chat history: paired results and elevated instructions cannot borrow orphan-note equivalence", () => {
@@ -363,11 +370,11 @@ test("issue 683 chat history: raw history still refuses with a valid normalizati
 		{ role: "user", content: note },
 		prompt,
 	]);
-	expect(h.stops).toBe(1);
+	expect(h.differences).toHaveLength(1);
 	expect(h.refusals[0]).toContain("missing current receipt signature");
 });
 
-test("issue 1208: Mistral's assistant row behind a tool result is sent, and refused anywhere else", async () => {
+test("issue 1208: Mistral's assistant row behind a tool result matches; a different order sends and logs", async () => {
 	const mistral = {
 		...model,
 		provider: "mistral",
@@ -386,7 +393,18 @@ test("issue 1208: Mistral's assistant row behind a tool result is sent, and refu
 	expect(h.refusals).toEqual([]);
 	expect(h.stops).toBe(0);
 	await h.prepare();
-	h.dispatch([header, wireCall, wireResult, steer, bridge]);
-	expect(h.stops).toBe(1);
-	expect(h.refusals[0]).toContain("row=3 expectedRows=5 actualRows=5");
+	const log = spyOn(logger, "log");
+	try {
+		h.dispatch([header, wireCall, wireResult, steer, bridge]);
+		expect(h.differences).toHaveLength(1);
+		expect(h.stops).toBe(0);
+		expect(
+			log.mock.calls.some(([line]) =>
+				line.includes("OMP request sent with a difference"),
+			),
+		).toBe(true);
+	} finally {
+		log.mockRestore();
+	}
+	expect(h.differences[0]).toContain("row=3 expectedRows=5 actualRows=5");
 });

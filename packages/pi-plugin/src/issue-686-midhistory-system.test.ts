@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { observePiComparison } from "./__tests__/dispatch-comparison-probe";
 import {
 	clearPiContextReceipt,
 	piBlockedDispatches,
@@ -208,9 +209,11 @@ test("issue 686 mid-history system: resumed hidden notice is admitted on Anthrop
 			role: "system",
 			content: "not the prepared notice",
 		};
-		emit("before_provider_request", { payload: changed });
-		expect(aborts + piBlockedDispatches(ctx)).toBe(1);
-		expect(refusals[0]).toContain("comparison=content");
+		const { difference } = observePiComparison(() =>
+			emit("before_provider_request", { payload: changed }),
+		);
+		expect(difference?.detail).toContain("comparison=content");
+		expect(aborts + piBlockedDispatches(ctx)).toBe(0);
 		clearPiContextReceipt(session);
 	}
 });

@@ -369,6 +369,8 @@ function signedItemText(
 export interface PiNativeDropExpectation {
 	/** Position of the assistant message in the prepared messages. */
 	message: number;
+	/** Position among the visible text blocks of that message. */
+	textOrdinal: number;
 	/** The `[dropped §N§]` text the request must carry for this part. */
 	placeholder: string;
 	/** Text the part's own native output still holds instead, if any. */
@@ -413,7 +415,8 @@ export function piNativeDropExpectations(
 		let ordinal = 0;
 		for (const block of message.content) {
 			if (!isRecord(block) || block.type !== "text") continue;
-			const slot = slots?.[ordinal++];
+			const slot = slots?.[ordinal];
+			ordinal++;
 			if (typeof block.text !== "string" || !isPiDropPlaceholder(block.text))
 				continue;
 			const native = shared
@@ -423,6 +426,7 @@ export function piNativeDropExpectations(
 					: slot?.text;
 			expectations.push({
 				message: index,
+				textOrdinal: ordinal - 1,
 				placeholder: block.text,
 				...(native !== undefined && native !== block.text
 					? { stale: native }
@@ -472,18 +476,38 @@ export function piNativeDropWireMismatch(
 	payload: unknown,
 	expectations: readonly PiNativeDropExpectation[] | undefined,
 ): string | undefined {
+	return piNativeDropWireDifference(payload, expectations)?.detail;
+}
+
+export function piNativeDropWireDifference(
+	payload: unknown,
+	expectations: readonly PiNativeDropExpectation[] | undefined,
+	readOriginal?: (expectation: PiNativeDropExpectation) => string | undefined,
+): { detail: string; replayedChars?: number } | undefined {
 	if (!expectations?.length) return undefined;
 	const texts = wireAssistantTexts(payload);
-	for (const expected of expectations)
-		if (
-			!texts?.parts.has(expected.placeholder) ||
-			// Check joined text for stale native replay without accepting a split
-			// placeholder: the drop rewrite still emits one exact part.
-			(expected.stale !== undefined &&
-				(texts.parts.has(expected.stale) || texts.joined.has(expected.stale)))
-		)
-			return `message=${expected.message} comparison=native_drop`;
-	return undefined;
+	let difference: { detail: string; replayedChars?: number } | undefined;
+	for (const expected of expectations) {
+		const missing = !texts?.parts.has(expected.placeholder);
+		// Check joined text for stale native replay without accepting a split
+		// placeholder: the drop rewrite still emits one exact part.
+		const stale =
+			expected.stale ?? (missing ? readOriginal?.(expected) : undefined);
+		const present =
+			stale !== undefined &&
+			(texts?.parts.has(stale) || texts?.joined.has(stale));
+		if (!missing && !present) continue;
+		difference ??= {
+			detail: `message=${expected.message} comparison=native_drop`,
+		};
+		// A missing placeholder by itself does not prove that the original left
+		// the host. Require the exact stale text paired with that missing drop.
+		if (missing && present) {
+			difference.replayedChars = stale.length;
+			break;
+		}
+	}
+	return difference;
 }
 
 /** Replace one stored item in the prepared copy of a message's native history. */
