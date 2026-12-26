@@ -1041,11 +1041,8 @@ function refreshActiveEmbeddingIdentities(
                         `UPDATE embedding_identity_active SET last_active_at = ?
                          WHERE project_path = ? AND (scope, model_id) IN (VALUES ${due.map(() => "(?, ?)").join(", ")})`,
                     )
-                    .run(
-                        now,
-                        projectIdentity,
-                        ...due.flatMap(({ scope, model }) => [scope, model]),
-                    ).changes > 0,
+                    .run(now, projectIdentity, ...due.flatMap(({ scope, model }) => [scope, model]))
+                    .changes > 0,
         );
     } catch (error) {
         if (isTransientSqliteError(error)) return false;
