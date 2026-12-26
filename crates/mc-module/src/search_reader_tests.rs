@@ -227,10 +227,8 @@ fn a_search_nobody_waits_for_gives_up_its_place_in_the_queue() {
         }
         let started = Instant::now();
         while asked.load(Ordering::SeqCst) < HINTS {
-            assert!(
-                started.elapsed() < too_long,
-                "a waiting search never asked whether it is wanted"
-            );
+            let hangs = started.elapsed() > too_long;
+            assert!(!hangs, "a waiting search never asked if it is wanted"); // timing-ok: ends a hang; the count above is what is tested
             std::thread::yield_now();
         }
         assert!(answers.try_recv().is_err(), "a fifth live reader");

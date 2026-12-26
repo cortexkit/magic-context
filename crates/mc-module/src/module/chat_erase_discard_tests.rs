@@ -105,10 +105,8 @@ async fn an_erase_asks_for_the_discard_at_once_and_again_after_a_refusal() {
             if left.is_empty() {
                 break;
             }
-            assert!(
-                started.elapsed() < Duration::from_secs(60),
-                "{way}: {left:?} still wait for their discard"
-            );
+            let hangs = started.elapsed() > Duration::from_secs(60);
+            assert!(!hangs, "{way}: {left:?} still wait for their discard"); // timing-ok: ends a hang; the discard has no event to wait for
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
         let stream = retire::engram_ref(runner, harness, session);

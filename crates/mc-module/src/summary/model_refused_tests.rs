@@ -40,7 +40,7 @@ async fn the_next_model_is_asked(client: Client, case: &str) {
         .collect();
     assert!(decisions.len() >= 2, "{case}: {decisions:?}");
     assert_ne!(decisions[0], decisions[1], "{case}");
-    assert_eq!(start.elapsed(), Duration::ZERO, "{case}");
+    assert_eq!(start.elapsed(), Duration::ZERO, "{case}"); // timing-ok: tokio's paused clock, which moves only by the waits asked for
     let reports = client.report_bodies.lock().unwrap();
     assert_eq!(
         reports[0]["outcome"],
