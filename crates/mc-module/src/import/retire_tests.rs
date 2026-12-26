@@ -23,7 +23,7 @@ use crate::{
 };
 
 /// The chat id and the session ref that Third-Party Harnesses gives a chat it
-/// installs (`testdata/thalamus-import-again-v1`).
+/// installs (`testdata/thalamus-import-samples-v2.4`).
 fn installed(reply: &[u8]) -> (String, String) {
     let reply: serde_json::Value = serde_json::from_slice(reply).unwrap();
     let field = |name: &str| {
@@ -70,7 +70,7 @@ async fn imported_deleted_and_imported_again(second_import_id: Option<&str>) {
     };
     request.list.messages = 0;
     (request.destination.session, request.destination.session_ref) = installed(include_bytes!(
-        "../../testdata/thalamus-import-again-v1/first-install.reply.json"
+        "../../testdata/thalamus-import-samples-v2.4/first-install.reply.json"
     ));
     let list = || async {
         Ok(RunList {
@@ -170,7 +170,7 @@ async fn imported_deleted_and_imported_again(second_import_id: Option<&str>) {
         request.import_id = id.into();
     }
     (request.destination.session, request.destination.session_ref) = installed(include_bytes!(
-        "../../testdata/thalamus-import-again-v1/second-install.reply.json"
+        "../../testdata/thalamus-import-samples-v2.4/second-install.reply.json"
     ));
     assert!(engine.load_reply(&request).await.unwrap().is_none());
     engine
