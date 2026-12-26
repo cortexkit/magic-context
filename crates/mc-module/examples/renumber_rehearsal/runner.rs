@@ -162,6 +162,8 @@ fn counts(path: &Path, harness: &str, session: &str) -> rusqlite::Result<BTreeMa
 }
 
 #[cfg(test)]
+use mc_module::context_db::open_connection;
+#[cfg(test)]
 use mc_module::store::Durable;
 #[cfg(test)]
 #[path = "../../src/move_in/thalamus_fixture_tests.rs"]

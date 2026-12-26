@@ -17,7 +17,7 @@ pub(super) fn fixture(request: &MoveRequest) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let context = dir.path().join("context.db");
     ContextDb::create_for_tests(&context).unwrap();
-    let conn = crate::context_db::open_connection(&context, Default::default()).unwrap();
+    let conn = open_connection(&context, Default::default()).unwrap();
     let source = source(request);
     let indexed: Vec<_> = request
         .messages
