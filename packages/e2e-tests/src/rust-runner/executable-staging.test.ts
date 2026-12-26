@@ -103,10 +103,9 @@ describe("content-named child executable staging", () => {
         expect(findUnsafeBuildBinarySpawns(staged)).toHaveLength(0);
     });
 
-    it("keeps Rust-mode e2e and rig executable launches off Cargo build paths", () => {
+    it("keeps e2e and migration drill executable launches off Cargo build paths", () => {
         const root = resolve(import.meta.dir, "../../../../");
         const files = collectTypeScriptFiles(join(root, "packages/e2e-tests"));
-        files.push(join(root, "scripts/ckmc-write-probe/drive.ts"));
         const violations = files.flatMap((path) =>
             findUnsafeBuildBinarySpawns(readFileSync(path, "utf8"), path).map((line) => `${path}:${line}`),
         );

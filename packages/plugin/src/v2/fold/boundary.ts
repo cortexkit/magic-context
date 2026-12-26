@@ -97,16 +97,9 @@ export function createV2RustCompactionMarkerStrategy(
                     ),
                 };
             }
-            // THIS RECORD HAS READERS — it is not bookkeeping for its own sake.
-            // Three places read it back, and deleting the write breaks all three:
-            //   1. `trimToRecordedBoundary` below, which is what bounds the array
-            //      handed to the module on a host that wrote no compaction row;
-            //   2. the post-fold restore in src/v2/hooks/context.ts, which uses
-            //      `boundaryMessageId` to bound how much pre-cut history it puts
-            //      back behind the host's compaction cut;
-            //   3. `markerAt` / `persistedBoundaryOrdinal` in
-            //      hooks/magic-context/rust-mode-transform.ts, which report the
-            //      boundary on the coverage line and gate note-nudge publication.
+            // `trimToRecordedBoundary` uses this record when the host wrote no
+            // compaction row. The post-fold restore in src/v2/hooks/context.ts
+            // also uses it to bound the pre-cut history it restores.
             const state: PersistedCompactionMarkerState = {
                 boundaryMessageId: boundary.id,
                 // OpenCode 2 writes no summary message and no parts for it. The

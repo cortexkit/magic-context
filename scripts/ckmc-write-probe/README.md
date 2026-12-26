@@ -1,32 +1,19 @@
 # ck-mc write probe
 
-Offline write-amplification probes. They measure how many bytes ck-mc writes per transform pass and which table owns each written page. Nothing here opens a live store: the live `context.db`, `store.db` and `opencode.db` are only ever read by `cp -c` (an APFS clone), and every measurement runs against the clones.
+These scripts inspect copies of databases and SQLite write-ahead logs to
+attribute writes to tables. The driver that ran the plugin's retired Rust
+transform is gone; its recordings can still be inspected with the readers
+in this directory. For runner-hosted module fixtures, see
+`crates/mc-module/tests/notice_cost.rs`.
 
 Work files go to `$TMPDIR/magic-context/ckmc-writes` unless `CKMC_PROBE_DIR` says otherwise.
 
-## Real module, real daemon
+## Reading existing recordings
 
-```sh
-scripts/ckmc-write-probe/prep.sh golden          # clone the live stores once
-scripts/ckmc-write-probe/prep.sh run run1        # a fresh run directory from the clones
-cd scripts/ckmc-write-probe
-PROBE_RUN=$TMPDIR/magic-context/ckmc-writes/run1 \
-PROBE_SESSION=ses_... PROBE_PROJECT_ROOT=/path/to/the/session/project \
-PROBE_PIN=1 PROBE_BROCA=1 bun drive.ts
-python3 summarize.py $TMPDIR/magic-context/ckmc-writes/run1/passes.jsonl
-python3 walcommits.py $TMPDIR/magic-context/ckmc-writes/run1/data/cortexkit/magic-context/store.db
-```
-
-`drive.ts` starts a private `ckdev-subc` and `ckdev-mc` (dev-named copies of the installed binaries, or inputs from `CKMC_PROBE_CK_MC` / `CKMC_PROBE_CK_SUBC`), the hermetic historian producer when `PROBE_BROCA=1`, and drives the plugin's real Rust-mode transform with the session's messages since its newest compaction. `PROBE_PLAN` lists the passes: `first`, `defer` (no new message), `newmsg` (one new agent step), `execute` (usage above the threshold), `hard` (model switch, which changes the render identity), `historian` (usage high enough to fire the historian), `wait_historian` (let a historian run publish, then pass).
-
-Per pass it records the module's disk-write counter (`rusage.py`, macOS `proc_pid_rusage`), the WAL frames appended to each store (`walattr.py`), the owning table of every written `store.db` page, the session's row sizes (`rowinfo.py`) and the SHA-256 of the served messages.
-
-- `PROBE_PIN=1` holds a read snapshot on both stores (`pin.py`) so no checkpoint can reset a WAL. Every frame stays attributable, but checkpoint writes are deferred, so `module_bytes_written` then excludes them.
-- `PROBE_PIN=0` is the live configuration: `module_bytes_written` includes checkpoints.
-
-Confirm isolation with `lsof -p <pid>` on the probe's `ck-mc` and `ck-subc`: every regular file must be under the run directory.
-
-`PROBE_SQL_TRACE=1` also logs every write statement the plugin process runs against `context.db` to `$PROBE_RUN/sqltrace.jsonl`: the pass, the table, the columns it sets, its bound bytes, the WAL frames it appended (exact for autocommit statements under `PROBE_PIN=1`), and for each bound string of 64 KiB or more how much of it matches the same statement's previous value. `python3 sqlsum.py $PROBE_RUN` prints the per-pass summary. `pluginrows.py <context.db clone> <session prefix>...` lists the bytes per column of a session's `session_meta` and `lkg_slots` rows.
+- `summarize.py <passes.jsonl>` summarizes the old driver's per-pass counters.
+- `sqlsum.py <run directory>` summarizes the old `sqltrace.jsonl` statement log.
+- `walcommits.py <store.db copy>` reads an archived write-ahead log.
+- `pluginrows.py <context.db copy> <session prefix>...` lists per-column sizes in `session_meta` and `lkg_slots`.
 
 ## The proposed migration 63
 
