@@ -519,13 +519,18 @@ fn remove_snapshot(file: &Path) -> std::io::Result<()> {
 }
 
 /// Delete the snapshots kept for an erased chat, under `harness` or, without
-/// one, under every harness: they hold the chat's text.
+/// one, under every harness: they hold the chat's text. Only the journal
+/// names them, so one that can't be read is an error: the caller tries again
+/// instead of calling the chat deleted while its text may still be here.
 pub(crate) fn remove_kept(
     journal: &Journal,
     harness: Option<&str>,
     session: &str,
 ) -> Result<(), String> {
-    for (cut, record) in journal.contents().iter().flat_map(|all| &all.cuts) {
+    let contents = journal
+        .contents()
+        .ok_or("the move journal can't be read, so the chat's kept snapshots are unknown")?;
+    for (cut, record) in &contents.cuts {
         let Some(folder) = journal.cut_folder(cut) else {
             return Ok(());
         };

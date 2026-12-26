@@ -695,6 +695,66 @@ async fn project_removal_and_retire_delete_a_snapshot_an_aborted_move_kept() {
     }
 }
 
+/// Only the move journal names the snapshots an aborted move kept. While it
+/// can't be read, an erase that had begun fails and keeps the rest of the
+/// chat for the next try, which deletes the snapshot too.
+#[tokio::test]
+async fn a_chats_erase_waits_for_an_unreadable_move_journal() {
+    for retired in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let module = module_in(dir.path());
+        let db = module.inner.db.clone().unwrap();
+        let removal = reviewed_chats(&db);
+        let key = SessionRef::new("thalamus-harness", "opencode", "a-first");
+        let file = kept_snapshot(dir.path(), module.journal(), &key);
+        db.with_connection(|conn| {
+            if retired {
+                assert!(rows::begin_delete(conn, &key.session, "agent", 1).unwrap());
+            } else {
+                set_project_chat_progress(
+                    conn,
+                    &removal.removal_id,
+                    BOX_ID,
+                    &key.session,
+                    "started",
+                )
+                .unwrap();
+            }
+        });
+        drop((module, db));
+
+        let journal = journal::path(&dir.path().join("mc.db"));
+        let readable = std::fs::read(&journal).unwrap();
+        for damaged in [true, false] {
+            let bytes: &[u8] = if damaged { b"{" } else { &readable };
+            std::fs::write(&journal, bytes).unwrap();
+            let module = module_in(dir.path());
+            let db = module.inner.db.clone().unwrap();
+            module.hold_closed_chats().unwrap();
+            if retired {
+                module.retire().unwrap().resume().await;
+            } else {
+                let result = module
+                    .erase_reviewed_project_chats(&db, &removal, BOX_ID)
+                    .await;
+                assert_eq!(result.is_err(), damaged);
+            }
+            let notes: i64 = db
+                .with_connection(|conn| {
+                    conn.query_row(
+                        "SELECT count(*) FROM notes WHERE session_id = 'a-first'",
+                        [],
+                        |row| row.get(0),
+                    )
+                })
+                .unwrap();
+            let state = format!("retired: {retired}, damaged: {damaged}");
+            assert_eq!(file.exists(), damaged, "{state}");
+            assert_eq!(notes, i64::from(damaged), "{state}");
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn chat_erase_deletes_a_snapshot_an_aborted_move_kept() {
     let dir = tempfile::tempdir().unwrap();
