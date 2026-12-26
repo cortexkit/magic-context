@@ -84,8 +84,9 @@ async fn a_slot_whose_worker_is_gone_is_made_anew() {
     f.module.idle_foreground(f.key()).await.unwrap();
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_summary_run_that_panicked_has_ended() {
+/// A chat with enough unsummarized messages that a notice near the threshold
+/// starts a summary run, which ends at its first question to routing.
+async fn chat_due_a_summary() -> Fixture {
     let f = Fixture::new("head", false).await;
     let long = |ordinal: u64| {
         let words = PartBody::Text {
@@ -103,6 +104,45 @@ async fn a_summary_run_that_panicked_has_ended() {
     entries.extend((5..=28).map(long));
     *f.client().entries.lock().unwrap() = entries;
     *f.client().panics_in.lock().unwrap() = "select";
+    f
+}
+
+/// The run goes on without the worker that started it, and nothing else would
+/// say that its result was lost.
+#[tokio::test(start_paused = true)]
+async fn a_summary_run_whose_worker_is_gone_is_named_in_the_log() {
+    let f = chat_due_a_summary().await;
+    // The run is still reading the transcript when its worker goes.
+    *f.client().read_delay.lock().unwrap() = Duration::from_secs(1);
+    let log = crate::test_log::capture();
+    let running = || *f.module.inner.summaries_running.lock().unwrap();
+    f.enqueue_notice(1, None, Some(75_000));
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while running() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        lose_worker(&f);
+        while running() > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the run starts and ends");
+    let log = log.text();
+    let dropped: Vec<_> = log
+        .lines()
+        .filter(|line| line.contains("a summary run's result is dropped"))
+        .collect();
+    assert_eq!(dropped.len(), 1, "{log}");
+    assert!(
+        dropped[0].contains("WARN") && dropped[0].contains("from_ordinal="),
+        "{log}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_summary_run_that_panicked_has_ended() {
+    let f = chat_due_a_summary().await;
     let log = crate::test_log::capture();
     f.enqueue_notice(1, None, Some(75_000));
     tokio::time::timeout(Duration::from_secs(60), f.module.idle_foreground(f.key()))

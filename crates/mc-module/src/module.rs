@@ -2741,8 +2741,23 @@ fn start_registered_summary<C: RunnerClient + Router + Send + Sync + 'static>(
                     "the summary run panicked".to_owned(),
                 ))
             });
-        if let Some(worker) = worker.upgrade() {
-            let _ = worker.send(Job::SummaryFinished(Box::new(result), counted));
+        let summarized = matches!(result, Ok(Some(_)));
+        let delivered = worker.upgrade().is_some_and(|worker| {
+            worker
+                .send(Job::SummaryFinished(Box::new(result), counted))
+                .is_ok()
+        });
+        if !delivered {
+            // A worker that ended while the run went on, as after a panic, is
+            // followed by one that doesn't know of the run. What it paid for
+            // is lost, and the messages are summarized again.
+            tracing::warn!(
+                session = %request.session.session,
+                from_ordinal = %request.from,
+                until_ordinal = %request.until,
+                %summarized,
+                "ck-mc: session: a summary run's result is dropped: the worker that started it is gone"
+            );
         }
         *inner.summaries_running.lock().expect("summary count") -= 1;
     }));
