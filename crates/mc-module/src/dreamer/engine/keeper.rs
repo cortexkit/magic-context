@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::dreamer::cron;
-use crate::dreamer::tasks::keeper::{daily_list, finalize, lines::Lines, select, session};
+use crate::dreamer::tasks::keeper::{daily_list, finalize, proposals, select, session};
 use chrono::{DateTime, Local, NaiveDate};
 use rusqlite::{params, OptionalExtension};
 
@@ -209,7 +209,9 @@ impl Engine {
         if !self.keeper_listed(work.project, work.settings) || !authorize() {
             return Ok(());
         }
-        recheck_proposal_watches(work.db, work.project, &pass.lines, &memory_reader)?;
+        // Before this pass plans its groups of memories, so a closed
+        // proposal's memory can be selected again tonight.
+        proposals::recheck_watches(work.db, work.project, Some(&pass.lines), &memory_reader)?;
 
         let night = select::Night {
             run: &active.run,
@@ -449,35 +451,11 @@ fn finish_pass(db: &ContextDb, run: &str) -> Result<(), String> {
     .map_err(|error| error.to_string())
 }
 
-// Closes open proposals whose watched files changed since they were listed,
-// before this pass plans its groups of memories, so a closed proposal's memory can be
-// selected again tonight.
-fn recheck_proposal_watches(
-    db: &ContextDb,
-    project: &str,
-    lines: &Lines,
-    reader: &crate::memory_profile::visibility::Reader,
-) -> Result<(), String> {
-    db.with_connection(|conn| -> rusqlite::Result<Result<(), String>> {
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        if let Err(error) = crate::dreamer::tasks::keeper::proposals::recheck_watches(
-            &tx,
-            project,
-            Some(lines),
-            reader,
-        ) {
-            return Ok(Err(error));
-        }
-        tx.commit()?;
-        Ok(Ok(()))
-    })
-    .map_err(|error| error.to_string())?
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::dreamer::run::tests::{dispatch_fence::DispatchFence, Client};
+    use crate::dreamer::tasks::keeper::lines::Lines;
     use chrono::TimeZone;
 
     fn at(day: u32, hour: u32) -> i64 {

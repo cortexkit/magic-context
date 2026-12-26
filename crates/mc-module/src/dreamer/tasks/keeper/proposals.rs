@@ -1,5 +1,7 @@
 //! Read and answer the keeper's local proposals through `ctx_memory`.
 
+use std::collections::HashSet;
+
 use chrono::NaiveDate;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::{json, Value};
@@ -8,8 +10,9 @@ use super::finalize::{self, Change, Saved, State};
 use super::gate::{self, Kind, Row, TextError, Verdict};
 use super::lines::Lines;
 use super::mirror::WatchedFile;
-use super::session::display;
+use super::session::{atomic, display};
 use super::siblings::{self, Siblings};
+use crate::context_db::ContextDb;
 use crate::memory_categories::Categories;
 use crate::memory_profile::visibility::Reader;
 use crate::summary::two_pass::envelope::end_of_date_ms;
@@ -586,38 +589,62 @@ pub(crate) fn accept(
     ))
 }
 
+/// The open proposals the reader may see, each with its stored watches.
+fn watches(
+    conn: &Connection,
+    project: &str,
+    reader: &Reader,
+) -> rusqlite::Result<Vec<(i64, String)>> {
+    conn.prepare_cached(
+        "SELECT proposal_id,watched_files_json FROM keeper_proposals p
+           JOIN memories m ON m.id=p.memory_id
+          WHERE p.project_id=?1 AND p.status='open' AND m.level='project' AND m.owner_id=?1
+            AND mc_memory_visible(m.category,m.sensitive,?2)
+            AND (p.survivor_id IS NULL OR EXISTS (SELECT 1 FROM memories s WHERE s.id=p.survivor_id
+              AND s.level='project' AND s.owner_id=?1 AND mc_memory_visible(s.category,s.sensitive,?2)))",
+    )?
+    .query_map(params![project, reader.sql_arg()], |row| {
+        Ok((row.get(0)?, row.get(1)?))
+    })?
+    .collect()
+}
+
 /// Close proposals whose evidence no longer matches before nightly selection.
 /// The existing keeper state retains those watches so selection sees the change.
+///
+/// The files are read and hashed while the store is free for others, and only
+/// a night that found a changed one writes.
 pub(crate) fn recheck_watches(
-    tx: &Transaction<'_>,
+    db: &ContextDb,
     project: &str,
     lines: Option<&Lines>,
     reader: &Reader,
 ) -> Result<(), String> {
-    let watched = {
-        let mut query = tx.prepare_cached(
-            "SELECT proposal_id,watched_files_json FROM keeper_proposals p
-              JOIN memories m ON m.id=p.memory_id
-             WHERE p.project_id=?1 AND p.status='open' AND m.level='project' AND m.owner_id=?1
-               AND mc_memory_visible(m.category,m.sensitive,?2)
-               AND (p.survivor_id IS NULL OR EXISTS (SELECT 1 FROM memories s WHERE s.id=p.survivor_id
-                 AND s.level='project' AND s.owner_id=?1 AND mc_memory_visible(s.category,s.sensitive,?2)))",
-        ).map_err(display)?;
-        let rows = query
-            .query_map(params![project, reader.sql_arg()], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-            })
-            .map_err(display)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(display)?
-    };
+    let watched = db
+        .with_connection(|conn| watches(conn, project, reader))
+        .map_err(display)?;
+    let mut changed = Vec::new();
     for (number, raw) in watched {
         let files: Vec<WatchedFile> = serde_json::from_str(&raw).map_err(display)?;
         if !gate::watched_unchanged(&files, lines) {
-            close(tx, number, "superseded")?;
+            changed.push((number, raw));
         }
     }
-    Ok(())
+    if changed.is_empty() {
+        return Ok(());
+    }
+    atomic(db, |tx| {
+        // Leave alone what was answered, hidden or given other watches while
+        // the files were read.
+        let still: HashSet<_> = watches(tx, project, reader)
+            .map_err(display)?
+            .into_iter()
+            .collect();
+        for proposal in changed.iter().filter(|proposal| still.contains(*proposal)) {
+            close(tx, proposal.0, "superseded")?;
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]

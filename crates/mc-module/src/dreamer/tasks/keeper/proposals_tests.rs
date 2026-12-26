@@ -674,9 +674,7 @@ fn watched_file_changes_close_the_proposal_at_accept_or_at_the_nightly_check() {
         };
         assert!(watched.unchanged(&lines.shown));
         let number = f.proposal(1, "retire", json!({}), &[watched]);
-        let tx = f.conn.transaction().unwrap();
-        recheck_watches(&tx, PROJECT, Some(&lines), &reader()).unwrap();
-        tx.commit().unwrap();
+        recheck_watches(&f.db(), PROJECT, Some(&lines), &reader()).unwrap();
         assert_eq!(f.status(number), "open");
         assert!(
             gate::row(&f.conn, PROJECT, 1, &reader())
@@ -686,9 +684,7 @@ fn watched_file_changes_close_the_proposal_at_accept_or_at_the_nightly_check() {
         );
         std::fs::write(path, "changed bytes").unwrap();
         if nightly {
-            let tx = f.conn.transaction().unwrap();
-            recheck_watches(&tx, PROJECT, Some(&lines), &reader()).unwrap();
-            tx.commit().unwrap();
+            recheck_watches(&f.db(), PROJECT, Some(&lines), &reader()).unwrap();
         } else {
             let policy = Policy {
                 lines: Some(&lines),
@@ -714,6 +710,69 @@ fn watched_file_changes_close_the_proposal_at_accept_or_at_the_nightly_check() {
         let files: Vec<WatchedFile> = serde_json::from_str(&watched).unwrap();
         assert!(!gate::watched_unchanged(&files, Some(&lines)));
     }
+}
+
+/// The nightly check reads the files while others can write, writes nothing
+/// when no file changed, and leaves alone what changed while it looked.
+#[test]
+fn the_nightly_check_takes_the_store_only_to_close_what_is_still_open() {
+    use super::super::mirror::BEFORE_CHECK;
+    use crate::dreamer::tasks::keeper::lines::Line;
+    use sha2::{Digest, Sha256};
+    let f = Fixture::new();
+    let lines = Lines {
+        live: Vec::new(),
+        shown: vec![Line {
+            name: "main".into(),
+            worktree: canonicalize_for_git(f._root.path()).unwrap(),
+            commit: "abc".into(),
+        }],
+    };
+    let file = |name: &str| WatchedFile {
+        line: "main".into(),
+        path: name.into(),
+        sha256: format!("{:x}", Sha256::digest("original")),
+    };
+    let numbers: Vec<i64> = (1..=4)
+        .map(|id| {
+            let name = format!("proof-{id}.txt");
+            std::fs::write(f._root.path().join(&name), "original").unwrap();
+            f.memory(id, "swe:architecture", &format!("Memory text {id}."));
+            f.proposal(id, "retire", json!({}), &[file(&name)])
+        })
+        .collect();
+    let db = f.db();
+    let work = db.with_connection(crate::sql_work::SqlWork::watch);
+    recheck_watches(&db, PROJECT, Some(&lines), &reader()).unwrap();
+    let quiet = work.take();
+    assert_eq!(quiet.running("BEGIN"), 0, "{:?}", quiet.statements);
+    assert_eq!(quiet.statements.len(), 1, "{:?}", quiet.statements);
+
+    // Three files changed. Meanwhile the first proposal is declined and the
+    // second gets a new look with the file as it is now.
+    for id in 1..=3 {
+        std::fs::write(f._root.path().join(format!("proof-{id}.txt")), "changed").unwrap();
+    }
+    let other = f.db();
+    other
+        .with_connection(|conn| conn.busy_timeout(std::time::Duration::ZERO))
+        .unwrap();
+    let mut meanwhile = Some(format!(
+        "UPDATE keeper_proposals SET status='declined' WHERE proposal_id={};
+         UPDATE keeper_proposals SET watched_files_json='[]' WHERE proposal_id={};",
+        numbers[0], numbers[1]
+    ));
+    BEFORE_CHECK.set(Some(Box::new(move || {
+        if let Some(sql) = meanwhile.take() {
+            other
+                .with_connection(|conn| conn.execute_batch(&sql))
+                .expect("the store is free");
+        }
+    })));
+    recheck_watches(&db, PROJECT, Some(&lines), &reader()).unwrap();
+    BEFORE_CHECK.set(None);
+    let statuses: Vec<String> = numbers.iter().map(|number| f.status(*number)).collect();
+    assert_eq!(statuses, ["declined", "open", "superseded", "open"]);
 }
 
 #[test]

@@ -140,10 +140,29 @@ impl WatchedFile {
     /// Missing lines and files, links, and files over the size cap all count
     /// as changes. The caller treats a failed project lookup as no lines.
     pub(crate) fn unchanged(&self, current: &[Line]) -> bool {
+        #[cfg(test)]
+        before_check();
         relative(&self.path)
             && find_line(current, &self.line)
                 .and_then(|line| read_small(&line.worktree, &self.path).ok().flatten())
                 .is_some_and(|bytes| hash(&bytes) == self.sha256)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What a test does each time this thread is about to check a watched
+    /// file: whatever another part of the module could do at that moment.
+    pub(super) static BEFORE_CHECK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn before_check() {
+    // Taken out while it runs, so it may check files itself.
+    if let Some(mut act) = BEFORE_CHECK.take() {
+        act();
+        BEFORE_CHECK.set(Some(act));
     }
 }
 
