@@ -12,10 +12,10 @@ const CHUNKS: i64 = 7;
 const QUERY: [f32; 12] = [1., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0.];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct BlobCounts {
-    read: i64,
+pub(super) struct BlobCounts {
+    pub(super) read: i64,
     live: usize,
-    peak: usize,
+    pub(super) peak: usize,
 }
 
 thread_local! {
@@ -55,6 +55,13 @@ impl Drop for CountedBlob {
             }
         });
     }
+}
+
+/// The vectors `search` reads on this thread, and how many it holds at once.
+pub(super) fn counting<T>(search: impl FnOnce() -> T) -> (T, BlobCounts) {
+    COUNTS.set(Some(BlobCounts::default()));
+    let answer = search();
+    (answer, COUNTS.take().unwrap())
 }
 
 fn semantic(vector: &[f32]) -> Semantic<'_> {

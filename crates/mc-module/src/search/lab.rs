@@ -755,8 +755,9 @@ impl History {
             timing.check()?;
         }
         let commit_limit = 3 * multiplier;
+        let keep = NEWEST_RANK_LIMIT.max(rerank_pool.unwrap_or(0));
         let mut halves = rerank_pool.is_some().then(sources::Halves::default);
-        let mut commits = if summaries_only {
+        let commits = if summaries_only {
             Vec::new()
         } else {
             sources::ranked_commits(
@@ -764,14 +765,13 @@ impl History {
                 project,
                 query,
                 depth,
+                keep,
                 dates,
                 semantic,
                 halves.as_mut(),
                 timing,
             )
         };
-        let keep = NEWEST_RANK_LIMIT.max(rerank_pool.unwrap_or(0));
-        commits.truncate(keep);
         for (group, source) in [
             (&mut found.summaries, conn),
             (&mut found.people, copy.people),

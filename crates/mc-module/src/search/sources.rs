@@ -105,6 +105,40 @@ fn vectors<K: Ord + rusqlite::types::FromSql>(
     };
     read().unwrap_or_default()
 }
+
+/// How close each vector `sql` selects is to `query`, with what `key` reads
+/// of its row. `sql` selects the vector as its first column. Vectors are
+/// scored as SQLite reads them, so one is held at a time, and a search that
+/// is cut short stops between two of them. `go_on` can end the read early;
+/// a failed read gives nothing, even if earlier rows scored.
+fn scores<K>(
+    conn: &Connection,
+    sql: &str,
+    bindings: impl rusqlite::Params,
+    query: &[f32],
+    key: impl Fn(&rusqlite::Row<'_>) -> rusqlite::Result<K>,
+    go_on: impl Fn() -> bool,
+) -> Vec<(K, f64)> {
+    let read = || -> rusqlite::Result<Vec<(K, f64)>> {
+        let mut statement = conn.prepare_cached(sql)?;
+        let mut rows = statement.query(bindings)?;
+        let mut scored = Vec::new();
+        let mut read = 0_usize;
+        while let Some(row) = rows.next()? {
+            if read.is_multiple_of(128) && !go_on() {
+                break;
+            }
+            read += 1;
+            let blob: VectorBlob = row.get(0)?;
+            if let Some(vector) = embedding::decode(blob.as_ref()) {
+                scored.push((key(row)?, embedding::similarity(query, &vector)));
+            }
+        }
+        Ok(scored)
+    };
+    read().unwrap_or_default()
+}
+
 /// Memory full-text candidates read before ranking.
 const MEMORY_FTS_CANDIDATES: usize = 50;
 const MAX_NOTE_KEYWORD_SCORE: f64 = 3.5;
@@ -559,9 +593,9 @@ fn search_memories_inner(
     }
     let mut meaning: BTreeMap<i64, f64> = BTreeMap::new();
     if let Some(semantic) = semantic {
-        let stored: BTreeMap<i64, Vec<f32>> = vectors(
+        meaning.extend(scores(
             conn,
-            "SELECT e.memory_id, e.embedding FROM memory_embeddings e
+            "SELECT e.embedding, e.memory_id FROM memory_embeddings e
                JOIN memories m ON m.id = e.memory_id
               WHERE m.id IN (SELECT value FROM json_each(?1)) AND e.model_id = ?2",
             params![
@@ -569,12 +603,10 @@ fn search_memories_inner(
                     .unwrap(),
                 semantic.model_id
             ],
-        );
-        for memory in &memories {
-            if let Some(vector) = stored.get(&memory.id) {
-                meaning.insert(memory.id, embedding::similarity(semantic.vector, vector));
-            }
-        }
+            semantic.vector,
+            |row| row.get::<_, i64>(1),
+            || true,
+        ));
     }
     if let Some(halves) = halves {
         let half = |scores: &BTreeMap<i64, f64>, factor: f64, match_type: &'static str| {
@@ -859,18 +891,42 @@ pub fn search_commits(
     semantic: Option<Semantic<'_>>,
     halves: Option<&mut Halves<CommitHit>>,
 ) -> Vec<CommitHit> {
-    let mut hits = ranked_commits(conn, project, query, limit, dates, semantic, halves, None);
-    hits.truncate(limit);
-    hits
+    ranked_commits(
+        conn, project, query, limit, limit, dates, semantic, halves, None,
+    )
 }
 
-/// The commit ranking before the page cutoff, for the lab's date ordering.
+/// A commit's sha, its score and which halves matched it.
+type RankedCommit<'a> = (&'a str, f64, &'static str);
+
+/// Best score first, then the newest by `times`; then cut to `keep`. The sort
+/// is stable, so commits that tie on both stay in the order given.
+fn best_commits<'a>(
+    mut ranked: Vec<RankedCommit<'a>>,
+    times: &BTreeMap<String, i64>,
+    keep: usize,
+) -> Vec<RankedCommit<'a>> {
+    ranked.sort_by(|left, right| {
+        right
+            .1
+            .partial_cmp(&left.1)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| times[right.0].cmp(&times[left.0]))
+    });
+    ranked.truncate(keep);
+    ranked
+}
+
+/// The best `keep` commits. `limit` sets how many full-text matches are
+/// ranked; it can differ from `keep` in a history search (`search/lab.rs`),
+/// which orders what it keeps by date afterwards.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn ranked_commits(
     conn: &Connection,
     project: &str,
     query: &str,
     limit: usize,
+    keep: usize,
     dates: Option<DateRange>,
     semantic: Option<Semantic<'_>>,
     halves: Option<&mut Halves<CommitHit>>,
@@ -928,10 +984,15 @@ pub(super) fn ranked_commits(
         .enumerate()
         .map(|(rank, row)| (row.0.clone(), 1.0 / (rank as f64 + 1.0)))
         .collect();
-    let mut commits: BTreeMap<String, (String, String, i64)> = rows
-        .into_iter()
-        .map(|(sha, short_sha, message, committed_at)| (sha, (short_sha, message, committed_at)))
-        .collect();
+    // When each candidate was committed, and its texts once they are known. A
+    // commit found by meaning alone is ranked without them: only a few of the
+    // commits whose vectors score above 0 are shown.
+    let mut times: BTreeMap<String, i64> = BTreeMap::new();
+    let mut texts: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for (sha, short_sha, message, committed_at) in rows {
+        times.insert(sha.clone(), committed_at);
+        texts.insert(sha, (short_sha, message));
+    }
     let mut meaning: BTreeMap<String, f64> = BTreeMap::new();
     if let (Some(timing), Some(started)) = (timing.as_deref_mut(), words_started) {
         timing.fts += started.elapsed();
@@ -939,49 +1000,79 @@ pub(super) fn ranked_commits(
             return Vec::new();
         }
     }
+    let meaning_started = timing.as_ref().map(|_| Instant::now());
     if let Some(semantic) = semantic {
-        let meaning_started = timing.as_ref().map(|_| Instant::now());
-        let stored: BTreeMap<String, Vec<f32>> = vectors(
+        // The dates choose the commits before any vector is read. The
+        // `CROSS JOIN` fixes that order, which SQLite would otherwise pick
+        // from the store's statistics.
+        let scored = scores(
             conn,
-            "SELECT e.sha, e.embedding FROM git_commit_embeddings e
-               JOIN git_commits c ON c.project_path = e.project_path AND c.sha = e.sha
-              WHERE c.project_path = ?1 AND e.model_id = ?2",
-            params![project, semantic.model_id],
+            "SELECT e.embedding, c.sha, c.committed_at FROM git_commits c
+               CROSS JOIN git_commit_embeddings e ON e.project_path = c.project_path AND e.sha = c.sha
+              WHERE c.project_path = ?1 AND c.committed_at BETWEEN ?3 AND ?4 AND e.model_id = ?2",
+            params![project, semantic.model_id, from, to],
+            semantic.vector,
+            |row| Ok((row.get::<_, String>(1)?, row.get::<_, i64>(2)?)),
+            || timing.as_ref().is_none_or(|timing| timing.check().is_ok()),
         );
-        for (index, (sha, vector)) in stored.iter().enumerate() {
-            if index.is_multiple_of(128)
-                && timing
-                    .as_ref()
-                    .is_some_and(|timing| timing.check().is_err())
-            {
-                break;
-            }
-            let similarity = embedding::similarity(semantic.vector, vector);
+        for ((sha, committed_at), similarity) in scored {
             if similarity > 0.0 {
-                meaning.insert(sha.clone(), similarity);
+                times.insert(sha.clone(), committed_at);
+                meaning.insert(sha, similarity);
             }
         }
-        // Commits found by meaning alone, read in one statement as the plugin
-        // does; the date range applies to them too.
-        if timing.as_ref().is_none_or(|timing| timing.check().is_ok())
-            && meaning.keys().any(|sha| !commits.contains_key(sha))
-        {
-            let read_all = || -> rusqlite::Result<Vec<Row>> {
-                let mut statement = conn.prepare_cached(
-                    "SELECT sha, short_sha, message, committed_at FROM git_commits
-                      WHERE project_path = ?1 AND committed_at BETWEEN ?2 AND ?3",
-                )?;
-                let rows = statement.query_map(params![project, from, to], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-                })?;
-                rows.collect()
-            };
-            for (sha, short_sha, message, committed_at) in read_all().unwrap_or_default() {
-                if meaning.contains_key(&sha) && !commits.contains_key(&sha) {
-                    commits.insert(sha, (short_sha, message, committed_at));
-                }
-            }
-        }
+    }
+    let half = |scores: &BTreeMap<String, f64>, factor: f64, match_type: &'static str| {
+        let ranked = times
+            .keys()
+            .filter_map(|sha| {
+                let score = scores.get(sha)? * factor;
+                (score > 0.0).then_some((sha.as_str(), score, match_type))
+            })
+            .collect();
+        best_commits(ranked, &times, HALF_LIMIT)
+    };
+    let (words_half, meaning_half) = if halves.is_some() {
+        (
+            half(&fts_scores, SINGLE_SOURCE_PENALTY, "fts"),
+            half(&meaning, 1.0, "semantic"),
+        )
+    } else {
+        Default::default()
+    };
+    let hits = best_commits(
+        times
+            .keys()
+            .filter_map(|sha| {
+                let (score, match_type) =
+                    hybrid(meaning.get(sha).copied(), fts_scores.get(sha).copied())?;
+                Some((sha.as_str(), score, match_type))
+            })
+            .collect(),
+        &times,
+        keep,
+    );
+    let untold: BTreeSet<&str> = [&words_half, &meaning_half, &hits]
+        .into_iter()
+        .flatten()
+        .map(|(sha, ..)| *sha)
+        .filter(|sha| !texts.contains_key(*sha))
+        .collect();
+    if !untold.is_empty() {
+        let read = || -> rusqlite::Result<Vec<(String, (String, String))>> {
+            let mut statement = conn.prepare_cached(
+                "SELECT c.sha, c.short_sha, c.message FROM json_each(?2) AS wanted
+                   CROSS JOIN git_commits c ON c.project_path = ?1 AND c.sha = wanted.value",
+            )?;
+            let wanted = serde_json::to_string(&untold).expect("shas serialize");
+            let rows = statement.query_map(params![project, wanted], |row| {
+                Ok((row.get(0)?, (row.get(1)?, row.get(2)?)))
+            })?;
+            rows.collect()
+        };
+        texts.extend(read().unwrap_or_default());
+    }
+    if semantic.is_some() {
         if let (Some(timing), Some(started)) = (timing, meaning_started) {
             timing.vector += started.elapsed();
             if timing.check().is_err() {
@@ -989,54 +1080,27 @@ pub(super) fn ranked_commits(
             }
         }
     }
-    if let Some(halves) = halves {
-        let half = |scores: &BTreeMap<String, f64>, factor: f64, match_type: &'static str| {
-            let hits = commits
-                .iter()
-                .filter_map(|(sha, (short_sha, message, committed_at))| {
-                    let score = scores.get(sha)? * factor;
-                    (score > 0.0).then(|| CommitHit {
-                        sha: sha.clone(),
-                        short_sha: short_sha.clone(),
-                        committed_at: *committed_at,
-                        content: preview(message),
-                        score,
-                        match_type,
-                    })
+    let told = |ranked: Vec<RankedCommit<'_>>| -> Vec<CommitHit> {
+        ranked
+            .into_iter()
+            .filter_map(|(sha, score, match_type)| {
+                let (short_sha, message) = texts.get(sha)?;
+                Some(CommitHit {
+                    sha: sha.to_owned(),
+                    short_sha: short_sha.clone(),
+                    committed_at: times[sha],
+                    content: preview(message),
+                    score,
+                    match_type,
                 })
-                .collect();
-            rank_half(
-                hits,
-                |hit| hit.score,
-                |left, right| right.committed_at.cmp(&left.committed_at),
-            )
-        };
-        halves.words = half(&fts_scores, SINGLE_SOURCE_PENALTY, "fts");
-        halves.meaning = half(&meaning, 1.0, "semantic");
-    }
-    let mut hits: Vec<CommitHit> = commits
-        .into_iter()
-        .filter_map(|(sha, (short_sha, message, committed_at))| {
-            let (score, match_type) =
-                hybrid(meaning.get(&sha).copied(), fts_scores.get(&sha).copied())?;
-            Some(CommitHit {
-                sha,
-                short_sha,
-                committed_at,
-                content: preview(&message),
-                score,
-                match_type,
             })
-        })
-        .collect();
-    hits.sort_by(|left, right| {
-        right
-            .score
-            .partial_cmp(&left.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(right.committed_at.cmp(&left.committed_at))
-    });
-    hits
+            .collect()
+    };
+    if let Some(halves) = halves {
+        halves.words = told(words_half);
+        halves.meaning = told(meaning_half);
+    }
+    told(hits)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1302,10 +1366,12 @@ pub(super) fn search_chunks_in_project(
     )
 }
 
+/// A stored vector as SQLite returns it. Tests count how many are read and
+/// how many are held at once.
 #[cfg(not(test))]
-type ChunkBlob = Vec<u8>;
+type VectorBlob = Vec<u8>;
 #[cfg(test)]
-use chunk_tests::CountedBlob as ChunkBlob;
+use chunk_tests::CountedBlob as VectorBlob;
 
 fn search_chunks_scoped(
     conn: &Connection,
@@ -1319,7 +1385,15 @@ fn search_chunks_scoped(
     if limit == 0 {
         return Vec::new();
     }
-    type Row = (i64, String, i64, i64, ChunkBlob, (i64, i64), Option<String>);
+    type Row = (
+        i64,
+        String,
+        i64,
+        i64,
+        VectorBlob,
+        (i64, i64),
+        Option<String>,
+    );
     let read = || -> rusqlite::Result<BTreeMap<i64, ChunkHit>> {
         // A time from a row the indexer has marked out of date can belong to
         // another message, so a dated search ends before the first such row.

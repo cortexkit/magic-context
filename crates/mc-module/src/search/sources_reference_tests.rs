@@ -283,6 +283,150 @@ fn named_memories_are_looked_up_by_their_key() {
     );
 }
 
+/// Commits of a project among another's: their dates, messages and vectors
+/// repeat, so ranks tie and some matches have no vector.
+fn commits(count: i64, always_close: bool) -> Connection {
+    let conn = crate::context_db::ContextDb::fresh_in_memory();
+    let mut seed = Seed(0x9e37_79b9_7f4a_7c15);
+    conn.execute_batch("BEGIN").unwrap();
+    for number in 0..count {
+        for project in [PROJECT, "pj-b"] {
+            // Not in the order of the dates.
+            let sha = format!("{:040x}", (number * 7_919) % 1_000_003);
+            conn.execute(
+                "INSERT INTO git_commits (sha, project_path, short_sha, message, author, committed_at, indexed_at)
+                 VALUES (?1, ?2, ?3, ?4, 'a', ?5, 1)",
+                params![sha, project, &sha[33..], seed.text(), number / 3 * DAY / 4],
+            )
+            .unwrap();
+            let vector = if always_close {
+                Some(embedding::encode(&[1.0, 0.0, -1.0, number as f32]))
+            } else {
+                seed.vector()
+            };
+            if let Some(vector) = vector {
+                conn.execute(
+                    "INSERT INTO git_commit_embeddings (project_path, sha, embedding, model_id, created_at)
+                     VALUES (?1, ?2, ?3, ?4, 1)",
+                    params![project, sha, vector, MODEL],
+                )
+                .unwrap();
+            }
+        }
+    }
+    conn.execute_batch("COMMIT; ANALYZE;").unwrap();
+    conn
+}
+
+#[test]
+fn commits_scored_within_their_dates_rank_as_when_all_were_read() {
+    let conn = commits(900, false);
+    let query_vector = [1.0, 0.0, -1.0, 0.0];
+    let mut found = 0;
+    for project in [PROJECT, "pj-none"] {
+        for query in ["alpha", "alpha beta", "ph", "残差", "nothing", " "] {
+            for dates in DATES {
+                for semantic in [None, Some(semantic(&query_vector))] {
+                    for (limit, keep) in [(10, 10), (30, 30), (75, 75), (12, 1_000), (0, 10)] {
+                        let mut before = Halves::default();
+                        let mut expected = ranked_commits_reading_everything(
+                            &conn,
+                            project,
+                            query,
+                            limit,
+                            dates,
+                            semantic,
+                            Some(&mut before),
+                            None,
+                        );
+                        expected.truncate(keep);
+                        let mut halves = Halves::default();
+                        let answer = ranked_commits(
+                            &conn,
+                            project,
+                            query,
+                            limit,
+                            keep,
+                            dates,
+                            semantic,
+                            Some(&mut halves),
+                            None,
+                        );
+                        let case = format!("{project} {query:?} {limit}/{keep} {dates:?}");
+                        assert_eq!(answer, expected, "{case}");
+                        for (hit, expected) in answer.iter().zip(&expected) {
+                            assert_eq!(bits(hit.score), bits(expected.score), "{case}");
+                        }
+                        assert_eq!(
+                            (&halves.words, &halves.meaning),
+                            (&before.words, &before.meaning),
+                            "{case}"
+                        );
+                        if keep == limit {
+                            let alone =
+                                search_commits(&conn, project, query, limit, dates, semantic, None);
+                            assert_eq!(alone, expected, "{case}");
+                        }
+                        found += answer.len();
+                    }
+                }
+            }
+        }
+    }
+    assert!(found > 2_000, "{found}");
+}
+
+thread_local! {
+    static MESSAGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Every commit is close to the query, and still a search reads the vectors
+/// its dates allow, one at a time, and the messages it may show.
+#[test]
+fn a_commit_search_reads_the_vectors_of_its_dates_and_the_messages_it_shows() {
+    const COUNT: i64 = 2_000;
+    let mut conn = commits(COUNT, true);
+    let query_vector = [1.0, 0.0, -1.0, 0.0];
+    let dates = DateRange {
+        from: 20 * DAY,
+        to: 21 * DAY - 1,
+    };
+    // Three commits every quarter of a day.
+    for (dates, vectors) in [(None, COUNT), (Some(dates), 12)] {
+        for with_halves in [false, true] {
+            MESSAGES.set(0);
+            conn.trace_v2(
+                TraceEventCodes::SQLITE_TRACE_ROW,
+                Some(|event: TraceEvent<'_>| {
+                    if let TraceEvent::Row(statement) = event {
+                        if statement.sql().contains("message") {
+                            MESSAGES.set(MESSAGES.get() + 1);
+                        }
+                    }
+                }),
+            )
+            .unwrap();
+            let mut halves = Halves::default();
+            let (hits, counts) = super::chunk_tests::counting(|| {
+                search_commits(
+                    &conn,
+                    PROJECT,
+                    "nothing",
+                    30,
+                    dates,
+                    Some(semantic(&query_vector)),
+                    with_halves.then_some(&mut halves),
+                )
+            });
+            conn.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+                .unwrap();
+            assert_eq!(hits.len() as i64, vectors.min(30));
+            assert_eq!((counts.read, counts.peak), (vectors, 1), "{dates:?}");
+            assert_eq!(MESSAGES.get(), hits.len(), "{dates:?} halves {with_halves}");
+        }
+    }
+}
+
 /// Stored vectors for `model_id`, keyed by the row they belong to.
 fn collected_vectors<K: Ord + rusqlite::types::FromSql>(
     conn: &Connection,
@@ -447,4 +591,178 @@ fn search_memories_reading_twice(
         })
         .collect();
     (hits, suppressed)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ranked_commits_reading_everything(
+    conn: &Connection,
+    project: &str,
+    query: &str,
+    limit: usize,
+    dates: Option<DateRange>,
+    semantic: Option<Semantic<'_>>,
+    halves: Option<&mut Halves<CommitHit>>,
+    mut timing: Option<&mut HistorySearchTiming>,
+) -> Vec<CommitHit> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let fetch = (limit * 3).max(30) as i64;
+    let (from, to) = dates.map_or((i64::MIN, i64::MAX), |dates| (dates.from, dates.to));
+    type Row = (String, String, String, i64);
+    let words_started = timing.as_ref().map(|_| Instant::now());
+    let read = |sql: &str, needle: &str| -> Vec<Row> {
+        let run = || -> rusqlite::Result<Vec<Row>> {
+            let mut statement = conn.prepare_cached(sql)?;
+            let rows = statement.query_map(params![project, from, to, needle, fetch], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?;
+            rows.collect()
+        };
+        run().unwrap_or_default()
+    };
+    let fts = sanitize_fts_query(trimmed);
+    let mut rows = if fts.is_empty() {
+        Vec::new()
+    } else {
+        read(
+            "SELECT c.sha, c.short_sha, c.message, c.committed_at FROM git_commits_fts
+              INNER JOIN git_commits c
+                 ON c.project_path = git_commits_fts.project_path AND c.sha = git_commits_fts.sha
+              WHERE c.project_path = ?1 AND c.committed_at BETWEEN ?2 AND ?3 AND git_commits_fts MATCH ?4
+              ORDER BY bm25(git_commits_fts) LIMIT ?5",
+            &fts,
+        )
+    };
+    if rows.is_empty() {
+        let escaped: String = trimmed
+            .chars()
+            .flat_map(|ch| match ch {
+                '\\' | '%' | '_' => vec!['\\', ch],
+                _ => vec![ch],
+            })
+            .collect();
+        rows = read(
+            "SELECT sha, short_sha, message, committed_at FROM git_commits
+              WHERE project_path = ?1 AND committed_at BETWEEN ?2 AND ?3
+                AND lower(message) LIKE '%' || lower(?4) || '%' ESCAPE '\\'
+              ORDER BY committed_at DESC LIMIT ?5",
+            &escaped,
+        );
+    }
+    let fts_scores: BTreeMap<String, f64> = rows
+        .iter()
+        .enumerate()
+        .map(|(rank, row)| (row.0.clone(), 1.0 / (rank as f64 + 1.0)))
+        .collect();
+    let mut commits: BTreeMap<String, (String, String, i64)> = rows
+        .into_iter()
+        .map(|(sha, short_sha, message, committed_at)| (sha, (short_sha, message, committed_at)))
+        .collect();
+    let mut meaning: BTreeMap<String, f64> = BTreeMap::new();
+    if let (Some(timing), Some(started)) = (timing.as_deref_mut(), words_started) {
+        timing.fts += started.elapsed();
+        if timing.check().is_err() {
+            return Vec::new();
+        }
+    }
+    if let Some(semantic) = semantic {
+        let meaning_started = timing.as_ref().map(|_| Instant::now());
+        let stored: BTreeMap<String, Vec<f32>> = collected_vectors(
+            conn,
+            "SELECT e.sha, e.embedding FROM git_commit_embeddings e
+               JOIN git_commits c ON c.project_path = e.project_path AND c.sha = e.sha
+              WHERE c.project_path = ?1 AND e.model_id = ?2",
+            params![project, semantic.model_id],
+        );
+        for (index, (sha, vector)) in stored.iter().enumerate() {
+            if index.is_multiple_of(128)
+                && timing
+                    .as_ref()
+                    .is_some_and(|timing| timing.check().is_err())
+            {
+                break;
+            }
+            let similarity = embedding::similarity(semantic.vector, vector);
+            if similarity > 0.0 {
+                meaning.insert(sha.clone(), similarity);
+            }
+        }
+        // Commits found by meaning alone, read in one statement as the plugin
+        // does; the date range applies to them too.
+        if timing.as_ref().is_none_or(|timing| timing.check().is_ok())
+            && meaning.keys().any(|sha| !commits.contains_key(sha))
+        {
+            let read_all = || -> rusqlite::Result<Vec<Row>> {
+                let mut statement = conn.prepare_cached(
+                    "SELECT sha, short_sha, message, committed_at FROM git_commits
+                      WHERE project_path = ?1 AND committed_at BETWEEN ?2 AND ?3",
+                )?;
+                let rows = statement.query_map(params![project, from, to], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })?;
+                rows.collect()
+            };
+            for (sha, short_sha, message, committed_at) in read_all().unwrap_or_default() {
+                if meaning.contains_key(&sha) && !commits.contains_key(&sha) {
+                    commits.insert(sha, (short_sha, message, committed_at));
+                }
+            }
+        }
+        if let (Some(timing), Some(started)) = (timing, meaning_started) {
+            timing.vector += started.elapsed();
+            if timing.check().is_err() {
+                return Vec::new();
+            }
+        }
+    }
+    if let Some(halves) = halves {
+        let half = |scores: &BTreeMap<String, f64>, factor: f64, match_type: &'static str| {
+            let hits = commits
+                .iter()
+                .filter_map(|(sha, (short_sha, message, committed_at))| {
+                    let score = scores.get(sha)? * factor;
+                    (score > 0.0).then(|| CommitHit {
+                        sha: sha.clone(),
+                        short_sha: short_sha.clone(),
+                        committed_at: *committed_at,
+                        content: preview(message),
+                        score,
+                        match_type,
+                    })
+                })
+                .collect();
+            rank_half(
+                hits,
+                |hit| hit.score,
+                |left, right| right.committed_at.cmp(&left.committed_at),
+            )
+        };
+        halves.words = half(&fts_scores, SINGLE_SOURCE_PENALTY, "fts");
+        halves.meaning = half(&meaning, 1.0, "semantic");
+    }
+    let mut hits: Vec<CommitHit> = commits
+        .into_iter()
+        .filter_map(|(sha, (short_sha, message, committed_at))| {
+            let (score, match_type) =
+                hybrid(meaning.get(&sha).copied(), fts_scores.get(&sha).copied())?;
+            Some(CommitHit {
+                sha,
+                short_sha,
+                committed_at,
+                content: preview(&message),
+                score,
+                match_type,
+            })
+        })
+        .collect();
+    hits.sort_by(|left, right| {
+        right
+            .score
+            .partial_cmp(&left.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(right.committed_at.cmp(&left.committed_at))
+    });
+    hits
 }
