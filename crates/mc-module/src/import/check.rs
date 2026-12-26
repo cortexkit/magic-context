@@ -97,7 +97,7 @@ fn read_history(conn: &Connection, session: &str, mapped: &[&str]) -> rusqlite::
 }
 
 fn check_record(conn: &Connection, source: &Source) -> rusqlite::Result<Option<Refusal>> {
-    let deleted = super::records::CHAT_DELETED;
+    let deleted = super::records::chat_deleted();
     conn.query_row(
         &format!(
             "SELECT state, import_id, agent_id, session_ref, {deleted}

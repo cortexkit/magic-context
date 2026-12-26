@@ -116,13 +116,18 @@ pub(super) fn claimed(conn: &Connection, source: &Source, id: &str) -> rusqlite:
 /// Its source can then be imported again, as a new chat with an id of its
 /// own. While the deletion runs, or after it failed, part of the chat can
 /// still be here.
-pub(super) const CHAT_DELETED: &str = "(mc_import_records.state = 'retired'
+pub(super) fn chat_deleted() -> String {
+    format!(
+        "(mc_import_records.state = 'retired'
     AND NOT EXISTS (SELECT 1 FROM retire_chats
         WHERE retire_chats.session = mc_import_records.destination_session
-          AND retire_chats.state IN ('deleting', 'parked'))
+          AND retire_chats.state IN {})
     AND NOT EXISTS (SELECT 1 FROM project_removal_chats
         WHERE project_removal_chats.session = mc_import_records.destination_session
-          AND project_removal_chats.state = 'started'))";
+          AND project_removal_chats.state = 'started'))",
+        crate::retire::rows::UNFINISHED_DELETE_STATES
+    )
+}
 
 /// The ids of deleted imported chats whose source was imported again: the
 /// source's record then names only the newer chat, and a late repeat of the
@@ -138,12 +143,13 @@ pub(super) fn retirement(
 ) -> Result<Option<String>, Refusal> {
     use crate::retire::rows::closed_sql;
 
+    let deleted = chat_deleted();
     let (closed, recorded, deleted, closing): (bool, Option<String>, bool, bool) = conn
         .query_row(
             &format!(
                 "SELECT {} OR EXISTS(SELECT 1 FROM schema_migrations_meta
                       WHERE key = '{DELETED_CHAT_PREFIX}' || ?1),
-                    destination_session, coalesce({CHAT_DELETED}, 0),
+                    destination_session, coalesce({deleted}, 0),
                     coalesce(state='retired' OR {}, 0)
          FROM (SELECT 1) LEFT JOIN mc_import_records ON source_harness=?2 AND source_session=?3",
                 closed_sql("?1"),
@@ -241,11 +247,12 @@ fn store_reply(conn: &Connection, values: impl rusqlite::Params) -> rusqlite::Re
 
 pub(super) fn begin(conn: &Connection, request: &RunParams) -> rusqlite::Result<()> {
     let dest = &request.destination;
+    let deleted = chat_deleted();
     conn.execute(
         &format!(
             "INSERT OR IGNORE INTO schema_migrations_meta(key, value)
              SELECT '{DELETED_CHAT_PREFIX}' || destination_session, '1' FROM mc_import_records
-              WHERE source_harness=?1 AND source_session=?2 AND {CHAT_DELETED}"
+              WHERE source_harness=?1 AND source_session=?2 AND {deleted}"
         ),
         params![request.source.harness, request.source.session],
     )?;
@@ -257,7 +264,7 @@ pub(super) fn begin(conn: &Connection, request: &RunParams) -> rusqlite::Result<
           destination_runner=excluded.destination_runner, import_id=excluded.import_id,
           agent_id=excluded.agent_id, session_ref=excluded.session_ref, list_checksum=excluded.list_checksum,
           state=excluded.state
-        WHERE mc_import_records.state='in_progress' OR {CHAT_DELETED}"),
+        WHERE mc_import_records.state='in_progress' OR {deleted}"),
         params![request.source.harness, request.source.session, dest.harness, dest.session, dest.runner,
             request.import_id, request.agent_id, dest.session_ref, request.list.sha256]).and_then(one)
 }

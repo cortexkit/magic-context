@@ -564,7 +564,7 @@ fn merge(
         .with_connection(|conn| {
             let tx = conn.transaction()?;
             let closed = crate::retire::rows::closed_sql("destination_session");
-            let deleted = super::records::CHAT_DELETED;
+            let deleted = super::records::chat_deleted();
             let mut records = tx.prepare(&format!(
                 "SELECT state, agent_id, session_ref, completed_at_ms, {closed}, {deleted}
              FROM mc_import_records

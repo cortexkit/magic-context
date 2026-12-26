@@ -3,8 +3,7 @@
 //! ck-mc reaches the hub on a connection of its own (`cortexkit-bus-client`'s
 //! `HubClient`), as the federation account's magic-context user. That user
 //! may publish on `ck.fleet.memory.>`, read `HUB_MEMORY`'s information, make
-//! and delete consumers on it, and subscribe only under its own inbox
-//! prefix. [`NatsHub`] serves the engine's four needs with those calls:
+//! consumers on it, and subscribe only under its own inbox prefix. [`NatsHub`] serves the engine's four needs with those calls:
 //! - **Publish** sets `Nats-Msg-Id` to the message id the engine formed and
 //!   waits for the stream's acknowledgement. A duplicate acknowledgement is
 //!   passed on as one, and the engine counts it as sent. The stream refuses
@@ -80,10 +79,6 @@ pub const QUIET_WAIT: Duration = Duration::from_millis(250);
 /// How long a read that has messages already waits for one more, when the
 /// consumer had nothing more to deliver.
 pub const NEXT_WAIT: Duration = Duration::from_millis(20);
-
-/// How long removing a consumer may take. The server removes one anyway
-/// once nothing has subscribed to its subject for [`INACTIVE`].
-const CLOSE_WAIT: Duration = Duration::from_secs(1);
 
 /// How long the server keeps a consumer whose subject has no subscriber.
 const INACTIVE: Duration = Duration::from_secs(30);
@@ -174,8 +169,9 @@ pub trait Delivery: Send {
     /// Answer a flow control request on `subject`.
     async fn answer(&mut self, subject: &str) -> Result<(), Fault>;
 
-    /// Remove the consumer from the server, as far as it can be done
-    /// quickly.
+    /// Stop listening. The server then removes the consumer after
+    /// [`INACTIVE`]; ck-mc never deletes one, because the right to delete
+    /// its own on the hub would reach every other reader's consumer too.
     async fn close(self: Box<Self>);
 }
 
@@ -596,7 +592,6 @@ impl HubStream for JetStream {
                 subscriber,
                 context: self.context.clone(),
                 client,
-                consumer: info.name.clone(),
                 connects,
             }),
         })
@@ -608,7 +603,6 @@ struct Subscription {
     subscriber: async_nats::Subscriber,
     context: jetstream::Context,
     client: async_nats::Client,
-    consumer: String,
     /// The client's connect count when the consumer was made: a higher one
     /// means the connection was lost and made again, and a restarted server
     /// has forgotten the consumer.
@@ -642,20 +636,8 @@ impl Delivery for Subscription {
             .map_err(|error| Fault::Failed(error.to_string()))
     }
 
-    async fn close(self: Box<Self>) {
-        let Self {
-            subscriber,
-            context,
-            consumer,
-            ..
-        } = *self;
-        drop(subscriber);
-        let _ = tokio::time::timeout(
-            CLOSE_WAIT,
-            context.delete_consumer_from_stream(&consumer, STREAM),
-        )
-        .await;
-    }
+    /// Dropping the subscriber unsubscribes.
+    async fn close(self: Box<Self>) {}
 }
 
 pub(super) async fn next_delivery(

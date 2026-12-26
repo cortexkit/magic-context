@@ -55,6 +55,10 @@ impl ImportScrub {
 /// model or a kept memory again.
 pub(crate) const CLOSED_STATES: &str = "('deleting', 'deleted', 'parked')";
 
+/// The closed states in which a part of the chat can still be stored: its
+/// deletion runs, or failed and waits to be taken up again.
+pub(crate) const UNFINISHED_DELETE_STATES: &str = "('deleting', 'parked')";
+
 /// An SQL condition that holds when the chat id in `column` is closed.
 pub(crate) fn closed_sql(column: &str) -> String {
     format!(

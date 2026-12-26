@@ -255,7 +255,7 @@ fn chat_import_rows_are_written_only_by_the_engine_and_retirement() {
             // covered by the retirement test before it can store chat text.
             let allowed = match (name.as_str(), table) {
                 ("import/tables.rs", _) => 3,
-                ("import/records.rs", "mc_import_records") => 7,
+                ("import/records.rs", "mc_import_records") => 12,
                 ("import/records.rs", "mc_import_replies") => 2,
                 ("retire/tables.rs", _) => 1,
                 ("retire/delete.rs", _) => {
@@ -265,7 +265,7 @@ fn chat_import_rows_are_written_only_by_the_engine_and_retirement() {
                 }
                 ("import/scan.rs", "mc_import_records") => {
                     assert!(text.contains(concat!(
-                        "\"SELECT state, agent_id, session_ref, completed_at_ms, {closed}\n",
+                        "\"SELECT state, agent_id, session_ref, completed_at_ms, {closed}, {deleted}\n",
                         "             FROM mc_import_records\n",
                         "             WHERE source_harness = ?1 AND source_session = ?2\"",
                     )));
@@ -276,9 +276,9 @@ fn chat_import_rows_are_written_only_by_the_engine_and_retirement() {
                 }
                 ("import/check.rs", "mc_import_records") => {
                     assert!(text.contains(concat!(
-                        "\"SELECT state, import_id, agent_id, session_ref\n",
-                        "         FROM mc_import_records\n",
-                        "         WHERE source_harness = ?1 AND source_session = ?2\"",
+                        "\"SELECT state, import_id, agent_id, session_ref, {deleted}\n",
+                        "             FROM mc_import_records\n",
+                        "             WHERE source_harness = ?1 AND source_session = ?2\"",
                     )));
                     1
                 }
