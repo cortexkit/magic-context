@@ -55,11 +55,12 @@ fn chat(preset: &str, newest: Vec<Entry>) -> (Session, Client, Settings) {
     (session, client, settings)
 }
 
-/// Give a head chat the view it starts with, so a ride adds no history head
-/// of its own and the sizes below are exact.
+/// Give a head chat the view it starts with, so the sizes below hold its
+/// head too. The head has nothing to show, so the build leaves it out.
 fn with_head(session: &mut Session, settings: &Settings) {
     session.fold_due = true;
-    let view = session.build(settings, None, true, None).0.unwrap();
+    assert!(session.build(settings, None, true, None).0.is_none());
+    let view = shown_head(session, settings);
     session.accept(view.clone());
     session.settle_unconfirmed(Some(&view.applied()), &[]);
 }

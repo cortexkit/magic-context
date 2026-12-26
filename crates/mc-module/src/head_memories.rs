@@ -237,6 +237,27 @@ pub(crate) fn read_session_rows(
     .collect()
 }
 
+/// Whether [`read_session_rows`] would read any row. `reader` is its
+/// reader's [`sql_arg`](crate::memory_profile::visibility::Reader::sql_arg).
+pub(crate) fn any_session_row(
+    conn: &Connection,
+    project: Option<&str>,
+    workspace: Option<&str>,
+    agent: Option<&str>,
+    now: i64,
+    reader: &str,
+) -> rusqlite::Result<bool> {
+    conn.prepare_cached(&format!(
+        "SELECT EXISTS (SELECT 1 FROM memories
+          WHERE {LIVE} AND ({HEAD_OWNERS} OR (level = 'agent' AND owner_id = ?5))
+            AND mc_memory_visible(category, sensitive, ?4))"
+    ))?
+    .query_row(
+        rusqlite::params![now, project, workspace, reader, agent],
+        |row| row.get(0),
+    )
+}
+
 /// Scoped rows excluded before selection. Read alongside `read_rows` so a
 /// concurrent edit cannot count the same row as both visible and hidden.
 pub(crate) fn count_not_live(

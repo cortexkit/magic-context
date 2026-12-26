@@ -3852,8 +3852,10 @@ async fn a_first_head_does_not_rewrite_a_large_chat() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A refusal can be a race the first turn wins, so the head comes again with
+/// the next notice, under a new number.
 #[tokio::test]
-async fn a_refused_first_head_is_not_offered_again_at_once() {
+async fn a_refused_first_head_is_offered_again() {
     let dir = scratch("first-head-refused");
     let mut runner = start_with_message(&dir, "Fix the port.", Kind::OpenAi, free()).await;
     runner.host().refuse_at_boundary(1);
@@ -3867,8 +3869,10 @@ async fn a_refused_first_head_is_not_offered_again_at_once() {
             answer(),
         ])
         .await;
-    assert_eq!(views_requested_with(&runner), [None, None, None]);
-    assert_eq!(*runner.provider().client.offered.lock().unwrap(), [1]);
+    let shown = views_requested_with(&runner);
+    assert_eq!(shown[0], None);
+    assert_eq!(shown.last(), Some(&Some(2)), "{shown:?}");
+    assert_eq!(*runner.provider().client.offered.lock().unwrap(), [1, 2]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

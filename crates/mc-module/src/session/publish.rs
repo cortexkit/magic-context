@@ -422,6 +422,7 @@ impl Session {
     }
 
     pub(super) fn accept(&mut self, view: View) {
+        self.count_first_view();
         let flush = std::mem::take(&mut self.next_flush);
         let _timing = crate::build_timing::stage("publish.accept");
         self.app_record_view(&view);

@@ -15,6 +15,10 @@ mod cache_sentinel_log_tests;
 #[path = "pass_decision_tests.rs"]
 mod pass_decision_tests;
 
+#[path = "session/first_head_tests.rs"]
+mod first_head_tests;
+use first_head_tests::{shown_head, with_docs};
+
 #[path = "pass_safety_tests.rs"]
 mod pass_safety_tests;
 
@@ -563,7 +567,7 @@ async fn audit_views_noop_fold_does_not_authorize_the_next_notice() {
     let entries = vec![text(1, "one"), text(2, "two"), text(3, "latest")];
     session.index.extend(entries.clone());
     *client.entries.lock().unwrap() = entries.clone();
-    let first = session.build(&settings, None, false, None).0.unwrap();
+    let first = shown_head(&mut session, &settings);
     session.accept(first.clone());
     session.settle_unconfirmed(Some(&first.applied()), &[]);
     let below_threshold = |session: &Session, seq| {
@@ -1156,6 +1160,8 @@ async fn lifecycle_a_delayed_revert_preserves_summaries_of_the_replacement_branc
 #[tokio::test]
 async fn lifecycle_refused_head_rebuild_remains_due_until_a_later_acceptance() {
     let (mut session, client, _, _, settings) = fixture();
+    let dir = scratch_dir("refused-head");
+    with_docs(&mut session, dir.path());
     session.features.summarizer = true;
     session.index.extend(vec![text(1, "a")]);
     *client.entries.lock().unwrap() = vec![text(1, "a")];

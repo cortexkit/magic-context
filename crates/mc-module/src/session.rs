@@ -175,6 +175,12 @@ pub struct Session {
     /// The newest view the runner accepted (or took with a ride answer). The
     /// next view carries its edits forward.
     latest: Option<View>,
+    /// How many views the chat offered while it held none ([`pressure`]).
+    /// Not saved.
+    first_view_tries: u8,
+    /// What the chat's history head would be rendered from when it last had
+    /// nothing to show ([`pressure`]). Not saved.
+    empty_head: Option<pressure::HeadSources>,
     /// The highest version ck-mc has built for the session, accepted or not,
     /// so a version number is never used twice.
     version: u64,

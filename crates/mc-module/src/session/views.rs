@@ -1351,6 +1351,7 @@ impl Session {
         if size <= MAX_VIEW_BYTES {
             return false;
         }
+        self.count_first_view();
         self.next_baseline = None;
         self.next_caveman = None;
         self.next_latch = false;

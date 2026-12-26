@@ -92,8 +92,19 @@ fn module_with_a_chat(
 #[tokio::test]
 async fn diagnostics_flow_returns_a_refusal_published_by_its_own_module_session() {
     let dir = tempfile::tempdir().unwrap();
-    let (handler, session, newest, conditions) =
-        module_with_a_chat(dir.path(), database(dir.path()));
+    let db = database(dir.path());
+    // The ride's view needs something to show.
+    db.with_connection(|conn| {
+        conn.execute(
+            "INSERT INTO memories(level, owner_id, category, origin_category, content,
+                 normalized_hash, first_seen_at, created_at, updated_at, last_seen_at, status)
+             VALUES ('global', 'self', 'mc:user-unsorted', 'USER_MEMORY',
+                 'Prefers short answers', 'h-user', 1, 1, 1, 1, 'active')",
+            [],
+        )
+    })
+    .unwrap();
+    let (handler, session, newest, conditions) = module_with_a_chat(dir.path(), db);
     let ride = RideRequest::new(vec![RideCause::ModelChange], 30_000, conditions.clone());
     let RideAnswer::View { view } = handler.module.ride(&session, ride).await.unwrap() else {
         panic!("the session needs to hand a view to the runner");

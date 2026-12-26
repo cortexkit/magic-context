@@ -83,6 +83,8 @@ impl Session {
             child_harness: request.child_harness.clone(),
             view_anchor: request.view_anchor == Some(true),
             latest: None,
+            first_view_tries: 0,
+            empty_head: None,
             version: 0,
             newest_applied: 0,
             reading_stale: false,
@@ -856,10 +858,11 @@ impl Session {
     /// the runner applies (after a restart of either side it may not).
     ///
     /// A new session with a head and an empty transcript gets its first view
-    /// right away, before its first request: nothing is cached yet, so it
-    /// costs nothing, and the model sees its memories and docs from the first
-    /// step. Behind a first message it comes with the first reply's notice
-    /// (see [`Session::first_head_due`]).
+    /// right away, before its first request, even when the head has nothing to
+    /// show: nothing is cached yet, so it costs nothing, and the model sees
+    /// its memories and docs from the first step. Behind a first message it
+    /// comes with a notice after the first reply, once there is something to
+    /// show (see [`Session::first_head_due`]).
     ///
     /// Its end is logged with what it cost: a slow first step can wait on
     /// Setup's reads from the runner, and the line that opens Setup says

@@ -325,6 +325,7 @@ fn emergency_floor_a_cut_and_queued_text_drop_credit_the_text_once() {
 fn an_accepted_lane_or_history_rewrite_rearms_an_emergency_episode_without_a_batch() {
     for history in [false, true] {
         let (mut session, _, _, _, settings) = fixture();
+        let dir = scratch_dir("rearm");
         // Three calls leave no emergency candidate outside the protected tail.
         // The large task keeps the fixed prompt cost below the reclaim target.
         let mut task = text(1, "task");
@@ -354,6 +355,7 @@ fn an_accepted_lane_or_history_rewrite_rearms_an_emergency_episode_without_a_bat
         );
         if history {
             session.features.summarizer = true;
+            with_docs(&mut session, dir.path());
         } else {
             session.queued.insert(("old-text".into(), "p".into()));
         }

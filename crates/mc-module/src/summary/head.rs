@@ -1226,6 +1226,11 @@ pub fn head_ops(m0: &str, m1: &str, mural: Option<InsertedImage>) -> Vec<EditOp>
         .collect()
 }
 
+/// Whether `ops` are a history head that shows nothing at all.
+pub(crate) fn is_empty_head(ops: &[EditOp]) -> bool {
+    ops == head_ops(HISTORY_EMPTY, M1_EMPTY, None)
+}
+
 /// Whether an edit is part of the history head.
 pub fn is_head(op: &EditOp) -> bool {
     matches!(op, EditOp::Insert { message, .. } if message.id == M0_ID || message.id == M1_ID)

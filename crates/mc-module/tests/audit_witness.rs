@@ -281,6 +281,17 @@ fn database() -> (tempfile::TempDir, Arc<ContextDb>) {
         .tempdir_in(scratch)
         .unwrap();
     let db = Arc::new(ContextDb::create_for_tests(&directory.path().join("context.db")).unwrap());
+    // A line about the person: a head with nothing to show is not sent.
+    db.with_connection(|connection| {
+        connection
+            .execute_batch(
+                "INSERT INTO memories(level, owner_id, category, origin_category, content,
+                     normalized_hash, first_seen_at, created_at, updated_at, last_seen_at, status)
+                 VALUES ('global', 'self', 'mc:user-unsorted', 'USER_MEMORY',
+                     'Prefers short answers', 'h-user', 1, 1, 1, 1, 'active');",
+            )
+            .unwrap()
+    });
     (directory, db)
 }
 

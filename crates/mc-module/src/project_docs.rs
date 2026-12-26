@@ -158,6 +158,17 @@ fn same_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
         && left.modified().ok() == right.modified().ok()
 }
 
+/// The modification time and size of each project document, `None` for one
+/// that isn't there: enough to tell whether they changed without reading them.
+pub(crate) type DocsState = [Option<(Option<std::time::SystemTime>, u64)>; 2];
+
+pub(crate) fn docs_state(project_directory: &str) -> DocsState {
+    PROJECT_DOC_FILES.map(|name| {
+        let meta = fs::symlink_metadata(Path::new(project_directory).join(name)).ok()?;
+        Some((meta.modified().ok(), meta.len()))
+    })
+}
+
 /// Read, render and hash the project docs in `project_directory`. The caller
 /// decides when to reread them; this function does not cache the render.
 pub fn read_project_docs_canonical(project_directory: &str) -> ProjectDocs {

@@ -401,7 +401,7 @@ async fn window_flag_logs_once_per_crossing_without_index_bytes_and_changes_no_p
     session.index_ready = true;
     session.limits = Limits::from_setup(Some(&stated()));
     // Settle the ordinary first-render reason before testing a budget signal.
-    let view = session.build(&settings, None, false, None).0.unwrap();
+    let view = shown_head(&mut session, &settings);
     let version = view.version;
     session.accept(view);
     session.runner_holds(version);
@@ -461,6 +461,8 @@ async fn window_flag_logs_once_per_crossing_without_index_bytes_and_changes_no_p
         "nothing is valid without an independent rebuild reason"
     );
     let (mut session, _, _, _, _) = fixture();
+    let dir = scratch_dir("window-budget");
+    with_docs(&mut session, dir.path());
     session.features.summarizer = true;
     session.index.extend([text(1, "one")]);
     session.index_ready = true;

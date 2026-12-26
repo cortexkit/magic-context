@@ -427,11 +427,17 @@ fn with_summaries(dir: &std::path::Path) -> (Session, Client, Settings) {
 /// runner's step boundary. The runner never applied a view of ck-mc's, so
 /// no host compaction marker was written and the session keeps taking
 /// steps: the notice that reports the refusal shows no lost view, and at
-/// this usage no rebuild is due.
+/// this usage no rebuild is due. The chat is too large to be rewritten only
+/// for its first history head.
 #[tokio::test]
 async fn reoffer_review_a_first_view_refused_at_its_step_boundary_is_not_a_lost_view() {
     let dir = scratch("reoffer-review-first-view-refused");
     let (mut session, client, settings) = with_summaries(&dir);
+    let mut runner = transcript();
+    runner[0].parts[0] = text_part("0", tag(1), &"word ".repeat(40_000));
+    session.index = Index::starting_at(1);
+    session.index.extend(runner.clone());
+    *client.entries.lock().unwrap() = runner;
     let (view, _) = session.build(&settings, None, false, None);
     let view = view.expect("the summaries are not shown yet");
     assert_eq!(view.version, 1);

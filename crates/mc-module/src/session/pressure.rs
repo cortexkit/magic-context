@@ -9,6 +9,27 @@ use cortexkit_role_compaction::read::Role;
 /// first turn. The provider writes these tokens to its cache once more.
 const FIRST_HEAD_TOKENS: u64 = 30_000;
 
+/// How many views a chat that holds none may offer before the rule for its
+/// first history head stops asking for one. A refusal is usually a race with
+/// the first turn, which the next notice wins; a runner that keeps refusing
+/// must not cost a rebuild at every notice.
+const FIRST_HEAD_TRIES: u8 = 3;
+
+/// What a history head without summaries is rendered from. While it stays the
+/// same, a chat that had nothing to show still has nothing to show.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct HeadSources {
+    shape: head::Shape,
+    /// Which memories the chat's memory context lets it see.
+    reader: String,
+    project: Option<String>,
+    workspace: Option<String>,
+    /// The memories' revision; `None` for a session without a store.
+    memories: Option<i64>,
+    /// The project folder and the state of its two documents.
+    docs: Option<(String, crate::project_docs::DocsState)>,
+}
+
 impl Session {
     pub(super) fn confirmed_thinking_edits(&self) -> Option<lanes::Edited> {
         // Accepted views can wait for the next step. Until the runner says
@@ -39,17 +60,20 @@ impl Session {
         )
     }
 
-    /// Whether a chat with a history head has never had a view and is still
-    /// small. A runner sets a chat up when its first message is already in the
-    /// transcript, and its first request doesn't wait for a view. Without this
-    /// rule the docs, the memories and the user profile would then wait for
-    /// the execute threshold, for days in a chat with a large window. It waits
-    /// for the first reply: a view built before it can't name the signed
-    /// thinking that the new messages in front of it invalidate. The
-    /// signed-thinking hold doesn't apply, because the first turn alone can
-    /// outgrow [`FIRST_HEAD_TOKENS`].
-    fn first_head_due(&self) -> bool {
-        if !self.features.summarizer || self.version != 0 {
+    /// Whether a chat with a history head holds no view, has something to
+    /// show in one and is still small. A runner sets a chat up when its first
+    /// message is already in the transcript, and its first request doesn't
+    /// wait for a view. Without this rule the docs, the memories and the user
+    /// profile would then wait for the execute threshold, for days in a chat
+    /// with a large window. It waits for the first reply: a view built before
+    /// it can't name the signed thinking that the new messages in front of it
+    /// invalidate. The signed-thinking hold doesn't apply, because the first
+    /// turn alone can outgrow [`FIRST_HEAD_TOKENS`].
+    fn first_head_due(&mut self, settings: &Settings) -> bool {
+        if !self.features.summarizer
+            || !self.awaits_first_view()
+            || self.first_view_tries >= FIRST_HEAD_TRIES
+        {
             return false;
         }
         let entries = self.index.entries();
@@ -59,6 +83,109 @@ impl Session {
                 tokens += entry_tokens(entry);
                 tokens <= FIRST_HEAD_TOKENS
             })
+            && self.has_head_to_show(settings)
+    }
+
+    /// Whether the chat neither holds nor awaits a view. The number of the
+    /// newest view doesn't say so: a view that never arrived keeps its
+    /// number, because no number may be used twice. A chat whose runner lost
+    /// an applied view is left out, since `lost_view_due` has its own rule
+    /// and bound.
+    fn awaits_first_view(&self) -> bool {
+        self.latest.is_none()
+            && !self.latest_unknown
+            && self.unconfirmed.is_empty()
+            && self.newest_applied == 0
+            && !self.lost_view_due
+    }
+
+    /// Count a view the chat is about to offer while it holds none (see
+    /// [`FIRST_HEAD_TRIES`]).
+    pub(super) fn count_first_view(&mut self) {
+        if self.awaits_first_view() {
+            self.first_view_tries = self.first_view_tries.saturating_add(1);
+        }
+    }
+
+    /// Whether a history head would show anything. A chat with nothing to
+    /// show stays without a view for as long as it is small, so this runs at
+    /// each of its notices: it renders nothing, and looks at the memories and
+    /// documents again only after they changed.
+    fn has_head_to_show(&mut self, settings: &Settings) -> bool {
+        if !self.summaries.is_empty() {
+            return true;
+        }
+        // Sources that can't be read now are asked for at the next notice.
+        let Some(sources) = self.head_sources(settings) else {
+            return false;
+        };
+        if self.empty_head.as_ref() == Some(&sources) {
+            return false;
+        }
+        let docs = || {
+            self.project.as_ref().is_some_and(|project| {
+                !crate::project_docs::read_project_docs_canonical(&project.root)
+                    .rendered_block
+                    .is_empty()
+            })
+        };
+        let Some(memory) = self.has_memory_to_show(&sources) else {
+            return false;
+        };
+        let shows = memory || docs();
+        if !shows {
+            self.empty_head = Some(sources);
+        }
+        shows
+    }
+
+    /// Whether a head may show a memory or a user profile line, or `None`
+    /// when that can't be read.
+    fn has_memory_to_show(&self, sources: &HeadSources) -> Option<bool> {
+        let Some(db) = self.db.as_ref().filter(|_| sources.shape.memory_enabled) else {
+            return Some(false);
+        };
+        let now = crate::memory_writes::now_ms();
+        db.with_connection(|conn| {
+            crate::head_memories::any_session_row(
+                conn,
+                sources.project.as_deref(),
+                sources.workspace.as_deref(),
+                sources.shape.agent_memory_owner.as_deref(),
+                now,
+                &sources.reader,
+            )
+        })
+        .ok()
+    }
+
+    /// What a head without summaries would be rendered from now, or `None`
+    /// when the memories' revision can't be read.
+    pub(super) fn head_sources(&self, settings: &Settings) -> Option<HeadSources> {
+        let memories = match &self.db {
+            Some(db) => Some(
+                db.with_connection(|conn| crate::memory_changed::revision(conn))
+                    .ok()?,
+            ),
+            None => None,
+        };
+        Some(HeadSources {
+            shape: self.head_shape(settings),
+            reader: crate::memory_profile::visibility::Reader::for_session(
+                self.memory_context.as_ref(),
+            )
+            .sql_arg()
+            .to_owned(),
+            project: self.memory_project().map(str::to_owned),
+            workspace: self.memory_workspace().map(str::to_owned),
+            memories,
+            docs: self.project.as_ref().map(|project| {
+                (
+                    project.root.clone(),
+                    crate::project_docs::docs_state(&project.root),
+                )
+            }),
+        })
     }
 
     /// Whether the session's own state lets this pass rebuild: a stale head,
@@ -100,7 +227,7 @@ impl Session {
         // view, which cut before that history.
         self.head_stale
             || self.numbers_view_due()
-            || self.first_head_due()
+            || self.first_head_due(settings)
             || (execute && (force || !self.summary_on_its_way(settings)) && !hold)
     }
 

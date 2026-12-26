@@ -43,6 +43,12 @@ impl Session {
         if !self.features.summarizer {
             return (Vec::new(), None);
         }
+        // Read before the render, so a memory saved while it runs is not
+        // taken for one that was there.
+        let sources = self
+            .shows_no_history()
+            .then(|| self.head_sources(settings))
+            .flatten();
         let mut ops = self.render_head_for(settings, flush);
         // A head kept as the latest view shows it (a read it needs failed,
         // see `head_as_shown`, which leaves no next baseline) carries no
@@ -60,12 +66,39 @@ impl Session {
             self.summarized_cut_message()
         };
         let cut = through.and_then(|through| self.cut_ending(through));
+        if cut.is_none() && self.shows_no_history() && head::is_empty_head(&ops) {
+            // Two empty messages in front of a conversation tell the model
+            // nothing, yet the provider would cache the whole request again
+            // and signed thinking after them would become invalid. The head
+            // waits for something to show, which its first fold then holds.
+            ops.clear();
+            self.empty_head = sources;
+            if self.baseline.is_none() {
+                self.next_baseline = None;
+                self.head_stale = false;
+            }
+        }
         if let Some((_, through)) = &cut {
             ops.push(EditOp::Cut {
                 through: through.clone(),
             });
         }
         (ops, cut.map(|(ordinal, _)| ordinal))
+    }
+
+    /// Whether the chat has messages but no summary and no cut, and its
+    /// latest view shows no history head either. A chat without a message
+    /// doesn't count: the provider has cached nothing of it, so even an
+    /// empty head costs nothing there.
+    fn shows_no_history(&self) -> bool {
+        self.summaries.is_empty()
+            && self.cut.is_none()
+            && !self.index.entries().is_empty()
+            && !self.latest.as_ref().is_some_and(|view| {
+                view.edits
+                    .iter()
+                    .any(|edit| head::is_head(&edit.op) || matches!(edit.op, EditOp::Cut { .. }))
+            })
     }
 
     /// The message the next view's cut should end on: the newest summary's
