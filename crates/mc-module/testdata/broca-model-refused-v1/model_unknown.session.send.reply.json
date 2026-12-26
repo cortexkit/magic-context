@@ -1,0 +1,1 @@
+{"code":"model_unknown","message":"catalog has no served model 'example-gateway/example-missing-model' (unknown provider/model, or the provider is pending — not yet catalog-served; pass a base_url to reach it as an openai-compatible endpoint)","detail":{"class":"permanent","model":"example-missing-model","provider":"example-gateway"}}

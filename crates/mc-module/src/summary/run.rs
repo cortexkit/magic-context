@@ -3367,6 +3367,9 @@ mod run_awaits_tests;
 mod send_awaits_tests;
 
 #[cfg(test)]
+#[path = "model_refused_tests.rs"]
+mod model_refused_tests;
+#[cfg(test)]
 #[path = "vault_wait_tests.rs"]
 mod vault_wait_tests;
 

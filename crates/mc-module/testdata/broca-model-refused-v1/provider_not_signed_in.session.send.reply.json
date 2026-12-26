@@ -1,0 +1,1 @@
+{"code":"provider_not_signed_in","message":"there is no usable sign-in or key for the provider 'example-gateway'; sign in to it or add a key","detail":{"class":"permanent","model":"resume-drift","provider":"example-gateway"}}

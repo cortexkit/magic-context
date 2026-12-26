@@ -57,6 +57,30 @@ async fn permanent_send_ignores_retry_words() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_nightly_task_goes_on_with_the_next_model_when_one_cannot_be_used() {
+    for refused in [
+        &include_bytes!(
+            "../../testdata/broca-model-refused-v1/provider_not_signed_in.session.send.reply.json"
+        )[..],
+        &include_bytes!(
+            "../../testdata/broca-model-refused-v1/model_unknown.session.send.reply.json"
+        )[..],
+    ] {
+        let started = tokio::time::Instant::now();
+        let client = Client::new(&["p/a", "p/b"], &[Ends::Reply("ok")]);
+        client
+            .send_errors
+            .lock()
+            .unwrap()
+            .push_back(crate::transport::send_refusal_from_wire_for_test(refused));
+        let reply = run(&client, &job(), &Task { fits: true }).await.unwrap();
+        assert_eq!(reply.text, "ok");
+        assert_eq!(client.children().len(), 2);
+        assert_eq!(started.elapsed(), Duration::ZERO);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn transient_send_with_plain_text_retries() {
     let (result, children, _) = refused_send(crate::transport::send_refusal_from_wire_for_test(
         &recorded("routing_unavailable.unreachable.json"),
