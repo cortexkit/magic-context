@@ -45,7 +45,6 @@ import { configureContextDatabasePragmas } from "../../shared/sqlite-context-pra
 import { closeQuietly } from "../../shared/sqlite-helpers";
 import { importPluginModule } from "../../shared/stale-plugin-build";
 import {
-    copyStorageFileSync,
     copyStorageTreeSync,
     ensureStorageDirectorySync,
     shouldEnforcePrivateStoragePermissions,
@@ -61,6 +60,12 @@ import {
     type FailClosedBlockingProcess,
     type FailClosedProcessKind,
 } from "./fail-closed-block";
+import {
+    importLegacyStore,
+    isPathTaken,
+    removeAbandonedLegacyImports,
+    resetFailedLegacyImports,
+} from "./legacy-store-import";
 import { startMessageFtsRowidMapBackfill } from "./message-fts-rowid-map";
 import {
     LKG_SLOT_CHUNKS_DDL,
@@ -367,68 +372,38 @@ export function getDatabasePath(db: Database): string | null {
  *   - Only runs when target DB does not yet exist (idempotent on subsequent
  *     boots; never overwrites newer state).
  *   - Only runs when legacy DB exists (no-op for fresh installs and Pi).
- *   - Copies WAL/SHM sidecars too — WAL mode means uncheckpointed writes live
- *     there, so omitting them would lose recent data.
+ *   - The target appears as one complete, checked file or not at all, and a
+ *     failed copy throws. The next start skips the legacy store as soon as any
+ *     target exists, so opening an empty or partial one would hide the old data
+ *     for good. See legacy-store-import.ts.
  *   - Copies the embedding model cache subdirectory if present, avoiding
- *     re-download on first post-migration boot.
+ *     re-download on first post-migration boot. A failure there is only logged.
  *   - Leaves legacy files in place as a manual rollback path. Manual cleanup
  *     is safe after one stable release.
+ *
+ * Returns false when a copy is due but `mayCopy` is false.
  */
-function migrateLegacyStorageIfNeeded(targetDbPath: string, targetDbDir: string): void {
-    if (existsSync(targetDbPath)) return;
-
+function migrateLegacyStorageIfNeeded(
+    targetDbPath: string,
+    targetDbDir: string,
+    busyTimeoutMs: number,
+    mayCopy = true,
+): boolean {
     const legacyDir = getLegacyOpenCodeMagicContextStorageDir();
     const legacyDbPath = join(legacyDir, "context.db");
-    if (!existsSync(legacyDbPath)) return;
+    if (!existsSync(legacyDbPath)) return true;
+
+    // Also with a target in place: an interrupted run can stop after it has
+    // published the store and before it has removed its temporary name.
+    removeAbandonedLegacyImports(targetDbDir);
+    if (isPathTaken(targetDbPath)) return true;
+    if (!mayCopy) return false;
 
     log(
         `[magic-context] migrating legacy plugin storage: ${legacyDir} -> ${targetDbDir} (legacy left in place as backup)`,
     );
     ensureSecureStorageDir(targetDbDir, targetDbPath);
-
-    // Fold the legacy WAL into the main DB FIRST so the copied target is one
-    // crash-consistent file. Copying .db/-wal/-shm as three separate files is
-    // not atomic: if a legacy process is concurrently writing (or the -wal/-shm
-    // are mid-update), the three snapshots can be mutually inconsistent and the
-    // target opens corrupt or loses recent writes. wal_checkpoint(TRUNCATE)
-    // writes all committed WAL frames back into the main file and empties the
-    // WAL, after which the .db alone is complete. Best-effort: if the checkpoint
-    // fails (legacy locked by a live writer), we still fall back to copying all
-    // three sidecars below.
-    try {
-        const legacyDb = new Database(legacyDbPath);
-        try {
-            // This transient legacy handle intentionally does not set
-            // checkpoint_fullfsync: its TRUNCATE is a best-effort fold before
-            // a file copy whose own durability already does not push the
-            // drive cache to stable storage, and the copied target is
-            // initialized through the usual opener, which sets the pragma.
-            configureContextDatabasePragmas(legacyDb, true);
-            legacyDb.exec("PRAGMA wal_checkpoint(TRUNCATE)");
-        } finally {
-            closeQuietly(legacyDb);
-        }
-    } catch (error) {
-        log(
-            `[magic-context] legacy WAL checkpoint before copy failed (continuing with sidecar copy): ${getErrorMessage(error)}`,
-        );
-    }
-
-    // Copy main DB + WAL/SHM sidecars. After a successful checkpoint the -wal is
-    // empty and the .db is self-contained, but we still copy the sidecars in
-    // case the checkpoint was skipped (legacy locked) so uncheckpointed writes
-    // aren't lost.
-    for (const suffix of ["", "-wal", "-shm"]) {
-        const src = `${legacyDbPath}${suffix}`;
-        const dst = join(targetDbDir, `context.db${suffix}`);
-        if (existsSync(src)) {
-            try {
-                copyStorageFileSync(src, dst);
-            } catch (error) {
-                log(`[magic-context] failed to copy ${src}:`, getErrorMessage(error));
-            }
-        }
-    }
+    importLegacyStore(legacyDbPath, targetDbPath, busyTimeoutMs);
 
     // Copy the embedding model cache subdir to avoid re-downloading on first boot.
     const legacyModelsDir = join(legacyDir, "models");
@@ -440,6 +415,7 @@ function migrateLegacyStorageIfNeeded(targetDbPath: string, targetDbDir: string)
             log("[magic-context] failed to copy embedding model cache:", getErrorMessage(error));
         }
     }
+    return true;
 }
 
 export function getPersistedSchemaVersion(db: Database): number {
@@ -2981,8 +2957,19 @@ export function openDatabase(dbPathOrOptions?: string | OpenDatabaseOptions): Da
 
     let db: Database | undefined;
     try {
-        if (!explicitDbPath) {
-            migrateLegacyStorageIfNeeded(dbPath, dbDir);
+        if (
+            !explicitDbPath &&
+            !migrateLegacyStorageIfNeeded(
+                dbPath,
+                dbDir,
+                busyTimeoutMs,
+                options?.allowMigrations !== false,
+            )
+        ) {
+            log(
+                `[magic-context] storage not ready: the legacy plugin storage is not copied to ${dbPath} yet; host callers must await the async opener`,
+            );
+            return null;
         }
         ensureSecureStorageDir(dbDir, dbPath);
         tightenStorageTree(dbPath, true);
@@ -3105,7 +3092,7 @@ export async function openDatabaseAsync(
         let guardStartedAt: number | null = null;
         let migrateStartedAt: number | null = null;
         try {
-            if (!explicitDbPath) migrateLegacyStorageIfNeeded(dbPath, dbDir);
+            if (!explicitDbPath) migrateLegacyStorageIfNeeded(dbPath, dbDir, busyTimeoutMs);
             ensureSecureStorageDir(dbDir, dbPath);
             tightenStorageTree(dbPath, true);
             if (!existsSync(dbPath) && shouldEnforcePrivateStoragePermissions()) {
@@ -3240,6 +3227,7 @@ export async function __waitForDatabaseStartupForTests(db: Database): Promise<vo
 /** Close serving handles immediately; the result joins canceled startup work before file removal. */
 export function closeDatabase(): Promise<void> {
     pendingAsyncOpens.clear();
+    resetFailedLegacyImports();
     for (const [key, db] of databases) {
         const state = startupBackfills.get(db);
         if (state) {

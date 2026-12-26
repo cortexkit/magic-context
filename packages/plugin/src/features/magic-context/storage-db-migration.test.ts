@@ -1,12 +1,21 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-// readFileSync and writeFileSync are used by the model-cache and (partially) the WAL test.
+import { spawnSync } from "node:child_process";
+import {
+    existsSync,
+    mkdirSync,
+    readFileSync,
+    renameSync,
+    rmdirSync,
+    rmSync,
+    statSync,
+    writeFileSync,
+} from "node:fs";
 import * as os from "node:os";
 import { join } from "node:path";
 import { Database } from "../../shared/sqlite";
 import { closeQuietly } from "../../shared/sqlite-helpers";
 import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
-import { closeDatabase, openDatabase } from "./storage-db";
+import { closeDatabase, openCurrentDatabase, openDatabase, openDatabaseAsync } from "./storage-db";
 
 /**
  * End-to-end migration tests for the legacy → cortexkit shared-storage
@@ -124,45 +133,105 @@ describe("storage-db legacy migration", () => {
         expect(rows[0].which).toBe("shared");
     });
 
-    test("copies WAL/SHM sidecars when present (uncheckpointed writes)", () => {
-        // WAL mode keeps recent writes in -wal until checkpoint. If migration
-        // omits the sidecars, those writes are lost.
-        //
-        // Generate REAL sidecar files by opening the legacy DB in WAL mode and
-        // making a write — we then close the connection, leaving recoverable
-        // state in -wal/-shm depending on Bun's checkpoint behavior. The
-        // assertion only verifies the files were copied (existence + non-empty
-        // size) because once openDatabase() opens the migrated copy in WAL
-        // mode, SQLite legitimately replays/rewrites the WAL during recovery.
-        // The migration itself just needs to get the bytes to the destination
-        // before SQLite touches them.
+    test("copies committed writes that are only in the legacy WAL", () => {
         const legacyDir = join(tmpRoot, "opencode", "storage", "plugin", "magic-context");
         mkdirSync(legacyDir, { recursive: true });
         const legacyDbPath = join(legacyDir, "context.db");
 
         const seed = new Database(legacyDbPath);
-        seed.run("PRAGMA journal_mode=WAL");
-        seed.run("CREATE TABLE x (id INTEGER)");
-        seed.run("INSERT INTO x VALUES (1)");
-        // Don't close — leaves -wal/-shm on disk to be migrated.
-        // Bun's SQLite finalizes when the GC runs, but the test's `Database`
-        // wrapper does keep -wal/-shm files around when WAL mode is active.
+        seed.exec("PRAGMA journal_mode=WAL");
+        seed.exec("CREATE TABLE x (id INTEGER)");
+        // An older reader keeps every later write out of the main file, whatever
+        // checkpoint the import causes.
+        const reader = new Database(legacyDbPath);
+        reader.exec("BEGIN");
+        reader.prepare("SELECT COUNT(*) FROM x").get();
+        seed.exec("INSERT INTO x VALUES (41)");
+        expect(statSync(`${legacyDbPath}-wal`).size).toBeGreaterThan(0);
 
-        const sharedDir = join(tmpRoot, "cortexkit", "magic-context");
-        const sharedWalPath = join(sharedDir, "context.db-wal");
-
-        // Pre-condition: legacy WAL exists (Bun creates it on first WAL write)
-        const legacyWalExisted = existsSync(`${legacyDbPath}-wal`);
-
-        const db = openDatabase();
-        expect(db).toBeDefined();
-
-        if (legacyWalExisted) {
-            // Migration must have copied the WAL — its presence at the new
-            // location proves the copy ran. Content may be modified by SQLite
-            // recovery on the new DB open, which is correct behavior.
-            expect(existsSync(sharedWalPath)).toBe(true);
+        try {
+            const db = openDatabase();
+            expect(db?.prepare("SELECT id FROM x").all()).toEqual([{ id: 41 }]);
+        } finally {
+            closeQuietly(reader);
+            closeQuietly(seed);
         }
+    });
+
+    test("a failed copy creates no store, says how to go on, and is tried again", () => {
+        const legacyDir = join(tmpRoot, "opencode", "storage", "plugin", "magic-context");
+        const legacyDbPath = join(legacyDir, "context.db");
+        const sharedDbPath = join(tmpRoot, "cortexkit", "magic-context", "context.db");
+        // A folder in place of the file: it exists but can't be read as a store.
+        mkdirSync(legacyDbPath, { recursive: true });
+
+        let message = "";
+        try {
+            openDatabase();
+        } catch (error) {
+            message = (error as Error).message;
+        }
+        expect(message).toContain("storage unavailable");
+        expect(message).toContain(legacyDbPath);
+        expect(message).toContain("Nothing was lost");
+        expect(message).toContain("tried again at the next start");
+        expect(message).toContain(`move ${legacyDbPath} to another folder`);
+        expect(existsSync(sharedDbPath)).toBe(false);
+
+        // The next start finds the file readable again.
+        closeDatabase();
+        rmdirSync(legacyDbPath);
+        const seed = new Database(legacyDbPath);
+        seed.exec("CREATE TABLE marker (n INTEGER)");
+        seed.exec("INSERT INTO marker VALUES (7)");
+        closeQuietly(seed);
+        expect(openDatabase()?.prepare("SELECT n FROM marker").all()).toEqual([{ n: 7 }]);
+    });
+
+    test("the async opener refuses a failed copy too, and moving the old file away starts fresh", async () => {
+        const legacyDir = join(tmpRoot, "opencode", "storage", "plugin", "magic-context");
+        const legacyDbPath = join(legacyDir, "context.db");
+        const sharedDbPath = join(tmpRoot, "cortexkit", "magic-context", "context.db");
+        mkdirSync(legacyDir, { recursive: true });
+        writeFileSync(legacyDbPath, "this is not a database file at all".repeat(200));
+
+        await expect(openDatabaseAsync()).rejects.toThrow("Nothing was lost");
+        expect(existsSync(sharedDbPath)).toBe(false);
+
+        renameSync(legacyDbPath, join(tmpRoot, "moved-away.db"));
+        const db = await openDatabaseAsync();
+        expect(db?.prepare("SELECT COUNT(*) AS n FROM memories").get()).toEqual({ n: 0 });
+    });
+
+    test("a caller that may not migrate leaves the copy to the boot opener", () => {
+        const legacyDir = join(tmpRoot, "opencode", "storage", "plugin", "magic-context");
+        const sharedDbPath = join(tmpRoot, "cortexkit", "magic-context", "context.db");
+        mkdirSync(legacyDir, { recursive: true });
+        const seed = new Database(join(legacyDir, "context.db"));
+        seed.exec("CREATE TABLE marker (n INTEGER)");
+        closeQuietly(seed);
+
+        expect(openCurrentDatabase()).toBeNull();
+        expect(existsSync(sharedDbPath)).toBe(false);
+        expect(openDatabase()).not.toBeNull();
+        expect(openCurrentDatabase()).not.toBeNull();
+    });
+
+    test("removes an interrupted run's copy even when the store is already in place", () => {
+        const legacyDir = join(tmpRoot, "opencode", "storage", "plugin", "magic-context");
+        const sharedDir = join(tmpRoot, "cortexkit", "magic-context");
+        mkdirSync(legacyDir, { recursive: true });
+        mkdirSync(sharedDir, { recursive: true });
+        writeFileSync(join(legacyDir, "context.db"), "old");
+        const seed = new Database(join(sharedDir, "context.db"));
+        seed.exec("CREATE TABLE marker (n INTEGER)");
+        closeQuietly(seed);
+        const { pid } = spawnSync(process.execPath, ["-e", ""], { windowsHide: true });
+        const leftover = join(sharedDir, `context.db.importing-${pid}.0123456789ab.tmp`);
+        writeFileSync(leftover, "partial");
+
+        expect(openDatabase()).not.toBeNull();
+        expect(existsSync(leftover)).toBe(false);
     });
 
     test("copies embedding model cache subdirectory if present", () => {

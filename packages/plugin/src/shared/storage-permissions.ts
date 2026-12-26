@@ -40,6 +40,13 @@ const STORAGE_PERMISSIONS_MARKER_BYTES = Buffer.from(`${STORAGE_PERMISSIONS_POLI
 const STORAGE_PERMISSIONS_MARKER_MAX_AGE_MS = 24 * 60 * 60_000;
 const LEGACY_FENCE_TEMP_MIN_AGE_MS = 10 * 60_000;
 
+/**
+ * The temporary copy of the old OpenCode-only store while it is imported, with
+ * SQLite's companion files. The first group is the PID of the process that writes it.
+ */
+export const LEGACY_IMPORT_TEMP_NAME =
+    /^context\.db\.importing-([1-9]\d*)\.[a-f0-9]{12}\.tmp(?:-(?:journal|wal|shm))?$/;
+
 /** Top-level names that Magic Context creates in its data folder. */
 export const MAGIC_CONTEXT_STORAGE_ENTRIES: readonly (string | RegExp)[] = [
     "context.db",
@@ -50,6 +57,7 @@ export const MAGIC_CONTEXT_STORAGE_ENTRIES: readonly (string | RegExp)[] = [
     "store.db-wal",
     "store.db-shm",
     "store.db-journal",
+    LEGACY_IMPORT_TEMP_NAME,
     STORAGE_PERMISSIONS_MARKER,
     "models",
     "logs",

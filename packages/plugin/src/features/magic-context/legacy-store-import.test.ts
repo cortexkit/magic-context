@@ -1,0 +1,289 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import {
+    existsSync,
+    linkSync,
+    lstatSync,
+    mkdirSync,
+    readdirSync,
+    readFileSync,
+    rmSync,
+    symlinkSync,
+    truncateSync,
+    utimesSync,
+    writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Database, isTransientSqliteError } from "../../shared/sqlite";
+import { closeQuietly } from "../../shared/sqlite-helpers";
+import { MAGIC_CONTEXT_STORAGE_ENTRIES } from "../../shared/storage-permissions";
+import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
+import {
+    importLegacyStore,
+    type LegacyStoreImportSteps,
+    removeAbandonedLegacyImports,
+    resetFailedLegacyImports,
+} from "./legacy-store-import";
+
+describe("legacy store import", () => {
+    let root: string;
+    let targetDir: string;
+    let legacy: string;
+    let target: string;
+
+    const snapshot: LegacyStoreImportSteps["writeSnapshot"] = (source, path) => {
+        source.prepare("VACUUM INTO ?").run(path);
+    };
+    const steps = (overrides: Partial<LegacyStoreImportSteps>): LegacyStoreImportSteps => ({
+        writeSnapshot: snapshot,
+        link: linkSync,
+        ...overrides,
+    });
+    const noHardLinks = () => {
+        throw Object.assign(new Error("operation not supported"), { code: "ENOTSUP" });
+    };
+    const markers = (path: string): unknown[] => {
+        const db = new Database(path, { readonly: true });
+        try {
+            return db.prepare("SELECT n FROM marker ORDER BY n").all();
+        } finally {
+            closeQuietly(db);
+        }
+    };
+
+    beforeEach(() => {
+        root = createTestTempDirFromPath(join(tmpdir(), "mc-legacy-import-"));
+        targetDir = join(root, "shared");
+        mkdirSync(targetDir);
+        legacy = join(root, "old.db");
+        target = join(targetDir, "context.db");
+        const db = new Database(legacy);
+        db.exec("CREATE TABLE marker (n INTEGER); CREATE TABLE other (n INTEGER)");
+        db.exec("INSERT INTO marker VALUES (1), (2)");
+        closeQuietly(db);
+    });
+
+    afterEach(() => {
+        resetFailedLegacyImports();
+        rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    });
+
+    test("the store appears under its final name only when it is complete, and nothing else stays", () => {
+        let nameDuringCopy = "";
+        importLegacyStore(
+            legacy,
+            target,
+            0,
+            steps({
+                writeSnapshot: (source, path) => {
+                    snapshot(source, path);
+                    expect(existsSync(target)).toBe(false);
+                    [nameDuringCopy = ""] = readdirSync(targetDir);
+                    if (process.platform !== "win32") {
+                        expect(lstatSync(path).mode & 0o777).toBe(0o600);
+                    }
+                },
+            }),
+        );
+        expect(markers(target)).toEqual([{ n: 1 }, { n: 2 }]);
+        expect(readdirSync(targetDir)).toEqual(["context.db"]);
+        // A linked storage folder is made private only when every name in it is known.
+        expect(
+            MAGIC_CONTEXT_STORAGE_ENTRIES.some(
+                (entry) => entry instanceof RegExp && entry.test(nameDuringCopy),
+            ),
+        ).toBe(true);
+    });
+
+    test("a copy that fails its check is not published", () => {
+        expect(() =>
+            importLegacyStore(
+                legacy,
+                target,
+                0,
+                steps({
+                    writeSnapshot: (source, path) => {
+                        source.exec(
+                            "CREATE TABLE big (x TEXT); INSERT INTO big SELECT hex(randomblob(20000))",
+                        );
+                        snapshot(source, path);
+                        // The table names in the first page stay readable.
+                        const bytes = readFileSync(path);
+                        bytes.fill(0xff, 4096 * 4, 4096 * 6);
+                        writeFileSync(path, bytes);
+                    },
+                }),
+            ),
+        ).toThrow("the copy failed its check");
+        expect(readdirSync(targetDir)).toEqual([]);
+    });
+
+    test("a copy that lacks a table is not published", () => {
+        expect(() =>
+            importLegacyStore(
+                legacy,
+                target,
+                0,
+                steps({
+                    writeSnapshot: (source, path) => {
+                        snapshot(source, path);
+                        const copy = new Database(path);
+                        copy.exec("DROP TABLE other");
+                        closeQuietly(copy);
+                    },
+                }),
+            ),
+        ).toThrow("the copy lacks these tables: other");
+        expect(readdirSync(targetDir)).toEqual([]);
+    });
+
+    test("SQLite's own unused bookkeeping table is not a missing table", () => {
+        const db = new Database(legacy);
+        db.exec("CREATE TABLE counted (id INTEGER PRIMARY KEY AUTOINCREMENT); DROP TABLE counted");
+        closeQuietly(db);
+        importLegacyStore(legacy, target, 0);
+        expect(markers(target)).toHaveLength(2);
+    });
+
+    for (const [name, link] of [
+        ["with hard links", linkSync],
+        ["without hard links", noHardLinks],
+    ] as const) {
+        test(`a store that another process published first stays as it is, ${name}`, () => {
+            importLegacyStore(
+                legacy,
+                target,
+                0,
+                steps({
+                    link,
+                    writeSnapshot: (source, path) => {
+                        snapshot(source, path);
+                        writeFileSync(target, "someone else's store");
+                    },
+                }),
+            );
+            expect(readFileSync(target, "utf8")).toBe("someone else's store");
+            expect(readdirSync(targetDir)).toEqual(["context.db"]);
+        });
+    }
+
+    test("publishes by rename on a file system without hard links", () => {
+        importLegacyStore(legacy, target, 0, steps({ link: noHardLinks }));
+        expect(markers(target)).toHaveLength(2);
+        expect(readdirSync(targetDir)).toEqual(["context.db"]);
+    });
+
+    test.skipIf(process.platform === "win32")(
+        "the rename does not replace a link whose target is missing",
+        () => {
+            symlinkSync(join(root, "not-mounted.db"), target);
+            importLegacyStore(legacy, target, 0, steps({ link: noHardLinks }));
+            expect(lstatSync(target).isSymbolicLink()).toBe(true);
+        },
+    );
+
+    test("refuses a leftover log that SQLite would apply to the new store", () => {
+        for (const suffix of ["-wal", "-journal"]) {
+            writeFileSync(`${target}${suffix}`, "pages of another store");
+            expect(() => importLegacyStore(legacy, target, 0)).toThrow(`${target}${suffix}`);
+            expect(readFileSync(`${target}${suffix}`, "utf8")).toBe("pages of another store");
+            expect(existsSync(target)).toBe(false);
+            resetFailedLegacyImports();
+            // An empty log holds no pages.
+            truncateSync(`${target}${suffix}`);
+        }
+        importLegacyStore(legacy, target, 0);
+        expect(markers(target)).toHaveLength(2);
+    });
+
+    test("an old file without tables leaves the way free for a new store", () => {
+        rmSync(legacy);
+        writeFileSync(legacy, "");
+        importLegacyStore(legacy, target, 0);
+        expect(readdirSync(targetDir)).toEqual([]);
+    });
+
+    test("a failed copy is not repeated in the same process", () => {
+        let attempts = 0;
+        const failing = steps({
+            writeSnapshot: () => {
+                attempts += 1;
+                throw new Error("disk is full");
+            },
+        });
+        expect(() => importLegacyStore(legacy, target, 0, failing)).toThrow("disk is full");
+        expect(() => importLegacyStore(legacy, target, 0, failing)).toThrow("disk is full");
+        expect(attempts).toBe(1);
+        expect(readdirSync(targetDir)).toEqual([]);
+    });
+
+    test("a locked old store is reported as busy and can be copied as soon as it is free", () => {
+        const owner = new Database(legacy);
+        owner.exec("BEGIN EXCLUSIVE");
+        let failure: unknown;
+        try {
+            importLegacyStore(legacy, target, 0);
+        } catch (error) {
+            failure = error;
+        } finally {
+            closeQuietly(owner);
+        }
+        expect(isTransientSqliteError(failure)).toBe(true);
+        expect(existsSync(target)).toBe(false);
+        importLegacyStore(legacy, target, 0);
+        expect(markers(target)).toHaveLength(2);
+    });
+
+    test("removes only temporary copies whose owner is gone", () => {
+        const { pid: deadPid } = spawnSync(process.execPath, ["-e", ""], { windowsHide: true });
+        const temp = (pid: number, suffix = "") =>
+            join(targetDir, `context.db.importing-${pid}.0123456789ab.tmp${suffix}`);
+        const dead = [temp(deadPid), temp(deadPid, "-journal")];
+        const live = temp(process.pid);
+        const unrelated = join(targetDir, "context.db.importing-notes.txt");
+        for (const path of [...dead, live, unrelated]) writeFileSync(path, "x");
+
+        removeAbandonedLegacyImports(targetDir);
+        expect(dead.map(existsSync)).toEqual([false, false]);
+        expect(existsSync(live)).toBe(true);
+        expect(existsSync(unrelated)).toBe(true);
+
+        // Last written long before this process started: the number was used again.
+        utimesSync(live, new Date(0), new Date(0));
+        removeAbandonedLegacyImports(targetDir);
+        expect(existsSync(live)).toBe(false);
+        expect(existsSync(unrelated)).toBe(true);
+    });
+
+    test("works on Node's SQLite too", async () => {
+        const built = await Bun.build({
+            entrypoints: [join(import.meta.dir, "legacy-store-import.ts")],
+            outdir: join(root, "node"),
+            naming: "[name].mjs",
+            target: "node",
+            format: "esm",
+        });
+        expect(built.success).toBe(true);
+        const script = `
+            const { importLegacyStore } = await import(process.argv[1]);
+            importLegacyStore(process.argv[2], process.argv[3], 0);
+        `;
+        const child = spawnSync(
+            "node",
+            [
+                "--input-type=module",
+                "-e",
+                script,
+                `file://${join(root, "node", "legacy-store-import.mjs")}`,
+                legacy,
+                target,
+            ],
+            { encoding: "utf8", windowsHide: true },
+        );
+        expect(child.stderr).not.toContain("Error");
+        expect(child.status).toBe(0);
+        expect(markers(target)).toHaveLength(2);
+        expect(readdirSync(targetDir)).toEqual(["context.db"]);
+    });
+});
