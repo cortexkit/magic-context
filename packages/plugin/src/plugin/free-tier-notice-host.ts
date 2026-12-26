@@ -11,7 +11,8 @@ interface ToastClient {
 }
 
 /**
- * Show free-tier refusal notices on OpenCode. OpenCode 1 has the SDK's toast.
+ * Show notices about a refused or skipped background model on OpenCode.
+ * OpenCode 1 has the SDK's toast.
  * OpenCode 2's server has no toast method, so the notice goes to Magic
  * Context's terminal UI over the RPC socket as a dialog, the same alert the
  * OpenCode 2 terminal uses for its startup conflict notice.

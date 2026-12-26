@@ -31,12 +31,14 @@ import type { ProtectedTailBoundarySnapshot } from "@magic-context/core/hooks/ma
 import { withRawMessageProvider } from "@magic-context/core/hooks/magic-context/read-session-chunk";
 import { estimateTokens } from "@magic-context/core/hooks/magic-context/read-session-formatting";
 import type { RawMessage } from "@magic-context/core/hooks/magic-context/read-session-raw";
+import { _resetFreeTierNoticesForTesting } from "@magic-context/core/shared/free-tier-notice";
 import * as loggerModule from "@magic-context/core/shared/logger";
 import { closeQuietly } from "@magic-context/core/shared/sqlite-helpers";
 import type {
 	SubagentRunner,
 	SubagentRunResult,
 } from "@magic-context/core/shared/subagent-runner";
+import { bindFreeTierNotice } from "./free-tier-notice";
 import {
 	buildPiCompactionSummary,
 	clearPiHistorianAlertState,
@@ -2216,8 +2218,20 @@ describe("Pi historian prompt sized to the producer window", () => {
 				closeQuietly(db);
 			}
 		};
+		const shown: string[] = [];
+		_resetFreeTierNoticesForTesting();
+		bindFreeTierNotice({
+			hasUI: true,
+			ui: { notify: (message) => shown.push(message) },
+		});
 		const skipped = await capture(16_384);
 		const unskipped = await capture(undefined);
+		_resetFreeTierNoticesForTesting();
+		expect(shown).toHaveLength(1);
+		expect(shown[0]).toContain(
+			"test/failure-primary was skipped when writing a history summary",
+		);
+		expect(shown[0]).toContain("used test/fail-first instead");
 		expect(skipped.models).toEqual(["test/fail-first", "test/fail-last"]);
 		expect(skipped.requests).toBe(unskipped.requests);
 		expect(skipped.accounts.failureCount).toBe(1);

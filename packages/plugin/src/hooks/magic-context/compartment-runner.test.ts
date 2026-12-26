@@ -49,6 +49,10 @@ import { rebaseSessionCoordinates } from "../../features/magic-context/store-gen
 import { createTagger } from "../../features/magic-context/tagger";
 import type { PluginContext } from "../../plugin/types";
 import * as shared from "../../shared";
+import {
+    _resetFreeTierNoticesForTesting,
+    registerFreeTierNoticeSink,
+} from "../../shared/free-tier-notice";
 import { hiddenModelCooldowns } from "../../shared/hidden-model-cooldown";
 import * as logger from "../../shared/logger";
 import { type ModelInput, resolveHistorianModel } from "../../shared/model-resolution";
@@ -4694,6 +4698,12 @@ describe("historian prompt sized to the producer window", () => {
             limits: { small: hint, large },
         };
         const log = spyOn(logger, "sessionLog");
+        const hostNotices: string[] = [];
+        _resetFreeTierNoticesForTesting();
+        registerFreeTierNoticeSink("test", ({ message }) => {
+            hostNotices.push(message);
+            return true;
+        });
         try {
             const run = await runCatalogChain(args);
             const repeated = await runCatalogChain(args);
@@ -4703,7 +4713,11 @@ describe("historian prompt sized to the producer window", () => {
             expect(run.requests[0].parts?.[0].text).toContain("SOURCE_END");
             expect(run.compartments).toEqual([[1, 2]]);
             expect(run.failure.failureCount).toBe(0);
+            // The host shows the skip; the chat gets no failure notice.
             expect(run.notices).toEqual([]);
+            expect(hostNotices).toHaveLength(1);
+            expect(hostNotices[0]).toContain("issue-window/small was skipped");
+            expect(hostNotices[0]).toContain("used issue-window/large instead");
             const skips = log.mock.calls
                 .map(([, message]) => message)
                 .filter((message) => message.startsWith("historian: skipping issue-window/small:"));
@@ -4712,6 +4726,7 @@ describe("historian prompt sized to the producer window", () => {
                 /limit=13905 fixed_tokens=\d+.*published context=16384.*below the plausibility floor and treated as a hint; using issue-window\/large/,
             );
         } finally {
+            _resetFreeTierNoticesForTesting();
             log.mockRestore();
         }
     });

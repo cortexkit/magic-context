@@ -69,7 +69,7 @@ export function backgroundWorkForContext(callContext: string): BackgroundWork | 
     return undefined;
 }
 
-function settingBlock(harness: HarnessId): "opencode" | "pi" | "omp" {
+export function settingBlock(harness: HarnessId): "opencode" | "pi" | "omp" {
     return harness === "pi" || harness === "omp" ? harness : "opencode";
 }
 
@@ -124,17 +124,26 @@ export function reportFreeTierRefusal(
             `free-tier refusal: ${refusedModel} refused Magic Context's ${workName} work on its free tier; the run moved on to the next model in its chain, or stopped if none was left`,
         );
     }
-    if (current.shown.has(model)) return false;
-    const notice = freeTierNoticeText(model, harness);
+    return showHostNoticeOnce(model, freeTierNoticeText(model, harness));
+}
+
+/**
+ * Show a notice on the first attached host UI, once per `key` and process.
+ * Returns true when this call showed it. While no UI is attached the key stays
+ * open, so a later call can still show it.
+ */
+export function showHostNoticeOnce(key: string, notice: FreeTierNotice): boolean {
+    const current = state();
+    if (current.shown.has(key)) return false;
     for (const sink of current.sinks.values()) {
         let shown = false;
         try {
             shown = sink(notice);
         } catch (error) {
-            log("[magic-context] free-tier notice could not be shown", error);
+            log("[magic-context] model notice could not be shown", error);
         }
         if (shown) {
-            current.shown.add(model);
+            current.shown.add(key);
             return true;
         }
     }

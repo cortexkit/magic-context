@@ -6,6 +6,11 @@ import {
 import type { Memory } from "../../features/magic-context/memory/types";
 import { getOrCreateSessionMeta } from "../../features/magic-context/storage";
 import { initializeDatabase } from "../../features/magic-context/storage-db";
+import {
+    _resetFreeTierNoticesForTesting,
+    type FreeTierNotice,
+    registerFreeTierNoticeSink,
+} from "../../shared/free-tier-notice";
 import * as catalog from "../../shared/models-dev-cache";
 import { Database } from "../../shared/sqlite";
 import { buildCompartmentAgentPrompt, COMPARTMENT_AGENT_SYSTEM_PROMPT } from "./compartment-prompt";
@@ -14,6 +19,7 @@ import * as budgets from "./derive-budgets";
 import {
     fitHistorianPrompt,
     type HistorianPromptFitArgs,
+    logSkippedHistorianWindow,
     resolveHistorianProducerWindow,
 } from "./historian-prompt-fit";
 import { materializeM0 } from "./inject-compartments";
@@ -517,4 +523,37 @@ describe("fitHistorianPrompt across the attempt chain", () => {
         expect(fit.chunkTokens).toBeLessThan(400_000);
         expect(refusalFor(input, fit, small)).toBeNull();
     });
+});
+
+test("a skipped summary model is named once per model, on the first UI that is attached", () => {
+    _resetFreeTierNoticesForTesting();
+    const skip = (modelKey: string, context: number) =>
+        logSkippedHistorianWindow(
+            "ses-skip",
+            { reason: "unfit", modelKey, published: { context }, belowFloor: false },
+            "test/large",
+        );
+    try {
+        // Without a UI the skip is only logged, and the notice stays open.
+        skip("test/small", 16_384);
+        const shown: FreeTierNotice[] = [];
+        registerFreeTierNoticeSink("test", (notice) => {
+            shown.push(notice);
+            return true;
+        });
+        skip("test/small", 16_384);
+        // Another window for the same model is a new log line, not a new notice.
+        skip("test/small", 12_000);
+        skip("test/other", 8_192);
+        expect(shown).toEqual([
+            {
+                title: "Magic Context: summary model skipped",
+                message:
+                    "test/small was skipped when writing a history summary. Its context window of 16,384 tokens is too small for the request. Magic Context used test/large instead. To avoid this, choose a model with a larger window in `historian.opencode` in magic-context.jsonc.",
+            },
+            expect.objectContaining({ message: expect.stringContaining("test/other") }),
+        ]);
+    } finally {
+        _resetFreeTierNoticesForTesting();
+    }
 });

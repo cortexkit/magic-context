@@ -26,6 +26,8 @@
 import { withContentLanguageDirective } from "../../agents/language-directive";
 import type { Memory } from "../../features/magic-context/memory/types";
 import { readEnabledProjectMemories } from "../../features/magic-context/memory-enabled";
+import { settingBlock, showHostNoticeOnce } from "../../shared/free-tier-notice";
+import { getHarness } from "../../shared/harness";
 import { sessionLog } from "../../shared/logger";
 import type { ModelInput } from "../../shared/model-resolution";
 import {
@@ -290,6 +292,20 @@ export function logSkippedHistorianWindow(
     { modelKey, published, belowFloor, reason }: HistorianWindowSkip,
     nextModel: string,
 ): void {
+    // The next model can cost more or write worse summaries, so the person is told
+    // too. This comes before the log check: a run with no UI attached logs the
+    // skip, and the notice still waits for the first run that has one.
+    if (modelKey) {
+        const size = published.context ?? published.input;
+        const block = settingBlock(getHarness());
+        showHostNoticeOnce(`window:${modelKey}`, {
+            title: "Magic Context: summary model skipped",
+            message:
+                `${modelKey} was skipped when writing a history summary. Its context window${size === undefined ? "" : ` of ${size.toLocaleString("en-US")} tokens`} is too small for the request. ` +
+                `Magic Context used ${nextModel} instead. ` +
+                `To avoid this, choose a model with a larger window in \`historian.${block}\` in magic-context.jsonc.`,
+        });
+    }
     const key = JSON.stringify([modelKey, published.context, published.input, published.output]);
     if (loggedWindowSkips.has(key)) return;
     loggedWindowSkips.add(key);

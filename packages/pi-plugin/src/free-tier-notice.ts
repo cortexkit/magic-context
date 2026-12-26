@@ -9,9 +9,9 @@ interface PiNoticeContext {
 }
 
 /**
- * Show free-tier refusal notices through Pi's own notify, the channel the
- * stale-build warning already uses. Without an interactive UI (print mode, RPC)
- * the sink declines, so only the log records the refusal.
+ * Show notices about a refused or skipped background model through Pi's own
+ * notify, the channel the stale-build warning already uses. Without an
+ * interactive UI (print mode, RPC) the sink declines, so only the log records it.
  */
 export function bindFreeTierNotice(ctx: PiNoticeContext): () => void {
 	return registerFreeTierNoticeSink("pi", (notice: FreeTierNotice) => {
