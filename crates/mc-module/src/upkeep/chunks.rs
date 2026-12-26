@@ -418,8 +418,9 @@ async fn drain(
         if now() >= deadline {
             break ChunkStop::Deadline;
         }
-        // Rotate even past current or not-yet-mapped compartments, so an old
-        // unmapped span cannot starve newer summaries or later repairs.
+        // Move on even past a summary that is up to date or whose messages
+        // are not all in the search index yet, so an old one that waits for
+        // the indexer can't hold up newer summaries or later repairs.
         let id = if let Some(id) = candidates.next() {
             last_id = id;
             id

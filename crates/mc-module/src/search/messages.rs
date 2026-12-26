@@ -626,8 +626,9 @@ fn reconcile_batch_size(rows: usize, held: Duration) -> usize {
 /// write. An answer is indexed while its tool call runs, and the call's result
 /// changes its digest but not its words.
 ///
-/// A mover that joined texts stores an empty version, because the text no
-/// longer is the one the hash names. A message with words but without its text
+/// Moving a chat to another runner can join several messages' texts into one
+/// (`move_renumber`). It then stores an empty version, because the text may no
+/// longer be the one the hash names. A message with words but without its text
 /// row, one without words but with such a row, and a number held by two
 /// messages are repaired by writing everything again.
 fn same_text(
