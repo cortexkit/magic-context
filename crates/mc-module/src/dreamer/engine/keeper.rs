@@ -1404,7 +1404,7 @@ mod tests {
         db.with_connection(|conn| {
             conn.execute_batch(
                 "INSERT INTO keeper_passes (run_id,project_id,pass_date,project_folder)
-                   VALUES ('a','broken','not a date','/none'), ('b','sound','2026-12-10','/none');
+                   VALUES ('a','broken','1 is no date','/none'), ('b','sound','2026-12-10','/none');
                  INSERT INTO keeper_sessions (run_id,session_index,status)
                    VALUES ('a',0,'started'), ('b',0,'started');",
             )
@@ -1428,19 +1428,28 @@ mod tests {
                 now,
             );
         }
-        for _ in 0..2 {
-            assert!(engine.start(&db, now));
-            let status = db
-                .with_connection(|conn| {
-                    conn.prepare("SELECT status FROM keeper_sessions ORDER BY run_id")
-                        .unwrap()
-                        .query_map([], |row| row.get::<_, String>(0))
-                        .unwrap()
-                        .collect::<rusqlite::Result<Vec<_>>>()
-                })
-                .unwrap();
-            assert_eq!(status, ["started", "finalized"]);
-        }
+        let status = || {
+            db.with_connection(|conn| {
+                conn.prepare("SELECT status FROM keeper_sessions ORDER BY run_id")
+                    .unwrap()
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .unwrap()
+        };
+        assert!(engine.start(&db, now));
+        assert_eq!(status(), ["started", "finalized"]);
+        // It is tried again each round.
+        db.with_connection(|conn| {
+            conn.execute(
+                "UPDATE keeper_passes SET pass_date='2026-12-09' WHERE run_id='a'",
+                [],
+            )
+        })
+        .unwrap();
+        assert!(engine.start(&db, now));
+        assert_eq!(status(), ["finalized", "finalized"]);
     }
 
     /// The project got another pack before the restart, so a private memory of
