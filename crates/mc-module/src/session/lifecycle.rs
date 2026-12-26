@@ -811,9 +811,11 @@ impl Session {
     /// Setup: take the conditions, and make sure ck-mc's view matches the one
     /// the runner applies (after a restart of either side it may not).
     ///
-    /// A new session with a head gets its first view right away, before its
-    /// first request: nothing is cached yet, so it costs nothing, and the
-    /// model sees its memories and docs from the first step.
+    /// A new session with a head and an empty transcript gets its first view
+    /// right away, before its first request: nothing is cached yet, so it
+    /// costs nothing, and the model sees its memories and docs from the first
+    /// step. Behind a first message it comes with the first reply's notice
+    /// (see [`Session::first_head_due`]).
     ///
     /// Its end is logged with what it cost: a slow first step can wait on
     /// Setup's reads from the runner, and the line that opens Setup says

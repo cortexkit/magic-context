@@ -276,11 +276,17 @@ async fn reoffer_review_a_ride_view_the_runner_never_got_offers_nothing_new_at_s
 
 /// A session with summaries that never had a view of ck-mc's applied: its
 /// Setup, its first notice, and a notice after the runner refused ck-mc's
-/// first view in the `session.apply_view` answer offer nothing.
+/// first view in the `session.apply_view` answer offer nothing. The chat is
+/// too large to be rewritten only for its first history head.
 #[tokio::test]
 async fn reoffer_review_a_session_whose_runner_never_held_a_view_gets_no_offer() {
     let dir = scratch("reoffer-review-never-held");
     let (mut session, client, settings) = with_summaries(&dir);
+    let mut runner = transcript();
+    runner[0].parts[0] = text_part("0", tag(1), &"word ".repeat(40_000));
+    session.index = Index::starting_at(1);
+    session.index.extend(runner.clone());
+    *client.entries.lock().unwrap() = runner;
     set_up(&mut session, &client, &settings, None).await;
     assert_eq!(offered_count(&client), 0, "Setup offered a view");
     notice_applying(&mut session, &client, &settings, 1, None, vec![]).await;

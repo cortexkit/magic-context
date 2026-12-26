@@ -245,6 +245,9 @@ async fn check_accounting(sample: &str, with_notes: bool) {
         let first = &session.index.entries()[0];
         let key = (first.mid.clone(), first.parts[0].id.clone());
         session.queued.insert(key.clone());
+        // A chat without a view gets its first history head once it has a
+        // reply, and the queued drop would land with it.
+        session.version = 1;
         *client.applied.lock().unwrap() = Some(bare(&dir, "compaction.session.applied_view.after"));
 
         let note_count = if side == "before" { 9 } else { 33 };
@@ -290,7 +293,7 @@ async fn check_accounting(sample: &str, with_notes: bool) {
             assert!(session.queued.contains(&key), "{dir}/{seq}");
             // The capture itself installs a no-edit view before notice 4;
             // adopting it is not a rebuild or publication by the module.
-            assert_eq!(session.version, u64::from(seq >= 4), "{dir}/{seq}");
+            assert_eq!(session.version, 1, "{dir}/{seq}");
             assert!(client.offered.lock().unwrap().is_empty(), "{dir}/{seq}");
         }
     }

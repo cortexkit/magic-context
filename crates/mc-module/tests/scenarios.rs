@@ -837,6 +837,21 @@ async fn start_with_client(
     pre_user: bool,
     adjust: impl FnOnce(&mut Route),
 ) -> Runner<InProcess> {
+    let provider = in_process(client, &config, settings, stores, pre_user, adjust);
+    let runner = Runner::start(config, provider).await.unwrap();
+    *runner.provider().client.host.lock().unwrap() = Some(runner.host().clone());
+    runner
+}
+
+/// ck-mc as the provider of `config`'s session.
+fn in_process(
+    client: HostClient,
+    config: &SessionConfig,
+    settings: Settings,
+    stores: Option<std::path::PathBuf>,
+    pre_user: bool,
+    adjust: impl FnOnce(&mut Route),
+) -> InProcess {
     let mut route = Route {
         session: config.session.clone(),
         project: config.project.as_ref().map(|project| RouteProject {
@@ -847,7 +862,7 @@ async fn start_with_client(
         agent_id: None,
     };
     adjust(&mut route);
-    let provider = InProcess {
+    InProcess {
         route,
         module: Mutex::new(InProcess::new_module(
             client.clone(),
@@ -860,10 +875,7 @@ async fn start_with_client(
         pre_user,
         restart_after_keep: Mutex::new(false),
         reader_exits: Mutex::new(None),
-    };
-    let runner = Runner::start(config, provider).await.unwrap();
-    *runner.provider().client.host.lock().unwrap() = Some(runner.host().clone());
-    runner
+    }
 }
 
 fn user(text: &str) -> Step {
@@ -3751,6 +3763,112 @@ async fn saved_memories_record_their_project_level_from_a_context_read_once() {
             placed("Modules use snake_case.")
         ]
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A chat set up as the real runners do it, its first message already in the
+/// transcript. ck-mc reaches the runner only once the session has started, so
+/// a script begins with [`Step::SetupAgain`].
+async fn start_with_message(
+    dir: &std::path::Path,
+    text: &str,
+    kind: Kind,
+    rules: ProviderRules,
+) -> Runner<InProcess> {
+    ContextDb::create_for_tests(&dir.join(CONTEXT_DB)).unwrap();
+    insert_memory(dir, 1, "The staging API listens on port 9000.");
+    let mut config = config("head", kind, rules);
+    config.project = Some(mc_mock_runner::runner::Project {
+        id: "pj-test".into(),
+        root: dir.to_string_lossy().into_owned(),
+    });
+    let provider = in_process(
+        HostClient::default(),
+        &config,
+        Settings::default(),
+        Some(dir.to_owned()),
+        false,
+        |_| {},
+    );
+    let runner = Runner::start_with_message(config, text, provider)
+        .await
+        .unwrap();
+    *runner.provider().client.host.lock().unwrap() = Some(runner.host().clone());
+    runner
+}
+
+const SETUP: Step = Step::SetupAgain { timeout_ms: 60_000 };
+
+fn views_requested_with(runner: &Runner<InProcess>) -> Vec<Option<u64>> {
+    let requests = &runner.report.requests;
+    requests.iter().map(|request| request.view).collect()
+}
+
+#[tokio::test]
+async fn a_new_chats_second_request_shows_its_projects_memories() {
+    for (name, kind, rules) in [
+        ("first-head", Kind::OpenAi, free()),
+        ("first-head-bound", Kind::Anthropic, bound()),
+    ] {
+        let dir = scratch(name);
+        let mut runner = start_with_message(&dir, "Fix the port.", kind, rules).await;
+        // The first reply thinks for long, which holds other rebuilds back.
+        runner
+            .play(&[SETUP, read_file(8_000), read_file(200), answer()])
+            .await;
+        assert_clean(&runner);
+        assert_eq!(views_requested_with(&runner), [None, Some(1), Some(1)]);
+        let (head, _) = head_texts(runner.host());
+        assert!(head.contains("port 9000"), "{head}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[tokio::test]
+async fn a_first_head_waits_for_the_first_reply() {
+    let dir = scratch("first-head-reply");
+    let mut runner = start_with_message(&dir, "Fix the port.", Kind::OpenAi, free()).await;
+    runner
+        .play(&[SETUP, user("And tell me which one it is.")])
+        .await;
+    let offered = runner.provider().client.offered.clone();
+    assert!(offered.lock().unwrap().is_empty());
+    runner.play(&[answer(), user("Thanks."), answer()]).await;
+    assert_clean(&runner);
+    assert_eq!(views_requested_with(&runner), [None, Some(1)]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_first_head_does_not_rewrite_a_large_chat() {
+    let dir = scratch("first-head-large");
+    let mut runner = start_with_message(&dir, "Read it.", Kind::OpenAi, free()).await;
+    let words = "word ".repeat(40_000);
+    runner
+        .play(&[SETUP, step(&words, Vec::new()), user("Thanks."), answer()])
+        .await;
+    assert_clean(&runner);
+    assert_eq!(views_requested_with(&runner), [None, None]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_refused_first_head_is_not_offered_again_at_once() {
+    let dir = scratch("first-head-refused");
+    let mut runner = start_with_message(&dir, "Fix the port.", Kind::OpenAi, free()).await;
+    runner.host().refuse_at_boundary(1);
+    runner
+        .play(&[
+            SETUP,
+            answer(),
+            user("Go on."),
+            answer(),
+            user("Thanks."),
+            answer(),
+        ])
+        .await;
+    assert_eq!(views_requested_with(&runner), [None, None, None]);
+    assert_eq!(*runner.provider().client.offered.lock().unwrap(), [1]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

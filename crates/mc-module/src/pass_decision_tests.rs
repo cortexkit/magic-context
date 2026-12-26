@@ -144,6 +144,8 @@ fn evaluate(row: &Row, table: &Table) -> Value {
     session.index.extend(entries.clone());
     session.index_ready = true;
     session.head_stale = false;
+    // The rows are passes of a chat that already has its history head.
+    session.version = 1;
     session.summarizing =
         input.primary && (input.summary == "running" || input.summary == "waiting");
     session.emergency_latched = input.emergency_latched;

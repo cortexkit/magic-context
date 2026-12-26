@@ -968,7 +968,17 @@ const COLD_RIDE_DEADLINE_MS: u64 = 30_000;
 impl<P: Provider> Runner<P> {
     /// Start a session: Setup, nothing else.
     pub async fn start(config: SessionConfig, provider: P) -> Result<Self, CallError> {
-        Self::start_from(config, provider, false, None).await
+        Self::start_from(config, provider, false, None, None).await
+    }
+
+    /// Start a session as the real runners do: a person's first message is in
+    /// the transcript before Setup. A script goes on with the model's answer.
+    pub async fn start_with_message(
+        config: SessionConfig,
+        text: &str,
+        provider: P,
+    ) -> Result<Self, CallError> {
+        Self::start_from(config, provider, false, None, Some(text)).await
     }
 
     /// Start a session whose transcript already holds `entries`, with `view`
@@ -983,12 +993,12 @@ impl<P: Provider> Runner<P> {
         view: View,
         provider: P,
     ) -> Result<Self, CallError> {
-        Self::start_from(config, provider, false, Some((entries, sealed, view))).await
+        Self::start_from(config, provider, false, Some((entries, sealed, view)), None).await
     }
 
     /// Enable payload/timing capture without changing the scenario or its clock.
     pub async fn start_observed(config: SessionConfig, provider: P) -> Result<Self, CallError> {
-        Self::start_from(config, provider, true, None).await
+        Self::start_from(config, provider, true, None, None).await
     }
 
     async fn start_from(
@@ -996,6 +1006,7 @@ impl<P: Provider> Runner<P> {
         provider: P,
         observe: bool,
         history: Option<(Vec<Entry>, SealedThrough, View)>,
+        first_message: Option<&str>,
     ) -> Result<Self, CallError> {
         let model = MockModel::new(config.kind, config.cache_ttl_ms);
         let mut transcript = Transcript::new(config.tag_checkpoint);
@@ -1043,6 +1054,17 @@ impl<P: Provider> Runner<P> {
             transcript = Transcript::with_entries(entries, config.tag_checkpoint);
             sealed_through = Some(sealed);
             applied = Some(view);
+        }
+        if let Some(text) = first_message {
+            let body = PartBody::Text { text: text.into() };
+            transcript.append(
+                Role::User,
+                None,
+                vec![(Seal::None, body)],
+                None,
+                None,
+                config.start_ms,
+            );
         }
         let state = State {
             notice_keep: false,

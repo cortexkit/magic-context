@@ -2,6 +2,12 @@
 //! decide it.
 
 use super::*;
+use cortexkit_role_compaction::read::Role;
+
+/// The largest transcript that is rewritten only to show a chat its first
+/// history head, in estimated tokens. It holds the first steps of an agent's
+/// first turn. The provider writes these tokens to its cache once more.
+const FIRST_HEAD_TOKENS: u64 = 30_000;
 
 impl Session {
     pub(super) fn confirmed_thinking_edits(&self) -> Option<lanes::Edited> {
@@ -33,9 +39,31 @@ impl Session {
         )
     }
 
+    /// Whether a chat with a history head has never had a view and is still
+    /// small. A runner sets a chat up when its first message is already in the
+    /// transcript, and its first request doesn't wait for a view. Without this
+    /// rule the docs, the memories and the user profile would then wait for
+    /// the execute threshold, for days in a chat with a large window. It waits
+    /// for the first reply: a view built before it can't name the signed
+    /// thinking that the new messages in front of it invalidate. The
+    /// signed-thinking hold doesn't apply, because the first turn alone can
+    /// outgrow [`FIRST_HEAD_TOKENS`].
+    fn first_head_due(&self) -> bool {
+        if !self.features.summarizer || self.version != 0 {
+            return false;
+        }
+        let entries = self.index.entries();
+        let mut tokens = 0;
+        entries.iter().any(|entry| entry.role == Role::Assistant)
+            && entries.iter().all(|entry| {
+                tokens += entry_tokens(entry);
+                tokens <= FIRST_HEAD_TOKENS
+            })
+    }
+
     /// Whether the session's own state lets this pass rebuild: a stale head,
-    /// or an execute pass with no summary on its way (or in the force band)
-    /// and no signed-thinking hold. A notice asks this after admitting a
+    /// a first head due, or an execute pass with no summary on its way (or in
+    /// the force band) and no signed-thinking hold. A notice asks this after admitting a
     /// summary run; a ride whose causes only say the provider forgot its
     /// cache asks it too, but never starts a summary.
     pub(super) fn rebuild_permitted(&mut self, settings: &Settings) -> bool {
@@ -72,6 +100,7 @@ impl Session {
         // view, which cut before that history.
         self.head_stale
             || self.numbers_view_due()
+            || self.first_head_due()
             || (execute && (force || !self.summary_on_its_way(settings)) && !hold)
     }
 
