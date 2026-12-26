@@ -47,6 +47,9 @@ pub(super) struct Apps {
     /// The IANA name of the machine's time zone, whose local time dreamer
     /// schedules run in. A function so tests can fix it.
     pub zone: fn() -> Option<String>,
+    /// How many projects were asked whether they hold a session.
+    #[cfg(test)]
+    pub other_projects_asked: usize,
 }
 
 impl Default for Apps {
@@ -56,6 +59,8 @@ impl Default for Apps {
             presets: HashMap::new(),
             attached: None,
             zone: || iana_time_zone::get_timezone().ok(),
+            #[cfg(test)]
+            other_projects_asked: 0,
         }
     }
 }
@@ -65,14 +70,23 @@ impl Apps {
         self.projects.contains_key(project)
     }
 
-    fn add(&mut self, key: SessionRef, project: &str) {
+    pub(super) fn add(&mut self, key: SessionRef, project: &str) {
         // A session belongs to one project: Setup may name a project its
         // stored context didn't.
         for (id, other) in &mut self.projects {
+            #[cfg(test)]
+            {
+                self.other_projects_asked += 1;
+            }
             if id != project && other.sessions.contains(&key) {
                 Arc::make_mut(&mut other.sessions).remove(&key);
             }
         }
+        self.file(key, project);
+    }
+
+    /// [`Self::add`] for a session no project holds yet.
+    fn file(&mut self, key: SessionRef, project: &str) {
         let sessions = &mut self
             .projects
             .entry(project.to_owned())
@@ -138,9 +152,11 @@ impl Replica {
             });
         match rows {
             Ok(rows) => {
+                // The table has one row per session and no Setup was seen
+                // before this read, so no session can be in two projects.
                 for (key, project) in rows {
                     if let Some(project) = project.filter(|project| !project.is_empty()) {
-                        self.apps.add(key, &project);
+                        self.apps.file(key, &project);
                     }
                 }
             }

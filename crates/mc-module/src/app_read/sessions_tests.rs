@@ -703,3 +703,68 @@ async fn the_modules_writers_tell_the_watch_what_they_changed() {
         (json!("memories"), json!("self"))
     );
 }
+
+/// Loading files each stored session under its own project without asking the
+/// others for it, and what a Setup changes afterwards is still a move.
+#[test]
+fn loading_the_stored_sessions_asks_no_other_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = Connection::open(dir.path().join("sessions.db")).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE memory_contexts (
+             runner TEXT NOT NULL, harness TEXT NOT NULL, session TEXT NOT NULL,
+             context TEXT NOT NULL, PRIMARY KEY (runner, harness, session));
+         WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 1999)
+         INSERT INTO memory_contexts
+         SELECT 'runner-' || (i % 2), 'opencode', 'chat-' || (i / 2),
+                CASE i % 41 WHEN 0 THEN '{}' WHEN 1 THEN '{\"project_id\":\"\"}'
+                ELSE json_object('project_id', 'project-' || (i % 60)) END FROM n;",
+    )
+    .unwrap();
+    let mut one_by_one = super::sessions::Apps::default();
+    let mut rows = conn
+        .prepare("SELECT runner, harness, session, json_extract(context, '$.project_id') FROM memory_contexts")
+        .unwrap();
+    let rows = rows
+        .query_map([], |row| {
+            Ok((
+                SessionRef::new(
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ),
+                row.get::<_, Option<String>>(3)?,
+            ))
+        })
+        .unwrap();
+    for row in rows {
+        let (key, project) = row.unwrap();
+        if let Some(project) = project.filter(|project| !project.is_empty()) {
+            one_by_one.add(key, &project);
+        }
+    }
+    let members =
+        |apps: &super::sessions::Apps| -> std::collections::BTreeMap<String, HashSet<SessionRef>> {
+            apps.projects
+                .iter()
+                .map(|(id, project)| (id.clone(), (*project.sessions).clone()))
+                .collect()
+        };
+    let mut replica = super::tests::replica(None);
+    replica.store = Some(Connection::open(dir.path().join("sessions.db")).unwrap());
+    replica.load_projects();
+    assert_eq!(members(&replica.apps), members(&one_by_one));
+    assert_eq!(replica.apps.projects.len(), 60);
+    assert_eq!(replica.apps.other_projects_asked, 0);
+
+    let moved = SessionRef::new("runner-1", "opencode", "chat-1");
+    assert!(replica.apps.projects["project-3"].sessions.contains(&moved));
+    replica.session_seen(
+        moved.clone(),
+        "project-9".into(),
+        "/work".into(),
+        "head".into(),
+    );
+    assert!(!replica.apps.projects["project-3"].sessions.contains(&moved));
+    assert!(replica.apps.projects["project-9"].sessions.contains(&moved));
+}
