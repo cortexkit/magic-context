@@ -38,11 +38,8 @@ fn retrieval_count(db: &ContextDb, id: i64) -> i64 {
     })
 }
 
-/// Retrieval counts feed memory ranking and the dreamer's memory curation, so a
-/// fork's search answers the same as the session's own and counts nothing;
-/// the session's own search still counts.
-#[tokio::test]
-async fn a_fork_search_answers_the_same_and_counts_no_retrieval() {
+/// A session whose project has one memory, number 1.
+fn session_with_a_memory() -> (Session, Client, Settings, Arc<ContextDb>, tempfile::TempDir) {
     let (mut session, client, _, _, mut settings) = fixture();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("context.db");
@@ -65,6 +62,15 @@ async fn a_fork_search_answers_the_same_and_counts_no_retrieval() {
     });
     settings.embedding = None;
     settings.rerank = crate::search::rerank::Reranker::Off;
+    (session, client, settings, db, dir)
+}
+
+/// Retrieval counts feed memory ranking and the dreamer's memory curation, so a
+/// fork's search answers the same as the session's own and counts nothing;
+/// the session's own search still counts.
+#[tokio::test]
+async fn a_fork_search_answers_the_same_and_counts_no_retrieval() {
+    let (mut session, client, settings, db, _dir) = session_with_a_memory();
     let input = json!({"query": "zebra parser", "sources": ["memory"]});
     let row = memory_row(&db, 1);
     let durable = session.durable();
@@ -95,6 +101,43 @@ async fn a_fork_search_answers_the_same_and_counts_no_retrieval() {
         1,
         "the session's own search counts"
     );
+}
+
+/// A chat from another computer is asked before an old memory number of its
+/// own changes the memory that has that number here. Only an answer that the
+/// chat itself has read settles which one it means.
+#[tokio::test]
+async fn a_fork_search_settles_no_old_memory_number() {
+    let (mut session, client, settings, db, _dir) = session_with_a_memory();
+    let old_numbers = || -> i64 {
+        db.with_connection(|conn| {
+            conn.query_row("SELECT count(*) FROM session_moved_numbers", [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+        })
+    };
+    for query in ["1", "zebra parser"] {
+        db.with_connection(|conn| {
+            conn.execute(
+                "INSERT INTO session_moved_numbers VALUES (?1, ?2, '[[1,null]]', '[]')",
+                [&session.key.session, &session.key.harness],
+            )
+            .unwrap();
+        });
+        let input = json!({"query": query, "sources": ["memory"]});
+        let forked = session
+            .tool_on_fork(&client, &settings, "ctx_search", &input)
+            .await
+            .unwrap();
+        assert!(forked.contains("zebra parser keeps"), "{query}: {forked}");
+        assert_eq!(old_numbers(), 1, "{query}: the fork settled the number");
+        session
+            .tool(&client, &settings, "ctx_search", &input)
+            .await
+            .unwrap();
+        assert_eq!(old_numbers(), 0, "{query}: the chat has read the answer");
+    }
 }
 
 /// A fork's `ctx_expand` answers as the session's own call and leaves the
