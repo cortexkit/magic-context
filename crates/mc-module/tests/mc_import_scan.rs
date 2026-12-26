@@ -630,6 +630,122 @@ async fn drill_marks_chats_that_continued_on_opencode1_as_unsupported() {
     assert_eq!(reply.opencode1_chats, Some(1));
 }
 
+/// Thalamus's recorded listing of a converted store: a chat that only OpenCode
+/// 1 has, one that went on there after the conversion, and an unchanged one.
+#[tokio::test]
+async fn a_chat_read_from_opencode1_can_be_imported_after_the_conversion() {
+    let [only_v1, went_on, unchanged] = [
+        "ses_0a11b22c3ffeExample000001",
+        "ses_0a11b22c3ffeExample000002",
+        "ses_0a11b22c3ffeExample000003",
+    ];
+    const BEFORE_GIT: &str = "dir:8b1a9953c461";
+    const REPO: &str = "git:3f1c0e9a7b5d42861c0fe3a97d5b8246e0c1a3f5";
+    let recorded: Value = serde_json::from_str(include_str!(
+        "../testdata/thalamus-import-opencode1-v4/list-sources.reply.json"
+    ))
+    .unwrap();
+    let rows = recorded["result"]["sessions"].as_array().unwrap().clone();
+
+    let stores = Stores::new();
+    let legacy = stores.legacy(95);
+    for session in [went_on, unchanged] {
+        for (harness, project) in [("opencode", REPO), ("opencode2", BEFORE_GIT)] {
+            legacy
+                .execute(
+                    "INSERT INTO session_projects (session_id, harness, project_path, updated_at)
+                     VALUES (?1, ?2, ?3, 1)",
+                    [session, harness, project],
+                )
+                .unwrap();
+        }
+    }
+    let (path, host) = host_v1(&stores, "");
+    host.execute_batch(
+        "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, time_updated INTEGER NOT NULL);",
+    )
+    .unwrap();
+    for (session, v1, v2) in [
+        (only_v1, 1_796_724_000_000_i64, None),
+        (went_on, 1_796_721_000_006, Some(1_796_718_000_000_i64)),
+        (unchanged, 1_796_719_000_000, Some(1_796_719_000_000)),
+    ] {
+        host.execute(
+            "INSERT INTO session (id, time_updated) VALUES (?1, ?2)",
+            rusqlite::params![session, v1],
+        )
+        .unwrap();
+        if let Some(v2) = v2 {
+            host.execute(
+                "INSERT INTO session_v2 (id, time_updated) VALUES (?1, ?2)",
+                rusqlite::params![session, v2],
+            )
+            .unwrap();
+        }
+    }
+
+    let reply = stores
+        .page(&drill_listing(&path, rows.clone()), None, None)
+        .await;
+    assert_eq!(sessions(&reply), [only_v1, went_on, unchanged]);
+    for session in [only_v1, went_on, unchanged] {
+        let chat = chat(&reply, session);
+        assert!(chat.importable, "{session}: {:?}", chat.code);
+    }
+    assert_eq!(reply.opencode1_chats, Some(0), "every chat is listed");
+    // The project of the program whose messages are taken is the first.
+    assert_eq!(chat(&reply, went_on).old_projects, [REPO, BEFORE_GIT]);
+    assert_eq!(chat(&reply, unchanged).old_projects, [BEFORE_GIT, REPO]);
+
+    // An older Thalamus lists only what OpenCode 2 converted, without the
+    // messages that came after it.
+    let mut older = rows;
+    for row in &mut older {
+        row.as_object_mut().unwrap().remove("read_from");
+    }
+    let reply = stores.page(&drill_listing(&path, older), None, None).await;
+    let refused = chat(&reply, went_on);
+    assert!(!refused.importable);
+    assert_eq!(refused.code.as_deref(), Some("opencode1_after_conversion"));
+    assert!(chat(&reply, unchanged).importable);
+}
+
+/// A new title in OpenCode 1 raises the chat's time there. With newer messages
+/// in OpenCode 2, its copy is still the one to import.
+#[tokio::test]
+async fn a_later_title_in_opencode1_does_not_hide_newer_messages_in_opencode2() {
+    let stores = Stores::new();
+    stores.legacy(95);
+    let (path, host) = host_v1(
+        &stores,
+        "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, time_updated INTEGER NOT NULL);
+         CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created INTEGER NOT NULL);
+         CREATE INDEX message_session ON message (session_id, time_created, id);
+         CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created INTEGER NOT NULL);
+         CREATE INDEX session_message_session ON session_message (session_id, time_created, id);",
+    );
+    for (session, v1_message, v2_message) in
+        [("on-v2", 40, 60), ("same", 40, 40), ("on-v1", 60, 40)]
+    {
+        host.execute_batch(&format!(
+            "INSERT INTO session (id, time_updated) VALUES ('{session}', 90);
+             INSERT INTO session_v2 (id, time_updated) VALUES ('{session}', 70);
+             INSERT INTO message VALUES ('v1-{session}', '{session}', {v1_message});
+             INSERT INTO session_message VALUES ('v2-{session}', '{session}', {v2_message});"
+        ))
+        .unwrap();
+    }
+    let listing = drill_listing(
+        &path,
+        ["on-v2", "same", "on-v1"]
+            .map(|session| drill_chat(session, "Renamed later", 70, 2))
+            .into(),
+    );
+    let reply = stores.page(&listing, None, None).await;
+    let importable = ["on-v2", "same", "on-v1"].map(|session| chat(&reply, session).importable);
+    assert_eq!(importable, [true, false, false]);
+}
+
 #[tokio::test]
 async fn drill_reads_opencode_sessions_without_checking_unrelated_message_pages() {
     use std::io::{Seek, SeekFrom, Write};

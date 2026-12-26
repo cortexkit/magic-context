@@ -93,9 +93,34 @@ pub fn build(
         resolved: Vec::new(),
     };
     if let Some(db) = snapshot {
-        resolve(db, source, harnesses, positions, &numbers, &mut plan).map_err(snapshot_error)?;
+        let harnesses =
+            last_writer_first(db, &source.session, harnesses).map_err(snapshot_error)?;
+        resolve(db, source, &harnesses, positions, &numbers, &mut plan).map_err(snapshot_error)?;
     }
     Ok(plan)
+}
+
+/// The names the plugin saved the chat's tags under, the one that tagged last
+/// first. Its tags say what was dropped in the end. That can be OpenCode 1,
+/// when the person went back to it after OpenCode 2 had converted the chat.
+fn last_writer_first(
+    db: &Connection,
+    session: &str,
+    harnesses: &[&'static str],
+) -> rusqlite::Result<Vec<&'static str>> {
+    let mut newest = db.prepare_cached(
+        "SELECT coalesce(max(tag_number), 0) FROM tags WHERE session_id = ?1 AND harness = ?2",
+    )?;
+    let mut found = harnesses
+        .iter()
+        .map(|&harness| {
+            let number: i64 = newest.query_row([session, harness], |row| row.get(0))?;
+            Ok((harness, number))
+        })
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    // Stable, so names without tags keep the harness map's order.
+    found.sort_by_key(|&(_, number)| std::cmp::Reverse(number));
+    Ok(found.into_iter().map(|(harness, _)| harness).collect())
 }
 
 fn highest_tag(db: &Connection, session: &str) -> rusqlite::Result<u64> {
@@ -193,8 +218,8 @@ fn resolve(
     )?;
     let mut claimed = HashSet::new();
     let text_ordinals = matches!(source.harness.as_str(), "pi" | "oh-my-pi");
-    // The harness map lists the winners first. Claim even unnumbered parts so
-    // a losing legacy tag cannot override the winning row's drop state.
+    // The winners come first. Claim even unnumbered parts so a losing legacy
+    // tag cannot override the winning row's drop state.
     for &harness in harnesses {
         let mut tags = stmt.query(params![source.session, harness])?;
         while let Some(tag) = tags.next()? {

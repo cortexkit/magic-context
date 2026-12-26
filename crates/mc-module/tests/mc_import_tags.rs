@@ -176,6 +176,51 @@ fn mixed_open_code_prefers_v2_payload_but_floor_spans_all_harnesses() {
     );
 }
 
+/// The person went back to OpenCode 1 after OpenCode 2 had converted the chat:
+/// the tags given last say what was dropped in the end.
+#[test]
+fn the_tags_of_the_program_that_tagged_last_win() {
+    let db = snapshot();
+    let before = tag(&db, "opencode", 1, "message", "m:p0", None);
+    let on_v2 = tag(&db, "opencode2", 2, "message", "m:p0", None);
+    let only_v2 = tag(&db, "opencode2", 3, "file", "m:file1", None);
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("opencode.db");
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(&format!(
+            "CREATE TABLE message (id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+             INSERT INTO message(id, session_id, time_created) VALUES ('m', '{SESSION}', 1), ('n', '{SESSION}', 2);"
+        ))
+        .unwrap();
+    let list = list(json!([
+        {"mid":"m", "entry":1, "parts":[{"part":"a","kind":"text"},{"part":"b","kind":"file"}],
+         "numbers":[{"part":0,"number":101},{"part":1,"number":102}]},
+        {"mid":"n", "entry":2, "parts":[{"part":"c","kind":"text"}],
+         "numbers":[{"part":0,"number":103}]}
+    ]));
+
+    let plan = build(&db, "opencode2", &list, 10, Some(&path)).unwrap();
+    assert_eq!(
+        resolved(&list, &plan),
+        [
+            (on_v2, "opencode2", "m", "a", Some(101)),
+            (only_v2, "opencode2", "m", "b", Some(102)),
+        ]
+    );
+
+    let later = tag(&db, "opencode", 4, "message", "n:p0", None);
+    let plan = build(&db, "opencode2", &list, 10, Some(&path)).unwrap();
+    assert_eq!(
+        resolved(&list, &plan),
+        [
+            (before, "opencode", "m", "a", Some(101)),
+            (later, "opencode", "n", "c", Some(103)),
+            (only_v2, "opencode2", "m", "b", Some(102)),
+        ]
+    );
+}
+
 #[test]
 fn refuses_number_at_effective_floor_and_reports_it() {
     let db = snapshot();

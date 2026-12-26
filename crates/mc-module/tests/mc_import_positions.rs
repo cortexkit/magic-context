@@ -435,6 +435,54 @@ fn a_chat_with_the_plugins_marker_keeps_every_number() {
     }
 }
 
+/// Thalamus's recorded list of a chat that went on in OpenCode 1 after OpenCode
+/// 2 had converted it. Summaries of both programs keep their messages, those
+/// written after the conversion included.
+#[test]
+fn a_chat_that_went_on_in_opencode1_keeps_the_summaries_of_both_programs() {
+    let reply: serde_json::Value = serde_json::from_str(include_str!(
+        "../testdata/thalamus-import-opencode1-v4/went-on-list-page.reply.json"
+    ))
+    .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(
+        &STANDARD
+            .decode(reply["data_base64"].as_str().unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    let list = list(serde_json::from_value(body["messages"].clone()).unwrap());
+    let mids: Vec<&str> = list.messages.iter().map(|row| row.mid.as_str()).collect();
+    assert_eq!(mids.len(), 6);
+
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("opencode.db");
+    let host = Connection::open(&database).unwrap();
+    host.execute_batch(
+        "CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);",
+    )
+    .unwrap();
+    for (at, id) in mids.iter().enumerate() {
+        host.execute(
+            "INSERT INTO message(id, session_id, time_created) VALUES (?1, ?2, ?3)",
+            params![id, SESSION, at as i64],
+        )
+        .unwrap();
+    }
+    drop(host);
+
+    let db = snapshot();
+    summary(&db, "opencode", 1, (1, mids[0]), (2, mids[1]));
+    summary(&db, "opencode2", 2, (3, mids[2]), (4, mids[3]));
+    summary(&db, "opencode", 3, (5, mids[4]), (6, mids[5]));
+    let mapped = positions(&db, "opencode2", &list, Some(&database)).unwrap();
+    assert_eq!(
+        bounds(&mapped),
+        [(1, 2, "opencode"), (3, 4, "opencode2"), (5, 6, "opencode")]
+    );
+    assert_eq!(mapped.cut(), Some((6, mids[5])));
+    assert_eq!(mapped.summaries_left_out, 0);
+}
+
 #[test]
 fn reading_the_opencode_database_creates_no_sidecar() {
     let dir = tempfile::tempdir().unwrap();

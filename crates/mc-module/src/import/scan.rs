@@ -97,6 +97,15 @@ struct ListedChat {
     supported: bool,
     unsupported: Option<Unsupported>,
     writer_version: Option<String>,
+    /// `opencode1` when OpenCode 2 has the chat too, but the runner lists and
+    /// imports it as OpenCode 1 has it, because its state there is newer.
+    read_from: Option<String>,
+}
+
+impl ListedChat {
+    fn read_from_opencode1(&self) -> bool {
+        self.read_from.as_deref() == Some("opencode1")
+    }
 }
 
 #[derive(Deserialize, PartialEq, Eq)]
@@ -647,6 +656,9 @@ fn proven_subagents(conn: &Connection) -> rusqlite::Result<HashSet<String>> {
 struct OpencodeSessions {
     unconverted: HashSet<String>,
     children: HashSet<String>,
+    /// Chats whose OpenCode 2 copy lacks what OpenCode 1 has. They can be
+    /// imported only from a runner that reads them from OpenCode 1
+    /// ([`ListedChat::read_from`]).
     continued_on_v1: HashSet<String>,
 }
 
@@ -730,7 +742,12 @@ fn read_opencode1_sessions(
         // If the user continued the chat on both versions and v2 is newer,
         // times alone cannot tell which v1 turns were converted.
         let continued = match (v1_updated.cmp(&v2_updated), &mut tails) {
-            (Ordering::Greater, _) => true,
+            (Ordering::Greater, None) => true,
+            // A new title in v1 raises its time too, so with newer messages
+            // in v2 a newer v1 time says nothing about the turns.
+            (Ordering::Greater, Some((v1, v2))) => {
+                latest_message_time(v1, &id)? >= latest_message_time(v2, &id)?
+            }
             (Ordering::Equal, Some((v1, v2))) => {
                 latest_message_time(v1, &id)? > latest_message_time(v2, &id)?
             }
@@ -811,14 +828,20 @@ fn read_history(conn: &Connection, listed: &Listed) -> rusqlite::Result<Option<H
     }))
 }
 
-/// The projects the plugin kept for the chat, that of the newer OpenCode first.
-/// A chat that ran in both versions can have two.
+/// The projects the plugin kept for the chat. A chat that ran in both OpenCode
+/// versions can have two: that of the version its messages come from is first.
 fn read_projects(conn: &Connection, listed: &Listed) -> rusqlite::Result<Vec<String>> {
     let mut kept = conn.prepare_cached(
         "SELECT project_path FROM session_projects WHERE session_id = ?1 AND harness = ?2",
     )?;
     let mut projects = Vec::new();
-    for harness in stored_harnesses(&listed.harness).unwrap_or_default() {
+    let mut harnesses = stored_harnesses(&listed.harness)
+        .unwrap_or_default()
+        .to_vec();
+    if listed.chat.read_from_opencode1() {
+        harnesses.reverse();
+    }
+    for harness in harnesses {
         let project: Option<String> = kept
             .query_row([listed.chat.session.as_str(), harness], |row| row.get(0))
             .optional()?;
@@ -896,7 +919,10 @@ fn scan_chat(
             (reason, imported) = record;
         }
         if reason.is_none() {
-            if listed.harness == "opencode2" && opencode.continued_on_v1.contains(&chat.session) {
+            if listed.harness == "opencode2"
+                && !chat.read_from_opencode1()
+                && opencode.continued_on_v1.contains(&chat.session)
+            {
                 reason = Some(ScanReason::Unsupported);
                 code = Some("opencode1_after_conversion".into());
             } else if !chat.supported {

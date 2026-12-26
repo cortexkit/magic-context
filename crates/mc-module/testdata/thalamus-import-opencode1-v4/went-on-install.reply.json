@@ -1,0 +1,19 @@
+{
+  "result": {
+    "installed": {
+      "harness": "opencode2",
+      "list": {
+        "bytes": 2187,
+        "id": "imp_bb836dcb2048952c91d79ab8f0e2742ee15efecd2e27013296b8e2eb88d12f4f",
+        "messages": 6,
+        "served_by": "destination",
+        "sha256": "3b1b858c44d60b0efcc059cfdf044bf585eb2291ad2b07257dfc8e61aca32c1a"
+      },
+      "native_session": "ses_0a11b22c3ffeExample000002",
+      "session_id_new": "ses_0a11b22c3ffeExample000002",
+      "session_ref_new": "77737c42036d1299b360b2d236acf179",
+      "tag_floor": 4821,
+      "tag_highest": 4827
+    }
+  }
+}

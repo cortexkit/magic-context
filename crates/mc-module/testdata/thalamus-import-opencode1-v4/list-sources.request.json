@@ -1,0 +1,6 @@
+{
+  "method": "import.list_sources",
+  "params": {
+    "harness": "opencode2"
+  }
+}
