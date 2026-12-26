@@ -1,6 +1,6 @@
 use super::*;
 use crate::session::wrapup_retry::Retry;
-use crate::summary::account_wait::Party;
+use crate::summary::account_wait::{Party, SpendHold};
 use crate::summary::no_model::NoModel;
 use rusqlite::OptionalExtension;
 use std::time::{Duration, Instant};
@@ -122,6 +122,8 @@ pub(crate) struct Projection {
     pub(crate) hide_counts: bool,
     pub(crate) running: bool,
     pub(crate) wait: Option<(Party, i64)>,
+    /// The spending limit behind an account `wait`, which then ends with it.
+    pub(crate) spend_limit: Option<SpendHold>,
     pub(crate) retry: Option<Retry>,
     pub(crate) timer_live: bool,
 }
@@ -178,10 +180,17 @@ impl Projection {
             json!({"state":"running"})
         } else if let Some((party, until)) = self.wait(now) {
             let mut row = match party {
+                Party::Account if self.spend_limit.is_some() => {
+                    json!({"state":"waiting","on":"spend_limit","until_ms":until})
+                }
                 Party::Account => json!({"state":"waiting","on":"account","until_ms":until}),
                 Party::Person => json!({"state":"waiting","on":"person"}),
                 Party::Capacity => json!({"state":"waiting","on":"capacity","until_ms":until}),
             };
+            // The limit may not be reached at all, so an app must not say so.
+            if self.spend_limit.is_some_and(|hold| hold.totals_unsynced) {
+                row["cause"] = json!({"code": "totals_unsynced"});
+            }
             // An account or a person is the whole reason of its wait.
             if let Some(no_model) = self
                 .saved
@@ -517,6 +526,7 @@ impl Replica {
         let prior = self.summarizers.entries.get(&key);
         // The saved stop disarms retries, not the wait the replica is showing.
         if let Some(kept) = prior.filter(|kept| !kept.active) {
+            projection.spend_limit = kept.projection.spend_limit;
             projection.wait = kept
                 .projection
                 .wait(now)
@@ -578,5 +588,7 @@ pub(super) fn status_now() -> i64 {
 
 #[cfg(test)]
 mod cause_tests;
+#[cfg(test)]
+mod spend_limit_tests;
 #[cfg(test)]
 mod tests;

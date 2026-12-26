@@ -1396,6 +1396,22 @@ async fn a_run_ended_for_full_capacity_is_a_wait_not_a_failed_model() {
     assert_eq!(*client.reports.lock().unwrap(), ["decision-a cancelled"]);
 }
 
+/// The runner would go on with the paused run by itself, so no second one
+/// starts while its cancel is unanswered.
+#[tokio::test(start_paused = true)]
+async fn an_unanswered_cancel_of_a_spend_limited_run_ends_the_task_run() {
+    let paused =
+        crate::summary::run::run_awaits_tests::spend_limit_tests::paused(now_ms() + 60_000, None);
+    let mut client = Client::new(&["p/a", "p/b"], &[Ends::Result(Box::new(paused))]);
+    client.status = Some(RunStatus::new(states::PAUSED));
+    client.cancel_delay = Some(Duration::from_secs(10));
+    let error = run(&client, &job(), &Task { fits: true })
+        .await
+        .unwrap_err();
+    assert!(matches!(error, TaskError::Failed { .. }), "{error:?}");
+    assert_eq!(client.children(), ["mc-dream:17:0.0"]);
+}
+
 fn verify() -> TaskRun<'static> {
     TaskRun {
         demand: DREAM_DEMANDS

@@ -64,6 +64,9 @@ pub(crate) enum Answer {
     /// Starts a run the runner keeps paused for an account limit, with the
     /// limit's run error from sample 5 beside the pause.
     PausedForAccount,
+    /// Starts a run the runner keeps paused for a spending limit that starts
+    /// anew at the given time.
+    PausedForSpendLimit(i64),
     /// Refuses the send because routing has no free model slot until the
     /// given time: `concurrency_full`, with routing's reset as `resets_at_ms`.
     RefuseSendCapacity(i64),
@@ -101,11 +104,15 @@ impl Answer {
             | Self::EmptySummary
             | Self::InvalidSummary
             | Self::PausedForAccount
+            | Self::PausedForSpendLimit(_)
             | Self::RunEndsCapacity(_) => None,
         }
     }
 
     fn run_end(self) -> RunResult {
+        if let Self::PausedForSpendLimit(reset) = self {
+            return run_awaits_tests::spend_limit_tests::paused(reset, None);
+        }
         if self == Self::PausedForAccount {
             let mut paused = RunResult::new("run", states::PAUSED);
             paused.reason = Some("account_limit".into());

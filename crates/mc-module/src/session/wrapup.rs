@@ -1,7 +1,7 @@
 use super::user_commands::{number, outcome_unknown, wall_now, MAX_ANSWERS};
 use super::*;
 use crate::app_read::summarizer::{Ending, Projection, Wrapup};
-use crate::summary::account_wait::Party;
+use crate::summary::account_wait::{Party, SpendHold};
 use crate::summary::no_model::NoModel;
 use cortexkit_role_user_commands::{
     ErrorBody, Fact, FactValue, ModuleRunRequest, Preview, RunReply,
@@ -156,7 +156,11 @@ impl Session {
                 ),
                 Fact::new("Summarizer", FactValue::state(state)),
             ]);
-            if let Some((Party::Account, until)) = wait {
+            // A person's request asks at once whether a spending limit still
+            // holds, so it has nothing to wait for.
+            if let Some((Party::Account, until)) =
+                wait.filter(|_| self.spend_limit_hold().is_none())
+            {
                 preview
                     .facts
                     .as_mut()
@@ -204,7 +208,20 @@ impl Session {
             caller: request.caller.clone(),
         };
         self.accept_wrapup(settings, keep, false, Some(answer))?;
+        self.end_spend_limit_wait();
         Ok(reply)
+    }
+
+    /// The person asks for summaries now and may just have raised the limit,
+    /// so the next run doesn't wait for the hourly try.
+    fn end_spend_limit_wait(&mut self) {
+        if let Some(waiting) = self
+            .account_wait
+            .as_mut()
+            .filter(|waiting| waiting.refusal.spend_limit().is_some())
+        {
+            waiting.refusal.until_ms = crate::summary::account_wait::now_ms();
+        }
     }
 
     /// Accept a wrap-up that keeps the newest `keep` messages: the person's
@@ -539,6 +556,7 @@ impl Session {
         let saved = self.summarizer_status.clone().unwrap_or_default();
         let failure_at_ms = (saved.paused && self.drain.in_failure_backoff(self.clock()))
             .then_some(self.drain.failure_at);
+        let spend_limit = self.spend_limit_hold();
         Projection {
             saved,
             failure_at_ms,
@@ -546,9 +564,26 @@ impl Session {
             // but its counts no longer describe the live transcript.
             hide_counts: !self.index_ready,
             running: self.summarizing || self.has_pending_publication(),
-            wait: self.summarizer_wait(),
+            // Runs may be tried again before the limit starts anew; the apps
+            // show how long the limit itself holds.
+            wait: self
+                .summarizer_wait()
+                .map(|(party, until)| (party, spend_limit.map_or(until, |hold| hold.ends_ms))),
+            spend_limit,
             retry: self.wrapup_retry.clone(),
             timer_live: self.wrapup_timer_ready,
+        }
+    }
+
+    /// The spending limit behind [`Self::summarizer_wait`], if that is its
+    /// cause.
+    pub(super) fn spend_limit_hold(&self) -> Option<SpendHold> {
+        if self.following_restart.is_some() {
+            return None;
+        }
+        match &self.account_wait {
+            Some(waiting) => waiting.refusal.spend_limit(),
+            None => self.wrapup_retry.as_ref()?.spend_limit(),
         }
     }
 

@@ -1,0 +1,36 @@
+{
+  "name": "totals-unsynced.session-data.reply",
+  "request": {
+    "method": "session_data.read",
+    "params": {
+      "section": "summarizer",
+      "session": {
+        "harness": "opencode2",
+        "runner": "thalamus-harness",
+        "session": "s"
+      }
+    }
+  },
+  "response": {
+    "result": {
+      "as_of_ms": 1800000000000,
+      "op": "session_data.read",
+      "row": {
+        "summarizer": {
+          "cause": {
+            "code": "totals_unsynced"
+          },
+          "on": "spend_limit",
+          "state": "waiting",
+          "unsummarized_messages": 36,
+          "unsummarized_tokens": 41200,
+          "until_ms": 1800000300000
+        }
+      },
+      "schema": 1,
+      "section": "summarizer",
+      "state": "ready",
+      "version": "mca1:a09f6433603a89ab31af46275dd7d2bff06d3d8977f8db597d8810d3a45ead6e"
+    }
+  }
+}

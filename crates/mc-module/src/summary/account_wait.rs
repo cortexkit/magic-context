@@ -17,11 +17,20 @@
 //! task starts in a fresh child; a second turn or fact check requeues its
 //! unresolved facts for a later summary's second turn, and the session's next
 //! summary does not wait for them.
+//!
+//! A spending limit the person set doesn't end a run either: the runner
+//! pauses it before its next model step and would hold it until the limit
+//! starts anew. Nothing is on its way to a provider then, so we cancel the
+//! run and the work waits. The person can raise the limit at any time and
+//! nothing reports that, so it asks again every hour until the limit starts
+//! anew.
 
 use std::time::Duration;
 
+use cortexkit_role_budget::RefuseReason;
 use cortexkit_role_llm_runner::awaits::AwaitParty;
 use cortexkit_role_llm_runner::errors;
+use cortexkit_role_llm_runner::live::run_reasons;
 use cortexkit_role_llm_runner::run::{states, RunError, RunReason, RunResult};
 use cortexkit_role_routing::report::Outcome;
 use cortexkit_role_routing::select::{SelectAnswer, SelectRequest};
@@ -44,6 +53,8 @@ pub const MAX_WAIT_MS: i64 = 6 * 60 * 60 * 1000;
 /// sooner than runner sends, since a manual reset or sign-in can restore a
 /// route before its stated reset time.
 pub const MAX_ROUTING_WAIT_MS: i64 = 60 * 60 * 1000;
+/// How long work held back by a spending limit waits before it asks again.
+const SPEND_LIMIT_RETRY_MS: i64 = 60 * 60 * 1000;
 const MAX_RESELECT_WAIT_MS: i64 = 15 * 60 * 1000;
 pub(super) const MAX_RETRY_HINT: Duration = Duration::from_secs(30);
 pub(crate) const ROUTING_NOT_READY: &str = "routing_not_ready";
@@ -108,15 +119,30 @@ impl SendKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Party {
+    /// Also a spending limit ([`SpendHold`]): it holds runs back the same
+    /// way. The party is saved with a wrap-up, and an older build can't read
+    /// a saved state that names a party it doesn't know.
     Account,
     Person,
     Capacity,
+}
+
+/// A spending limit the person set holds the work back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct SpendHold {
+    /// When the limit starts anew, as the apps show it: later than the next
+    /// try when that is more than an hour away.
+    pub(crate) ends_ms: i64,
+    /// What the other computers spent could not be read, so the limit may
+    /// not be reached at all.
+    pub(crate) totals_unsynced: bool,
 }
 
 /// What put the send on hold, independent of how the scheduler retries it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Cause {
     AccountLimit,
+    SpendLimit,
     SignIn,
     RunnerCapacity,
     RoutingNotReady,
@@ -157,6 +183,8 @@ pub struct AccountWait {
     /// Routing waits because it has no model for the summary, with what it
     /// told the person. Only the run that asked routing first sets it.
     pub(crate) no_model: Option<Box<NoModel>>,
+    /// What the runner said about the spending limit that is the cause.
+    pub(crate) spend_limit: Option<Box<SpendHold>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -188,7 +216,7 @@ fn awaits_person(run: &RunResult) -> bool {
 impl AccountWait {
     pub(crate) fn party(&self) -> Party {
         match self.cause {
-            Cause::AccountLimit => Party::Account,
+            Cause::AccountLimit | Cause::SpendLimit => Party::Account,
             Cause::SignIn => Party::Person,
             Cause::RunnerCapacity
             | Cause::RoutingNotReady
@@ -196,6 +224,11 @@ impl AccountWait {
             | Cause::InitialRouteUnavailable
             | Cause::RetryFloor => Party::Capacity,
         }
+    }
+
+    /// The spending limit that holds the work back, when that is the cause.
+    pub(crate) fn spend_limit(&self) -> Option<SpendHold> {
+        self.spend_limit.as_deref().copied()
     }
 
     /// Only the initial historian select can prove this wait preceded any
@@ -249,6 +282,7 @@ impl AccountWait {
             cause,
             person_ending: None,
             no_model: None,
+            spend_limit: None,
         })
     }
 
@@ -309,6 +343,7 @@ impl AccountWait {
             cause,
             person_ending: None,
             no_model: None,
+            spend_limit: None,
         })
     }
 
@@ -337,6 +372,7 @@ impl AccountWait {
             cause: Cause::runner_wait(code),
             person_ending: None,
             no_model: None,
+            spend_limit: None,
         })
     }
 
@@ -359,6 +395,7 @@ impl AccountWait {
             cause: Cause::runner_wait(&error.provider_code),
             person_ending: None,
             no_model: None,
+            spend_limit: None,
         })
     }
 
@@ -381,6 +418,7 @@ impl AccountWait {
                     .map_or_else(String::new, |error| error.message.clone())
             }),
             no_model: None,
+            spend_limit: None,
         })
     }
 
@@ -396,6 +434,7 @@ impl AccountWait {
             cause: Cause::RetryFloor,
             person_ending: None,
             no_model: None,
+            spend_limit: None,
         }
     }
 
@@ -409,6 +448,38 @@ impl AccountWait {
         })
     }
 
+    /// A run paused for a spending limit. The limit's own reset is when the
+    /// wait ends, except when only the totals were unreadable: that passes
+    /// long before the reset. A reason we don't know counts as a limit that
+    /// is reached; the hourly try corrects it.
+    fn of_spend_limit(paused: &RunResult, send: SendKind, now_ms: i64) -> Self {
+        let limit = paused.spend_limit.as_ref().map(|reached| &reached.limit);
+        let totals_unsynced =
+            limit.is_some_and(|limit| *limit.effective_reason() == RefuseReason::TotalsUnsynced);
+        let next_try = now_ms.saturating_add(SPEND_LIMIT_RETRY_MS);
+        let ends_ms = match limit {
+            Some(_) if totals_unsynced => now_ms.saturating_add(DEFAULT_WAIT_MS),
+            Some(limit) => i64::try_from(limit.resets_at_ms)
+                .unwrap_or(i64::MAX)
+                .max(now_ms.saturating_add(MIN_WAIT_MS)),
+            None => next_try,
+        };
+        Self {
+            code: run_reasons::SPEND_LIMIT.to_owned(),
+            until_ms: ends_ms.min(next_try),
+            at_ms: now_ms,
+            send,
+            refusal: None,
+            cause: Cause::SpendLimit,
+            person_ending: None,
+            no_model: None,
+            spend_limit: Some(Box::new(SpendHold {
+                ends_ms,
+                totals_unsynced,
+            })),
+        }
+    }
+
     /// A pause the caller will not wait through. The runner's exact
     /// resume floor takes priority over the error's retry hint or reset.
     /// The typed pause reason distinguishes account limits from capacity.
@@ -419,12 +490,16 @@ impl AccountWait {
         send: SendKind,
         now_ms: i64,
     ) -> Option<Self> {
+        let reason = paused.reason.clone().map(RunReason::from);
+        if reason == Some(RunReason::SpendLimit) {
+            return Some(Self::of_spend_limit(paused, send, now_ms));
+        }
         if let Some(wait) = Self::of_person(paused, send, now_ms) {
             return Some(wait);
         }
         let error = paused.error.as_ref();
         let code = error.map(|error| error.provider_code.as_str());
-        let code = match paused.reason.clone().map(RunReason::from) {
+        let code = match reason {
             Some(RunReason::AccountLimit) => code
                 .filter(|code| errors::is_account_wait(code))
                 .unwrap_or(errors::ACCOUNT_LIMIT_EXHAUSTED),
@@ -449,6 +524,7 @@ impl AccountWait {
             cause: Cause::runner_wait(code),
             person_ending: None,
             no_model: None,
+            spend_limit: None,
         })
     }
 }

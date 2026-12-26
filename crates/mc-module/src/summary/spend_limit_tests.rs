@@ -1,0 +1,176 @@
+//! A run the runner starts paused because a spending limit is reached.
+
+use super::super::never_ran_tests::{child, completed, direct_model};
+use super::*;
+use crate::summary::account_wait::{SpendHold, TEST_NOW_MS};
+use cortexkit_role_budget::{Period, RefuseReason, Scope, SpendLimit, SpendLimitReached};
+use cortexkit_role_llm_runner::run::RunReason;
+
+const NOW: i64 = SAME_SEND_WAIT_NOW;
+const MINUTE: i64 = 60_000;
+const HOUR: i64 = 60 * MINUTE;
+
+/// `run.result` while the limit, which starts anew at `resets_at_ms`, holds.
+pub(crate) fn paused(resets_at_ms: i64, reason: Option<RefuseReason>) -> RunResult {
+    let mut limit = SpendLimit::new(
+        Scope::Overall,
+        Period::Day,
+        1_000_000_000,
+        1_000_000_000,
+        resets_at_ms as u64,
+    );
+    limit.reason = reason;
+    let mut paused = RunResult::new("r1", states::PAUSED);
+    paused.reason = Some(RunReason::SpendLimit.into());
+    paused.with_spend_limit(SpendLimitReached::new(limit).with_card_id("example-card"))
+}
+
+/// A runner with this answer, and routing without another route.
+fn runner(result: RunResult) -> Runner {
+    Runner {
+        selection_limit: 1,
+        ..Runner::ended(result)
+    }
+}
+
+async fn waited(client: &Runner) -> AccountWait {
+    let result = TEST_NOW_MS
+        .scope(NOW, run(client, None, &account_wait_send_tests::job()))
+        .await;
+    assert_eq!(
+        *client.reads.lock().unwrap(),
+        1,
+        "the pause was waited through"
+    );
+    match result {
+        Err(SummaryError::AccountWait(wait)) => wait,
+        other => panic!("no wait: {other:?}"),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reached_limit_cancels_the_run_at_once_and_is_asked_again_every_hour() {
+    for (reset, next_try) in [
+        (NOW + 30 * MINUTE, NOW + 30 * MINUTE),
+        (NOW + 9 * HOUR, NOW + HOUR),
+    ] {
+        let client = runner(paused(reset, None));
+        let wait = waited(&client).await;
+        assert_eq!(wait.code, "spend_limit");
+        assert_eq!(wait.until_ms, next_try);
+        assert_eq!(
+            wait.spend_limit(),
+            Some(SpendHold {
+                ends_ms: reset,
+                totals_unsynced: false
+            })
+        );
+        assert_eq!(client.cancel_calls.lock().unwrap().len(), 1);
+        assert_eq!(*client.reports.lock().unwrap(), [Outcome::Cancelled]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn unreadable_totals_wait_five_minutes_and_not_for_the_limits_reset() {
+    let client = runner(paused(NOW + 9 * HOUR, Some(RefuseReason::TotalsUnsynced)));
+    let wait = waited(&client).await;
+    assert_eq!(wait.until_ms, NOW + 5 * MINUTE);
+    assert_eq!(
+        wait.spend_limit(),
+        Some(SpendHold {
+            ends_ms: NOW + 5 * MINUTE,
+            totals_unsynced: true
+        })
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_limit_without_a_reset_time_waits_until_the_hourly_try() {
+    let mut result = paused(NOW, None);
+    result.spend_limit = None;
+    let wait = waited(&runner(result)).await;
+    assert_eq!(wait.until_ms, NOW + HOUR);
+    assert_eq!(wait.spend_limit().unwrap().ends_ms, NOW + HOUR);
+}
+
+/// The runner goes on with a paused run by itself, so work that starts again
+/// beside one whose cancel is in doubt could be paid for twice.
+#[tokio::test(start_paused = true)]
+async fn a_lost_cancel_ends_the_summary_without_a_second_run() {
+    let client = Runner {
+        cancels: false,
+        ..Runner::ended(paused(NOW + HOUR, None))
+    };
+    let result = run(&client, None, &account_wait_send_tests::job()).await;
+    let Err(SummaryError::Failed(error)) = result else {
+        panic!("not handled as a lost cancel: {result:?}");
+    };
+    assert!(error.contains(LIMITED_RUN_LEFT), "{error}");
+    assert_eq!(client.cancel_calls.lock().unwrap().len(), 1);
+    assert_eq!(*client.sends.lock().unwrap(), 1);
+    assert_eq!(*client.selects.lock().unwrap(), 1);
+}
+
+async fn sent(client: &Runner) -> Result<Reply, SummaryError> {
+    send_and_wait(
+        client,
+        &child(),
+        "send",
+        "prompt",
+        &direct_model(&ModelRef::new("provider", "model"), SendKind::TurnOne),
+        &mut None,
+    )
+    .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_that_ended_after_the_limit_was_raised_keeps_its_answer() {
+    let results = || {
+        Mutex::new(VecDeque::from([
+            paused(NOW + HOUR, None),
+            completed("summary"),
+        ]))
+    };
+    // The cancel finds no run left.
+    let ended = Runner {
+        results: results(),
+        cancel_finds_no_run: true,
+        ..Runner::ended(completed("summary"))
+    };
+    assert_eq!(sent(&ended).await.unwrap().text, "summary");
+    assert_eq!(ended.cancel_calls.lock().unwrap().len(), 1);
+    // The status before the cancel already says so.
+    let known = Runner {
+        results: results(),
+        status: Some(RunStatus::new(states::COMPLETED)),
+        ..Runner::ended(completed("summary"))
+    };
+    assert_eq!(sent(&known).await.unwrap().text, "summary");
+    assert!(known.cancel_calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pause_for_an_unknown_reason_is_waited_through() {
+    let mut unknown = paused(NOW + HOUR, None);
+    unknown.reason = Some("a_newer_reason".into());
+    let client = Runner {
+        results: Mutex::new(VecDeque::from([
+            unknown.clone(),
+            unknown,
+            completed("summary"),
+        ])),
+        ..Runner::ended(completed("summary"))
+    };
+    assert_eq!(sent(&client).await.unwrap().text, "summary");
+    assert!(client.cancel_calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_persons_history_shows_no_failed_run() {
+    let (_, observed) = observe_wait_run(runner(paused(NOW + HOUR, None))).await;
+    assert_eq!(
+        observed["run_record"],
+        serde_json::json!(["noop", "account_wait", 0, 1, null])
+    );
+    assert_eq!(observed["invocations"], serde_json::json!([]));
+}

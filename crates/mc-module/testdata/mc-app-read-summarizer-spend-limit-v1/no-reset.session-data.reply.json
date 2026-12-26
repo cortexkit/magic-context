@@ -1,0 +1,33 @@
+{
+  "name": "no-reset.session-data.reply",
+  "request": {
+    "method": "session_data.read",
+    "params": {
+      "section": "summarizer",
+      "session": {
+        "harness": "opencode2",
+        "runner": "thalamus-harness",
+        "session": "s"
+      }
+    }
+  },
+  "response": {
+    "result": {
+      "as_of_ms": 1800000000000,
+      "op": "session_data.read",
+      "row": {
+        "summarizer": {
+          "on": "spend_limit",
+          "state": "waiting",
+          "unsummarized_messages": 36,
+          "unsummarized_tokens": 41200,
+          "until_ms": 1800003600000
+        }
+      },
+      "schema": 1,
+      "section": "summarizer",
+      "state": "ready",
+      "version": "mca1:78e5f873e2b872d8615b27b56502934e8c4940c209a7f0a4a079b0930031712f"
+    }
+  }
+}

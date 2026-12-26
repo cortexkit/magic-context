@@ -18,6 +18,10 @@ mod switch_view_tests;
 #[path = "wrapup_no_model_tests.rs"]
 mod no_model_tests;
 
+// A wrap-up held back by a spending limit, on this file's fixture.
+#[path = "wrapup_spend_limit_tests.rs"]
+mod spend_limit_tests;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
     Failed,
@@ -26,6 +30,9 @@ pub(super) enum Mode {
     RouteUnavailable,
     /// Routing has no model and names no time to ask again.
     NoModel,
+    /// The runner pauses each run for a spending limit that starts anew nine
+    /// hours after the start.
+    SpendLimit,
     Publish,
     BlockedResult,
     HoldPublication,
@@ -55,6 +62,16 @@ impl Script {
 
     pub(super) fn record_send(&self) {
         self.sends.lock().unwrap().push(self.at_ms());
+    }
+
+    /// `run.result` of a run that a spending limit holds back.
+    pub(super) fn spend_limited(&self) -> Option<RunResult> {
+        (self.mode() == Mode::SpendLimit).then(|| {
+            crate::summary::run::run_awaits_tests::spend_limit_tests::paused(
+                EPOCH + 9 * 60 * MS_PER_MINUTE,
+                None,
+            )
+        })
     }
 
     pub(super) fn record_empty(&self) {
@@ -301,9 +318,11 @@ async fn retry_hold(mode: Mode, delay: i64) {
         Mode::Failed => assert!(!before.is_empty()),
         Mode::Empty => assert_eq!(*f.script.empty_reads.lock().unwrap(), [0]),
         Mode::Account | Mode::RouteUnavailable => assert_eq!(*f.script.waits.lock().unwrap(), [0]),
-        Mode::NoModel | Mode::Publish | Mode::BlockedResult | Mode::HoldPublication => {
-            unreachable!()
-        }
+        Mode::NoModel
+        | Mode::SpendLimit
+        | Mode::Publish
+        | Mode::BlockedResult
+        | Mode::HoldPublication => unreachable!(),
     }
     assert!(before.iter().all(|at| *at == 0));
     let deadline = f.saved().wrapup_retry.unwrap().next().unwrap();

@@ -74,6 +74,7 @@ fn refusal(send: SendKind) -> AccountWait {
         cause: crate::summary::account_wait::Cause::AccountLimit,
         person_ending: None,
         no_model: None,
+        spend_limit: None,
     }
 }
 
@@ -116,6 +117,50 @@ async fn account_wait_ends_a_run_waiting_with_no_failure_charged() {
     let waiting = session.account_wait.as_ref().expect("the session waits");
     assert!(waiting.refusal.until_ms >= before + 120_000);
     assert_eq!(waiting.refusal.send, SendKind::TurnOne);
+}
+
+/// An ordinary summary, which has no timer: the chat's next message asks
+/// again, once an hour while the limit holds.
+#[tokio::test(start_paused = true)]
+async fn a_spending_limit_holds_summaries_for_an_hour_and_charges_nothing() {
+    use crate::summary::account_wait::TEST_NOW_MS;
+    use crate::summary::run::account_wait_send_tests::{job, Answer, Client as SendClient};
+
+    const HOUR: i64 = 60 * 60_000;
+    let now = ROUTE_REFUSED_AT;
+    let reset = now + 9 * HOUR;
+    let (mut session, client, settings) = ready();
+    TEST_NOW_MS
+        .scope(now, async {
+            assert!(session.decide_notice(&settings).summary.is_some());
+            let sender = SendClient::new(Answer::PausedForSpendLimit(reset));
+            let result = run::run(&sender, None, &job()).await;
+            session
+                .summary_finished(&client, &settings, result, now)
+                .await;
+            assert_eq!(session.app.failures, 0);
+            assert_eq!(session.app.last_error, None);
+            assert_eq!(session.drain.failure_at, 0, "no failure backoff");
+            assert_eq!(session.drain.spent, 0, "the reservation went back");
+            assert_eq!(session.no_progress, None);
+        })
+        .await;
+    TEST_NOW_MS
+        .scope(now + HOUR - 1, async {
+            let pass = session.decide_notice(&settings);
+            assert!(pass.summary.is_none());
+            assert!(pass.rebuild, "no summary is on its way to wait for");
+        })
+        .await;
+    TEST_NOW_MS
+        .scope(now + HOUR, async {
+            // Until the next try the app shows the limit, not that try.
+            let row = session.summarizer_projection().row(now + HOUR);
+            assert_eq!(row["summarizer"]["on"], "spend_limit");
+            assert_eq!(row["summarizer"]["until_ms"], reset);
+            assert!(session.decide_notice(&settings).summary.is_some());
+        })
+        .await;
 }
 
 #[tokio::test(start_paused = true)]

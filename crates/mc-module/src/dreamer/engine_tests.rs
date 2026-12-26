@@ -1287,6 +1287,58 @@ async fn an_account_wait_ends_the_run_as_a_wait_due_when_it_ends() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_spending_limit_ends_the_night_as_a_wait_that_names_it() {
+    use cortexkit_role_llm_runner::run::{states, RunStatus};
+
+    let (_dir, db) = store();
+    let engine = engine(1);
+    let reset = now_ms() + 9 * 60 * 60_000;
+    let paused = crate::summary::run::run_awaits_tests::spend_limit_tests::paused(reset, None);
+    let mut client = Client::new(&["p/a"], &[Ends::Result(Box::new(paused))]);
+    client.status = Some(RunStatus::new(states::PAUSED));
+    let client = Arc::new(client);
+    engine.see_project(&db, PROJECT, FOLDER, profile(), &Settings::default(), 1);
+    make_due(&db);
+    db.with_connection(|conn| conn.execute("UPDATE dream_schedules SET failures = 2", []))
+        .unwrap();
+    let before = now_ms();
+    DispatchFence::tick(&engine, &db, &client, &Settings::default(), before)
+        .settled(&engine)
+        .await;
+    let after = now_ms();
+    let (outcome, error, failure_class, batches): (String, String, Option<String>, String) = db
+        .with_connection(|conn| {
+            conn.query_row(
+                "SELECT outcome, error, failure_class, batches_json FROM dream_task_runs",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        (outcome.as_str(), error.as_str(), failure_class),
+        ("waiting", "spend_limit", None)
+    );
+    let batches: serde_json::Value = serde_json::from_str(&batches).unwrap();
+    assert_eq!(batches[0]["code"], "spend_limit");
+    let next_try = batches[0]["wait_until"].as_i64().unwrap();
+    assert!((before + 60 * 60_000..=after + 60 * 60_000).contains(&next_try));
+    let slot = cron::next_due(default_schedule("classify-memories"), after).unwrap();
+    let (_, status, _, due) = schedule(&db);
+    assert_eq!(status.as_deref(), Some("waiting"));
+    assert_eq!(due, Some(slot.min(next_try)));
+    let failures: i64 = db
+        .with_connection(|conn| {
+            conn.query_row("SELECT failures FROM dream_schedules", [], |row| row.get(0))
+        })
+        .unwrap();
+    assert_eq!(failures, 2, "neither counted nor reset");
+    assert_eq!(locks(&db), 0);
+    assert_eq!(client.cancels.lock().unwrap().len(), 1);
+    assert_eq!(*client.reports.lock().unwrap(), ["decision-a cancelled"]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_never_run_send_waits_until_its_deadline_without_counting_a_failure() {
     for (ends, replies, code, send_count) in [
         (vec![Ends::NeverRan], vec![], "handover_failed", 1),

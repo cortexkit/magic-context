@@ -1,7 +1,7 @@
 //! Real Broca reader bodies and typed variants for each wait owner.
 
 use super::*;
-use crate::client::{ChildRetract, ClientError};
+use crate::client::{ChildCancel, ChildRetract, ClientError};
 use cortexkit_role_compaction::read::{ReadPage, ReadRequest};
 use cortexkit_role_compaction::view::{AppliedViewAnswer, ApplyViewAnswer, ApplyViewRequest};
 use cortexkit_role_llm_runner::awaits::{AwaitMessage, AwaitMessageFrom, RunAwaits};
@@ -28,6 +28,8 @@ struct Runner {
     result_refusal: Option<ClientError>,
     status_refusal: Option<ClientError>,
     cancels: bool,
+    /// `run.cancel` answers that the run has already ended.
+    cancel_finds_no_run: bool,
     cancelled: Mutex<usize>,
     cancel_calls: Mutex<Vec<(String, tokio::time::Instant)>>,
     sends: Mutex<usize>,
@@ -68,6 +70,7 @@ impl Runner {
             result_refusal: None,
             status_refusal: None,
             cancels: true,
+            cancel_finds_no_run: false,
             cancelled: Mutex::new(0),
             cancel_calls: Mutex::default(),
             sends: Mutex::new(0),
@@ -212,6 +215,20 @@ impl RunnerClient for Runner {
         }
         Ok(self.cancels)
     }
+    async fn cancel_child_run_outcome(
+        &self,
+        child: &Child,
+        run_id: &str,
+    ) -> Result<ChildCancel, ClientError> {
+        let accepted = self.cancel_child_run(child, run_id).await?;
+        Ok(if self.cancel_finds_no_run {
+            ChildCancel::NotActive
+        } else if accepted {
+            ChildCancel::Accepted
+        } else {
+            ChildCancel::Refused
+        })
+    }
     async fn child_send_status(
         &self,
         _: &Child,
@@ -242,6 +259,8 @@ mod persistent_reasoning_samples_tests;
 mod queued_send_recovery_tests;
 #[path = "restart_resume_tests.rs"]
 mod restart_resume_tests;
+#[path = "spend_limit_tests.rs"]
+pub(crate) mod spend_limit_tests;
 
 impl Router for Runner {
     async fn select(&self, request: SelectRequest) -> Result<SelectAnswer, routing::RouteError> {

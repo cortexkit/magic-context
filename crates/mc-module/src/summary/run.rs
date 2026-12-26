@@ -56,6 +56,8 @@ pub(super) const MAX_OUTPUT_TOKENS: u64 = 65_536;
 pub(crate) const RUN_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 const CLEANUP_GRACE: Duration = Duration::from_secs(5);
 const TIMED_OUT: &str = "the run did not finish in time";
+const LIMITED_RUN_LEFT: &str =
+    "a spending limit paused the run, and its cancellation was not confirmed";
 /// The model list is no longer trusted: the runner sent nothing, or routing
 /// chose nothing.
 pub(crate) const CATALOG_WITHDRAWN: &str = "catalog_withdrawn";
@@ -760,6 +762,13 @@ impl std::fmt::Display for SummaryError {
                 wait.send.name(),
                 wait.until_ms,
                 wait.person_ending.as_deref().unwrap_or_default()
+            ),
+            Self::AccountWait(wait) if wait.spend_limit().is_some() => write!(
+                f,
+                "{}: a spending limit holds the {} back; it is tried again at {} ms since the epoch",
+                wait.code,
+                wait.send.name(),
+                wait.until_ms
             ),
             Self::AccountWait(wait) => write!(
                 f,
@@ -3275,6 +3284,7 @@ fn runner_wait(code: &str, send: SendKind, delay: Duration) -> AccountWait {
         cause: crate::summary::account_wait::Cause::RetryFloor,
         person_ending: None,
         no_model: None,
+        spend_limit: None,
     }
 }
 
@@ -3360,7 +3370,7 @@ pub(crate) mod account_wait_send_tests;
 
 #[cfg(test)]
 #[path = "run_awaits_tests.rs"]
-mod run_awaits_tests;
+pub(crate) mod run_awaits_tests;
 
 #[cfg(test)]
 #[path = "send_awaits_tests.rs"]
@@ -3628,7 +3638,8 @@ pub(super) struct RunWait<'a> {
 /// the reader. Between reads it sleeps the poll interval, or less when the
 /// runner's run-end event wakes it ([`crate::run_ends`]). A runner may resume
 /// a paused run by itself, so keep polling unless the pause names an account
-/// limit. In that case cancel now so the work can try another route.
+/// limit or the person's spending limit. Then cancel now: the work can try
+/// another account or wait without a run, and neither pause ends soon.
 async fn wait_for<C: RunnerClient>(
     client: &C,
     child: &Child,
@@ -3687,11 +3698,11 @@ async fn wait_for<C: RunnerClient>(
             }
             return Ok(result);
         }
-        let account_paused = result.state == states::PAUSED
+        let limit_paused = result.state == states::PAUSED
             && AccountWait::of_paused_run(&result, None, send, now_ms())
-                .is_some_and(|wait| wait.refusal.is_some());
+                .is_some_and(|wait| wait.refusal.is_some() || wait.spend_limit().is_some());
         last = Some(result);
-        if account_paused || tokio::time::Instant::now() >= deadline {
+        if limit_paused || tokio::time::Instant::now() >= deadline {
             break;
         }
         tokio::select! {
@@ -3856,6 +3867,20 @@ async fn stop_waiting<C: RunnerClient>(
     }
     let cancelled = outcome == Outcome::Stopped;
     let error = match wait {
+        // The runner resumes this run by itself once the limit has room, so
+        // a wait that starts the work again needs proof that it is gone.
+        Some(wait) if wait.spend_limit().is_some() && !cancelled => {
+            if outcome == Outcome::Finished {
+                // The limit was raised meanwhile and the run has ended.
+                let read = client.child_result(child, RunResultRequest::new(run_id));
+                if let Ok(Ok(result)) = tokio::time::timeout(CLEANUP_GRACE, read).await {
+                    if !still_running(&result.state) && result.state != "unknown" {
+                        return Ok(result);
+                    }
+                }
+            }
+            SummaryError::Uncertain(LIMITED_RUN_LEFT.into())
+        }
         Some(wait) => SummaryError::AccountWait(wait),
         None if !cancelled => SummaryError::Uncertain(TIMED_OUT.into()),
         None => SummaryError::Failed(TIMED_OUT.into()),

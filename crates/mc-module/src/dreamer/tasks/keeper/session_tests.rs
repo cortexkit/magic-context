@@ -798,6 +798,41 @@ async fn account_wait_releases_an_unsent_plan_but_leaves_a_paid_submit_for_final
     );
 }
 
+/// A run that a spending limit holds before its first step reviewed
+/// nothing, so its memories stay available to a later session of the night.
+/// After a step they are spent, whatever stopped the run.
+#[tokio::test]
+async fn a_spending_limit_releases_the_plan_only_before_the_first_step() {
+    use cortexkit_role_llm_runner::run::{states, RunStatus};
+
+    for steps in [0, 1] {
+        let scratch = tempfile::tempdir().unwrap();
+        let pass = pass(scratch.path(), false).await;
+        let db = store(scratch.path());
+        memory(&db, 1, "project", &pass.project, "Current rule.");
+        let plan = reserve(&db, "limit", &pass.project, &pass.folder, day(10), [1])
+            .unwrap()
+            .remove(0);
+        let reset = crate::memory_writes::now_ms() + 3_600_000;
+        let mut paused =
+            crate::summary::run::run_awaits_tests::spend_limit_tests::paused(reset, None);
+        let mut usage = cortexkit_role_llm_runner::usage::RunUsage::default();
+        usage.steps = steps;
+        paused.usage = Some(usage);
+        let mut client = client(&["p/a"], &[Ends::Result(Box::new(paused))]);
+        client.status = Some(RunStatus::new(states::PAUSED));
+        let end = run_session(&client, db.clone(), pass, plan.key, &AFT, options())
+            .await
+            .unwrap();
+        assert!(matches!(
+            end.result,
+            Some(Err(TaskError::AccountWait { .. }))
+        ));
+        assert_eq!(end.started, steps > 0, "after {steps} steps");
+        assert_eq!(client.cancels.lock().unwrap().len(), 1);
+    }
+}
+
 #[tokio::test]
 async fn keeper_refund_retains_a_charge_detached_by_hard_deletion() {
     let scratch = tempfile::tempdir().unwrap();

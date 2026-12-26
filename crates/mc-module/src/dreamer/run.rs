@@ -31,8 +31,8 @@
 //! twice. Every routing decision's outcome is reported back to routing. An
 //! account refusal from the runner re-selects on the same ladder, because the
 //! wait names one account, not the work. If the ladder is blocked, the engine
-//! schedules another try at routing's reset. Capacity and person-owned waits
-//! still park the run without counting a failure.
+//! schedules another try at routing's reset. Capacity waits, person-owned
+//! waits and a spending limit still park the run without counting a failure.
 
 use std::time::Duration;
 
@@ -224,6 +224,9 @@ impl std::fmt::Display for TaskError {
                 Some(_) => write!(f, "waiting for a person: {}", wait.code),
                 None if wait.code == crate::summary::run::CATALOG_WITHDRAWN => {
                     write!(f, "waiting for a trusted model list: {}", wait.code)
+                }
+                None if wait.spend_limit().is_some() => {
+                    write!(f, "held back by a spending limit: {}", wait.code)
                 }
                 None => write!(f, "waiting on an account: {}", wait.code),
             },
@@ -589,7 +592,12 @@ async fn run_inner<C: RunnerClient + Router>(
             // Revoke tool admission before cancelling or selecting any other
             // route. A dispatch already holding this write gate finishes first.
             drop(registered);
-            let cancelled = if !observed.finished && !matches!(&sent, Ok(Ok(_))) {
+            // Such a wait is only answered once the run's cancel was confirmed.
+            let spend_limited = matches!(&sent, Ok(Err(SummaryError::AccountWait(wait)))
+                if wait.spend_limit().is_some());
+            let cancelled = if spend_limited {
+                true
+            } else if !observed.finished && !matches!(&sent, Ok(Ok(_))) {
                 let cleanup = tokio::time::Instant::now() + Duration::from_secs(2);
                 if let Some(id) = &observed.run_id {
                     matches!(
@@ -626,7 +634,9 @@ async fn run_inner<C: RunnerClient + Router>(
             let never_ran = matches!(&sent, Ok(Err(SummaryError::NeverRan(_))));
             // The run's own final usage proves that no model step completed:
             // for example the provider refused the request itself (HTTP 400).
-            let no_step = observed.terminal_usage
+            // A spending limit pauses a run between two steps, and we cancel
+            // it there, so the usage read with the pause is final too.
+            let no_step = (observed.terminal_usage || spend_limited)
                 && observed
                     .usage
                     .as_ref()

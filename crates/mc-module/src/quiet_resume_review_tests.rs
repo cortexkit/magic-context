@@ -208,6 +208,7 @@ async fn a_chat_with_work_of_its_own_does_not_rest_on_its_saved_state() {
                 cause: account_wait::Cause::AccountLimit,
                 person_ending: None,
                 no_model: None,
+                spend_limit: None,
             },
             None,
         )

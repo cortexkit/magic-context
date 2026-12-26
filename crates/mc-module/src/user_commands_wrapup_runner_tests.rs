@@ -189,6 +189,9 @@ impl RunnerClient for SummaryClient {
             ));
         }
         if let Some(script) = &self.0.retry {
+            if let Some(paused) = script.spend_limited() {
+                return Ok(paused);
+            }
             script.finish_child().await;
         }
         let mut result = RunResult::new("summary-run", "completed");
@@ -212,6 +215,14 @@ impl RunnerClient for SummaryClient {
         });
         Ok(result)
     }
+
+    async fn cancel_child_run(&self, _: &Child, _: &str) -> Result<bool, ClientError> {
+        Ok(self
+            .0
+            .retry
+            .as_ref()
+            .is_some_and(|script| script.spend_limited().is_some()))
+    }
 }
 
 impl crate::routing::Router for SummaryClient {
@@ -221,6 +232,18 @@ impl crate::routing::Router for SummaryClient {
     ) -> Result<SelectAnswer, crate::routing::RouteError> {
         if let Some(wait) = self.0.retry.as_ref().and_then(|script| script.route_wait()) {
             return Err(wait);
+        }
+        let limited = self
+            .0
+            .retry
+            .as_ref()
+            .and_then(|script| script.spend_limited());
+        if limited.is_some() && request.exclude.is_some() {
+            return Err(crate::routing::RouteError {
+                code: "no_route".into(),
+                message: "the only route is excluded".into(),
+                detail: None,
+            });
         }
         let mut selects = self.0.selects.lock().unwrap();
         let number = selects.len() + 1;

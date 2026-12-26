@@ -1,5 +1,5 @@
 use super::*;
-use crate::summary::account_wait::Party;
+use crate::summary::account_wait::{Party, SpendHold};
 
 const DELAYS_MINUTES: [i64; 6] = [1, 5, 15, 30, 60, 60];
 const BUDGET_MS: i64 = 24 * 60 * 60_000;
@@ -20,6 +20,10 @@ pub struct Retry {
     publication_checks: u8,
     #[serde(default)]
     wait: Option<(Party, i64)>,
+    /// The spending limit behind `wait`. Left out while there is none, so a
+    /// state without it keeps its bytes; an older build ignores the member.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    spend_limit: Option<SpendHold>,
 }
 
 /// How a try to go on with a wrap-up that a restart interrupted ended.
@@ -112,6 +116,16 @@ impl Retry {
         })
     }
 
+    /// The spending limit behind [`Self::waiting`], if that is its cause.
+    pub(super) fn spend_limit(&self) -> Option<SpendHold> {
+        self.spend_limit
+    }
+
+    fn set_wait(&mut self, wait: Option<(Party, i64)>, spend_limit: Option<SpendHold>) {
+        self.wait = wait;
+        self.spend_limit = spend_limit;
+    }
+
     fn paused(&self, now: i64) -> bool {
         self.stopped
             || self.tries > 0
@@ -138,7 +152,7 @@ impl Retry {
 
     pub(super) fn started(&mut self, ordinary: bool) {
         self.next = None;
-        self.wait = None;
+        self.set_wait(None, None);
         if ordinary {
             self.stopped = false;
         }
@@ -148,7 +162,7 @@ impl Retry {
         self.tries = 0;
         self.waits = 0;
         self.publication_checks = 0;
-        self.wait = None;
+        self.set_wait(None, None);
         self.next = None;
         if let Some(expires) = &mut self.expires_ms {
             *expires = (*expires).max(now.saturating_add(BUDGET_MS));
@@ -254,6 +268,7 @@ impl Session {
         }
         let publication = self.has_pending_publication();
         let wait = self.summarizer_wait();
+        let spend_limit = self.spend_limit_hold();
         let Some(retry) = &mut self.wrapup_retry else {
             return;
         };
@@ -263,7 +278,7 @@ impl Session {
             if publication {
                 retry.arm(now, retry.publication_checks, Cause::Publication, None);
             } else if !retry.spent() {
-                retry.wait = wait;
+                retry.set_wait(wait, spend_limit);
                 let cause = wait.map_or(Cause::Restored, |(party, _)| Cause::Waiting(party));
                 retry.arm_model(now, cause);
             }
@@ -279,6 +294,7 @@ impl Session {
             return;
         }
         let wait = self.summarizer_wait();
+        let spend_limit = self.spend_limit_hold();
         let Some(retry) = &mut self.wrapup_retry else {
             return;
         };
@@ -297,7 +313,7 @@ impl Session {
         } else {
             retry.waits = 0;
         }
-        retry.wait = wait;
+        retry.set_wait(wait, spend_limit);
         if !retry.spent() || charged {
             retry.arm_model(now, cause);
         }
@@ -308,8 +324,9 @@ impl Session {
             return;
         }
         let wait = self.summarizer_wait();
+        let spend_limit = self.spend_limit_hold();
         if let Some(retry) = &mut self.wrapup_retry {
-            retry.wait = wait;
+            retry.set_wait(wait, spend_limit);
             if let (Some(next), Some((_, until)), Some(expires)) =
                 (&mut retry.next, wait, retry.expires_ms)
             {
