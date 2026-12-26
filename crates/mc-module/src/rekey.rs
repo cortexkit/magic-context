@@ -180,13 +180,21 @@ fn refuse_context_dependencies(context_path: &Path, request: &Request) -> Result
     for session in &request.sessions {
         // Completed attempts retain their historical carrier. Unknown states
         // are refused too, so a future resumable state cannot slip past this guard.
+        // A saved second-turn reply holds nothing up either: ck-mc is stopped,
+        // so nobody works on it, and the module's next start or upkeep hands
+        // its facts back once the reply is a day old.
         let count: u64 = connection
             .query_row(
-                "SELECT count(*) FROM memory_stage_attempts
+                &format!(
+                    "SELECT count(*) FROM memory_stage_attempts s
              WHERE carrier=?1 AND harness=?2 AND session_id=?3
                AND (state IS NULL OR state NOT IN ('published','superseded','resolved','revoked',
                                  'envelope_failed','expired','transport_failed',
-                                 'parse_failed','counter_reset'))",
+                                 'parse_failed','counter_reset',
+                                 'released_at_restart','released_on_pack_change'))
+               AND NOT {}",
+                    crate::summary::two_pass::turn_two::unclaimed_reply("s")
+                ),
                 params![format!("ck-mc:{}", request.from), request.harness, session],
                 |row| crate::store::read_unsigned(row, 0),
             )

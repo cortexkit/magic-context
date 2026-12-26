@@ -399,13 +399,7 @@ fn rekey_refuses_unfinished_historian_attempts_without_changing_either_dump() {
     basic_fixture(&path);
     drop(crate::context_db::ContextDb::create_for_tests(&context).unwrap());
     let conn = Connection::open(&context).unwrap();
-    for state in [
-        "reserved",
-        "dispatched",
-        "sending",
-        "replied",
-        "future_open_state",
-    ] {
+    for state in ["reserved", "dispatched", "sending", "future_open_state"] {
         conn.execute("INSERT INTO memory_stage_attempts (stage_key,project_path,publication_id,run_attempt,stage,session_id,harness,carrier,state,request_json,started_at) VALUES (?1,'project',?1,1,'turn_two','head-two','pi','ck-mc:thalamus-pi',?1,'{}',1)", [state]).unwrap();
         let before_store = dump(&path);
         let before_context = dump(&context);
@@ -432,6 +426,10 @@ fn rekey_refuses_unfinished_historian_attempts_without_changing_either_dump() {
         "transport_failed",
         "parse_failed",
         "counter_reset",
+        "released_at_restart",
+        "released_on_pack_change",
+        // A second turn's saved reply: ck-mc is stopped, so nobody works on it.
+        "replied",
     ] {
         conn.execute("INSERT INTO memory_stage_attempts (stage_key,project_path,publication_id,run_attempt,stage,session_id,harness,carrier,state,request_json,started_at) VALUES (?1,'project',?1,1,'turn_two','head-one','pi','ck-mc:thalamus-pi',?1,'{}',1)", [state]).unwrap();
     }
@@ -445,6 +443,18 @@ fn rekey_refuses_unfinished_historian_attempts_without_changing_either_dump() {
     let before = dump(&context);
     rekey_runner(&path, &request()).unwrap();
     assert_eq!(dump(&context), before);
+}
+
+#[test]
+fn rekey_refuses_a_first_turns_unpublished_reply() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("sessions.db");
+    let context = root.path().join("context.db");
+    basic_fixture(&path);
+    drop(crate::context_db::ContextDb::create_for_tests(&context).unwrap());
+    Connection::open(&context).unwrap().execute("INSERT INTO memory_stage_attempts (stage_key,project_path,publication_id,run_attempt,stage,session_id,harness,carrier,state,request_json,started_at) VALUES ('first','project','first',1,'turn_one','head-two','pi','ck-mc:thalamus-pi','replied','{}',1)", []).unwrap();
+    let error = rekey_runner(&path, &request()).unwrap_err();
+    assert!(error.starts_with("summary_in_flight"), "{error}");
 }
 
 #[test]
