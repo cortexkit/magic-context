@@ -1581,6 +1581,39 @@ mod tests {
         assert_eq!(snapshot.breakdown["estimation_source"], "counted");
     }
 
+    /// A new index that holds the same transcript makes every row again. No
+    /// sum may count the rows of the index before it as well.
+    #[test]
+    fn app_read_a_new_index_with_the_same_messages_keeps_every_total() {
+        let mut session = session();
+        let text = |words: &str| {
+            let text = words.into();
+            vec![Part::new("p", PartBody::Text { text })]
+        };
+        let person = Entry::new(201, "person", Role::User, 201, text("person words"));
+        let mut notice = Entry::new(202, "notice", Role::User, 202, text("a worker's result"));
+        notice.notice = Some(
+            serde_json::from_value(json!({"sender":"worker-7", "template":"worker_result"}))
+                .unwrap(),
+        );
+        session.index.extend([person, notice]);
+        let before = session.app_snapshot();
+        let tokens = |part: &str| {
+            let parts = before.breakdown["parts"].as_array().unwrap();
+            let part = parts.iter().find(|row| row["part"] == part).unwrap();
+            part["tokens"].as_u64().unwrap()
+        };
+        assert!(tokens("user_messages") > 0 && tokens("notices") > 0);
+        for _ in 0..2 {
+            let entries = session.index.entries().to_vec();
+            session.index = crate::index::Index::starting_at(1);
+            session.index.extend(entries);
+            let after = session.app_snapshot();
+            assert_eq!(after.breakdown, before.breakdown);
+            assert_eq!(after.meta, before.meta);
+        }
+    }
+
     #[test]
     fn app_read_items_count_dropped_placeholders_and_whole_removals() {
         let mut session = session();

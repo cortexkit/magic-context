@@ -165,6 +165,20 @@ impl SummarizerCounts {
     }
 }
 
+/// The sums over the rows in [`Projection::live`]. One struct, because
+/// clearing the rows clears them all: a sum left out would count every row
+/// again when the rows come back.
+#[derive(Clone, Copy, Default)]
+struct Totals {
+    raw: u64,
+    /// Person text, then notice text, accounted separately from other raw content.
+    user_text: [u64; 2],
+    tool: u64,
+    reasoning: u64,
+    sources: [Sources; 5],
+    queued: usize,
+}
+
 #[derive(Clone)]
 pub(crate) struct Projection {
     pub(crate) head_read: crate::app_read::head::ReadState,
@@ -175,13 +189,7 @@ pub(crate) struct Projection {
     usages: BTreeMap<u64, Usage>,
     summarizer_counts: SummarizerCounts,
     stamped: BTreeMap<u64, usize>,
-    raw: u64,
-    /// Person text, then notice text, accounted separately from other raw content.
-    user_text: [u64; 2],
-    tool: u64,
-    reasoning: u64,
-    sources: [Sources; 5],
-    queued: usize,
+    totals: Totals,
     pub(crate) dirty: BTreeSet<String>,
     pub(crate) summaries_dirty: bool,
     ranges: BTreeMap<u64, u64>,
@@ -250,12 +258,7 @@ impl Default for Projection {
             usages: BTreeMap::new(),
             summarizer_counts: Default::default(),
             stamped: BTreeMap::new(),
-            raw: 0,
-            user_text: [0; 2],
-            tool: 0,
-            reasoning: 0,
-            sources: [Sources::default(); 5],
-            queued: 0,
+            totals: Totals::default(),
             dirty: BTreeSet::new(),
             summaries_dirty: true,
             ranges: BTreeMap::new(),
@@ -361,17 +364,17 @@ impl Projection {
     }
     fn remove(&mut self, ordinal: u64) {
         if let Some(old) = self.live.remove(&ordinal) {
-            self.raw -= old.raw;
-            for (total, old) in self.user_text.iter_mut().zip(old.user_text) {
+            self.totals.raw -= old.raw;
+            for (total, old) in self.totals.user_text.iter_mut().zip(old.user_text) {
                 *total -= old;
             }
-            self.tool -= old.tool;
-            self.reasoning -= old.reasoning;
+            self.totals.tool -= old.tool;
+            self.totals.reasoning -= old.reasoning;
             for at in 0..5 {
-                self.sources[at].adjust(old.sources[at], Sources::default());
+                self.totals.sources[at].adjust(old.sources[at], Sources::default());
             }
             if !self.summarized(ordinal) {
-                self.queued -= old.stamps;
+                self.totals.queued -= old.stamps;
             }
             self.positions.remove(&old.mid);
             self.snapshot_rows.remove(&old.mid);
@@ -436,10 +439,7 @@ impl Session {
             p.positions.clear();
             p.usages.clear();
             p.stamped.clear();
-            p.raw = 0;
-            p.tool = 0;
-            p.reasoning = 0;
-            p.queued = 0;
+            p.totals = Totals::default();
             p.identity = identity;
         }
         let reverted = p.revert_dirty.take();
@@ -611,7 +611,7 @@ impl Session {
                     .iter()
                     .map(|c| (c.start_message, c.end_message)),
             );
-            p.queued = p
+            p.totals.queued = p
                 .stamped
                 .iter()
                 .filter(|(ordinal, _)| !p.summarized(**ordinal))
@@ -750,14 +750,14 @@ impl Session {
             };
             let summarized = p.summarized(ordinal);
             let cached = p.live.get_mut(&ordinal).expect("live position");
-            p.raw -= cached.raw;
-            for (total, old) in p.user_text.iter_mut().zip(cached.user_text) {
+            p.totals.raw -= cached.raw;
+            for (total, old) in p.totals.user_text.iter_mut().zip(cached.user_text) {
                 *total -= old;
             }
-            p.tool -= cached.tool;
-            p.reasoning -= cached.reasoning;
+            p.totals.tool -= cached.tool;
+            p.totals.reasoning -= cached.reasoning;
             if !summarized {
-                p.queued -= cached.stamps;
+                p.totals.queued -= cached.stamps;
             }
             let (message, raw, tool, reasoning, user_text, stamps, sources) = message(
                 self,
@@ -774,17 +774,17 @@ impl Session {
             cached.reasoning = reasoning;
             cached.stamps = stamps;
             for (at, source) in sources.iter().enumerate() {
-                p.sources[at].adjust(cached.sources[at], *source);
+                p.totals.sources[at].adjust(cached.sources[at], *source);
             }
             cached.sources = sources;
-            p.raw += raw;
-            for (total, count) in p.user_text.iter_mut().zip(user_text) {
+            p.totals.raw += raw;
+            for (total, count) in p.totals.user_text.iter_mut().zip(user_text) {
                 *total += count;
             }
-            p.tool += tool;
-            p.reasoning += reasoning;
+            p.totals.tool += tool;
+            p.totals.reasoning += reasoning;
             if !summarized {
-                p.queued += stamps;
+                p.totals.queued += stamps;
             }
             if stamps == 0 {
                 p.stamped.remove(&ordinal);
@@ -841,12 +841,12 @@ impl Session {
             counted("project_docs", p.head[1]),
             counted("user_profile", p.head[2]),
             counted("history_summaries", p.head[3]),
-            attributed("history_raw", p.raw, p.sources[0]),
-            attributed("tool_calls_results", p.tool, p.sources[1]),
-            attributed("reasoning", p.reasoning, p.sources[2]),
+            attributed("history_raw", p.totals.raw, p.totals.sources[0]),
+            attributed("tool_calls_results", p.totals.tool, p.totals.sources[1]),
+            attributed("reasoning", p.totals.reasoning, p.totals.sources[2]),
             counted("last_user_message", 0),
-            attributed("user_messages", p.user_text[0], p.sources[3]),
-            attributed("notices", p.user_text[1], p.sources[4]),
+            attributed("user_messages", p.totals.user_text[0], p.totals.sources[3]),
+            attributed("notices", p.totals.user_text[1], p.totals.sources[4]),
         ];
         if notes_known {
             parts.push(notes);
@@ -859,7 +859,7 @@ impl Session {
             crate::pass::usable_window(&self.conditions),
         );
         let mut sources = Sources::default();
-        for source in p.sources {
+        for source in p.totals.sources {
             sources.adjust(Sources::default(), source);
         }
         sources.add(p.head.iter().sum(), Source::Counted);
@@ -904,7 +904,7 @@ impl Session {
             breakdown["unattributed"] = Value::Null;
             breakdown["estimation_source"] = Value::Null;
         }
-        let mut meta = json!({"session_id":self.key.session,"compartment_count":self.summaries.len(),"newest_compartment_at_ms":self.summaries.last().map(|c|c.created_at),"queued_stamp_count":p.queued,"compartment_in_progress":self.summarizing,"historian_failure_count":self.app.failures,"historian_last_error":self.app.last_error,
+        let mut meta = json!({"session_id":self.key.session,"compartment_count":self.summaries.len(),"newest_compartment_at_ms":self.summaries.last().map(|c|c.created_at),"queued_stamp_count":p.totals.queued,"compartment_in_progress":self.summarizing,"historian_failure_count":self.app.failures,"historian_last_error":self.app.last_error,
             "historian_last_error_at_ms":self.app.last_error_at_ms,
             "historian_failures_since_success":self.app.failures_since_success,
              "memory_block_count":memory_count,"cache_ttl":null,"last_response_time_ms":at,"is_subagent":!self.features.summarizer,"last_input_tokens":provider,"execute_threshold":{"percentage":self.threshold.0,"tokens":(crate::pass::usable_window(&self.conditions) as f64 * self.threshold.0 / 100.0).floor() as u64,"source":self.threshold.1}});
