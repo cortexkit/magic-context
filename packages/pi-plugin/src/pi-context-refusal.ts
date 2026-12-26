@@ -1111,6 +1111,7 @@ export function registerPiGuardedContext(
 						prepared: active.harmRows,
 						before: active.inputMessages,
 						contextWindow: ctx.model?.contextWindow,
+						kiro: active.preparedStructure?.kiro,
 						unknownConversation: fields === undefined,
 						knownCursorRoot: cursor?.rootIds.some((id) =>
 							active.cursorRoots?.includes(id),

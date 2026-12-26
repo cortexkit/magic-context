@@ -31,6 +31,7 @@ export function piVisitWindows(
 	width: number,
 	onWindow: WindowVisitor,
 	fingerprints = false,
+	keepRepeated = false,
 ): boolean {
 	let power = 1;
 	let secondPower = 1;
@@ -75,7 +76,7 @@ export function piVisitWindows(
 		// of how many times it occurs. The summary check counts copies instead.
 		if (
 			length === width &&
-			(!fingerprints || run <= width) &&
+			(!fingerprints || keepRepeated || run <= width) &&
 			onWindow(hash, start, end, second)
 		)
 			return true;
@@ -83,49 +84,142 @@ export function piVisitWindows(
 	return false;
 }
 
-/** Visit only request windows whose fingerprints aren't in the prepared conversation. */
-export function piVisitNovelWindows(
-	kept: string,
+function fingerprint(hash: number, second: number): number {
+	// Keep 53 bits of two rolling hashes in an exact integer; zero is empty.
+	return (hash >>> 0) * 0x200000 + (second & 0x1fffff) + 1;
+}
+
+/** Batch short pieces by their first full window, then confirm exact matches. */
+export function piFindShortPiece(
 	wire: string,
+	kept: string,
+	pieces: readonly string[],
 	width: number,
-	onNovel: WindowVisitor,
-): void {
+): string | undefined {
+	if (pieces.length <= 8)
+		return pieces.find(
+			(piece) => wire.includes(piece) && !kept.includes(piece),
+		);
+	const anchors = new Map<number, Set<string>>();
+	for (const piece of pieces) {
+		piVisitWindows(
+			piece,
+			width,
+			(hash, _start, _end, second) => {
+				const key = fingerprint(hash, second);
+				const group = anchors.get(key);
+				if (group) group.add(piece);
+				else anchors.set(key, new Set([piece]));
+				return true;
+			},
+			true,
+		);
+	}
+	const inWire = new Map<number, Set<string>>();
+	const matched = new Set<string>();
+	const read = (
+		text: string,
+		candidates: Map<number, Set<string>>,
+		knownKept: boolean,
+	) =>
+		piVisitWindows(
+			text,
+			width,
+			(hash, start, _end, second) => {
+				const key = fingerprint(hash, second);
+				const group = candidates.get(key);
+				if (!group) return;
+				for (const piece of group) {
+					if (!text.startsWith(piece, start)) continue;
+					group.delete(piece);
+					if (knownKept) matched.delete(piece);
+					else {
+						matched.add(piece);
+						const hits = inWire.get(key);
+						if (hits) hits.add(piece);
+						else inWire.set(key, new Set([piece]));
+					}
+				}
+				if (!group.size) candidates.delete(key);
+				return candidates.size === 0;
+			},
+			true,
+			true,
+		); // A repeating anchor can have different letters after it.
+	read(wire, anchors, false);
+	if (matched.size) read(kept, inWire, true);
+	return pieces.find((piece) => matched.has(piece));
+}
+
+/** Find a window in the request and a removed piece, but not in kept text. */
+export function piFindNovelWindow(
+	wire: string,
+	kept: string,
+	removed: string,
+	width: number,
+): boolean {
+	// Index whichever side has fewer windows. A request can be several MB
+	// without any overlap at all; no slice of it belongs in a string set.
+	const [indexed, probe] =
+		wire.length <= removed.length ? [wire, removed] : [removed, wire];
 	// Each UTF-16 unit starts at most one window. Size the open-addressed
 	// table to keep its load below 80%, with no per-window object or string.
-	const capacity = 2 ** Math.ceil(Math.log2(Math.max(8, kept.length / 0.8)));
+	const capacity = 2 ** Math.ceil(Math.log2(Math.max(8, indexed.length / 0.8)));
 	const table = new Float64Array(capacity);
 	const mask = capacity - 1;
-	const lookup = (hash: number, second: number, insert: boolean): boolean => {
-		// Pack 32 bits of one rolling hash and 21 of the other into an exact
-		// integer. Zero is reserved for empty slots. A rare collision counts
-		// as kept; a window that really looks new is still compared exactly.
-		const lower = second & 0x1fffff;
-		const fingerprint = (hash >>> 0) * 0x200000 + lower + 1;
-		let slot = (hash ^ lower ^ (hash >>> 16)) & mask;
+	const lookup = (hash: number, second: number, key: number): number => {
+		let slot = (hash ^ (second & 0x1fffff) ^ (hash >>> 16)) & mask;
 		let entry = table[slot];
-		while (entry !== 0 && entry !== fingerprint) {
+		while (entry !== 0 && Math.abs(entry) !== key) {
 			slot = (slot + 1) & mask;
 			entry = table[slot];
 		}
-		if (insert && entry === 0) table[slot] = fingerprint;
-		return entry !== 0;
+		return slot;
 	};
+	let candidates = 0;
 	piVisitWindows(
-		kept,
+		indexed,
 		width,
 		(hash, _start, _end, second) => {
-			lookup(hash, second, true);
+			const key = fingerprint(hash, second);
+			const slot = lookup(hash, second, key);
+			if (table[slot] === 0) {
+				table[slot] = key;
+				candidates++;
+			}
 			return undefined;
 		},
 		true,
 	);
+	if (!candidates) return false;
 	piVisitWindows(
-		wire,
+		kept,
 		width,
-		(hash, start, end, second) => {
-			if (!lookup(hash, second, false))
-				return onNovel(hash, start, end, second);
+		(hash, _start, _end, second) => {
+			const key = fingerprint(hash, second);
+			const slot = lookup(hash, second, key);
+			if (table[slot] !== key) return;
+			// Mark kept windows without breaking the probe sequence. A rare collision
+			// errs toward keeping a window, never toward reporting removed text.
+			table[slot] = -key;
+			return --candidates === 0;
 		},
 		true,
+	);
+	return (
+		candidates > 0 &&
+		piVisitWindows(
+			probe,
+			width,
+			(hash, start, end, second) => {
+				const key = fingerprint(hash, second);
+				// Allocate and compare exact text only after both fingerprints match.
+				return (
+					table[lookup(hash, second, key)] === key &&
+					indexed.includes(probe.slice(start, end))
+				);
+			},
+			true,
+		)
 	);
 }

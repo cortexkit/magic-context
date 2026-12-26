@@ -663,6 +663,25 @@ test("large request checks avoid reading removed snapshots for a tiny change", (
 	// path; run with MC_PI_HARM_BENCH=1 to measure both paths on the same host.
 });
 
+/** Time a fixed amount of linear work on the same runner as the guarded request. */
+function windowReference(text: string): number {
+	let visited = 0;
+	const start = performance.now();
+	for (let passes = 0; passes < 2; passes++)
+		windows.piVisitWindows(
+			text,
+			200,
+			() => {
+				visited++;
+				return undefined;
+			},
+			true,
+		);
+	const elapsed = performance.now() - start;
+	expect(visited).toBeGreaterThan(text.length);
+	return elapsed;
+}
+
 test("a repeated 200,000-letter tool result does not stall the request check", () => {
 	const draw = generate(4507);
 	const words = Array.from({ length: 200_000 }, () => sample(6, draw)).join(
@@ -683,7 +702,7 @@ test("a repeated 200,000-letter tool result does not stall the request check", (
 	const started = performance.now();
 	expect(check(run)).toBeUndefined();
 	const elapsed = performance.now() - started;
-	expect(elapsed).toBeLessThan(200); // timing-ok: This synchronous request-hook regression is a real elapsed-time limit; no timer or mock clock can detect the repeated search stall.
+	expect(elapsed).toBeLessThan(24 * windowReference(words)); // timing-ok: Compare a synchronous stall with linear work measured in the same process, rather than a fixed CI deadline.
 	expect(check("1".repeat(run.length))).toEqual({
 		kind: "removed-text",
 		size: 200,
@@ -703,7 +722,7 @@ function variedWords(seed: number, count: number): string {
 	return out.join(" ");
 }
 
-test("800 touched tool results materialize only windows near the host's notes", () => {
+test("800 touched tool results search only windows near the host's notes", () => {
 	const row = (seed: number) => ({
 		role: "toolResult",
 		toolCallId: `call_${seed}`,
@@ -728,14 +747,12 @@ test("800 touched tool results materialize only windows near the host's notes", 
 			before,
 			contextWindow: 1_000_000,
 		});
-	const visit = windows.piVisitNovelWindows;
-	let novel = 0;
-	const spy = spyOn(windows, "piVisitNovelWindows").mockImplementation(
-		(kept, wire, width, sink) => {
-			visit(kept, wire, width, (...args) => {
-				novel++;
-				return sink(...args);
-			});
+	const visit = windows.piFindNovelWindow;
+	let scanned = 0;
+	const spy = spyOn(windows, "piFindNovelWindow").mockImplementation(
+		(wire, kept, removed, width) => {
+			scanned = wire.length;
+			return visit(wire, kept, removed, width);
 		},
 	);
 	try {
@@ -746,17 +763,85 @@ test("800 touched tool results materialize only windows near the host's notes", 
 		const elapsed = performance.now() - started;
 		if (process.env.MC_PI_HARM_BENCH)
 			console.log(
-				`800 touched rows: ${elapsed.toFixed(2)} ms, ${((process.memoryUsage().rss - rss) / 1048576).toFixed(1)} MiB extra RSS, ${novel} new windows`,
+				`800 touched rows: ${elapsed.toFixed(2)} ms, ${((process.memoryUsage().rss - rss) / 1048576).toFixed(1)} MiB extra RSS, ${scanned} wire units scanned`,
 			);
-		expect(novel).toBeGreaterThan(0);
-		// A note can affect only its own letters and the preceding window starts.
-		expect(novel).toBeLessThanOrEqual(rows.length * (200 + "hostnote".length));
-		expect(elapsed).toBeLessThan(2500); // timing-ok: A generous real elapsed-time guard detects a frozen synchronous request hook; the window count above is independent of machine speed.
+		expect(scanned).toBeGreaterThan(0);
+		// Only the two edges and the note survive in each projected wire row.
+		expect(scanned).toBeLessThanOrEqual(
+			rows.length * (400 + "hostnote".length),
+		);
+		expect(elapsed).toBeLessThan(16 * windowReference(texts.join(""))); // timing-ok: Compare a synchronous stall with linear work measured in the same process; the wire-size bound is independent of timing.
 		texts[400] += ` ${removed[0].content[0].text}`;
 		expect(check()?.kind).toBe("removed-text");
 	} finally {
 		spy.mockRestore();
 	}
+});
+
+for (const short of [false, true]) {
+	test(`all 2,000 rows replaced: ${short ? "2,000 short removed pieces" : "one long removed piece"}`, () => {
+		const draw = generate(short ? 787 : 231);
+		const rows = Array.from({ length: 2_000 }, () => user(sample(2_000, draw)));
+		const prepared = rows.map(piHarmCapturePrepared);
+		const messages = Array.from({ length: 2_000 }, () =>
+			user(sample(2_000, draw)),
+		);
+		const pieces = short
+			? Array.from({ length: 2_000 }, (_, index) =>
+					sample(40 + (index % 160), draw),
+				)
+			: [sample(700_000, draw)];
+		const check = () =>
+			piDispatchHarm({
+				payload: { messages },
+				prepared,
+				before: snapshots(pieces.map(result)),
+				contextWindow: 200_000,
+			});
+		if (process.env.MC_PI_HARM_BENCH) Bun.gc(true);
+		const rss = process.memoryUsage().rss;
+		const start = performance.now();
+		expect(check()).toBeUndefined();
+		const elapsed = performance.now() - start;
+		if (process.env.MC_PI_HARM_BENCH)
+			console.log(
+				`4 MB of replaced text (${short ? "short" : "long"}): ${elapsed.toFixed(2)} ms, ${((process.memoryUsage().rss - rss) / 1048576).toFixed(1)} MiB extra RSS`,
+			);
+		const reference = windowReference(
+			messages.map((row) => row.content).join(""),
+		);
+		expect(elapsed).toBeLessThan(12 * reference); // timing-ok: Bound synchronous work relative to a linear scan measured on the same machine.
+		const returned = short ? pieces[4] : pieces[0].slice(25, 225);
+		// Split a genuine witness across two new rows; neither size nor exact
+		// boundaries should hide a piece the model would otherwise receive.
+		messages[112].content =
+			messages[112].content.slice(returned.length / 2) +
+			returned.slice(0, returned.length / 2);
+		messages[113].content =
+			returned.slice(returned.length / 2) +
+			messages[113].content.slice(Math.ceil(returned.length / 2));
+		expect(check()).toEqual({
+			kind: "removed-text",
+			size: returned.length,
+			unit: "letters",
+		});
+	});
+}
+
+test("batched removed text keeps the old first-match size and checks past repeated short anchors", () => {
+	const run = "0".repeat(150);
+	const piece = `${run}X`;
+	const long = sample(240, generate(889));
+	const before = snapshots([
+		result(long),
+		...Array.from({ length: 10 }, (_, index) => result(`${run}A${index}`)),
+		result(piece),
+	]);
+	const payload = anthropic([user(`${"0".repeat(5_000)}X ${long}`)]);
+	const check = (entries: typeof before) =>
+		piDispatchHarm({ payload, before: entries });
+	expect(check(before)?.size).toBe(200);
+	expect(check(before.slice(1))?.size).toBe(piece.length);
 });
 
 test("new removed text is found at the end of one touched 1.4 MB row", () => {

@@ -199,6 +199,47 @@ for (const host of kiroHosts) {
 		});
 
 	describe(`Oh My Pi ${host.version} Kiro converter`, () => {
+		test("only conversation growth counts after a difference, not system instructions or tools", async () => {
+			const instructions = "System instructions for the coding agent. ".repeat(
+				500,
+			);
+			const catalog = Array.from({ length: 60 }, (_, index) => ({
+				...tools[0],
+				name: `read_${index}`,
+				description: `Read a file with these directions. ${"Keep the source intact. ".repeat(15)}`,
+			}));
+			const options = { system: [instructions], tools: catalog };
+			for (const prepared of [first(), second()]) {
+				const sent = await run(host, prepared, {
+					...options,
+					payload: (payload) => {
+						current(payload).content += "\nA small host note.";
+					},
+				});
+				const leading =
+					history(sent.payload)[0]?.userInputMessage ?? current(sent.payload);
+				expect(leading.content).toContain(instructions.trim());
+				expect(
+					JSON.stringify(current(sent.payload).userInputMessageContext.tools)
+						.length,
+				).toBeGreaterThan(16_000);
+				expect(sent.difference?.detail).toContain("Kiro user text");
+				expect(sent.sent).toBe(true);
+				expect(sent.notices).toEqual([]);
+				const stopped = await run(host, prepared, {
+					...options,
+					payload: (payload) => {
+						const first =
+							history(payload)[0]?.userInputMessage ?? current(payload);
+						// 24,000 conversation characters are 6,000 tokens, or 3% of the window.
+						first.content += "\n" + "read output ".repeat(2_000);
+					},
+				});
+				expect(stopped.difference?.detail).toContain("Kiro user text");
+				expect(stopped.sent).toBe(false);
+				expect(stopped.notices).toHaveLength(1);
+			}
+		});
 		accepts("a first turn with a system prompt", first, (payload) => {
 			expect(payload.conversationState.history).toBeUndefined();
 			expect(current(payload).content).toStartWith("You are a coding agent.");

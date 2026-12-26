@@ -9,6 +9,7 @@ import {
 import { piCursorConversation } from "./pi-dispatch-cursor";
 import { piWithoutGlyphNotice } from "./pi-dispatch-glyph";
 import { piGoogleConversation } from "./pi-dispatch-google";
+import { type PiKiroPlan, piKiroFirstUserBorder } from "./pi-dispatch-kiro";
 
 type Fields = Record<string, unknown>;
 
@@ -22,7 +23,11 @@ function object(value: unknown): Fields | undefined {
 }
 
 /** Use the conversation envelope, not the provider's instructions or tool catalog. */
-export function piHarmConversation(payload: unknown): unknown {
+export function piHarmConversation(
+	payload: unknown,
+	kiroPlan?: PiKiroPlan,
+	firstPrepared?: string,
+): unknown {
 	const body = object(payload);
 	const kiro = object(body?.conversationState);
 	return (
@@ -31,9 +36,54 @@ export function piHarmConversation(payload: unknown): unknown {
 		piGoogleConversation(payload)?.contents ??
 		(kiro?.currentMessage === undefined
 			? undefined
-			: [kiro.history, kiro.currentMessage]) ??
+			: kiroConversation(kiro, kiroPlan, firstPrepared)) ??
 		piCursorConversation(payload)?.messages
 	);
+}
+
+/** Kiro nests its tool catalog and protocol fields inside the user entry. */
+function kiroConversation(
+	state: Fields,
+	plan: PiKiroPlan | undefined,
+	firstPrepared: string | undefined,
+): unknown[] {
+	const history = Array.isArray(state.history) ? state.history : [];
+	return [...history, state.currentMessage].flatMap<Fields>((value, index) => {
+		const entry = object(value);
+		const user = object(entry?.userInputMessage);
+		if (user) {
+			const content = user.content;
+			const results = object(user.userInputMessageContext)?.toolResults;
+			return [
+				{
+					content:
+						index === 0 && typeof content === "string"
+							? content.slice(
+									piKiroFirstUserBorder(content, plan, firstPrepared),
+								)
+							: content,
+					images: user.images,
+					results: Array.isArray(results)
+						? results.map((result) => object(result)?.content)
+						: undefined,
+				},
+			];
+		}
+		const assistant = object(entry?.assistantResponseMessage);
+		return assistant
+			? [
+					{
+						content: assistant.content,
+						calls: Array.isArray(assistant.toolUses)
+							? assistant.toolUses.map((value) => {
+									const call = object(value);
+									return { name: call?.name, input: call?.input };
+								})
+							: undefined,
+					},
+				]
+			: [];
+	});
 }
 
 const OMIT_FIELD =

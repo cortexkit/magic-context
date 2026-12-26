@@ -11,11 +11,13 @@ import {
 	piHarmTexts,
 } from "./pi-dispatch-harm-text";
 import {
-	piVisitNovelWindows,
+	piFindNovelWindow,
+	piFindShortPiece,
 	piVisitWindows,
 	piWindowFilter,
 	piWindowHash,
 } from "./pi-dispatch-harm-windows";
+import type { PiKiroPlan } from "./pi-dispatch-kiro";
 
 const MIN_PIECE = 40;
 const STRETCH = 200;
@@ -105,30 +107,6 @@ function lettersCount(text: string): number {
 	return count;
 }
 
-/** Keep exact text only for request windows absent from the prepared conversation. */
-function newWindows(wire: string, kept: string): (text: string) => boolean {
-	const windows = new Set<string>();
-	const filter = piWindowFilter(wire.length);
-	const mask = filter.length - 1;
-	piVisitNovelWindows(kept, wire, STRETCH, (hash, start, end, second) => {
-		filter[hash & mask] |= 1;
-		filter[second & mask] |= 2;
-		windows.add(wire.slice(start, end));
-		return undefined;
-	});
-	return (text) =>
-		windows.size > 0 &&
-		piVisitWindows(
-			text,
-			STRETCH,
-			(hash, start, end, second) =>
-				!!(filter[hash & mask] & 1) &&
-				!!(filter[second & mask] & 2) &&
-				windows.has(text.slice(start, end)),
-			true,
-		);
-}
-
 /** A quick negative witness before allocating a large punctuation-free copy. */
 function possibleRawAnchors(needle: string): RegExp | undefined {
 	// Each 200-letter window covers one 24-letter anchor sampled every 177
@@ -155,6 +133,7 @@ export function piDispatchHarm(options: {
 	prepared?: readonly PiHarmPreparedRow[];
 	before?: readonly LkgInputSnapshot[];
 	contextWindow?: number;
+	kiro?: PiKiroPlan;
 	unknownConversation?: boolean;
 	knownCursorRoot?: boolean;
 	nativeReplayChars?: number;
@@ -171,7 +150,11 @@ export function piDispatchHarm(options: {
 	const wire = piHarmTexts(
 		options.unknownConversation
 			? options.payload
-			: piHarmConversation(options.payload),
+			: piHarmConversation(
+					options.payload,
+					options.kiro,
+					preparedRows.find((row) => row.role === "user")?.visible[0],
+				),
 	);
 	const growth =
 		(wire.chars - prepared.chars) / PI_HARM_CHARS_PER_TOKEN +
@@ -229,11 +212,10 @@ export function piDispatchHarm(options: {
 					`${text.slice(0, edge)}\0${text.slice(prefix.length - edge)}`;
 			}
 		}
-		let remaining: string | undefined;
-		const kept = () => (remaining ??= keptTexts.join(""));
 		const needle = newTexts.join("");
 		const anchors = possibleRawAnchors(needle);
-		let hasNewWindow: ReturnType<typeof newWindows> | undefined;
+		const short: string[] = [];
+		const long: { text: string; beforeShort: number }[] = [];
 		if (needle.split("\0").some((text) => lettersCount(text) >= MIN_PIECE)) {
 			for (const snapshot of options.before) {
 				for (const text of piHarmTexts(piHarmSnapshot(snapshot.fields)).texts) {
@@ -249,16 +231,29 @@ export function piDispatchHarm(options: {
 					const raw = piHarmLetters(text);
 					const length = lettersCount(raw);
 					if (length < MIN_PIECE) continue;
-					if (length <= STRETCH) {
-						if (needle.includes(raw) && !kept().includes(raw))
-							return { kind: "removed-text", size: length, unit: "letters" };
-					} else {
-						hasNewWindow ??= newWindows(needle, kept());
-						if (hasNewWindow(raw))
-							return { kind: "removed-text", size: STRETCH, unit: "letters" };
-					}
+					if (length <= STRETCH) short.push(raw);
+					else long.push({ text: raw, beforeShort: short.length });
 				}
 			}
+		}
+		if (short.length || long.length) {
+			const kept = keptTexts.join("");
+			const piece = piFindShortPiece(needle, kept, short, MIN_PIECE);
+			// Report the first matching removed piece even though short pieces
+			// are searched together. Separate long pieces cannot form one window.
+			const before = piece ? short.indexOf(piece) : short.length;
+			const removed = long
+				.filter((entry) => entry.beforeShort <= before)
+				.map((entry) => entry.text)
+				.join("\0");
+			if (removed && piFindNovelWindow(needle, kept, removed, STRETCH))
+				return { kind: "removed-text", size: STRETCH, unit: "letters" };
+			if (piece)
+				return {
+					kind: "removed-text",
+					size: lettersCount(piece),
+					unit: "letters",
+				};
 		}
 	}
 	if (options.unknownConversation) return undefined;

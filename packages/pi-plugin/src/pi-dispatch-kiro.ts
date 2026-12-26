@@ -8,6 +8,7 @@ import {
 	matchPiKiroText,
 	type PiKiroTextFailure,
 	type PiKiroToken,
+	piKiroLayoutFree,
 } from "./pi-dispatch-kiro-text";
 import {
 	PI_OMP_STEERING_TEMPLATE,
@@ -1060,6 +1061,76 @@ function compareKiroEntries(
 				"entries",
 				"count differs",
 			);
+}
+
+/** Locate the start of the first conversation entry after Kiro's system prompt. */
+export function piKiroFirstUserBorder(
+	content: string,
+	plan: PiKiroPlan | undefined,
+	firstPrepared: string | undefined,
+): number {
+	let layoutFree = false;
+	if (plan && !("unmodeled" in plan)) {
+		const first = alternating(
+			plan.entries,
+			(uncertain) => uncertain === "sent",
+		)[0];
+		layoutFree = plan.layoutFree;
+		if (first?.role === "user") {
+			let border = -1;
+			matchPiKiroText(content, first.tokens, {
+				hostArea: true,
+				layoutFree,
+				secrets: new Map(),
+				onHostArea: (prefix) => {
+					border = prefix.length;
+				},
+			});
+			// With no prepared anchor the exact comparison can accept the row,
+			// but cannot separate its instructions from any added conversation.
+			if (
+				border >= 0 &&
+				first.tokens.some(
+					(token) => "own" in token || "literal" in token || "open" in token,
+				)
+			)
+				return kiroRawBorder(content, border, layoutFree);
+			// A difference in this entry can prevent a complete match. Its first
+			// prepared piece is still evidence for where the system prompt ends.
+			firstPrepared =
+				first.tokens.find((token) => "own" in token)?.own ?? firstPrepared;
+		}
+	}
+	if (!firstPrepared?.trim()) return 0;
+	const position = content.indexOf(firstPrepared.trim());
+	if (position >= 0) return position;
+	const layout = layoutFree ? piKiroLayoutFree : (text: string) => text.trim();
+	const anchor = layout(firstPrepared).slice(0, 24);
+	if (!anchor) return 0;
+	const border = layout(content).indexOf(anchor);
+	return border < 0 ? 0 : kiroRawBorder(content, border, layoutFree);
+}
+
+/** Translate the comparator's layout-free position back to the original text. */
+function kiroRawBorder(
+	text: string,
+	units: number,
+	layoutFree: boolean,
+): number {
+	if (!layoutFree) return text.length - text.trimStart().length + units;
+	let previous = "";
+	for (let index = 0; index < text.length; index++) {
+		const char = text[index];
+		if (
+			/\s/.test(char) ||
+			((char === "-" || char === "|") && char === previous)
+		)
+			continue;
+		if (units === 0) return index;
+		units--;
+		previous = char;
+	}
+	return text.length;
 }
 
 /**
