@@ -62,7 +62,7 @@ The Alfonso app offers the last two as **Flush context** and **Summarize history
 | --- | --- |
 | `ctx_reduce` | Mark an item as no longer needed for the work ahead. |
 | `ctx_expand` | Bring back original content that is no longer in the prompt. |
-| `ctx_search` | Search memories, notes and everything that was said in the project's chats. |
+| `ctx_search` | Search memories, notes, and what was said or summarized in the chat. |
 | `ctx_memory` | Save, update, merge or retire a durable fact about the project. |
 | `ctx_note` | Keep a note for work it intends to return to. |
 

@@ -9,7 +9,7 @@ use super::{live_schema_version, moved_numbers_122, open_rollback_store};
 pub(crate) const VERSION: i64 = 123;
 pub(crate) const CURSOR: &str = "compartments_fts_backfill";
 
-/// Old flat summaries have `content` instead of P1. A partly populated row
+/// Old flat summaries have `content` instead of `p1`. A partly populated row
 /// may have neither but still carry a shorter tier.
 pub(crate) fn body(row: &str) -> String {
     let columns = ["p1", "content", "p2", "p3", "p4"]
