@@ -104,8 +104,17 @@ fn running_page(job: &str, index: u64) -> Result<Value, Refusal> {
 /// `embed.batch` takes the batch as job `job` and whose `embed.result`
 /// answers `script` in order.
 fn scripted(job: &str, script: Vec<Result<Value, Refusal>>) -> (Arc<Fake>, Arc<Link>) {
+    scripted_on(FINGERPRINT, job, script)
+}
+
+/// [`scripted`] on a lane pinned with `fingerprint`.
+fn scripted_on(
+    fingerprint: &str,
+    job: &str,
+    script: Vec<Result<Value, Refusal>>,
+) -> (Arc<Fake>, Arc<Link>) {
     let mut row = lane(LANE, true, 'a');
-    row["fingerprints"] = json!([FINGERPRINT]);
+    row["fingerprints"] = json!([fingerprint]);
     row["default_for_task"] = json!("embed");
     let fake = Fake::serving(vec![row]);
     *fake.job.lock().unwrap() = Some(job_reply(job));
@@ -407,5 +416,70 @@ async fn a_reply_that_is_neither_a_page_nor_a_status_is_unusable() {
         let vectors = linked(&link).embed_documents(&texts()).await;
         assert_eq!(vectors, None, "{case}");
         assert_eq!(serving(&link), Some(identity(LANE, FINGERPRINT)), "{case}");
+    }
+}
+
+/// The same exchanges from a later engine. It writes the vectors' numbers
+/// shorter, and refuses a reused request key at `embed.batch`.
+const LATER_SAMPLES: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/testdata/synapse-embed-result-v1-20261226"
+);
+
+fn later_sample(name: &str) -> Value {
+    let path = format!("{LATER_SAMPLES}/{name}.json");
+    serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap()
+}
+
+/// The fingerprint the later engine's pages name.
+fn later_fingerprint() -> String {
+    later_sample("done-page-0")["response"]["result"]["fingerprint"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_later_engines_shorter_numbers_are_the_same_vectors_bit_for_bit() {
+    let fingerprint = later_fingerprint();
+    assert_ne!(fingerprint, FINGERPRINT);
+    let script = ["queued", "running-page-0", "done-page-1", "done-page-2"]
+        .map(|name| respond(later_sample(name)["response"].clone()));
+    let (_, link) = scripted_on(&fingerprint, "job-paged-sample", script.into());
+    let vectors = linked(&link).embed_documents(&texts()).await.unwrap();
+    for (index, vector) in vectors.iter().enumerate() {
+        let bits = |vector: &[f32]| vector.iter().map(|n| n.to_bits()).collect::<Vec<_>>();
+        assert_eq!(
+            bits(vector.as_ref().unwrap()),
+            bits(&vector_of(index)),
+            "{index}"
+        );
+    }
+}
+
+/// The refusals the later engine words or places differently end the batch
+/// without a vector, are not asked again, and leave the lane serving.
+#[tokio::test(start_paused = true)]
+async fn a_later_engines_refusals_end_the_batch_and_leave_the_lane_serving() {
+    let fingerprint = later_fingerprint();
+    let conflict = later_sample("batch-key-conflict")["response"].clone();
+    let failed = respond(later_sample("failed-permanent")["response"].clone());
+    for (name, batch, script) in [
+        ("batch-key-conflict", conflict, vec![]),
+        (
+            "failed-permanent",
+            job_reply("job-permanent-sample"),
+            vec![failed],
+        ),
+    ] {
+        let (fake, link) = scripted_on(&fingerprint, "job-permanent-sample", script);
+        *fake.job.lock().unwrap() = Some(batch);
+        assert_eq!(
+            linked(&link).embed_documents(&texts()).await,
+            None,
+            "{name}"
+        );
+        assert_eq!(fake.times("embed.batch").len(), 1, "{name}");
+        assert_eq!(serving(&link), Some(identity(LANE, &fingerprint)), "{name}");
     }
 }

@@ -1,0 +1,5 @@
+{
+  "name": "failed-permanent",
+  "request": {"method":"embed.result","params":{"job_id":"job-permanent-sample","page":0}},
+  "response": {"result":{"error":{"class":"permanent","code":"artifact_invalid","message":"a file of the model is damaged","safe_to_retry_same_request":false},"job_id":"job-permanent-sample","module_generation":1,"pages_available":0,"request_key":"permanent-sample","state":"failed_permanent"}}
+}
