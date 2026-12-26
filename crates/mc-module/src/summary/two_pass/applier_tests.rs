@@ -240,6 +240,27 @@ fn a_fact_whose_memory_has_ended_shows_it_again() {
     }
 }
 
+/// The keeper gave the memory a dated end, which passed. The fact learned
+/// again holds without the condition, also when it states an end of its own.
+#[test]
+fn a_fact_shown_again_no_longer_names_the_end_that_passed() {
+    use crate::memory_writes::save_ended_tests::{keeper_ends, shown};
+    let text = "Uploads are capped at 5 MB.";
+    for date in [None, Some("2090-05-01")] {
+        let mut conn = crate::context_db::ContextDb::fresh_in_memory();
+        let id = memory(&mut conn, text);
+        keeper_ends(&mut conn, id, "The new gateway ships", Some("2020-01-05"));
+        let again = Admission {
+            expires: date,
+            ..admission("again", text)
+        };
+        assert_eq!(admit(&mut conn, &again).unwrap().memory_id, Some(id));
+        let read = shown(&conn, PROJECT, "uploads capped");
+        assert_eq!(read.matches(text).count(), 2, "{read}");
+        assert!(!read.contains("until:"), "{read}");
+    }
+}
+
 /// A memory that is still shown keeps the end it has when the fact is seen
 /// again.
 #[test]

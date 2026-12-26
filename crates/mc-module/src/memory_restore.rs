@@ -114,15 +114,16 @@ pub(crate) fn restore(
     };
     let before = snapshot()?;
     let now = now_ms();
-    // A restore also lifts the memory's expiry: a restored memory whose expiry
-    // has passed would otherwise be live but hidden from every read. The
-    // history snapshot taken above keeps the old expiry for undo.
     tx.execute(
-        "UPDATE memories SET status = ?2, superseded_by_memory_id = NULL, expires_at = NULL,
+        "UPDATE memories SET status = ?2, superseded_by_memory_id = NULL,
                              updated_at = ?3, revision = revision + 1 WHERE id = ?1",
         params![id, status, now],
     )
     .map_err(store)?;
+    // A restore also lifts the memory's expiry: a restored memory whose expiry
+    // has passed would otherwise be live but hidden from every read. The
+    // history snapshot taken above keeps the old expiry for undo.
+    super::renew_end(&tx, id, crate::memory_levels::Expiry::Never).map_err(store)?;
     tx.execute(
         "DELETE FROM memory_successor_links WHERE source_id = ?1",
         [id],

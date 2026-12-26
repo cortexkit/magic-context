@@ -517,3 +517,36 @@ fn a_person_restore_clears_a_passed_expiry_and_undo_brings_it_back() {
     assert!(listed(&mut conn, id));
     assert_undo_brings_back_the_expiry(&mut conn, id);
 }
+
+/// A restore lifts the end the keeper gave a memory, whether it has passed or
+/// is still ahead, so the condition that explained it goes too. A condition
+/// that never set an end can still be ahead, and stays.
+#[test]
+fn a_restore_lifts_the_keepers_condition_with_the_end_it_set() {
+    use crate::memory_writes::save_ended_tests::{keeper_ends, shown};
+    let condition = "The new gateway ships";
+    for by_person in [false, true] {
+        for (date, named) in [(Some("2020-01-05"), 0), (Some("2090-05-01"), 0), (None, 2)] {
+            let mut conn = ContextDb::fresh_in_memory();
+            let id = memory(&mut conn, "Uploads are capped at 5 MB.");
+            keeper_ends(&mut conn, id, condition, date);
+            if by_person {
+                for status in [person::Status::Archive, person::Status::Restore] {
+                    let current = target(&conn, id);
+                    person::set_status(&mut conn, &owner(), &[current], status).unwrap();
+                }
+            } else {
+                archive_through_tool(&mut conn, id);
+                restore_through_tool(&mut conn, json!([id])).unwrap();
+            }
+            assert_eq!(expires_at(&conn, id), None);
+            let text = shown(&conn, WRITER.project, "uploads capped");
+            assert_eq!(text.matches("Uploads are capped").count(), 2, "{text}");
+            assert_eq!(
+                text.matches(&format!("until: {condition}")).count(),
+                named,
+                "by the person: {by_person}, {date:?}: {text}"
+            );
+        }
+    }
+}

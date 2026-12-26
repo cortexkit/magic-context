@@ -529,11 +529,11 @@ pub(super) fn admit_as(
                 // No second row can hold the text, so the one that ended takes
                 // the end date a new one would have had.
                 if ended {
-                    crate::memory_levels::Expiry::of_category(
+                    let expiry = crate::memory_levels::Expiry::of_category(
                         crate::memory_levels::categories(admission.authority),
                         admission.category,
-                    )
-                    .write(tx, matched.id)?;
+                    );
+                    crate::memory_writes::renew_end(tx, matched.id, expiry)?;
                     if let Some(date) = admission.expires {
                         set_end_date(tx, matched.id, date)?;
                     }

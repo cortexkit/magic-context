@@ -14,6 +14,7 @@ use super::lines::{Line, Lines};
 use super::merge::{self, Group};
 use super::mirror::WatchedFile;
 use super::session::{atomic, display, Key};
+use super::until::PRIOR_EXPIRY;
 use crate::context_db::ContextDb;
 use crate::memory_profile::visibility::Reader;
 use crate::memory_writes::{
@@ -836,8 +837,6 @@ fn snapshots(conn: &Connection, ids: &[i64]) -> rusqlite::Result<Option<Vec<Opti
     }
     Ok(Some(rows))
 }
-
-const PRIOR_EXPIRY: &str = "until_prior_expires_at";
 
 fn set_end(tx: &Transaction<'_>, verdict: &Verdict, raw: Option<&str>) -> rusqlite::Result<()> {
     let id = verdict.id;

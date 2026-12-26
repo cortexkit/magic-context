@@ -126,3 +126,117 @@ fn saving_a_memory_that_has_not_ended_only_counts_it() {
     assert_eq!((row.revision, row.seen_count), (1, 2));
     assert!(person::entry(&conn, id, 1).unwrap().is_none());
 }
+
+/// Record that memory `id` holds only until `condition`, on `date` when one is
+/// given, through the write the dreamer's keeper task makes for such a verdict.
+pub(crate) fn keeper_ends(conn: &mut Connection, id: i64, condition: &str, date: Option<&str>) {
+    use crate::dreamer::tasks::keeper::finalize;
+    let owner = get_memory(conn, id).unwrap().unwrap().owner_id;
+    let mut verdict = json!({"id": id, "verdict": "end", "confidence": 95, "note": "temporary", "until": condition});
+    if let Some(date) = date {
+        verdict["until_date"] = json!(date);
+    }
+    let verdict = serde_json::from_value(verdict).unwrap();
+    let key = decision_key();
+    let tx = immediate(conn).unwrap();
+    finalize::write_change(
+        &tx,
+        finalize::Change {
+            verdict: &verdict,
+            key: &key,
+            project: &owner,
+            evidence: json!({}),
+            today: "2020-01-01".parse().unwrap(),
+            now: now_ms(),
+            writer: finalize::Writer::Keeper,
+        },
+    )
+    .unwrap()
+    .unwrap();
+    tx.commit().unwrap();
+}
+
+/// What a session of `project` reads of its memories: its memory block, and
+/// what `ctx_search` answers to `query`.
+pub(crate) fn shown(conn: &Connection, project: &str, query: &str) -> String {
+    let rows = crate::head_memories::read_rows(conn, Some(project), None, now_ms()).unwrap();
+    let ids = rows.iter().map(|row| row.id).collect();
+    let categories = crate::memory_categories::Categories::bundled();
+    let block = crate::head_memories::render(&rows, &ids, categories).project;
+    let owners = crate::search::sources::MemoryOwners {
+        project: Some(project),
+        workspace: None,
+        agent: None,
+        reader: &Default::default(),
+    };
+    let (hits, _) = crate::search::sources::search_memories(
+        conn,
+        owners,
+        query,
+        10,
+        &Default::default(),
+        None,
+        None,
+        None,
+    );
+    let hits: Vec<String> = hits.into_iter().map(|hit| hit.content).collect();
+    format!("{block}\n{}", hits.join("\n"))
+}
+
+/// The keeper gave the memory an end and the end passed. Shown again, it
+/// waits for nothing, so neither the block nor the search names the
+/// condition. An undo brings both back.
+#[test]
+fn a_memory_shown_again_no_longer_names_the_end_that_passed() {
+    let condition = "The new gateway ships";
+    let mut conn = ContextDb::fresh_in_memory();
+    let id = write(&mut conn, &WHO);
+    keeper_ends(&mut conn, id, condition, Some("2090-05-01"));
+    let line = format!("until: {condition}");
+    assert_eq!(
+        shown(&conn, "pj-a", "uploads capped")
+            .matches(&line)
+            .count(),
+        2
+    );
+    keeper_ends(&mut conn, id, condition, Some("2020-01-05"));
+    assert!(!found(&conn));
+    let ended = get_memory(&conn, id).unwrap().unwrap();
+
+    assert_eq!(write(&mut conn, &WHO), id);
+    let text = shown(&conn, "pj-a", "uploads capped");
+    assert_eq!(text.matches("Uploads are capped").count(), 2, "{text}");
+    assert!(!text.contains("until:"), "{text}");
+    let again = get_memory(&conn, id).unwrap().unwrap();
+    assert_eq!(again.metadata_json.as_deref(), Some("{}"));
+
+    let entry = person::entry(&conn, id, again.revision).unwrap().unwrap();
+    let owner = person::OwnerRef {
+        level: "project".into(),
+        owner_id: "pj-a".into(),
+    };
+    let target = person::Target {
+        id,
+        revision: again.revision,
+    };
+    person::undo(&mut conn, &owner, target, &entry).unwrap();
+    assert!(!found(&conn));
+    assert_eq!(
+        get_memory(&conn, id).unwrap().unwrap().metadata_json,
+        ended.metadata_json
+    );
+}
+
+/// The keeper named a condition without a date, and the memory ended because
+/// its category's time ran out. Saved again, it holds without the condition.
+#[test]
+fn a_memory_whose_category_ended_it_loses_an_undated_condition_too() {
+    let mut conn = ContextDb::fresh_in_memory();
+    let id = write(&mut conn, &WHO);
+    keeper_ends(&mut conn, id, "The new gateway ships", None);
+    set_end(&conn, id, 1);
+    assert_eq!(write(&mut conn, &WHO), id);
+    let text = shown(&conn, "pj-a", "uploads capped");
+    assert_eq!(text.matches("Uploads are capped").count(), 2, "{text}");
+    assert!(!text.contains("until:"), "{text}");
+}

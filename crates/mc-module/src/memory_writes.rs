@@ -818,6 +818,36 @@ pub(crate) fn has_ended(conn: &Connection, id: i64) -> rusqlite::Result<bool> {
     )
 }
 
+/// Give memory `id` a new end, because it is shown again after its old one
+/// passed or comes back from the archive. The condition that explained the
+/// old end goes with it: the keeper stores it in the memory's metadata, and
+/// the memory block and `ctx_search` print it as `until: …`, which would tell
+/// the reader that the memory waits for something that is over. A condition
+/// that never set an end stays while the memory has not ended, because it can
+/// still be ahead.
+pub(crate) fn renew_end(
+    conn: &Connection,
+    id: i64,
+    expiry: crate::memory_levels::Expiry,
+) -> rusqlite::Result<()> {
+    use crate::dreamer::tasks::keeper::until::PRIOR_EXPIRY;
+    let now = now_ms();
+    conn.execute(
+        &format!(
+            "UPDATE memories SET expires_at = ?2,
+                    metadata_json = CASE WHEN json_valid(metadata_json) THEN
+                        CASE WHEN expires_at <= ?3
+                               OR json_type(metadata_json, '$.until.date') IS NOT NULL
+                        THEN json_remove(metadata_json, '$.until', '$.{PRIOR_EXPIRY}')
+                        ELSE metadata_json END
+                        ELSE metadata_json END
+              WHERE id = ?1"
+        ),
+        params![id, expiry.at(now), now],
+    )?;
+    Ok(())
+}
+
 /// Save a memory the agent asked for in the session's project. A memory with
 /// the same text in the category bumps that memory's seen count instead, and
 /// is shown again if it had ended.
@@ -940,8 +970,8 @@ pub(crate) fn save_at_as(
                     params![memory.id],
                 )?;
                 person::carry_evidence(&tx, memory.id, memory.revision, memory.revision + 1)?;
-                crate::memory_levels::Expiry::of_category(who.categories(), category)
-                    .write(&tx, memory.id)?;
+                let expiry = crate::memory_levels::Expiry::of_category(who.categories(), category);
+                renew_end(&tx, memory.id, expiry)?;
             }
             tx.execute(
                 "UPDATE memories SET seen_count = seen_count + 1, last_seen_at = ?2, updated_at = ?2 WHERE id = ?1",
@@ -1516,4 +1546,4 @@ mod merge_safety_tests;
 
 #[cfg(test)]
 #[path = "memory_save_ended_tests.rs"]
-mod save_ended_tests;
+pub(crate) mod save_ended_tests;

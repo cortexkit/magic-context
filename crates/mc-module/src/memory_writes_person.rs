@@ -378,9 +378,10 @@ pub(crate) fn set_status(
                 // from every read. Undo puts the old expiry back from the
                 // snapshot taken above.
                 tx.execute(
-                    "UPDATE memories SET status = ?2, expires_at = NULL, updated_at = ?3 WHERE id = ?1",
+                    "UPDATE memories SET status = ?2, updated_at = ?3 WHERE id = ?1",
                     params![target.id, restored_status(&tx, target.id)?, now_ms()],
                 )?;
+                renew_end(&tx, target.id, crate::memory_levels::Expiry::Never)?;
                 carry_evidence(&tx, target.id, target.revision, target.revision + 1)?;
             }
         }
