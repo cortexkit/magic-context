@@ -310,11 +310,13 @@ fn parse_date(value: &str, field: &str) -> Result<i64, String> {
     } else if time.len() > 6 && matches!(time.as_bytes()[time.len() - 6], b'+' | b'-') {
         let (clock, zone) = time.split_at(time.len() - 6);
         let sign = if zone.starts_with('-') { -1 } else { 1 };
-        let hours: i64 = zone[1..3].parse().map_err(|_| invalid())?;
-        let minutes: i64 = zone[4..6].parse().map_err(|_| invalid())?;
-        if &zone[3..4] != ":" {
+        // The zone is cut by bytes, and text that isn't a zone can have a
+        // character across a cut.
+        let part = |range: std::ops::Range<usize>| -> Option<i64> { zone.get(range)?.parse().ok() };
+        let (Some(hours), Some(":"), Some(minutes)) = (part(1..3), zone.get(3..4), part(4..6))
+        else {
             return Err(invalid());
-        }
+        };
         (clock, sign * (hours * 3_600_000 + minutes * 60_000))
     } else {
         return Err(invalid());
@@ -1564,6 +1566,15 @@ mod tests {
         );
         assert!(parse_date("2026-02-30", "from").is_err());
         assert!(parse_date("2026-10-01T02:00:00", "from").is_err());
+        // A zone with a character across each place it is cut, and one with
+        // the wrong separator.
+        for zone in ["+1é:0", "+01é0", "+1:é0", "+01.00"] {
+            assert_eq!(
+                parse_date(&format!("2026-01-01T10:00{zone}"), "from"),
+                Err("Error: Invalid 'from' date; use YYYY-MM-DD or a full ISO datetime.".into()),
+                "{zone}"
+            );
+        }
         assert!(
             date_range(&serde_json::json!({"from": "2026-10-02", "to": "2026-10-01"})).is_err()
         );
