@@ -78,6 +78,10 @@ Run `ck-mc packs list` (or `ck-mc packs list --json`) to see the compiled packs 
 
 After a permanent delete is cancelled or refused as busy, trying again starts a new run with a new request ID.
 
+`chat.erase` answers `absent` only when nothing of the chat is left in the stores. When an earlier deletion of the chat failed, the call tries it once more; if it fails again, the refusal is `store_unavailable` and the caller can ask again later.
+
+Removing a project deletes the chats that are in the project now: the project a chat was last set up in counts, and the project its newest summary was written for counts only for a chat without a saved state.
+
 ## `memories.fit`
 
 The desktop app calls `memories.fit` to see which memories a new history
@@ -99,7 +103,8 @@ Otherwise the read uses the current project setting.
   `setting_without_project_folder` when it could not. Managed settings are
   looked up by project ID; with local files, the module needs the project's
   folder. A project tier can count as consulted even if it sets no limit.
-  If the daemon cannot supply a project view, the fit uses the user settings.
+  If the daemon cannot supply a project view, the fit uses the last good one,
+  also after a restart, and the user settings when there is none.
 - `tokenizer` gives `kind` (`exact` or `estimate`) and `model` (or null).
 - `pool` gives the shared total, the fixed user-profile share, each level's
   minimum, and the allowance for new and changed memories. `used_tokens`
