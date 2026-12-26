@@ -292,13 +292,12 @@ async fn classify_waits_before_it_asks_again_about_a_memory_no_reply_answers() {
 #[tokio::test]
 async fn classify_asks_again_about_a_memory_whose_text_changed() {
     let (_dir, db) = store();
-    insert(&db, &architecture(1..=2));
+    insert(&db, &architecture(1..=10));
     let settings = Settings::default();
     let engine = engine_of(&db, Box::new(Classify), &settings);
     let nothing = || [Ends::Reply("<classify></classify>")];
-    night(&engine, &db, &settings, &[classified(2..=2)]).await;
-    for _ in 0..2 {
-        night(&engine, &db, &settings, &nothing()).await;
+    for reply in [[classified(2..=10)], nothing(), nothing()] {
+        assert_eq!(night(&engine, &db, &settings, &reply).await.len(), 1);
     }
     assert!(night(&engine, &db, &settings, &[]).await.is_empty());
     let edited = "Fact 1, corrected.";
