@@ -94,6 +94,13 @@ describe("data-path", () => {
         expect(getOpenCodeCacheDir()).toBe(path.join("/tmp/custom-cache", "opencode"));
     });
 
+    test("an empty XDG folder means not set, as in the hosts", () => {
+        process.env.XDG_DATA_HOME = "";
+        process.env.XDG_CACHE_HOME = "";
+        expect(getDataDir()).toBe(path.join(os.homedir(), ".local", "share"));
+        expect(getCacheDir()).toBe(path.join(os.homedir(), ".cache"));
+    });
+
     test("getDataDir falls back to <homedir>/.local/share when XDG_DATA_HOME is unset", () => {
         expect(getDataDir()).toBe(path.join(os.homedir(), ".local", "share"));
     });

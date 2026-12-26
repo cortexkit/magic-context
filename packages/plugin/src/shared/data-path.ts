@@ -17,7 +17,8 @@ import { log } from "./logger";
 import { createTestTempDir } from "./test-temp-dir";
 
 export function getDataDir(): string {
-    return process.env.XDG_DATA_HOME ?? path.join(os.homedir(), ".local", "share");
+    // The hosts treat an empty value as not set. As a path it would be the working folder.
+    return process.env.XDG_DATA_HOME || path.join(os.homedir(), ".local", "share");
 }
 
 const TEMP_DIR_UNUSABLE_CODES = ["EACCES", "EPERM", "EROFS", "ENOTDIR", "ELOOP", "EEXIST"];
@@ -415,7 +416,7 @@ export function getLegacyOpenCodeMagicContextStorageDir(): string {
  * untouched.
  */
 export function getCacheDir(): string {
-    return process.env.XDG_CACHE_HOME ?? path.join(os.homedir(), ".cache");
+    return process.env.XDG_CACHE_HOME || path.join(os.homedir(), ".cache");
 }
 
 export function getOpenCodeCacheDir(): string {

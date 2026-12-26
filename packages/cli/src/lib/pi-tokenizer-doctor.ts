@@ -38,7 +38,7 @@ function installedPackageRoots(entry: string, options: ProbeOptions): Set<string
     // Match tokenizerPackageRoots in read-session-formatting.ts. Doctor runs in the CLI,
     // not in the host; use the detected executable as a proxy for the host's argv path.
     probe(options.cwd);
-    probe(join(process.env.XDG_CACHE_HOME ?? join(home, ".cache"), "opencode"));
+    probe(join(process.env.XDG_CACHE_HOME || join(home, ".cache"), "opencode"));
     ancestors(options.executablePath ? dirname(resolve(options.executablePath)) : options.cwd);
     ancestors(dirname(entry));
     probe(join(home, ".omp", "plugins"));

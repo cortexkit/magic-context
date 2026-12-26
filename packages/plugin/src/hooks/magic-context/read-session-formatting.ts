@@ -197,7 +197,7 @@ let tokenizerSerializedTableBytes: number | null | undefined;
  *  supply the dependency. */
 export function tokenizerPackageRoots(): string[] {
     const cwd = process.cwd();
-    const openCodeCache = join(process.env.XDG_CACHE_HOME ?? join(homedir(), ".cache"), "opencode");
+    const openCodeCache = join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "opencode");
     const candidates: string[] = [];
     // Probe a root for both a dependency nested under the plugin package and a
     // copy hoisted directly into the root's own node_modules.
