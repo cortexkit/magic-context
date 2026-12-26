@@ -120,8 +120,8 @@ impl Lane {
 
     fn hold_at(self) -> u64 {
         match self {
-            // The memory list is read twice before the full-text match.
-            Self::MemoryWords => 2 * ROWS + 10,
+            // The memory list is read before the full-text match.
+            Self::MemoryWords => ROWS + 10,
             _ => 10,
         }
     }

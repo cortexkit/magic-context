@@ -562,3 +562,99 @@ fn an_id_lookup_and_the_automatic_hint_read_the_same_levels() {
         assert_eq!(sorted(ids), [PROJECT, WORKSPACE]);
     }
 }
+
+/// The answer of [`by_ids`] as it was, from a list of every memory.
+fn by_ids_of_everything(
+    conn: &Connection,
+    scope: &Scope,
+    query: &str,
+    limit: usize,
+) -> Option<String> {
+    let ids = id_query(query)?;
+    let all = sources::searchable_memories(conn, scope.memory_owners()).unwrap();
+    let mut diagnostics = Diagnostics::default();
+    let mut suppressed = BTreeMap::new();
+    let mut hits = Vec::new();
+    for id in &ids {
+        let Some(memory) = all.iter().find(|memory| memory.id == *id) else {
+            continue;
+        };
+        if scope.seen.get(id) == Some(&memory.content) {
+            suppressed.insert(*id, memory.level);
+            continue;
+        }
+        let rank = hits.len();
+        hits.push(Hit::Memory(MemoryHit {
+            id: memory.id,
+            level: memory.level,
+            category: memory.category.clone(),
+            content: memory.preview(),
+            hint_content: memory.content.clone(),
+            score: 1.0 - rank as f64 * 0.01,
+            match_type: "fts",
+        }));
+        if hits.len() >= limit.max(ids.len()) {
+            break;
+        }
+    }
+    diagnostics.suppressed_visible = suppressed.into_iter().collect();
+    (!hits.is_empty() || !diagnostics.suppressed_visible.is_empty())
+        .then(|| format_results(query, &hits, scope.session, &diagnostics, "").0)
+}
+
+/// A search reads the project's memories once, one that asks for messages
+/// alone reads none, and an id lookup reads only the memories it names.
+#[test]
+fn a_search_reads_each_memory_once_and_only_when_it_asks_for_memories() {
+    let (conn, seen) = ranked_store();
+    let rows = std::sync::Arc::new(held_rows::HeldRows::default());
+    rows.count_memories(&conn);
+    let all: i64 = conn
+        .query_row("SELECT count(*) FROM memories", [], |row| row.get(0))
+        .unwrap();
+    let scope = scope(None, &seen, Some(SEMANTIC));
+    for (sources, read) in [
+        (json!(["message"]), 0),
+        (json!(["git_commit", "note", "primer"]), 0),
+        // No word of the query is in a memory, so the full-text half checks
+        // none.
+        (json!(["memory"]), all as u64),
+    ] {
+        rows.reset();
+        let input = json!({"query": "quarterly invoice", "sources": sources});
+        prepare(
+            &conn,
+            &mut messages::Coverage::default(),
+            &scope,
+            &input,
+            None,
+        )
+        .unwrap();
+        assert_eq!(rows.read(), read, "{input}");
+    }
+    let off = Scope {
+        memory_enabled: false,
+        ..self::scope(None, &seen, Some(SEMANTIC))
+    };
+    rows.reset();
+    auto_hits(&conn, &mut messages::Coverage::default(), &off, "zebra");
+    assert_eq!(rows.read(), 0, "memories are turned off");
+
+    for query in [
+        "7",
+        "#21 #10 #7",
+        "10, 30 40",
+        "10 10 21 21",
+        "999",
+        "999 40 7",
+        "101 102 103 104 105",
+    ] {
+        for limit in [1, 10] {
+            let expected = by_ids_of_everything(&conn, &scope, query, limit);
+            rows.reset();
+            let answer = by_ids(&conn, &scope, &json!({"query": query, "limit": limit}));
+            assert_eq!(answer.map(Result::unwrap), expected, "{query}");
+            assert!(rows.read() <= 5, "{query} read {} memories", rows.read());
+        }
+    }
+}

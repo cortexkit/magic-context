@@ -9,8 +9,8 @@ const ROWS: u64 = 5_000;
 /// SQLite asks whether to stop after every 1,000 steps of its virtual
 /// machine, and reading one row takes several.
 const ROWS_AFTER_STOP: u64 = 1_000;
-/// The hint's search lists the project's memories twice.
-const WHOLE_SEARCH: u64 = 2 * ROWS;
+/// The hint's search lists the project's memories once.
+const WHOLE_SEARCH: u64 = ROWS;
 const PROMPT: &str = "Carry on with the parser fix";
 const NOW: u64 = 30 * 60_000;
 

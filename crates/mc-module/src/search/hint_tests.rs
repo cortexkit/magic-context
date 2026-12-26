@@ -345,10 +345,8 @@ mod cut_short {
         const COMMITS: &str = "ORDER BY bm25(git_commits_fts)";
         let conn = store();
         assert_eq!(search(&conn, None), Ok(3), "a memory, a summary, a commit");
-        // The visible memories are listed first, then the memory lane lists
-        // all of them again.
-        assert_eq!(ran(MEMORIES), 2);
         for text in [
+            MEMORIES,
             MEMORY_VECTORS,
             MESSAGE_REACH,
             MESSAGE_WORDS,
@@ -357,9 +355,8 @@ mod cut_short {
         ] {
             assert_eq!(ran(text), 1, "{text}");
         }
-        search(&conn, Some(MEMORIES)).unwrap_err();
-        assert_eq!(ran(MEMORIES), 1, "the memory lane started");
         for (cut_by, next) in [
+            (MEMORIES, MESSAGE_REACH),
             (MEMORY_VECTORS, MESSAGE_REACH),
             (MESSAGE_REACH, MESSAGE_WORDS),
             (MESSAGE_WORDS, CHUNKS),

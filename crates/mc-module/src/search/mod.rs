@@ -617,20 +617,21 @@ fn memories_by_id(
     owners: MemoryOwners<'_>,
     ids: &[i64],
     limit: usize,
-    visible: &BTreeSet<i64>,
+    seen: &BTreeMap<i64, String>,
     dates: Option<DateRange>,
     diagnostics: &mut Diagnostics,
 ) -> Option<Vec<Hit>> {
-    let memories = sources::searchable_memories(conn, owners).unwrap_or_default();
+    let memories = sources::searchable_memories_named(conn, owners, ids).unwrap_or_default();
     let mut hits = Vec::new();
     let mut suppressed = BTreeMap::new();
     for id in ids {
-        let Some(memory) = memories.iter().find(|memory| {
-            memory.id == *id && dates.is_none_or(|dates| dates.contains(memory.created_at))
-        }) else {
+        let Some(memory) = memories
+            .get(id)
+            .filter(|memory| dates.is_none_or(|dates| dates.contains(memory.created_at)))
+        else {
             continue;
         };
-        if visible.contains(id) {
+        if memory.shown_in(seen) {
             suppressed.insert(*id, memory.level);
             continue;
         }
@@ -706,16 +707,6 @@ fn parse(input: &Value) -> Result<Request<'_>, String> {
     })
 }
 
-/// The memories `owners` own whose current text the head shows.
-fn visible_memories(conn: &Connection, owners: MemoryOwners<'_>, scope: &Scope) -> BTreeSet<i64> {
-    sources::searchable_memories(conn, owners)
-        .unwrap_or_default()
-        .iter()
-        .filter(|memory| scope.seen.get(&memory.id) == Some(&memory.content))
-        .map(|memory| memory.id)
-        .collect()
-}
-
 /// The answer to a query made only of memory ids, or `None` when the query
 /// is not one or names no current memory; then the full search runs.
 pub fn by_ids(conn: &Connection, scope: &Scope, input: &Value) -> Option<Result<String, String>> {
@@ -728,7 +719,6 @@ pub fn by_ids(conn: &Connection, scope: &Scope, input: &Value) -> Option<Result<
     }
     let ids = id_query(request.query)?;
     let owners = Some(scope.memory_owners()).filter(MemoryOwners::any)?;
-    let visible = visible_memories(conn, owners, scope);
     let mut diagnostics = Diagnostics::default();
     let limit = request.tool_limit.max(ids.len());
     let found = memories_by_id(
@@ -736,7 +726,7 @@ pub fn by_ids(conn: &Connection, scope: &Scope, input: &Value) -> Option<Result<
         owners,
         &ids,
         limit,
-        &visible,
+        scope.seen,
         request.dates,
         &mut diagnostics,
     );
@@ -920,13 +910,6 @@ fn collect(
     let active = |source: &str| request.active(source);
     let project = scope.project;
     let owners = scope.memory_owners();
-    let visible = if owners.any() {
-        let visible = visible_memories(conn, owners, scope);
-        stamps.mark("visible");
-        visible
-    } else {
-        BTreeSet::new()
-    };
     go_on()?;
     let limit = request.tool_limit.clamp(1, MAX_LIMIT);
     let tier = (limit * 3).max(DEFAULT_LIMIT);
@@ -960,7 +943,7 @@ fn collect(
             query,
             tier,
             if explicit { limit } else { 0 },
-            &visible,
+            scope.seen,
             dates,
             scope.semantic,
             halves.as_mut(),

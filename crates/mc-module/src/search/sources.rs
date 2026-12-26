@@ -186,6 +186,11 @@ pub struct SearchMemory {
 }
 
 impl SearchMemory {
+    /// Whether the prompt shows this memory with its current text.
+    pub(super) fn shown_in(&self, seen: &BTreeMap<i64, String>) -> bool {
+        seen.get(&self.id) == Some(&self.content)
+    }
+
     pub(super) fn preview(&self) -> String {
         crate::dreamer::tasks::keeper::until::append(preview(&self.content), self.until.as_deref())
             .into_owned()
@@ -197,32 +202,59 @@ pub fn searchable_memories(
     conn: &Connection,
     owners: MemoryOwners<'_>,
 ) -> rusqlite::Result<Vec<SearchMemory>> {
-    searchable_memories_inner(conn, owners, Some(owners.reader))
+    searchable_memories_inner(conn, owners, Some(owners.reader), None)
+}
+
+/// The memories of `ids` that [`searchable_memories`] would list, by id.
+pub(super) fn searchable_memories_named(
+    conn: &Connection,
+    owners: MemoryOwners<'_>,
+    ids: &[i64],
+) -> rusqlite::Result<BTreeMap<i64, SearchMemory>> {
+    let memories = searchable_memories_inner(conn, owners, Some(owners.reader), Some(ids))?;
+    Ok(memories
+        .into_iter()
+        .map(|memory| (memory.id, memory))
+        .collect())
 }
 
 fn searchable_memories_inner(
     conn: &Connection,
     owners: MemoryOwners<'_>,
     reader: Option<&super::MemoryReader>,
+    ids: Option<&[i64]>,
 ) -> rusqlite::Result<Vec<SearchMemory>> {
+    // The `CROSS JOIN` looks each named memory up by its key; left to choose,
+    // SQLite can list everything the owners have and pick the ids from it.
+    let from = match ids {
+        Some(_) => "json_each(?6) AS wanted CROSS JOIN memories m ON m.id = wanted.value",
+        None => "memories m",
+    };
     let visibility = reader.map_or("", |_| "AND mc_memory_visible(m.category, m.sensitive, ?5)");
     let condition_sql = crate::dreamer::tasks::keeper::until::condition_sql!();
     let mut statement = conn.prepare_cached(&format!(
         "SELECT m.id, m.origin_category, m.content, m.created_at, m.level, {condition_sql}
-           FROM memories m
+           FROM {from}
           WHERE {OWNED_BY} AND m.status IN ('active', 'permanent')
             AND (m.expires_at IS NULL OR m.expires_at > ?4)
             {visibility}"
     ))?;
     let chain = reader.map(super::MemoryReader::sql_arg);
-    let binds: [&dyn rusqlite::ToSql; 5] = [
+    let wanted = ids.map(|ids| serde_json::to_string(ids).expect("ids serialize"));
+    let binds: [&dyn rusqlite::ToSql; 6] = [
         &owners.project,
         &owners.workspace,
         &owners.agent,
         &now_ms(),
         &chain,
+        &wanted,
     ];
-    let rows = statement.query_map(&binds[..if chain.is_some() { 5 } else { 4 }], |row| {
+    let used = match (&chain, &wanted) {
+        (_, Some(_)) => 6,
+        (Some(_), None) => 5,
+        (None, None) => 4,
+    };
+    let rows = statement.query_map(&binds[..used], |row| {
         Ok(SearchMemory {
             id: row.get(0)?,
             level: match row.get::<_, String>(4)?.as_str() {
@@ -393,13 +425,24 @@ pub fn search_memories(
     semantic: Option<Semantic<'_>>,
     halves: Option<&mut Halves<MemoryHit>>,
 ) -> (Vec<MemoryHit>, Vec<(i64, MemoryLevel)>) {
-    search_memories_with_suppression(
-        conn, owners, query, limit, limit, visible, dates, semantic, halves,
+    search_memories_inner(
+        conn,
+        owners,
+        query,
+        limit,
+        limit,
+        |memory| visible.contains(&memory.id),
+        dates,
+        semantic,
+        halves,
+        Some(owners.reader),
     )
 }
 
 /// Keep the hidden lane deep enough for the final search, but only report
-/// visible matches that would have fit the tool's own result limit.
+/// visible matches that would have fit the tool's own result limit. A memory is
+/// visible when `seen`, the texts the prompt shows by memory id, holds its
+/// current text.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn search_memories_with_suppression(
     conn: &Connection,
@@ -407,7 +450,7 @@ pub(super) fn search_memories_with_suppression(
     query: &str,
     limit: usize,
     suppression_limit: usize,
-    visible: &BTreeSet<i64>,
+    seen: &BTreeMap<i64, String>,
     dates: Option<DateRange>,
     semantic: Option<Semantic<'_>>,
     halves: Option<&mut Halves<MemoryHit>>,
@@ -418,7 +461,7 @@ pub(super) fn search_memories_with_suppression(
         query,
         limit,
         suppression_limit,
-        visible,
+        |memory| memory.shown_in(seen),
         dates,
         semantic,
         halves,
@@ -446,7 +489,7 @@ pub(super) fn search_frozen_memories(
         query,
         limit,
         limit,
-        &BTreeSet::new(),
+        |_| false,
         None,
         semantic,
         None,
@@ -462,20 +505,22 @@ fn search_memories_inner(
     query: &str,
     limit: usize,
     suppression_limit: usize,
-    visible: &BTreeSet<i64>,
+    is_visible: impl Fn(&SearchMemory) -> bool,
     dates: Option<DateRange>,
     semantic: Option<Semantic<'_>>,
     halves: Option<&mut Halves<MemoryHit>>,
     reader: Option<&super::MemoryReader>,
 ) -> (Vec<MemoryHit>, Vec<(i64, MemoryLevel)>) {
-    let memories: Vec<SearchMemory> = searchable_memories_inner(conn, owners, reader)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|memory| dates.is_none_or(|dates| dates.contains(memory.created_at)))
-        .collect();
+    let mut memories = searchable_memories_inner(conn, owners, reader, None).unwrap_or_default();
+    memories.retain(|memory| dates.is_none_or(|dates| dates.contains(memory.created_at)));
     if memories.is_empty() {
         return (Vec::new(), Vec::new());
     }
+    let visible: BTreeSet<i64> = memories
+        .iter()
+        .filter(|memory| is_visible(memory))
+        .map(|memory| memory.id)
+        .collect();
     let trimmed = query.trim();
     // At most `visible.len()` rows can occupy slots meant for hidden hits.
     // Keep the original word ranks for scoring; only hidden candidates can
@@ -1401,3 +1446,6 @@ pub fn count_retrievals(conn: &mut Connection, ids: &[i64]) -> rusqlite::Result<
 #[cfg(test)]
 #[path = "sources_chunk_tests.rs"]
 mod chunk_tests;
+#[cfg(test)]
+#[path = "sources_reference_tests.rs"]
+mod reference_tests;
