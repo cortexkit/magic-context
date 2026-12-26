@@ -60,7 +60,7 @@ impl Inbox {
 impl Command {
     /// Whether an app, or whoever else only looks, waits for this command. A
     /// test's probe counts as one, so it finds everything sent before it done.
-    fn is_read(&self) -> bool {
+    pub(super) fn is_read(&self) -> bool {
         match self {
             Self::Read(..)
             | Self::Fit(..)

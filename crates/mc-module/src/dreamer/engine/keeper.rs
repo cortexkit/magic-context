@@ -534,7 +534,7 @@ fn finish_pass(db: &ContextDb, run: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dreamer::run::tests::{dispatch_fence::DispatchFence, Client};
+    use crate::dreamer::run::tests::{dispatch_fence::DispatchFence, Client, Ends};
     use crate::dreamer::tasks::keeper::lines::Lines;
     use chrono::TimeZone;
 

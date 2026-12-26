@@ -1637,6 +1637,8 @@ async fn the_tenth_consecutive_nightly_routing_refusal_fails_until_the_next_slot
 /// moment is asked again.
 #[tokio::test]
 async fn the_end_of_a_run_waits_for_a_busy_store() {
+    use std::future::Future;
+
     let (dir, db) = store();
     let engine = engine(1);
     let kind = "classify-memories";

@@ -39,15 +39,19 @@ pub(crate) fn log(job: &str, owner: &str) {
 mod tests {
     use super::*;
 
+    fn stumble() {
+        panic!("quoted words");
+    }
+
     #[tokio::test]
     async fn a_panic_ends_only_the_work_and_is_logged_without_its_message() {
         let (done, log) = crate::test_log::logged_async(async {
             assert_eq!(caught("fine", "chat", async { 1 }).await, Some(1));
             caught("summary", "chat", async {
                 tokio::task::yield_now().await;
-                panic!("quoted words");
+                stumble();
             })
-            .await as Option<()>
+            .await
         })
         .await;
         assert_eq!(done, None);

@@ -18,8 +18,8 @@ const WHO: Writer<'static> = Writer {
 fn authority() -> crate::memory_levels::Authority {
     let mut profile = crate::memory_profile::bundled_swe().unwrap();
     profile.body["retention"]["category_ttl_ms"]["swe:constraints"] = (30 * DAY_MS).into();
-    let unanswered = crate::memory_context::ContextAnswer::NotAnswering;
-    let context = crate::memory_profile::resolve(&unanswered, &unanswered, &[]);
+    use crate::memory_context::ContextAnswer::NotAnswering;
+    let context = crate::memory_profile::resolve(&NotAnswering, &NotAnswering, &[]);
     let mut authority = crate::memory_levels::Authority::from_context(&context).unwrap();
     authority.categories = crate::memory_categories::Categories::of_profile(&profile);
     authority
