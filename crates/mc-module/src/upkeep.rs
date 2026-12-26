@@ -747,10 +747,11 @@ fn store_commits(
     let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let (mut inserted, mut updated) = (0, 0);
     {
-        let mut existing: std::collections::HashSet<String> = transaction
-            .prepare("SELECT sha FROM git_commits WHERE project_path = ?1")?
-            .query_map(params![project], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
+        // Asked for each commit just before it is written, so the answer also
+        // covers one listed twice, and a sweep costs what it stores rather
+        // than what the project already holds.
+        let mut known = transaction
+            .prepare("SELECT 1 FROM git_commits WHERE project_path = ?1 AND sha = ?2")?;
         // The plugin's upsert, per project: an unchanged message is skipped
         // by the WHERE clause, so only real changes count and fire the search
         // index's triggers. A commit another project already indexed gets a
@@ -765,6 +766,7 @@ fn store_commits(
              WHERE git_commits.message != excluded.message",
         )?;
         for commit in commits {
+            let exists = known.exists(params![project, commit.sha])?;
             let changes = statement.execute(params![
                 commit.sha,
                 project,
@@ -775,11 +777,10 @@ fn store_commits(
                 now
             ])?;
             if changes > 0 {
-                if existing.contains(&commit.sha) {
+                if exists {
                     updated += 1;
                 } else {
                     inserted += 1;
-                    existing.insert(commit.sha.clone());
                 }
             }
         }
@@ -1134,6 +1135,7 @@ mod tests {
     use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
     use std::sync::Arc;
 
+    mod commit_store;
     mod memory_drain;
 
     fn scratch(name: &str) -> std::path::PathBuf {

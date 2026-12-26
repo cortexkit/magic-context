@@ -207,6 +207,8 @@ pub mod private_permissions;
 #[cfg(test)]
 mod sealed_pairs_tests;
 #[cfg(test)]
+pub(crate) mod sql_work;
+#[cfg(test)]
 mod stopped_reply_tests;
 pub mod storage_name;
 pub mod storage_paths;
