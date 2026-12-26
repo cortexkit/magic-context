@@ -1827,17 +1827,13 @@ impl Engine {
         });
         match locked {
             Ok(true) => {}
+            // Nothing but the lock stands in the way, and it ends by itself.
+            // The slot stays due, so a later round runs the task: moving it
+            // to its next slot would cost a weekly task a week, and every
+            // other task of the owner that comes due meanwhile its turn. A
+            // writer that is doing this very slot settles it when it ends.
             Ok(false) => {
                 close(leases).await;
-                let kind = if due.owner.level == "project" {
-                    SkipKind::ProjectMemoriesBusy
-                } else {
-                    SkipKind::MemoriesBusy
-                };
-                skip(SkipReason::new(
-                    kind,
-                    format!("another writer holds {} memories", whose(&due.owner)),
-                ));
                 return;
             }
             Err(error) => {
@@ -3207,7 +3203,7 @@ fn begin_run(
 fn process_holder(pid: u32) -> String {
     use std::hash::{BuildHasher, RandomState};
     let nonce = RandomState::new().hash_one((pid, std::time::SystemTime::now()));
-    format!("ck-mc:{pid}:{nonce:016x}")
+    restart::holder_name(pid, nonce)
 }
 
 /// Close every watch of `leases`, releasing their roles, and wait until

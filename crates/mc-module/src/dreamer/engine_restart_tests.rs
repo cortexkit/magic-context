@@ -290,3 +290,57 @@ async fn restart_carries_checkpointed_spend_and_stops_at_the_unbroken_budget() {
         .unwrap();
     assert_eq!(applied, [0, 1]);
 }
+
+/// A weekly task that keeps no journal a restart could resume from.
+struct Weekly;
+
+impl Task for Weekly {
+    fn kind(&self) -> &'static str {
+        tasks::curate::KIND
+    }
+
+    fn batches(&self, _: &TaskContext<'_>) -> Result<Vec<Box<dyn Batch>>, String> {
+        Ok(vec![Box::new(FakeBatch(0))])
+    }
+}
+
+#[tokio::test]
+async fn restart_costs_neither_the_cut_weekly_task_nor_the_projects_others_their_slot() {
+    let (_dir, db) = store();
+    let engine = Arc::new(
+        Engine::new("new", vec![Box::new(Weekly), Box::new(Fake { batches: 1 })])
+            .with_leases(crate::dreamer::lease_double::SampleLeases::granting()),
+    );
+    let settings = Settings::default();
+    engine.see_project(&db, PROJECT, FOLDER, profile(), &settings, 1);
+    make_due(&db);
+    let owner = OwnerKey::project(PROJECT);
+    let now = now_ms();
+    db.with_connection(|conn| {
+        let dead = process_holder(i32::MAX as u32);
+        assert!(store::lock(conn, &owner, &dead, "swe:curate", now, now + LOCK_MS).unwrap());
+        store::start_run(conn, &owner, "swe:curate", "curate", "swe", now).unwrap();
+    });
+    let client = Arc::new(Client::new(
+        &["p/a"],
+        &[Ends::Reply("ok"), Ends::Reply("ok")],
+    ));
+    // The two tasks share an owner, so each round runs one of them.
+    for _ in 0..2 {
+        DispatchFence::tick(&engine, &db, &client, &settings, now_ms())
+            .settled(&engine)
+            .await;
+    }
+    let ended: Vec<_> = runs(&db)
+        .into_iter()
+        .map(|(task, outcome, ..)| (task, outcome.unwrap()))
+        .collect();
+    assert_eq!(
+        ended,
+        [
+            ("swe:curate".into(), "interrupted".to_owned()),
+            ("swe:classify-memories".into(), "applied".to_owned()),
+            ("swe:curate".into(), "applied".to_owned()),
+        ]
+    );
+}

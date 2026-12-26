@@ -703,7 +703,7 @@ async fn an_unseen_project_or_one_already_running_starts_nothing() {
 }
 
 #[tokio::test]
-async fn another_writers_lock_skips_the_run_without_a_record() {
+async fn another_writers_lock_leaves_the_slot_due_without_a_record() {
     let (_dir, db) = store();
     let engine = engine(1);
     let client = Arc::new(Client::new(&["p/a"], &[Ends::Reply("ok")]));
@@ -727,14 +727,19 @@ async fn another_writers_lock_skips_the_run_without_a_record() {
 
     assert!(client.sends.lock().unwrap().is_empty());
     assert!(runs(&db).is_empty());
-    let (_, status, error, _) = schedule(&db);
-    assert_eq!(status.as_deref(), Some("skipped"));
-    assert_eq!(
-        error.as_deref(),
-        Some("Skipped because another task was changing this project's memories.")
-    );
+    let (_, status, error, due) = schedule(&db);
+    assert_eq!((status, error, due), (None, None, Some(1)));
     // The other writer's lock stays.
     assert_eq!(locks(&db), 1);
+
+    // Once that writer is done, the next round runs the same slot.
+    db.with_connection(|conn| store::unlock(conn, &OwnerKey::project(PROJECT), "other"))
+        .unwrap();
+    DispatchFence::tick(&engine, &db, &client, &Settings::default(), now_ms())
+        .settled(&engine)
+        .await;
+    assert_eq!(client.sends.lock().unwrap().len(), 1);
+    assert_eq!(runs(&db)[0].1.as_deref(), Some("applied"));
 }
 
 #[tokio::test]

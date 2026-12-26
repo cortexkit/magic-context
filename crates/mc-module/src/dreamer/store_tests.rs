@@ -223,8 +223,8 @@ fn settling_moves_the_due_time_and_counts_only_failures() {
         task,
         &Settled::Skipped {
             reason: crate::dreamer::skip::Reason::new(
-                crate::dreamer::skip::Kind::MemoriesBusy,
-                "locked",
+                crate::dreamer::skip::Kind::FolderMissing,
+                "no folder",
             ),
         },
         None,

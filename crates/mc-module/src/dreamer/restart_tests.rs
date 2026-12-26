@@ -868,6 +868,51 @@ fn restart_leaves_the_schedule_alone_for_live_writers_even_after_they_die() {
 }
 
 #[test]
+fn restart_frees_the_lock_of_a_gone_process_whatever_task_it_was_taken_for() {
+    let here = pid_namespace().unwrap();
+    for (case, namespace, liveness, freed) in [
+        ("gone", here.as_str(), Liveness::Gone, true),
+        ("alive", here.as_str(), Liveness::Alive, false),
+        ("unknown", here.as_str(), Liveness::Unknown, false),
+        (
+            "another namespace",
+            "another-namespace",
+            Liveness::Gone,
+            false,
+        ),
+    ] {
+        let mut conn = ContextDb::fresh_in_memory();
+        let owner = OwnerKey::project("pj-a");
+        let holder = holder_name(DEAD_PID, 7);
+        store::ensure_schedule(&conn, &owner, "verify-broad", CRON, START).unwrap();
+        store::due_at(&conn, &owner, "verify-broad", START - 1).unwrap();
+        store::lock(
+            &mut conn,
+            &owner,
+            &holder,
+            "verify-broad",
+            START,
+            START + 1_000_000,
+        )
+        .unwrap();
+        store::start_run(&conn, &owner, "verify-broad", "verify-broad", "swe", START).unwrap();
+        super::recover(&mut conn, START, Some(namespace), |pid| {
+            assert_eq!(pid, DEAD_PID);
+            liveness
+        })
+        .unwrap();
+        assert_eq!(
+            store::lock_holder(&conn, &owner, START).unwrap().is_none(),
+            freed,
+            "{case}"
+        );
+        assert_eq!(slot(&conn, &owner, "verify-broad"), START - 1, "{case}");
+    }
+}
+
+/// The holder here names no pid namespace, as older builds wrote it, so
+/// nothing proves its process gone.
+#[test]
 fn restart_old_and_excluded_runs_keep_their_base_schedule_and_lock() {
     let mut conn = ContextDb::fresh_in_memory();
     for (project, kind, legacy) in [("old", CLASSIFY, true), ("excluded", "verify-broad", false)] {

@@ -28,8 +28,6 @@ pub(crate) enum Kind {
     RoleElsewhere,
     ProjectRoleElsewhere,
     RoleUnconfirmed,
-    MemoriesBusy,
-    ProjectMemoriesBusy,
     ChatDeleted,
     FolderRunStopped,
     DocsProposalPending,
@@ -81,8 +79,6 @@ impl Kind {
             Self::RoleUnconfirmed => {
                 "this computer could not confirm that it should do this nightly work."
             }
-            Self::MemoriesBusy => "another task was changing these memories.",
-            Self::ProjectMemoriesBusy => "another task was changing this project's memories.",
             Self::ChatDeleted => "a conversation this task used was deleted.",
             Self::FolderRunStopped => "this task stopped before it could work on this folder.",
             Self::DocsProposalPending => {
@@ -133,8 +129,6 @@ mod tests {
             RoleElsewhere,
             ProjectRoleElsewhere,
             RoleUnconfirmed,
-            MemoriesBusy,
-            ProjectMemoriesBusy,
             ChatDeleted,
             FolderRunStopped,
             DocsProposalPending,

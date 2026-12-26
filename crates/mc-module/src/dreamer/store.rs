@@ -160,8 +160,9 @@ pub enum Settled {
     /// An account or routing named a time to ask again: due then, or at the
     /// next slot if that comes first. Nothing is counted against the task.
     Waiting { until: i64, reason: String },
-    /// It couldn't start here (the owner is locked by another writer, or its
-    /// evidence is missing on this machine): due at the next slot.
+    /// It couldn't start here (its evidence is missing on this machine, or
+    /// another computer holds the role): due at the next slot. A task that
+    /// only finds its owner locked is not skipped: its slot stays due.
     Skipped { reason: super::skip::Reason },
 }
 

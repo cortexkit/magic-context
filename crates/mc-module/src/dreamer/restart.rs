@@ -518,6 +518,9 @@ pub(super) fn recover(
             limited.push(kind);
         }
     }
+    if let Some(here) = namespace {
+        release_gone_holders(&tx, here, &probe)?;
+    }
     let closed = store::close_interrupted(&tx, now)?;
     tx.commit()?;
     Ok(Recovery {
@@ -526,6 +529,47 @@ pub(super) fn recover(
         limited,
         alive,
     })
+}
+
+/// How a process names itself in the locks it holds: its pid, a nonce that
+/// tells it from another process with the same pid, and the namespace the
+/// pid is counted in, so a later process can tell whether it still runs.
+pub(super) fn holder_name(pid: u32, nonce: u64) -> String {
+    let namespace = pid_namespace().unwrap_or_default();
+    format!("ck-mc:{pid}:{nonce:016x}:{namespace}")
+}
+
+/// The pid and namespace in a [`holder_name`]. `None` for a holder that names
+/// no namespace, as older builds wrote them: its pid could belong to a
+/// process this one can't see.
+fn holder_process(holder: &str) -> Option<(u32, &str)> {
+    let mut parts = holder.strip_prefix("ck-mc:")?.splitn(3, ':');
+    let pid = parts.next()?.parse().ok()?;
+    let namespace = parts.nth(1).filter(|namespace| !namespace.is_empty())?;
+    Some((pid, namespace))
+}
+
+/// Delete every lock whose holder is provably gone, whichever task it was
+/// taken for. A lock keeps every task of its owner from running, so one a
+/// dead process left behind must not outlive it, even when the interrupted
+/// task itself has no journal to resume from.
+fn release_gone_holders(
+    conn: &Connection,
+    here: &str,
+    probe: &impl Fn(u32) -> Liveness,
+) -> rusqlite::Result<()> {
+    let holders: Vec<String> = conn
+        .prepare("SELECT DISTINCT holder FROM dream_locks")?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for holder in holders {
+        if holder_process(&holder)
+            .is_some_and(|(pid, there)| there == here && probe(pid) == Liveness::Gone)
+        {
+            conn.execute("DELETE FROM dream_locks WHERE holder = ?1", [&holder])?;
+        }
+    }
+    Ok(())
 }
 
 fn mark(
