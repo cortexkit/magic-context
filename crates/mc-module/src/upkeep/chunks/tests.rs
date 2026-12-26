@@ -363,7 +363,7 @@ async fn fleet_join_moves_the_chunk_cursor_without_reembedding_current_windows()
     for keep_cursor in [false, true] {
         let (_dir, db) = database();
         let (provider, inputs) = endpoint(Box::new(|| {})).await;
-        let current_count = SCAN_PAGE as usize + 3;
+        let current_count = CURSOR_STEP + 3;
         let owned = || {
             (0..=current_count)
                 .map(|i| ("opencode".into(), format!("managed-{i}")))
@@ -712,6 +712,300 @@ async fn a_chat_that_switched_harness_is_embedded_as_its_twin() {
         saved.push((texts, row_dump(db, 1), row_dump(db, 2)));
     }
     assert_eq!(saved[0], saved[1]);
+}
+
+/// Write one message as the indexer does: whatever stood at that number goes
+/// first, so the newest message keeps its full-text row id when it changes.
+fn message(db: &ContextDb, session: &str, ordinal: i64, text: &str) {
+    db.with_connection(|conn| {
+        for sql in [
+            "DELETE FROM message_history_fts WHERE rowid = (SELECT fts_rowid
+               FROM message_fts_rowid_map WHERE session_id = ?1 AND message_ordinal = ?2)",
+            "DELETE FROM message_fts_rowid_map WHERE session_id = ?1 AND message_ordinal = ?2",
+            "DELETE FROM message_history_source WHERE session_id = ?1 AND message_ordinal = ?2",
+        ] {
+            conn.execute(sql, params![session, ordinal]).unwrap();
+        }
+        let (id, role) = (
+            format!("m{ordinal}"),
+            ["assistant", "user"][(ordinal % 2) as usize],
+        );
+        conn.execute(
+            "INSERT INTO message_history_fts(session_id, message_ordinal, message_id, role, content)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![session, ordinal, id, role, text],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message_fts_rowid_map(session_id, message_ordinal, fts_rowid)
+             VALUES (?1, ?2, ?3)",
+            params![session, ordinal, conn.last_insert_rowid()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message_history_source(session_id, message_id, message_ordinal,
+                source_version, normalized_content_hash, role, harness, updated_at)
+             VALUES (?1, ?2, ?3, 'v', ?4, ?5, 'opencode', 1)",
+            params![
+                session,
+                id,
+                ordinal,
+                crate::search::messages::content_hash(text),
+                role
+            ],
+        )
+        .unwrap();
+    });
+}
+
+/// The chat's summary number `sequence`, over ten messages of its own.
+fn summary_of_ten(db: &ContextDb, session: &str, sequence: i64, title: &str) {
+    db.with_connection(|conn| {
+        conn.execute(
+            "INSERT INTO compartments(session_id, harness, sequence, start_message, end_message, title, p1, content, created_at)
+             VALUES (?1, 'opencode', ?2, ?2 * 10 + 1, ?2 * 10 + 10, ?3, 'Short', 'Long', 1)",
+            params![session, sequence, title],
+        )
+        .unwrap()
+    });
+}
+
+fn all_rows(db: &ContextDb) -> Vec<String> {
+    db.with_connection(|conn| {
+        conn.prepare(
+            "SELECT json_array(id, compartment_id, session_id, project_path, window_index,
+                    start_ordinal, end_ordinal, chunk_hash, hex(vector), created_at)
+             FROM compartment_chunk_embeddings ORDER BY id",
+        )
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    })
+}
+
+fn random(seed: u64) -> impl FnMut(u64) -> u64 {
+    let mut state = seed;
+    move |below| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % below
+    }
+}
+
+/// Two stores go through the same changes and rounds, and one of them forgets
+/// between rounds what it found up to date, so it reads every message again,
+/// as every round once did. Both ask for the same texts, save the same rows,
+/// report the same and stop at the same place.
+#[tokio::test]
+async fn remembering_what_is_up_to_date_changes_no_round() {
+    let (provider, inputs) = endpoint(Box::new(|| {})).await;
+    let model = provider.chunk_model_id();
+    let mut next = random(0x2545_f491_4f6c_dd1d);
+    let stores = [database(), database()];
+    let chats = ["one", "two", "three", "four"];
+    let mut summaries = [0_i64; 4];
+    let (mut remembered, mut embedded) = (0, 0);
+    for round in 0..60 {
+        for _ in 0..next(4) {
+            let chat = next(4) as usize;
+            let (session, count) = (chats[chat], summaries[chat]);
+            let ordinal = 1 + next((count.max(1) * 10 + 10) as u64) as i64;
+            let text = format!("words of round {round}");
+            let sequence = next(count.max(1) as u64) as i64;
+            let change = next(8);
+            for (_dir, db) in &stores {
+                match change {
+                    0..=2 => summary_of_ten(db, session, count, &text),
+                    3 | 4 => message(db, session, ordinal, &text),
+                    5 => db.with_connection(|conn| {
+                        conn.execute(
+                            "UPDATE compartments SET title = ?3 WHERE session_id = ?1 AND sequence = ?2",
+                            params![session, sequence, text],
+                        )
+                        .unwrap();
+                    }),
+                    6 => db.with_connection(|conn| {
+                        conn.execute(
+                            "DELETE FROM compartment_chunk_embeddings WHERE compartment_id =
+                               (SELECT id FROM compartments WHERE session_id = ?1 AND sequence = ?2)",
+                            params![session, sequence],
+                        )
+                        .unwrap();
+                    }),
+                    // The text the indexer has not taken in yet.
+                    _ => db.with_connection(|conn| {
+                        conn.execute(
+                            "DELETE FROM message_fts_rowid_map WHERE session_id = ?1 AND message_ordinal = ?2",
+                            params![session, ordinal],
+                        )
+                        .unwrap();
+                    }),
+                }
+            }
+            summaries[chat] += i64::from(change <= 2);
+        }
+        // Now and then a chat works in another project for a round.
+        let away = next(6) as usize;
+        let owned = || {
+            (0..chats.len())
+                .filter(|chat| *chat != away)
+                .map(|chat| ("opencode".into(), chats[chat].into()))
+                .collect()
+        };
+        let budget = Budget {
+            summaries: 1 + next(4) as usize,
+            ..TEST_BUDGET
+        };
+        let mut outcomes = Vec::new();
+        for (index, (_dir, db)) in stores.iter().enumerate() {
+            if index == 1 {
+                UP_TO_DATE.set(db, "project", &model, None);
+            } else {
+                remembered += UP_TO_DATE
+                    .get(db, "project", &model)
+                    .map_or(0, |known| known.len());
+            }
+            let report = drain(
+                db,
+                "project",
+                &provider,
+                &|| round,
+                &owned,
+                budget,
+                Instant::now,
+            )
+            .await;
+            let report = report.unwrap();
+            embedded += report.summaries;
+            outcomes.push((
+                format!("{report:?}"),
+                std::mem::take(&mut *inputs.lock().unwrap()),
+                all_rows(db),
+                cursor(db, "project"),
+            ));
+        }
+        assert_eq!(outcomes[0], outcomes[1], "round {round}");
+    }
+    assert!(embedded > 60, "{embedded}");
+    assert!(remembered > 200, "{remembered}");
+}
+
+/// The ids a round visits, against the one query over the whole store that
+/// used to list them.
+#[test]
+fn a_projects_summaries_are_listed_as_the_whole_store_scan_listed_them() {
+    let (_dir, db) = database();
+    let mut next = random(0x9e37_79b9_7f4a_7c15);
+    for sequence in 0..400_i64 {
+        db.with_connection(|conn| {
+            conn.execute(
+                "INSERT INTO compartments(session_id, harness, sequence, start_message, end_message, title, content, created_at)
+                 VALUES (?1, ?2, ?3, 1, 1, '', '', 1)",
+                params![
+                    format!("chat-{}", next(12)),
+                    ["opencode", "pi"][next(2) as usize],
+                    sequence
+                ],
+            )
+            .unwrap()
+        });
+    }
+    for _ in 0..50 {
+        let scope: Vec<(String, String)> = (0..1 + next(8))
+            .map(|_| {
+                (
+                    ["opencode", "pi"][next(2) as usize].into(),
+                    // Some name no chat, and some repeat.
+                    format!("chat-{}", next(14)),
+                )
+            })
+            .collect();
+        let after = next(420) as i64;
+        let scanned: Vec<i64> = db.with_connection(|conn| {
+            conn.prepare(
+                "SELECT c.id FROM compartments c WHERE c.id > ?1 AND EXISTS (
+                    SELECT 1 FROM json_each(?2) scope WHERE c.harness = json_extract(scope.value, '$[0]')
+                    AND c.session_id = json_extract(scope.value, '$[1]')) ORDER BY c.id",
+            )
+            .unwrap()
+            .query_map(
+                params![after, serde_json::to_string(&scope).unwrap()],
+                |row| row.get(0),
+            )
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+        });
+        assert_eq!(summaries_after(&db, &scope, after).unwrap(), scanned);
+    }
+}
+
+/// A round over a project whose vectors are all up to date reads no message
+/// text, writes nothing, and costs the same however many summaries the other
+/// projects have.
+#[tokio::test]
+async fn a_round_with_nothing_to_do_reads_no_text_and_writes_nothing() {
+    use crate::sql_work::SqlWork;
+    let (_dir, db) = database();
+    let (chats, each) = (10, 20);
+    let session = |chat: i64| format!("chat-{chat}");
+    for chat in 0..chats {
+        for sequence in 0..each {
+            summary_of_ten(&db, &session(chat), sequence, "History");
+            for ordinal in sequence * 10 + 1..=sequence * 10 + 10 {
+                message(
+                    &db,
+                    &session(chat),
+                    ordinal,
+                    &format!("Message {ordinal} of chat {chat}."),
+                );
+            }
+        }
+    }
+    let (provider, inputs) = endpoint(Box::new(|| {})).await;
+    let owned = || {
+        (0..chats)
+            .map(|chat| ("opencode".into(), session(chat)))
+            .collect()
+    };
+    let clock = || 1;
+    let round = || embed(&db, "project", &provider, &clock, &owned);
+    let summaries = (chats * each) as usize;
+    assert_eq!(round().await.unwrap().summaries, summaries);
+    inputs.lock().unwrap().clear();
+    let work = db.with_connection(SqlWork::watch);
+
+    // The first round after the vectors were saved proves each one once.
+    assert_eq!(round().await.unwrap().stop, ChunkStop::Done);
+    let first = work.take();
+    assert_eq!(first.running("JOIN message_history_fts"), summaries);
+    assert!(first.running("INSERT INTO schema_migrations_meta") <= summaries / CURSOR_STEP + 1);
+
+    assert_eq!(round().await.unwrap().stop, ChunkStop::Done);
+    let idle = work.take();
+    assert_eq!(idle.running("message_history_fts"), 0);
+    assert_eq!(idle.running("INSERT"), 0);
+
+    for sequence in 0..3_000 {
+        summary_of_ten(&db, "elsewhere", sequence, "Another project's");
+    }
+    work.take();
+    assert_eq!(round().await.unwrap().stop, ChunkStop::Done);
+    let crowded = work.take();
+    assert_eq!(
+        (crowded.steps, crowded.rows, crowded.statements.len()),
+        (idle.steps, idle.rows, idle.statements.len())
+    );
+    assert!(inputs.lock().unwrap().is_empty());
+
+    // One changed message costs its own summary and no other.
+    message(&db, &session(3), 45, "A changed message.");
+    work.take();
+    assert_eq!(round().await.unwrap().summaries, 1);
+    assert_eq!(work.take().running("JOIN message_history_fts AS fts"), 3);
 }
 
 /// One upkeep round over the vectors of the chat's `summaries` summaries: how

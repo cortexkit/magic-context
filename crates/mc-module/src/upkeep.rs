@@ -342,13 +342,14 @@ where
     }
 }
 
-/// Where rounds stopped at a second refused page, by store, scope and model.
-/// The next round starts at that page, and one that reaches the end starts at
-/// the front again, so texts the endpoint keeps refusing at the front never
-/// hold back what is behind them. It lives only in memory: after a restart a
-/// round starts at the front.
+/// What a round leaves for the next one, by store, scope and model. It lives
+/// only in memory.
 struct Resume<T>(Mutex<HashMap<(PathBuf, String, String), T>>);
 
+// Where rounds stopped at a second refused page. The next round starts at
+// that page, and one that reaches the end starts at the front again, so texts
+// the endpoint keeps refusing at the front never hold back what is behind
+// them. After a restart a round starts at the front.
 static MEMORY_RESUME: LazyLock<Resume<i64>> = LazyLock::new(Resume::default);
 static COMMIT_RESUME: LazyLock<Resume<(i64, String)>> = LazyLock::new(Resume::default);
 

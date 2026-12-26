@@ -2,9 +2,12 @@
 
 use super::*;
 use crate::chunk_embedding::{self, FtsRow, Window};
-use crate::storage_name::{rows_through, storage_of, StorageId};
+use crate::storage_name::{rows_through, storage_of, StorageId, StorageName};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 
-const SCAN_PAGE: i64 = 64;
+/// How many summaries a round reads before it stores its position again.
+const CURSOR_STEP: usize = 64;
 const VECTOR_BATCH: usize = 16;
 // At 250 ms per request the generated backlog drained about 320 summaries in
 // 90 seconds. Bound fast providers by attempts and slow ones by elapsed time
@@ -35,6 +38,14 @@ pub(crate) fn move_chunk_cursor(conn: &Connection, from: &str, to: &str) -> rusq
     Ok(())
 }
 
+/// The summaries earlier rounds found up to date, each with the [`stamp`] of
+/// what that answer was read from. While the stamp is the same, reading the
+/// messages and cutting them into windows again would end the same way. It
+/// lives only in memory: after a restart one lap reads everything again.
+static UP_TO_DATE: LazyLock<Resume<HashMap<i64, Stamp>>> = LazyLock::new(Resume::default);
+
+type Stamp = [u8; 32];
+
 #[derive(Debug, PartialEq, Eq)]
 struct Source {
     id: i64,
@@ -48,8 +59,10 @@ struct Source {
     rows: Vec<FtsRow>,
 }
 
-fn source(conn: &Connection, id: i64) -> rusqlite::Result<Option<Source>> {
-    let mut source = conn
+/// The summary without its messages, and the name those are stored under.
+/// `None` while it can't be embedded.
+fn summary(conn: &Connection, id: i64) -> rusqlite::Result<Option<(Source, StorageName)>> {
+    let source = conn
         .query_row(
             &format!(
                 "SELECT id, harness, session_id, start_message, end_message, title,
@@ -73,37 +86,99 @@ fn source(conn: &Connection, id: i64) -> rusqlite::Result<Option<Source>> {
             },
         )
         .optional()?;
-    if let Some(source) = &mut source {
-        // A name the chat left has no messages to embed.
-        let Some(name) = storage_of(conn, &source.harness, &source.session)? else {
-            return Ok(None);
-        };
-        // The indexer has marked rows of this summary out of date. Its vectors
-        // wait until it has read those messages again.
-        if source.end > rows_through(conn, &name)? {
-            return Ok(None);
-        }
-        if !mapped(conn, name.id(), source.start, source.end)? {
-            return Ok(None);
-        }
-        let mut statement = conn.prepare_cached(
-            "SELECT map.message_ordinal, fts.role, fts.content
-             FROM message_fts_rowid_map AS map CROSS JOIN message_history_fts AS fts
-               ON fts.rowid = map.fts_rowid
-             WHERE map.session_id = ?1 AND map.message_ordinal BETWEEN ?2 AND ?3
-               AND fts.role IN ('user', 'assistant') ORDER BY map.message_ordinal ASC",
-        )?;
-        source.rows = statement
-            .query_map(params![name.id(), source.start, source.end], |row| {
-                Ok(FtsRow {
-                    ordinal: row.get(0)?,
-                    role: row.get(1)?,
-                    content: crate::cjk::restore(row.get(2)?),
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?;
+    let Some(source) = source else {
+        return Ok(None);
+    };
+    // A name the chat left has no messages to embed.
+    let Some(name) = storage_of(conn, &source.harness, &source.session)? else {
+        return Ok(None);
+    };
+    // The indexer has marked rows of this summary out of date. Its vectors
+    // wait until it has read those messages again.
+    if source.end > rows_through(conn, &name)? {
+        return Ok(None);
     }
-    Ok(source)
+    if !mapped(conn, name.id(), source.start, source.end)? {
+        return Ok(None);
+    }
+    Ok(Some((source, name)))
+}
+
+fn messages(
+    conn: &Connection,
+    source: &Source,
+    name: &StorageName,
+) -> rusqlite::Result<Vec<FtsRow>> {
+    let mut statement = conn.prepare_cached(
+        "SELECT map.message_ordinal, fts.role, fts.content
+         FROM message_fts_rowid_map AS map CROSS JOIN message_history_fts AS fts
+           ON fts.rowid = map.fts_rowid
+         WHERE map.session_id = ?1 AND map.message_ordinal BETWEEN ?2 AND ?3
+           AND fts.role IN ('user', 'assistant') ORDER BY map.message_ordinal ASC",
+    )?;
+    let rows = statement
+        .query_map(params![name.id(), source.start, source.end], |row| {
+            Ok(FtsRow {
+                ordinal: row.get(0)?,
+                role: row.get(1)?,
+                content: crate::cjk::restore(row.get(2)?),
+            })
+        })?
+        .collect();
+    rows
+}
+
+fn source(conn: &Connection, id: i64) -> rusqlite::Result<Option<Source>> {
+    let Some((mut source, name)) = summary(conn, id)? else {
+        return Ok(None);
+    };
+    source.rows = messages(conn, &source, &name)?;
+    Ok(Some(source))
+}
+
+/// A digest of everything that decides whether the summary's vectors are up
+/// to date, without the text of its messages: for that it takes the hash and
+/// time the indexer stored with each one. `None` when a message has no such
+/// record, as some that came from the older plugin have none, because then
+/// only the text itself can tell.
+fn stamp(
+    conn: &Connection,
+    source: &Source,
+    name: &StorageName,
+    project: &str,
+    model: &str,
+) -> rusqlite::Result<Option<Stamp>> {
+    type Message = (i64, i64, Option<String>, Option<(String, String, i64)>);
+    let mut statement = conn.prepare_cached(
+        "SELECT map.message_ordinal, map.fts_rowid, source.message_id, source.role,
+                source.normalized_content_hash, source.updated_at
+         FROM message_fts_rowid_map AS map LEFT JOIN message_history_source AS source
+           ON source.session_id = map.session_id AND source.message_ordinal = map.message_ordinal
+         WHERE map.session_id = ?1 AND map.message_ordinal BETWEEN ?2 AND ?3
+         ORDER BY map.message_ordinal, source.message_id",
+    )?;
+    let messages: Vec<Message> = statement
+        .query_map(params![name.id(), source.start, source.end], |row| {
+            let id: Option<String> = row.get(2)?;
+            let record = match id {
+                Some(_) => Some((row.get(3)?, row.get(4)?, row.get(5)?)),
+                None => None,
+            };
+            Ok((row.get(0)?, row.get(1)?, id, record))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    if messages.iter().any(|(_, _, id, _)| id.is_none()) {
+        return Ok(None);
+    }
+    let all = serde_json::to_vec(&(
+        (&source.harness, &source.session, source.start, source.end),
+        (&source.title, &source.p1, &source.content),
+        (name.harness(), name.session()),
+        messages,
+        stored_windows(conn, source, project, model)?,
+    ))
+    .expect("a stamp's parts serialize");
+    Ok(Some(Sha256::digest(all).into()))
 }
 
 fn mapped(conn: &Connection, stored: &StorageId, start: i64, end: i64) -> rusqlite::Result<bool> {
@@ -130,13 +205,13 @@ fn mapped(conn: &Connection, stored: &StorageId, start: i64, end: i64) -> rusqli
     Ok(count == end - start + 1 && expected == mapped)
 }
 
-fn current(
+/// The windows the summary has vectors for, each with the hash of its text.
+fn stored_windows(
     conn: &Connection,
     source: &Source,
     project: &str,
     model: &str,
-    windows: &[Window],
-) -> rusqlite::Result<bool> {
+) -> rusqlite::Result<Vec<(usize, String)>> {
     let mut statement = conn.prepare_cached(
         "SELECT window_index, chunk_hash FROM compartment_chunk_embeddings
          WHERE compartment_id = ?1 AND model_id = ?2 AND project_path = ?3 ORDER BY window_index",
@@ -148,7 +223,18 @@ fn current(
                 row.get::<_, String>(1)?,
             ))
         })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+        .collect();
+    rows
+}
+
+fn current(
+    conn: &Connection,
+    source: &Source,
+    project: &str,
+    model: &str,
+    windows: &[Window],
+) -> rusqlite::Result<bool> {
+    let rows = stored_windows(conn, source, project, model)?;
     Ok(rows.len() == windows.len()
         && rows
             .iter()
@@ -188,6 +274,30 @@ pub(super) async fn embed(
     .await
 }
 
+/// The ids behind `after` of these chats' summaries, in order. Each chat is
+/// read on its own through its index, so the scan costs what the project's
+/// chats hold rather than what the store holds, and other callers get the
+/// shared connection in between.
+fn summaries_after(
+    db: &ContextDb,
+    scope: &[(String, String)],
+    after: i64,
+) -> rusqlite::Result<Vec<i64>> {
+    let mut ids = BTreeSet::new();
+    for (harness, session) in scope {
+        db.with_connection(|conn| -> rusqlite::Result<()> {
+            let mut statement = conn.prepare_cached(
+                "SELECT id FROM compartments WHERE session_id = ?1 AND harness = ?2 AND id > ?3",
+            )?;
+            for id in statement.query_map(params![session, harness, after], |row| row.get(0))? {
+                ids.insert(id?);
+            }
+            Ok(())
+        })?;
+    }
+    Ok(ids.into_iter().collect())
+}
+
 async fn drain(
     db: &ContextDb,
     project: &str,
@@ -202,7 +312,6 @@ async fn drain(
     if scope.is_empty() {
         return None;
     }
-    let scope = serde_json::to_string(&scope).expect("session scope serializes");
     let cursor_key = cursor_key(project);
     let cursor = db.with_connection(|conn| {
         conn.query_row(
@@ -220,10 +329,22 @@ async fn drain(
         });
     };
     let model = provider.chunk_model_id();
+    let mut up_to_date = UP_TO_DATE.get(db, project, &model).unwrap_or_default();
     let mut last_id = cursor.unwrap_or(0);
+    let mut stored_cursor = last_id;
+    let mut store_cursor = |last_id: i64| {
+        if stored_cursor == last_id {
+            return;
+        }
+        stored_cursor = last_id;
+        let _ = db.with_connection(|conn| conn.execute(
+            "INSERT INTO schema_migrations_meta(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![cursor_key, last_id.to_string()],
+        ));
+    };
     let mut allow_wrap = last_id != 0;
     let mut candidates = Vec::new().into_iter();
-    let (mut attempted, mut saved, mut summaries) = (0, 0, 0);
+    let (mut attempted, mut saved, mut summaries, mut read) = (0, 0, 0, 0_usize);
     let stop = 'scan: loop {
         if attempted >= budget.summaries {
             break ChunkStop::Budget;
@@ -234,24 +355,22 @@ async fn drain(
         let id = if let Some(id) = candidates.next() {
             id
         } else {
-            let page = db.with_connection(|conn| -> rusqlite::Result<Vec<i64>> {
-                let mut statement = conn.prepare_cached(
-                    "SELECT c.id FROM compartments c WHERE c.id > ?1 AND EXISTS (
-                        SELECT 1 FROM json_each(?2) scope WHERE c.harness = json_extract(scope.value, '$[0]')
-                        AND c.session_id = json_extract(scope.value, '$[1]')) ORDER BY c.id LIMIT ?3",
-                )?;
-                let mut after = |id| {
-                    statement.query_map(params![id, scope, SCAN_PAGE], |r| r.get(0))?.collect()
-                };
-                let ids: Vec<i64> = after(last_id)?;
-                if ids.is_empty() && allow_wrap { after(0) } else { Ok(ids) }
-            });
+            let mut after = last_id;
+            let mut page = summaries_after(db, &scope, after);
             // Wrap only at the start of a round, never back into work from
             // this round. The persisted cursor is also used by project joins.
+            if allow_wrap && matches!(&page, Ok(ids) if ids.is_empty()) {
+                after = 0;
+                page = summaries_after(db, &scope, after);
+            }
             allow_wrap = false;
             let Ok(page) = page else {
                 break ChunkStop::StoreError;
             };
+            if after == 0 {
+                // The page holds every summary of the project's chats.
+                up_to_date.retain(|id, _| page.binary_search(id).is_ok());
+            }
             candidates = page.into_iter();
             let Some(id) = candidates.next() else {
                 break ChunkStop::Done;
@@ -261,36 +380,65 @@ async fn drain(
         // Rotate even past current or not-yet-mapped compartments, so an old
         // unmapped span cannot starve newer summaries or later repairs.
         last_id = id;
-        let _ = db.with_connection(|conn| conn.execute(
-            "INSERT INTO schema_migrations_meta(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![cursor_key, id.to_string()],
-        ));
-        let read = db.with_connection(|conn| source(conn, id));
-        let Ok(Some(snapshot)) = read else {
-            continue;
+        type Found = Option<(Source, Option<Stamp>, bool)>;
+        let found = db.with_connection(|conn| -> rusqlite::Result<Found> {
+            let Some((mut source, name)) = summary(conn, id)? else {
+                return Ok(None);
+            };
+            // Taken before the messages are read: a change between the two
+            // leaves an old stamp, which the next round won't find again.
+            let stamp = stamp(conn, &source, &name, project, &model)?;
+            let known = stamp.is_some() && stamp.as_ref() == up_to_date.get(&id);
+            if !known {
+                source.rows = messages(conn, &source, &name)?;
+            }
+            Ok(Some((source, stamp, known)))
+        });
+        let (snapshot, stamp) = match found {
+            Ok(Some((_, _, true))) => continue,
+            Ok(Some((snapshot, stamp, false))) => (snapshot, stamp),
+            _ => {
+                up_to_date.remove(&id);
+                continue;
+            }
         };
+        up_to_date.remove(&id);
+        // A round that dies between two stored positions only reads the
+        // summaries behind the last one again.
+        read += 1;
+        if read.is_multiple_of(CURSOR_STEP) {
+            store_cursor(last_id);
+        }
         let raw = chunk_embedding::canonical_text(&snapshot.rows);
         let text = if raw.is_empty() {
             chunk_embedding::summary_fallback(&snapshot.title, &snapshot.p1, &snapshot.content)
         } else {
             raw
         };
-        let Some(windows) = chunk_embedding::windows(
+        // Lines numbered outside the summary's range can't be placed, so such
+        // a text has no windows, like an empty one.
+        let windows = chunk_embedding::windows(
             &text,
             snapshot.start,
             snapshot.end,
             provider.chunk_max_input_tokens(),
-        ) else {
-            continue;
+        )
+        .unwrap_or_default();
+        let current = if windows.is_empty() {
+            Ok(true)
+        } else {
+            db.with_connection(|conn| current(conn, &snapshot, project, &model, &windows))
         };
-        if !windows.is_empty()
-            && !db
-                .with_connection(|conn| current(conn, &snapshot, project, &model, &windows))
-                .unwrap_or(true)
-        {
+        if let (Ok(true), Some(stamp)) = (&current, stamp) {
+            up_to_date.insert(id, stamp);
+        }
+        if !current.unwrap_or(true) {
             // Charge attempts, not saves: empty slots and concurrent edits
             // still spend provider capacity. Current hashes cost no attempt.
             attempted += 1;
+            // The request can take long, and a summary that keeps failing
+            // must not be the first one again after a restart.
+            store_cursor(last_id);
             let mut vectors = Vec::new();
             for batch in windows.chunks(VECTOR_BATCH) {
                 if now() >= deadline {
@@ -338,6 +486,8 @@ async fn drain(
             }
         }
     };
+    store_cursor(last_id);
+    UP_TO_DATE.set(db, project, &model, Some(up_to_date));
     Some(DrainReport {
         windows: saved,
         summaries,
