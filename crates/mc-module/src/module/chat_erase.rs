@@ -358,6 +358,9 @@ impl<C: RunnerClient + Router> Module<C> {
                     }
                 }
                 let holders = host.holders(&session).map_err(ProjectChatFailure::store)?;
+                // While the chat's rows still prove what is to be erased, so
+                // that a failure here is tried again.
+                host.remove_kept_snapshots(None, &session).map_err(ProjectChatFailure::store)?;
                 let erased_session = session.clone();
                 retire::on_writer(&host, move |conn| {
                     retire::delete::erase_project_chat(conn, &erased_session, harness)?;
@@ -515,6 +518,10 @@ impl<C: RunnerClient + Router> Module<C> {
         let keys = saved_evidence(&host, &request, &mut evidence)?;
         read_context_evidence(&host, &request, &mut evidence).await?;
         evidence.approved(&request)?;
+        // While the chat's rows still prove what is to be erased, so that a
+        // failure here is tried again.
+        host.remove_kept_snapshots(None, &request.session)
+            .map_err(unavailable)?;
         let held = request.clone();
         retire::on_writer(&host, move |conn| {
             retire::delete::erase_chat(conn, &held.session, held.harness, evidence.stamp.as_ref())?;

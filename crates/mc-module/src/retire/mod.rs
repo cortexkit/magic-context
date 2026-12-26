@@ -79,6 +79,11 @@ pub(crate) trait Host: Send + Sync + 'static {
     /// Delete the state of `(runner, harness, session)` in `sessions.db`;
     /// how many rows went.
     fn clear_sessions_db(&self, runner: &str, harness: &str, session: &str) -> Result<u64, String>;
+    /// Delete the snapshots an aborted move kept of chat id `session`, under
+    /// `harness` or, without one, under every harness.
+    fn remove_kept_snapshots(&self, _harness: Option<&str>, _session: &str) -> Result<(), String> {
+        Ok(())
+    }
     /// The chats with this id in `sessions.db`: `(runner, harness)`.
     fn holders(&self, session: &str) -> Result<Vec<(String, String)>, String>;
     /// The tables of `sessions.db` this build does not know.
@@ -744,9 +749,10 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
         Ok(done)
     }
 
-    /// Delete chat id `session`, already `deleting`, whole: its `mc.db`
-    /// rows, then its state in `sessions.db` under every runner and harness,
-    /// then mark it `deleted`. Every step can run again.
+    /// Delete chat id `session`, already `deleting`, whole: the snapshots an
+    /// aborted move kept of it, then its `mc.db` rows, then its state in
+    /// `sessions.db` under every runner and harness, then mark it `deleted`.
+    /// Every step can run again.
     async fn finish(
         self: &Arc<Self>,
         agent: &str,
@@ -765,6 +771,7 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
             None if move_records.saw_scratch => self.holders(session, &[]).await?.harnesses(),
             None => BTreeSet::new(),
         };
+        self.host.remove_kept_snapshots(None, session)?;
         let removed = {
             let (session, agent) = (session.to_owned(), agent.to_owned());
             on_writer(&self.host, move |conn| {
@@ -960,6 +967,10 @@ impl Host for ModuleHost {
             }
             None => Ok(0),
         }
+    }
+
+    fn remove_kept_snapshots(&self, harness: Option<&str>, session: &str) -> Result<(), String> {
+        crate::agent_data::source::remove_kept(&self.journal, harness, session)
     }
 
     fn holders(&self, session: &str) -> Result<Vec<(String, String)>, String> {

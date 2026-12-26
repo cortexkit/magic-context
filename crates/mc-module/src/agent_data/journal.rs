@@ -451,6 +451,12 @@ impl Journal {
         }
     }
 
+    /// The folder of a cut's files, beside this journal. `None` for a journal
+    /// kept in memory, whose cuts have no files.
+    pub(super) fn cut_folder(&self, cut: &str) -> Option<PathBuf> {
+        Some(self.path.as_ref()?.parent()?.join("cuts").join(cut))
+    }
+
     /// Name, at startup, every session a move still holds and what has to
     /// happen for it to be served again. `agent_data` says whether this
     /// build serves moves: without it, a session a move holds stays refused

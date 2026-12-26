@@ -1,5 +1,7 @@
 use super::*;
 
+use crate::agent_data::journal::{self, Cut, Moving, MovingState, Prepared};
+use crate::agent_data::{source, Journal};
 use crate::app_read::project_removal::{self, receipt, Scope};
 use crate::replica::sharing::State;
 use cortexkit_role_agent_data::step::Step;
@@ -387,22 +389,25 @@ async fn project_removal_waits_for_both_stores_when_retire_gate_says_deleted() {
     assert_eq!(chat_progress(&db), ("done".into(), 2, 0));
 }
 
-/// Record a move from another computer that brought `key` here, as running
-/// or as finished. A finished one stays in the journal for good.
-fn import_of(module: &Module<crate::transport::SubcRunnerClient>, key: &SessionRef, step: Step) {
-    use crate::agent_data::journal::{Cut, Moving, MovingState, Prepared};
-    let imported = Prepared {
+fn moved_ref(key: &SessionRef, end: u64) -> Prepared {
+    Prepared {
         ref_kind: "opencode2-session".into(),
-        reference: "ref-moved-in".into(),
+        reference: "ref-moved".into(),
         runner: key.runner.clone(),
         harness: key.harness.clone(),
         session: key.session.clone(),
-        session_ref: "session-ref".into(),
+        session_ref: format!("ref-{}", key.session),
         start: 0,
-        end: 10,
+        end,
         digest: "d".repeat(64),
         body: "b".repeat(64),
-    };
+    }
+}
+
+/// Record a move from another computer that brought `key` here, as running
+/// or as finished. A finished one stays in the journal for good.
+fn import_of(module: &Module<crate::transport::SubcRunnerClient>, key: &SessionRef, step: Step) {
+    let imported = moved_ref(key, 10);
     module
         .journal()
         .change(|contents| {
@@ -449,39 +454,128 @@ async fn project_removal_waits_for_a_running_import_only() {
 #[tokio::test(start_paused = true)]
 async fn chat_erase_erases_a_chat_that_was_moved_here() {
     let dir = tempfile::tempdir().unwrap();
-    let db = ContextDb::create_for_tests(&dir.path().join("mc.db")).unwrap();
-    let store = crate::store::Store::open(&dir.path().join("sessions.db")).unwrap();
+    let module = module_in(dir.path());
     let key = SessionRef::new("broca", "broca", "moved-worker");
+    import_of(&module, &key, Step::Imported);
+    let refused = erase_worker(&module, &key).await.unwrap_err();
+    assert_eq!(refused.code, "chat_live");
+
+    import_of(&module, &key, Step::Activated);
+    let erased = erase_worker(&module, &key).await;
+    assert_eq!(erased.unwrap(), json!({"erased": true}));
+    let store = module.retire_host().unwrap().store.unwrap();
+    assert!(!store.has_rows(&key).unwrap());
+}
+
+/// The snapshot of `key` that an aborted move kept beside the journal of the
+/// store in `dir`.
+fn kept_snapshot(dir: &std::path::Path, journal: &Journal, key: &SessionRef) -> std::path::PathBuf {
+    let one = moved_ref(key, 2 * crate::agent_data::door::PAGE as u64);
+    let file = source::snapshot_file(&dir.join("mc.db"), "cut-aborted", &one.session_ref);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "the chat's text").unwrap();
+    journal
+        .change(|contents| {
+            contents
+                .cuts
+                .entry("cut-aborted".into())
+                .or_insert_with(|| Cut {
+                    step: Step::Aborted,
+                    ..Cut::default()
+                })
+                .prepared
+                .push(one);
+        })
+        .unwrap();
+    file
+}
+
+/// A module over the stores in `dir`, with its move journal on disk.
+fn module_in(dir: &std::path::Path) -> Module<crate::transport::SubcRunnerClient> {
+    let path = dir.join("mc.db");
+    let db = if path.exists() {
+        ContextDb::open(&path)
+    } else {
+        ContextDb::create_for_tests(&path)
+    };
+    Module::with_journal(
+        crate::transport::SubcRunnerClient::new(
+            dir.join("unused.sock"),
+            Arc::new(crate::child_scopes::ChildScopes::new("test")),
+        ),
+        Settings::default(),
+        Some(db.unwrap()),
+        Some(crate::store::Store::open(&dir.join("sessions.db")).unwrap()),
+        Arc::new(Journal::load(journal::path(&path))),
+        false,
+    )
+}
+
+async fn retire_chat(module: &Module<crate::transport::SubcRunnerClient>, session: &str) {
+    let named = BTreeSet::from(["agent".to_owned()]);
+    let done = module
+        .retire()
+        .unwrap()
+        .delete_chat("agent", session, &named)
+        .await
+        .unwrap();
+    assert_eq!(done, retire::Done::Deleted);
+}
+
+/// The erase of a worker's chat, without the clock running out on the disk.
+async fn erase_worker(
+    module: &Module<crate::transport::SubcRunnerClient>,
+    key: &SessionRef,
+) -> Result<Value, Refusal> {
+    let store = module.retire_host().unwrap().store.unwrap();
     let state = crate::store::Durable {
         preset: Some(Preset::Worker.as_str().into()),
         ..Default::default()
     };
-    store.save(&key, &state).unwrap();
-    let module = Module::new(
-        crate::transport::SubcRunnerClient::new(
-            dir.path().join("unused.sock"),
-            Arc::new(crate::child_scopes::ChildScopes::new("test")),
-        ),
-        Settings::default(),
-        Some(db),
-        Some(store),
-    );
-    let erase = || {
-        crate::embedding::circuit_tests::without_auto_advance(
-            "chat erase",
-            module.erase_chat(Request {
-                harness: key.harness.clone(),
-                session: key.session.clone(),
-            }),
-        )
-    };
-    import_of(&module, &key, Step::Imported);
-    assert_eq!(erase().await.unwrap_err().code, "chat_live");
+    store.save(key, &state).unwrap();
+    crate::embedding::circuit_tests::without_auto_advance(
+        "chat erase",
+        module.erase_chat(Request {
+            harness: key.harness.clone(),
+            session: key.session.clone(),
+        }),
+    )
+    .await
+}
 
-    import_of(&module, &key, Step::Activated);
-    assert_eq!(erase().await.unwrap(), json!({"erased": true}));
-    let store = module.retire_host().unwrap().store.unwrap();
-    assert!(!store.has_rows(&key).unwrap());
+#[tokio::test]
+async fn project_removal_and_retire_delete_a_snapshot_an_aborted_move_kept() {
+    for retired in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let module = module_in(dir.path());
+        let db = module.inner.db.clone().unwrap();
+        let removal = reviewed_chats(&db);
+        let key = SessionRef::new("thalamus-harness", "opencode", "a-first");
+        let other = SessionRef::new("thalamus-harness", "opencode", "elsewhere");
+        let file = kept_snapshot(dir.path(), module.journal(), &key);
+        let left = kept_snapshot(dir.path(), module.journal(), &other);
+        if retired {
+            retire_chat(&module, &key.session).await;
+        } else {
+            module
+                .erase_reviewed_project_chats(&db, &removal, BOX_ID)
+                .await
+                .unwrap();
+        }
+        assert!(!file.exists(), "retired: {retired}");
+        assert!(left.exists(), "retired: {retired}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn chat_erase_deletes_a_snapshot_an_aborted_move_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let module = module_in(dir.path());
+    let key = SessionRef::new("broca", "broca", "worker-chat");
+    let file = kept_snapshot(dir.path(), module.journal(), &key);
+    let erased = erase_worker(&module, &key).await;
+    assert_eq!(erased.unwrap(), json!({"erased": true}));
+    assert!(!file.exists());
 }
 
 #[tokio::test]

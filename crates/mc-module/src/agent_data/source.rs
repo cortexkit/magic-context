@@ -69,6 +69,11 @@ use super::service::{canonical, journal_unreadable, After, Done, Host, Park, Par
 use super::{crash, door, moved, resolve, snapshot};
 use crate::context_db::SCHEMA_VERSION;
 
+/// How long an [`abort`] works on Engram's door in all. Its chats stay frozen
+/// meanwhile, so what the door did not take by then waits for the next
+/// `prepare`.
+const ABORT_DOOR_WAIT: Duration = Duration::from_secs(10);
+
 /// How long a move waits for a `mc.db` lock another host holds. The
 /// move runs on a thread of its own, so the wait holds up no session.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -80,7 +85,11 @@ pub fn cut_folder(context_db: &Path, cut: &str) -> PathBuf {
 
 /// The snapshot `prepare` wrote for one session of a cut.
 pub fn snapshot_file(context_db: &Path, cut: &str, session_ref: &str) -> PathBuf {
-    cut_folder(context_db, cut).join(format!("{session_ref}.snapshot"))
+    cut_folder(context_db, cut).join(snapshot_name(session_ref))
+}
+
+fn snapshot_name(session_ref: &str) -> String {
+    format!("{session_ref}.snapshot")
 }
 
 /// The session's handle on the door: the llm-runner `sessionRef` of the
@@ -329,8 +338,12 @@ async fn prepare_one<H: Host>(
         ))
     })?;
     crash::point("prepare snapshot written").await;
-    // 5. The cut builds on what earlier moves admitted.
+    // 5. The cut builds on what earlier moves admitted, once the stream
+    // ends in a whole snapshot.
     let refused = |error| door_refusal(Op::Prepare, r, Step::None, error);
+    complete_kept(host, db, &session_ref)
+        .await
+        .map_err(refused)?;
     let start = door::offsets(host, &session_ref)
         .await
         .map_err(refused)?
@@ -392,9 +405,7 @@ pub(crate) async fn export<H: Host>(
                 file.display()
             ))
         })?;
-        if bytes.len() as u64 != one.end - one.start
-            || body_digest(&bytes).as_deref() != Some(one.body.as_str())
-        {
+        if !is_prepared(one, &bytes) {
             return Err(unavailable(format!(
                 "the snapshot at {} is not the one prepare wrote; abort the move and prepare it again",
                 file.display()
@@ -425,6 +436,112 @@ pub(crate) async fn export<H: Host>(
         }),
         after: Vec::new(),
     })
+}
+
+/// Whether `bytes` are the snapshot `prepare` recorded as `one`.
+fn is_prepared(one: &Prepared, bytes: &[u8]) -> bool {
+    bytes.len() as u64 == one.end - one.start
+        && body_digest(bytes).as_deref() == Some(one.body.as_str())
+}
+
+/// The snapshots of an aborted cut that may still be on disk to complete
+/// their chat's stream ([`abort`]). The door takes a page whole, so only a
+/// snapshot of more than one page can be left half admitted.
+fn may_be_kept(record: &Cut) -> impl Iterator<Item = &Prepared> {
+    record
+        .prepared
+        .iter()
+        .filter(move |one| record.step == Step::Aborted && spans_pages(one))
+}
+
+fn spans_pages(one: &Prepared) -> bool {
+    one.end - one.start > door::PAGE as u64
+}
+
+/// When `one`'s stream ends inside the snapshot of `cut`, admit the rest of
+/// it from the file, so the stream ends in a whole snapshot that later cuts
+/// can build on. A stream that ends anywhere else needs nothing from this
+/// file, and a file that is not that snapshot can't help.
+async fn complete_stream<H: Host>(
+    host: &H,
+    db: &Path,
+    cut: &str,
+    one: &Prepared,
+) -> Result<(), door::DoorError> {
+    let bytes = std::fs::read(snapshot_file(db, cut, &one.session_ref)).unwrap_or_default();
+    if !is_prepared(one, &bytes) {
+        return Ok(());
+    }
+    let end = door::offsets(host, &one.session_ref).await?.durable_offset;
+    if end > one.start && end < one.end {
+        door::admit(host, &one.session_ref, one.start, &bytes).await?;
+    }
+    Ok(())
+}
+
+/// Complete the session's stream from a snapshot an earlier [`abort`] kept,
+/// and delete the file.
+async fn complete_kept<H: Host>(
+    host: &H,
+    db: &Path,
+    session_ref: &str,
+) -> Result<(), door::DoorError> {
+    let Some(contents) = host.journal().contents() else {
+        return Ok(());
+    };
+    let kept: Vec<(&String, &Prepared)> = contents
+        .cuts
+        .iter()
+        .flat_map(|(cut, record)| may_be_kept(record).map(move |one| (cut, one)))
+        .filter(|(_, one)| one.session_ref == session_ref)
+        .collect();
+    for (cut, one) in kept {
+        let file = snapshot_file(db, cut, session_ref);
+        if file.exists() {
+            complete_stream(host, db, cut, one).await?;
+            // A file that stays is looked at again by the next prepare.
+            let _ = remove_snapshot(&file);
+        }
+    }
+    Ok(())
+}
+
+/// Delete one snapshot, and its cut's folder once that is empty.
+fn remove_snapshot(file: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(file) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    if let Some(folder) = file.parent() {
+        let _ = std::fs::remove_dir(folder);
+    }
+    Ok(())
+}
+
+/// Delete the snapshots kept for an erased chat, under `harness` or, without
+/// one, under every harness: they hold the chat's text.
+pub(crate) fn remove_kept(
+    journal: &Journal,
+    harness: Option<&str>,
+    session: &str,
+) -> Result<(), String> {
+    for (cut, record) in journal.contents().iter().flat_map(|all| &all.cuts) {
+        let Some(folder) = journal.cut_folder(cut) else {
+            return Ok(());
+        };
+        for one in may_be_kept(record).filter(|one| {
+            one.session == session && harness.is_none_or(|harness| one.harness == harness)
+        }) {
+            let file = folder.join(snapshot_name(&one.session_ref));
+            remove_snapshot(&file).map_err(|error| {
+                format!(
+                    "the snapshot {} could not be deleted: {error}",
+                    file.display()
+                )
+            })?;
+        }
+    }
+    Ok(())
 }
 
 /// Turn the freeze into a tombstone carrying the archive id or the new
@@ -502,6 +619,14 @@ pub(crate) fn release<H: Host>(
 /// unfreezes its sessions and records the cut aborted; the snapshot files
 /// are deleted and the held jobs run once that write is durable. A cut
 /// never seen here froze nothing, so its abort touches no data.
+///
+/// An `export` that stopped half way left part of a snapshot at the end of
+/// the session's stream, which no later cut could build on. So the rest is
+/// admitted first. When the door does not take it, the session is served
+/// again all the same, and its snapshot file stays until the session's next
+/// `prepare` completes the stream ([`complete_kept`]), until the chat is
+/// erased ([`remove_kept`]), or until a start finds the chat gone
+/// ([`sweep`]).
 pub(crate) async fn abort<H: Host>(host: &H, cut: &str) -> Result<Done, ErrorBody> {
     let contents = host.journal().contents().ok_or_else(journal_unreadable)?;
     let mut frozen = Vec::new();
@@ -529,6 +654,34 @@ pub(crate) async fn abort<H: Host>(host: &H, cut: &str) -> Result<Done, ErrorBod
         }
     }
     let db = host.context_db();
+    // An `export` that was answered admitted every snapshot whole.
+    let record = contents
+        .cuts
+        .get(cut)
+        .filter(|record| record.step == Step::Prepared);
+    let mut kept = Vec::new();
+    if let (Some(db), Some(record)) = (&db, record) {
+        let deadline = tokio::time::Instant::now() + ABORT_DOOR_WAIT;
+        for one in &record.prepared {
+            if !spans_pages(one) {
+                continue;
+            }
+            let code = match tokio::time::timeout_at(deadline, complete_stream(host, db, cut, one))
+                .await
+            {
+                Ok(Ok(())) => continue,
+                Ok(Err(error)) => error.code,
+                Err(_) => "no_answer_in_time".to_owned(),
+            };
+            tracing::warn!(
+                cut = %cut,
+                session = %label(&SessionRef::new(&one.runner, &one.harness, &one.session)),
+                code = %code,
+                "ck-mc: agent-data cut: aborted before Engram's door said the session's stream ends in a whole snapshot; the snapshot file is kept and the session's next prepare completes the stream"
+            );
+            kept.push(&one.session_ref);
+        }
+    }
     if let (Some(db), false) = (&db, frozen.is_empty()) {
         let key = moved::reservation(cut);
         let released = blocking(db, move |conn| release_reservation(conn, &key)).await?;
@@ -551,7 +704,17 @@ pub(crate) async fn abort<H: Host>(host: &H, cut: &str) -> Result<Done, ErrorBod
                     .collect(),
             ));
         }
-        after.push(After::Remove(cut_folder(db, cut)));
+        if kept.is_empty() {
+            after.push(After::Remove(cut_folder(db, cut)));
+        } else {
+            after.extend(
+                record
+                    .iter()
+                    .flat_map(|record| &record.prepared)
+                    .filter(|one| !kept.contains(&&one.session_ref))
+                    .map(|one| After::Remove(snapshot_file(db, cut, &one.session_ref))),
+            );
+        }
     }
     for session in &frozen {
         tracing::info!(
@@ -678,7 +841,9 @@ fn frozen_by(contents: &Contents, cut: &str) -> Vec<SessionRef> {
 
 /// Delete the files of cuts that ended, left behind by a crash between the
 /// journal write that ended the cut and their deletion. A cut a session is
-/// still frozen, staged or installed under keeps its files.
+/// still frozen, staged or installed under keeps its files, and an aborted
+/// one keeps each snapshot its chat's next `prepare` may need ([`abort`])
+/// while the chat is still here.
 pub fn sweep(context_db: &Path, journal: &Journal) {
     let Some(contents) = journal.contents() else {
         return;
@@ -702,6 +867,21 @@ pub fn sweep(context_db: &Path, journal: &Journal) {
             )
         });
         if !held && ended {
+            let mut waiting = false;
+            for one in contents.cuts.get(&cut).into_iter().flat_map(may_be_kept) {
+                let file = snapshot_file(context_db, &cut, &one.session_ref);
+                if !file.exists() {
+                    continue;
+                }
+                if chat_gone(context_db, one) {
+                    let _ = std::fs::remove_file(&file);
+                } else {
+                    waiting = true;
+                }
+            }
+            if waiting {
+                continue;
+            }
             match std::fs::remove_dir_all(folder.path()) {
                 Ok(()) => tracing::info!(
                     cut = %cut,
@@ -715,6 +895,15 @@ pub fn sweep(context_db: &Path, journal: &Journal) {
             }
         }
     }
+}
+
+/// Whether nothing a snapshot carries is left of the chat here. A store that
+/// can't be read answers no.
+fn chat_gone(context_db: &Path, one: &Prepared) -> bool {
+    Connection::open_with_flags(context_db, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|error| error.to_string())
+        .and_then(|conn| snapshot::fingerprint(&conn, &one.harness, &one.session))
+        .is_ok_and(|left| left.rows == 0)
 }
 
 /// Remove the files of every chat of `cut` that a retire closed (being

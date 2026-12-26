@@ -193,7 +193,7 @@ pub(crate) enum After {
     Resume(SessionRef),
     /// Drop what this process keeps for a session released by this cut.
     Forget(SessionRef, String),
-    /// Delete a folder of move files nothing names any more.
+    /// Delete a move file, or a folder of them, that nothing names any more.
     Remove(PathBuf),
     /// Say that a session a move installed here is served again.
     Activated(SessionRef, String),
@@ -230,15 +230,22 @@ async fn carry_out<H: Host>(host: &H, after: Vec<After>) {
                 );
                 host.activated(&session);
             }
-            After::Remove(folder) => match std::fs::remove_dir_all(&folder) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => tracing::warn!(
-                    path = %folder.display(),
-                    %error,
-                    "ck-mc: agent-data could not delete a directory holding only a finished move's snapshot; it can be deleted by hand"
-                ),
-            },
+            After::Remove(path) => {
+                let removed = if path.is_file() {
+                    std::fs::remove_file(&path)
+                } else {
+                    std::fs::remove_dir_all(&path)
+                };
+                match removed {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => tracing::warn!(
+                        path = %path.display(),
+                        %error,
+                        "ck-mc: agent-data could not delete a directory holding only a finished move's snapshot; it can be deleted by hand"
+                    ),
+                }
+            }
         }
     }
 }

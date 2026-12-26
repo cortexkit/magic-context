@@ -64,6 +64,8 @@ struct Door {
     reads: Vec<u64>,
     /// Every call: method and deadline.
     calls: Vec<(String, std::time::Duration)>,
+    /// No call is answered.
+    silent: bool,
 }
 
 impl Door {
@@ -152,6 +154,10 @@ impl RunnerClient for Mover {
         let hook = self.on_door.lock().unwrap().take();
         if let Some(hook) = hook {
             hook();
+        }
+        let silent = self.door.lock().unwrap().silent;
+        if silent {
+            std::future::pending::<()>().await;
         }
         let mut door = self.door.lock().unwrap();
         door.calls.push((method.to_owned(), deadline));
@@ -1026,22 +1032,128 @@ async fn export_admits_the_snapshot_in_pages_and_resumes_from_what_the_door_hold
     assert_eq!(f.door().admitted.len(), 3);
 }
 
-#[tokio::test]
-async fn prepare_refuses_a_torn_snapshot_left_by_an_aborted_export() {
+/// A session whose snapshot of three pages stopped being exported after the
+/// first, and the snapshot's bytes. The door takes no further page.
+async fn half_exported() -> (Fixture, Vec<u8>) {
     let f = Fixture::new();
-    let conn = f.conn();
-    seed(&conn, "s1", &"x".repeat(MIB + MIB / 5));
+    seed(&f.conn(), "s1", &"x".repeat(MIB + MIB / 5));
     f.bind("s1");
-    let session_ref = source::session_ref(&key("s1"));
     f.prepare(CUT, &["s1"]).await.unwrap();
+    let bytes = std::fs::read(kept_file(&f)).unwrap();
     f.door().admits_left = Some(1);
     assert_eq!(
         f.export(CUT, &["s1"]).await.unwrap_err().code,
         RefusalCode::Unavailable
     );
+    (f, bytes)
+}
+
+fn kept_file(f: &Fixture) -> std::path::PathBuf {
+    source::snapshot_file(&f.db, CUT, &source::session_ref(&key("s1")))
+}
+
+/// Prepare and export the session under the next cut, whose snapshot must
+/// follow the whole of `earlier` in the session's stream.
+async fn moves_after(f: &Fixture, earlier: &[u8]) {
+    let session_ref = source::session_ref(&key("s1"));
+    f.prepare(OTHER_CUT, &["s1"]).await.unwrap();
+    f.export(OTHER_CUT, &["s1"]).await.unwrap();
+    let stream = f.door().streams[&session_ref].clone();
+    assert!(stream.starts_with(earlier));
+    assert_eq!(snapshot::last_in_stream(&stream).unwrap(), earlier.len());
+}
+
+#[tokio::test]
+async fn abort_completes_the_snapshot_an_export_left_half_admitted() {
+    let (f, bytes) = half_exported().await;
+    f.door().admits_left = None;
     f.abort(CUT, &["s1"]).await.unwrap();
-    assert_eq!(f.door().streams[&session_ref].len(), MIB);
+    assert_eq!(
+        f.door().streams[&source::session_ref(&key("s1"))],
+        bytes,
+        "the stream ends in the whole snapshot"
+    );
     assert!(!source::cut_folder(&f.db, CUT).exists());
+    moves_after(&f, &bytes).await;
+}
+
+/// When the door takes nothing during the abort, the session is served again
+/// and the file stays, over a restart too. The next `prepare` is refused as
+/// long as the door is, and completes the stream when it answers.
+#[tokio::test]
+async fn a_prepare_completes_the_snapshot_an_abort_could_not() {
+    let (f, bytes) = half_exported().await;
+    f.abort(CUT, &["s1"]).await.unwrap();
+    assert_eq!(f.moving("s1"), None);
+    assert_eq!(f.status(CUT).await, "aborted");
+    assert_eq!(std::fs::read(kept_file(&f)).unwrap(), bytes);
+
+    let refused = f.prepare(OTHER_CUT, &["s1"]).await.unwrap_err();
+    assert_eq!(refused.code, RefusalCode::Unavailable);
+    assert!(kept_file(&f).exists());
+
+    let session_ref = source::session_ref(&key("s1"));
+    let half = f.door().streams[&session_ref].clone();
+    let f = f.restart().await;
+    f.bind("s1");
+    f.door().streams.insert(session_ref, half);
+    assert!(kept_file(&f).exists());
+    moves_after(&f, &bytes).await;
+    assert!(!source::cut_folder(&f.db, CUT).exists());
+}
+
+#[tokio::test]
+async fn an_abort_keeps_only_the_snapshot_whose_stream_is_torn() {
+    let f = Fixture::new();
+    seed(&f.conn(), "s1", &"x".repeat(MIB + MIB / 5));
+    seed(&f.conn(), "s2", "content");
+    f.bind("s1");
+    f.bind("s2");
+    f.prepare(CUT, &["s1", "s2"]).await.unwrap();
+    f.door().admits_left = Some(1);
+    f.export(CUT, &["s1", "s2"]).await.unwrap_err();
+    f.abort(CUT, &["s1", "s2"]).await.unwrap();
+    assert!(kept_file(&f).exists());
+    let other = source::snapshot_file(&f.db, CUT, &source::session_ref(&key("s2")));
+    assert!(!other.exists());
+}
+
+/// A door that never answers holds the abort up for a bounded time only.
+#[tokio::test]
+async fn an_abort_does_not_wait_for_a_silent_door() {
+    let (f, _) = half_exported().await;
+    f.door().silent = true;
+    tokio::time::pause();
+    tokio::time::timeout(Duration::from_secs(15), f.abort(CUT, &["s1"]))
+        .await
+        .expect("the abort stops waiting")
+        .unwrap();
+    assert_eq!(f.moving("s1"), None);
+    assert!(kept_file(&f).exists());
+}
+
+/// The start deletes a kept snapshot once its chat is gone.
+#[tokio::test]
+async fn a_start_deletes_the_kept_snapshot_of_a_chat_that_is_gone() {
+    let (f, _) = half_exported().await;
+    f.abort(CUT, &["s1"]).await.unwrap();
+    let db = f.module.inner.db.as_ref().unwrap();
+    db.with_connection(|conn| {
+        crate::retire::delete::erase_chat(conn, "s1", HARNESS.into(), None).unwrap()
+    });
+    assert!(kept_file(&f).exists());
+    let f = f.restart().await;
+    assert!(!source::cut_folder(&f.db, CUT).exists());
+}
+
+/// Without the file there is nothing to complete the stream from, and a
+/// snapshot appended after half of another would break the receiver.
+#[tokio::test]
+async fn prepare_refuses_a_torn_snapshot_with_no_file_to_complete_it() {
+    let (f, _) = half_exported().await;
+    let session_ref = source::session_ref(&key("s1"));
+    f.abort(CUT, &["s1"]).await.unwrap();
+    std::fs::remove_dir_all(source::cut_folder(&f.db, CUT)).unwrap();
     f.door().admits_left = None;
 
     let refused = f.prepare(OTHER_CUT, &["s1"]).await.unwrap_err();
