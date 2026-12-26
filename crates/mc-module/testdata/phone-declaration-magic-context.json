@@ -183,6 +183,15 @@
     },
     {
      "surface": "management",
+     "name": "projects.list",
+     "audience": [
+      "app"
+     ],
+     "title": "List projects with memories or notes",
+     "description": "Lists the projects that have memories or notes on this computer, removed ones too, and counts them."
+    },
+    {
+     "surface": "management",
      "name": "session_data.read",
      "audience": [
       "app",

@@ -433,7 +433,7 @@ async fn samples_v19() {
         .filter(|(method, _)| *method == "context.states");
     let historical = desktop_reads()
         .into_iter()
-        .filter(|(method, _)| *method != "memories.fit");
+        .filter(|(method, _)| !["memories.fit", "projects.list"].contains(method));
     for (method, params) in states.chain(historical) {
         let request = json!({"method": method, "params": params});
         let mut response = reply(&handler, &caller, &request).await;
