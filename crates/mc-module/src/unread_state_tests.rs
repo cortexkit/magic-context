@@ -89,6 +89,11 @@ impl Restarted {
     }
 
     async fn notice(&self, seq: u64, tokens: u64) {
+        assert_eq!(self.send_notice(seq, tokens), NoticeAnswer::Received);
+        self.module.idle_foreground(self.key()).await.unwrap();
+    }
+
+    fn send_notice(&self, seq: u64, tokens: u64) -> NoticeAnswer {
         let mut conditions = self.before.conditions.clone();
         conditions.statement_seq = Some(seq + 1);
         conditions.last_prompt_tokens = Some(tokens);
@@ -101,11 +106,62 @@ impl Restarted {
             .unwrap()
             .last()
             .map(cursor);
-        assert_eq!(
-            self.module.notice(self.key(), notice),
-            Ok(NoticeAnswer::Received)
-        );
-        self.module.idle_foreground(self.key()).await.unwrap();
+        self.module.notice(self.key(), notice).unwrap()
+    }
+
+    /// How many jobs wait in memory for the stores.
+    fn waiting(&self) -> usize {
+        self.module.inner.jobs_unread.load(Ordering::Relaxed)
+    }
+
+    /// What a tool call that needs the chat's state is refused with.
+    async fn refusal(&self, tool: &str, input: Value) -> String {
+        match self.module.tool(&self.before.route, tool, input).await {
+            Err(ModuleError::Tool(why)) => why,
+            answer => panic!("{tool} was not refused: {answer:?}"),
+        }
+    }
+
+    /// Overwrite the start of `table`'s first page, as a failing disk would.
+    /// What was there comes back with [`Self::repair`].
+    fn damage(&self, file: &str, table: &str) -> (u64, Vec<u8>) {
+        use std::io::{Read, Seek, SeekFrom};
+        let path = self.before._dir.path().join(file);
+        self.touch(file);
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let one = |sql: &str| conn.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+        // The page has to be in the file itself, not in the log beside it.
+        assert_eq!(one("PRAGMA wal_checkpoint(TRUNCATE)"), 0, "{file} is busy");
+        let root = one(&format!(
+            "SELECT rootpage FROM sqlite_schema WHERE name = '{table}'"
+        ));
+        let at = ((root - 1) * one("PRAGMA page_size")) as u64;
+        let mut was = vec![0; 100];
+        let mut read = std::fs::File::open(&path).unwrap();
+        read.seek(SeekFrom::Start(at)).unwrap();
+        read.read_exact(&mut was).unwrap();
+        self.overwrite(file, at, &[0xff; 100]);
+        (at, was)
+    }
+
+    fn repair(&self, file: &str, (at, was): (u64, Vec<u8>)) {
+        self.overwrite(file, at, &was);
+        self.touch(file);
+    }
+
+    fn overwrite(&self, file: &str, at: u64, bytes: &[u8]) {
+        use std::io::{Seek, SeekFrom, Write};
+        let path = self.before._dir.path().join(file);
+        let mut write = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        write.seek(SeekFrom::Start(at)).unwrap();
+        write.write_all(bytes).unwrap();
+        write.sync_all().unwrap();
+    }
+
+    /// Commit something, so every open connection reads the file again rather
+    /// than its own copy of the pages.
+    fn touch(&self, file: &str) {
+        self.sql(file, "CREATE TABLE touched (x); DROP TABLE touched;");
     }
 
     /// Let the pause before the next read pass, with no job asking for it.
@@ -116,6 +172,10 @@ impl Restarted {
 
     /// The error code with which "Summarize history" is refused.
     async fn wrapup(&self, method: &str) -> String {
+        self.wrapup_error(method).await.code
+    }
+
+    async fn wrapup_error(&self, method: &str) -> subc_protocol::ErrorBody {
         use cortexkit_role_user_commands as wire;
         let key = self.key();
         let preview = wire::ModulePreviewRequest::new(
@@ -141,7 +201,6 @@ impl Restarted {
             .command_request(&caller, &body)
             .await
             .unwrap_err()
-            .code
     }
 
     fn saved(&self) -> Durable {
@@ -397,4 +456,221 @@ async fn a_chat_without_a_row_starts_at_once_with_its_summaries() {
     let saved = r.saved();
     assert!(saved.queued.is_empty());
     assert!(saved.marker_possible, "its first Setup may offer a view");
+}
+
+const HOUR: Duration = Duration::from_secs(60 * 60);
+
+/// The runner believes ck-mc holds what it sent, so what is dropped has to be
+/// asked for again, and what the stores hold must be left as it is.
+#[tokio::test(start_paused = true)]
+async fn jobs_do_not_pile_up_behind_a_store_that_never_answers() {
+    let r = Restarted::new(|_| {}).await;
+    r.hide_state();
+    r.setup().await;
+    for seq in 1..=1_000 {
+        r.notice(seq, 10_000).await;
+    }
+    assert_eq!(r.waiting(), 1_001, "the Setup and every notice");
+    let why = r.refusal("ctx_reduce", json!({"drop":"3"})).await;
+    assert!(why.contains("try again shortly"), "{why}");
+
+    tokio::time::sleep(HOUR).await;
+    assert_eq!(r.waiting(), 0);
+    assert_eq!(r.send_notice(1_001, 10_000), NoticeAnswer::SetupRequired);
+    // `ctx_search` too: this chat was set up, so it has a history to miss.
+    for (tool, input) in [
+        ("ctx_reduce", json!({"drop":"3"})),
+        ("ctx_search", json!({"query":"parser"})),
+    ] {
+        let why = r.refusal(tool, input).await;
+        assert!(why.contains("can't read this session's stored"), "{why}");
+        assert!(!why.contains("shortly"), "{why}");
+    }
+    for method in ["commands.preview", "commands.run"] {
+        let error = r.wrapup_error(method).await;
+        assert_eq!(error.code, "store_unavailable", "{method}");
+        assert!(!error.message.contains("shortly"), "{method}: {error:?}");
+    }
+
+    r.show_state();
+    assert_eq!(r.saved().queued, queued(), "nothing was saved over it");
+    r.setup().await;
+    r.notice(1, 90_000).await;
+    r.notice(2, 90_000).await;
+    assert!(
+        r.offered() > 0,
+        "the next Setup starts from the saved state"
+    );
+    assert!(r.saved().queued.is_empty(), "the view carries the drop");
+}
+
+/// A row that has to be set aside before its chat can start, in a store
+/// another process is writing to.
+#[tokio::test(start_paused = true)]
+async fn a_store_locked_for_five_minutes_loses_nothing() {
+    let r = Restarted::new(|_| {}).await;
+    r.sql(
+        "sessions.db",
+        "UPDATE sessions SET state = json_set(state, '$.wrapup_target', 7)",
+    );
+    let writer = rusqlite::Connection::open(r.before._dir.path().join("sessions.db")).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    r.setup().await;
+    for seq in 1..=1_000 {
+        r.notice(seq, 10_000 + seq).await;
+    }
+    tokio::time::sleep(Duration::from_secs(5 * 60)).await;
+    assert_eq!(r.waiting(), 1_001);
+    let why = r.refusal("ctx_reduce", json!({"drop":"3"})).await;
+    assert!(why.contains("try again shortly"), "{why}");
+
+    writer.execute_batch("ROLLBACK").unwrap();
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    r.module.idle_foreground(r.key()).await.unwrap();
+    assert_eq!(r.waiting(), 0);
+    let saved = r.saved();
+    let (_, conditions) = saved.compaction.expect("the Setup ran");
+    assert_eq!(
+        conditions.last_prompt_tokens,
+        Some(11_000),
+        "the last notice ran too"
+    );
+    assert!(
+        saved.queued == queued() || r.offered() > 0,
+        "the drop is still queued, or went with a view"
+    );
+    assert_eq!(r.send_notice(1_001, 10_000), NoticeAnswer::Received);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_damaged_file_is_not_waited_for() {
+    for (file, table) in [("sessions.db", "sessions"), ("context.db", "compartments")] {
+        let r = Restarted::new(|state| state.cut = Some(2)).await;
+        r.add_summary();
+        let was = r.damage(file, table);
+        r.setup().await;
+        assert_eq!(r.waiting(), 0, "{file}");
+        assert_eq!(
+            r.send_notice(1, 10_000),
+            NoticeAnswer::SetupRequired,
+            "{file}"
+        );
+        let why = r.refusal("ctx_reduce", json!({"drop":"3"})).await;
+        assert!(why.contains("damaged"), "{file}: {why}");
+        let error = r.wrapup_error("commands.run").await;
+        assert!(error.message.contains("damaged"), "{file}: {error:?}");
+
+        r.repair(file, was);
+        r.setup().await;
+        r.notice(1, 10_000).await;
+        let saved = r.saved();
+        assert_eq!(saved.queued, queued(), "{file}");
+        assert_eq!(saved.cut, Some(2), "{file}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_damaged_summary_does_not_stop_the_chat() {
+    let r = Restarted::new(|state| state.cut = Some(2)).await;
+    r.add_summary();
+    r.sql(
+        "context.db",
+        "INSERT INTO compartments (session_id, harness, sequence, start_message, end_message,
+            start_message_id, end_message_id, title, content, p1, importance, created_at)
+         VALUES ('s1', 'mock', 1, 3, 3, 'c', 'c', 'Work', 'Work', 'Work', 'high', 1)",
+    );
+    r.setup().await;
+    for seq in 1..=1_000 {
+        r.notice(seq, 10_000).await;
+    }
+    tokio::time::sleep(HOUR).await;
+    assert_eq!(r.waiting(), 0);
+    let reply = r
+        .module
+        .tool(&r.before.route, "ctx_reduce", json!({"drop":"3"}))
+        .await
+        .unwrap();
+    assert!(reply.contains("1 tag stamped"), "{reply}");
+    assert_eq!(r.saved().cut, Some(2), "the whole summary still counts");
+}
+
+/// A move of the chat waits while a summarizer run counts for it.
+#[tokio::test(start_paused = true)]
+async fn a_summary_result_does_not_count_for_an_unreadable_chat_for_ever() {
+    let r = Restarted::new(|_| {}).await;
+    r.hide_state();
+    r.setup().await;
+    let runs = &r.module.inner.runs;
+    let counted = runs.start(r.key());
+    r.module
+        .send(r.key(), Job::SummaryFinished(Box::new(Ok(None)), counted))
+        .unwrap();
+    r.module.idle_foreground(r.key()).await.unwrap();
+    assert!(runs.running(r.key()), "the result waits with the Setup");
+    tokio::time::sleep(HOUR).await;
+    assert!(!runs.running(r.key()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_is_kept_when_the_jobs_it_waits_with_are_dropped() {
+    let r = Restarted::new(|state| {
+        state.wrapup_target = Some(crate::session::wrapup::Target {
+            until: 4,
+            last_mid: "c".into(),
+            switch: false,
+        });
+    })
+    .await;
+    r.hide_state();
+    r.setup().await;
+    for request in ["first", "second"] {
+        let key = cortexkit_role_tool_provider::stop_session::SessionKey::new(
+            &r.key().runner,
+            &r.key().harness,
+            &r.key().session,
+        );
+        r.module.stop_session(key, request.into()).await;
+    }
+    tokio::time::sleep(HOUR).await;
+    assert_eq!(r.waiting(), 1, "one stop");
+    r.show_state();
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    let _ = r.module.idle_foreground(r.key()).await;
+    assert!(r.saved().wrapup_retry.unwrap().stopped());
+}
+
+/// The store can't say that such a chat has no saved state, but these two
+/// tools need none.
+#[tokio::test(start_paused = true)]
+async fn a_chat_that_only_calls_tools_searches_without_a_readable_state() {
+    let r = Restarted::new(|_| {}).await;
+    let route = |session: &str| Route {
+        session: SessionRef::new("runner", "mock", session),
+        ..r.before.route.clone()
+    };
+    let calls = [
+        ("ctx_search", json!({"query":"parser"})),
+        ("ctx_memory", json!({"action":"list"})),
+    ];
+    let mut expected = Vec::new();
+    for (tool, input) in &calls {
+        expected.push(r.module.tool(&route("readable"), tool, input.clone()).await);
+    }
+    r.hide_state();
+    for ((tool, input), expected) in calls.iter().zip(&expected) {
+        let answer = r
+            .module
+            .tool(&route("unreadable"), tool, input.clone())
+            .await;
+        assert_eq!(&answer, expected, "{tool}");
+    }
+    // It may be a chat with a history after all, so nothing is settled.
+    let reduce = r
+        .module
+        .tool(&route("unreadable"), "ctx_reduce", json!({"drop":"3"}))
+        .await;
+    assert!(
+        matches!(&reduce, Err(ModuleError::Tool(why)) if why.contains("try again shortly")),
+        "{reduce:?}"
+    );
 }

@@ -14,7 +14,7 @@
 //! [`crate::upkeep`]) runs on a timer of its own, for every project a
 //! session used in the last hour, one project at a time.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(test)]
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -146,6 +146,9 @@ struct Inner<C> {
     /// session is set up again.
     set_up: Mutex<HashMap<SessionRef, SetUp>>,
     setup_count: AtomicUsize,
+    /// The chats whose waiting jobs were dropped because their stores could
+    /// not be read, and still can't ([`saved_state`]).
+    given_up: Mutex<HashSet<SessionRef>>,
     /// The chats in memory whose reads of their transcript from the runner
     /// may be refused, so the health report can count long refusals.
     refused_reads: crate::health::RefusedReads,
@@ -202,6 +205,9 @@ struct Inner<C> {
     /// worker does not spin.
     #[cfg(test)]
     worker_passes: AtomicUsize,
+    /// How many jobs of the worker that ran last wait for unreadable stores.
+    #[cfg(test)]
+    jobs_unread: AtomicUsize,
     /// The chats whose wrap-up retry job a worker took and ran, so a test
     /// can show a held or moved chat's deadline never ran.
     #[cfg(test)]
@@ -556,6 +562,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 workers: Mutex::new(HashMap::new()),
                 set_up: Mutex::new(HashMap::new()),
                 setup_count: AtomicUsize::new(0),
+                given_up: Default::default(),
                 refused_reads: Default::default(),
                 summaries_running: Mutex::new(0),
                 stretch_queue: Arc::default(),
@@ -586,6 +593,8 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 workspace_reads: Mutex::default(),
                 #[cfg(test)]
                 worker_passes: AtomicUsize::new(0),
+                #[cfg(test)]
+                jobs_unread: AtomicUsize::new(0),
                 #[cfg(test)]
                 wrapup_retries_run: Mutex::new(Vec::new()),
                 #[cfg(test)]
@@ -884,6 +893,38 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             loop {
                 #[cfg(test)]
                 inner.worker_passes.fetch_add(1, Ordering::Relaxed);
+                if let Some(saved_state::GivenUp { damaged }) = read_again.take_given_up() {
+                    let ended = saved_state::end_waiting(&mut unread, damaged);
+                    if ended > 0 {
+                        tracing::error!(
+                            runner = %held_key.runner,
+                            harness = %held_key.harness,
+                            session = %held_key.session,
+                            job_count = %ended,
+                            %damaged,
+                            "ck-mc: session: its stores still can't be read, so what waited for them is dropped; the runner's next notice asks it for a new Setup"
+                        );
+                        if session.as_ref().is_some_and(Session::compacting) {
+                            if retry_save {
+                                retry_checkpoint(
+                                    inner.store.as_deref(),
+                                    session.as_ref(),
+                                    &mut saved,
+                                );
+                            }
+                            // The next Setup starts from the stores.
+                            session = None;
+                            saved = None;
+                            retry_save = false;
+                            recent_restore_pending = false;
+                            summary_stopped = false;
+                            stretches = Default::default();
+                        }
+                        saved_state::forget_setup(&inner, &held_key, &mut receiver, &mut ready);
+                    }
+                }
+                #[cfg(test)]
+                inner.jobs_unread.store(unread.len(), Ordering::Relaxed);
                 if session.as_mut().is_some_and(Session::take_stretch_check) {
                     stretches.request();
                 }
@@ -933,8 +974,9 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             deadline = wrapup_timer.next() => Job::WrapupRetry(deadline),
                             () = tokio::time::sleep_until(read_again_at.unwrap_or(now)), if read_again_at.is_some() => {
                                 read_again.tried();
-                                if saved_state::readable(&inner, &held_key, session.as_mut()) {
-                                    ready.extend(unread.drain(..));
+                                match saved_state::readable(&inner, &held_key, session.as_mut()) {
+                                    Ok(()) => ready.extend(unread.drain(..)),
+                                    Err(fault) => read_again.failed(fault.damaged),
                                 }
                                 continue;
                             }
@@ -1169,16 +1211,33 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 );
                 let starts = saved_state::needs(&job, session.as_ref(), !unread.is_empty());
                 let mut stored = None;
+                let mut without_state = false;
+                let mut failed = None;
                 if starts {
-                    stored = saved_state::read_for(&inner, &held_key, &job, !unread.is_empty());
+                    let waiting = !unread.is_empty();
+                    match saved_state::read_for(&inner, &held_key, &job, waiting) {
+                        Ok(read) => stored = Some(read),
+                        Err(unreadable) => {
+                            without_state = saved_state::needs_no_state(
+                                &inner,
+                                &held_key,
+                                &job,
+                                &unreadable,
+                                waiting,
+                            );
+                            failed = Some(unreadable.fault).filter(|_| !without_state);
+                        }
+                    }
                 }
-                let live = session.as_mut().filter(|session| session.compacting());
-                let readable = match live {
-                    Some(session) => !on_summaries || session.summaries_ready(),
-                    None => !starts || stored.is_some(),
-                };
-                if !readable {
-                    hold_unread(job, &mut unread);
+                if on_summaries {
+                    if let Some(session) = session.as_mut().filter(|held| held.compacting()) {
+                        failed = session.ready_summaries().err();
+                    }
+                }
+                if let Some(fault) = failed {
+                    read_again.failed(fault.damaged);
+                    let refused = saved_state::Refused::of(&inner, &held_key, fault.damaged);
+                    hold_unread(job, &mut unread, refused);
                     continue;
                 }
                 if (starts || on_summaries) && !unread.is_empty() {
@@ -1816,7 +1875,9 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         timing.mark("settings");
                         if session.is_none() {
                             let mut fresh = Session::tools_only(&route, inner.db.clone());
-                            fresh.set_store(inner.store.clone());
+                            if !without_state {
+                                fresh.set_store(inner.store.clone());
+                            }
                             if let Some(saved_state::Stored {
                                 state: Some(durable),
                                 summaries,
@@ -1951,6 +2012,12 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         // no extra snapshot or save.
                         continue;
                     }
+                }
+                if without_state {
+                    // It stood in for this call only: the chat may have a
+                    // saved state, and its next job has to look again.
+                    session = None;
+                    continue;
                 }
                 if may_unblock_stretch {
                     stretches.ordinary_changed();
@@ -2480,8 +2547,8 @@ async fn resume<C: RunnerClient + Router + Send + Sync + 'static>(
 /// could not be read ([`saved_state`], [`Session::summaries_ready`]). A Setup
 /// or notice waits in `unread`, in order, for the read to succeed, as do a
 /// summarizer run's result, an account wait and a stop. A ride gets no view,
-/// and a tool call or a person's command is refused for now.
-fn hold_unread(job: Job, unread: &mut VecDeque<Job>) {
+/// and a tool call or a person's command is refused as `refused` says.
+fn hold_unread(job: Job, unread: &mut VecDeque<Job>, refused: saved_state::Refused) {
     match job {
         Job::RetrySummaryRoutes(_) => {}
         Job::Setup(..) | Job::Notice(_) | Job::SummaryFinished(..) | Job::AccountWait(_) => {
@@ -2491,13 +2558,10 @@ fn hold_unread(job: Job, unread: &mut VecDeque<Job>) {
             let _ = reply.send(Ok(None));
         }
         Job::Tool { reply, .. } => {
-            let _ = reply.send(Err(ModuleError::Tool(
-                "Magic Context can't read this session's history right now; try again shortly."
-                    .into(),
-            )));
+            let _ = reply.send(Err(refused.tool()));
         }
         Job::Command { reply, .. } => {
-            let _ = reply.send(Err(saved_state::unreadable_command()));
+            let _ = reply.send(Err(refused.command()));
         }
         Job::Recent { reply, .. } => {
             let _ = reply.send(Err(crate::context_read::transcript_pending()));

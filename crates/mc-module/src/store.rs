@@ -30,8 +30,8 @@ use crate::summary::head::Baseline;
 pub(crate) mod chat_rows;
 pub(crate) mod saved_state;
 
-pub(crate) use saved_state::may_pass;
-pub use saved_state::LoadError;
+pub(crate) use saved_state::store_failed;
+pub use saved_state::{LoadError, StoreFault};
 
 /// A person's run answer, saved with the view decision it reports.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1042,7 +1042,7 @@ impl Store {
     /// damaged row answers with the members that still decode, as the chat's
     /// next start will take them; `Err` when the store could not be read.
     pub(crate) fn peek_state(&self, key: &SessionRef) -> Result<Option<Durable>, String> {
-        LoadError::kept(self.read_state(key))
+        LoadError::kept(self.read_state(key)).map_err(|fault| fault.why)
     }
 
     /// The state a chat starts from: [`Self::read_state`], and a row that
@@ -1051,16 +1051,19 @@ impl Store {
     /// copy being overwritten. The chat keeps the members that still decode.
     /// `Err` when the store could not be read, or the copy not be made; the
     /// chat must then wait, and nothing may be saved for it.
-    pub(crate) fn restore_state(&self, key: &SessionRef) -> Result<Option<Durable>, String> {
+    pub(crate) fn restore_state(&self, key: &SessionRef) -> Result<Option<Durable>, StoreFault> {
         match self.read_state(key) {
             Ok(state) => Ok(state),
-            Err(LoadError::Unread(error)) => Err(error),
+            Err(LoadError::Unread(fault)) => Err(fault),
             Err(LoadError::Undecodable(_)) => self.set_state_aside(key),
         }
     }
 
-    fn set_state_aside(&self, key: &SessionRef) -> Result<Option<Durable>, String> {
-        self.fence(key)?;
+    fn set_state_aside(&self, key: &SessionRef) -> Result<Option<Durable>, StoreFault> {
+        self.fence(key).map_err(|why| StoreFault {
+            why,
+            damaged: false,
+        })?;
         let mut saved = self.last_saved.lock().expect("last saved session state");
         let mut cached = self.text_cache.lock().expect("store text cache");
         let mut connection = self.lock();

@@ -273,6 +273,9 @@ pub struct Session {
     /// none, or only the newest after it was freed while quiet. Nothing
     /// runs on it until a read succeeds ([`Session::summaries_ready`]).
     summaries_unread: bool,
+    /// The sequence from which `mc.db` holds only summaries that can't be
+    /// decoded. The next summary takes that sequence and deletes them.
+    damaged_summaries_from: Option<i64>,
     /// Reverted summaries whose rows are still in `mc.db`.
     reverted_summaries: Option<RevertedSummaries>,
     /// What newer summaries add to the history head, kept from the last view

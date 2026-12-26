@@ -231,11 +231,15 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         };
         #[cfg(test)]
         COLD_PREVIEW_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let saved = match self.inner.store.as_ref()?.peek_state(key) {
+        let read = self.inner.store.as_ref()?.read_state(key);
+        let saved = match crate::store::LoadError::kept(read) {
             Ok(saved) => saved?,
             // Answered as a chat ck-mc doesn't hold, it would look as if
             // there were nothing to summarize.
-            Err(_) => return Some(Err(saved_state::unreadable_command())),
+            Err(fault) => {
+                let refused = saved_state::Refused::of(&self.inner, key, fault.damaged);
+                return Some(Err(refused.command()));
+            }
         };
         // A chat that a move holds closed gets the same refusal as when it
         // is in memory.

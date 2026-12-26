@@ -210,7 +210,7 @@ fn transform_text(
                 r.get(0)
             })
             .map_err(|error| {
-                if crate::store::may_pass(&error) {
+                if crate::store::store_failed(&error) {
                     TextError::Unread(error)
                 } else {
                     TextError::Gone(format!("state_text_unavailable: {id}: {error}"))

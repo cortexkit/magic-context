@@ -9,7 +9,7 @@
 //! session id, the same key a standalone plugin uses for that session. Writes
 //! are short `BEGIN IMMEDIATE` transactions so other writers aren't held up.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -165,6 +165,17 @@ pub struct StoredCompartment {
     /// 1 for a summary from before tiers existed.
     pub legacy: i32,
     pub created_at: i64,
+}
+
+/// The summaries a session works with: every row of it that can be decoded.
+#[derive(Debug, Default)]
+pub(crate) struct ReadableSummaries {
+    /// Oldest first.
+    pub(crate) rows: Vec<StoredCompartment>,
+    /// The first sequence of rows after the newest of `rows` that cannot be
+    /// decoded. The session's next summary takes a sequence they hold, so
+    /// storing it has to delete them.
+    pub(crate) damaged_from: Option<i64>,
 }
 
 /// A project memory, as the summarizer prompt and the history head read it.
@@ -339,6 +350,9 @@ pub struct ContextDb {
     readers: readers::Readers,
     pub(crate) message_index: Arc<crate::search::messages::IndexGeneration>,
     pub(crate) diagnostics: Arc<crate::diagnostics_findings::Events>,
+    /// The ids of the summary rows already logged as damaged: a session reads
+    /// its summaries again after every quiet time.
+    damaged_logged: Mutex<BTreeSet<i64>>,
     #[cfg(feature = "context-db-timing")]
     timing: timing::Timing,
     #[cfg(test)]
@@ -579,6 +593,7 @@ impl ContextDb {
             readers: readers::Readers::default(),
             message_index: Arc::default(),
             diagnostics: Arc::default(),
+            damaged_logged: Mutex::default(),
             #[cfg(feature = "context-db-timing")]
             timing,
             #[cfg(test)]
@@ -730,6 +745,52 @@ impl ContextDb {
         Self::read_compartments(&connection, harness, session)
     }
 
+    /// The session's summaries for its worker, which must not stop at one
+    /// damaged row: such a row is left out and named once in the log. `Err`
+    /// only when the store could not answer.
+    pub(crate) fn readable_summaries(
+        &self,
+        harness: &str,
+        session: &str,
+    ) -> Result<ReadableSummaries, crate::store::StoreFault> {
+        let connection = self.lock();
+        let mut statement = connection.prepare_cached(&format!(
+            "SELECT {COMPARTMENT_COLUMNS}, id
+               FROM compartments
+              WHERE session_id = ?1 AND harness = ?2
+              ORDER BY sequence"
+        ))?;
+        let mut found = statement.query(params![session, harness])?;
+        let mut rows: Vec<StoredCompartment> = Vec::new();
+        let mut damaged_from: Option<i64> = None;
+        while let Some(row) = found.next()? {
+            match compartment_row(row) {
+                Ok(summary) => {
+                    rows.push(summary);
+                    damaged_from = None;
+                }
+                Err(error) if crate::store::store_failed(&error) => return Err(error.into()),
+                Err(error) => {
+                    // A sequence that is no number is in no summary's way.
+                    damaged_from = damaged_from.or(row.get(0).ok());
+                    let id: i64 = row.get("id")?;
+                    let mut logged = self.damaged_logged.lock().expect("damaged summaries");
+                    if logged.insert(id) {
+                        // The error names the column and its type, not the text.
+                        tracing::error!(
+                            %session,
+                            %harness,
+                            summary_id = id,
+                            %error,
+                            "ck-mc: session: a summary can't be decoded; the session goes on without it"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(ReadableSummaries { rows, damaged_from })
+    }
+
     /// How many summaries the session has, and the sequence and last
     /// message (by ordinal) of its newest one: one indexed read, for what a
     /// command preview of a chat not in memory shows without loading every
@@ -869,8 +930,8 @@ impl ContextDb {
     }
 
     /// [`Self::publish_summaries`], after deleting the session's summaries
-    /// from the sequence `reverted_from` on in the same transaction: a revert
-    /// took them, and their delete failed then.
+    /// from the sequence `obsolete_from` on in the same transaction: a revert
+    /// took them and their delete failed then, or they can't be decoded.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn publish_summaries_with_receipt(
         &self,
@@ -879,14 +940,14 @@ impl ContextDb {
         compartments: &[ValidatedCompartment],
         publication: Option<&turn_one::Publication>,
         recall: &Recall,
-        reverted_from: Option<i64>,
+        obsolete_from: Option<i64>,
         now_ms: i64,
     ) -> Result<PublishedSummaries, String> {
         let mut connection = self.lock();
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        if let Some(sequence) = reverted_from {
+        if let Some(sequence) = obsolete_from {
             Self::delete_compartments_in(&transaction, harness, session, sequence)
                 .map_err(|error| error.to_string())?;
         }

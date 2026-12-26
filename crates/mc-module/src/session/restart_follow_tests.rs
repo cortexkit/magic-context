@@ -740,7 +740,7 @@ fn changed_fields(before: &Session, after: &Session) -> Vec<&'static str> {
             next_notice_reclaim_bookmark, emergency_latched, next_latch, next_rearm,
             summary_unshown, latest_unknown, adoption_retry, summaries_missing, next_keep,
             failed_parts, keep_requested, pending_keep, pending_keep_after, handled_keep_call,
-            seq, summaries, summaries_unread, reverted_summaries, baseline, summarizing, open_refusal,
+            seq, summaries, summaries_unread, damaged_summaries_from, reverted_summaries, baseline, summarizing, open_refusal,
             refusal_unjudged, refusal_summary_due,
             following_restart, stretch_check_pending, pending_publication, account_wait,
             routing_not_ready_streak, run_start, last_served_ms, fold_due, project, workdir,

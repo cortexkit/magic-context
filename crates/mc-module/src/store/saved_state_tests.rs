@@ -171,6 +171,23 @@ fn a_store_that_cannot_answer_is_neither_empty_nor_damaged() {
 }
 
 #[test]
+fn only_a_damaged_file_is_known_to_stay_unreadable() {
+    let fault = |code| {
+        let error = rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None);
+        assert!(store_failed(&error), "{code}: not a fault of the row");
+        StoreFault::from(error)
+    };
+    // SQLITE_CORRUPT, one of its extended codes, and SQLITE_NOTADB.
+    for code in [11, 267, 26] {
+        assert!(fault(code).damaged, "{code}");
+    }
+    // Busy, locked, out of memory, read-only, I/O, full.
+    for code in [5, 6, 7, 8, 10, 13] {
+        assert!(!fault(code).damaged, "{code}");
+    }
+}
+
+#[test]
 fn a_locked_store_is_read_again_later() {
     let f = Fixture::new();
     f.sql("UPDATE sessions SET state = 'not JSON'");
@@ -324,7 +341,7 @@ fn a_chat_a_move_holds_is_not_changed() {
     f.sql("UPDATE sessions SET state = 'not JSON'");
     f.store.set_save_fence(Box::new(|_| false));
     let error = f.store.restore_state(&key("s1")).unwrap_err();
-    assert!(error.starts_with(SAVE_FENCED), "{error}");
+    assert!(error.why.starts_with(SAVE_FENCED), "{error}");
     assert_eq!(f.copies(), 0);
 }
 

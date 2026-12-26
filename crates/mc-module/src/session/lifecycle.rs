@@ -107,6 +107,7 @@ impl Session {
             seq: 0,
             summaries: Summaries::default(),
             summaries_unread: false,
+            damaged_summaries_from: None,
             reverted_summaries: None,
             head_summaries: None,
             baseline: None,
@@ -493,7 +494,7 @@ impl Session {
     pub(crate) fn restore_cold(
         key: &SessionRef,
         durable: crate::store::Durable,
-        summaries: Option<Vec<StoredCompartment>>,
+        summaries: Option<crate::context_db::ReadableSummaries>,
         db: Option<Arc<ContextDb>>,
         store: Option<Arc<crate::store::Store>>,
     ) -> Self {

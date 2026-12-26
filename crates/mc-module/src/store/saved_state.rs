@@ -50,12 +50,40 @@ const VIEW: [&str; 11] = [
     "spent_reading",
 ];
 
+/// A store that gave no answer: it is busy, the disk failed, or the file
+/// itself is damaged.
+#[derive(Clone, Debug)]
+pub struct StoreFault {
+    pub(crate) why: String,
+    /// SQLite found the file damaged. Every other fault may pass, so its read
+    /// is worth trying again; this one gives the same each time.
+    pub(crate) damaged: bool,
+}
+
+impl From<rusqlite::Error> for StoreFault {
+    fn from(error: rusqlite::Error) -> Self {
+        use rusqlite::ErrorCode;
+        Self {
+            damaged: matches!(
+                error.sqlite_error_code(),
+                Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+            ),
+            why: error.to_string(),
+        }
+    }
+}
+
+impl std::fmt::Display for StoreFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
 /// Why a chat's saved state could not be had.
 #[derive(Debug)]
 pub enum LoadError {
-    /// The store could not be read: it is busy, or the disk failed. The state
-    /// may be whole, so the read is worth trying again.
-    Unread(String),
+    /// The store could not be read. The state may be whole.
+    Unread(StoreFault),
     /// The row was read, but it is not a state: not JSON, a member of a shape
     /// this build does not know, or a text it refers to that is gone. Reading
     /// it again gives the same.
@@ -78,7 +106,7 @@ impl LoadError {
     }
 
     /// `read`, with a damaged row answered by what of it still decodes.
-    pub(crate) fn kept(read: Result<Option<Durable>, Self>) -> Result<Option<Durable>, String> {
+    pub(crate) fn kept(read: Result<Option<Durable>, Self>) -> Result<Option<Durable>, StoreFault> {
         match read {
             Ok(state) => Ok(state),
             Err(Self::Unread(error)) => Err(error),
@@ -110,12 +138,13 @@ impl Undecodable {
 
 /// Whether `error` says the store could not answer, rather than that what it
 /// holds is missing or of another type.
-pub(crate) fn may_pass(error: &rusqlite::Error) -> bool {
+pub(crate) fn store_failed(error: &rusqlite::Error) -> bool {
     use rusqlite::Error;
     !matches!(
         error,
         Error::QueryReturnedNoRows
             | Error::InvalidColumnType(..)
+            | Error::IntegralValueOutOfRange(..)
             | Error::FromSqlConversionFailure(..)
             | Error::Utf8Error(..)
     )
@@ -134,8 +163,8 @@ pub(crate) fn read(
         )
         .optional()
         .map_err(|error| {
-            if may_pass(&error) {
-                LoadError::Unread(error.to_string())
+            if store_failed(&error) {
+                LoadError::Unread(error.into())
             } else {
                 LoadError::undecodable(vec![("state".into(), error.to_string())], None)
             }
@@ -209,7 +238,7 @@ fn resolve(
     use crate::store_text::TextError;
     match crate::store_text::transform(&mut value, connection, false) {
         Ok(()) => {}
-        Err(TextError::Unread(error)) => return Err(LoadError::Unread(error.to_string())),
+        Err(TextError::Unread(error)) => return Err(LoadError::Unread(error.into())),
         Err(TextError::Gone(why)) => return Ok(Err(why)),
     }
     Ok(serde_json::from_value(value).map_err(|error| error.to_string()))
@@ -222,8 +251,14 @@ fn resolve(
 pub(super) fn set_aside(
     connection: &mut Connection,
     key: &SessionRef,
-) -> Result<Option<Durable>, String> {
-    let failed = |error: rusqlite::Error| format!("setting its saved state aside failed: {error}");
+) -> Result<Option<Durable>, StoreFault> {
+    let failed = |error: rusqlite::Error| {
+        let fault = StoreFault::from(error);
+        StoreFault {
+            why: format!("setting its saved state aside failed: {fault}"),
+            ..fault
+        }
+    };
     let transaction = connection
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(failed)?;

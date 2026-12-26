@@ -71,7 +71,7 @@ impl Chat {
     async fn summarize(&mut self, from: u64, through: u64, now: i64) {
         let entries = self.client.entries.lock().unwrap().clone();
         let compartment = serde_json::from_value(serde_json::json!({
-            "sequence": self.session.summaries.len(), "start_message": from, "end_message": through,
+            "sequence": self.session.summaries.last().map_or(0, |last| last.sequence + 1), "start_message": from, "end_message": through,
             "start_message_id": format!("m{from}"), "end_message_id": format!("m{through}"),
             "title": "New", "content": "New", "p1": "New"
         }))
@@ -216,4 +216,46 @@ async fn a_summary_that_cannot_be_stored_leaves_the_delete_owed() {
         .retry_summary_publication(&chat.client, 200)
         .await;
     assert_eq!(chat.rows(), rows(&[(0, "Old"), (1, "New")]));
+}
+
+/// The messages of a damaged newest summary count as not summarized, so they
+/// are summarized again, and the new row needs the damaged one's number.
+#[tokio::test(start_paused = true)]
+async fn a_newest_summary_that_cannot_be_decoded_is_written_again() {
+    let mut chat = Chat::new();
+    chat.session.cut = Some(6);
+    let saved = chat.saved();
+    chat.sql("UPDATE compartments SET importance = 'private words' WHERE sequence = 2");
+    let ((), log) = crate::test_log::logged(|| {
+        chat.restart(&saved);
+        assert!(chat.session.load_summaries());
+    });
+    assert_eq!(chat.held(), [0, 1]);
+    assert_eq!(chat.session.cut, Some(4), "the cut covers only whole ones");
+    assert_eq!(
+        log.matches("a summary can't be decoded").count(),
+        1,
+        "{log}"
+    );
+    assert!(log.contains("summary_id=3"), "{log}");
+    assert!(!log.contains("private words"), "no stored text is logged");
+
+    chat.summarize(5, 6, 100).await;
+    assert_eq!(chat.rows(), rows(&[(0, "Old"), (1, "Old"), (2, "New")]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_damaged_summary_between_whole_ones_is_left_in_the_store() {
+    let mut chat = Chat::new();
+    // Too large for the member, though it is a number.
+    chat.sql("UPDATE compartments SET importance = 99999999999 WHERE sequence = 1");
+    assert!(chat.session.load_summaries());
+    assert_eq!(chat.held(), [0, 2]);
+    chat.summarize(7, 8, 100).await;
+    assert_eq!(chat.held(), [0, 2, 3]);
+    chat.sql("UPDATE compartments SET importance = 50 WHERE sequence = 1");
+    assert_eq!(
+        chat.rows(),
+        rows(&[(0, "Old"), (1, "Old"), (2, "Old"), (3, "New")])
+    );
 }

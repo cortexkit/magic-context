@@ -3,6 +3,7 @@
 //! the cut they allow.
 
 use super::*;
+use crate::{context_db::ReadableSummaries, store::StoreFault};
 use cortexkit_role_compaction::read::Entry;
 
 /// Summaries a revert took from a chat while `mc.db` could not delete their
@@ -37,7 +38,13 @@ impl Session {
     /// tries the read again; once it succeeds the session is checked against
     /// them as after a restart. Nothing may run on the partial set.
     pub(crate) fn summaries_ready(&mut self) -> bool {
-        if self.summaries_unread && self.reload_quiet_summaries() {
+        self.ready_summaries().is_ok()
+    }
+
+    /// [`Session::summaries_ready`], with why they could not be read.
+    pub(crate) fn ready_summaries(&mut self) -> Result<(), StoreFault> {
+        if self.summaries_unread {
+            self.reload_quiet_summaries()?;
             self.summaries_unread = false;
             let cut = self.cut;
             self.distrust_state_ahead_of_summaries();
@@ -46,7 +53,7 @@ impl Session {
                 self.index_ready = false;
             }
         }
-        !self.summaries_unread
+        Ok(())
     }
 
     /// Drop the summaries of a session freed while quiet, all but the
@@ -66,20 +73,16 @@ impl Session {
     }
 
     /// Read the summaries of a session resumed after a quiet free again, as
-    /// [`Session::load_summaries`] does; false, with the summaries left as
-    /// they were, when `mc.db` can't be read.
-    fn reload_quiet_summaries(&mut self) -> bool {
-        match self.read_summaries() {
-            Ok(()) => true,
-            Err(error) => {
-                tracing::warn!(
-                    session = %self.key.session,
-                    %error,
-                    "ck-mc: session: reading its summaries again after a quiet free failed; nothing runs on it until a read succeeds"
-                );
-                false
-            }
-        }
+    /// [`Session::load_summaries`] does; an error leaves the summaries as they
+    /// were.
+    fn reload_quiet_summaries(&mut self) -> Result<(), StoreFault> {
+        self.read_summaries().inspect_err(|error| {
+            tracing::warn!(
+                session = %self.key.session,
+                %error,
+                "ck-mc: session: reading its summaries again after a quiet free failed; nothing runs on it until a read succeeds"
+            );
+        })
     }
 
     /// `sessions.db` and `mc.db` are backed up separately, and a restore
@@ -200,18 +203,21 @@ impl Session {
 
     /// Take the session's summaries from `mc.db`; after a failed read it
     /// keeps the ones it had.
-    fn read_summaries(&mut self) -> Result<(), String> {
+    fn read_summaries(&mut self) -> Result<(), StoreFault> {
         let Some(db) = &self.db else {
             return Ok(());
         };
-        let summaries = db.compartments(&self.key.harness, &self.key.session)?;
+        let summaries = db.readable_summaries(&self.key.harness, &self.key.session)?;
         self.take_summaries(summaries);
         Ok(())
     }
 
-    /// Hold `summaries`, every row `mc.db` has of the session.
-    pub(crate) fn take_summaries(&mut self, summaries: Vec<StoredCompartment>) {
-        self.summaries.replace(summaries);
+    /// Hold `summaries`, every row `mc.db` has of the session but the damaged
+    /// ones. The messages of a damaged row after the last of them are
+    /// summarized again, as those of a missing row are.
+    pub(crate) fn take_summaries(&mut self, summaries: ReadableSummaries) {
+        self.summaries.replace(summaries.rows);
+        self.damaged_summaries_from = summaries.damaged_from;
         self.leave_out_reverted();
         self.app_projection.summaries_dirty = true;
     }

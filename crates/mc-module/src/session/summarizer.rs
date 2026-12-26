@@ -1393,13 +1393,15 @@ impl Session {
         now_ms: i64,
     ) -> Result<(), String> {
         if let Some(db) = &self.db {
+            let reverted = self.reverted_summaries.map(|reverted| reverted.sequence());
+            let obsolete_from = reverted.into_iter().chain(self.damaged_summaries_from);
             let stored = db.publish_summaries_with_receipt(
                 &self.key.harness,
                 &self.key.session,
                 &publication.result.validated.compartments,
                 publication.result.publication.as_ref(),
                 &publication.recall,
-                self.reverted_summaries.map(|reverted| reverted.sequence()),
+                obsolete_from.min(),
                 now_ms,
             )?;
             if let Some(telemetry) = &publication.result.telemetry {
@@ -1433,6 +1435,7 @@ impl Session {
         self.no_progress = None;
         // Stored together with these summaries, the delete is done.
         self.reverted_summaries = None;
+        self.damaged_summaries_from = None;
         self.app_projection.summaries_dirty = true;
         self.summaries
             .extend(validated.compartments.iter().map(|compartment| {

@@ -1147,7 +1147,7 @@ fn saved_move_reply(
     let conn = read_only(sessions_db)?;
     let state =
         crate::store::LoadError::kept(crate::store::saved_state::read(&conn, &chat.session_ref()))
-            .map_err(|error| Refusal::new(STORE_UNAVAILABLE, error, None))?;
+            .map_err(|fault| Refusal::new(STORE_UNAVAILABLE, fault.why, None))?;
     Ok(state.and_then(|state| state.move_reply))
 }
 
