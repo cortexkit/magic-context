@@ -503,6 +503,9 @@ function textFromUnknown(value: unknown): string {
 
 function roleFromMessage(row: OpenCodeMessageRow): "user" | "assistant" | undefined {
     const data = parseJsonObject<OpenCodeMessageData>(row.data);
+    // The answer that Magic Context adds to its compaction mark is for OpenCode alone.
+    // In the copy it would be a sentence that the model never said.
+    if (data.providerID === "magic-context") return undefined;
     return data.role === "user" || data.role === "assistant" ? data.role : undefined;
 }
 

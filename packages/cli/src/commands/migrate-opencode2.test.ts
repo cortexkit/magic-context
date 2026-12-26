@@ -611,7 +611,9 @@ describe("the model that the copied chat opens with", () => {
         const model = "anthropic/claude-old";
         const known = { provider: "anthropic", modelId: "claude-old" };
         const { result, models } = migrate(store);
-        expect(models).toEqual([model, model, model]);
+        // The mark names no model that the chat used, and its sentence isn't copied.
+        expect(models).toEqual([model, model]);
+        expect(readFileSync(result.outputPath, "utf8")).not.toContain("Compacted by");
         expect(await piModel(result.outputPath)).toEqual(known);
 
         store.db.exec("DELETE FROM message");
