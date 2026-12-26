@@ -318,3 +318,29 @@ async fn only_a_refusal_of_the_texts_themselves_is_told_apart() {
     server.respond(200, VALID, false);
     assert!(provider.embed_query("still admitted").await.is_some());
 }
+
+/// A refusal is logged with its status, not as a failure or a timeout, and
+/// once for a model and hour however many requests it takes.
+#[tokio::test]
+async fn a_refusal_is_logged_with_its_status_once_an_hour() {
+    let logs = crate::test_log::capture();
+    let server = Endpoint::hanging().await;
+    server.respond(422, "too long", false);
+    let provider = server.provider();
+    for _ in 0..3 {
+        let _ = provider.try_embed_documents(&["text".into()]).await;
+    }
+    let line = "ck-mc: the embedding endpoint refused a request for its content";
+    assert_eq!(logs.count(line), 1, "{}", logs.text());
+    assert_eq!(logs.count("status=422"), 1, "{}", logs.text());
+    assert_eq!(logs.count("failed or timed out"), 0, "{}", logs.text());
+
+    let now = Instant::now();
+    let due = |model: &str, seconds| {
+        refusal_line_due(model.to_owned(), now + Duration::from_secs(seconds))
+    };
+    assert!(due("test:refusal-a", 0));
+    assert!(!due("test:refusal-a", 3599));
+    assert!(due("test:refusal-b", 3599), "each model has its own hour");
+    assert!(due("test:refusal-a", 3600));
+}

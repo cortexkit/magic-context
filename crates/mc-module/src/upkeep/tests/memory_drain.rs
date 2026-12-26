@@ -320,11 +320,11 @@ async fn a_refused_page_goes_again_text_by_text_and_the_round_goes_on() {
 async fn a_round_splits_one_refused_page_and_the_next_round_starts_at_the_second() {
     let f = Fixture::new();
     let ids = f.add(PROJECT, 40);
-    // The first page whole, and one text in each of the next two.
-    let respond = refusing(|text| number(text) < 10 || [12, 25].contains(&number(text)));
+    // All of the first page but one, and one text in each of the next two.
+    let respond = refusing(|text| number(text) < 9 || [12, 25].contains(&number(text)));
     let split = [1; 10];
     // The first page, text by text; the second page ends the round.
-    assert_eq!(f.drain(Some(PROJECT), 10, &respond).await, 0);
+    assert_eq!(f.drain(Some(PROJECT), 10, &respond).await, 1);
     assert_eq!(f.sizes(), [&[10][..], &split[..], &[10][..]].concat());
     // The second page, text by text; the third ends the round.
     f.calls.borrow_mut().clear();
@@ -334,7 +334,7 @@ async fn a_round_splits_one_refused_page_and_the_next_round_starts_at_the_second
     // The third, and all behind it.
     f.calls.borrow_mut().clear();
     assert_eq!(f.drain(Some(PROJECT), 10, &respond).await, 19);
-    assert_eq!(f.missing(), [&ids[..10], &[ids[12], ids[25]][..]].concat());
+    assert_eq!(f.missing(), [&ids[..9], &[ids[12], ids[25]][..]].concat());
     // That round reached the end, so the next one starts at the front.
     f.calls.borrow_mut().clear();
     assert_eq!(f.drain(Some(PROJECT), 10, &respond).await, 0);
@@ -345,8 +345,8 @@ async fn a_round_splits_one_refused_page_and_the_next_round_starts_at_the_second
 async fn a_round_with_nothing_left_behind_its_start_goes_back_to_the_front() {
     let f = Fixture::new();
     let ids = f.add(PROJECT, 20);
-    let respond = refusing(|text| number(text) < 10 || number(text) == 12);
-    assert_eq!(f.drain(Some(PROJECT), 10, &respond).await, 0);
+    let respond = refusing(|text| number(text) < 9 || number(text) == 12);
+    assert_eq!(f.drain(Some(PROJECT), 10, &respond).await, 1);
     // The page the next round would start at is gone, and the endpoint takes
     // everything now.
     f.db.with_connection(|conn| {
@@ -356,7 +356,89 @@ async fn a_round_with_nothing_left_behind_its_start_goes_back_to_the_front() {
         )
         .unwrap()
     });
-    assert_eq!(f.run(Some(PROJECT), all).await, 10);
+    assert_eq!(f.run(Some(PROJECT), all).await, 9);
+}
+
+/// Not one text of a page got a vector, so the endpoint most likely refuses
+/// everything. The round ends there, and for six hours a refused page costs
+/// its one request, also one that holds a single text.
+#[tokio::test]
+async fn an_endpoint_that_refuses_a_whole_page_is_not_asked_text_by_text_for_six_hours() {
+    let f = Fixture::new();
+    let ids = f.add(PROJECT, 45);
+    let respond = refusing(|_| true);
+    let split: Vec<usize> = [&[10][..], &[1; 10][..]].concat();
+    let start = f.clock.get();
+    for (after, first, sizes) in [
+        (Duration::ZERO, 0, &split[..]),
+        (Duration::from_secs(1), 10, &[10][..]),
+        (SPLIT_PAUSE - Duration::from_secs(1), 20, &[10][..]),
+        (SPLIT_PAUSE, 30, &split[..]),
+        (SPLIT_PAUSE, 40, &[5][..]),
+        // From the front again. The first page's texts are left out, all but
+        // the one that takes the archived one's place in it.
+        (SPLIT_PAUSE, 10, &[1][..]),
+    ] {
+        f.clock.set(start + after);
+        if sizes == [1] {
+            f.db.with_connection(|conn| {
+                conn.execute(
+                    "UPDATE memories SET status = 'archived' WHERE id = ?1",
+                    [ids[0]],
+                )
+                .unwrap()
+            });
+        }
+        f.calls.borrow_mut().clear();
+        assert_eq!(f.drain(Some(PROJECT), 10, &respond).await, 0);
+        assert_eq!(f.sizes(), sizes, "{after:?}, from {first}");
+        assert_eq!(number(&f.calls.borrow()[0][0]), first, "{after:?}");
+    }
+}
+
+/// The endpoint works but refuses the few texts that have no vector yet. A
+/// memory saved after that shares their page and still gets its vector at
+/// once. The refused ones are asked for again after twelve hours.
+#[tokio::test]
+async fn texts_that_were_all_refused_do_not_hold_back_a_new_one() {
+    let f = Fixture::new();
+    let ids = f.add(PROJECT, 2);
+    let respond = refusing(|text| number(text) < 2);
+    assert_eq!(f.drain(Some(PROJECT), 10, &respond).await, 0);
+    assert_eq!(f.sizes(), [2, 1, 1]);
+    // This round starts behind them and finds nothing, so it goes on from the
+    // front, where they are left out.
+    f.calls.borrow_mut().clear();
+    assert_eq!(f.drain(Some(PROJECT), 10, &respond).await, 0);
+    assert!(f.sizes().is_empty());
+    add_memory(&f.db, PROJECT, "a new fact 7", "active");
+    assert_eq!(f.drain(Some(PROJECT), 10, &respond).await, 1);
+    assert_eq!(*f.calls.borrow(), [["a new fact 7"]]);
+    assert_eq!(f.missing(), ids);
+    f.calls.borrow_mut().clear();
+    f.clock.set(f.clock.get() + REFUSED_TEXT_PAUSE);
+    assert_eq!(f.drain(Some(PROJECT), 10, &respond).await, 0);
+    assert_eq!(f.sizes(), [2, 1, 1]);
+}
+
+/// Two projects each have texts the endpoint refuses. The first one's start
+/// the pause; when it is over, they don't start the next one before the other
+/// project's page was sent text by text.
+#[tokio::test]
+async fn one_projects_refused_texts_do_not_hold_back_another_project_for_good() {
+    let f = Fixture::new();
+    f.add(PROJECT, 2);
+    let other = f.add("pj-other", 3);
+    let respond = refusing(|text| number(text) < 2);
+    f.drain(Some(PROJECT), 10, &respond).await;
+    f.drain(Some("pj-other"), 10, &respond).await;
+    assert_eq!(f.sizes(), [2, 1, 1, 3]);
+    f.calls.borrow_mut().clear();
+    f.clock.set(f.clock.get() + SPLIT_PAUSE);
+    assert_eq!(f.drain(Some(PROJECT), 10, &respond).await, 0);
+    assert_eq!(f.drain(Some("pj-other"), 10, &respond).await, 1);
+    assert_eq!(f.sizes(), [3, 1, 1, 1]);
+    assert!(!f.missing().contains(&other[2]));
 }
 
 #[tokio::test]

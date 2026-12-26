@@ -30,7 +30,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -694,8 +694,15 @@ impl Http {
             // The endpoint works, it only won't take these texts, so this
             // doesn't count against it: several long texts in a row must not
             // stop the requests of every other text and search.
-            Ok(Err(RequestFailure::Refused)) => {
-                tracing::warn!(operation = %what, "ck-mc: embedding failed or timed out");
+            Ok(Err(RequestFailure::Refused(status))) => {
+                if refusal_line_due(self.model_id(), Instant::now()) {
+                    tracing::warn!(
+                        operation = %what,
+                        status,
+                        model = %self.model,
+                        "ck-mc: the embedding endpoint refused a request for its content; a text may be over its limit, or the model name wrong"
+                    );
+                }
                 (None, outcome("refused", "refused,probe"))
             }
             Ok(Err(RequestFailure::Unavailable | RequestFailure::Unauthorized)) => {
@@ -764,7 +771,7 @@ impl Http {
                 401 => RequestFailure::Unauthorized,
                 // Stored texts can be sent again one at a time. A search has
                 // one query, and an endpoint that refuses it counts as failed.
-                400 | 413 | 422 if background => RequestFailure::Refused,
+                400 | 413 | 422 if background => RequestFailure::Refused(status),
                 _ => RequestFailure::Unavailable,
             });
         }
@@ -789,8 +796,9 @@ impl Http {
 
 enum RequestFailure {
     Budget,
-    /// The endpoint refused what a request for stored texts carries.
-    Refused,
+    /// The endpoint refused what a request for stored texts carries, with
+    /// this HTTP status.
+    Refused(u16),
     RateLimited,
     Unavailable,
     /// HTTP 401: the key was refused. A vault key is read again and the
@@ -809,6 +817,25 @@ impl RequestFailure {
             Self::Unavailable
         }
     }
+}
+
+/// Whether a refusal under `model_id` gets a log line at `now`: the first one
+/// does, and then one an hour. Upkeep sends a refused page again text by text,
+/// so a line for each request would fill the log with one cause.
+fn refusal_line_due(model_id: String, now: Instant) -> bool {
+    const EVERY: Duration = Duration::from_secs(60 * 60);
+    static LOGGED: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    let mut logged = LOGGED
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let due = logged
+        .get(&model_id)
+        .is_none_or(|last| now.duration_since(*last) >= EVERY);
+    if due {
+        logged.insert(model_id, now);
+    }
+    due
 }
 
 /// The HTTP client for one endpoint, built on first use and kept for the
