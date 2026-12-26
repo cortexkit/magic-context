@@ -7,6 +7,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 pub struct JsonlSessionMeta {
     pub session_id: String,
     pub jsonl_path: PathBuf,
@@ -18,6 +19,7 @@ pub struct JsonlSessionMeta {
 }
 
 #[derive(Debug, Clone)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 pub struct JsonlCacheEvent {
     pub message_id: String,
     pub session_id: String,
@@ -32,6 +34,7 @@ pub struct JsonlCacheEvent {
 }
 
 #[derive(Debug, Clone)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 pub struct JsonlSessionDetail {
     pub meta: JsonlSessionMeta,
     pub events: Vec<JsonlCacheEvent>,
@@ -40,8 +43,103 @@ pub struct JsonlSessionDetail {
 // Remember files with no usable cache events too, so an unchanged JSONL file
 // is not reparsed on every dashboard refresh.
 type MetaCache = HashMap<PathBuf, (SystemTime, Option<Arc<JsonlSessionMeta>>)>;
-type DetailCache = HashMap<PathBuf, (SystemTime, Option<Arc<JsonlSessionDetail>>)>;
 type DirectoryListingCache = HashMap<PathBuf, CachedDirectoryListing>;
+
+#[derive(Default)]
+struct DetailCache {
+    entries: HashMap<PathBuf, CachedDetail>,
+    bytes: usize,
+    inserted: u64,
+}
+
+struct CachedDetail {
+    mtime: SystemTime,
+    detail: Option<Arc<JsonlSessionDetail>>,
+    bytes: usize,
+    inserted: u64,
+}
+
+// Each harness has its own budget. Charge for the event vector and its owned
+// strings, not the JSONL file size: most lines and fields never reach a timeline.
+const MAX_CACHED_DETAIL_BYTES: usize = 8 * 1024 * 1024;
+
+impl DetailCache {
+    fn fresh(&self, path: &Path, mtime: SystemTime) -> Option<Option<Arc<JsonlSessionDetail>>> {
+        let cached = self.entries.get(path)?;
+        (cached.mtime == mtime).then(|| cached.detail.clone())
+    }
+
+    fn remove(&mut self, path: &Path) {
+        if let Some(cached) = self.entries.remove(path) {
+            self.bytes -= cached.bytes;
+        }
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&Path) -> bool) {
+        self.entries.retain(|path, cached| {
+            if keep(path) {
+                true
+            } else {
+                self.bytes -= cached.bytes;
+                false
+            }
+        });
+    }
+
+    fn insert(
+        &mut self,
+        path: PathBuf,
+        mtime: SystemTime,
+        detail: Option<Arc<JsonlSessionDetail>>,
+    ) {
+        let bytes = size_of::<(PathBuf, CachedDetail)>()
+            + path.capacity()
+            + detail.as_deref().map_or(0, |detail| {
+                size_of::<JsonlSessionDetail>()
+                    + detail.meta.session_id.capacity()
+                    + detail.meta.jsonl_path.capacity()
+                    + detail.meta.cwd.capacity()
+                    + detail.events.capacity() * size_of::<JsonlCacheEvent>()
+                    + detail
+                        .events
+                        .iter()
+                        .map(|event| {
+                            event.message_id.capacity()
+                                + event.session_id.capacity()
+                                + event.model.as_ref().map_or(0, String::capacity)
+                                + event.finish.as_ref().map_or(0, String::capacity)
+                        })
+                        .sum::<usize>()
+            });
+        self.remove(&path);
+        // A single large timeline can be returned without taking over the cache.
+        if bytes > MAX_CACHED_DETAIL_BYTES {
+            return;
+        }
+        while self.bytes + bytes > MAX_CACHED_DETAIL_BYTES {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.inserted)
+                .map(|(path, _)| path.clone())
+            else {
+                break;
+            };
+            self.remove(&oldest);
+        }
+        self.inserted += 1;
+        self.bytes += bytes;
+        self.entries.insert(
+            path,
+            CachedDetail {
+                mtime,
+                detail,
+                bytes,
+                inserted: self.inserted,
+            },
+        );
+    }
+}
 
 #[derive(Debug)]
 struct CachedDirectoryListing {
@@ -72,7 +170,7 @@ fn claude_meta_cache() -> &'static RwLock<MetaCache> {
 }
 
 fn claude_detail_cache() -> &'static RwLock<DetailCache> {
-    CLAUDE_DETAIL_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+    CLAUDE_DETAIL_CACHE.get_or_init(|| RwLock::new(DetailCache::default()))
 }
 
 fn claude_directory_listing_cache() -> &'static RwLock<DirectoryListingCache> {
@@ -88,7 +186,7 @@ fn codex_meta_cache() -> &'static RwLock<MetaCache> {
 }
 
 fn codex_detail_cache() -> &'static RwLock<DetailCache> {
-    CODEX_DETAIL_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+    CODEX_DETAIL_CACHE.get_or_init(|| RwLock::new(DetailCache::default()))
 }
 
 fn codex_directory_listing_cache() -> &'static RwLock<DirectoryListingCache> {
@@ -125,26 +223,21 @@ pub fn scan_claude_code_session_dir() -> Vec<JsonlSessionMeta> {
 }
 
 pub fn scan_claude_code_session_dir_at(root: &Path) -> Vec<JsonlSessionMeta> {
-    let files = cached_jsonl_files(root, claude_directory_listing_cache());
-    files
-        .iter()
-        .filter_map(|file| {
-            read_cached_meta_at_mtime(
-                &file.path,
-                file.mtime,
-                claude_meta_cache(),
-                read_claude_code_session_meta_uncached,
-            )
-        })
-        .collect::<Vec<_>>()
-        .tap_sort_newest_first()
+    scan_session_dir_at(
+        root,
+        claude_directory_listing_cache(),
+        claude_meta_cache(),
+        claude_detail_cache(),
+        read_claude_code_session_detail_uncached,
+    )
 }
 
 pub fn read_claude_code_session_meta(path: &Path) -> Option<JsonlSessionMeta> {
     read_cached_meta(
         path,
         claude_meta_cache(),
-        read_claude_code_session_meta_uncached,
+        claude_detail_cache(),
+        read_claude_code_session_detail_uncached,
     )
 }
 
@@ -183,23 +276,22 @@ pub fn scan_codex_session_dir() -> Vec<JsonlSessionMeta> {
 }
 
 pub fn scan_codex_session_dir_at(root: &Path) -> Vec<JsonlSessionMeta> {
-    let files = cached_jsonl_files(root, codex_directory_listing_cache());
-    files
-        .iter()
-        .filter_map(|file| {
-            read_cached_meta_at_mtime(
-                &file.path,
-                file.mtime,
-                codex_meta_cache(),
-                read_codex_session_meta_uncached,
-            )
-        })
-        .collect::<Vec<_>>()
-        .tap_sort_newest_first()
+    scan_session_dir_at(
+        root,
+        codex_directory_listing_cache(),
+        codex_meta_cache(),
+        codex_detail_cache(),
+        read_codex_session_detail_uncached,
+    )
 }
 
 pub fn read_codex_session_meta(path: &Path) -> Option<JsonlSessionMeta> {
-    read_cached_meta(path, codex_meta_cache(), read_codex_session_meta_uncached)
+    read_cached_meta(
+        path,
+        codex_meta_cache(),
+        codex_detail_cache(),
+        read_codex_session_detail_uncached,
+    )
 }
 
 pub fn read_codex_session_detail(path: &Path) -> Option<Arc<JsonlSessionDetail>> {
@@ -238,20 +330,36 @@ pub(crate) fn source_file_mtime_is_not_newer_than(
     system_time_ms(meta.source_mtime).saturating_add(SOURCE_MTIME_CLOCK_SKEW_MS) <= since_timestamp
 }
 
+fn scan_session_dir_at(
+    root: &Path,
+    directory: &RwLock<DirectoryListingCache>,
+    meta: &RwLock<MetaCache>,
+    detail: &RwLock<DetailCache>,
+    reader: fn(&Path, SystemTime) -> Option<JsonlSessionDetail>,
+) -> Vec<JsonlSessionMeta> {
+    cached_jsonl_files(root, directory, meta, detail)
+        .iter()
+        .filter_map(|file| read_cached_meta_at_mtime(&file.path, file.mtime, meta, detail, reader))
+        .collect::<Vec<_>>()
+        .tap_sort_newest_first()
+}
+
 fn read_cached_meta(
     path: &Path,
-    cache: &'static RwLock<MetaCache>,
-    reader: fn(&Path, SystemTime) -> Option<JsonlSessionMeta>,
+    cache: &RwLock<MetaCache>,
+    detail: &RwLock<DetailCache>,
+    reader: fn(&Path, SystemTime) -> Option<JsonlSessionDetail>,
 ) -> Option<JsonlSessionMeta> {
     let mtime = file_mtime(path)?;
-    read_cached_meta_at_mtime(path, mtime, cache, reader)
+    read_cached_meta_at_mtime(path, mtime, cache, detail, reader)
 }
 
 fn read_cached_meta_at_mtime(
     path: &Path,
     mtime: SystemTime,
-    cache: &'static RwLock<MetaCache>,
-    reader: fn(&Path, SystemTime) -> Option<JsonlSessionMeta>,
+    cache: &RwLock<MetaCache>,
+    detail: &RwLock<DetailCache>,
+    reader: fn(&Path, SystemTime) -> Option<JsonlSessionDetail>,
 ) -> Option<JsonlSessionMeta> {
     if let Ok(cache) = cache.read() {
         if let Some((cached_mtime, cached)) = cache.get(path) {
@@ -261,7 +369,7 @@ fn read_cached_meta_at_mtime(
         }
     }
 
-    let meta = reader(path, mtime).map(Arc::new);
+    let meta = read_meta_from_detail(path, mtime, detail, reader).map(Arc::new);
     if let Ok(mut cache) = cache.write() {
         cache.insert(path.to_path_buf(), (mtime, meta.clone()));
     }
@@ -270,7 +378,7 @@ fn read_cached_meta_at_mtime(
 
 fn read_cached_detail(
     path: &Path,
-    cache: &'static RwLock<DetailCache>,
+    cache: &RwLock<DetailCache>,
     reader: fn(&Path, SystemTime) -> Option<JsonlSessionDetail>,
 ) -> Option<Arc<JsonlSessionDetail>> {
     let mtime = file_mtime(path)?;
@@ -280,35 +388,36 @@ fn read_cached_detail(
 fn read_cached_detail_at_mtime(
     path: &Path,
     mtime: SystemTime,
-    cache: &'static RwLock<DetailCache>,
+    cache: &RwLock<DetailCache>,
     reader: fn(&Path, SystemTime) -> Option<JsonlSessionDetail>,
 ) -> Option<Arc<JsonlSessionDetail>> {
     if let Ok(cache) = cache.read() {
-        if let Some((cached_mtime, cached)) = cache.get(path) {
-            if *cached_mtime == mtime {
-                return cached.clone();
-            }
+        if let Some(cached) = cache.fresh(path, mtime) {
+            return cached;
         }
     }
 
     let detail = reader(path, mtime).map(Arc::new);
     if let Ok(mut cache) = cache.write() {
-        cache.insert(path.to_path_buf(), (mtime, detail.clone()));
+        cache.insert(path.to_path_buf(), mtime, detail.clone());
     }
     detail
 }
 
-fn read_claude_code_session_meta_uncached(
+fn read_meta_from_detail(
     path: &Path,
     mtime: SystemTime,
+    cache: &RwLock<DetailCache>,
+    reader: fn(&Path, SystemTime) -> Option<JsonlSessionDetail>,
 ) -> Option<JsonlSessionMeta> {
-    read_cached_detail_at_mtime(
-        path,
-        mtime,
-        claude_detail_cache(),
-        read_claude_code_session_detail_uncached,
-    )
-    .map(|detail| detail.meta.clone())
+    if let Ok(cache) = cache.read() {
+        if let Some(cached) = cache.fresh(path, mtime) {
+            return cached.map(|detail| detail.meta.clone());
+        }
+    }
+    // The parsers resolve the same deduplication and timestamps for both views.
+    // Only opening a timeline needs to keep the events between polls.
+    reader(path, mtime).map(|detail| detail.meta)
 }
 
 fn read_claude_code_session_detail_uncached(
@@ -410,16 +519,6 @@ fn claude_code_event_from_entry(entry: &Value) -> Option<JsonlCacheEvent> {
         finish: get_optional_string(message, "stop_reason"),
         context_limit: None,
     })
-}
-
-fn read_codex_session_meta_uncached(path: &Path, mtime: SystemTime) -> Option<JsonlSessionMeta> {
-    read_cached_detail_at_mtime(
-        path,
-        mtime,
-        codex_detail_cache(),
-        read_codex_session_detail_uncached,
-    )
-    .map(|detail| detail.meta.clone())
 }
 
 fn read_codex_session_detail_uncached(
@@ -552,7 +651,9 @@ fn session_id_from_codex_filename(path: &Path) -> Option<String> {
 
 fn cached_jsonl_files(
     root: &Path,
-    cache: &'static RwLock<DirectoryListingCache>,
+    cache: &RwLock<DirectoryListingCache>,
+    meta: &RwLock<MetaCache>,
+    detail: &RwLock<DetailCache>,
 ) -> Arc<Vec<ScannedJsonlFile>> {
     let now = Instant::now();
     if let Ok(cache) = cache.read() {
@@ -564,6 +665,20 @@ fn cached_jsonl_files(
     }
 
     let files = Arc::new(scan_jsonl_files(root));
+    let listed: HashSet<_> = files.iter().map(|file| file.path.as_path()).collect();
+    // A skipped or unreadable directory is not proof of deletion. Check only
+    // unlisted candidates under this root, leaving other scans' entries alone.
+    let keep = |path: &Path| {
+        !path.starts_with(root)
+            || listed.contains(path)
+            || !fs::metadata(path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    };
+    if let Ok(mut meta) = meta.write() {
+        meta.retain(|path, _| keep(path));
+    }
+    if let Ok(mut detail) = detail.write() {
+        detail.retain(keep);
+    }
     if let Ok(mut cache) = cache.write() {
         cache.insert(
             root.to_path_buf(),
@@ -687,7 +802,7 @@ pub fn clear_caches_for_tests() {
     }
     for cache in [claude_detail_cache(), codex_detail_cache()] {
         if let Ok(mut cache) = cache.write() {
-            cache.clear();
+            *cache = DetailCache::default();
         }
     }
     for cache in [
@@ -723,6 +838,8 @@ pub fn set_codex_test_root_for_tests(path: PathBuf) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+    use std::fmt::Write as _;
 
     fn write_fixture(path: &Path, content: &str) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -813,5 +930,157 @@ mod tests {
 
         assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(first.events[0].message_id, "cc-main-1");
+    }
+
+    #[test]
+    fn external_listing_retains_no_timeline_bytes_and_prunes_rotated_paths() {
+        for (is_claude, reader) in [
+            (
+                true,
+                read_claude_code_session_detail_uncached
+                    as fn(&Path, SystemTime) -> Option<JsonlSessionDetail>,
+            ),
+            (false, read_codex_session_detail_uncached),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("archive");
+            for n in 0..1_000 {
+                let id = format!("session-{n}");
+                let timestamp = format!("2026-01-01T00:{:02}:{:02}.000Z", n / 60, n % 60);
+                let mut lines = String::new();
+                if !is_claude {
+                    writeln!(
+                        lines,
+                        "{}",
+                        json!({
+                            "timestamp": timestamp, "type": "session_meta",
+                            "payload": { "id": id, "cwd": "/tmp/proj" }
+                        })
+                    )
+                    .unwrap();
+                }
+                for event in 0..16 {
+                    let line = if is_claude {
+                        // Pairs are content blocks for the same message. The last
+                        // block, not the first, must contribute to timeline totals.
+                        json!({
+                            "type": "assistant", "sessionId": id, "timestamp": timestamp,
+                            "cwd": "/tmp/proj", "message": {
+                                "id": format!("msg-{}", event / 2), "usage": {
+                                    "input_tokens": event, "cache_read_input_tokens": 100, "output_tokens": 5
+                                }
+                            }
+                        })
+                    } else {
+                        json!({
+                            "timestamp": timestamp, "type": "event_msg", "payload": {
+                                "type": "token_count", "info": {
+                                    "model_context_window": 200000, "last_token_usage": {
+                                        "input_tokens": 1500, "cached_input_tokens": 1200,
+                                        "output_tokens": event, "total_tokens": 1500 + event
+                                    }
+                                }
+                            }
+                        })
+                    };
+                    writeln!(lines, "{line}").unwrap();
+                }
+                write_fixture(&root.join(format!("{id}.jsonl")), &lines);
+            }
+            let negative = root.join("no-events.jsonl");
+            write_fixture(&negative, "not an event\n");
+            let reference = scan_jsonl_files(&root)
+                .iter()
+                .filter_map(|file| reader(&file.path, file.mtime).map(|detail| detail.meta))
+                .collect::<Vec<_>>()
+                .tap_sort_newest_first();
+            let directory = RwLock::new(HashMap::new());
+            let meta = RwLock::new(HashMap::new());
+            let detail = RwLock::new(DetailCache::default());
+            let list = || scan_session_dir_at(&root, &directory, &meta, &detail, reader);
+
+            assert_eq!(reference.len(), 1_000);
+            assert_eq!(list(), reference);
+            assert_eq!(detail.read().unwrap().bytes, 0);
+            assert_eq!(meta.read().unwrap().len(), 1_001);
+            for item in [&reference[0], &reference[499], &reference[999]] {
+                let expected = reader(&item.jsonl_path, item.source_mtime).unwrap();
+                let timeline = read_cached_detail(&item.jsonl_path, &detail, reader).unwrap();
+                assert_eq!(*timeline, expected);
+                assert_eq!(timeline.events.len(), if is_claude { 8 } else { 16 });
+                assert_eq!(
+                    timeline
+                        .events
+                        .iter()
+                        .map(|event| event.total_tokens)
+                        .sum::<i64>(),
+                    if is_claude { 904 } else { 24_120 }
+                );
+            }
+
+            let removed = &reference[0].jsonl_path;
+            let held = read_cached_detail(removed, &detail, reader).unwrap();
+            assert_eq!(Arc::strong_count(&held), 2);
+            fs::rename(removed, removed.with_extension("old")).unwrap();
+            fs::remove_file(&negative).unwrap();
+            directory.write().unwrap().clear();
+            assert_eq!(list(), reference[1..]);
+            assert_eq!(Arc::strong_count(&held), 1);
+            assert_eq!(meta.read().unwrap().len(), 999);
+            assert_eq!(detail.read().unwrap().entries.len(), 2);
+        }
+    }
+
+    #[test]
+    fn external_timeline_cache_evicts_by_bytes_and_does_not_keep_oversized_details() {
+        fn timeline(path: &Path, mtime: SystemTime) -> Option<JsonlSessionDetail> {
+            let id = path.to_str()?.to_owned();
+            let mib = if id == "oversized" { 9 } else { 3 };
+            Some(JsonlSessionDetail {
+                meta: JsonlSessionMeta {
+                    session_id: id.clone(),
+                    jsonl_path: path.to_path_buf(),
+                    cwd: String::new(),
+                    created: 0,
+                    modified: 0,
+                    event_count: 1,
+                    source_mtime: mtime,
+                },
+                events: vec![JsonlCacheEvent {
+                    message_id: "m".into(),
+                    session_id: id,
+                    timestamp_ms: 0,
+                    input_tokens: 100,
+                    cache_read: 0,
+                    cache_write: 0,
+                    total_tokens: 100,
+                    model: Some("x".repeat(mib * 1024 * 1024)),
+                    finish: None,
+                    context_limit: None,
+                }],
+            })
+        }
+
+        let cache = RwLock::new(DetailCache::default());
+        let cached = |id, mtime| {
+            read_cached_detail_at_mtime(Path::new(id), mtime, &cache, timeline).unwrap()
+        };
+        let first = cached("first", UNIX_EPOCH);
+        let second = cached("second", UNIX_EPOCH);
+        assert!(Arc::ptr_eq(&second, &cached("second", UNIX_EPOCH)));
+        let third = cached("third", UNIX_EPOCH);
+        assert_eq!(Arc::strong_count(&first), 1);
+        assert_eq!(Arc::strong_count(&second), 2);
+        assert_eq!(Arc::strong_count(&third), 2);
+
+        let oversized = cached("oversized", UNIX_EPOCH);
+        assert_eq!(Arc::strong_count(&oversized), 1);
+        assert_eq!(Arc::strong_count(&second), 2);
+
+        let changed = cached("third", UNIX_EPOCH + Duration::from_secs(1));
+        assert_eq!(Arc::strong_count(&third), 1);
+        assert_eq!(Arc::strong_count(&changed), 2);
+        assert_eq!(cache.read().unwrap().entries.len(), 2);
+        assert!(cache.read().unwrap().bytes <= MAX_CACHED_DETAIL_BYTES);
     }
 }
