@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import {
+    chmodSync,
+    copyFileSync,
     existsSync,
     linkSync,
     lstatSync,
@@ -234,6 +236,65 @@ describe("legacy store import", () => {
         expect(existsSync(target)).toBe(false);
         importLegacyStore(legacy, target, 0);
         expect(markers(target)).toHaveLength(2);
+    });
+
+    describe.skipIf(process.platform === "win32")("an old store in WAL mode", () => {
+        /** The main file alone, which is still in WAL mode, as a finished program leaves it. */
+        const leaveMainFileOnly = (dir: string): string => {
+            const db = new Database(legacy);
+            db.exec("PRAGMA journal_mode=WAL");
+            db.exec("INSERT INTO marker VALUES (3)");
+            db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+            closeQuietly(db);
+            mkdirSync(dir);
+            const path = join(dir, "context.db");
+            copyFileSync(legacy, path);
+            return path;
+        };
+
+        test("is copied when SQLite can't create its companion files, unless a log holds data", () => {
+            const old = leaveMainFileOnly(join(root, "old"));
+            // Also root can't create a file in a folder that isn't there.
+            symlinkSync(join(root, "missing", "shm"), `${old}-shm`);
+            const ordinary = new Database(old);
+            expect(() => ordinary.prepare("SELECT n FROM marker").all()).toThrow();
+            closeQuietly(ordinary);
+
+            writeFileSync(`${old}-wal`, "pages that aren't in the main file");
+            expect(() => importLegacyStore(old, target, 0)).toThrow("could not be copied");
+            expect(readdirSync(targetDir)).toEqual([]);
+
+            resetFailedLegacyImports();
+            rmSync(`${old}-wal`);
+            importLegacyStore(old, target, 0);
+            expect(markers(target)).toEqual([{ n: 1 }, { n: 2 }, { n: 3 }]);
+        });
+
+        // Root may write everywhere.
+        test.skipIf(process.getuid?.() === 0)(
+            "is copied out of a read-only folder, unless a rollback journal holds data",
+            () => {
+                const dir = join(root, "old");
+                const old = leaveMainFileOnly(dir);
+                const journal = `${old}-journal`;
+                writeFileSync(journal, "pages to roll back", { mode: 0o400 });
+                chmodSync(dir, 0o500);
+                try {
+                    expect(() => importLegacyStore(old, target, 0)).toThrow("could not be copied");
+                    expect(readdirSync(targetDir)).toEqual([]);
+                    expect(existsSync(journal)).toBe(true);
+
+                    resetFailedLegacyImports();
+                    chmodSync(dir, 0o700);
+                    rmSync(journal);
+                    chmodSync(dir, 0o500);
+                    importLegacyStore(old, target, 0);
+                    expect(markers(target)).toEqual([{ n: 1 }, { n: 2 }, { n: 3 }]);
+                } finally {
+                    chmodSync(dir, 0o700);
+                }
+            },
+        );
     });
 
     test("removes only temporary copies whose owner is gone", () => {

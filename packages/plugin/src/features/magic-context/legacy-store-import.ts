@@ -14,7 +14,7 @@ import { basename, dirname, join } from "node:path";
 import { getErrorMessage } from "../../shared/error-message";
 import { log } from "../../shared/logger";
 import { isPidAlive, readProcessStartTime } from "../../shared/rpc-utils";
-import { Database, isTransientSqliteError } from "../../shared/sqlite";
+import { Database, isTransientSqliteError, openImmutableDatabase } from "../../shared/sqlite";
 import { closeQuietly } from "../../shared/sqlite-helpers";
 import {
     copyStorageTreeSync,
@@ -156,19 +156,68 @@ function publishWithoutReplacing(
     return true;
 }
 
+/** The write-ahead log or rollback journal beside a store that holds pages for it. */
+function findJournalWithContent(dbPath: string): string | undefined {
+    return [`${dbPath}-wal`, `${dbPath}-journal`].find(
+        (path) => (lstatSync(path, { throwIfNoEntry: false })?.size ?? 0) > 0,
+    );
+}
+
 /**
  * Refuse a write-ahead log or rollback journal that is left where the new store
  * will be. SQLite would apply its pages to the new file and damage it. It is not
  * deleted here, because a process that has just published the store may own it.
  */
 function assertNoOrphanedJournal(targetDbPath: string): void {
-    for (const suffix of ["-wal", "-journal"]) {
-        const path = `${targetDbPath}${suffix}`;
-        const size = lstatSync(path, { throwIfNoEntry: false })?.size ?? 0;
-        if (size > 0 && !isPathTaken(targetDbPath)) {
-            throw new Error(
-                `${path} belongs to a store that is no longer there; move it to another folder too`,
-            );
+    const path = findJournalWithContent(targetDbPath);
+    if (path !== undefined && !isPathTaken(targetDbPath)) {
+        throw new Error(
+            `${path} belongs to a store that is no longer there; move it to another folder too`,
+        );
+    }
+}
+
+/** SQLite could not open or create a file it needs. Bun names the code, Node gives its number. */
+function isSqliteFileAccessError(error: unknown): boolean {
+    const { code, errcode } = error as { code?: unknown; errcode?: unknown };
+    return (
+        (typeof code === "string" && /^SQLITE_(?:CANTOPEN|READONLY)(?:_|$)/.test(code)) ||
+        (typeof errcode === "number" && [8, 14].includes(errcode & 0xff))
+    );
+}
+
+function readLegacyStore(legacyDb: Database): { legacyDb: Database; tables: string[] } {
+    try {
+        return { legacyDb, tables: readTableNames(legacyDb) };
+    } catch (error) {
+        closeQuietly(legacyDb);
+        throw error;
+    }
+}
+
+/**
+ * Open the old store and read its table names. Even to read a store in WAL mode,
+ * SQLite creates companion files beside it when they are missing, which fails in a
+ * folder that can't be written to. Immutable mode needs no such files, but it also
+ * ignores what a log or journal holds, so it is used only when neither holds
+ * anything.
+ */
+function openLegacyStore(
+    legacyDbPath: string,
+    busyTimeoutMs: number,
+): { legacyDb: Database; tables: string[] } {
+    try {
+        const legacyDb = new Database(legacyDbPath, { fileMustExist: true });
+        legacyDb.exec(`PRAGMA busy_timeout=${busyTimeoutMs}`);
+        return readLegacyStore(legacyDb);
+    } catch (error) {
+        if (!isSqliteFileAccessError(error)) throw error;
+        if (findJournalWithContent(legacyDbPath) !== undefined) throw error;
+        try {
+            return readLegacyStore(openImmutableDatabase(legacyDbPath));
+        } catch {
+            // The first error says what is wrong with the file or its folder.
+            throw error;
         }
     }
 }
@@ -185,10 +234,8 @@ function copyLegacyStore(
         targetDbDir,
         `${basename(targetDbPath)}.importing-${process.pid}.${randomBytes(6).toString("hex")}.tmp`,
     );
-    const legacyDb = new Database(legacyDbPath, { fileMustExist: true });
+    const { legacyDb, tables } = openLegacyStore(legacyDbPath, busyTimeoutMs);
     try {
-        legacyDb.exec(`PRAGMA busy_timeout=${busyTimeoutMs}`);
-        const tables = readTableNames(legacyDb);
         // A file without tables holds no data. It is what a first start leaves when
         // it stops before it creates the schema.
         if (tables.length === 0) {
