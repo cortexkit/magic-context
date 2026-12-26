@@ -238,6 +238,7 @@ async fn http_body_and_data_failures_all_trip_the_breaker() {
         // An invalid HTTP status makes reqwest report a transport error.
         (0, "", false),
         (500, "server error", false),
+        (400, "a refused search query", false),
         (200, "", false),
         (200, "not json", false),
         (
@@ -275,4 +276,45 @@ async fn http_body_and_data_failures_all_trip_the_breaker() {
             "{status}: {body}"
         );
     }
+}
+
+/// Upkeep sends stored texts again one at a time when the endpoint refuses a
+/// request for its content, so only that refusal is told apart, and it never
+/// counts against the endpoint.
+#[tokio::test]
+async fn only_a_refusal_of_the_texts_themselves_is_told_apart() {
+    for (status, refused) in [
+        (400, true),
+        (413, true),
+        (422, true),
+        (401, false),
+        (403, false),
+        (404, false),
+        (429, false),
+        (500, false),
+    ] {
+        let server = Endpoint::hanging().await;
+        server.respond(status, "no", false);
+        let provider = server.provider();
+        assert_eq!(
+            provider.try_embed_documents(&["text".into()]).await,
+            Err(if refused {
+                DocumentsFailure::Refused
+            } else {
+                DocumentsFailure::Failed
+            }),
+            "{status}"
+        );
+    }
+    let server = Endpoint::hanging().await;
+    server.respond(422, "too long", false);
+    let provider = server.provider();
+    for _ in 0..4 {
+        assert_eq!(
+            provider.try_embed_documents(&["text".into()]).await,
+            Err(DocumentsFailure::Refused)
+        );
+    }
+    server.respond(200, VALID, false);
+    assert!(provider.embed_query("still admitted").await.is_some());
 }

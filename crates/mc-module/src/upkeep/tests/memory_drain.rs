@@ -37,11 +37,23 @@ impl Fixture {
     }
 
     async fn run(&self, project: Option<&str>, respond: impl Fn(&[String]) -> Reply) -> usize {
+        self.drain(project, MEMORY_PAGE, |texts| {
+            respond(texts).ok_or(DocumentsFailure::Failed)
+        })
+        .await
+    }
+
+    async fn drain(
+        &self,
+        project: Option<&str>,
+        page_size: usize,
+        respond: impl Fn(&[String]) -> Result<Vectors, DocumentsFailure>,
+    ) -> usize {
         drain_memories(
             &self.db,
             project,
             MODEL,
-            MEMORY_PAGE,
+            page_size,
             || self.clock.get(),
             |texts| {
                 let reply = respond(&texts);
@@ -269,4 +281,105 @@ async fn project_and_workspace_drains_stay_in_their_own_scope() {
     assert_eq!(f.run(None, all).await, 69);
     assert_eq!(f.missing(), [&project[..], &other[..]].concat());
     assert_eq!(f.sizes(), [64, 6, 64, 5]);
+}
+
+/// An answer that refuses any request with a text `refused` names.
+fn refusing(
+    refused: impl Fn(&str) -> bool,
+) -> impl Fn(&[String]) -> Result<Vectors, DocumentsFailure> {
+    move |texts| {
+        if texts.iter().any(|text| refused(text)) {
+            Err(DocumentsFailure::Refused)
+        } else {
+            Ok(all(texts).unwrap())
+        }
+    }
+}
+
+/// The number at the end of a [`Fixture::add`] text.
+fn number(text: &str) -> usize {
+    text.rsplit(' ').next().unwrap().parse().unwrap()
+}
+
+#[tokio::test]
+async fn a_refused_page_goes_again_text_by_text_and_the_round_goes_on() {
+    let f = Fixture::new();
+    let ids = f.add(PROJECT, 25);
+    let respond = refusing(|text| number(text) == 3);
+    assert_eq!(f.drain(Some(PROJECT), 10, &respond).await, 24);
+    let split = [1; 10];
+    assert_eq!(f.sizes(), [&[10][..], &split[..], &[10, 5][..]].concat());
+    assert_eq!(f.missing(), [ids[3]]);
+    // The next round asks for the refused text again, once.
+    f.calls.borrow_mut().clear();
+    assert_eq!(f.drain(Some(PROJECT), 10, &respond).await, 0);
+    assert_eq!(f.sizes(), [1]);
+}
+
+#[tokio::test]
+async fn a_round_splits_one_refused_page_and_the_next_round_starts_at_the_second() {
+    let f = Fixture::new();
+    let ids = f.add(PROJECT, 40);
+    // The first page whole, and one text in each of the next two.
+    let respond = refusing(|text| number(text) < 10 || [12, 25].contains(&number(text)));
+    let split = [1; 10];
+    // The first page, text by text; the second page ends the round.
+    assert_eq!(f.drain(Some(PROJECT), 10, &respond).await, 0);
+    assert_eq!(f.sizes(), [&[10][..], &split[..], &[10][..]].concat());
+    // The second page, text by text; the third ends the round.
+    f.calls.borrow_mut().clear();
+    assert_eq!(f.drain(Some(PROJECT), 10, &respond).await, 9);
+    assert_eq!(number(&f.calls.borrow()[0][0]), 10);
+    assert_eq!(f.sizes(), [&[10][..], &split[..], &[10][..]].concat());
+    // The third, and all behind it.
+    f.calls.borrow_mut().clear();
+    assert_eq!(f.drain(Some(PROJECT), 10, &respond).await, 19);
+    assert_eq!(f.missing(), [&ids[..10], &[ids[12], ids[25]][..]].concat());
+    // That round reached the end, so the next one starts at the front.
+    f.calls.borrow_mut().clear();
+    assert_eq!(f.drain(Some(PROJECT), 10, &respond).await, 0);
+    assert_eq!(number(&f.calls.borrow()[0][0]), 0);
+}
+
+#[tokio::test]
+async fn a_round_with_nothing_left_behind_its_start_goes_back_to_the_front() {
+    let f = Fixture::new();
+    let ids = f.add(PROJECT, 20);
+    let respond = refusing(|text| number(text) < 10 || number(text) == 12);
+    assert_eq!(f.drain(Some(PROJECT), 10, &respond).await, 0);
+    // The page the next round would start at is gone, and the endpoint takes
+    // everything now.
+    f.db.with_connection(|conn| {
+        conn.execute(
+            "UPDATE memories SET status = 'archived' WHERE id > ?1",
+            [ids[9]],
+        )
+        .unwrap()
+    });
+    assert_eq!(f.run(Some(PROJECT), all).await, 10);
+}
+
+#[tokio::test]
+async fn a_failure_between_single_texts_keeps_what_came_before_it() {
+    let f = Fixture::new();
+    let ids = f.add(PROJECT, 25);
+    let respond = |texts: &[String]| match texts {
+        [text] if number(text) == 6 => Err(DocumentsFailure::Failed),
+        texts => refusing(|text| number(text) == 3)(texts),
+    };
+    assert_eq!(f.drain(Some(PROJECT), 10, respond).await, 5);
+    assert_eq!(f.sizes(), [10, 1, 1, 1, 1, 1, 1, 1]);
+    assert_eq!(f.missing(), [&[ids[3]][..], &ids[6..]].concat());
+}
+
+#[tokio::test]
+async fn the_time_budget_holds_between_single_texts() {
+    let f = Fixture::new();
+    f.add(PROJECT, 25);
+    let respond = |texts: &[String]| {
+        f.clock.set(f.clock.get() + Duration::from_secs(20));
+        refusing(|text| number(text) == 9)(texts)
+    };
+    assert_eq!(f.drain(Some(PROJECT), 10, respond).await, 2);
+    assert_eq!(f.sizes(), [10, 1, 1]);
 }

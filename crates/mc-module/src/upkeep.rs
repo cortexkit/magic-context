@@ -27,18 +27,18 @@
 //! read, the lock released, the slow work done, and the results written in a
 //! fresh transaction that re-checks what it depends on.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 use crate::context_db::ContextDb;
-use crate::embedding::{encode, Provider};
+use crate::embedding::{encode, DocumentsFailure, Provider};
 
 pub(crate) mod cjk_reindex;
 
@@ -267,9 +267,111 @@ async fn embed_memories(db: &ContextDb, project: Option<&str>, provider: &Provid
         &model_id,
         page_size,
         Instant::now,
-        |texts| async move { provider.embed_documents(&texts).await },
+        |texts| async move { provider.try_embed_documents(&texts).await },
     )
     .await
+}
+
+type Vectors = Vec<Option<Vec<f32>>>;
+
+/// What one page of texts came to.
+struct Page {
+    /// A vector, or none, for each text the requests got to, in order.
+    vectors: Vectors,
+    /// Why the round can't go on behind this page.
+    stop: Option<DocumentsFailure>,
+}
+
+/// Embed a page in one request. When the endpoint refuses the request for its
+/// content and `may_split` allows it, the texts go again one at a time, so a
+/// text it won't take (one over its input limit) keeps only itself from
+/// getting a vector. That costs a request per text, so a round does it for one
+/// page and clears `may_split`; another refused page stops it. `go_on` is
+/// asked before each of those requests, and a page it cuts short has fewer
+/// vectors than texts.
+async fn embed_page<F>(
+    texts: Vec<String>,
+    may_split: &mut bool,
+    go_on: impl Fn() -> bool,
+    embed: &impl Fn(Vec<String>) -> F,
+) -> Page
+where
+    F: Future<Output = Result<Vectors, DocumentsFailure>>,
+{
+    match embed(texts.clone()).await {
+        Ok(vectors) => {
+            return Page {
+                vectors,
+                stop: None,
+            }
+        }
+        // The one text was just sent alone.
+        Err(DocumentsFailure::Refused) if texts.len() == 1 => {
+            return Page {
+                vectors: vec![None],
+                stop: None,
+            }
+        }
+        Err(DocumentsFailure::Refused) if *may_split => *may_split = false,
+        Err(failure) => {
+            return Page {
+                vectors: Vec::new(),
+                stop: Some(failure),
+            }
+        }
+    }
+    let mut vectors = Vec::with_capacity(texts.len());
+    for text in texts {
+        if !go_on() {
+            break;
+        }
+        match embed(vec![text]).await {
+            Ok(answer) => vectors.push(answer.into_iter().next().flatten()),
+            Err(DocumentsFailure::Refused) => vectors.push(None),
+            Err(failure) => {
+                return Page {
+                    vectors,
+                    stop: Some(failure),
+                }
+            }
+        }
+    }
+    Page {
+        vectors,
+        stop: None,
+    }
+}
+
+/// Where rounds stopped at a second refused page, by store, scope and model.
+/// The next round starts at that page, and one that reaches the end starts at
+/// the front again, so texts the endpoint keeps refusing at the front never
+/// hold back what is behind them. It lives only in memory: after a restart a
+/// round starts at the front.
+struct Resume<T>(Mutex<HashMap<(PathBuf, String, String), T>>);
+
+static MEMORY_RESUME: LazyLock<Resume<i64>> = LazyLock::new(Resume::default);
+static COMMIT_RESUME: LazyLock<Resume<(i64, String)>> = LazyLock::new(Resume::default);
+
+impl<T> Default for Resume<T> {
+    fn default() -> Self {
+        Self(Mutex::default())
+    }
+}
+
+impl<T: Clone> Resume<T> {
+    fn get(&self, db: &ContextDb, scope: &str, model_id: &str) -> Option<T> {
+        let key = (db.path.clone(), scope.to_owned(), model_id.to_owned());
+        self.0.lock().expect("resume positions").get(&key).cloned()
+    }
+
+    fn set(&self, db: &ContextDb, scope: &str, model_id: &str, position: Option<T>) {
+        let key = (db.path.clone(), scope.to_owned(), model_id.to_owned());
+        let mut positions = self.0.lock().expect("resume positions");
+        match position {
+            Some(position) => positions.insert(key, position),
+            None => positions.remove(&key),
+        };
+    }
 }
 
 const MISSING_MEMORIES: &str = "FROM memories m
@@ -289,7 +391,7 @@ async fn drain_memories<F>(
     embed: impl Fn(Vec<String>) -> F,
 ) -> usize
 where
-    F: Future<Output = Option<Vec<Option<Vec<f32>>>>>,
+    F: Future<Output = Result<Vectors, DocumentsFailure>>,
 {
     let deadline = now() + MEMORY_DRAIN_DEADLINE;
     let scope = project.unwrap_or("workspace and agent memories");
@@ -297,7 +399,8 @@ where
         "SELECT m.id, m.content, m.normalized_hash {MISSING_MEMORIES}
          AND m.id > ?3 ORDER BY m.id LIMIT ?4"
     );
-    let (mut last_id, mut attempted, mut saved) = (0, 0, 0);
+    let mut last_id = MEMORY_RESUME.get(db, scope, model_id).unwrap_or(0);
+    let (mut attempted, mut saved, mut may_split) = (0, 0, true);
     // Let an in-flight page finish. Charge the row budget for every attempt,
     // not just vectors that were returned and are still valid at save time.
     while attempted < MEMORY_DRAIN_MAX && now() < deadline {
@@ -311,7 +414,15 @@ where
         });
         let rows = match read {
             Ok(rows) if !rows.is_empty() => rows,
-            Ok(_) => return saved,
+            // Nothing is left behind the page an earlier round stopped at.
+            Ok(_) if attempted == 0 && last_id != 0 => {
+                last_id = 0;
+                continue;
+            }
+            Ok(_) => {
+                MEMORY_RESUME.set(db, scope, model_id, None);
+                return saved;
+            }
             Err(error) => {
                 tracing::warn!(%scope, %error, "ck-mc: upkeep could not read memories");
                 return saved;
@@ -319,20 +430,25 @@ where
         };
         // Even a row with no usable vector must not block later ids. The
         // cursor is local so the next round can try the skipped row again.
+        let before = last_id;
         last_id = rows.last().expect("nonempty memory page").0;
         attempted += rows.len();
         let texts = rows.iter().map(|(_, text, _)| text.clone()).collect();
-        let Some(vectors) = embed(texts).await else {
-            return saved;
-        };
-        match db
-            .with_connection(|conn| save_memory_vectors(conn, project, model_id, &rows, vectors))
-        {
+        let page = embed_page(texts, &mut may_split, || now() < deadline, &embed).await;
+        match db.with_connection(|conn| {
+            save_memory_vectors(conn, project, model_id, &rows, page.vectors)
+        }) {
             Ok(count) => saved += count,
             Err(error) => {
                 tracing::warn!(%scope, %error, "ck-mc: upkeep could not save memory vectors");
                 return saved;
             }
+        }
+        if let Some(failure) = page.stop {
+            if failure == DocumentsFailure::Refused {
+                MEMORY_RESUME.set(db, scope, model_id, Some(before));
+            }
+            return saved;
         }
     }
     let remaining = db.with_connection(|conn| {
@@ -481,7 +597,8 @@ fn fail(db: &ContextDb, project: &str, holder: &str, message: String) -> Sweep {
 
 /// Embed the project's commits that have no vector, newest first, in batches,
 /// renewing the lease after each. Stops at the cap, the deadline, a lost
-/// lease, a failed request or a short batch.
+/// lease, a failed request, a second batch the endpoint refuses or a short
+/// batch.
 async fn embed_commits(
     db: &ContextDb,
     project: &str,
@@ -491,31 +608,53 @@ async fn embed_commits(
 ) -> usize {
     let model_id = provider.model_id();
     let deadline = Instant::now() + COMMIT_DRAIN_DEADLINE;
-    let mut total = 0;
+    let embed = |texts: Vec<String>| async move { provider.try_embed_documents(&texts).await };
+    let holds_lease = || {
+        let renewed = db.with_connection(|conn| renew_lease(conn, project, holder, clock()));
+        matches!(renewed, Ok(true))
+    };
+    // The last commit of the batch before, so a commit that got no vector
+    // isn't read again in this round.
+    let mut after = COMMIT_RESUME.get(db, project, &model_id);
+    let (mut total, mut may_split, mut read_any) = (0, true, false);
     while total < COMMIT_DRAIN_MAX && Instant::now() < deadline {
-        let rows = db.with_connection(|conn| -> rusqlite::Result<Vec<(String, String)>> {
+        let rows = db.with_connection(|conn| -> rusqlite::Result<Vec<(String, String, i64)>> {
+            let (time, sha) = after.clone().unzip();
             let mut statement = conn.prepare(
-                "SELECT c.sha, c.message FROM git_commits c \
+                "SELECT c.sha, c.message, c.committed_at FROM git_commits c \
                  LEFT JOIN git_commit_embeddings e \
                      ON e.project_path = c.project_path AND e.sha = c.sha AND e.model_id = ?1 \
                  WHERE c.project_path = ?2 AND e.sha IS NULL \
-                 ORDER BY c.committed_at DESC LIMIT ?3",
+                     AND (?4 IS NULL OR (c.committed_at, c.sha) < (?4, ?5)) \
+                 ORDER BY c.committed_at DESC, c.sha DESC LIMIT ?3",
             )?;
             let rows = statement
-                .query_map(params![model_id, project, COMMIT_BATCH as i64], |row| {
-                    Ok((row.get(0)?, row.get(1)?))
-                })?
+                .query_map(
+                    params![model_id, project, COMMIT_BATCH as i64, time, sha],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?
                 .collect();
             rows
         });
         let Ok(rows) = rows else { break };
-        if rows.is_empty() {
-            break;
-        }
-        let texts: Vec<String> = rows.iter().map(|(_, message)| message.clone()).collect();
-        let Some(vectors) = provider.embed_documents(&texts).await else {
+        let Some((sha, _, time)) = rows.last() else {
+            // Nothing is left behind the batch an earlier sweep stopped at.
+            if !read_any && after.take().is_some() {
+                continue;
+            }
+            COMMIT_RESUME.set(db, project, &model_id, None);
             break;
         };
+        read_any = true;
+        let before = after.replace((*time, sha.clone()));
+        let texts = rows.iter().map(|(_, message, _)| message.clone()).collect();
+        let page = embed_page(
+            texts,
+            &mut may_split,
+            || Instant::now() < deadline && holds_lease(),
+            &embed,
+        )
+        .await;
         let now = clock();
         let saved = db.with_connection(|conn| -> rusqlite::Result<usize> {
             let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -527,7 +666,7 @@ async fn embed_commits(
                      ON CONFLICT(project_path, sha, model_id) DO UPDATE SET \
                      embedding = excluded.embedding, created_at = excluded.created_at",
                 )?;
-                for ((sha, _), vector) in rows.iter().zip(vectors) {
+                for ((sha, ..), vector) in rows.iter().zip(page.vectors) {
                     if let Some(vector) = vector {
                         saved += statement.execute(params![
                             project,
@@ -544,8 +683,17 @@ async fn embed_commits(
         });
         let Ok(saved) = saved else { break };
         total += saved;
-        let renewed = db.with_connection(|conn| renew_lease(conn, project, holder, clock()));
-        if saved == 0 || !matches!(renewed, Ok(true)) || rows.len() < COMMIT_BATCH {
+        if let Some(failure) = page.stop {
+            if failure == DocumentsFailure::Refused {
+                COMMIT_RESUME.set(db, project, &model_id, before);
+            }
+            break;
+        }
+        if !holds_lease() {
+            break;
+        }
+        if rows.len() < COMMIT_BATCH {
+            COMMIT_RESUME.set(db, project, &model_id, None);
             break;
         }
     }
@@ -1030,6 +1178,15 @@ mod tests {
     /// An embeddings endpoint answering one vector per input, counting
     /// requests and the inputs they carried.
     async fn endpoint() -> (String, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        endpoint_refusing(400, |_| false).await
+    }
+
+    /// [`endpoint`], answering `status` to a request that carries a text
+    /// `refused` names.
+    async fn endpoint_refusing(
+        status: u16,
+        refused: impl Fn(&str) -> bool + Send + 'static,
+    ) -> (String, Arc<AtomicUsize>, Arc<AtomicUsize>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -1067,6 +1224,18 @@ mod tests {
                 let count = request["input"].as_array().map_or(0, Vec::len);
                 request_count.fetch_add(1, Ordering::SeqCst);
                 input_count.fetch_add(count, Ordering::SeqCst);
+                let refuse = request["input"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|text| refused(text.as_str().unwrap()));
+                if refuse {
+                    let response = format!(
+                        "HTTP/1.1 {status} No\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    continue;
+                }
                 let data: Vec<_> = (0..count)
                     .map(|index| serde_json::json!({"index": index, "embedding": [1.0, index as f64]}))
                     .collect();
@@ -1701,6 +1870,177 @@ mod tests {
             rows
         });
         assert_eq!(kept, newest_two);
+    }
+
+    /// The messages of the commits that have no vector.
+    fn unembedded(db: &ContextDb) -> Vec<String> {
+        db.with_connection(|conn| {
+            conn.prepare(
+                "SELECT trim(message) FROM git_commits
+                  WHERE sha NOT IN (SELECT sha FROM git_commit_embeddings) ORDER BY message",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+        })
+    }
+
+    /// An endpoint refuses a whole request for one text over its input limit.
+    /// Every other memory and commit still gets its vector, and each round
+    /// asks for the refused text again.
+    #[tokio::test]
+    async fn one_refused_text_keeps_only_itself_from_getting_a_vector() {
+        for status in [400, 413, 422] {
+            let dir = scratch("refused");
+            let db = database(&dir);
+            let now = 1_800_000_000_000;
+            let repo = imported_repository(&dir, 20, now / 1000 - 3600);
+            let (url, requests, _) = endpoint_refusing(status, |text| {
+                text == "Rule 3." || text.starts_with("commit 0010")
+            })
+            .await;
+            let ids: Vec<i64> = (0..25)
+                .map(|index| add_memory(&db, PROJECT, &format!("Rule {index}."), "active"))
+                .collect();
+            let plan = Plan {
+                memory: true,
+                embedding: Some(Provider::for_test(&url, "mock-embed")),
+                git: Some(GitIndexing {
+                    since_days: 3650,
+                    max_commits: 2000,
+                }),
+            };
+            let report = run_project(&db, PROJECT, &repo, &plan, &|| now).await;
+            assert_eq!(report.memories_embedded, 24, "{status}");
+            assert!(
+                matches!(report.sweep, Some(Sweep::Indexed { embedded: 19, .. })),
+                "{status}: {report:?}"
+            );
+            // Three pages of memories, two of commits, and the first page of
+            // each once more, text by text.
+            assert_eq!(requests.load(Ordering::SeqCst), 3 + 10 + 2 + 16);
+            assert_eq!(
+                count(
+                    &db,
+                    &format!(
+                        "SELECT COUNT(*) FROM memory_embeddings WHERE memory_id = {}",
+                        ids[3]
+                    )
+                ),
+                0
+            );
+            assert_eq!(unembedded(&db), ["commit 0010"]);
+            let later = now + SWEEP_COOLDOWN_MS;
+            run_project(&db, PROJECT, &repo, &plan, &|| later).await;
+            assert_eq!(requests.load(Ordering::SeqCst), 31 + 2);
+        }
+    }
+
+    /// Only a refusal of the content is worth asking again for each text. Any
+    /// other failure would meet them all, so it ends the round at once.
+    #[tokio::test]
+    async fn any_other_failure_ends_the_round_after_one_request() {
+        for status in [401, 403, 404, 429, 500] {
+            let dir = scratch("failing");
+            let db = database(&dir);
+            let (url, requests, _) = endpoint_refusing(status, |_| true).await;
+            for index in 0..25 {
+                add_memory(&db, PROJECT, &format!("Rule {index}."), "active");
+            }
+            let plan = Plan {
+                memory: true,
+                embedding: Some(Provider::for_test(&url, "mock-embed")),
+                git: None,
+            };
+            let report = run_project(&db, PROJECT, &dir, &plan, &|| 1).await;
+            assert_eq!(report.memories_embedded, 0);
+            assert_eq!(requests.load(Ordering::SeqCst), 1, "{status}");
+        }
+    }
+
+    /// The newest commits are all ones the endpoint refuses, more than one
+    /// batch of them. The older ones still get their vectors: a sweep stops at
+    /// the second refused batch, and the next one starts there.
+    #[tokio::test]
+    async fn refused_commits_at_the_front_do_not_starve_older_ones() {
+        let dir = scratch("refused-front");
+        let db = database(&dir);
+        let now = 1_800_000_000_000;
+        let commits: Vec<Commit> = (0..60)
+            .map(|index| Commit {
+                sha: format!("{index:040x}"),
+                message: format!("commit {index:04}"),
+                author: None,
+                committed_at_ms: now - index * 60_000,
+            })
+            .collect();
+        db.with_connection(|conn| store_commits(conn, PROJECT, &commits, 2000, now))
+            .unwrap();
+        let holder = "ck-mc-test-holder";
+        db.with_connection(|conn| acquire_lease(conn, PROJECT, holder, now))
+            .unwrap();
+        // The first two batches whole, and one commit of the third.
+        let refused = |text: &str| text < "commit 0032" || text == "commit 0040";
+        let (url, requests, _) = endpoint_refusing(400, refused).await;
+        let provider = Provider::for_test(&url, "mock-embed");
+        let mut sweeps = Vec::new();
+        for _ in 0..4 {
+            let saved = embed_commits(&db, PROJECT, holder, &provider, &|| now).await;
+            sweeps.push((saved, requests.swap(0, Ordering::SeqCst)));
+        }
+        assert_eq!(
+            sweeps,
+            [
+                // The first batch, text by text, and the second once.
+                (0, 1 + 16 + 1),
+                // The second batch, text by text, and the third once.
+                (0, 1 + 16 + 1),
+                // The third batch, text by text, and the rest.
+                (15 + 12, 1 + 16 + 1),
+                // From the front again: only refused ones are left.
+                (0, 1 + 16 + 1),
+            ]
+        );
+        let left = unembedded(&db);
+        assert_eq!(left.len(), 33);
+        assert!(left.iter().all(|message| refused(message)), "{left:?}");
+    }
+
+    /// A batch sent text by text takes longer, so the sweep's lease is renewed
+    /// between the texts, and a sweep that lost it sends no more.
+    #[tokio::test]
+    async fn a_sweep_that_loses_its_lease_stops_between_refused_texts() {
+        let dir = scratch("refused-lease");
+        let db = database(&dir);
+        let now = 1_800_000_000_000;
+        let commits: Vec<Commit> = (0..16)
+            .map(|index| Commit {
+                sha: format!("{index:040x}"),
+                message: format!("commit {index:04}"),
+                author: None,
+                committed_at_ms: now - index * 60_000,
+            })
+            .collect();
+        db.with_connection(|conn| store_commits(conn, PROJECT, &commits, 2000, now))
+            .unwrap();
+        let holder = "ck-mc-test-holder";
+        db.with_connection(|conn| acquire_lease(conn, PROJECT, holder, now))
+            .unwrap();
+        let (url, requests, _) = endpoint_refusing(400, |text| text == "commit 0000").await;
+        let provider = Provider::for_test(&url, "mock-embed");
+        // Every second look at the clock is almost a lease later, so only
+        // renewing at each text keeps the lease. The seventh look is past
+        // its end.
+        let looks = AtomicI64::new(0);
+        let clock = || {
+            let look = looks.fetch_add(1, Ordering::SeqCst);
+            now + look / 2 * (LEASE_TTL_MS - 1) + if look < 6 { 0 } else { LEASE_TTL_MS }
+        };
+        embed_commits(&db, PROJECT, holder, &provider, &clock).await;
+        // The batch, and one text at each of the first six looks.
+        assert_eq!(requests.load(Ordering::SeqCst), 1 + 6);
     }
 
     /// Two projects can be clones of one repository (a fork, or a clone

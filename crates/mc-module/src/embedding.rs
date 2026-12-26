@@ -106,6 +106,18 @@ pub(crate) enum SearchFailure {
     Budget,
 }
 
+/// Why no vectors came back for a batch of stored texts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DocumentsFailure {
+    /// The provider answered and refused what the request carries, such as a
+    /// text over its input limit. The same texts sent one at a time may pass,
+    /// all but the one it refuses.
+    Refused,
+    /// Anything else: a timeout, a rate limit, a refused key, a network or
+    /// server error. Every other text would fail the same way now.
+    Failed,
+}
+
 pub(crate) fn remote_selected(embedding: &Value) -> bool {
     embedding["provider"].as_str() == Some("openai-compatible")
 }
@@ -347,9 +359,22 @@ impl Provider {
     /// `None` slot when only that text came back unusable. A failed batch is
     /// simply tried again on the next upkeep run.
     pub async fn embed_documents(&self, texts: &[String]) -> Option<Vec<Option<Vec<f32>>>> {
+        self.try_embed_documents(texts).await.ok()
+    }
+
+    /// [`Self::embed_documents`], with why the whole request failed. A Synapse
+    /// module never refuses a request for its texts: each is cut to a length
+    /// its lane always takes.
+    pub(crate) async fn try_embed_documents(
+        &self,
+        texts: &[String],
+    ) -> Result<Vec<Option<Vec<f32>>>, DocumentsFailure> {
         match self {
             Self::Http(http) => http.embed_documents(texts).await,
-            Self::Synapse(provider) => provider.documents(texts).await,
+            Self::Synapse(provider) => provider
+                .documents(texts)
+                .await
+                .ok_or(DocumentsFailure::Failed),
         }
     }
 }
@@ -562,13 +587,16 @@ impl Http {
     }
 
     /// Embed stored texts (memories, commit messages), one slot per text in
-    /// order. `None` when the whole request failed; a `None` slot when only
+    /// order, or why the whole request failed; a `None` slot when only
     /// that text came back unusable. As the plugin's passage batches: each
     /// text gets the document prefix and is cut at the model's full input
     /// limit, and a blank text is sent as one space, which every provider
     /// accepts. A failed or rate-limited batch is simply tried again on the
     /// next upkeep run.
-    pub async fn embed_documents(&self, texts: &[String]) -> Option<Vec<Option<Vec<f32>>>> {
+    pub async fn embed_documents(
+        &self,
+        texts: &[String],
+    ) -> Result<Vec<Option<Vec<f32>>>, DocumentsFailure> {
         let prefix = self.document_prefix();
         let budget = self
             .max_input_tokens
@@ -585,9 +613,14 @@ impl Http {
                 input
             })
             .collect();
-        self.request(inputs, self.input_type.as_deref(), true, self.fetch_timeout)
-            .await
-            .0
+        let (vectors, ended) = self
+            .request(inputs, self.input_type.as_deref(), true, self.fetch_timeout)
+            .await;
+        vectors.ok_or(if matches!(ended, "refused" | "refused,probe") {
+            DocumentsFailure::Refused
+        } else {
+            DocumentsFailure::Failed
+        })
     }
 
     /// One `/embeddings` request, without redirects or proxies, and a word on
@@ -658,6 +691,13 @@ impl Http {
                 (None, outcome("rate_limited", "rate_limited,probe"))
             }
             Ok(Err(RequestFailure::Budget)) => (None, crate::spend::SKIPPED),
+            // The endpoint works, it only won't take these texts, so this
+            // doesn't count against it: several long texts in a row must not
+            // stop the requests of every other text and search.
+            Ok(Err(RequestFailure::Refused)) => {
+                tracing::warn!(operation = %what, "ck-mc: embedding failed or timed out");
+                (None, outcome("refused", "refused,probe"))
+            }
             Ok(Err(RequestFailure::Unavailable | RequestFailure::Unauthorized)) => {
                 tracing::warn!(operation = %what, "ck-mc: embedding failed or timed out");
                 attempt.failure();
@@ -722,6 +762,9 @@ impl Http {
                 // A 429 is healthy backpressure, even if its body never finishes.
                 429 => RequestFailure::RateLimited,
                 401 => RequestFailure::Unauthorized,
+                // Stored texts can be sent again one at a time. A search has
+                // one query, and an endpoint that refuses it counts as failed.
+                400 | 413 | 422 if background => RequestFailure::Refused,
                 _ => RequestFailure::Unavailable,
             });
         }
@@ -746,6 +789,8 @@ impl Http {
 
 enum RequestFailure {
     Budget,
+    /// The endpoint refused what a request for stored texts carries.
+    Refused,
     RateLimited,
     Unavailable,
     /// HTTP 401: the key was refused. A vault key is read again and the
