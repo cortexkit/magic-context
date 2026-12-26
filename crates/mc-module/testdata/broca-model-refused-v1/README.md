@@ -1,7 +1,7 @@
 # A message whose model can't be used
 
 Two reasons for which Model Runner refuses a message for good, and how each looks to a program that
-sent it or shows the chat. From release 0.4.290 on. Before, both had the code `open_failed`, and
+sent it or shows the chat. These examples come from the 0.4.291 candidate. Before, both had the code `open_failed`, and
 nothing said which model or provider was meant.
 
 - `provider_not_signed_in.*`: the provider has no login left in the vault. Here somebody removed the
@@ -30,5 +30,5 @@ words can change.
 
 The replies come from Model Runner's real serve connection with a stand-in for the vault and the
 provider. The chat, its text and the names are synthetic; ids, digests and times are those of the
-recording. The sentence in `provider_not_signed_in.*` was made plainer after the recording and
-replaced in these files by hand; everything else is as it was sent.
+recording. All twelve replies and streams are as sent. Compared with the first sample set, only
+the time of the last change, the log incarnation and the digests differ.
