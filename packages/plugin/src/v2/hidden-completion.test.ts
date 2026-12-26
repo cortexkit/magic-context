@@ -2435,10 +2435,19 @@ describe("OpenCode 2 hidden child completion", () => {
             name: "discards a restarted XML answer before joining the third reply",
             texts: [
                 '<compartment start="1">stale',
-                ' \n<compartment start="2">new',
+                ' \n<compartment start="1">new',
                 " answer</compartment>",
             ],
-            expected: ' \n<compartment start="2">new answer</compartment>',
+            expected: ' \n<compartment start="1">new answer</compartment>',
+        },
+        {
+            name: "joins a continuation that opens with the next compartment",
+            texts: [
+                '<compartment start="1" end="8">first</compartment>',
+                '\n<compartment start="9" end="12">second</compartment>',
+            ],
+            expected:
+                '<compartment start="1" end="8">first</compartment>\n<compartment start="9" end="12">second</compartment>',
         },
         {
             name: "discards a restarted JSON answer",

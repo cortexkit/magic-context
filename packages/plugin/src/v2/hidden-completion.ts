@@ -479,10 +479,12 @@ function assistantText(row: StoreRow<"assistant">): string | null {
 }
 
 function replyOpening(text: string): string {
-    // A restart repeats the opening XML tag name, first JSON object key, or first
-    // line of plain text, ignoring leading whitespace. A bare JSON brace is not enough.
+    // A restart repeats the opening XML tag with its first attribute, the first JSON
+    // object key, or the first line of plain text, ignoring leading whitespace. The
+    // attribute tells `<compartment start="1"` from the next one, `start="9"`, which a
+    // reply without the outer tags goes on with. A bare JSON brace is not enough.
     const trimmed = text.trimStart();
-    const tag = /^<([\w:.-]+)(?=[\s/>])/.exec(trimmed)?.[1];
+    const tag = /^<([\w:.-]+(?:\s+[\w:.-]+\s*=\s*"[^"]*")?)(?=[\s/>])/.exec(trimmed)?.[1];
     if (tag !== undefined) return `xml:${tag}`;
     const key = /^\{\s*("(?:[^"\\]|\\.)*")\s*:/.exec(trimmed)?.[1];
     if (key !== undefined) return `json:${key}`;
