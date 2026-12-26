@@ -82,6 +82,11 @@ pub const SHAPES: &[(i64, &str)] = &[
         122,
         "e5f2f73e7feebdc3cfbe6071064dbda4d3a52187eefc14539a9c8921176b97b1",
     ),
+    // The summary word index is rebuilt from the carried summaries.
+    (
+        123,
+        "e5f2f73e7feebdc3cfbe6071064dbda4d3a52187eefc14539a9c8921176b97b1",
+    ),
 ];
 
 /// The shape of every version before 122.

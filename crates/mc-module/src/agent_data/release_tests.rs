@@ -283,11 +283,11 @@ async fn move_release_journal_matches_the_legacy_bytes() {
     assert_eq!(body.matches(&token).count(), 1);
     let with_legacy_baseline = body.replacen(&token, &format!("\"baseline\": \"{raw}\""), 1);
     let old = include_str!("../../testdata/agent-data-legacy-move-journal.json");
-    // Schema 122 changes the snapshot header and adds the line with the
-    // chat's numbers, hence its length and both digests. No other current
-    // journal bytes should differ from the legacy witness.
+    // The snapshot header names the current schema. The body adds a line
+    // with the chat's memory and note numbers, changing its length and both
+    // digests. No other journal bytes should differ from the legacy witness.
     let expected = old
-        .replace("context.db/119", "context.db/122")
+        .replace("context.db/119", "context.db/123")
         .replace("2872", "2960")
         .replace(
             "3b7990fab921039df430dfa91de863ef262e297c8323d55497526bdbe09a444f",
