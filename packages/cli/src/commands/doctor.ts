@@ -21,6 +21,7 @@ import {
 } from "../lib/database-access";
 import { resolveAdaptersForCommand } from "../lib/harness-select";
 import { confirm, intro, log, outro, selectMany, spinner } from "../lib/prompts";
+import { describeSharedStorageFolder } from "../lib/shared-storage-folder";
 import {
     hasV22Command,
     runV22BackfillCommands,
@@ -84,6 +85,15 @@ export async function runDoctor(options: RunDoctorOptions): Promise<number> {
             options,
         );
         if (result.handled) return result.exitCode;
+    }
+
+    try {
+        const open = describeSharedStorageFolder(getMagicContextStorageDir());
+        if (open) log.warn(open);
+    } catch (error) {
+        log.warn(
+            `Data folder check unavailable: ${error instanceof Error ? error.message : String(error)}`,
+        );
     }
 
     try {

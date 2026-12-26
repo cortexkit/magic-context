@@ -46,6 +46,7 @@ import { closeQuietly } from "../../shared/sqlite-helpers";
 import { importPluginModule } from "../../shared/stale-plugin-build";
 import {
     ensureStorageDirectorySync,
+    type LinkedRootSkip,
     shouldEnforcePrivateStoragePermissions,
     tightenStorageTreeSync,
     writeStorageFileSync,
@@ -233,9 +234,7 @@ function ensureSecureStorageDir(dir: string, dbPath: string): void {
     }
 }
 
-function describeLinkedStorageSkip(
-    reason: "filesystem-root" | "home-folder" | "mount-point" | number,
-): string {
+export function describeLinkedStorageSkip(reason: LinkedRootSkip): string {
     switch (reason) {
         case "filesystem-root":
             return "it is a filesystem root";
@@ -283,12 +282,10 @@ function tightenStorageTree(dbPath: string, reportResolvedLink = false): void {
         if (reportResolvedLink) {
             const { path: linkPath, target: targetPath } = rootLink;
             log(
-                `[magic-context] linked storage folder ${linkPath} -> ${targetPath} was not made private because ${describeLinkedStorageSkip(rootLink.skipped)}. Move the store to a folder of its own so Magic Context can protect it.`,
+                `[magic-context] linked storage folder ${linkPath} -> ${targetPath} was not made private because ${describeLinkedStorageSkip(rootLink.skipped)}. Only Magic Context's own files in it are private. Move the store to a folder of its own so Magic Context can protect the folder too.`,
             );
         }
-        return;
-    }
-    if (rootLink && reportResolvedLink) {
+    } else if (rootLink && reportResolvedLink) {
         log(`[magic-context] resolved storage root link ${rootLink.path} -> ${rootLink.target}`);
     }
     log(`[magic-context] storage permission tightening failures=${failures}`);

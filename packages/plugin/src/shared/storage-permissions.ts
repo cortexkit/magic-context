@@ -84,6 +84,32 @@ export const MAGIC_CONTEXT_STORAGE_ENTRIES: readonly (string | RegExp)[] = [
     /^context\.db\.recovering-\d{8}T\d{9}Z-[1-9]\d*(?:-[1-9]\d{0,3})?(?:\.(?:count-source|recover-source|(?:fresh\.)?db)(?:-wal|-shm)?|\.sql)$/,
 ];
 
+/** What the plugins write into the folder of one host below `logs`. */
+const HOST_LOG_ENTRIES: readonly RegExp[] = [/^magic-context\.log(?:\.|$)/, /^historian$/];
+
+/**
+ * Folders whose names other programs use too, with the entries that Magic
+ * Context creates in each. In a data folder that it shares with other files, a
+ * folder called `backups` can belong to somebody else, so only these entries
+ * count as Magic Context's. `models` is empty on purpose: it holds public
+ * downloads, and nothing in it is private.
+ */
+const COMMONLY_NAMED_FOLDERS: ReadonlyMap<string, readonly RegExp[]> = new Map([
+    ["models", []],
+    ["logs", [/^magic-context\.(?:.*\.)?log(?:\.|$)/]],
+    ["logs/opencode", HOST_LOG_ENTRIES],
+    ["logs/opencode2", HOST_LOG_ENTRIES],
+    ["logs/pi", HOST_LOG_ENTRIES],
+    ["logs/omp", HOST_LOG_ENTRIES],
+    [
+        "backups",
+        [/^(?:git-fts-map-[A-Za-z0-9]{6}|(?:repair-history|single-store)-\d{4}-\d{2}-.*Z)$/],
+    ],
+    ["config-backups", [/\.?(?:user|project-[a-f0-9]{12})\.(?:s\d{20}\..*|lock)$/]],
+    ["heap-snapshots", [/^\d{4}-\d{2}-.*Z-\d+\.heapsnapshot$/]],
+    ["rpc", [/^[a-f0-9]{16}$/]],
+]);
+
 /**
  * Storage roots and their configured aliases. When a writer finds a loose
  * mode in the tree, it deletes the marker file that certifies the tree as
@@ -347,30 +373,115 @@ function readStoragePermissionCertificate(marker: string): Stats | undefined {
     }
 }
 
-type LinkedRootSkip = "filesystem-root" | "home-folder" | "mount-point" | number;
+/** Why a linked data folder can't be made private as a whole; a number counts foreign entries. */
+export type LinkedRootSkip = "filesystem-root" | "home-folder" | "mount-point" | number;
 
-function inspectLinkedStorageRoot(
+function isStorageEntryName(name: string): boolean {
+    return MAGIC_CONTEXT_STORAGE_ENTRIES.some((entry) =>
+        typeof entry === "string" ? entry === name : entry.test(name),
+    );
+}
+
+function linkedRootSkip(
     root: string,
     rootStat: Stats,
-): { skipped: LinkedRootSkip } | { entries: string[] } {
+    entries: readonly string[],
+): LinkedRootSkip | undefined {
     const parent = dirname(root);
-    if (root === parent) return { skipped: "filesystem-root" };
+    if (root === parent) return "filesystem-root";
     try {
-        if (root === realpathSync(homedir())) return { skipped: "home-folder" };
+        if (root === realpathSync(homedir())) return "home-folder";
     } catch (error) {
         // A missing home cannot be the existing target. Other errors prevent the safety check.
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
-    if (lstatSync(parent).dev !== rootStat.dev) return { skipped: "mount-point" };
-    const entries = readdirSync(root);
-    const foreignEntries = entries.filter(
-        (name) =>
-            name !== ".DS_Store" &&
-            !MAGIC_CONTEXT_STORAGE_ENTRIES.some((entry) =>
-                typeof entry === "string" ? entry === name : entry.test(name),
-            ),
-    ).length;
-    return foreignEntries === 0 ? { entries } : { skipped: foreignEntries };
+    if (lstatSync(parent).dev !== rootStat.dev) return "mount-point";
+    const foreign = entries.filter((name) => name !== ".DS_Store" && !isStorageEntryName(name));
+    return foreign.length > 0 ? foreign.length : undefined;
+}
+
+/**
+ * Visit Magic Context's own entries in a folder it shares with other files, and
+ * nothing else. `visit` receives whether to go on into the entry: a commonly
+ * named folder is visited without that, and only when everything in it is ours.
+ */
+function visitOwnEntries(
+    root: string,
+    entries: readonly string[],
+    visit: (entryPath: string, recursive: boolean) => void,
+): void {
+    /** Returns whether the folder holds only Magic Context's entries. */
+    const visitCommonFolder = (name: string, own: readonly RegExp[]): boolean => {
+        const folder = join(root, name);
+        let children: string[];
+        try {
+            // Not ours: a link, a file with this name, or a folder we can't even list.
+            if (!lstatSync(folder).isDirectory()) return false;
+            children = readdirSync(folder).filter((child) => child !== ".DS_Store");
+        } catch {
+            return false;
+        }
+        let onlyOurs = children.length > 0;
+        for (const child of children) {
+            const nested = COMMONLY_NAMED_FOLDERS.get(`${name}/${child}`);
+            if (nested) onlyOurs = visitCommonFolder(`${name}/${child}`, nested) && onlyOurs;
+            else if (own.some((pattern) => pattern.test(child))) visit(join(folder, child), true);
+            else onlyOurs = false;
+        }
+        if (onlyOurs) visit(folder, false);
+        return onlyOurs;
+    };
+    for (const name of entries) {
+        if (!isStorageEntryName(name)) continue;
+        const common = COMMONLY_NAMED_FOLDERS.get(name);
+        if (common) visitCommonFolder(name, common);
+        else visit(join(root, name), true);
+    }
+}
+
+function isOpenToOthers(stat: Stats): boolean {
+    return !stat.isSymbolicLink() && (stat.mode & 0o077) !== 0;
+}
+
+export interface SharedStorageFolder {
+    /** The real folder behind the link. */
+    target: string;
+    reason: LinkedRootSkip;
+    /** Magic Context's own files and folders in it that other accounts can still open. */
+    openEntries: number;
+}
+
+/**
+ * The linked data folder that Magic Context can't close to other accounts, or
+ * undefined when there is none or it is closed already. Changes nothing.
+ */
+export function inspectSharedStorageFolder(directory: string): SharedStorageFolder | undefined {
+    if (process.platform === "win32" || !shouldEnforcePrivateStoragePermissions()) return;
+    const link = resolve(directory);
+    if (!lstatSync(link, { throwIfNoEntry: false })?.isSymbolicLink()) return;
+    const target = realpathSync(link);
+    const stat = lstatSync(target);
+    // Nobody else can enter the folder, so nothing in it is open either.
+    if (!stat.isDirectory() || !isOpenToOthers(stat)) return;
+    const entries = readdirSync(target);
+    const reason = linkedRootSkip(target, stat, entries);
+    if (reason === undefined) return;
+    let openEntries = 0;
+    const isReachable = (entryPath: string): boolean => {
+        for (let folder = dirname(entryPath); folder !== target; folder = dirname(folder))
+            if (!isOpenToOthers(lstatSync(folder))) return false;
+        return true;
+    };
+    const count = (entryPath: string, recursive: boolean): void => {
+        const entry = lstatSync(entryPath, { throwIfNoEntry: false });
+        // Files in a closed folder can't be reached, whatever their own mode is.
+        if (!entry || !isOpenToOthers(entry) || !isReachable(entryPath)) return;
+        openEntries++;
+        if (recursive && entry.isDirectory())
+            for (const child of readdirSync(entryPath)) count(join(entryPath, child), true);
+    };
+    visitOwnEntries(target, entries, count);
+    return { target, reason, openEntries };
 }
 
 type StoragePermissionCheck = {
@@ -381,7 +492,11 @@ type StoragePermissionCheck = {
         | { path: string; failure: string; nonDirectoryTarget?: string };
 };
 
-/** Tighten existing entries during startup. Follow a linked storage root, but no links inside it. */
+/**
+ * Tighten existing entries during startup. Follow a linked storage root, but no
+ * links inside it. In a linked root that Magic Context doesn't have to itself,
+ * tighten only its own entries.
+ */
 export function tightenStorageTreeSync(
     directory: string,
     dbPath = join(directory, "context.db"),
@@ -395,6 +510,7 @@ export function tightenStorageTreeSync(
     let rootStat: Stats | undefined;
     let rootLink: StoragePermissionCheck["rootLink"];
     let linkedEntries: string[] | undefined;
+    let skipped: LinkedRootSkip | undefined;
     try {
         rootStat = lstatSync(root);
     } catch {
@@ -405,15 +521,8 @@ export function tightenStorageTreeSync(
             root = realpathSync(startupPath);
             rootStat = lstatSync(root);
             if (rootStat.isDirectory() && enforce) {
-                const eligibility = inspectLinkedStorageRoot(root, rootStat);
-                if ("skipped" in eligibility) {
-                    return {
-                        tightened: 0,
-                        failures: 0,
-                        rootLink: { path: startupPath, target: root, skipped: eligibility.skipped },
-                    };
-                }
-                linkedEntries = eligibility.entries;
+                linkedEntries = readdirSync(root);
+                skipped = linkedRootSkip(root, rootStat, linkedEntries);
             }
         } catch (error) {
             if (!enforce) return { tightened: 0, failures: 0 };
@@ -432,7 +541,7 @@ export function tightenStorageTreeSync(
                 },
             };
         }
-        rootLink = { path: startupPath, target: root };
+        rootLink = { path: startupPath, target: root, ...(skipped !== undefined && { skipped }) };
         // Check the DB and sidecars in the same directory as the walk and marker,
         // even if the configured link is redirected during the check.
         dbPath = join(root, basename(dbPath));
@@ -460,8 +569,10 @@ export function tightenStorageTreeSync(
     let certificate: Stats | undefined;
     let discardMarker = false;
     try {
-        certificate = readStoragePermissionCertificate(marker);
-        discardMarker = certificate === undefined;
+        if (skipped === undefined) {
+            certificate = readStoragePermissionCertificate(marker);
+            discardMarker = certificate === undefined;
+        }
     } catch (error) {
         discardMarker = (error as NodeJS.ErrnoException).code !== "ENOENT";
     }
@@ -555,6 +666,13 @@ export function tightenStorageTreeSync(
             visit(join(entryPath, entry));
         }
     };
+    if (skipped !== undefined && linkedEntries) {
+        // The folder also belongs to somebody else: leave its own mode alone and
+        // touch only our entries. A certificate would vouch for the whole tree, so
+        // this check runs at every start.
+        visitOwnEntries(root, linkedEntries, visit);
+        return { tightened, failures, rootLink };
+    }
     if (certificate) {
         visit(root, false, false, rootStat);
         visit(dbPath, false, true);

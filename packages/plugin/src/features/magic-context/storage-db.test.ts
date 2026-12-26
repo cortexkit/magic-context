@@ -384,7 +384,7 @@ describe("explicit shared storage resolution", () => {
     );
 
     it.skipIf(process.platform === "win32")(
-        "leaves a linked folder with foreign entries alone even after the store is created",
+        "protects only its own store in a linked folder with foreign entries",
         async () => {
             const root = realpathSync(makeTempDir("storage-db-mixed-linked-"));
             const target = join(root, "target");
@@ -410,11 +410,10 @@ describe("explicit shared storage resolution", () => {
                 chmodSync(database, 0o644);
                 const modeSnapshot = () =>
                     [target, database, cache, foreign].map((file) => statSync(file).mode & 0o777);
-                const looseModes = [0o755, 0o644, 0o755, 0o755];
-                expect(modeSnapshot()).toEqual(looseModes);
+                expect(modeSnapshot()).toEqual([0o755, 0o644, 0o755, 0o755]);
                 for (let start = 0; start < 3; start++) {
                     expect(openDatabase(join(alias, "context.db"))).not.toBeNull();
-                    expect(modeSnapshot()).toEqual(looseModes);
+                    expect(modeSnapshot()).toEqual([0o755, 0o600, 0o755, 0o755]);
                     expect(existsSync(marker)).toBe(false);
                     await closeDatabase();
                 }

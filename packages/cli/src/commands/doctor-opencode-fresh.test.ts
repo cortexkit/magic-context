@@ -1,5 +1,13 @@
 import { afterAll, expect, test } from "bun:test";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+    chmodSync,
+    mkdirSync,
+    readFileSync,
+    realpathSync,
+    rmSync,
+    symlinkSync,
+    writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { createTestTempDirFromPath } from "../../../plugin/src/shared/test-temp-dir";
@@ -118,6 +126,26 @@ test("doctor warns about an old store that has not reached the shared location",
     expect(output).toContain("The next start of the plugin copies it");
     expect(output).not.toContain("Shared context DB not yet created");
 });
+
+test.skipIf(process.platform === "win32")(
+    "doctor says that a linked data folder shared with other files stays open",
+    async () => {
+        const home = join(root, "linked-store");
+        const shared = join(home, "shared");
+        mkdirSync(shared, { recursive: true });
+        writeFileSync(join(shared, "notes.txt"), "not ours");
+        chmodSync(shared, 0o755);
+        symlinkSync(shared, join(home, "mc"));
+        const { output } = await doctor("linked-store", "{}", undefined, { args: [] });
+        expect(output).toContain(
+            `Other accounts on this computer can still open the folder ${realpathSync(shared)} and see the file names in it, because it holds 1 entry that Magic Context did not create; to close it, move Magic Context's data to a folder of its own.`,
+        );
+
+        chmodSync(shared, 0o700);
+        const closed = await doctor("linked-store", "{}", undefined, { args: [] });
+        expect(closed.output).not.toContain("Other accounts on this computer");
+    },
+);
 
 const DCP_CONFLICT =
     "Conflict: opencode-dcp plugin is installed — it conflicts with Magic Context's context management";

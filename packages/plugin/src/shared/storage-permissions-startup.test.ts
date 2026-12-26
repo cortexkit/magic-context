@@ -6,6 +6,7 @@ import { withStorageFileMutex } from "./storage-file-mutex";
 import {
     __resetStoragePrivatePermissionEnforcementForTests,
     ensurePrivateStorageDirectorySync,
+    inspectSharedStorageFolder,
     setStoragePrivatePermissionEnforcement,
     tightenStorageTreeSync,
     writeStorageFileDurableAtomicSync,
@@ -463,6 +464,129 @@ describe.skipIf(process.platform === "win32")("startup permission certificate", 
             mtimeMs: oldMarker.mtimeMs,
         });
     });
+
+    it("tightens only Magic Context's entries in a linked folder it shares", () => {
+        const { root, alias } = linkedFixture("shared");
+        const own = [
+            "context.db",
+            "lkg-recovery-fences",
+            "lkg-recovery-fences/a.json",
+            "logs/pi",
+            "logs/pi/magic-context.log",
+            "backups/single-store-2026-01-02T03-04-05.678Z",
+            "backups/single-store-2026-01-02T03-04-05.678Z/context.db",
+            // Everything in this folder is ours, so the folder is too.
+            "rpc",
+            "rpc/0123456789abcdef",
+            "rpc/0123456789abcdef/port-1.json",
+        ];
+        const others = [
+            "notes.txt",
+            // Folders with common names that also hold somebody else's files.
+            "logs",
+            "logs/nginx.log",
+            "backups",
+            "backups/photos",
+            "backups/photos/one.jpg",
+            "heap-snapshots",
+            "heap-snapshots/mine.txt",
+            "models",
+            "models/weights.bin",
+        ];
+        for (const name of [...own, ...others]) {
+            const file = join(root, name);
+            const folder = [...own, ...others].some((other) => other.startsWith(`${name}/`));
+            if (folder) fs.mkdirSync(file, { recursive: true });
+            else {
+                fs.mkdirSync(path.dirname(file), { recursive: true });
+                fs.writeFileSync(file, "x");
+            }
+        }
+        for (const name of [...own, ...others]) {
+            const file = join(root, name);
+            fs.chmodSync(file, fs.lstatSync(file).isDirectory() ? 0o755 : 0o644);
+        }
+        const before = others.map((name) => mode(join(root, name)));
+        expect(inspectSharedStorageFolder(alias)).toEqual({
+            target: root,
+            // Only notes.txt; the folder names are ones Magic Context uses too.
+            reason: 1,
+            openEntries: own.length,
+        });
+
+        const first = tightenStorageTreeSync(alias);
+        expect(first).toMatchObject({
+            tightened: own.length,
+            failures: 0,
+            rootLink: { path: alias, target: root },
+        });
+        for (const name of own) expect([name, mode(join(root, name)) & 0o077]).toEqual([name, 0]);
+        expect(others.map((name) => mode(join(root, name)))).toEqual(before);
+        expect(mode(root)).toBe(0o755);
+        // A certificate would let the next start skip the check.
+        expect(fs.existsSync(join(root, markerName))).toBe(false);
+        expect(inspectSharedStorageFolder(alias)).toMatchObject({ openEntries: 0 });
+
+        // A file that turns up loose later is closed at the next start.
+        fs.chmodSync(join(root, "context.db"), 0o644);
+        expect(tightenStorageTreeSync(alias)).toMatchObject({ tightened: 1, failures: 0 });
+
+        // Nothing is open once the folder itself is closed.
+        fs.chmodSync(root, 0o700);
+        expect(inspectSharedStorageFolder(alias)).toBeUndefined();
+        fs.chmodSync(root, 0o755);
+        setStoragePrivatePermissionEnforcement(false);
+        expect(inspectSharedStorageFolder(alias)).toBeUndefined();
+    });
+
+    it("still protects its store beside a folder it can't list", () => {
+        const { root, alias } = linkedFixture("unlistable");
+        fs.mkdirSync(join(root, "backups"));
+        fs.writeFileSync(join(root, "notes.txt"), "not ours");
+        fs.writeFileSync(join(root, "context.db"), "");
+        fs.chmodSync(join(root, "context.db"), 0o644);
+        const realReaddir = fs.readdirSync;
+        const readdir = spyOn(fs, "readdirSync").mockImplementation(((
+            ...args: Parameters<typeof fs.readdirSync>
+        ) => {
+            if (args[0] === join(root, "backups"))
+                throw Object.assign(new Error("injected"), { code: "EACCES" });
+            return realReaddir(...args);
+        }) as typeof fs.readdirSync);
+        try {
+            expect(tightenStorageTreeSync(alias)).toMatchObject({ tightened: 1, failures: 0 });
+        } finally {
+            readdir.mockRestore();
+        }
+        expect(mode(join(root, "context.db"))).toBe(0o600);
+    });
+
+    for (const kind of ["home", "mount"] as const) {
+        it(`tightens Magic Context's entries in a linked ${kind} folder without closing it`, () => {
+            const { parent, root, alias } = linkedFixture(`own-in-${kind}`);
+            writeLooseOwnedTree(root);
+            const realLstat = fs.lstatSync;
+            const spy =
+                kind === "home"
+                    ? spyOn(os, "homedir").mockReturnValue(root)
+                    : spyOn(fs, "lstatSync").mockImplementation((...args) => {
+                          const stat = realLstat(...args);
+                          if (args[0] === parent) stat.dev += 1;
+                          return stat;
+                      });
+            try {
+                expect(tightenStorageTreeSync(alias)).toMatchObject({
+                    tightened: 1,
+                    failures: 0,
+                    rootLink: { skipped: kind === "home" ? "home-folder" : "mount-point" },
+                });
+            } finally {
+                spy.mockRestore();
+            }
+            expect(mode(join(root, "context.db"))).toBe(0o600);
+            expect(mode(root)).toBe(0o755);
+        });
+    }
 
     it("tightens a linked target containing only Finder's .DS_Store", () => {
         const { root, alias } = linkedFixture("finder");
