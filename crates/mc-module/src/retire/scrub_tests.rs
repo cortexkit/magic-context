@@ -343,6 +343,53 @@ fn a_delete_gives_up_the_saved_replies_nobody_took_up() {
     }
 }
 
+/// Another chat's fact held by a second turn of the deleted chat that this
+/// process still works on: the stage goes with the chat, the fact is free.
+#[test]
+fn a_delete_hands_back_the_facts_its_open_second_turns_held() {
+    for state in ["reserved", "sending", "replied"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = seeded(dir.path());
+        let other_fact = fact(&conn, OTHER);
+        stage(&conn, "open", state, &[other_fact], &[]);
+        conn.execute(
+            "UPDATE memory_stage_attempts SET session_id = ?1 WHERE stage_key = 'open'",
+            [GONE],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE memory_pending_facts SET state = 'in_flight', reserved_stage_key = 'open' WHERE id = ?1",
+            [other_fact],
+        )
+        .unwrap();
+        let of_other = |conn: &Connection| -> (String, i64, Option<String>) {
+            conn.query_row(
+                "SELECT state, fact_attempts, reserved_stage_key FROM memory_pending_facts WHERE id = ?1",
+                [other_fact],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap()
+        };
+        let attempts = of_other(&conn).1;
+
+        delete_session(&mut conn, everything(HARNESS, GONE)).unwrap();
+
+        assert_eq!(
+            of_other(&conn),
+            ("retryable".into(), attempts, None),
+            "{state}"
+        );
+        let stages: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM memory_stage_attempts WHERE stage_key = 'open'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stages, 0, "{state}");
+    }
+}
+
 /// A stage of another session that holds a fact of the retired session and
 /// one of its own, open when the delete runs: the delete completes, and when
 /// the stage's reply is checked before being consumed it is revoked without
