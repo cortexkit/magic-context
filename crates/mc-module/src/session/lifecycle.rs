@@ -784,19 +784,13 @@ impl Session {
         let quiet = self.compacting()
             && self.unconfirmed.is_empty()
             && !self.reoffer_pending
-            && !self.summarizing
-            && !self.has_pending_publication()
-            && self.run_start.is_none()
-            && self.reservation.is_none()
-            && self.transcript_behind.is_none()
+            && self.nothing_in_progress()
             // Without a view of ck-mc's (one another provider owns, or none)
             // there is no view to compare.
             && self
                 .latest
                 .as_ref()
-                .is_none_or(|view| view.version == self.newest_applied)
-            && self.app_decisions_unsaved.is_empty()
-            && self.app_snapshot_deadline().is_none();
+                .is_none_or(|view| view.version == self.newest_applied);
         if !quiet {
             return Err(self);
         }
@@ -811,6 +805,38 @@ impl Session {
         self.app_projection.head_read = head_read;
         self.app_decisions = Vec::new();
         Ok(QuietCarry(self))
+    }
+
+    /// No summary run and nothing it left to finish, no transcript held
+    /// behind the summaries, and nothing of the apps' unsaved.
+    fn nothing_in_progress(&self) -> bool {
+        !self.summarizing
+            && !self.has_pending_publication()
+            && self.run_start.is_none()
+            && self.reservation.is_none()
+            && self.transcript_behind.is_none()
+            && self.app_decisions_unsaved.is_empty()
+            && self.app_snapshot_deadline().is_none()
+    }
+
+    /// Whether a session that [`Session::quiet_carry`] refused can be let go
+    /// of whole, to come back from its saved state as after a restart of
+    /// ck-mc. What keeps such a session is mostly a view the runner accepted
+    /// and never reported applying, because its run ended first: the saved
+    /// state holds that view, and Setup settles it. False while a summary, a
+    /// "Summarize history" or a wait for an account belongs to it, which its
+    /// worker still has to go on with.
+    pub(crate) fn rests_on_saved_state(&self) -> bool {
+        self.compacting()
+            && self.nothing_in_progress()
+            && self.following_restart.is_none()
+            && self.wrapup_target.is_none()
+            && !self.summaries_wait_for_account()
+    }
+
+    /// How many views the runner has not reported applying.
+    pub(crate) fn unconfirmed_views(&self) -> usize {
+        self.unconfirmed.len()
     }
 
     /// The session `carry` was made from, with what the stores hold of it

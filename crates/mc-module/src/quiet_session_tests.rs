@@ -29,6 +29,8 @@ struct Client {
     entries: Mutex<Vec<Entry>>,
     applied: Mutex<Option<View>>,
     offered: Mutex<Vec<View>>,
+    /// Refuse every view handed over, with this refusal.
+    refuse: Mutex<Option<cortexkit_role_compaction::view::ViewRefusal>>,
     reads: Mutex<usize>,
     ends: crate::run_ends::RunEnds,
     /// How long each transcript read takes, standing for the pages a long
@@ -75,7 +77,10 @@ impl RunnerClient for Client {
         request: ApplyViewRequest,
     ) -> Result<ApplyViewAnswer, ClientError> {
         self.offered.lock().unwrap().push(request.view);
-        Ok(ApplyViewAnswer::Accepted)
+        Ok(match self.refuse.lock().unwrap().clone() {
+            Some(refusal) => ApplyViewAnswer::Refused { refusal },
+            None => ApplyViewAnswer::Accepted,
+        })
     }
     async fn applied_view(&self, _: &SessionRef) -> Result<AppliedViewAnswer, ClientError> {
         let mut answer = AppliedViewAnswer::new();
@@ -750,6 +755,9 @@ mod quiet_worker_review_tests;
 
 #[path = "view_save_worker_tests.rs"]
 mod view_save_worker_tests;
+
+#[path = "unapplied_view_tests.rs"]
+mod unapplied_view_tests;
 
 #[path = "search/left_caller_tests.rs"]
 mod left_caller_tests;

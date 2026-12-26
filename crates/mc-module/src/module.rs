@@ -377,7 +377,9 @@ const QUIET_AFTER: Duration = Duration::from_secs(10 * 60);
 /// without a summarizer (a worker or reader) ended: such a session rarely
 /// has another job after its run.
 const QUIET_AFTER_RUN_END: Duration = Duration::from_secs(60);
-/// After this long without a job, a quiet session keeps only its durable state.
+/// After this long without a job, a quiet session keeps only its durable
+/// state, and so does one that could not go quiet for a view the runner never
+/// reported applying ([`Session::rests_on_saved_state`]).
 const QUIET_CARRY_TTL: Duration = Duration::from_secs(2 * 60 * 60);
 const QUIET_CARRY_SWEEP: Duration = Duration::from_secs(30);
 
@@ -2377,7 +2379,9 @@ struct Freed<'a> {
 /// time, and give the worker's place in the map to what is kept of it
 /// ([`Quiet`]), so the next job starts a worker again with that. A session
 /// that only called tools keeps nothing, and leaves the map as it was before
-/// its first call. True when the worker may stop now.
+/// its first call. So does one that still waits for its view to be applied
+/// after [`QUIET_CARRY_TTL`]: the runner sets it up again before its next
+/// notice, as after a restart. True when the worker may stop now.
 ///
 /// False while the session can't be freed: a move or a summarizer run holds
 /// it, its state, its apps' rows or its search index are not saved yet, or
@@ -2437,7 +2441,8 @@ fn free_quiet<'a, C: RunnerClient + Router + Send + Sync + 'static>(
     }
     if let Some(live) = session.take() {
         // The next worker reads the session's state from the store.
-        let kept = if freed.saved.as_ref() == Some(&live.durable()) {
+        let saved = freed.saved.as_ref() == Some(&live.durable());
+        let kept = if saved {
             Box::new(live).quiet_carry()
         } else {
             Err(Box::new(live))
@@ -2445,8 +2450,23 @@ fn free_quiet<'a, C: RunnerClient + Router + Send + Sync + 'static>(
         match kept {
             Ok(kept) => *carry = Some(kept),
             Err(live) => {
+                let idle_for = freed.idle_since.elapsed();
+                let drop_it = saved && idle_for >= QUIET_CARRY_TTL && live.rests_on_saved_state();
+                let waiting_views = live.unconfirmed_views();
                 *session = Some(*live);
-                return false;
+                if !drop_it
+                    || give_up_place(inner, key, own, receiver, search_guard, ready, None).is_err()
+                {
+                    return false;
+                }
+                *session = None;
+                tracing::info!(
+                    session = %key.session,
+                    idle_secs = %idle_for.as_secs(),
+                    waiting_view_count = %waiting_views,
+                    "ck-mc: session: dropped to its saved state after being idle without a job"
+                );
+                return true;
             }
         }
     }

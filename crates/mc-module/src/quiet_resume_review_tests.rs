@@ -169,6 +169,55 @@ async fn quiet_review_a_freed_session_keeps_the_bound_on_an_immediate_retry() {
     );
 }
 
+/// The saved state holds a view the runner accepted and never applied, so a
+/// chat that is kept only for it can be let go of. A summary, a wait for an
+/// account or a "Summarize history" is its worker's to go on with.
+#[tokio::test]
+async fn a_chat_with_work_of_its_own_does_not_rest_on_its_saved_state() {
+    use crate::summary::account_wait;
+    let dir = scratch_dir("rests-on-saved-state");
+    let (mut session, client, settings) = refusal_fixture();
+    let store = Arc::new(crate::store::Store::open(&dir.path().join("sessions.db")).unwrap());
+    session.set_store(Some(store));
+    let (view, _) = session.build(&settings, None, false, None);
+    assert!(session.publish(&client, view.unwrap()).await);
+    session.save().unwrap();
+    assert_eq!(session.unconfirmed_views(), 1);
+    assert!(session.rests_on_saved_state());
+
+    session.summarizing = true;
+    assert!(!session.rests_on_saved_state(), "a summary run");
+    session.summarizing = false;
+
+    session.wrapup_target = Some(crate::session::wrapup::Target {
+        until: 2,
+        last_mid: "old".into(),
+        switch: false,
+    });
+    assert!(!session.rests_on_saved_state(), "a \"Summarize history\"");
+    session.wrapup_target = None;
+
+    let wait = |until_ms: i64| {
+        account_wait::Waiting::new(
+            account_wait::AccountWait {
+                code: "account_limit_exhausted".into(),
+                until_ms,
+                at_ms: account_wait::now_ms(),
+                send: account_wait::SendKind::TurnOne,
+                refusal: None,
+                cause: account_wait::Cause::AccountLimit,
+                person_ending: None,
+                no_model: None,
+            },
+            None,
+        )
+    };
+    session.account_wait = Some(wait(account_wait::now_ms() + 120_000));
+    assert!(!session.rests_on_saved_state(), "a wait for an account");
+    session.account_wait = Some(wait(account_wait::now_ms() - 1));
+    assert!(session.rests_on_saved_state(), "the wait is over");
+}
+
 /// A head with 3,000 summaries in `context.db` and 300,000 entries after
 /// the cut, each a text of about 300 characters, whose runner applies the
 /// view a notice built: a large session with nothing in flight.
