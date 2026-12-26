@@ -585,7 +585,12 @@ async fn drain(
         }
     };
     store_cursor(last_id);
-    if stop == ChunkStop::Done {
+    // A refusal at the last summary ends the lap too: nothing was left to
+    // look at, and the refused ones are open, so every round tries them
+    // again. Otherwise an endpoint that always refuses the newest summaries
+    // would make each round start a new lap.
+    let refused_at_end = stop == ChunkStop::Refusal && candidates.as_slice().is_empty();
+    if stop == ChunkStop::Done || refused_at_end {
         if let Some(lap) = rounds.lap.take() {
             rounds.lapped = Some(lap);
         }

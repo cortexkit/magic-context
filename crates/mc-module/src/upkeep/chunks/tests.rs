@@ -1197,6 +1197,39 @@ async fn open_summaries_take_turns_when_the_endpoint_ends_a_round_early() {
     assert_eq!(tried, expected);
 }
 
+/// The endpoint always refuses the newest summaries, and the last of them ends
+/// the round. The lap over all summaries has ended with it, so the next rounds
+/// look only at the refused ones.
+#[tokio::test]
+async fn a_lap_whose_last_summaries_are_refused_does_not_start_over() {
+    use crate::sql_work::SqlWork;
+    let (_dir, db) = database();
+    let names = ["a", "b", "c", "d", "e", "f"];
+    for name in names {
+        compartment(&db, name, &format!("Summary {name}."));
+    }
+    let owned = || names.map(|name| ("opencode".into(), name.into())).to_vec();
+    let mut asked = 0;
+    let (provider, _) = endpoint_replies(move || {
+        asked += 1;
+        if asked <= names.len() - REFUSED_IN_A_ROW {
+            Reply::Complete
+        } else {
+            Reply::TooLong
+        }
+    })
+    .await;
+    let clock = || 1;
+    let round = || embed(&db, "project", &provider, &clock, &owned);
+    let first = round().await.unwrap();
+    assert_eq!((first.summaries, first.stop), (3, ChunkStop::Refusal));
+    let work = db.with_connection(SqlWork::watch);
+    for _ in 0..2 {
+        assert_eq!(round().await.unwrap().stop, ChunkStop::Refusal);
+        assert_eq!(work.take().running(STAMP), REFUSED_IN_A_ROW);
+    }
+}
+
 /// One upkeep round over the vectors of the chat's `summaries` summaries: how
 /// many it embedded, the texts it embedded them from, and the stored rows
 /// without their row ids.
