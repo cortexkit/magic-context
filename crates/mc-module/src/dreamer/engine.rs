@@ -2816,17 +2816,28 @@ impl Engine {
             }
             // A second try is extra: every other batch is behind it and the
             // task's place is recorded. Waiting for it would start the whole
-            // task over, so the run ends here as it stands.
+            // task over, and a failure that says nothing about the batch, such
+            // as a lost connection, undoes nothing of the others. So the run
+            // ends here as it stands.
             if again
                 && matches!(
                     result,
-                    Err(TaskError::AccountWait { .. } | TaskError::PackChanged(_))
+                    Err(TaskError::AccountWait { .. }
+                        | TaskError::PackChanged(_)
+                        | TaskError::Failed {
+                            request_specific: false,
+                            unusable_reply: false,
+                            ..
+                        })
                 )
             {
                 end.input_tokens = end.input_tokens.saturating_add(input);
                 end.output_tokens = end.output_tokens.saturating_add(output);
-                end.batches
-                    .push(json!({"input_tokens": input, "output_tokens": output}));
+                let mut entry = json!({"input_tokens": input, "output_tokens": output});
+                if let Err(TaskError::Failed { error, .. }) = &result {
+                    entry["error"] = json!(error);
+                }
+                end.batches.push(entry);
                 break;
             }
             let records_unusable = batch.records_unusable_reply();

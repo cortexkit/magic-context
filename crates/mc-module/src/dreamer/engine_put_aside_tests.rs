@@ -340,3 +340,40 @@ async fn curate_does_not_start_over_for_a_wait_at_its_second_try() {
         "what the second try cost still counts"
     );
 }
+
+/// A connection lost at the second try says nothing about the parts that were
+/// curated before it, so the run doesn't count as failed.
+#[tokio::test]
+async fn curate_is_not_failed_by_a_common_failure_at_its_second_try() {
+    let (_dir, db) = store();
+    three_parts(&db);
+    let settings = Settings::default();
+    let engine = engine_of(&db, Box::new(Curate), &settings);
+    let archives =
+        Ends::Reply("<curate><archive id=\"61\" reason=\"one-off\" why=\"a room id\"/></curate>");
+    let sent = night(
+        &engine,
+        &db,
+        &settings,
+        &[
+            refused(),
+            archives,
+            NO_CHANGE,
+            Ends::Error("the connection was reset"),
+        ],
+    )
+    .await;
+    assert_eq!(sent.len(), 4);
+    assert_eq!(sent[3], sent[0]);
+    assert_eq!(outcomes(&db), ["applied"]);
+    assert_eq!(schedule(&db).1.as_deref(), Some("applied"));
+    assert_eq!(count(&db, "SELECT failures FROM dream_schedules"), 0);
+    // The run's record still says what the second try met.
+    assert_eq!(
+        count(
+            &db,
+            "SELECT json_extract(batches_json, '$[#-1].error') IS NOT NULL FROM dream_task_runs"
+        ),
+        1
+    );
+}
