@@ -207,6 +207,153 @@ test("missing or halved history stops; rewritten icons and a few rewritten words
 	expect(check(m0.replace("deployment", "release"), m1)).toBeUndefined();
 });
 
+test("summary coverage finds intact stretches even when the last prompt quotes the unmasked words", () => {
+	const sentence = "the staging password is kept in the vault under deploy";
+	const masked =
+		"the staging password is [hidden] in the [hidden] under deploy";
+	const draw = generate(270);
+	for (const length of [140, 4000]) {
+		const summary = `<session-history>${sentence}. ${sample(length, draw)}</session-history>`;
+		expect(
+			piDispatchHarm({
+				payload: anthropic([
+					user(summary.replace(sentence, masked)),
+					user(sentence),
+				]),
+				returned: [user(summary)],
+			}),
+		).toBeUndefined();
+	}
+});
+
+test("a short stale summary does not match the current summary through stray letters", () => {
+	expect(
+		piDispatchHarm({
+			payload: anthropic([
+				user("<session-history>stale prepared head</session-history>"),
+				user("current prompt"),
+			]),
+			returned: [
+				user("<session-history>current managed head</session-history>"),
+				user("newer prepared turn"),
+				user("current prompt"),
+			],
+		})?.kind,
+	).toBe("summary-missing");
+});
+
+test("Gemini's thought signatures do not increase the estimated size of a touched request", () => {
+	const rows: { role: string; parts: Record<string, unknown>[] }[] = [
+		{ role: "user", parts: [{ text: m0 }] },
+	];
+	const returned: unknown[] = [user(m0)];
+	const opaque = sample(2700);
+	for (let index = 0; index < 60; index++) {
+		const args = { path: `test-${index}.txt` };
+		rows.push(
+			{
+				role: "model",
+				parts: [
+					{ functionCall: { name: "read", args }, thoughtSignature: opaque },
+				],
+			},
+			{
+				role: "user",
+				parts: [
+					{
+						functionResponse: {
+							name: "read",
+							response: { output: index ? "result" : "result; host note" },
+						},
+					},
+				],
+			},
+		);
+		returned.push(
+			{
+				role: "assistant",
+				content: [
+					{
+						type: "toolCall",
+						name: "read",
+						arguments: args,
+						thoughtSignature: opaque,
+					},
+				],
+			},
+			result("result"),
+		);
+	}
+	expect(
+		piDispatchHarm({
+			payload: { contents: rows },
+			returned,
+			contextWindow: 100_000,
+		}),
+	).toBeUndefined();
+});
+
+test("opaque signatures stay searchable but do not inflate a Responses request", () => {
+	const opaque = sample(12_000);
+	for (const key of ["textSignature", "encrypted_content"]) {
+		const wire = {
+			input: [
+				{
+					role: "assistant",
+					content: [{ type: "output_text", text: "answer", [key]: opaque }],
+				},
+			],
+		};
+		const returned = [modelReply("answer")];
+		expect(piDispatchHarm({ payload: wire, returned })).toBeUndefined();
+		const old = {
+			role: "assistant",
+			content: [{ type: "text", text: "answer", [key]: opaque }],
+		};
+		expect(
+			piDispatchHarm({ payload: wire, returned, before: snapshots([old]) })
+				?.kind,
+		).toBe("removed-text");
+	}
+});
+
+test("Responses growth uses the larger of each stored reply and its visible blocks", () => {
+	const reply = "A sentence with plain words and punctuation. ".repeat(25);
+	const differentSizes = Array.from({ length: 100 }, (_, index) => {
+		const visible = index % 2 ? reply : reply.slice(0, -20);
+		const stored = index % 2 ? reply.slice(0, -20) : reply;
+		return { visible, stored };
+	});
+	const returned = differentSizes.map(({ visible, stored }) => ({
+		role: "assistant",
+		content: [{ type: "text", text: visible }],
+		providerPayload: {
+			type: "openaiResponsesHistory",
+			items: [
+				{
+					type: "message",
+					role: "assistant",
+					content: [{ type: "output_text", text: stored }],
+				},
+			],
+		},
+	}));
+	const extra = sample(40_616);
+	const { input } = responses(
+		differentSizes.map(({ visible, stored }) =>
+			modelReply(visible.length > stored.length ? visible : stored),
+		),
+	);
+	input.push({
+		role: "user",
+		id: undefined,
+		content: [{ type: "input_text", text: extra }],
+	});
+	expect(
+		piDispatchHarm({ payload: { input }, returned, contextWindow: 100_000 }),
+	).toEqual({ kind: "request-larger", unit: "estimated tokens", size: 10_154 });
+});
+
 test("size uses both strict bounds and charges 1,600 tokens per extra image", () => {
 	const returned = [user("before")];
 	const decision = (extra: number, contextWindow?: number, images = 0) =>
@@ -276,6 +423,28 @@ test("the 40-letter minimum counts Unicode letters, not bytes or UTF-16 halves",
 	};
 	expect(run(39)).toBeUndefined();
 	expect(run(40)).toEqual({ kind: "removed-text", size: 40, unit: "letters" });
+});
+
+test("a stretch split across new rows counts 200 Unicode letters, not 200 code units", () => {
+	const draw = generate(74);
+	const piece = Array.from({ length: 240 }, () =>
+		String.fromCodePoint(0x10400 + draw(72)),
+	);
+	const check = (end: number) =>
+		piDispatchHarm({
+			payload: responses([
+				result(piece.slice(20, 100).join("")),
+				result(piece.slice(100, end).join("")),
+			]),
+			returned: [],
+			before: snapshots([result(piece.join(""))]),
+		});
+	expect(check(219)).toBeUndefined();
+	expect(check(220)).toEqual({
+		kind: "removed-text",
+		size: 200,
+		unit: "letters",
+	});
 });
 
 test("JSON argument values are read even when the keys resemble protocol fields", () => {
@@ -358,6 +527,36 @@ test("large request checks avoid reading removed snapshots for a tiny change", (
 		);
 	// CI machines can suspend the process. The read counts above pin the tiny
 	// path; run with MC_PI_HARM_BENCH=1 to measure both paths on the same host.
+});
+
+test("a repeated 200,000-letter tool result does not stall the request check", () => {
+	const draw = generate(4507);
+	const words = Array.from({ length: 200_000 }, () => sample(6, draw)).join(
+		" ",
+	);
+	const run = "0".repeat(200_000);
+	const raw = snapshots([result(run)]);
+	const payload = anthropic([
+		user(words),
+		user(`File contents: ${run}⟦Uf0297⟧`),
+	]);
+	const check = (kept: string) =>
+		piDispatchHarm({
+			payload,
+			returned: [user(words), user(`File contents: ${kept}\u{f0297}`)],
+			before: raw,
+		});
+	const started = performance.now();
+	expect(check(run)).toBeUndefined();
+	const elapsed = performance.now() - started;
+	expect(elapsed).toBeLessThan(200); // timing-ok: This synchronous request-hook regression is a real elapsed-time limit; no timer or mock clock can detect the repeated search stall.
+	expect(check("1".repeat(run.length))).toEqual({
+		kind: "removed-text",
+		size: 200,
+		unit: "letters",
+	});
+	if (process.env.MC_PI_HARM_BENCH)
+		console.log(`Repeated text judgement: ${elapsed.toFixed(2)} ms`);
 });
 
 test("prepared snapshots retain only the values needed after the host changes a part", () => {

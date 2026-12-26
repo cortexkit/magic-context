@@ -12,6 +12,9 @@ import { piGoogleConversation } from "./pi-dispatch-google";
 
 type Fields = Record<string, unknown>;
 
+export const PI_HARM_TOKENS_PER_IMAGE = 1_600;
+export const PI_HARM_CHARS_PER_TOKEN = 4;
+
 function object(value: unknown): Fields | undefined {
 	return value !== null && typeof value === "object" && !Array.isArray(value)
 		? (value as Fields)
@@ -53,11 +56,15 @@ const DATA_FIELDS = new Set([
 	"json",
 	"structuredContent",
 ]);
+const OPAQUE_FIELD =
+	/^(?:signature|(?:thought|thinking|text|reasoning)[Ss]ignature|(?:thought|thinking|text|reasoning)_signature|encrypted[Cc]ontent|encrypted_content|redactedContent|redacted_content|redactedThinking)$/;
 
 export interface PiHarmTexts {
 	texts: string[];
 	chars: number;
 	images: number;
+	/** Positions of opaque values that must not contribute to size after JSON expansion. */
+	opaque?: Set<number>;
 }
 
 export interface PiHarmPreparedRow {
@@ -67,6 +74,22 @@ export interface PiHarmPreparedRow {
 	visible: readonly string[];
 	/** String references only; JSON stays in its original string until judgement. */
 	values: PiHarmTexts;
+	stored?: PiHarmTexts;
+}
+
+/** Keep opaque reasoning for the removed-text check, but not the token estimate. */
+function pushText(into: PiHarmTexts, text: string, opaque = false): void {
+	if (opaque) {
+		into.opaque ??= new Set();
+		into.opaque.add(into.texts.length);
+	} else into.chars += text.length;
+	into.texts.push(text);
+}
+
+function captureOpaque(into: PiHarmTexts, block: Fields): void {
+	for (const key of Object.keys(block))
+		if (OPAQUE_FIELD.test(key) && typeof block[key] === "string")
+			pushText(into, block[key], true);
 }
 
 export function piHarmCapturePrepared(row: unknown): PiHarmPreparedRow {
@@ -77,7 +100,8 @@ export function piHarmCapturePrepared(row: unknown): PiHarmPreparedRow {
 	// Common result and call rows need no general object walk. Their other
 	// fields describe the host's tool execution, not the output sent to a model.
 	const result = role === "toolResult";
-	const assistant = role === "assistant" && !record?.providerPayload;
+	const stored = role === "assistant" ? record?.providerPayload : undefined;
+	const assistant = role === "assistant" && !stored;
 	let values: PiHarmTexts | undefined =
 		result || assistant
 			? { texts: result ? visible : [], chars: 0, images: 0 }
@@ -93,6 +117,7 @@ export function piHarmCapturePrepared(row: unknown): PiHarmPreparedRow {
 				if (values) {
 					if (assistant) values.texts.push(block.text);
 					values.chars += block.text.length;
+					if (assistant) captureOpaque(values, block);
 				}
 			} else if (values && assistant && block?.type === "toolCall") {
 				if (typeof block.name === "string") {
@@ -100,6 +125,7 @@ export function piHarmCapturePrepared(row: unknown): PiHarmPreparedRow {
 					values.chars += block.name.length;
 				}
 				captureArguments(block.arguments, values);
+				captureOpaque(values, block);
 			} else {
 				// Use the full reader for thinking, media and host-specific parts.
 				values = undefined;
@@ -111,7 +137,8 @@ export function piHarmCapturePrepared(row: unknown): PiHarmPreparedRow {
 		timestamp:
 			typeof record?.timestamp === "number" ? record.timestamp : undefined,
 		visible,
-		values: values ?? piHarmTexts(row, false),
+		values: values ?? piHarmTexts(row, false, undefined, !!stored),
+		stored: stored ? piHarmTexts(stored, false) : undefined,
 	};
 }
 
@@ -129,33 +156,53 @@ export function piHarmReadPrepared(
 	rows: readonly PiHarmPreparedRow[],
 ): PiHarmTexts {
 	const result: PiHarmTexts = { texts: [], chars: 0, images: 0 };
-	for (const { values } of rows) {
-		const expanded = piHarmTexts(values.texts);
+	for (const { values, stored } of rows) {
+		const expanded = piHarmTexts(values.texts, true, values.opaque);
 		for (const text of expanded.texts) result.texts.push(text);
-		result.chars += expanded.chars;
-		result.images += values.images;
+		let chars = expanded.chars;
+		let images = values.images;
+		if (stored) {
+			const native = piHarmTexts(stored.texts, true, stored.opaque);
+			for (const text of native.texts) result.texts.push(text);
+			// The host can send either the visible reply or its stored provider
+			// items. Count the larger representation, not both copies.
+			const charsPerImage = PI_HARM_TOKENS_PER_IMAGE * PI_HARM_CHARS_PER_TOKEN;
+			if (
+				native.chars + stored.images * charsPerImage >
+				chars + images * charsPerImage
+			) {
+				chars = native.chars;
+				images = stored.images;
+			}
+		}
+		result.chars += chars;
+		result.images += images;
 	}
 	return result;
 }
 
 /** Walk values equally on both sides, including strings that are JSON containers. */
-export function piHarmTexts(root: unknown, expandJson = true): PiHarmTexts {
+export function piHarmTexts(
+	root: unknown,
+	expandJson = true,
+	opaqueRoot?: ReadonlySet<number>,
+	omitStored = false,
+): PiHarmTexts {
 	const result: PiHarmTexts = { texts: [], chars: 0, images: 0 };
 	const ancestors = new Set<object>();
-	function walk(value: unknown, asData = false): void {
+	function walk(value: unknown, asData = false, opaque = false): void {
 		if (typeof value === "string") {
 			if (!value || value.startsWith("data:")) return;
 			if (expandJson && /^\s*[{[]/.test(value)) {
 				try {
 					const parsed: unknown = JSON.parse(value);
-					walk(parsed, true);
+					walk(parsed, true, opaque);
 					return;
 				} catch {
 					// A text that merely starts like JSON is still text.
 				}
 			}
-			result.texts.push(value);
-			result.chars += value.length;
+			pushText(result, value, opaque);
 			return;
 		}
 		if (
@@ -168,13 +215,16 @@ export function piHarmTexts(root: unknown, expandJson = true): PiHarmTexts {
 		ancestors.add(value);
 		try {
 			if (Array.isArray(value)) {
-				for (const child of value) walk(child, asData);
+				if (value === root && opaqueRoot) {
+					for (let index = 0; index < value.length; index++)
+						walk(value[index], asData, opaqueRoot.has(index));
+				} else for (const child of value) walk(child, asData, opaque);
 				return;
 			}
 			const row = value as Fields;
 			if (asData) {
 				// An argument named "role" or "type" is user data, not a row header.
-				for (const key of Object.keys(row)) walk(row[key], true);
+				for (const key of Object.keys(row)) walk(row[key], true, opaque);
 				return;
 			}
 			if (row.role === "system" || row.role === "developer") return;
@@ -194,11 +244,19 @@ export function piHarmTexts(root: unknown, expandJson = true): PiHarmTexts {
 			}
 			if (MEDIA_TYPES.has(kind)) return;
 			for (const key of Object.keys(row)) {
-				if (OMIT_FIELD.test(key)) continue;
+				if (
+					OMIT_FIELD.test(key) ||
+					(omitStored && row === root && key === "providerPayload")
+				)
+					continue;
 				try {
 					walk(
 						row[key],
 						DATA_FIELDS.has(key) && !(row === root && key === "input"),
+						opaque ||
+							OPAQUE_FIELD.test(key) ||
+							(key === "data" &&
+								(kind === "redactedThinking" || kind === "redacted_thinking")),
 					);
 				} catch {
 					// An unreadable field need not hide the rest of the conversation.

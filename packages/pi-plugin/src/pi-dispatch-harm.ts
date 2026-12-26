@@ -1,5 +1,7 @@
 import type { LkgInputSnapshot } from "@magic-context/core/hooks/magic-context/lkg-slot";
 import {
+	PI_HARM_CHARS_PER_TOKEN,
+	PI_HARM_TOKENS_PER_IMAGE,
 	type PiHarmPreparedRow,
 	piHarmCapturePrepared,
 	piHarmConversation,
@@ -8,11 +10,15 @@ import {
 	piHarmSnapshot,
 	piHarmTexts,
 } from "./pi-dispatch-harm-text";
+import {
+	piVisitWindows,
+	piWindowFilter,
+	piWindowHash,
+} from "./pi-dispatch-harm-windows";
 
 const MIN_PIECE = 40;
 const STRETCH = 200;
 const MIN_GROWTH_TOKENS = 2_000;
-const TOKENS_PER_IMAGE = 1_600;
 const NON_BMP = /[\uD800-\uDBFF]/;
 
 export type PiDispatchHarm =
@@ -43,103 +49,95 @@ function historyHead(messages: readonly PiHarmPreparedRow[]): string[] {
 	return result;
 }
 
-/** Return the share of one history slot found in the request, in order. */
+/** Count matching stretches anywhere in the request, without spending a copy twice. */
 function headCoverage(head: string, wire: string): number {
 	if (!head || wire.includes(head)) return 1;
-	// Each slot must retain three quarters of its letters and digits. Test short
-	// stretches in order, not the opener: a single changed word can miss a few
-	// stretches, but an intact opener cannot make a half-length slot pass.
-	const step = Math.max(1, Math.min(24, Math.floor(head.length / 16)));
-	let cursor = 0;
-	let matched = 0;
-	for (let start = 0; start < head.length; start += step) {
-		const stretch = head.slice(start, start + step);
-		const at = wire.indexOf(stretch, cursor);
-		if (at < 0) continue;
-		cursor = at + stretch.length;
-		matched += stretch.length;
+	// Count full stretches wherever they occur. A quote in the final prompt
+	// cannot move a search cursor past intact summary text near the beginning.
+	const letters = NON_BMP.test(head) ? [...head] : head;
+	// Unrelated prose readily supplies short matches. Require at least six
+	// letters even for a short summary, where the tag takes up more space.
+	const step = Math.max(6, Math.min(24, Math.floor(letters.length / 16)));
+	const chunks = new Map<string, number>();
+	const filter = piWindowFilter(letters.length / step);
+	const mask = filter.length - 1;
+	const slice = (from: number, to?: number) =>
+		typeof letters === "string"
+			? letters.slice(from, to)
+			: letters.slice(from, to).join("");
+	const complete = letters.length - (letters.length % step);
+	for (let start = 0; start < complete; start += step) {
+		const chunk = slice(start, start + step);
+		chunks.set(chunk, (chunks.get(chunk) ?? 0) + 1);
+		filter[piWindowHash(chunk) & mask] = 1;
 	}
-	return matched / head.length;
+	const tail = slice(complete);
+	let tailAt = tail ? wire.indexOf(tail) : -1;
+	let endOfMatch = 0;
+	let matched = 0;
+	piVisitWindows(wire, step, (hash, start, end) => {
+		if (start < endOfMatch || !filter[hash & mask]) return;
+		const chunk = wire.slice(start, end);
+		const count = chunks.get(chunk);
+		if (!count) return;
+		// Use non-overlapping wire stretches so the same text can't count
+		// more than once when the summary has repetitions.
+		if (tailAt >= 0 && tailAt + tail.length > start && tailAt < end)
+			tailAt = wire.indexOf(tail, end);
+		chunks.set(chunk, count - 1);
+		endOfMatch = end;
+		matched += step;
+		return matched === complete;
+	});
+	return (
+		(matched + (tailAt < 0 ? 0 : letters.length - complete)) / letters.length
+	);
 }
 
 function lettersCount(text: string): number {
-	return NON_BMP.test(text) ? [...text].length : text.length;
+	if (!NON_BMP.test(text)) return text.length;
+	let count = 0;
+	for (let index = 0; index < text.length; count++) {
+		const code = text.codePointAt(index) as number;
+		index += code > 0xffff ? 2 : 1;
+	}
+	return count;
 }
 
-/** Find an exact common stretch around an anchor, independently of text wrapping. */
-function witness(
-	source: string,
-	other: string,
-	one: number,
-	two: number,
-	anchorLength: number,
-	kept: () => string,
-): boolean {
-	// We only need windows that cover the sampled anchor. Looking farther makes
-	// repeated characters in otherwise unrelated text expensive to rule out.
-	const reach = 2 * STRETCH - anchorLength;
-	let left = 0;
-	while (
-		left < reach &&
-		one > left &&
-		two > left &&
-		source.charCodeAt(one - left - 1) === other.charCodeAt(two - left - 1)
-	)
-		left++;
-	let right = anchorLength;
-	while (
-		right < reach + anchorLength &&
-		one + right < source.length &&
-		two + right < other.length &&
-		source.charCodeAt(one + right) === other.charCodeAt(two + right)
-	)
-		right++;
-	if (left + right < STRETCH) return false;
-	const common = source.slice(one - left, one + right);
-	const remaining = kept();
-	if (remaining.includes(common)) return false;
-	if (!NON_BMP.test(common)) {
-		for (let start = 0; start <= common.length - STRETCH; start++)
-			if (!remaining.includes(common.slice(start, start + STRETCH)))
-				return true;
-	} else {
-		const letters = [...common];
-		for (let start = 0; start <= letters.length - STRETCH; start++)
-			if (!remaining.includes(letters.slice(start, start + STRETCH).join("")))
-				return true;
-	}
-	return false;
-}
-
-/** Sample sparsely on the shorter side: every 200-letter match must span an anchor. */
-function returnedStretch(
-	raw: string,
-	wire: string,
-	kept: () => string,
-): number {
-	const length = lettersCount(raw);
-	if (length < MIN_PIECE || !wire) return 0;
-	if (length <= STRETCH)
-		return wire.includes(raw) && !kept().includes(raw) ? length : 0;
-	if (wire.length < STRETCH) return 0;
-	const [source, other] = raw.length < wire.length ? [raw, wire] : [wire, raw];
-	const anchorLength = 24;
-	for (
-		let offset = 0;
-		offset + anchorLength <= source.length;
-		offset += STRETCH - anchorLength + 1
-	) {
-		const anchor = source.slice(offset, offset + anchorLength);
-		if (anchor.includes("\0")) continue;
-		for (
-			let at = other.indexOf(anchor);
-			at >= 0;
-			at = other.indexOf(anchor, at + 1)
-		)
-			if (witness(source, other, offset, at, anchorLength, kept))
-				return STRETCH;
-	}
-	return 0;
+/** Index each new request window once, then remove the windows still kept. */
+function newWindows(wire: string, kept: string): (text: string) => boolean {
+	const windows = new Set<string>();
+	const filter = piWindowFilter(wire.length);
+	const mask = filter.length - 1;
+	piVisitWindows(
+		wire,
+		STRETCH,
+		(hash, start, end) => {
+			filter[hash & mask] = 1;
+			windows.add(wire.slice(start, end));
+			return undefined;
+		},
+		true,
+	);
+	if (windows.size)
+		piVisitWindows(
+			kept,
+			STRETCH,
+			(hash, start, end) => {
+				if (filter[hash & mask]) windows.delete(kept.slice(start, end));
+				return windows.size === 0;
+			},
+			true,
+		);
+	return (text) =>
+		windows.size > 0 &&
+		piVisitWindows(
+			text,
+			STRETCH,
+			(hash, start, end) =>
+				!!filter[hash & mask] && windows.has(text.slice(start, end)),
+			true,
+		);
 }
 
 /** A quick negative witness before allocating a large punctuation-free copy. */
@@ -187,8 +185,8 @@ export function piDispatchHarm(options: {
 			: piHarmConversation(options.payload),
 	);
 	const growth =
-		(wire.chars - prepared.chars) / 4 +
-		Math.max(0, wire.images - prepared.images) * TOKENS_PER_IMAGE;
+		(wire.chars - prepared.chars) / PI_HARM_CHARS_PER_TOKEN +
+		Math.max(0, wire.images - prepared.images) * PI_HARM_TOKENS_PER_IMAGE;
 	if (
 		!options.unknownConversation &&
 		growth > MIN_GROWTH_TOKENS &&
@@ -214,7 +212,7 @@ export function piDispatchHarm(options: {
 	// An unchanged text is a boundary: only letters the pass did not return
 	// count toward the stretch. New text from neighbouring rows counts together.
 	const newSize = newTexts.reduce(
-		(total, text) => total + (text === "\0" ? 0 : text.length),
+		(total, text) => total + (text === "\0" ? 0 : lettersCount(text)),
 		0,
 	);
 	// Do not reopen the input snapshots unless a difference could carry a piece
@@ -224,6 +222,7 @@ export function piDispatchHarm(options: {
 		const kept = () => (remaining ??= prepared.texts.map(letters).join(""));
 		const needle = newTexts.join("");
 		const anchors = possibleRawAnchors(needle);
+		let hasNewWindow: ReturnType<typeof newWindows> | undefined;
 		if (needle.split("\0").some((text) => text.length >= MIN_PIECE)) {
 			for (const snapshot of options.before) {
 				for (const text of piHarmTexts(piHarmSnapshot(snapshot.fields)).texts) {
@@ -236,8 +235,17 @@ export function piDispatchHarm(options: {
 						!anchors.test(text)
 					)
 						continue;
-					const size = returnedStretch(piHarmLetters(text), needle, kept);
-					if (size) return { kind: "removed-text", size, unit: "letters" };
+					const raw = piHarmLetters(text);
+					const length = lettersCount(raw);
+					if (length < MIN_PIECE) continue;
+					if (length <= STRETCH) {
+						if (needle.includes(raw) && !kept().includes(raw))
+							return { kind: "removed-text", size: length, unit: "letters" };
+					} else {
+						hasNewWindow ??= newWindows(needle, kept());
+						if (hasNewWindow(raw))
+							return { kind: "removed-text", size: STRETCH, unit: "letters" };
+					}
 				}
 			}
 		}
