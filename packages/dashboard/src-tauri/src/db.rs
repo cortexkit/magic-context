@@ -37,14 +37,7 @@ pub fn resolve_db_path() -> Option<PathBuf> {
     // opencode/storage/plugin/magic-context. We prefer the new location and
     // fall back to the legacy path so the dashboard keeps working when the
     // user hasn't restarted OpenCode since the upgrade.
-    let data_dir = std::env::var("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            dirs::home_dir()
-                .unwrap_or_default()
-                .join(".local")
-                .join("share")
-        });
+    let data_dir = data_home();
 
     let shared_path = data_dir
         .join("cortexkit")
@@ -94,6 +87,50 @@ mod storage_path_tests {
         env.set("MAGIC_CONTEXT_STORAGE_DIR", "relative/shared");
         assert_eq!(resolve_db_path(), None);
     }
+
+    /// Only on Unix, because `dirs` ignores HOME on Windows.
+    #[cfg(unix)]
+    #[test]
+    fn blank_xdg_data_home_finds_the_stores_in_the_home_folder() {
+        let mut env = crate::test_env::EnvGuard::new();
+        let home = tempfile::tempdir().unwrap();
+        env.set("HOME", home.path());
+        env.remove("MAGIC_CONTEXT_STORAGE_DIR");
+        let data_home = home.path().join(".local/share");
+        let storage = data_home.join("cortexkit/magic-context");
+        fs::create_dir_all(&storage).unwrap();
+        fs::write(storage.join("context.db"), b"context").unwrap();
+        fs::write(storage.join("store.db"), b"store").unwrap();
+
+        for blank in [None, Some(""), Some("  ")] {
+            match blank {
+                Some(value) => env.set("XDG_DATA_HOME", value),
+                None => env.remove("XDG_DATA_HOME"),
+            }
+            assert_eq!(super::data_home(), data_home, "{blank:?}");
+            assert_eq!(
+                resolve_db_path(),
+                Some(storage.join("context.db")),
+                "{blank:?}"
+            );
+            assert_eq!(
+                super::resolve_store_db_path(),
+                Some(storage.join("store.db")),
+                "{blank:?}"
+            );
+            assert_eq!(super::opencode_data_dir(), data_home.join("opencode"));
+            assert_eq!(
+                crate::log_parser::resolve_storage_dir(),
+                Some(storage.clone())
+            );
+        }
+
+        // The plugin trims a value with spaces around it.
+        let xdg = home.path().join("xdg");
+        env.set("XDG_DATA_HOME", format!("  {}  ", xdg.display()));
+        assert_eq!(super::data_home(), xdg);
+        assert_eq!(resolve_db_path(), None);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,15 +151,7 @@ static OPENCODE_DB_RESOLUTION: OnceLock<RwLock<Option<CachedOpenCodeDbResolution
     OnceLock::new();
 
 fn opencode_data_dir() -> PathBuf {
-    std::env::var("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            dirs::home_dir()
-                .unwrap_or_default()
-                .join(".local")
-                .join("share")
-        })
-        .join("opencode")
+    data_home().join("opencode")
 }
 
 fn opencode_resolution_key(data_dir: &Path, overrides: &OpenCodeDbOverrides) -> String {
@@ -290,10 +319,20 @@ pub fn resolve_opencode_db() -> OpenCodeDbResolution {
     resolution
 }
 
-pub fn data_home() -> PathBuf {
+/// The folder that holds the data folders of Magic Context and the hosts:
+/// `XDG_DATA_HOME`, or `~/.local/share` when it is not set. A blank value means
+/// not set, as in the plugin's storage resolver. As a path it would be the
+/// working directory, where no store is. `None` when there is no home folder.
+pub(crate) fn resolve_data_home() -> Option<PathBuf> {
     std::env::var("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| dirs::home_dir().unwrap_or_default().join(".local/share"))
+        .ok()
+        .map(|value| PathBuf::from(value.trim()))
+        .filter(|path| !path.as_os_str().is_empty())
+        .or_else(|| dirs::home_dir().map(|home| home.join(".local").join("share")))
+}
+
+pub fn data_home() -> PathBuf {
+    resolve_data_home().unwrap_or_else(|| PathBuf::from(".local/share"))
 }
 
 pub fn opencode_overrides() -> OpenCodeDbOverrides {
@@ -4179,15 +4218,7 @@ fn filter_opencode_cache_candidates(
 }
 
 fn resolve_store_db_path() -> Option<PathBuf> {
-    let data_dir = std::env::var("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            dirs::home_dir()
-                .unwrap_or_default()
-                .join(".local")
-                .join("share")
-        });
-    let path = data_dir
+    let path = data_home()
         .join("cortexkit")
         .join("magic-context")
         .join("store.db");
