@@ -2894,6 +2894,28 @@ impl Engine {
                 end.batches.push(entry);
                 break;
             }
+            // The project can leave its workspace while the model answers, and
+            // its memories must not follow it there.
+            if let (Ok(reply), Some((project, workspace))) = (&result, batch.needs_member()) {
+                let gone = match crate::workspace_members::is_member(client, workspace, project)
+                    .await
+                {
+                    Some(true) => None,
+                    Some(false) => Some(SkipReason::new(
+                        SkipKind::LeftWorkspace,
+                        format!("{project} is no longer in workspace {workspace}"),
+                    )),
+                    None => Some(SkipReason::new(
+                        SkipKind::WorkspaceUnconfirmed,
+                        format!("Entorhinal did not say whether {project} is still in workspace {workspace}"),
+                    )),
+                };
+                if let Some(reason) = gone {
+                    record_batch(end, reply);
+                    refused(end, reason);
+                    return;
+                }
+            }
             let records_unusable = batch.records_unusable_reply();
             let stands_alone = batch.stands_alone();
             if matches!(result, Ok(_) | Err(TaskError::Skipped(_)))

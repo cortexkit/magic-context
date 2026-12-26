@@ -25,6 +25,8 @@ pub(crate) enum Kind {
     PackChanged,
     ProjectUnavailable,
     WorkspaceTooSmall,
+    LeftWorkspace,
+    WorkspaceUnconfirmed,
     RoleElsewhere,
     ProjectRoleElsewhere,
     RoleUnconfirmed,
@@ -74,6 +76,10 @@ impl Kind {
             Self::PackChanged => "the project's memory pack changed.",
             Self::ProjectUnavailable => "the project this task uses is no longer available.",
             Self::WorkspaceTooSmall => "this workspace has fewer than two projects.",
+            Self::LeftWorkspace => "this project is no longer in the workspace.",
+            Self::WorkspaceUnconfirmed => {
+                "this computer could not check whether the project is still in the workspace."
+            }
             Self::RoleElsewhere => "another computer does this nightly work.",
             Self::ProjectRoleElsewhere => "another computer does this project's nightly work.",
             Self::RoleUnconfirmed => {
@@ -126,6 +132,8 @@ mod tests {
             PackChanged,
             ProjectUnavailable,
             WorkspaceTooSmall,
+            LeftWorkspace,
+            WorkspaceUnconfirmed,
             RoleElsewhere,
             ProjectRoleElsewhere,
             RoleUnconfirmed,

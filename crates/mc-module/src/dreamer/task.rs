@@ -353,6 +353,14 @@ pub(crate) trait Batch: TaskInput + Send {
     fn done_record(&self) -> Option<(&'static str, Value)> {
         None
     }
+    /// The project and the workspace that must still belong together when the
+    /// batch's answer is written, for a batch that shares the project's
+    /// memories with that workspace. The engine asks Entorhinal just before
+    /// the write and discards the answer without a yes. The default names
+    /// none.
+    fn needs_member(&self) -> Option<(&str, &str)> {
+        None
+    }
     /// The primer the batch answers. A primer's question stands alone, so
     /// when its child fails the engine records that and goes on to the run's
     /// other primers instead of ending the run. The run's record also names

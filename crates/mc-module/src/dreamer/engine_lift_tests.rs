@@ -54,12 +54,20 @@ fn profile(enabled: bool) -> Arc<Profile> {
     Arc::new(profile)
 }
 
-/// Entorhinal's answer listing `workspace` with the projects `names`.
+/// Entorhinal's answer listing `workspace` with the projects `names`; the
+/// test project is the one named magic-context.
 fn listing(workspace: &str, names: &[&str]) -> Value {
     let projects: Vec<(String, String)> = names
         .iter()
         .enumerate()
-        .map(|(index, name)| (format!("pj-{workspace}-{index}"), (*name).to_owned()))
+        .map(|(index, name)| {
+            let id = if *name == "magic-context" {
+                PROJECT.to_owned()
+            } else {
+                format!("pj-{workspace}-{index}")
+            };
+            (id, (*name).to_owned())
+        })
         .collect();
     answer(
         &[(workspace, "CortexKit")],
@@ -322,6 +330,49 @@ async fn a_lift_that_fails_is_recorded_as_not_done_and_waits_before_it_is_tried_
         .await;
     assert_eq!(client.sends.lock().unwrap().len(), sent);
     assert_eq!(runs(&db).len(), 1);
+}
+
+/// The project leaves the workspace, or Entorhinal stops answering, while the
+/// model works: the answer moves nothing, and the lift is not done.
+#[tokio::test]
+async fn a_lift_moves_nothing_once_its_project_may_have_left_the_workspace() {
+    for (workspace, later, why) in [
+        (
+            "ws-lift-left",
+            Some(listing("ws-lift-left", &["subc", "entorhinal"])),
+            "this project is no longer in the workspace.",
+        ),
+        (
+            "ws-lift-unconfirmed",
+            None,
+            "this computer could not check whether the project is still in the workspace.",
+        ),
+    ] {
+        let (_dir, db) = store();
+        let engine = engine(&db, profile(true), workspace);
+        let mut client = Client::new(&["p/a"], &[Ends::Reply(MOVE_ONE)]);
+        client.entorhinal = Some(listing(workspace, &["subc", "magic-context"]));
+        client.entorhinal_after_send = Some(later);
+        let client = Arc::new(client);
+        DispatchFence::tick(&engine, &db, &client, &Settings::default(), now_ms())
+            .settled(&engine)
+            .await;
+
+        assert_eq!(client.sends.lock().unwrap().len(), 1, "{workspace}");
+        assert_eq!(level(&db, 1), "project", "{workspace}");
+        assert_eq!(runs(&db)[0].2.as_deref(), Some("skipped"), "{workspace}");
+        let error: String = db
+            .with_connection(|conn| {
+                conn.query_row(
+                    "SELECT error FROM dream_task_runs WHERE profile <> 'earlier'",
+                    [],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(error, format!("Skipped because {why}"));
+        assert_eq!(record(&db).done_for, None, "{workspace}");
+    }
 }
 
 #[test]

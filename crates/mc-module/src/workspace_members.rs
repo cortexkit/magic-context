@@ -155,6 +155,24 @@ pub(crate) async fn workspace_members<C: RunnerClient>(client: &C, workspace: &s
     lookup
 }
 
+/// Whether Entorhinal lists `project` in `workspace` now; `None` when it
+/// doesn't answer. It is asked anew each time: the kept answer can be ten
+/// minutes old, too old for a write that depends on the membership.
+pub(crate) async fn is_member<C: RunnerClient>(
+    client: &C,
+    workspace: &str,
+    project: &str,
+) -> Option<bool> {
+    let reply = enumerate(client, &identity(), Some(workspace)).await?;
+    Some(match members_of(&reply, workspace) {
+        Lookup::Members(listed) => listed
+            .members
+            .iter()
+            .any(|member| member.project_id == project),
+        Lookup::Unknown | Lookup::NotAnswering => false,
+    })
+}
+
 #[cfg(test)]
 #[path = "workspace_members_tests.rs"]
 pub(crate) mod tests;

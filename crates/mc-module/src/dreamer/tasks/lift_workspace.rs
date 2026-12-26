@@ -27,7 +27,9 @@
 //! A move is refused, and the memory stays where it is, when the workspace
 //! already holds a live memory with the same text in the same category, when
 //! the profile doesn't allow the memory's category at the workspace level,
-//! or when the memory changed after the batch read it.
+//! or when the memory changed after the batch read it. A batch moves nothing
+//! when the project has left the workspace by the time its answer is written,
+//! or when Entorhinal doesn't say that it is still there.
 
 use std::collections::{BTreeSet, HashSet};
 
@@ -451,6 +453,10 @@ impl Batch for LiftBatch {
 
     fn memory_ids(&self) -> Vec<i64> {
         self.ids()
+    }
+
+    fn needs_member(&self) -> Option<(&str, &str)> {
+        Some((&self.project, &self.workspace))
     }
 
     fn done_record(&self) -> Option<(&'static str, Value)> {

@@ -180,6 +180,8 @@ pub(crate) struct Client {
     pub(crate) lab_scopes: Option<std::sync::Arc<ChildScopes>>,
     /// What Entorhinal answers every call with; `None` for no answer.
     pub(crate) entorhinal: Option<serde_json::Value>,
+    /// What it answers instead once a message was sent.
+    pub(crate) entorhinal_after_send: Option<Option<serde_json::Value>>,
     /// Calling Entorhinal panics.
     pub(crate) entorhinal_panics: std::sync::atomic::AtomicBool,
     /// What core answers every call with; `None` for a core that is not
@@ -253,6 +255,7 @@ impl Client {
             lab_send_projects: Mutex::default(),
             lab_scopes: None,
             entorhinal: None,
+            entorhinal_after_send: None,
             entorhinal_panics: Default::default(),
             core: None,
             core_handler: None,
@@ -323,7 +326,10 @@ impl RunnerClient for Client {
             .entorhinal_panics
             .load(std::sync::atomic::Ordering::SeqCst);
         assert!(!panics, "the name of a project");
-        let reply = self.entorhinal.as_ref()?;
+        let reply = match &self.entorhinal_after_send {
+            Some(later) if !self.sends.lock().unwrap().is_empty() => later.as_ref()?,
+            _ => self.entorhinal.as_ref()?,
+        };
         Some(Ok(serde_json::to_vec(reply).expect("a JSON reply")))
     }
     async fn core_call(
