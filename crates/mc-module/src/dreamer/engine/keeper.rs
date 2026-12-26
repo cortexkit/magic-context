@@ -204,29 +204,61 @@ impl Engine {
             .get(work.project)
             .cloned()
             .unwrap_or_default();
-        let pass =
-            Arc::new(session::Pass::refresh(work.project.into(), active.folder, branches).await?);
+        let worktrees = Arc::new(
+            session::Worktrees::discover(work.project.into(), active.folder, branches).await?,
+        );
         if !self.keeper_listed(work.project, work.settings) || !authorize() {
             return Ok(());
         }
         // Before this pass plans its groups of memories, so a closed
         // proposal's memory can be selected again tonight.
-        proposals::recheck_watches(work.db, work.project, Some(&pass.lines), &memory_reader)?;
+        proposals::recheck_watches(
+            work.db,
+            work.project,
+            Some(&worktrees.lines),
+            &memory_reader,
+        )?;
 
         let night = select::Night {
             run: &active.run,
             project: work.project,
-            folder: &pass.folder,
+            folder: &worktrees.folder,
             date: active.date,
             now: now_ms(),
-            lines: &pass.lines,
+            lines: &worktrees.lines,
             reader: &memory_reader,
         };
         // On reopen, keep the plan. After an account wait, the next attempt
         // can reserve any slots the stopped session did not charge.
         let retry = active.resume && waiting(work.db, work.due)?;
-        if !active.resume || retry {
-            select::plan(work.db, &night)?;
+        let candidates = if !active.resume || retry {
+            Some(select::candidates(work.db, &night)?)
+        } else {
+            None
+        };
+        let has_work = !worktrees.lines.shown.is_empty()
+            && (!session::planned(work.db, &active.run)?.is_empty()
+                || candidates.as_ref().is_some_and(|ids| !ids.is_empty())
+                    && !session::daily_budget_spent(work.db, work.project, active.date)?);
+        // Copying the project's files costs a read of every one, so it waits
+        // until a session will need them. It still comes before the plan is
+        // saved: a pass whose copy fails must not leave memories reserved.
+        let ready = if has_work {
+            match crate::dreamer::plan::select_reader(work.client, work.root).await {
+                Ok(reader) => {
+                    let pass = Arc::new(session::Pass::refresh(worktrees.clone()).await?);
+                    if !self.keeper_listed(work.project, work.settings) || !authorize() {
+                        return Ok(());
+                    }
+                    Some(Ok((reader, pass)))
+                }
+                Err(reason) => Some(Err(reason)),
+            }
+        } else {
+            None
+        };
+        if let Some(candidates) = candidates {
+            select::plan(work.db, &night, candidates)?;
         }
         close_older_passes(work.db, work.project, active.date)?;
         if session::planned(work.db, &active.run)?.is_empty() {
@@ -242,12 +274,12 @@ impl Engine {
             );
             return finish_pass(work.db, &active.run);
         }
-        if pass.lines.shown.is_empty() {
-            return close_pass(work.db, &active.run);
-        }
-        let reader = match crate::dreamer::plan::select_reader(work.client, work.root).await {
-            Ok(reader) => reader,
-            Err(reason) => {
+        let (reader, pass) = match ready {
+            Some(Ok(ready)) => ready,
+            // Without a line to show, sessions planned earlier have nothing
+            // to read.
+            None => return close_pass(work.db, &active.run),
+            Some(Err(reason)) => {
                 close_pass(work.db, &active.run)?;
                 end.skip(SkipReason::new(SkipKind::NoCodeReader, reason));
                 return Ok(());
@@ -531,6 +563,16 @@ mod tests {
             }
         }
 
+        /// Where a pass copies the project's files for its sessions.
+        fn mirror(&self) -> std::path::PathBuf {
+            crate::dreamer::git_path::canonicalize_for_git(&std::env::temp_dir())
+                .unwrap()
+                .join("mc-keeper-mirror-tests")
+                .join("magic-context")
+                .join("keeper")
+                .join(&self.project)
+        }
+
         async fn run(&self, client: &Arc<Client>) -> (String, Option<String>, Option<String>, i64) {
             let (dispatch, fence) = DispatchFence::observe(client);
             let (_, id) = self
@@ -665,6 +707,76 @@ mod tests {
             ).unwrap();
             assert_eq!(state, (4, 0, 0, 0, 0), "closed, charged rows, charged count, verdicts, shown or reserved");
         });
+        assert!(fixture.mirror().join("main").is_dir());
+        let _ = std::fs::remove_dir_all(fixture.mirror());
+    }
+
+    /// A pass that will run no session copies none of the project's files:
+    /// here every memory was judged and waits for its next look, and in the
+    /// second fixture nothing on the computer can read the files.
+    #[tokio::test]
+    async fn a_pass_without_a_session_copies_no_files() {
+        let fixture = KeeperFixture::new(3);
+        fixture.db.with_connection(|conn| {
+            conn.execute(
+                "INSERT INTO keeper_memory_state(memory_id,project_id,next_look_date,interval_days,
+                     last_verdict,last_confidence,last_revision,watched_files_json)
+                 SELECT id,owner_id,'9999-01-01',14,'keep',90,revision,'[]' FROM memories",
+                [],
+            )
+            .unwrap()
+        });
+        let mut client = Client::new(&["p/a"], &[]);
+        client.catalog = Ok(vec![("read", &["code.read/v1"])]);
+        let (outcome, _, error, _) = fixture.run(&Arc::new(client)).await;
+        assert_eq!(outcome, "nothing_to_do", "{error:?}");
+        assert_eq!(
+            error.as_deref(),
+            Some("there are no memories ready for keeper review")
+        );
+        assert!(!fixture.mirror().exists());
+
+        let fixture = KeeperFixture::new(3);
+        let client = Arc::new(Client::new(&["p/a"], &[]));
+        let (outcome, _, error, _) = fixture.run(&client).await;
+        assert_eq!(outcome, "skipped", "{error:?}");
+        assert!(!fixture.mirror().exists());
+        let state: (String, i64) = fixture.db.with_connection(|conn| {
+            conn.query_row(
+                "SELECT (SELECT group_concat(status) FROM keeper_passes),
+                        (SELECT count(*) FROM keeper_session_memories WHERE reserved=1)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        });
+        assert_eq!(state, ("closed".into(), 0));
+    }
+
+    /// A pass whose copy fails leaves no plan: a reserved memory would wait
+    /// for a session that never comes.
+    #[tokio::test]
+    async fn a_pass_whose_copy_fails_plans_nothing() {
+        let fixture = KeeperFixture::new(3);
+        let mirror = fixture.mirror();
+        std::fs::create_dir_all(mirror.parent().unwrap()).unwrap();
+        std::fs::write(&mirror, "not a folder").unwrap();
+        let mut client = Client::new(&["p/a"], &[]);
+        client.catalog = Ok(vec![("read", &["code.read/v1"])]);
+        let client = Arc::new(client);
+        let (outcome, _, error, _) = fixture.run(&client).await;
+        std::fs::remove_file(&mirror).unwrap();
+        assert_eq!(outcome, "failed", "{error:?}");
+        assert!(
+            error.unwrap().contains("not a real directory"),
+            "the copy failed"
+        );
+        assert!(client.sends.lock().unwrap().is_empty());
+        let passes: i64 = fixture.db.with_connection(|conn| {
+            conn.query_row("SELECT count(*) FROM keeper_passes", [], |row| row.get(0))
+                .unwrap()
+        });
+        assert_eq!(passes, 0);
     }
 
     #[tokio::test]
@@ -710,6 +822,7 @@ mod tests {
         assert_eq!(tokens, 0);
         assert!(client.sends.lock().unwrap().is_empty());
         assert!(client.selects.lock().unwrap().is_empty());
+        assert!(!fixture.mirror().exists(), "no files were copied");
     }
 
     fn assert_keeper_projects(settings: Settings, expected: &[&str]) {
@@ -1029,7 +1142,7 @@ mod tests {
                 commit: "fixture".into(),
             }],
         };
-        let next = select::plan(
+        let next = select::choose_and_plan(
             &db,
             &select::Night {
                 run: "next",
@@ -1074,7 +1187,7 @@ mod tests {
                 live: Vec::new(),
                 shown: Vec::new(),
             };
-            assert!(select::plan(
+            assert!(select::choose_and_plan(
                 &db,
                 &select::Night {
                     run: &run,

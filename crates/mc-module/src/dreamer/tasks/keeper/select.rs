@@ -24,19 +24,40 @@ pub(crate) struct Night<'a> {
     pub(crate) reader: &'a Reader,
 }
 
-/// Plan a new pass or a retry. The caller holds the project's pass lock and
-/// rechecks open proposals before calling this. Resume already planned
-/// cohorts from the session store rather than selecting them again.
-pub(crate) fn plan(db: &ContextDb, night: &Night<'_>) -> Result<Vec<Planned>, String> {
+/// The memories a new pass or a retry may plan, in order. The caller holds the
+/// project's pass lock and rechecks open proposals before calling this. Resume
+/// already planned cohorts from the session store rather than selecting them
+/// again.
+pub(crate) fn candidates(db: &ContextDb, night: &Night<'_>) -> Result<Vec<i64>, String> {
+    if night.lines.shown.is_empty() {
+        return Ok(Vec::new());
+    }
+    ranked(db, night)
+}
+
+/// Plan the pass from its [`candidates`].
+pub(crate) fn plan(
+    db: &ContextDb,
+    night: &Night<'_>,
+    candidates: Vec<i64>,
+) -> Result<Vec<Planned>, String> {
     if crate::memory_levels::is_agent_staging_key(night.project) {
         return Ok(Vec::new());
     }
-    let ids = if night.lines.shown.is_empty() {
-        Vec::new()
-    } else {
-        ranked(db, night)?
-    };
-    session::reserve(db, night.run, night.project, night.folder, night.date, ids)
+    session::reserve(
+        db,
+        night.run,
+        night.project,
+        night.folder,
+        night.date,
+        candidates,
+    )
+}
+
+/// Both steps at once, for tests of the selection.
+#[cfg(test)]
+pub(crate) fn choose_and_plan(db: &ContextDb, night: &Night<'_>) -> Result<Vec<Planned>, String> {
+    plan(db, night, candidates(db, night)?)
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]

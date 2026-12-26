@@ -157,7 +157,7 @@ fn all_five_classes_order_contiguously_and_exclusions_do_not_use_slots() {
     );
     session::reserve(&f.db, "reserved", PROJECT, f.dir.path(), day(10), [16]).unwrap();
     let lines = f.lines();
-    let plans = plan(&f.db, &f.night("ordered", day(10), &lines)).unwrap();
+    let plans = choose_and_plan(&f.db, &f.night("ordered", day(10), &lines)).unwrap();
     assert_eq!(plans.len(), 1);
     assert_eq!(plans[0].ids, [3, 1, 2, 4, 17, 5, 6, 7, 8]);
     f.sql("UPDATE memories SET source_type='person' WHERE id=1", []);
@@ -202,10 +202,10 @@ fn plan_cuts_130_memories_in_order_and_zero_lines_never_reserve() {
         live: vec![],
         shown: vec![],
     };
-    assert!(plan(&f.db, &f.night("no-line", day(10), &none))
+    assert!(choose_and_plan(&f.db, &f.night("no-line", day(10), &none))
         .unwrap()
         .is_empty());
-    let plans = plan(&f.db, &f.night("thirteen-dozen", day(10), &f.lines())).unwrap();
+    let plans = choose_and_plan(&f.db, &f.night("thirteen-dozen", day(10), &f.lines())).unwrap();
     assert_eq!(
         plans.iter().map(|plan| plan.ids.len()).collect::<Vec<_>>(),
         [44, 43, 43]

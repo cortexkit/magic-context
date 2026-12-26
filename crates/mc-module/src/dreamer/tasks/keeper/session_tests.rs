@@ -71,12 +71,14 @@ async fn pass(scratch: &Path, two_lines: bool) -> Arc<Pass> {
     let mirror =
         Mirror::refresh_under(&scratch.join("cache"), "fixture-project", &lines.shown).unwrap();
     Arc::new(Pass {
-        project: "fixture-project".into(),
-        folder,
-        branches,
-        lines,
+        worktrees: Arc::new(Worktrees {
+            project: "fixture-project".into(),
+            folder,
+            branches,
+            lines,
+            _lock: Arc::new(AsyncMutex::new(())).lock_owned().await,
+        }),
         mirror,
-        _lock: Arc::new(AsyncMutex::new(())).lock_owned().await,
     })
 }
 

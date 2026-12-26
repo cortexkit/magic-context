@@ -75,14 +75,28 @@ pub(crate) struct Recovery {
     pub(crate) date: NaiveDate,
 }
 
-/// Owns the project lock across refresh and all uses of a pass's mirror.
-pub(crate) struct Pass {
+/// The project's lines as a pass found them. Owns the project lock, which a
+/// pass holds from here until its last use of the mirror.
+pub(crate) struct Worktrees {
     pub(crate) project: String,
     pub(crate) folder: PathBuf,
     pub(crate) branches: Vec<String>,
     pub(crate) lines: Lines,
-    pub(crate) mirror: Mirror,
     _lock: OwnedMutexGuard<()>,
+}
+
+/// The lines together with the copy of their files that sessions read.
+pub(crate) struct Pass {
+    worktrees: Arc<Worktrees>,
+    pub(crate) mirror: Mirror,
+}
+
+impl std::ops::Deref for Pass {
+    type Target = Worktrees;
+
+    fn deref(&self) -> &Worktrees {
+        &self.worktrees
+    }
 }
 
 type ProjectLocks = HashMap<String, Weak<AsyncMutex<()>>>;
@@ -106,19 +120,34 @@ impl Pass {
                 })
                 .collect();
             Ok(Self {
-                project,
-                folder,
-                branches: Vec::new(),
-                lines: Lines { live, shown },
+                worktrees: Arc::new(Worktrees {
+                    project,
+                    folder,
+                    branches: Vec::new(),
+                    lines: Lines { live, shown },
+                    _lock: lock,
+                }),
                 mirror,
-                _lock: lock,
             })
         })
         .await
         .map_err(display)?
     }
 
-    pub(crate) async fn refresh(
+    /// Bring the copy of every shown line up to date. That lists and reads
+    /// all their tracked files, so only a pass that will run a session asks.
+    pub(crate) async fn refresh(worktrees: Arc<Worktrees>) -> Result<Self, String> {
+        tokio::task::spawn_blocking(move || {
+            let mirror = Mirror::refresh(&worktrees.project, &worktrees.lines.shown)?;
+            Ok(Self { worktrees, mirror })
+        })
+        .await
+        .map_err(display)?
+    }
+}
+
+impl Worktrees {
+    pub(crate) async fn discover(
         project: String,
         folder: PathBuf,
         branches: Vec<String>,
@@ -137,13 +166,11 @@ impl Pass {
         let lock = lock.lock_owned().await;
         tokio::task::spawn_blocking(move || {
             let lines = Lines::discover(&folder, &branches)?;
-            let mirror = Mirror::refresh(&project, &lines.shown)?;
             Ok(Self {
                 project,
                 folder,
                 branches,
                 lines,
-                mirror,
                 _lock: lock,
             })
         })
