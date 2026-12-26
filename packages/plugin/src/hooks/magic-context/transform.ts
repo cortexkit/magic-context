@@ -328,7 +328,6 @@ import {
     isClearlyOverWindow,
     UnmanagedOverWindowError,
 } from "./unmanaged-over-window";
-import { openUnnumberedReplies } from "./unnumbered-replies";
 import {
     type HistoryBoundaryRefusalRemedy,
     historyBoundaryRefusalCause,
@@ -3196,7 +3195,6 @@ export function createTransform(deps: TransformDeps) {
                   );
                   const tagged = tagMessages(sessionId, tail, deps.tagger, db, {
                       skipPrefixInjection: !ctxReduceCallable,
-                      unnumberedReplies: openUnnumberedReplies(db, sessionId),
                       servedMessages: messages,
                       normalizeRestoredAssistantText: deps.normalizeRestoredAssistantText,
                       refreshSourceContents: deps.refreshSourceContents?.(sessionId),
@@ -3263,7 +3261,6 @@ export function createTransform(deps: TransformDeps) {
                     db,
                     {
                         skipPrefixInjection,
-                        unnumberedReplies: openUnnumberedReplies(db, sessionId),
                         scopedToolSweep,
                         servedMessages: messages,
                         normalizeRestoredAssistantText: deps.normalizeRestoredAssistantText,

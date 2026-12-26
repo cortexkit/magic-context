@@ -1,5 +1,4 @@
 import { stripPersistedAssistantText } from "./tag-content-primitives";
-import { noteWrittenText } from "./unnumbered-replies";
 
 /**
  * Persistence-boundary strip for assistant completions (`experimental.text.complete`).
@@ -29,15 +28,13 @@ export function createTextCompleteHandler(
     providerForSession?: (sessionID: string) => string | undefined,
 ) {
     return async (
-        input: { sessionID: string; messageID: string; partID: string },
+        _input: { sessionID: string; messageID: string; partID: string },
 
         output: { text: string },
     ): Promise<void> => {
-        // The stored text no longer shows whether the model wrote a number.
-        noteWrittenText(input.sessionID, input.messageID, input.partID, output.text);
         output.text = stripPersistedAssistantText(
             output.text,
-            providerForSession ? providerForSession(input.sessionID) === "anthropic" : true,
+            providerForSession ? providerForSession(_input.sessionID) === "anthropic" : true,
         );
     };
 }

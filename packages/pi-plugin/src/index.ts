@@ -274,7 +274,6 @@ import { bindStaleBuildNotice } from "./stale-build-notice";
 import { registerStatusLine, updateStatusLine } from "./status-line";
 import { registerStreamTagPrefixStrip } from "./stream-tag-prefix-strip";
 import {
-	notePiWrittenReply,
 	registerOmpAssistantMessageStrip,
 	stripTagPrefixFromAssistantMessage,
 } from "./strip-tag-prefix";
@@ -3060,7 +3059,6 @@ async function startPiMagicContextRuntime(
 		try {
 			const msg = event.message as unknown;
 			if (!compactionOff && msg !== null && typeof msg === "object") {
-				notePiWrittenReply(ctx, msg);
 				stripTagPrefixFromAssistantMessage(
 					msg as { role: string; content: unknown },
 				);

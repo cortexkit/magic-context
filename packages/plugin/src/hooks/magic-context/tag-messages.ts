@@ -21,11 +21,7 @@ import {
     updateTagByteSize,
     updateTagTokenCount,
 } from "../../features/magic-context/storage-tags";
-import {
-    findStoredTag,
-    makeToolCompositeKey,
-    type Tagger,
-} from "../../features/magic-context/tagger";
+import { makeToolCompositeKey, type Tagger } from "../../features/magic-context/tagger";
 import type { TagEntry } from "../../features/magic-context/types";
 import { textMentionsRecentCommit } from "../../shared/commit-detection";
 import { isRecord } from "../../shared/record-type-guard";
@@ -63,7 +59,6 @@ import {
     type ToolSweepVariantResolver,
 } from "./tool-drop-target";
 import { logTransformTiming } from "./transform-stage-logger";
-import { isTextAsWritten, isUnnumberedText, type UnnumberedReplies } from "./unnumbered-replies";
 
 interface ToolOwnerDerivationCache {
     candidateOwnersByCallId: Map<string, string[]>;
@@ -641,8 +636,6 @@ export interface TagMessagesOptions {
      * per session, so message shape stays stable.
      */
     skipPrefixInjection?: boolean;
-    /** Texts of this session that are served without a number (see `openUnnumberedReplies`). */
-    unnumberedReplies?: UnnumberedReplies;
     /**
      * Prune only tool-drop owners; callers enable this after persisting
      * cache-safe session adoption. A resolver defers the choice to finalize
@@ -730,11 +723,6 @@ function tagMessagesWithResolver(
         [...(options.protectedThinkingMessages ?? [])].flatMap((message) => message.parts),
     );
     const skipPrefixInjection = options.skipPrefixInjection === true;
-    // Only the newest reply can be the one that a provider compares.
-    let newest = messages.length - 1;
-    while (newest >= 0 && messages[newest].info.role !== "assistant") newest -= 1;
-    const newestReply = messages[newest];
-    let newestDecided = false;
     const onToolOwnerFallbackLookup = options.onToolOwnerFallbackLookup;
     const targets = new Map<number, TagTarget>();
     const normalizationTargets: TagNormalizationTarget[] = [];
@@ -1162,37 +1150,6 @@ function tagMessagesWithResolver(
                     }
                 }
                 const _tAssignText = performance.now();
-                const unnumberedReplies =
-                    skipPrefixInjection || message.info.role !== "assistant"
-                        ? undefined
-                        : options.unnumberedReplies;
-                if (unnumberedReplies && message === newestReply && !newestDecided) {
-                    newestDecided = true;
-                    // Another plugin's texts have no position, as in the loop around this.
-                    const texts = [...message.parts.keys()].filter((index) => {
-                        const text = message.parts[index];
-                        return isTextPart(text) && !isForeignTextPart(text);
-                    });
-                    const wroteNoNumber = (index: number): boolean => {
-                        if (isUnnumberedText(message.info, index)) return true;
-                        const written = message.parts[index] as { id?: unknown; text: string };
-                        return (
-                            typeof written.id === "string" &&
-                            isTextAsWritten(sessionId, messageId, written.id, written.text)
-                        );
-                    };
-                    // A stored tag means that a request could already have had the number.
-                    // The part index can differ from that request, so the position counts too.
-                    const unseen = texts.flatMap((index, position) => {
-                        const id = `${messageId}:p${index}`;
-                        return wroteNoNumber(index) &&
-                            !resolver.hasTag(messageId, "message", id, position) &&
-                            findStoredTag(tagger, db, sessionId, id) === undefined
-                            ? [position]
-                            : [];
-                    });
-                    if (unseen.length) unnumberedReplies.keep(messageId, unseen);
-                }
                 const tagId =
                     existingTagId ??
                     tagger.assignTag(
@@ -1252,9 +1209,7 @@ function tagMessagesWithResolver(
                     message,
                     Math.max(messageTagNumbers.get(message) ?? 0, tagId),
                 );
-                const servesNumber =
-                    !skipPrefixInjection && !unnumberedReplies?.has(messageId, textOrdinal);
-                if (servesNumber) {
+                if (!skipPrefixInjection) {
                     textPart.text = prependTag(tagId, textPart.text);
                     normalizationTargets.push({
                         tagNumber: tagId,
@@ -1267,7 +1222,7 @@ function tagMessagesWithResolver(
                     message,
                     dropReasoningParts: thinkingParts,
                     mutationParts: [{ message, part: textPart }],
-                    textPrefix: servesNumber ? prependTag(tagId, "") : "",
+                    textPrefix: skipPrefixInjection ? "" : prependTag(tagId, ""),
                     canSetContent: (content) => {
                         const partialEnd = messageId ? getPartialEnds().get(messageId) : undefined;
                         return (
