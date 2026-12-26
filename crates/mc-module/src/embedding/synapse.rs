@@ -743,7 +743,7 @@ impl Cause {
             Self::NotInstalled(model) => tracing::info!(
                 %module,
                 %model,
-                "ck-mc: semantic search is off: the Synapse module has not downloaded the model, so search uses words only. Download the model with `ck synapse models download`"
+                "ck-mc: semantic search is off: the Synapse module has not downloaded the model, so search uses words only. Download the model with `ck synapse models download <model>`"
             ),
             Self::ConfiguredNotInstalled(model) => tracing::info!(
                 %module,
@@ -761,7 +761,7 @@ impl Cause {
                 %module,
                 %model,
                 self_check = state.as_deref(),
-                "ck-mc: semantic search is off: the Synapse module lists no lane for the model that admits requests, so search uses words only. Download the model with `ck synapse models download`, or set an HTTP endpoint in `embedding` (provider \"openai-compatible\")"
+                "ck-mc: semantic search is off: the Synapse module lists no lane for the model that admits requests, so search uses words only. Download the model with `ck synapse models download <model>`, or set an HTTP endpoint in `embedding` (provider \"openai-compatible\")"
             ),
         }
     }
