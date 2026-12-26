@@ -489,7 +489,6 @@ impl Service {
                 .keyed_then(
                     host.journal(),
                     &request,
-                    None,
                     |key| host.active(key),
                     |record| run(host, &request, record),
                 )

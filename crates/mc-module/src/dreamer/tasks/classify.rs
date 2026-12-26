@@ -307,7 +307,7 @@ fn boolean(attributes: &str, name: &str) -> Option<bool> {
 /// why each other entry is left out. Only `id`, `importance` and
 /// `safety_critical` are read; any other attribute, `scope` and `shareable`
 /// included, is ignored.
-fn parse_manifest(text: &str) -> Result<(Vec<Classification>, Vec<Dropped>), String> {
+pub(crate) fn parse_manifest(text: &str) -> Result<(Vec<Classification>, Vec<Dropped>), String> {
     let body = body(text, "classify")?;
     let mut found = Vec::new();
     let mut nameless = Vec::new();

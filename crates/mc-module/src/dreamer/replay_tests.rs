@@ -712,7 +712,7 @@ fn apply_batch(db: &ContextDb, out: &Path, index: usize, planned: &Planned) -> B
         .unwrap_or_default()
         .to_owned();
     match parse_manifest(&text) {
-        Ok(found) => {
+        Ok((found, _)) => {
             outcome.proposals = found.into_iter().map(|entry| (entry.id, entry)).collect();
         }
         Err(error) => outcome.parse_error = Some(error),

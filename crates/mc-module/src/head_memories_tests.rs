@@ -141,12 +141,13 @@ fn a_replicated_condition_is_rendered_and_priced_without_the_keeper() {
         ordinary.replace(&format!("#{id}: Use the branch alias"), &expected)
     );
     let counter = Counter::for_model(None);
-    let ordinary_candidate = priced(&before[0], Level::Project, counter);
+    let block = frame(Level::Project, &before[0].tag, counter);
+    let ordinary_candidate = priced(&before[0], Level::Project, &block, counter);
     let cap = ordinary_candidate.line_tokens
         + ordinary_candidate.category_tokens
         + ordinary_candidate.block_tokens;
     assert_eq!(
-        priced(&with[0], Level::Project, counter).line_tokens,
+        priced(&with[0], Level::Project, &block, counter).line_tokens,
         counter.count(&(expected + "\n"))
     );
     assert_eq!(

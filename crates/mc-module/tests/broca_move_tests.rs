@@ -709,11 +709,7 @@ fn runner_move_refuses_corrupt_or_auxiliary_only_destination_state() {
             [],
         )
         .unwrap();
-    assert!(fixture
-        .store
-        .read_state(&fixture.request.session)
-        .unwrap()
-        .is_none());
+    assert!(fixture.store.read_state(&fixture.request.session).is_err());
     fixture.refuses_unchanged("target_exists:");
 
     let fixture = Fixture::new("pi");

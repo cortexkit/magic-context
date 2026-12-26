@@ -461,7 +461,7 @@ fn search_memories_reading_twice(
     dates: Option<DateRange>,
     semantic: Option<Semantic<'_>>,
     halves: Option<&mut Halves<MemoryHit>>,
-    reader: Option<&super::MemoryReader>,
+    reader: Option<&crate::search::MemoryReader>,
 ) -> (Vec<MemoryHit>, Vec<(i64, MemoryLevel)>) {
     let memories: Vec<SearchMemory> = searchable_memories_inner(conn, owners, reader, None)
         .unwrap_or_default()
