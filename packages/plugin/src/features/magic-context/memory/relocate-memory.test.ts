@@ -120,6 +120,8 @@ describe("moving a memory to a project that already holds its text", () => {
             const source = insert(FROM, LIVE);
             const target = insert(TO, { ...OLD, ...dead });
             addVector(source);
+            addFile(source, "src/live.ts");
+            addFile(target, "src/old.ts");
             const before = read(source);
 
             expect(copyMemoriesToProject(db, [source], TO, NOW)).toEqual({
@@ -129,6 +131,9 @@ describe("moving a memory to a project that already holds its text", () => {
             });
             expect(read(source)).toEqual(before);
             expect(read(target)).toMatchObject({ ...LIVE, updated_at: NOW });
+            expect(files(source)).toEqual(["src/live.ts"]);
+            // No files means that the next run maps the memory in its new project.
+            expect(files(target)).toEqual([]);
             expect(vectors(source)).toBe(1);
             expect(vectors(target)).toBe(1);
         });

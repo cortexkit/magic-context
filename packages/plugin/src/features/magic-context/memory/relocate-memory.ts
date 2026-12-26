@@ -151,16 +151,21 @@ function findEquivalentMemory(
     return found ?? undefined;
 }
 
-/** A revived memory keeps the files the live row was checked against, not the old row's. */
-function moveMemoryVerifications(db: Database, sourceId: number, targetId: number): void {
+/**
+ * A revived memory must not keep the files the old row was checked against. A moved
+ * memory brings its own. A copied one has none, like every new copy, so the next
+ * verification run looks for its files in the new project.
+ */
+function replaceMemoryVerifications(db: Database, targetId: number, movedFromId?: number): void {
     const exists = db
         .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
         .get("memory_verifications");
     if (!exists) return;
     db.prepare("DELETE FROM memory_verifications WHERE memory_id = ?").run(targetId);
+    if (movedFromId === undefined) return;
     db.prepare("UPDATE memory_verifications SET memory_id = ? WHERE memory_id = ?").run(
         targetId,
-        sourceId,
+        movedFromId,
     );
 }
 
@@ -191,7 +196,7 @@ export function rekeyMemoryRowWithCollisionMerge(
             db.prepare("UPDATE memories SET seen_count = ? WHERE id = ?").run(mergedSeen, targetId);
         }
         if (inheritLiveMemoryState(db, row, collision, now) === "revived") {
-            moveMemoryVerifications(db, rowId, targetId);
+            replaceMemoryVerifications(db, targetId, rowId);
         }
         // Preserve an embedding on the surviving target BEFORE the source row's
         // embedding FK-cascades away on DELETE (memory_embeddings.memory_id
@@ -310,12 +315,15 @@ export function copyMemoriesToProject(
         }
         const row = readMemoryRow(db, id);
         const existing = row && findEquivalentMemory(db, row, toIdentity);
-        if (row && existing && inheritLiveMemoryState(db, row, existing, now) !== "unchanged") {
-            merged += 1;
-            copyEmbeddingStmt.run(existing.id as number, id);
-        } else {
+        const change = row && existing && inheritLiveMemoryState(db, row, existing, now);
+        if (!existing || !change || change === "unchanged") {
             skipped += 1;
+            continue;
         }
+        merged += 1;
+        const existingId = existing.id as number;
+        if (change === "revived") replaceMemoryVerifications(db, existingId);
+        copyEmbeddingStmt.run(existingId, id);
     }
     return { relocated, merged, skipped };
 }
