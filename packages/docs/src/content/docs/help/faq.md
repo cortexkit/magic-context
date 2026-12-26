@@ -84,7 +84,9 @@ At **95%**, the session blocks new messages and runs absolute emergency recovery
 
 ## How does it work with subagents?
 
-When your primary agent spawns a subagent, Magic Context gives the subagent lighter treatment: memories are still injected, but the subagent does not have the full `ctx_reduce` guidance and does not trigger historian runs. This is intentional — subagents are short-lived and do not accumulate the kind of history that benefits from compartmenting.
+A subagent starts without your project's memories, docs and user profile: it knows what your primary agent writes into its task. It can't write memories or notes either. It can look something up with `ctx_search`, which also finds memories. Magic Context keeps its context small by removing old tool output and reasoning, but writes no summaries for it. [Session modes](/concepts/session-modes/) has the details, also for children of the `pi-subagents` extension, which count as ordinary sessions.
+
+With [`compaction.enabled: false`](/reference/configuration/), subagents do get the memories.
 
 The historian and dreamer themselves run as subagents. They are configured separately and do not see the `ctx_reduce` tooling — they have their own focused prompts.
 
