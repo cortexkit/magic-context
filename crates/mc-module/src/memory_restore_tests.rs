@@ -399,6 +399,94 @@ fn refuses_a_normalized_live_duplicate_and_a_stale_archived_revision() {
     restore_through_tool(&mut conn, json!([id, 5])).unwrap();
 }
 
+/// A memory on a computer that shares memories, archived as a released version
+/// did it: the change came before the raise, so the store raised the revision
+/// for each. The store has 3, and that version's nightly list says 2. Returns
+/// a second, live memory too.
+fn archived_counted_twice(conn: &mut Connection, merge: bool) -> (i64, i64) {
+    let id = memory(conn, "Archived by an older version");
+    let survivor = memory(conn, "The memory it was merged into");
+    crate::replica::test_support::mark_sent(conn);
+    if merge {
+        keeper_merge(conn, id, survivor);
+    } else {
+        keeper_change(conn, &[id], "retire", None, |tx, _| {
+            archive(tx, &get_memory(tx, id).unwrap().unwrap(), None).unwrap();
+        });
+    }
+    let archived = get_memory(conn, id).unwrap().unwrap();
+    assert_eq!(
+        (archived.status.as_str(), archived.revision),
+        ("archived", 3)
+    );
+    (id, survivor)
+}
+
+#[test]
+fn the_number_in_an_older_versions_list_restores_a_retired_and_a_merged_memory() {
+    for merge in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = test_store(&dir);
+        let (id, _) = archived_counted_twice(&mut conn, merge);
+        restore_through_tool(&mut conn, json!([id, 2])).unwrap();
+        let restored = get_memory(&conn, id).unwrap().unwrap();
+        assert_eq!(restored.status, "active", "merge: {merge}");
+        assert_eq!(restored.superseded_by_memory_id, None, "merge: {merge}");
+    }
+}
+
+#[test]
+fn an_older_lists_number_is_refused_once_the_memory_has_another_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = test_store(&dir);
+    let (id, _) = archived_counted_twice(&mut conn, false);
+    // No history row tells of this change.
+    conn.execute("UPDATE memories SET revision = 4 WHERE id = ?1", [id])
+        .unwrap();
+    assert_refusal(
+        &mut conn,
+        id,
+        json!([id, 2]),
+        "the archived revision differs",
+    );
+}
+
+#[test]
+fn an_older_lists_number_is_refused_when_the_last_change_did_not_archive_the_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = test_store(&dir);
+    let (id, live) = archived_counted_twice(&mut conn, false);
+    // This change is counted twice as well, so the number fits it too.
+    crate::replica::test_support::mark_sent(&conn);
+    keeper_change(&mut conn, &[live, id], "rewrite", None, |tx, _| {
+        tx.execute("UPDATE memories SET importance = 10 WHERE id = ?1", [id])
+            .unwrap();
+    });
+    let last = person::entry(&conn, id, 5).unwrap().unwrap();
+    assert_eq!(last.before.unwrap()["revision"], 3);
+    assert_refusal(
+        &mut conn,
+        id,
+        json!([id, 4]),
+        "the archived revision differs",
+    );
+}
+
+#[test]
+fn only_the_number_one_above_the_revision_before_the_archiving_is_taken_from_an_older_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = test_store(&dir);
+    let (id, _) = archived_counted_twice(&mut conn, false);
+    for other in [1, 4] {
+        assert_refusal(
+            &mut conn,
+            id,
+            json!([id, other]),
+            "the archived revision differs",
+        );
+    }
+}
+
 #[test]
 fn restore_is_project_owned_and_rejects_bad_ids_or_live_rows() {
     let mut conn = ContextDb::fresh_in_memory();

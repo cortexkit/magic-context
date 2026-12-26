@@ -9,6 +9,55 @@ use serde_json::{json, Value};
 
 const UNKNOWN_ARCHIVER: &str = "no record of who archived it";
 
+/// The memory as a history row holds it, `Null` when the row holds none.
+fn snapshot(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Value> {
+    let json: Option<String> = row.get(index)?;
+    Ok(json
+        .and_then(|json| serde_json::from_str::<Value>(&json).ok())
+        .and_then(|mut value| value.get_mut("snapshot").map(Value::take))
+        .unwrap_or_default())
+}
+
+/// The status a change took the memory from when it archived it.
+fn archived_from(before: &Value, after: &Value) -> Option<&'static str> {
+    if after["status"] != "archived" {
+        return None;
+    }
+    match before["status"].as_str() {
+        Some("active") => Some("active"),
+        Some("permanent") => Some("permanent"),
+        _ => None,
+    }
+}
+
+/// Whether `listed` is what an older version's nightly list calls the archived
+/// revision `present`.
+///
+/// On a computer that shares memories, a released version raised a memory's
+/// revision twice when it archived one, and wrote the revision after the first
+/// raise into its list. The agent may still have that list, and its text can't
+/// be changed. The history row holds both revisions as they were stored. It
+/// speaks for `present` only while the archiving is the memory's last change.
+fn listed_one_raise_short(
+    conn: &Connection,
+    id: i64,
+    listed: i64,
+    present: i64,
+) -> rusqlite::Result<bool> {
+    let last = conn
+        .prepare_cached(
+            "SELECT before_json, after_json FROM memory_history
+              WHERE memory_id = ?1 ORDER BY applied_at DESC, id DESC LIMIT 1",
+        )?
+        .query_row([id], |row| Ok((snapshot(row, 0)?, snapshot(row, 1)?)))
+        .optional()?;
+    Ok(last.is_some_and(|(before, after)| {
+        archived_from(&before, &after).is_some()
+            && after["revision"].as_i64() == Some(present)
+            && before["revision"].as_i64() == listed.checked_sub(1)
+    }))
+}
+
 /// Find the transition into the archived revision that is still in the store.
 /// Find the history row before reading the journal: a missing decision for
 /// the matching transition must not let an earlier row authorize the restore.
@@ -23,23 +72,12 @@ fn archive_decision(
     )?;
     let mut rows = statement.query([id])?;
     while let Some(row) = rows.next()? {
-        let snapshot = |index: usize| -> rusqlite::Result<Value> {
-            let json: Option<String> = row.get(index)?;
-            Ok(json
-                .and_then(|json| serde_json::from_str::<Value>(&json).ok())
-                .unwrap_or(Value::Null))
-        };
-        let after = snapshot(2)?;
-        if after["snapshot"]["status"] != "archived"
-            || after["snapshot"]["revision"].as_i64() != Some(revision)
-        {
+        let after = snapshot(row, 2)?;
+        if after["revision"].as_i64() != Some(revision) {
             continue;
         }
-        let before = snapshot(1)?;
-        let status = match before["snapshot"]["status"].as_str() {
-            Some("active") => "active",
-            Some("permanent") => "permanent",
-            _ => continue,
+        let Some(status) = archived_from(&snapshot(row, 1)?, &after) else {
+            continue;
         };
         let decision: Option<String> = conn
             .query_row(
@@ -70,8 +108,10 @@ pub(crate) fn restore(
         .map_err(store)?
         .filter(|memory| memory.is_project_owned_by(project))
         .ok_or_else(|| format!("Error: Memory with ID {id} was not found."))?;
-    if archived_revision.is_some_and(|revision| revision != memory.revision) {
-        return Err(refuse("the archived revision differs"));
+    if let Some(listed) = archived_revision.filter(|revision| *revision != memory.revision) {
+        if !listed_one_raise_short(&tx, id, listed, memory.revision).map_err(store)? {
+            return Err(refuse("the archived revision differs"));
+        }
     }
     if memory.status != "archived" {
         return Err(refuse("the memory is not archived"));
