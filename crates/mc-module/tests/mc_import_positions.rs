@@ -689,14 +689,18 @@ fn the_record_places_a_shifted_summary_that_ends_on_an_unlisted_message() {
 /// its place. A bare number is not placed at all rather than on the wrong row.
 #[test]
 fn without_a_record_a_summary_sits_at_its_own_messages() {
-    for conflicting in [false, true] {
+    // Records in another order than the chat can't be used, also when they
+    // name the summary's own messages at its numbers.
+    for record in [
+        &[][..],
+        &[(3, "d"), (4, "c")][..],
+        &[(3, "c"), (4, "d"), (5, "b")][..],
+    ] {
         let db = snapshot();
         summary(&db, "opencode2", 0, (1, "a"), (2, "b"));
         summary(&db, "opencode2", 1, (3, "c"), (4, "d"));
-        if conflicting {
-            // In another order than the chat: such a record can't be used.
-            source_ordinal(&db, "opencode2", 3, "d");
-            source_ordinal(&db, "opencode2", 4, "c");
+        for (ordinal, mid) in record {
+            source_ordinal(&db, "opencode2", *ordinal, mid);
         }
         let list = list_with_a_restored_prompt();
         let positions = positions(&db, "opencode2", &list, None).unwrap();
