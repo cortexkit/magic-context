@@ -120,6 +120,21 @@ async fn first_view(
     list: ImportList,
     seed: &str,
 ) -> Result<RunDone, Refusal> {
+    let (done, _) = import(destination, source, floor, reference, list, seed).await?;
+    Ok(done)
+}
+
+/// The first and last message of an imported summary, by number and by id.
+type Range = (i64, i64, String, String);
+
+async fn import(
+    destination: Destination,
+    source: &str,
+    floor: u64,
+    reference: ListRef,
+    list: ImportList,
+    seed: &str,
+) -> Result<(RunDone, Vec<Range>), Refusal> {
     let dir = tempfile::tempdir().unwrap();
     let db = Arc::new(ContextDb::create_for_tests(&dir.path().join("mc.db")).unwrap());
     let old_store_path = dir.path().join("context.db");
@@ -173,7 +188,10 @@ async fn first_view(
                     opencode_db: None,
                 })
             },
-            move |input| view::build(db, &Settings::default().into(), &route, &setup, input),
+            {
+                let db = db.clone();
+                move |input| view::build(db, &Settings::default().into(), &route, &setup, input)
+            },
         )
         .await?;
     let Reply {
@@ -182,7 +200,20 @@ async fn first_view(
     else {
         panic!("completed import reply")
     };
-    Ok(done)
+    let ranges = db.with_connection(|conn| {
+        conn.prepare(
+            "SELECT start_message, end_message, start_message_id, end_message_id
+               FROM compartments ORDER BY sequence",
+        )
+        .unwrap()
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+    });
+    Ok((done, ranges))
 }
 
 fn tail(done: RunDone) -> Vec<EditOp> {
@@ -698,4 +729,56 @@ async fn recorded_thalamus_v22_pi_binds_text_ordinals() {
             },
         ]
     );
+}
+
+/// A chat that the released Pi plugin wrote itself, with the list that
+/// Third-Party Harnesses made of its session file.
+#[tokio::test]
+async fn a_chat_of_the_released_pi_plugin_goes_on_behind_its_two_summaries() {
+    let destination = destination("thalamus-harness", "pi");
+    let install: Value = serde_json::from_slice(include_bytes!(
+        "../testdata/thalamus-import-pi-049-v1/install.json"
+    ))
+    .unwrap();
+    let sealed = include_bytes!("../testdata/thalamus-import-pi-049-v1/list.json");
+    let page = json!({
+        "list_id": install["installed"]["list"]["id"],
+        "offset": 0,
+        "next_offset": null,
+        "data_base64": STANDARD.encode(sealed),
+    });
+    let (reference, list) = verified_list(
+        &destination,
+        ListFormat::Thalamus,
+        &serde_json::to_vec(&json!({"result": install})).unwrap(),
+        sealed,
+        &[&serde_json::to_vec(&page).unwrap()],
+    )
+    .await;
+    assert_eq!(list.messages.len(), 61);
+    let old_store = include_str!("../testdata/thalamus-import-pi-049-v1/old-store.sql")
+        .replace("01a2b0aa-9880-7166-898f-b18e5fae4aa8", "old");
+    let (done, ranges) = import(destination, "pi", 40, reference, list, &old_store)
+        .await
+        .unwrap();
+    assert_eq!(
+        ranges,
+        [
+            (1, 21, "98f09cd9".into(), "af3153ab".into()),
+            (22, 45, "b75f824b".into(), "73fba5db".into()),
+        ]
+    );
+    assert_eq!((done.summaries, done.summaries_left_out), (2, 0));
+    assert_eq!((done.tail_messages, done.alignment_warnings), (16, 0));
+    assert_eq!((done.tags_unresolved, done.tags_left_out), (0, 0));
+    assert_eq!(done.tag_checkpoint, 100);
+    let cut = done.view.edits.iter().find_map(|edit| match &edit.op {
+        EditOp::Cut { through } => Some(through.as_str()),
+        _ => None,
+    });
+    assert_eq!(cut, Some("73fba5db"));
+    let head = serde_json::to_string(&done.view).unwrap();
+    for part in ["Paper lantern shop, part 1", "Paper lantern shop, part 2"] {
+        assert!(head.contains(part), "{part}");
+    }
 }
