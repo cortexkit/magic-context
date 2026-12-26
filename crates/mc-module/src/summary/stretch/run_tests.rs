@@ -457,3 +457,58 @@ fn measures_first_cut_and_fingerprint_check_in_release() {
         );
     }
 }
+
+/// A fold prices every form of every due stretch. The next fold of the same
+/// history counts none of those texts again and prints the same block; a
+/// stretch written again is counted afresh.
+#[test]
+fn a_second_fold_counts_no_stretch_text_again() {
+    use crate::count::BYTES_COUNTED;
+    use crate::summary::render::{HistoryCounts, UndatedHistoryCounts};
+    let rows: Vec<_> = (1..=4_000).map(summary).collect();
+    let mut unwritten = stretches(40, 100);
+    for (cut, covered) in unwritten.iter_mut().zip(rows.as_chunks::<100>().0) {
+        cut.first_message = covered[0].start_message;
+        cut.last_message = covered[99].end_message;
+    }
+    let mut cuts = unwritten.clone();
+    for cut in &mut cuts {
+        let index = cut.stretch_index;
+        cut.forms = [120, 50, 16, 5].map(|times| {
+            let body = "It kept the decision. ".repeat(times);
+            Some(format!("Stretch {index}. {body}"))
+        });
+    }
+    let counter = Counter::for_model(Some("anthropic/claude-opus-5-5"));
+    let kept = HistoryCounts::default();
+    let fold = |cuts: &[HistoryStretch], counts: &UndatedHistoryCounts| {
+        BYTES_COUNTED.set(0);
+        let run = super::print::Run::new(cuts, &rows, 98_100.0, counter, counts, false);
+        let due = run.due.len();
+        let folded = super::print::render_fold(&rows, counter, &kept, run);
+        let shown = (folded.block, folded.printed_stretches);
+        (BYTES_COUNTED.get(), due, shown)
+    };
+    let counts = UndatedHistoryCounts::default();
+    fold(&cuts, &counts);
+    let (second, due, shown) = fold(&cuts, &counts);
+    assert!(due > 0 && !shown.1.is_empty(), "{due} due");
+    // The same fold with every count known but those of the stretch texts,
+    // which is what every fold used to start from.
+    let without_texts = UndatedHistoryCounts::default();
+    fold(&unwritten, &without_texts);
+    let (first, _, expected) = fold(&cuts, &without_texts);
+    assert_eq!(shown, expected);
+    let texts: usize = cuts[..due]
+        .iter()
+        .flat_map(|cut| cut.forms.iter().flatten())
+        .map(String::len)
+        .sum();
+    println!("a fold counts {first} bytes, the next one {second}, {texts} of texts");
+    assert!(first >= second + texts as u64, "{first} and {second}");
+
+    cuts[0].forms[0] = Some("Stretch 1, written again and shorter.".into());
+    let (_, _, rewritten) = fold(&cuts, &counts);
+    let (_, _, expected) = fold(&cuts, &UndatedHistoryCounts::default());
+    assert_eq!(rewritten, expected);
+}

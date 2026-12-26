@@ -307,14 +307,8 @@ fn offline_cut_export_import_and_calibrated_folds() {
             .lines()
             .find(|line| line.starts_with(&format!("| {budget} | {local} |")))
             .unwrap_or_else(|| panic!("{table}"));
-        let run = Run::new(
-            &stretches,
-            &rows,
-            local as f64,
-            counter,
-            &Default::default(),
-            false,
-        );
+        let counts = Default::default();
+        let run = Run::new(&stretches, &rows, local as f64, counter, &counts, false);
         let with_expected = render_fold(&rows, counter, &Default::default(), run);
         assert_eq!(with, with_expected.block);
         let cells: Vec<_> = line.split('|').map(str::trim).collect();

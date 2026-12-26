@@ -73,11 +73,13 @@ pub(super) struct Priced<'a> {
 }
 
 impl<'a> Priced<'a> {
-    pub(super) fn new(row: Printable<'a>, estimate: impl Fn(&str) -> usize) -> Self {
-        let costs = row
-            .pieces
-            .each_ref()
-            .map(|piece| piece.as_deref().map(&estimate));
+    /// `price` counts the text of a form, given its level (1 to 4).
+    pub(super) fn new(row: Printable<'a>, price: impl Fn(u8, &str) -> usize) -> Self {
+        let mut level = 0;
+        let costs = row.pieces.each_ref().map(|piece| {
+            level += 1;
+            piece.as_deref().map(|text| price(level, text))
+        });
         Self { row, costs }
     }
 

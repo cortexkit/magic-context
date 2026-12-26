@@ -1,6 +1,11 @@
 //! Counts text composed by ck-mc in the vocabulary of the model that will read it.
 
+use std::collections::HashMap;
+use std::hash::Hash;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
 use crate::calibration::{local_budget, DecisionCalibration};
+use crate::summary::line::{text_hash, Counted};
 use cortexkit_tokens::Family;
 
 #[derive(Clone, Copy, Debug)]
@@ -25,6 +30,8 @@ impl Counter {
 
     pub fn count(self, text: &str) -> u64 {
         let _timing = crate::notice_cost_timing::span("counter.count");
+        #[cfg(test)]
+        BYTES_COUNTED.set(BYTES_COUNTED.get() + text.len() as u64);
         match self.family {
             Some(family) => cortexkit_tokens::count(family, text)
                 .expect("the counter only selects built vocabularies"),
@@ -64,8 +71,73 @@ impl Counter {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// How many bytes of text [`Counter::count`] was given on this thread.
+    pub(crate) static BYTES_COUNTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The counts of texts a history fold prices again every time, by what each
+/// text belongs to. A count is kept with a hash of the text it was made on
+/// and used again only for that same text, so a changed text is counted
+/// afresh, and per token family, since each counts differently.
+#[derive(Debug)]
+pub(crate) struct KeptCounts<K>(Mutex<HashMap<(Option<Family>, K), Counted>>);
+
+impl<K> Default for KeptCounts<K> {
+    fn default() -> Self {
+        Self(Mutex::default())
+    }
+}
+
+impl<K: Eq + Hash> KeptCounts<K> {
+    /// The tokens of `text`, the text `key` has now.
+    pub(crate) fn count(&self, counter: Counter, key: K, text: &str) -> u64 {
+        let key = (counter.family, key);
+        let hash = text_hash(text);
+        let kept = self.lock().get(&key).copied();
+        if let Some(kept) = kept.filter(|kept| kept.text == hash) {
+            return kept.tokens;
+        }
+        // Counted without the lock: other sessions price their texts too.
+        let tokens = counter.count(text);
+        self.lock().insert(key, Counted { tokens, text: hash });
+        tokens
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<(Option<Family>, K), Counted>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_kept_count_is_used_only_for_the_same_text_in_the_same_vocabulary() {
+        let kept = KeptCounts::default();
+        let claude = Counter::for_model(Some("anthropic/claude-opus-5-5"));
+        let other = Counter::for_model(Some("test/model"));
+        let (first, second) = ("one text to count", "another text, a longer one");
+        for (counter, text, counted) in [
+            (claude, first, true),
+            (claude, first, false),
+            (other, first, true),
+            (claude, second, true),
+            (claude, second, false),
+            (other, first, false),
+            (claude, first, true),
+        ] {
+            BYTES_COUNTED.set(0);
+            assert_eq!(kept.count(counter, 7, text), counter.count(text));
+            let once = text.len() as u64;
+            assert_eq!(
+                BYTES_COUNTED.get(),
+                if counted { 2 * once } else { once },
+                "{text}"
+            );
+        }
+    }
 
     #[test]
     fn unknown_and_approximate_models_keep_the_estimator() {

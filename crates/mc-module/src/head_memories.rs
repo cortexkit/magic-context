@@ -11,11 +11,12 @@
 //! (`.cortexkit/internal-docs/designs/memory-profiles-spec/04-simulation-results.md`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::LazyLock;
 
 use rusqlite::Connection;
 
 use crate::context_db::StoredMemory;
-use crate::count::Counter;
+use crate::count::{Counter, KeptCounts};
 use crate::dreamer::tasks::keeper::until;
 use crate::memory;
 use crate::memory_categories::Categories;
@@ -375,17 +376,36 @@ pub(crate) fn wrapper(level: Level) -> &'static str {
     }
 }
 
+/// The tokens of each memory's line, by memory id. Every fold prices every
+/// memory the project has to choose the few hundred it shows, and between two
+/// folds almost none of them changes. Kept for the whole process, because
+/// the sessions of a project price the same memories.
+static LINE_COUNTS: LazyLock<KeptCounts<i64>> = LazyLock::new(KeptCounts::default);
+
+/// The tokens of a level's block wrapper and of a category's tags in it.
+struct Frame {
+    category_tokens: u64,
+    block_tokens: u64,
+}
+
+fn frame(level: Level, tag: &str, counter: Counter) -> Frame {
+    let block = wrapper(level);
+    Frame {
+        category_tokens: if level == Level::Global {
+            0
+        } else {
+            counter.count(&format!("<{tag}>\n</{tag}>\n"))
+        },
+        block_tokens: counter.count(&format!("<{block}>\n</{block}>")),
+    }
+}
+
 /// What showing `row` costs, counted as the head renders it: a project or
 /// workspace line with its category tags and the block's wrapper, or a
 /// user-profile line, which has no category tags.
-fn priced(row: &Row, level: Level, counter: Counter) -> Candidate {
-    let line_tokens = counter.count(&(row.line(level) + "\n"));
-    let category_tokens = if level == Level::Global {
-        0
-    } else {
-        counter.count(&format!("<{0}>\n</{0}>\n", row.tag))
-    };
-    let block = wrapper(level);
+fn priced(row: &Row, level: Level, frame: &Frame, counter: Counter) -> Candidate {
+    let line = row.line(level) + "\n";
+    let line_tokens = LINE_COUNTS.count(counter, row.id, &line);
     Candidate {
         id: row.id,
         level,
@@ -404,8 +424,8 @@ fn priced(row: &Row, level: Level, counter: Counter) -> Candidate {
         resolved: false,
         overrides: row.overrides,
         line_tokens,
-        category_tokens,
-        block_tokens: counter.count(&format!("<{block}>\n</{block}>")),
+        category_tokens: frame.category_tokens,
+        block_tokens: frame.block_tokens,
     }
 }
 
@@ -428,15 +448,19 @@ pub(crate) fn candidates_while(
     mut wanted: impl FnMut() -> bool,
 ) -> Option<Vec<Candidate>> {
     let mut candidates = Vec::with_capacity(rows.len());
+    let mut frames: HashMap<(Level, &str), Frame> = HashMap::new();
     for batch in rows.chunks(256) {
         if !wanted() {
             return None;
         }
         candidates.extend(batch.iter().filter_map(|row| {
             let level = row.level()?;
+            let frame = frames
+                .entry((level, row.tag.as_str()))
+                .or_insert_with(|| frame(level, &row.tag, counter));
             Some(Candidate {
                 decay: decay(row, classes),
-                ..priced(row, level, counter)
+                ..priced(row, level, frame, counter)
             })
         }));
     }

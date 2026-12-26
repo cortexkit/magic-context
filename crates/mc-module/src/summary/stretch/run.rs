@@ -3,7 +3,8 @@ use crate::count::Counter;
 use crate::memory_profile::history_settings;
 use crate::summary::line::{self, Costs, Heading, Options, Plan};
 use crate::summary::render::{
-    history_body, line_joint, line_summary, UndatedHistoryCounts, UndatedSummary, Visibility,
+    history_body, line_joint, line_summary, StretchText, UndatedHistoryCounts, UndatedSummary,
+    Visibility,
 };
 
 use super::print::undated_heading;
@@ -54,9 +55,10 @@ fn within_share(
     };
     let (body_tokens, written) = session
         .iter()
-        .filter_map(written_body)
-        .fold((0_u64, 0_u64), |(tokens, count), body| {
-            (tokens + counter.count(&body), count + 1)
+        .filter_map(|row| Some((row, written_body(row)?)))
+        .fold((0_u64, 0_u64), |(tokens, count), (row, body)| {
+            let body = cache.stretch(counter, row.stretch_index, StretchText::Body, &body);
+            (tokens + body, count + 1)
         });
     let mean_body = if written == 0 {
         40
@@ -74,7 +76,10 @@ fn within_share(
             let heading = undated_heading(row);
             let piece = written_body(row).map_or_else(
                 || counter.count(&heading) + mean_body,
-                |body| counter.count(&format!("{heading}\n{body}")),
+                |body| {
+                    let text = format!("{heading}\n{body}");
+                    cache.stretch(counter, row.stretch_index, StretchText::Undated, &text)
+                },
             );
             used += piece + allowance + if *i == 0 { 0 } else { joint };
             used as f64 <= share

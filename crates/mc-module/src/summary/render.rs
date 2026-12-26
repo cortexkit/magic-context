@@ -26,7 +26,7 @@ use crate::context_db::StoredCompartment;
 #[path = "stretch/counts.rs"]
 mod undated;
 pub(crate) use undated::UndatedHistoryCounts;
-pub(super) use undated::UndatedSummary;
+pub(super) use undated::{StretchText, UndatedSummary};
 
 /// Default history budget when a caller doesn't supply one.
 pub const DEFAULT_HISTORY_BUDGET_TOKENS: u32 = 60_000;

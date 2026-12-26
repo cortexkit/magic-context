@@ -11,7 +11,7 @@ use crate::summary::line::{self, PieceCounts};
 use crate::summary::prompts::{fill, frame};
 use crate::summary::render::{
     heading_days, history_body, render_history_counted, DecayRenderCompartment, HistoryCounts,
-    UndatedHistoryCounts,
+    StretchText, UndatedHistoryCounts,
 };
 
 mod forms;
@@ -35,6 +35,8 @@ pub(crate) struct Run<'a> {
     pub(crate) due: &'a [HistoryStretch],
     budget: f64,
     printed_once: bool,
+    /// Where the counts of the stretches' texts are kept between folds.
+    kept: Option<(Counter, &'a UndatedHistoryCounts)>,
 }
 
 impl<'a> Run<'a> {
@@ -43,7 +45,7 @@ impl<'a> Run<'a> {
         summaries: &[StoredCompartment],
         local_budget: f64,
         counter: Counter,
-        counts: &UndatedHistoryCounts,
+        counts: &'a UndatedHistoryCounts,
         printed_once: bool,
     ) -> Self {
         let budget = line::effective_budget(local_budget);
@@ -51,6 +53,7 @@ impl<'a> Run<'a> {
             due: history_run(stretches, summaries, budget, counter, counts),
             budget,
             printed_once: printed_once && stretches.iter().any(HistoryStretch::has_text),
+            kept: Some((counter, counts)),
         }
     }
 
@@ -59,6 +62,7 @@ impl<'a> Run<'a> {
             due: &[],
             budget: line::effective_budget(local_budget),
             printed_once: false,
+            kept: None,
         }
     }
 
@@ -68,6 +72,7 @@ impl<'a> Run<'a> {
             due,
             budget,
             printed_once: false,
+            kept: None,
         }
     }
 
@@ -134,7 +139,15 @@ fn render_attempts(
     let ready: Vec<_> = run
         .ready()
         .iter()
-        .map(|stretch| Priced::new(printable(stretch, rows), &estimate))
+        .map(|stretch| {
+            Priced::new(printable(stretch, rows), |level, text| match run.kept {
+                Some((counter, counts)) => {
+                    let which = StretchText::Printed(level);
+                    counts.stretch(counter, stretch.stretch_index, which, text) as usize
+                }
+                None => estimate(text),
+            })
+        })
         .collect();
     let joint = if ready.len() > 1 { estimate("\n\n") } else { 0 };
     let (block, (printed, summary_items, no_rest_budget)) = fit_history_attempts(

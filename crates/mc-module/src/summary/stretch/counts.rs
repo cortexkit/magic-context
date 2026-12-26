@@ -5,6 +5,7 @@ use super::{
     Visibility,
 };
 use crate::context_db::StoredCompartment;
+use crate::count::KeptCounts;
 use crate::summary::line::{self, PieceCounts};
 
 impl CountedAs {
@@ -38,6 +39,18 @@ impl CountedAs {
 pub(crate) struct UndatedHistoryCounts {
     history: HistoryCounts,
     day_allowances: std::sync::Mutex<Vec<(Option<cortexkit_tokens::Family>, u64)>>,
+    stretches: KeptCounts<(i64, StretchText)>,
+}
+
+/// One of the texts of a stretch that a fold prices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(in crate::summary) enum StretchText {
+    /// The shortest form's body alone.
+    Body,
+    /// The shortest form under its heading without days.
+    Undated,
+    /// A form (1 to 4) under its heading, as it is printed.
+    Printed(u8),
 }
 
 impl UndatedHistoryCounts {
@@ -51,6 +64,19 @@ impl UndatedHistoryCounts {
         let tokens = counter.count(&suffix);
         allowances.push((family, tokens));
         tokens
+    }
+
+    /// The tokens of `text`, one of the texts of stretch `index`. Every fold
+    /// prices every form of every stretch, and a written stretch rarely
+    /// changes.
+    pub(in crate::summary) fn stretch(
+        &self,
+        counter: crate::count::Counter,
+        index: i64,
+        which: StretchText,
+        text: &str,
+    ) -> u64 {
+        self.stretches.count(counter, (index, which), text)
     }
 
     pub(in crate::summary) fn known<'a>(

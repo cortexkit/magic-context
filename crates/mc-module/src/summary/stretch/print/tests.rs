@@ -42,6 +42,7 @@ fn attempt(
             due,
             budget,
             printed_once: false,
+            kept: None,
         },
         history_settings().share,
         estimate,
@@ -271,7 +272,7 @@ fn choosing_forms_counts_linear_bytes_at_32_and_64_stretches() {
         };
         let pieces: Vec<_> = rows
             .iter()
-            .map(|row| Priced::new(printable(row, &[]), estimate))
+            .map(|row| Priced::new(printable(row, &[]), |_, text| estimate(text)))
             .collect();
         let printed = forms::render(&pieces, 22.0 * n as f64, estimate("\n\n"), estimate);
         assert_eq!(printed.items.len(), n as usize);
@@ -370,14 +371,8 @@ fn a_valid_text_outside_an_empty_due_run_does_not_latch() {
     let rows = [summary(1, "Summary one")];
     let stretches = [stretch(1, [Some("Long"), None, None, Some("Cue")])];
     let counter = Counter::for_model(None);
-    let run = Run::new(
-        &stretches,
-        &rows,
-        1000.0,
-        counter,
-        &UndatedHistoryCounts::default(),
-        false,
-    );
+    let counts = UndatedHistoryCounts::default();
+    let run = Run::new(&stretches, &rows, 1000.0, counter, &counts, false);
     assert!(run.due.is_empty());
     let history = render_fold(&rows, counter, &HistoryCounts::default(), run);
     assert!(history.block.contains("Summary one"));
@@ -445,6 +440,7 @@ fn rest_attribution_and_warm_counts_still_follow_full_summary_indices() {
                 due: &stretches,
                 budget: 1000.0,
                 printed_once: false,
+                kept: None,
             },
         )
     };

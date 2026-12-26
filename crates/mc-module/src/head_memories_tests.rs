@@ -443,3 +443,82 @@ fn review_the_mural_leaves_out_a_memory_the_head_hides_by_override() {
         "the mural draws memory 1, which memory 2 overrides: {drawn:?}"
     );
 }
+
+/// What showing `row` costs when every text is counted for it alone, as
+/// folds did before they kept any count.
+fn counted_alone(row: &Row, level: Level, counter: Counter) -> (u64, u64, u64) {
+    let block = wrapper(level);
+    (
+        counter.count(&(row.line(level) + "\n")),
+        if level == Level::Global {
+            0
+        } else {
+            counter.count(&format!("<{0}>\n</{0}>\n", row.tag))
+        },
+        counter.count(&format!("<{block}>\n</{block}>")),
+    )
+}
+
+/// A project's memories as many folds see them: a fold counts only the lines
+/// that are new or changed since the last one, whichever session made it, and
+/// prices every row as counting all of them does.
+#[test]
+fn a_fold_counts_only_the_memories_that_changed() {
+    use crate::count::BYTES_COUNTED;
+    // Ids no other test uses: the counts are kept for the whole process.
+    const FIRST: i64 = 7_000_000_000;
+    let tags = ["PROJECT_RULES", "ARCHITECTURE", "NAMING"];
+    let mut rows: Vec<Row> = (0..2_000)
+        .map(|n| {
+            let level = ["project", "project", "workspace", "global"][n % 4];
+            let content = format!("Rule {n}: keep the prefix stable when step {} runs", n * 7);
+            row(FIRST + n as i64, level, tags[n % 3], &content)
+        })
+        .collect();
+    let line_bytes = |rows: &[Row]| -> u64 {
+        rows.iter()
+            .map(|row| row.line(row.level().unwrap()).len() as u64 + 1)
+            .sum()
+    };
+    let counters = [
+        Counter::for_model(Some("anthropic/claude-opus-5-5")),
+        Counter::for_model(Some("test/model")),
+    ];
+    let priced = |rows: &[Row], counter: Counter| {
+        BYTES_COUNTED.set(0);
+        let candidates = candidates(rows, &HashMap::new(), counter);
+        let counted = BYTES_COUNTED.get();
+        for (row, candidate) in rows.iter().zip(&candidates) {
+            assert_eq!(
+                (
+                    candidate.line_tokens,
+                    candidate.category_tokens,
+                    candidate.block_tokens
+                ),
+                counted_alone(row, row.level().unwrap(), counter),
+                "memory {}",
+                row.id
+            );
+        }
+        counted
+    };
+    // The tags of three categories and the wrappers of three levels, however
+    // many memories there are.
+    const FRAMES: u64 = 1_000;
+    for counter in counters {
+        let first = priced(&rows, counter);
+        assert!(first >= line_bytes(&rows) && first < line_bytes(&rows) + FRAMES);
+        assert!(
+            priced(&rows, counter) < FRAMES,
+            "a second fold counts no line"
+        );
+    }
+    rows[17].content.push_str(", and say why");
+    rows[18].until = Some("the next release".into());
+    let changed = line_bytes(&rows[17..19]);
+    for counter in counters {
+        let again = priced(&rows, counter);
+        assert!(again >= changed && again < changed + FRAMES, "{again}");
+        assert!(priced(&rows, counter) < FRAMES);
+    }
+}
