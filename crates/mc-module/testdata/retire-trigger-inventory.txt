@@ -5,6 +5,9 @@ context compartment_history_ad compartments
 context compartment_history_ai compartments
 context compartment_history_au compartments
 context compartment_score_selections_no_update compartment_score_selections
+context compartments_fts_delete compartments
+context compartments_fts_insert compartments
+context compartments_fts_update compartments
 context git_commits_fts_delete git_commits
 context git_commits_fts_insert git_commits
 context git_commits_fts_update git_commits

@@ -21,6 +21,8 @@ pub(super) fn run(
     read_baseline: bool,
 ) -> Result<Option<String>, Failure> {
     let trial = Connection::open_in_memory().map_err(why)?;
+    // The copied summary-index triggers call the same splitter as the live store.
+    crate::cjk::register(&trial).map_err(why)?;
     let ddl = live
         .prepare(
             "SELECT type, sql FROM sqlite_schema
