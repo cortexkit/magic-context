@@ -1,8 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import {
+    ATTACHMENT_FALLBACK_TOKENS,
     estimateImageTokensFromDataUrl,
     estimateToolAttachmentImageTokens,
+    splitFilesFromContent,
 } from "./image-token-estimate";
 
 function makePngDataUrl(width: number, height: number): string {
@@ -124,4 +126,42 @@ describe("image token parity with the Rust module", () => {
             expect(estimateImageTokensFromDataUrl(url)).toBe(tokens);
         });
     }
+});
+
+describe("splitFilesFromContent", () => {
+    const image = makePngDataUrl(750, 750);
+    const bytes = image.slice(image.indexOf(",") + 1);
+
+    test("a file counts by its size as a file, and its bytes are not text", () => {
+        for (const [content, tokens] of [
+            [{ type: "file", url: image }, 750],
+            [{ type: "media", media: { mediaType: "image/png", data: bytes } }, undefined],
+            [
+                { type: "file", url: `data:application/pdf;base64,${bytes}` },
+                ATTACHMENT_FALLBACK_TOKENS,
+            ],
+            [
+                { type: "media", media: { mediaType: "application/pdf", data: bytes } },
+                ATTACHMENT_FALLBACK_TOKENS,
+            ],
+        ] as const) {
+            const split = splitFilesFromContent([{ type: "text", text: "Look at this." }, content]);
+            expect(split.text).toContain("Look at this.");
+            expect(split.text).not.toContain(bytes);
+            expect(split.fileTokens).toBeGreaterThan(0);
+            if (tokens !== undefined) expect(split.fileTokens).toBe(tokens);
+        }
+    });
+
+    test("text stays text", () => {
+        const content = [
+            { type: "text", text: "data: three rows" },
+            { type: "text", text: `${"data:".padEnd(300, "x")};base64,` },
+        ];
+        expect(splitFilesFromContent(content)).toEqual({
+            text: JSON.stringify(content),
+            fileTokens: 0,
+        });
+        expect(splitFilesFromContent(undefined)).toEqual({ text: "", fileTokens: 0 });
+    });
 });

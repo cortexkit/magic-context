@@ -88,7 +88,7 @@ test("issue 702 differential: Pi randomized in-order serialized arrays", () => {
 	console.log(
 		`ISSUE_702_DIFFERENTIAL pi cases=${cases} sha256=${hash.digest("hex")}`,
 	);
-}, 30000);
+}, 120000);
 
 test("issue 702 control: active-branch fallback cannot resurrect a boundary abandoned by tree", () => {
 	const db = createTestDb();

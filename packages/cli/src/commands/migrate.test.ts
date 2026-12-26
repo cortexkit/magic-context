@@ -11,6 +11,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { LATEST_SUPPORTED_VERSION } from "@magic-context/core/features/magic-context/storage-db";
+import { validateStoredCompartments } from "@magic-context/core/hooks/magic-context/compartment-runner-validation";
 import { Database } from "@magic-context/core/shared/sqlite";
 import { convertEntriesToRawMessages } from "@magic-context/pi-core/read-session-pi";
 import { createTestTempDirFromPath } from "../../../plugin/src/shared/test-temp-dir";
@@ -231,48 +232,39 @@ function readJournalRows(ck: CortexkitTestDb): MigrationPendingRow[] {
     return ck.prepare("SELECT * FROM migration_pending ORDER BY created_at ASC").all() as never;
 }
 
+interface StoredRange {
+    title: string;
+    start_message: number;
+    end_message: number;
+    start_message_id: string;
+    end_message_id: string;
+}
+
 /**
- * Resolve the runtime ordinal of the RawMessage a JSONL entry participates
- * in, THROUGH THE RUNTIME READ PATH (convertEntriesToRawMessages — the same
- * basis readSessionChunk consumes). User/assistant entries map by their own
- * id; toolResult entries fold into the following user turn (or into a
- * synthetic user turn ahead of the next assistant / at the tail), matching
- * the reader's documented SYNTH_USER_ID_PREFIX contract.
+ * The migrated summaries' ranges, after checking them as the Pi runtime does
+ * before each run of its historian: they begin at message 1 without a gap or
+ * an overlap, and each id is the one the runtime reader gives that number.
  */
-function runtimeOrdinalOfEntry(
-    entries: Array<Record<string, unknown>>,
-    entryId: string,
-): number | undefined {
-    const raw = convertEntriesToRawMessages(entries);
-    const byId = new Map(raw.map((message) => [message.id, message.ordinal]));
-    if (byId.has(entryId)) return byId.get(entryId);
-
-    const index = entries.findIndex((entry) => entry.id === entryId);
-    const entry = entries[index];
-    const message = entry?.message as { role?: string } | undefined;
-    if (entry?.type !== "message" || message?.role !== "toolResult") return undefined;
-
-    // First toolResult id of the folded run (the synth-user id suffix).
-    let firstRunId = entryId;
-    for (let i = index - 1; i >= 0; i--) {
-        const prior = entries[i];
-        const priorMessage = prior?.message as { role?: string } | undefined;
-        if (prior?.type === "message" && priorMessage?.role === "toolResult") {
-            firstRunId = prior.id as string;
-            continue;
-        }
-        break;
+function rangesThatPiAccepts(
+    ck: CortexkitTestDb,
+    result: { piSessionId: string; outputPath: string },
+): StoredRange[] {
+    const rows = ck
+        .prepare(
+            "SELECT title, start_message, end_message, start_message_id, end_message_id FROM compartments WHERE session_id = ? ORDER BY sequence",
+        )
+        .all(result.piSessionId) as unknown as StoredRange[];
+    expect(
+        validateStoredCompartments(
+            rows.map((row) => ({ startMessage: row.start_message, endMessage: row.end_message })),
+        ),
+    ).toBeNull();
+    const messages = convertEntriesToRawMessages(readJsonl(result.outputPath));
+    for (const row of rows) {
+        expect(messages[row.start_message - 1]?.id).toBe(row.start_message_id);
+        expect(messages[row.end_message - 1]?.id).toBe(row.end_message_id);
     }
-
-    for (let i = index + 1; i < entries.length; i++) {
-        const next = entries[i];
-        const nextMessage = next?.message as { role?: string } | undefined;
-        if (next?.type !== "message") continue;
-        if (nextMessage?.role === "toolResult") continue;
-        if (nextMessage?.role === "user") return byId.get(next.id as string);
-        return byId.get(`synth-user-${firstRunId}`);
-    }
-    return byId.get(`synth-user-${firstRunId}`);
+    return rows;
 }
 
 afterEach(() => {
@@ -774,21 +766,9 @@ describe("migrateOpenCodeSessionToPi — token & magic-context bridging", () => 
             entries.find((entry) => entry.message?.content?.[0]?.text === text)?.id;
         expect(idOf("visible")).toBeString();
 
-        const rows = ck
-            .prepare(
-                "SELECT title, start_message AS start, end_message AS end, start_message_id AS startId FROM compartments WHERE session_id = ? ORDER BY sequence",
-            )
-            .all(result.piSessionId) as Array<{
-            title: string;
-            start: number;
-            end: number;
-            startId: string;
-        }>;
-        expect(rows.map((row) => [row.title, row.startId])).toEqual([
-            ["First", idOf("hello")],
-            ["Second", idOf("next")],
-        ]);
-        expect(rows[1]!.start).toBeGreaterThan(rows[0]!.end);
+        const rows = rangesThatPiAccepts(ck, result);
+        expect(rows.map((row) => row.title)).toEqual(["First", "Second"]);
+        expect(rows[1]?.start_message_id).toBe(idOf("next"));
     });
 
     it("keeps every summary of a chat whose newer message ids are the smaller ones", () => {
@@ -840,25 +820,18 @@ describe("migrateOpenCodeSessionToPi — token & magic-context bridging", () => 
             const entries = readJsonl(result.outputPath);
             const textOf = (id: string) =>
                 entries.find((entry) => entry.id === id)?.message?.content?.[0]?.text;
-            return (
-                ck
-                    .prepare(
-                        "SELECT title, start_message_id AS startId, end_message_id AS endId FROM compartments WHERE session_id = ? ORDER BY sequence",
-                    )
-                    .all(result.piSessionId) as Array<{
-                    title: string;
-                    startId: string;
-                    endId: string;
-                }>
-            ).map((row) => [row.title, textOf(row.startId), textOf(row.endId)]);
+            return rangesThatPiAccepts(ck, result).map((row) => [
+                row.title,
+                textOf(row.end_message_id),
+            ]);
         };
         expect(migrate()).toEqual([
-            ["Before", "question", "answer"],
-            ["After", "more", "done"],
+            ["Before", "answer"],
+            ["After", "done"],
         ]);
         // The first summary starts before the migrated messages, although its ids are
         // greater than theirs.
-        expect(migrate(5)).toEqual([["After", "more", "done"]]);
+        expect(migrate(5)).toEqual([["After", "done"]]);
     });
 
     it("a summary whose last message was deleted ends at its start and hides nothing", () => {
@@ -996,8 +969,7 @@ describe("migrateOpenCodeSessionToPi — token & magic-context bridging", () => 
         expect(result.boundariesApproximated).toBe(1); // msg_zzzz_unknown replaced by the start
 
         // Read back the copied rows under the new Pi session id with
-        // harness='pi'. Boundary IDs must match Pi entry IDs that
-        // exist in the JSONL output.
+        // harness='pi'.
         type Row = {
             session_id: string;
             sequence: number;
@@ -1039,15 +1011,7 @@ describe("migrateOpenCodeSessionToPi — token & magic-context bridging", () => 
         expect(piCompartments[1].legacy).toBe(1);
         expect(piCompartments[1].p1).toBeNull();
 
-        // Verify boundary IDs reference real Pi entries in the JSONL.
-        const entries = readJsonl(result.outputPath);
-        const entryIds = new Set(
-            entries.filter((e) => e.type === "message" && e.id).map((e) => e.id as string),
-        );
-        expect(entryIds.has(piCompartments[0].start_message_id)).toBe(true);
-        expect(entryIds.has(piCompartments[0].end_message_id)).toBe(true);
-        expect(entryIds.has(piCompartments[1].start_message_id)).toBe(true);
-        expect(entryIds.has(piCompartments[1].end_message_id)).toBe(true);
+        rangesThatPiAccepts(ck, result);
 
         // Facts copied with harness='pi'.
         type FactRow = {
@@ -1572,203 +1536,177 @@ describe("sweepPendingMigrations — phase reconciliation", () => {
     });
 });
 
-describe("compartment ordinals — Pi runtime reader basis", () => {
-    function insertExpandingSession(db: ReturnType<typeof makeDb>): string {
-        // user A (1 entry), assistant B (reasoning + text + tool ⇒ 4 entries),
-        // user C (1 entry). B's toolResult folds into C's runtime turn.
-        const sessionId = "ses_ord";
-        db.prepare(
-            "INSERT INTO session (id, title, directory, path, time_created) VALUES (?, ?, ?, ?, ?)",
-        ).run(sessionId, "Ord", "/tmp/ord", null, 1);
-        const insertMessage = db.prepare(
-            "INSERT INTO message (id, session_id, time_created, data) VALUES (?, ?, ?, ?)",
-        );
-        const insertPart = db.prepare(
-            "INSERT INTO part (id, message_id, session_id, time_created, data) VALUES (?, ?, ?, ?, ?)",
-        );
-        insertMessage.run("msg_A", sessionId, 1000, JSON.stringify({ role: "user" }));
-        insertPart.run(
-            "prt_A1",
-            "msg_A",
-            sessionId,
-            1000,
-            JSON.stringify({ type: "text", text: "question A" }),
-        );
-        insertMessage.run("msg_B", sessionId, 2000, JSON.stringify({ role: "assistant" }));
-        insertPart.run(
-            "prt_B1",
-            "msg_B",
-            sessionId,
-            2000,
-            JSON.stringify({ type: "reasoning", text: "thinking B" }),
-        );
-        insertPart.run(
-            "prt_B2",
-            "msg_B",
-            sessionId,
-            2001,
-            JSON.stringify({ type: "text", text: "answer B" }),
-        );
-        insertPart.run(
-            "prt_B3",
-            "msg_B",
-            sessionId,
-            2002,
-            JSON.stringify({
-                type: "tool",
-                tool: "bash",
-                callID: "call_B",
-                state: { input: { command: "ls" }, output: "ok" },
-            }),
-        );
-        insertMessage.run("msg_C", sessionId, 3000, JSON.stringify({ role: "user" }));
-        insertPart.run(
-            "prt_C1",
-            "msg_C",
-            sessionId,
-            3000,
-            JSON.stringify({ type: "text", text: "next C" }),
-        );
-        return sessionId;
-    }
+describe("the ranges of migrated summaries", () => {
+    type SourcePart = Record<string, unknown>;
+    const text = (value: string, extra: SourcePart = {}): SourcePart => ({
+        type: "text",
+        text: value,
+        ...extra,
+    });
+    const tool = (callID: string): SourcePart => ({
+        type: "tool",
+        tool: "bash",
+        callID,
+        state: { input: { command: "ls" }, output: "ok" },
+    });
 
-    function readPiCompartment(ck: CortexkitTestDb, piSessionId: string, sequence: number) {
-        return ck
-            .prepare(
-                "SELECT start_message, end_message, start_message_id, end_message_id FROM compartments WHERE session_id = ? AND harness = 'pi' AND sequence = ?",
-            )
-            .get(piSessionId, sequence) as {
-            start_message: number;
-            end_message: number;
-            start_message_id: string;
-            end_message_id: string;
+    /** Migrate a chat of `messages` with one summary for each `[from, to]` pair of ids. */
+    function migrateWith(
+        messages: Array<[id: string, role: "user" | "assistant", ...parts: SourcePart[]]>,
+        summaries: Array<[from: string, to: string]>,
+        targetHarness?: "omp",
+    ) {
+        const db = makeDb();
+        db.prepare(
+            "INSERT INTO session (id, title, directory, path, time_created) VALUES ('ses_r', 'Ranges', '/tmp/r', NULL, 1)",
+        ).run();
+        for (const [index, [id, role, ...parts]] of messages.entries()) {
+            const time = 1000 * (index + 1);
+            db.prepare(
+                "INSERT INTO message (id, session_id, time_created, data) VALUES (?, 'ses_r', ?, ?)",
+            ).run(id, time, JSON.stringify({ role }));
+            for (const [part, data] of parts.entries()) {
+                db.prepare(
+                    "INSERT INTO part (id, message_id, session_id, time_created, data) VALUES (?, ?, 'ses_r', ?, ?)",
+                ).run(`prt_${id}_${part}`, id, time + part, JSON.stringify(data));
+            }
+        }
+        const ck = makeCortexkitDb();
+        const position = (id: string) => messages.findIndex((message) => message[0] === id) + 1;
+        for (const [sequence, [from, to]] of summaries.entries()) {
+            ck.prepare(
+                "INSERT INTO compartments (session_id, sequence, start_message, end_message, start_message_id, end_message_id, title, content, created_at, harness) VALUES ('ses_r', ?, ?, ?, ?, ?, ?, 'summary', 5, 'opencode')",
+            ).run(sequence, position(from), position(to), from, to, `${from} to ${to}`);
+        }
+        const result = migrateOpenCodeSessionToPi({
+            db,
+            cortexkitDb: ck,
+            sessionId: "ses_r",
+            targetHarness,
+            piSessionsRoot: join(tempDir(), "sessions"),
+        });
+        const entries = readJsonl(result.outputPath);
+        const find = (matches: (message: Record<string, any>) => boolean): string =>
+            entries.find((entry) => entry.message && matches(entry.message))?.id;
+        return {
+            result,
+            entries,
+            rows: rangesThatPiAccepts(ck, result),
+            idOf: (value: string) => find((message) => message.content?.[0]?.text === value),
+            callId: () => find((message) => message.content?.[0]?.type === "toolCall"),
+            resultId: () => find((message) => message.role === "toolResult"),
+            firstKept: () => entries.find((entry) => entry.type === "compaction")?.firstKeptEntryId,
         };
     }
 
-    it("one message expanding to several entries spans all of its runtime ordinals", () => {
-        const db = makeDb();
-        const sessionId = insertExpandingSession(db);
-        const ck = makeCortexkitDb();
-        ck.prepare(
-            "INSERT INTO compartments (session_id, sequence, start_message, end_message, start_message_id, end_message_id, title, content, created_at, harness) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'opencode')",
-        ).run(sessionId, 0, 2, 2, "msg_B", "msg_B", "Mid", "summary", 5);
-
-        const result = migrateOpenCodeSessionToPi({
-            db,
-            cortexkitDb: ck,
-            sessionId,
-            piSessionsRoot: join(tempDir(), "sessions"),
-            now: new Date("2026-04-30T11:46:47.422Z"),
-        });
-
-        const entries = readJsonl(result.outputPath);
-        const row = readPiCompartment(ck, result.piSessionId, 0);
-
-        // B's derived entries, located by content.
-        const thinkingEntry = entries.find(
-            (entry) =>
-                (entry.message as { content?: Array<{ thinking?: string }> })?.content?.[0]
-                    ?.thinking === "thinking B",
+    it("begin at the first message and follow each other, also around uncovered messages", () => {
+        const chat = migrateWith(
+            [
+                ["a", "user", text("one")],
+                ["b", "assistant", text("two")],
+                ["c", "user", text("three")],
+                ["d", "assistant", text("four")],
+                ["e", "user", text("five")],
+            ],
+            [
+                ["b", "b"],
+                ["d", "d"],
+            ],
         );
-        const toolResultEntry = entries.find(
-            (entry) => (entry.message as { role?: string })?.role === "toolResult",
-        );
-        expect(thinkingEntry).toBeDefined();
-        expect(toolResultEntry).toBeDefined();
-
-        // Boundary ids: FIRST derived entry for the start, LAST for the end.
-        expect(row.start_message_id).toBe(thinkingEntry.id);
-        expect(row.end_message_id).toBe(toolResultEntry.id);
-
-        // Ordinals resolved THROUGH THE RUNTIME READ PATH.
-        expect(row.start_message).toBe(runtimeOrdinalOfEntry(entries, thinkingEntry.id));
-        expect(row.end_message).toBe(runtimeOrdinalOfEntry(entries, toolResultEntry.id));
-        // The mid-compartment spans the whole expansion: thinking, text,
-        // toolCall entries plus the folded toolResult turn ⇒ >= 4 ordinals.
-        expect(row.end_message - row.start_message).toBeGreaterThanOrEqual(3);
+        expect(chat.rows.map((row) => row.end_message_id)).toEqual([
+            chat.idOf("two"),
+            chat.idOf("four"),
+        ]);
+        expect(chat.firstKept()).toBe(chat.idOf("five"));
     });
 
-    it("remaps an expanded start-boundary message to its FIRST Pi entry (no silent shrink)", () => {
-        const db = makeDb();
-        const sessionId = insertExpandingSession(db);
-        const ck = makeCortexkitDb();
-        ck.prepare(
-            "INSERT INTO compartments (session_id, sequence, start_message, end_message, start_message_id, end_message_id, title, content, created_at, harness) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'opencode')",
-        ).run(sessionId, 0, 2, 3, "msg_B", "msg_C", "StartExpand", "summary", 5);
-
-        const result = migrateOpenCodeSessionToPi({
-            db,
-            cortexkitDb: ck,
-            sessionId,
-            piSessionsRoot: join(tempDir(), "sessions"),
-            now: new Date("2026-04-30T11:46:47.422Z"),
-        });
-
-        const entries = readJsonl(result.outputPath);
-        const row = readPiCompartment(ck, result.piSessionId, 0);
-        const thinkingEntry = entries.find(
-            (entry) =>
-                (entry.message as { content?: Array<{ thinking?: string }> })?.content?.[0]
-                    ?.thinking === "thinking B",
-        );
-        const toolResultEntry = entries.find(
-            (entry) => (entry.message as { role?: string })?.role === "toolResult",
-        );
-        const userCEntry = entries.find(
-            (entry) =>
-                (entry.message as { content?: Array<{ text?: string }> })?.content?.[0]?.text ===
-                "next C",
-        );
-
-        // The start boundary is B's FIRST derived entry — the old last-entry
-        // remap would have picked the toolResult and shrunk the span.
-        expect(row.start_message_id).toBe(thinkingEntry.id);
-        expect(row.start_message_id).not.toBe(toolResultEntry.id);
-        expect(row.start_message).toBe(runtimeOrdinalOfEntry(entries, thinkingEntry.id));
-        // The end boundary keeps last-entry semantics.
-        expect(row.end_message_id).toBe(userCEntry.id);
-        expect(row.end_message).toBe(runtimeOrdinalOfEntry(entries, userCEntry.id));
+    it("end at the call when its result shares a message with the next prompt", () => {
+        for (const target of [undefined, "omp" as const]) {
+            const chat = migrateWith(
+                [
+                    ["a", "user", text("one")],
+                    ["b", "assistant", text("two"), tool("call_1")],
+                    ["c", "user", text("not summarized yet")],
+                ],
+                [["a", "b"]],
+                target,
+            );
+            expect(chat.callId()).toBeString();
+            expect(chat.rows[0]?.end_message_id).toBe(chat.callId());
+            // The next run of the historian begins with the prompt.
+            const messages = convertEntriesToRawMessages(chat.entries);
+            expect(messages[chat.rows[0]!.end_message]?.id).toBe(chat.idOf("not summarized yet"));
+            expect(chat.firstKept()).toBe(chat.idOf("not summarized yet"));
+        }
     });
 
-    it("compaction-marker insertion does not shift the ordinal basis", () => {
-        const db = makeDb();
-        const { sessionId } = insertSyntheticSession(db);
-        const ck = makeCortexkitDb();
-        ck.prepare(
-            "INSERT INTO compartments (session_id, sequence, start_message, end_message, start_message_id, end_message_id, title, content, created_at, harness) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'opencode')",
-        ).run(sessionId, 0, 1, 2, "msg_1", "msg_2", "Comp 0", "summary 0", 5);
-
-        const result = migrateOpenCodeSessionToPi({
-            db,
-            cortexkitDb: ck,
-            sessionId,
-            piSessionsRoot: join(tempDir(), "sessions"),
-            now: new Date("2026-04-30T11:46:47.422Z"),
-        });
-        expect(result.compactionMarkerWritten).toBe(true);
-
-        const entries = readJsonl(result.outputPath);
-        expect(entries.some((entry) => entry.type === "compaction")).toBe(true);
-        // The runtime reader skips structural entries: the RawMessage sequence
-        // is identical with or without the marker, so ordinals cannot drift.
-        expect(convertEntriesToRawMessages(entries).length).toBe(
-            convertEntriesToRawMessages(entries.filter((entry) => entry.type !== "compaction"))
-                .length,
+    it("end with the result inside a turn and at the end of a chat", () => {
+        const inside = migrateWith(
+            [
+                ["a", "user", text("one")],
+                ["b", "assistant", tool("call_1")],
+                ["c", "assistant", text("three")],
+            ],
+            [["a", "b"]],
         );
+        const atTheEnd = migrateWith(
+            [
+                ["a", "user", text("one")],
+                ["b", "assistant", tool("call_1")],
+            ],
+            [["a", "b"]],
+        );
+        for (const chat of [inside, atTheEnd])
+            expect(chat.rows[0]?.end_message_id).toBe(`synth-user-${chat.resultId()}`);
+        expect(inside.firstKept()).toBe(inside.idOf("three"));
+    });
 
-        const row = readPiCompartment(ck, result.piSessionId, 0);
-        const helloEntry = entries.find(
-            (entry) =>
-                (entry.message as { content?: Array<{ text?: string }> })?.content?.[0]?.text ===
-                "hello",
+    it("end at a prompt that the summary covers", () => {
+        const chat = migrateWith(
+            [
+                ["a", "user", text("one")],
+                ["b", "assistant", tool("call_1")],
+                ["c", "user", text("three")],
+                ["d", "assistant", text("four")],
+            ],
+            [["b", "c"]],
         );
-        const toolResultEntry = entries.find(
-            (entry) => (entry.message as { role?: string })?.role === "toolResult",
+        expect(chat.rows[0]?.end_message_id).toBe(chat.idOf("three"));
+    });
+
+    it("leave a summary out that covered hidden notices alone", () => {
+        const chat = migrateWith(
+            [
+                ["a", "user", text("one")],
+                ["b", "assistant", text("two")],
+                ["c", "user", text("notice", { ignored: true })],
+                ["d", "user", text("four")],
+                ["e", "assistant", text("five")],
+            ],
+            [
+                ["a", "b"],
+                ["c", "c"],
+                ["d", "e"],
+            ],
         );
-        expect(row.start_message_id).toBe(helloEntry.id);
-        expect(row.end_message_id).toBe(toolResultEntry.id);
-        expect(row.start_message).toBe(runtimeOrdinalOfEntry(entries, helloEntry.id));
-        expect(row.end_message).toBe(runtimeOrdinalOfEntry(entries, toolResultEntry.id));
+        expect(chat.rows.map((row) => row.title)).toEqual(["a to b", "d to e"]);
+        expect(chat.result.compartmentsCopied).toBe(2);
+    });
+
+    it("don't depend on the compaction marker among the entries", () => {
+        const chat = migrateWith(
+            [
+                ["a", "user", text("one")],
+                ["b", "assistant", text("two")],
+                ["c", "user", text("three")],
+            ],
+            [["a", "b"]],
+        );
+        expect(chat.result.compactionMarkerWritten).toBe(true);
+        const withoutMarker = chat.entries.filter((entry) => entry.type !== "compaction");
+        expect(convertEntriesToRawMessages(withoutMarker).map((message) => message.id)).toEqual(
+            convertEntriesToRawMessages(chat.entries).map((message) => message.id),
+        );
     });
 });
 

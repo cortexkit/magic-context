@@ -976,7 +976,6 @@ function remapEmptyStart(
 }
 
 interface CopyMagicContextStateResult {
-    compartmentsCopied: number;
     factsCopied: number;
     boundariesApproximated: number;
     lastCompartmentEndPiEntryId?: string;
@@ -1017,7 +1016,8 @@ interface CopyMagicContextStatePlan extends CopyMagicContextStateResult {
     /**
      * Remapped rows awaiting runtime-basis ordinals (start_message /
      * end_message) before commit. Exposed so the caller derives them from the
-     * FINAL entry array (post compaction-marker insertion).
+     * FINAL entry array (post compaction-marker insertion). That step removes
+     * the rows whose messages didn't come along.
      */
     remappedCompartments: RemappedCompartment[];
     commit: (journalKey?: string) => void;
@@ -1158,7 +1158,6 @@ function copyMagicContextState(args: {
     }
 
     const result: CopyMagicContextStateResult = {
-        compartmentsCopied: remappedCompartments.length,
         factsCopied: sourceFacts.length,
         boundariesApproximated,
         lastCompartmentEndPiEntryId: remappedCompartments.at(-1)?.end_message_id,
@@ -1269,9 +1268,17 @@ function copyMagicContextState(args: {
     return { ...result, remappedCompartments, commit };
 }
 
+/** The new chat's messages as the Pi runtime reader numbers them. */
+interface PiRuntimeMessages {
+    /** The id of the message with ordinal `index + 1`. */
+    ids: string[];
+    /** The ordinal of the last message that each entry belongs to by itself. */
+    ordinalByEntryId: Map<string, number>;
+}
+
 /**
- * Replicate the ordinal basis the Pi runtime reader produces, so migrated
- * compartment ordinals match what `readSessionChunk` consumes at runtime.
+ * Number the entries as the Pi runtime reader does, so that the summaries fit
+ * what `readSessionChunk` consumes at runtime.
  *
  * The Pi reader (`convertEntriesToRawMessages` in pi-plugin's
  * read-session-pi.ts) walks the JSONL entries and counts RawMessages:
@@ -1284,18 +1291,23 @@ function copyMagicContextState(args: {
  *     trailing synthetic user turn;
  *   - unknown roles get their own ordinal without folding pending results.
  *
- * Returns entry-id → ordinal for every entry that participates in a
- * RawMessage. MUST stay in lockstep with the reader; the migration tests
- * resolve expected ordinals through the reader itself, never this helper.
+ * Results that fold into a prompt count for the call in front of it here: a
+ * summary that ends with them doesn't cover the prompt, and removing the call
+ * from a request takes its results along.
+ *
+ * MUST stay in lockstep with the reader; the migration tests compare with the
+ * reader itself, never with this helper.
  */
-function derivePiRuntimeOrdinals(entries: readonly PiJson[]): Map<string, number> {
+function numberAsPiRuntime(entries: readonly PiJson[]): PiRuntimeMessages {
+    const ids: string[] = [];
     const ordinalByEntryId = new Map<string, number>();
-    let nextOrdinal = 1;
-    const pendingToolResultIds: string[] = [];
-
-    const foldPendingInto = (ordinal: number): void => {
-        for (const id of pendingToolResultIds) ordinalByEntryId.set(id, ordinal);
-        pendingToolResultIds.length = 0;
+    // Each migrated call is an entry of its own with its result behind it, so no
+    // two results wait at once.
+    let result: string | undefined;
+    const closeResultTurn = (): void => {
+        if (result === undefined) return;
+        ordinalByEntryId.set(result, ids.push(`synth-user-${result}`));
+        result = undefined;
     };
 
     for (const entry of entries) {
@@ -1310,69 +1322,63 @@ function derivePiRuntimeOrdinals(entries: readonly PiJson[]): Map<string, number
             continue;
         }
         const role = (message as { role?: unknown }).role;
-
         if (role === "toolResult") {
-            pendingToolResultIds.push(entry.id);
+            result = entry.id;
             continue;
         }
-
-        if (role === "assistant" && pendingToolResultIds.length > 0) {
-            // The reader emits a synthetic user turn for the pending results
-            // BEFORE this assistant message; that turn consumes an ordinal.
-            foldPendingInto(nextOrdinal);
-            nextOrdinal += 1;
+        if (role === "assistant") closeResultTurn();
+        if (role === "user" && result !== undefined) {
+            ordinalByEntryId.set(result, ids.length);
+            result = undefined;
         }
-
-        const ordinal = nextOrdinal;
-        nextOrdinal += 1;
-        if (role === "user" && pendingToolResultIds.length > 0) {
-            // Pending results fold into this user turn and share its ordinal.
-            foldPendingInto(ordinal);
-        }
-        ordinalByEntryId.set(entry.id, ordinal);
+        ordinalByEntryId.set(entry.id, ids.push(entry.id));
     }
-
-    if (pendingToolResultIds.length > 0) {
-        // Trailing results fold into a final synthetic user turn.
-        foldPendingInto(nextOrdinal);
-    }
-    return ordinalByEntryId;
+    closeResultTurn();
+    return { ids, ordinalByEntryId };
 }
 
 /**
- * Fill each remapped compartment's start_message/end_message with ordinals
- * derived from the FINAL entry array — after insertCompactionMarker ran — so
- * the stored ordinals are in the exact basis the Pi runtime reader produces.
+ * Give each remapped compartment the message numbers and ids that the Pi
+ * runtime needs, derived from the FINAL entry array (after
+ * insertCompactionMarker ran).
+ *
+ * Before each run the Pi historian refuses stored compartments that don't
+ * begin at message 1 or leave a gap or an overlap, and one whose id isn't the
+ * reader's id for its number. So a compartment begins right after the one
+ * before it: the first one takes in the migration's own first message, and a
+ * message that no summary covered in the source joins the summary behind it.
+ * Requests leave out everything up to the newest summary's end, so the agent
+ * doesn't see such a message either way.
+ *
+ * A compartment whose messages all belong to the one before it is left out.
+ * It covered nothing that came along, such as hidden notices alone.
+ *
  * Boundary entry ids come from the entries built in this same run, so a
  * missing ordinal is a migrator bug and fails loudly (before anything is
  * written).
- *
- * FUTURE-ONLY fix: this corrects ordinal derivation for migrations written by
- * this and later versions. Raw-copy rows shipped by earlier migrators (which
- * copied the source session's ordinals verbatim) are deliberately NOT
- * backfilled here — a repair needs field evidence that mis-based sessions
- * exist, and none has been reported.
  */
 function applyRuntimeOrdinals(
     remappedCompartments: RemappedCompartment[],
     entries: readonly PiJson[],
 ): void {
-    const ordinals = derivePiRuntimeOrdinals(entries);
-    for (const compartment of remappedCompartments) {
-        const startOrdinal = ordinals.get(compartment.start_message_id);
-        const endOrdinal = ordinals.get(compartment.end_message_id);
-        if (startOrdinal === undefined || endOrdinal === undefined) {
-            const missing =
-                startOrdinal === undefined
-                    ? compartment.start_message_id
-                    : compartment.end_message_id;
+    const { ids, ordinalByEntryId } = numberAsPiRuntime(entries);
+    let start = 1;
+    const placed = remappedCompartments.filter((compartment) => {
+        const end = ordinalByEntryId.get(compartment.end_message_id);
+        if (end === undefined) {
             throw new Error(
-                `Migration boundary entry ${missing} has no runtime ordinal; migrator invariant violated`,
+                `Migration boundary entry ${compartment.end_message_id} has no runtime ordinal; migrator invariant violated`,
             );
         }
-        compartment.start_message = startOrdinal;
-        compartment.end_message = endOrdinal;
-    }
+        if (end < start) return false;
+        compartment.start_message = start;
+        compartment.start_message_id = ids[start - 1] as string;
+        compartment.end_message = end;
+        compartment.end_message_id = ids[end - 1] as string;
+        start = end + 1;
+        return true;
+    });
+    remappedCompartments.splice(0, remappedCompartments.length, ...placed);
 }
 
 function ensureValidOptions(
@@ -1524,7 +1530,6 @@ export function migrateOpenCodeSessionToPi(
         // Copy magic-context durable state (compartments + facts) to the
         // new Pi session_id when the cortexkit DB is reachable.
         let copyResult: CopyMagicContextStateResult = {
-            compartmentsCopied: 0,
             factsCopied: 0,
             boundariesApproximated: 0,
         };
@@ -1600,7 +1605,7 @@ export function migrateOpenCodeSessionToPi(
             messageCount: buildResult.entries.length - 2,
             byteCount: Buffer.byteLength(jsonl, "utf8"),
             sourceMessageCount,
-            compartmentsCopied: copyResult.compartmentsCopied,
+            compartmentsCopied: plan?.remappedCompartments.length ?? 0,
             factsCopied: copyResult.factsCopied,
             boundariesApproximated: copyResult.boundariesApproximated,
             compactionMarkerWritten: compactionMarker.written,

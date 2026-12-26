@@ -700,6 +700,9 @@ describe("message-index-async", () => {
         "gap",
     ])("logs a reconciliation %s once per session and retries", async (failure) => {
         const diagnostic = spyOn(logger, "sessionLog").mockImplementation(() => {});
+        // A slow machine adds lines about slow writes.
+        const stalls = () =>
+            diagnostic.mock.calls.filter(([, line]) => line.includes("reconciliation"));
         let broken = true;
         const reader = {
             getRevision: () => {
@@ -723,8 +726,8 @@ describe("message-index-async", () => {
                 scheduleReconciliation(db, "stalled-log", reader);
                 await waitUntil(() => getMessageIndexQueueHeapStats().queueLength === 0);
             }
-            expect(diagnostic).toHaveBeenCalledTimes(1);
-            expect(diagnostic.mock.calls[0]?.[1]).toContain(
+            expect(stalls()).toHaveLength(1);
+            expect(stalls()[0]?.[1]).toContain(
                 {
                     "reader error": "host reader unavailable",
                     "revision error": "host sequence unavailable",
@@ -735,7 +738,7 @@ describe("message-index-async", () => {
             broken = false;
             scheduleReconciliation(db, "stalled-log", reader);
             await waitUntil(() => getLastIndexedOrdinal(db, "stalled-log") === 1);
-            expect(diagnostic).toHaveBeenCalledTimes(1);
+            expect(stalls()).toHaveLength(1);
             expect(searchMessageIds(db, "stalled-log", "recovered")).toEqual(["recovered"]);
         } finally {
             diagnostic.mockRestore();

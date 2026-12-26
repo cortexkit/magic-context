@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
     initializeDatabase,
@@ -318,6 +318,8 @@ describe("planMigrateSession", () => {
 
         it("reports a folder in an unregistered repository as git, also without git's help", () => {
             const app = join(main, "packages", "app");
+            // The shared project has no checkout: its paths begin at its own folder.
+            expect(plan(app).sessionPath).toBe(relative("/", app).replaceAll("\\", "/"));
             // An empty repository can be stored as the folder of the shared project.
             oc.prepare("UPDATE project SET worktree = ? WHERE id = 'global'").run(main);
             for (const target of [main, app, worktree]) {

@@ -64,7 +64,7 @@ describe("path fence containment and canonicalization", () => {
         process.env.XDG_DATA_HOME = "";
         try {
             await expect(
-                resolveAndFenceProviderPath(secret, { homeDirectory }),
+                resolveAndFenceProviderPath(secret, { allowMissing: false, homeDirectory }),
             ).rejects.toMatchObject({ code: "fenced_path" });
             expect(isFencedPath(secret, homeDirectory)).toBe(true);
         } finally {
