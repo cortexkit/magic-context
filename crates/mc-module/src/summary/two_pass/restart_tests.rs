@@ -778,6 +778,21 @@ async fn upkeep_charges_nothing_for_a_reply_that_still_waits() {
     assert_ne!(snapshot(&db), before, "a start does charge it");
 }
 
+/// A module start releases such a reply. One that is there all the same can't
+/// be checked against the memory pack it was sent under, so it is not applied.
+#[tokio::test]
+async fn a_saved_reply_without_its_packs_digest_is_not_applied() {
+    let (_dir, db, job) = store_with_candidates();
+    let stage = saved_by_an_earlier_process(&db, &job).await;
+    update(&db, &stage, |request| {
+        request.as_object_mut().unwrap().remove(PACK_DIGEST);
+    });
+    let before = snapshot(&db);
+    let client = Client::new(vec![active()], vec![reply()]);
+    recover_live(&client, &db, &job, Arc::default(), Live::default()).await;
+    assert_eq!(snapshot(&db), before);
+}
+
 /// Upkeep leaves the stages this process works on alone, whatever their age.
 #[tokio::test]
 async fn upkeep_does_not_release_a_stage_of_this_process() {
@@ -814,10 +829,10 @@ async fn a_saved_reply_waits_until_its_chats_pack_is_known() {
             assert!(client.sends.lock().unwrap().is_empty());
         }
     };
-    let saved = |live: &Live| {
+    let saved_for = |owner: &SessionRef, live: &Live| {
         saved_reply(
             &db,
-            &job.owner,
+            owner,
             &job.project,
             None,
             live,
@@ -826,11 +841,14 @@ async fn a_saved_reply_waits_until_its_chats_pack_is_known() {
         )
         .unwrap()
     };
+    let saved = |live: &Live| saved_for(&job.owner, live);
     let unread = Live::default();
     assert!(matches!(saved(&unread), SavedReply::Waiting));
     recovered(unread).await;
     assert_eq!(snapshot(&db), held);
 
+    let other = SessionRef::new(&job.owner.runner, &job.owner.harness, "another-chat");
+    assert!(matches!(saved_for(&other, &known), SavedReply::Nothing));
     let SavedReply::Ready(continuation) = saved(&known) else {
         panic!("the reply is ready once the pack is known");
     };
