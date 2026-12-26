@@ -545,3 +545,71 @@ fn a_task_made_due_at_a_time_is_due_then_until_it_settles() {
     assert!(!due_at(&conn, &owner, "swe:curate-workspace", at).unwrap());
     assert!(!due_at(&conn, &owner, "swe:other", at).unwrap());
 }
+
+const LEASE_ROLE: &str = "dreamer.pj-a";
+
+fn lease_run(conn: &Connection, leases: Option<&str>) -> i64 {
+    let run = start_run(
+        conn,
+        &OwnerKey::project("pj-a"),
+        "swe:curate",
+        "curate",
+        "swe",
+        1,
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE dream_task_runs SET leases_json = ?2 WHERE id = ?1",
+        params![run, leases],
+    )
+    .unwrap();
+    run
+}
+
+/// Reading a run whose leases aren't JSON fails, so the old runs here show
+/// whether they were read at all.
+#[test]
+fn journaling_a_lease_reads_no_run_before_the_newest_that_held_the_role() {
+    let mut conn = ContextDb::fresh_in_memory();
+    for _ in 0..50 {
+        lease_run(&conn, Some("not json"));
+    }
+    lease_run(&conn, Some(&json!({LEASE_ROLE: 7}).to_string()));
+    lease_run(&conn, Some(&json!({"dreamer.pj-b": 40}).to_string()));
+    let run = lease_run(&conn, None);
+
+    let refused = journal_leases(&mut conn, run, &[(LEASE_ROLE.into(), 6)]).unwrap();
+    assert_eq!(
+        refused,
+        Err(format!(
+            "the journal has seen generation 7 of {LEASE_ROLE}, newer than this run's 6"
+        ))
+    );
+    for gen in [7, 8] {
+        journal_leases(&mut conn, run, &[(LEASE_ROLE.into(), gen)])
+            .unwrap()
+            .unwrap();
+    }
+    assert_eq!(newest_lease(&conn, LEASE_ROLE).unwrap(), Some((run, 8)));
+}
+
+/// A run that stood still while another took its lock wakes up with a newer
+/// lease. Its record must not hide behind the later run's.
+#[test]
+fn a_run_cannot_journal_a_role_a_later_run_already_acts_for() {
+    let mut conn = ContextDb::fresh_in_memory();
+    let stalled = lease_run(&conn, Some(&json!({LEASE_ROLE: 3}).to_string()));
+    let later = lease_run(&conn, None);
+    // Until the later run records the role, the earlier one still may.
+    for (run, gen) in [(stalled, 4), (later, 4)] {
+        journal_leases(&mut conn, run, &[(LEASE_ROLE.into(), gen)])
+            .unwrap()
+            .unwrap();
+    }
+    let refused = journal_leases(&mut conn, stalled, &[(LEASE_ROLE.into(), 9)]).unwrap();
+    assert_eq!(
+        refused,
+        Err(format!("a later run already acts for {LEASE_ROLE}"))
+    );
+    assert_eq!(newest_lease(&conn, LEASE_ROLE).unwrap(), Some((later, 4)));
+}

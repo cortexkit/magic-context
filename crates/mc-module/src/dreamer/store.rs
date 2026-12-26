@@ -775,15 +775,19 @@ pub fn close_interrupted(conn: &Connection, now: i64) -> rusqlite::Result<usize>
     )
 }
 
-/// The newest generation of `role`'s lease any run in the journal held
-/// ([`journal_leases`]); `None` when none held one.
-pub fn highest_gen(conn: &Connection, role: &str) -> rusqlite::Result<Option<i64>> {
+/// The newest run in the journal that held `role`'s lease, and the generation
+/// it held, which is the highest of all: [`journal_leases`] lets no run record
+/// a lower one than it found, and no run record a role a later run already
+/// holds. So the runs before it need not be read. `None` when none held one.
+pub fn newest_lease(conn: &Connection, role: &str) -> rusqlite::Result<Option<(i64, i64)>> {
     conn.query_row(
-        "SELECT MAX(held.value) FROM dream_task_runs, json_each(dream_task_runs.leases_json) AS held
-          WHERE dream_task_runs.leases_json IS NOT NULL AND held.key = ?1",
+        "SELECT id, (SELECT value FROM json_each(leases_json) WHERE key = ?1) AS gen
+           FROM dream_task_runs WHERE leases_json IS NOT NULL AND gen IS NOT NULL
+          ORDER BY id DESC LIMIT 1",
         [role],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )
+    .optional()
 }
 
 /// Record in run `run`'s row that its next batch is sent under `gens`, the
@@ -793,6 +797,13 @@ pub fn highest_gen(conn: &Connection, role: &str) -> rusqlite::Result<Option<i64
 /// holds a newer generation, so an older one means a lease this run should
 /// no longer act under. The check and the record share one transaction, so
 /// two processes can't both pass it with different generations.
+///
+/// A role that a later run already recorded is refused too. A role belongs to
+/// one owner, and a run gets its row after it took that owner's lock, so the
+/// later run took the lock from this one, whose lock had lapsed while it
+/// stood still. This run could write nothing any more ([`renew_all`]), and
+/// its record would put the highest generation behind the newest one
+/// ([`newest_lease`]).
 pub fn journal_leases(
     conn: &mut Connection,
     run: i64,
@@ -805,10 +816,16 @@ pub fn journal_leases(
     // both the hub's generation and the mark, so a lease held legitimately
     // never falls below one this journal has seen.
     for (role, gen) in gens {
-        if let Some(highest) = highest_gen(&tx, role)?.filter(|highest| gen < highest) {
+        let Some((newest, highest)) = newest_lease(&tx, role)? else {
+            continue;
+        };
+        if *gen < highest {
             return Ok(Err(format!(
                 "the journal has seen generation {highest} of {role}, newer than this run's {gen}"
             )));
+        }
+        if newest > run {
+            return Ok(Err(format!("a later run already acts for {role}")));
         }
     }
     let held: serde_json::Map<String, Value> = gens
