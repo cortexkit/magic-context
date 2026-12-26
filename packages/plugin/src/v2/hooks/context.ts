@@ -5123,6 +5123,20 @@ async function setupContext(
                         error,
                     );
                 }
+            } else if (
+                checkpoint &&
+                draftSourceIdentity !== undefined &&
+                replayHead === undefined
+            ) {
+                try {
+                    await nativeFoldReplay?.proveBlockedControls(draft, draftSourceIdentity);
+                } catch (error) {
+                    sessionLog(
+                        draft.sessionID,
+                        "v2 host fold: effort controls stay unproven",
+                        error,
+                    );
+                }
             }
             if (checkpointPermission === true && replayHead === undefined)
                 admissionRebuildPasses.add(draft.sessionID);

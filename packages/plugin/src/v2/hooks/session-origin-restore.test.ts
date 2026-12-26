@@ -6,8 +6,9 @@ import {
 import * as models from "../../shared/models-dev-cache";
 import { nativeFoldCache } from "../fold/memory-cache";
 import { NativeFoldReplay } from "../fold/native-replay";
+import { foldDigest } from "../fold/owner";
 import { V2StoreReader } from "../store-reader";
-import { admittedRecord } from "./__tests__/legacy-record.fixture";
+import { admittedRecord, replayRecordKeys } from "./__tests__/legacy-record.fixture";
 import {
     drainLastGoodSaves,
     installBusyAdmission,
@@ -420,3 +421,49 @@ test(
         }),
     60000,
 );
+
+for (const covered of ["the oldest rows", "every row"] as const) {
+    test(
+        `/compact works again in a session an older release folded while it could not read notes (summary covers ${covered})`,
+        () =>
+            withFixture(covered === "every row" ? 17214 : 17213, async (f) => {
+                const { host } = await served(f);
+                if (covered === "every row") f.compartment(f.rows.length - 1);
+                // What the older release left: its own checkpoint, because it could not save
+                // the host's, and effort controls marked as unproven.
+                const declined = spyOn(NativeFoldReplay.prototype, "supply").mockResolvedValue(
+                    false,
+                );
+                await f.nativeFold(3, 0, "");
+                declined.mockRestore();
+                const key = replayRecordKeys(f.session)[1]!;
+                const saved = (await f.hostStorage.get(key)) as { payload: string };
+                const record = JSON.parse(saved.payload);
+                record.replay.blocked = true;
+                const payload = JSON.stringify(record);
+                await f.hostStorage.set(key, { payload, digest: foldDigest(payload) });
+                await f.restart();
+
+                f.user("A prompt after the checkpoint, sent with another effort.", 500);
+                const prompt = f.rows.at(-1)!.id;
+                const edit = (draft: SessionContext) => {
+                    host(draft);
+                    const at = draft.messages.findIndex(({ id }) => id === prompt);
+                    if (at >= 0)
+                        draft.messages.splice(at, 0, {
+                            role: "system",
+                            content: [{ type: "effort", effort: "high" }],
+                        });
+                };
+                const behindHead = (pass: Pass) => JSON.stringify(pass.draft.messages.slice(2));
+                const before = await f.pass(edit);
+                expect(before.bytes).toContain('"effort":"high"');
+                await f.nativeFold(3, 0, "", "manual");
+                const after = await f.pass(edit);
+                expect(behindHead(after)).toBe(behindHead(before));
+                await f.restart();
+                expect((await f.pass(edit)).bytes).toBe(after.bytes);
+            }),
+        60000,
+    );
+}

@@ -2032,6 +2032,31 @@ export class NativeFoldReplay {
             }
         }
     }
+    /**
+     * Releases before this one could not read a request with a session origin note, so they
+     * marked its effort controls as unproven, and `/compact` is refused while that mark
+     * stands. `capture` lifts the mark, but it does not run while a session is served behind
+     * a checkpoint that Magic Context's fallback wrote. For such a session this method reads
+     * the effort changes from the request just sent, which holds all the provider has seen.
+     */
+    async proveBlockedControls(draft: SessionContext, draftSourceIdentity: string): Promise<void> {
+        const reader = this.openReader(draft.sessionID);
+        try {
+            const source = reader.hostIdentity();
+            const captured =
+                source === draftSourceIdentity
+                    ? await this.readCapturedReplay(draft.sessionID, reader)
+                    : undefined;
+            if (!captured?.blocked) return;
+            const ids = draft.messages.flatMap((message) => nativeRowID(message) ?? []);
+            const stored = ids.filter((id) => !HEAD_IDS.some((head) => head === id));
+            const controls = captureControls(draft, nativeRowID, new Set(stored));
+            const proven = { ...captured, controls, blocked: false };
+            await this.saveCapturedReplay(draft.sessionID, proven, reader, foldDigest(source));
+        } finally {
+            reader.close();
+        }
+    }
     async canReplay(sessionID: string, _reader: V2StoreReader): Promise<boolean> {
         return (
             !this.unavailable.has(sessionID) && typeof (await this.baseline(sessionID)) === "string"
