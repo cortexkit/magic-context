@@ -81,6 +81,7 @@ import {
     submitGithubIssue,
 } from "../lib/github-issue";
 import { checkHostSqliteRuntimes } from "../lib/host-sqlite-runtime";
+import { describeUncopiedLegacyStore } from "../lib/legacy-store-notice";
 import { formatLogFileInspection, inspectMagicContextLogs, readLogLines } from "../lib/log-lines";
 import { bundleIssueReport } from "../lib/logs-pi";
 import { isOpenCodePluginDistTag } from "../lib/opencode-plugin-cache";
@@ -876,7 +877,8 @@ async function runHealthChecks(options: {
         add(
             results,
             "warn",
-            `Shared context DB not found yet at ${dbPath}; runtime will create it`,
+            describeUncopiedLegacyStore(dbPath) ??
+                `Shared context DB not found yet at ${dbPath}; runtime will create it`,
         );
 
     if (existedBeforeOpen) {

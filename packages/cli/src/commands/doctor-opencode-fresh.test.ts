@@ -1,7 +1,7 @@
 import { afterAll, expect, test } from "bun:test";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { createTestTempDirFromPath } from "../../../plugin/src/shared/test-temp-dir";
 
 const root = createTestTempDirFromPath(join(tmpdir(), "doctor-opencode-fresh-"));
@@ -107,6 +107,16 @@ test("unreadable OpenCode registration still exposes a missing session database"
     const result = await doctor("unreadable", "{broken");
     expect(result.output).toContain("FAIL OpenCode session database");
     expect(result.output).not.toContain("OpenCode session database not yet created");
+});
+
+test("doctor warns about an old store that has not reached the shared location", async () => {
+    const oldStore = join(root, "old-store/data/opencode/storage/plugin/magic-context/context.db");
+    mkdirSync(dirname(oldStore), { recursive: true });
+    writeFileSync(oldStore, "old data");
+    const { output } = await doctor("old-store", "{}");
+    expect(output).toContain(`is still in ${oldStore}`);
+    expect(output).toContain("The next start of the plugin copies it");
+    expect(output).not.toContain("Shared context DB not yet created");
 });
 
 const DCP_CONFLICT =

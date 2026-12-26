@@ -32,6 +32,7 @@ import {
 } from "../lib/github-issue";
 import { checkHostSqliteRuntimes } from "../lib/host-sqlite-runtime";
 import { capBodyToGithubLimit, getLogSessionIds, prepareIssueReport } from "../lib/issue-body";
+import { describeUncopiedLegacyStore } from "../lib/legacy-store-notice";
 import { formatLogFileInspection, inspectMagicContextLogs, readLogLines } from "../lib/log-lines";
 import {
     detectOmpBinary,
@@ -395,8 +396,11 @@ async function runHealthChecks(options: {
         );
     }
     add(results, "info", `Shared storage: ${storage.path} (source: ${storage.source})`);
-    if (!existsSync(dbPath)) add(results, "info", `Shared context DB will be created at ${dbPath}`);
-    else {
+    if (!existsSync(dbPath)) {
+        const uncopied = describeUncopiedLegacyStore(dbPath);
+        if (uncopied) add(results, "warn", uncopied);
+        else add(results, "info", `Shared context DB will be created at ${dbPath}`);
+    } else {
         let db: ContextDatabase | null = null;
         try {
             db = options.deps.openExistingContextDatabase(dbPath, { readonly: true });

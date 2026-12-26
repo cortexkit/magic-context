@@ -149,6 +149,27 @@ describe("OMP doctor", () => {
         }
     });
 
+    it("warns about an old store until the shared one is there", async () => {
+        const { root, options } = healthyOmpFixture();
+        const dataDir = join(root, ".local", "share");
+        const oldDir = join(dataDir, "opencode", "storage", "plugin", "magic-context");
+        const sharedDir = join(dataDir, "cortexkit", "magic-context");
+        mkdirSync(oldDir, { recursive: true });
+        writeFileSync(join(oldDir, "context.db"), "old data");
+        const warning = async () => {
+            const prompts = new MockPrompts();
+            await runDoctor({ ...options(cliVersion), prompts });
+            return prompts.messages.filter((line) => line.includes("The next start"));
+        };
+        const [line, ...rest] = await warning();
+        expect(line).toStartWith("warn:WARN ");
+        expect(line).toContain(join(oldDir, "context.db"));
+        expect(rest).toEqual([]);
+        mkdirSync(sharedDir, { recursive: true });
+        writeFileSync(join(sharedDir, "context.db"), "");
+        expect(await warning()).toEqual([]);
+    });
+
     const agentIdentityWarning = (version: string) =>
         `warn:WARN Oh My Pi ${version}: this version does not tell extensions which sessions are spawned task agents, so Magic Context manages every spawned agent as a full session, with its own history summaries and memory. Run \`omp update\` to get 18.3.2 or newer.`;
 

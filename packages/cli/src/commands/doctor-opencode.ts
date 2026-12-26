@@ -91,6 +91,7 @@ import {
 } from "../lib/embedding-runtime";
 import { formatGithubIssueFallback, submitGithubIssue } from "../lib/github-issue";
 import { checkHostSqliteRuntimes, type HostSqliteLogSource } from "../lib/host-sqlite-runtime";
+import { describeUncopiedLegacyStore } from "../lib/legacy-store-notice";
 import { formatLogFileInspection, inspectMagicContextLogs } from "../lib/log-lines";
 import { bundleIssueReport } from "../lib/logs-opencode";
 import { migrateDreamerV2ForDoctor } from "../lib/migrate-dreamer-v2-doctor";
@@ -2293,7 +2294,12 @@ export async function runDoctor(
     const dbPath = join(storage.path, "context.db");
     log.info(`Shared storage: ${storage.path} (source: ${storage.source})`);
     if (!existsSync(dbPath)) {
-        log.info(`Shared context DB not yet created at ${dbPath} (will be created on first run)`);
+        const uncopied = describeUncopiedLegacyStore(dbPath);
+        if (uncopied) warn(uncopied);
+        else
+            log.info(
+                `Shared context DB not yet created at ${dbPath} (will be created on first run)`,
+            );
     } else {
         log.info(`Shared context DB exists at ${dbPath}`);
         try {

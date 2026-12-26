@@ -337,6 +337,25 @@ describe("Pi doctor", () => {
         );
     });
 
+    it("warns about an old store that has not reached the shared location", async () => {
+        const root = makeTempRoot();
+        const cwd = makeTempRoot("mc-pi-doctor-cwd-");
+        writeHealthyFiles(setEnv(root, cwd), cwd);
+        const prompts = new MockPrompts();
+        const options = baseOptions(root, cwd, prompts);
+        const dataDir = join(root, ".local", "share");
+        rmSync(join(dataDir, "cortexkit", "magic-context", "context.db"));
+        const oldDir = join(dataDir, "opencode", "storage", "plugin", "magic-context");
+        mkdirSync(oldDir, { recursive: true });
+        writeFileSync(join(oldDir, "context.db"), "old data");
+        await runDoctor(options);
+        const warnings = prompts.messages.filter((line) => line.includes("The next start"));
+        expect(warnings).toHaveLength(1);
+        expect(warnings[0]).toStartWith("warn:WARN ");
+        expect(warnings[0]).toContain(join(oldDir, "context.db"));
+        expect(prompts.messages.join("\n")).not.toContain("runtime will create it");
+    });
+
     it("parses v22 backfill flags", () => {
         expect(
             parseDoctorArgs([
