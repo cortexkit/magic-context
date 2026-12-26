@@ -129,3 +129,20 @@ fn storing_commits_reads_only_the_ones_it_was_given() {
         assert_eq!(work.take().rows, 1);
     });
 }
+
+/// Git's answer is refused past the limit and taken whole at it.
+#[test]
+fn a_git_answer_over_the_limit_is_refused() {
+    let dir = scratch("too-much");
+    let repo = repository(&dir, &[]);
+    for (extra, expected) in [
+        (0, Ok(GIT_MAX_OUTPUT)),
+        (1, Err("git log printed too much".to_owned())),
+    ] {
+        std::fs::write(repo.join("big"), vec![b'a'; GIT_MAX_OUTPUT + extra]).unwrap();
+        let args = ["hash-object", "-w", "big"].map(str::to_owned);
+        let blob = run_git(&repo, &args).unwrap();
+        let args = ["cat-file", "blob", blob.trim()].map(str::to_owned);
+        assert_eq!(run_git(&repo, &args).map(|text| text.len()), expected);
+    }
+}

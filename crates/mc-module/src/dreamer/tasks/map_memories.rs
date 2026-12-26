@@ -43,7 +43,6 @@
 //! puts the old mappings back ([`crate::memory_writes::person::undo_run`]).
 
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, OnceLock};
@@ -59,6 +58,7 @@ use super::classify::{attribute, body, describe_shape, re};
 use super::directive::directive_shaped_rule;
 use super::LIVE_MEMORY;
 use crate::dreamer::branches::main_checkout;
+use crate::dreamer::checkout::keep_output;
 use crate::dreamer::dropped::{Dropped, Kind};
 use crate::dreamer::run::{StepCap, TaskInput, TaskReply};
 use crate::dreamer::task::{task_prompts, Applied, Batch, Owner, Task, TaskContext};
@@ -642,25 +642,11 @@ fn run_git(
         .map_err(|error| GitError::Start(error.to_string()))?;
     let mut stdout = child.stdout.take().expect("stdout is piped");
     // The output is drained while git runs, so a long listing can't block
-    // it. Only the first `max_output` bytes are kept; the rest is read and
-    // counted as too much. A reader that cannot protect its thread drops the
-    // pipe unread, and the run fails below.
+    // it. A reader that cannot protect its thread drops the pipe unread, and
+    // the run fails below.
     let reader = std::thread::spawn(move || {
         crate::thread_protection::protect_current_thread()?;
-        let mut kept = Vec::new();
-        let mut too_long = false;
-        let mut chunk = [0_u8; 64 * 1024];
-        loop {
-            match stdout.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
-                Ok(read) => {
-                    let room = max_output.saturating_sub(kept.len());
-                    kept.extend_from_slice(&chunk[..read.min(room)]);
-                    too_long |= read > room;
-                }
-            }
-        }
-        Ok::<_, std::io::Error>((kept, too_long))
+        Ok::<_, std::io::Error>(keep_output(&mut stdout, max_output))
     });
     let deadline = Instant::now() + timeout;
     let status = loop {
@@ -680,13 +666,13 @@ fn run_git(
         }
     };
     // A reader that panicked counts as one that read nothing.
-    let (output, too_long) = reader
+    let output = reader
         .join()
-        .unwrap_or_else(|_| Ok(Default::default()))
+        .unwrap_or_else(|_| Ok(Vec::new()))
         .map_err(|error| GitError::Start(error.to_string()))?;
     match status {
         None => Err(GitError::TimedOut),
-        Some(_) if too_long => Err(GitError::TooLong),
+        Some(_) if output.len() > max_output => Err(GitError::TooLong),
         Some(status) if !status.success() => Err(GitError::Exit(status.code().unwrap_or(-1))),
         Some(_) => Ok(output),
     }

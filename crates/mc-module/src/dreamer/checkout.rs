@@ -808,6 +808,17 @@ pub(crate) fn run_git_bytes(root: &Path, args: &[&str]) -> Result<Vec<u8>, Strin
     Ok(output.stdout)
 }
 
+/// Read a child's pipe to its end, so the child can always finish, but keep
+/// only its first `max` bytes and one more, which shows the caller that there
+/// was more. An answer over the limit is refused, and holding all of it until
+/// then would cost as much memory as the child cares to print.
+pub(crate) fn keep_output(pipe: &mut impl Read, max: usize) -> Vec<u8> {
+    let mut kept = Vec::new();
+    let _ = pipe.by_ref().take(max as u64 + 1).read_to_end(&mut kept);
+    let _ = std::io::copy(pipe, &mut std::io::sink());
+    kept
+}
+
 struct RawGitOutput {
     code: Option<i32>,
     stdout: Vec<u8>,
@@ -843,15 +854,11 @@ fn run_git_raw_output(
     // run fails below.
     let out = std::thread::spawn(move || {
         crate::thread_protection::protect_current_thread()?;
-        let mut bytes = Vec::new();
-        let _ = stdout.read_to_end(&mut bytes);
-        Ok::<_, std::io::Error>(bytes)
+        Ok::<_, std::io::Error>(keep_output(&mut stdout, GIT_MAX_OUTPUT))
     });
     let err = std::thread::spawn(move || {
         crate::thread_protection::protect_current_thread()?;
-        let mut bytes = Vec::new();
-        let _ = stderr.read_to_end(&mut bytes);
-        Ok::<_, std::io::Error>(bytes)
+        Ok::<_, std::io::Error>(keep_output(&mut stderr, GIT_MAX_OUTPUT))
     });
     let deadline = Instant::now() + timeout;
     let status = loop {

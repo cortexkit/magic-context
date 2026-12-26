@@ -29,7 +29,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{LazyLock, Mutex, OnceLock};
@@ -38,6 +37,7 @@ use std::time::{Duration, Instant};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 use crate::context_db::ContextDb;
+use crate::dreamer::checkout::keep_output;
 use crate::embedding::{encode, DocumentsFailure, Provider};
 
 pub(crate) mod cjk_reindex;
@@ -1020,15 +1020,11 @@ fn run_git(root: &Path, args: &[String]) -> Result<String, String> {
     // run fails below.
     let out = std::thread::spawn(move || {
         crate::thread_protection::protect_current_thread()?;
-        let mut bytes = Vec::new();
-        let _ = stdout.read_to_end(&mut bytes);
-        Ok::<_, std::io::Error>(bytes)
+        Ok::<_, std::io::Error>(keep_output(&mut stdout, GIT_MAX_OUTPUT))
     });
     let err = std::thread::spawn(move || {
         crate::thread_protection::protect_current_thread()?;
-        let mut bytes = Vec::new();
-        let _ = stderr.read_to_end(&mut bytes);
-        Ok::<_, std::io::Error>(bytes)
+        Ok::<_, std::io::Error>(keep_output(&mut stderr, GIT_MAX_OUTPUT))
     });
     let deadline = Instant::now() + GIT_TIMEOUT;
     let status = loop {
