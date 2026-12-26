@@ -98,3 +98,34 @@ fn reused_statements_write_the_same_index_rows_as_statements_prepared_per_row() 
     eprintln!("index rows digest: {found}");
     assert_eq!(found, BEFORE);
 }
+
+/// Two indexes contain `updated_at`, and SQLite rewrites their entries when an
+/// update names the column, whatever the value. A trigger on the column fires
+/// for just those updates.
+#[test]
+fn a_new_message_leaves_the_indexes_on_the_time_of_its_progress_row_alone() {
+    let mut conn = crate::context_db::ContextDb::fresh_in_memory();
+    super::index(&mut conn, "pi", "s", &chat(1, "first")).unwrap();
+    conn.execute_batch(
+        "CREATE TEMP TABLE touched (column_name TEXT);
+         CREATE TEMP TRIGGER touched_time AFTER UPDATE OF updated_at ON message_history_index
+         BEGIN INSERT INTO touched VALUES ('updated_at'); END;
+         CREATE TEMP TRIGGER touched_progress AFTER UPDATE OF last_indexed_ordinal ON message_history_index
+         BEGIN INSERT INTO touched VALUES ('last_indexed_ordinal'); END;",
+    )
+    .unwrap();
+    for count in 2..=4 {
+        super::index(&mut conn, "pi", "s", &chat(count, "next")).unwrap();
+    }
+    let touched = |column: &str| -> i64 {
+        conn.query_row(
+            "SELECT count(*) FROM touched WHERE column_name = ?1",
+            [column],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(touched("last_indexed_ordinal"), 3);
+    assert_eq!(touched("updated_at"), 0);
+    assert_eq!(super::watermark(&conn, "s").unwrap(), 4);
+}

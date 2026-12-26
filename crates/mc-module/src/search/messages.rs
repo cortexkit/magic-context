@@ -460,11 +460,13 @@ fn set_watermark(
     session: &str,
     number: i64,
 ) -> rusqlite::Result<()> {
+    // `updated_at` stays as it was inserted: nothing here reads it, and two
+    // indexes contain it, which a new value rewrites with every message. Even
+    // setting it to its old value would.
     conn.execute(
         "INSERT INTO message_history_index (session_id, last_indexed_ordinal, dirty_floor_ordinal, updated_at, harness)
          VALUES (?1, ?2, 0, ?3, ?4)
-         ON CONFLICT(session_id) DO UPDATE SET last_indexed_ordinal = excluded.last_indexed_ordinal,
-                                               updated_at = excluded.updated_at",
+         ON CONFLICT(session_id) DO UPDATE SET last_indexed_ordinal = excluded.last_indexed_ordinal",
         params![session, number, now_ms(), harness],
     )?;
     Ok(())
