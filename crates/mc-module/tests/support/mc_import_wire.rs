@@ -375,7 +375,7 @@ async fn first_setup_serves_the_imported_view_on_the_real_module_with_a_mock_run
     // its adoption of the exact view the mock served on its first request.
     let store = Store::open(&sessions).unwrap();
     let deadline = Instant::now() + START_TIMEOUT;
-    while store.load(&key).unwrap().newest_applied < version {
+    while store.read_state(&key).unwrap().unwrap().newest_applied < version {
         assert!(
             Instant::now() < deadline,
             "the first Setup did not adopt the imported view"

@@ -269,9 +269,9 @@ pub struct Session {
     seq: u64,
     /// The session's summaries, oldest first.
     summaries: Summaries,
-    /// Resuming a session freed while quiet could not read its summaries
-    /// from `mc.db` again, so it holds only the newest. Nothing runs on
-    /// it until a read succeeds ([`Session::summaries_ready`]).
+    /// The session's summaries could not be read from `mc.db`, so it holds
+    /// none, or only the newest after it was freed while quiet. Nothing
+    /// runs on it until a read succeeds ([`Session::summaries_ready`]).
     summaries_unread: bool,
     /// What newer summaries add to the history head, kept from the last view
     /// build until the summaries or the baseline's summary items change.

@@ -558,14 +558,19 @@ pub(super) async fn ensure<C: RunnerClient + Send + Sync + 'static>(
 /// A chat's memory context as its own Setup would have it, for the first
 /// view of the chat that a harness switch makes out of it. The stored one
 /// lacks two things: the pack's checked contents, and the workspace a
-/// workspace-level agent belongs to. `None` when the chat has none stored.
+/// workspace-level agent belongs to. `Ok(None)` when the chat has none
+/// stored, `Err` when its saved state could not be read.
 pub(super) async fn of_stored_chat<C: RunnerClient + Send + Sync + 'static>(
     inner: &Inner<C>,
     chat: &SessionRef,
-) -> Option<MemoryContext> {
-    let store = inner.store.as_ref()?;
-    let scope = store.load(chat)?.setup_scope?;
-    let mut context = store.memory_context(chat)?;
+) -> Result<Option<MemoryContext>, String> {
+    let Some(store) = &inner.store else {
+        return Ok(None);
+    };
+    let scope = store.peek_state(chat)?.and_then(|state| state.setup_scope);
+    let Some((scope, mut context)) = scope.zip(store.memory_context(chat)) else {
+        return Ok(None);
+    };
     let Some(own) = scope.project else {
         if let Some(agent) = scope.agent_id.filter(|_| !context.agent_gone) {
             let head = memory_context::FleetPlacement::default()
@@ -576,13 +581,13 @@ pub(super) async fn of_stored_chat<C: RunnerClient + Send + Sync + 'static>(
                 context.workspace_head = Some(head);
             }
         }
-        return Some(context);
+        return Ok(Some(context));
     };
     project::attach_loaded(&mut context, &inner.packs);
     let usable =
         |context: &MemoryContext| visibility::Reader::checked_for_session(Some(context)).is_some();
     if context.profile.state != "resolved" || usable(&context) {
-        return Some(context);
+        return Ok(Some(context));
     }
     // No chat has used this pack since the module started: load it now.
     let answer = memory_context::read_project(inner.client.as_ref(), chat, &own.root).await;
@@ -598,13 +603,13 @@ pub(super) async fn of_stored_chat<C: RunnerClient + Send + Sync + 'static>(
         None => Some(fresh),
     };
     match loaded.filter(usable) {
-        Some(loaded) => Some(loaded),
+        Some(loaded) => Ok(Some(loaded)),
         None => {
             tracing::warn!(
                 session = %chat.session,
                 "ck-mc: harness switch: the chat's memory pack could not be loaded; the new chat starts without the memories of the pack's own categories"
             );
-            Some(context)
+            Ok(Some(context))
         }
     }
 }

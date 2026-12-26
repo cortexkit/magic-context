@@ -216,7 +216,8 @@ impl Fixture {
         );
         assert!(Store::open(&self.dir.join("sessions.db"))
             .unwrap()
-            .load(&self.request.session)
+            .read_state(&self.request.session)
+            .unwrap()
             .is_none());
     }
 }

@@ -261,7 +261,11 @@ fn dump(conn: &Connection) -> String {
 fn runner_moves_use_source_entries_for_opencode2_and_pi() {
     for host in ["opencode2", "pi"] {
         let fixture = Fixture::new(host);
-        let source_state = fixture.store.load(&fixture.source_key).unwrap();
+        let source_state = fixture
+            .store
+            .read_state(&fixture.source_key)
+            .unwrap()
+            .unwrap();
         let plugin_fence: String = fixture.scalar(
             "SELECT value FROM schema_migrations_meta WHERE key LIKE 'mode3_move:plugin-host:%'",
         );
@@ -269,10 +273,18 @@ fn runner_moves_use_source_entries_for_opencode2_and_pi() {
         assert_eq!(moved.tag_checkpoint, 700);
         assert_eq!(moved.source_state_kept, Some(true));
         assert_eq!(
-            fixture.store.load(&fixture.source_key).unwrap(),
+            fixture
+                .store
+                .read_state(&fixture.source_key)
+                .unwrap()
+                .unwrap(),
             source_state
         );
-        let destination = fixture.store.load(&fixture.request.session).unwrap();
+        let destination = fixture
+            .store
+            .read_state(&fixture.request.session)
+            .unwrap()
+            .unwrap();
         assert!(destination.queued.is_empty());
         assert_eq!(destination.version, 1);
         assert_eq!(
@@ -480,7 +492,12 @@ fn runner_cut_includes_added_results_but_never_the_raw_tail() {
         .iter()
         .any(|edit| matches!(&edit.op,EditOp::Cut{through} if through==&added.mid)));
     assert_eq!(
-        fixture.store.load(&fixture.request.session).unwrap().cut,
+        fixture
+            .store
+            .read_state(&fixture.request.session)
+            .unwrap()
+            .unwrap()
+            .cut,
         Some(12)
     );
     assert_eq!(
@@ -555,7 +572,11 @@ fn second_same_id_move(fixture: &Fixture, session: &str) -> MoveRequest {
 fn runner_same_id_move_accepts_a_finished_incoming_chat_but_not_its_old_key() {
     let mut fixture = Fixture::new("opencode2");
     fixture.run().unwrap();
-    let source = fixture.store.load(&fixture.source_key).unwrap();
+    let source = fixture
+        .store
+        .read_state(&fixture.source_key)
+        .unwrap()
+        .unwrap();
     fixture.request = second_same_id_move(&fixture, SOURCE);
     fixture.refuses_unchanged("session_already_moved:");
     fixture.request.session.session = "fresh-return-session".into();
@@ -569,7 +590,14 @@ fn runner_same_id_move_accepts_a_finished_incoming_chat_but_not_its_old_key() {
     fixture.refuses_unchanged("ordinal_mismatch:");
     fixture.request.messages.as_mut().unwrap()[first].mid = correct;
     fixture.run().unwrap();
-    assert_eq!(fixture.store.load(&fixture.source_key).unwrap(), source);
+    assert_eq!(
+        fixture
+            .store
+            .read_state(&fixture.source_key)
+            .unwrap()
+            .unwrap(),
+        source
+    );
     assert_eq!(
         fixture.scalar::<i64>(
             "SELECT count(*) FROM compartments WHERE session_id='fresh-return-session'"
@@ -635,7 +663,12 @@ fn runner_move_resumes_after_the_destination_state_save_fails() {
         .unwrap();
     fixture.run().unwrap();
     assert_eq!(
-        fixture.store.load(&fixture.request.session).unwrap().cut,
+        fixture
+            .store
+            .read_state(&fixture.request.session)
+            .unwrap()
+            .unwrap()
+            .cut,
         Some(12)
     );
 }
@@ -676,7 +709,11 @@ fn runner_move_refuses_corrupt_or_auxiliary_only_destination_state() {
             [],
         )
         .unwrap();
-    assert!(fixture.store.load(&fixture.request.session).is_none());
+    assert!(fixture
+        .store
+        .read_state(&fixture.request.session)
+        .unwrap()
+        .is_none());
     fixture.refuses_unchanged("target_exists:");
 
     let fixture = Fixture::new("pi");
@@ -684,7 +721,11 @@ fn runner_move_refuses_corrupt_or_auxiliary_only_destination_state() {
         .store
         .save_head_mural(&fixture.request.session, "fixture", b"mural")
         .unwrap();
-    assert!(fixture.store.load(&fixture.request.session).is_none());
+    assert!(fixture
+        .store
+        .read_state(&fixture.request.session)
+        .unwrap()
+        .is_none());
     fixture.refuses_unchanged("target_exists:");
 
     let fixture = Fixture::new("pi");

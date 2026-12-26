@@ -13,9 +13,9 @@ fn holds(entries: &[Entry], mid: &str, ordinal: i64) -> bool {
 }
 
 impl Session {
-    /// Whether the session holds all its summaries: false while those of a
-    /// session resumed after a quiet free could not be read from `mc.db`
-    /// again, which leaves only the newest. Each call while they are unread
+    /// Whether the session holds all its summaries: false while they could
+    /// not be read from `mc.db`, which leaves none, or only the newest of a
+    /// session resumed after a quiet free. Each call while they are unread
     /// tries the read again; once it succeeds the session is checked against
     /// them as after a restart. Nothing may run on the partial set.
     pub(crate) fn summaries_ready(&mut self) -> bool {
@@ -51,15 +51,8 @@ impl Session {
     /// [`Session::load_summaries`] does; false, with the summaries left as
     /// they were, when `mc.db` can't be read.
     fn reload_quiet_summaries(&mut self) -> bool {
-        let Some(db) = &self.db else {
-            return true;
-        };
-        match db.compartments(&self.key.harness, &self.key.session) {
-            Ok(summaries) => {
-                self.summaries.replace(summaries);
-                self.app_projection.summaries_dirty = true;
-                true
-            }
+        match self.read_summaries() {
+            Ok(()) => true,
             Err(error) => {
                 tracing::warn!(
                     session = %self.key.session,
@@ -154,22 +147,11 @@ impl Session {
             missing_ids = ?missing,
             "ck-mc: session: some summaries are no longer in mc.db; the session reads its summaries from there again"
         );
-        self.load_summaries();
-        self.adopt_stored_summaries();
-    }
-
-    /// Load the summaries `mc.db` already holds for the session, such as
-    /// those of a session moved in from a standalone host. Every row is held
-    /// until the session knows which its history head still needs
-    /// ([`Session::release_summary_bodies`]).
-    pub fn load_summaries(&mut self) {
-        let Some(db) = &self.db else {
-            return;
-        };
-        match db.compartments(&self.key.harness, &self.key.session) {
-            Ok(summaries) => {
-                self.summaries.replace(summaries);
-                self.app_projection.summaries_dirty = true;
+        // A failed read leaves the list as it was, and with it nothing to
+        // take over: the next build meets the missing summaries again.
+        match self.read_summaries() {
+            Ok(()) => {
+                self.adopt_stored_summaries();
             }
             Err(error) => tracing::warn!(
                 session = %self.key.session,
@@ -177,6 +159,42 @@ impl Session {
                 "ck-mc: session: loading summaries failed"
             ),
         }
+    }
+
+    /// Load the summaries `mc.db` already holds for the session, such as
+    /// those of a session moved in from a standalone host. Every row is held
+    /// until the session knows which its history head still needs
+    /// ([`Session::release_summary_bodies`]). False when they could not be
+    /// read: the session is then marked unread, because having none and not
+    /// knowing them must not look alike ([`Session::summaries_ready`]).
+    pub fn load_summaries(&mut self) -> bool {
+        let read = self.read_summaries();
+        if let Err(error) = &read {
+            tracing::warn!(
+                session = %self.key.session,
+                %error,
+                "ck-mc: session: loading summaries failed"
+            );
+        }
+        self.summaries_unread = read.is_err();
+        !self.summaries_unread
+    }
+
+    /// Take the session's summaries from `mc.db`; after a failed read it
+    /// keeps the ones it had.
+    fn read_summaries(&mut self) -> Result<(), String> {
+        let Some(db) = &self.db else {
+            return Ok(());
+        };
+        let summaries = db.compartments(&self.key.harness, &self.key.session)?;
+        self.take_summaries(summaries);
+        Ok(())
+    }
+
+    /// Hold `summaries`, every row `mc.db` has of the session.
+    pub(crate) fn take_summaries(&mut self, summaries: Vec<StoredCompartment>) {
+        self.summaries.replace(summaries);
+        self.app_projection.summaries_dirty = true;
     }
 
     /// Every summary's index entry, oldest first.

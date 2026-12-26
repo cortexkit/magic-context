@@ -170,11 +170,29 @@ pub(crate) fn optional_view<S: Serializer>(
     }
 }
 
+/// Why a stored text could not be put back into its state.
+#[derive(Debug)]
+pub(crate) enum TextError {
+    /// The store could not answer, so the text may still be there.
+    Unread(rusqlite::Error),
+    /// The store answered, and it has no such text, or not as text.
+    Gone(String),
+}
+
+impl std::fmt::Display for TextError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unread(error) => error.fmt(f),
+            Self::Gone(error) => error.fmt(f),
+        }
+    }
+}
+
 fn transform_text(
     value: &mut Value,
     connection: &Connection,
     importing: bool,
-) -> Result<(), String> {
+) -> Result<(), TextError> {
     if importing {
         if let Some(text) = value.as_str().filter(|s| s.len() >= MIN_BYTES) {
             let id = format!("{:x}", Sha256::digest(text.as_bytes()));
@@ -183,7 +201,7 @@ fn transform_text(
                     "INSERT OR IGNORE INTO state_texts (id,text) VALUES (?1,?2)",
                     params![id, text],
                 )
-                .map_err(|e| e.to_string())?;
+                .map_err(TextError::Unread)?;
             *value = json!({"mode3_text":id});
         }
     } else if let Some(id) = value.get("mode3_text").and_then(Value::as_str) {
@@ -191,7 +209,13 @@ fn transform_text(
             .query_row("SELECT text FROM state_texts WHERE id=?1", [id], |r| {
                 r.get(0)
             })
-            .map_err(|e| format!("state_text_unavailable: {id}: {e}"))?;
+            .map_err(|error| {
+                if crate::store::may_pass(&error) {
+                    TextError::Unread(error)
+                } else {
+                    TextError::Gone(format!("state_text_unavailable: {id}: {error}"))
+                }
+            })?;
         *value = Value::String(text);
     }
     Ok(())
@@ -201,7 +225,7 @@ fn transform_baseline(
     value: &mut Value,
     connection: &Connection,
     importing: bool,
-) -> Result<(), String> {
+) -> Result<(), TextError> {
     if let Some(text) = value.get_mut("m0") {
         transform_text(text, connection, importing)?;
     }
@@ -212,7 +236,7 @@ fn transform_view(
     value: &mut Value,
     connection: &Connection,
     importing: bool,
-) -> Result<(), String> {
+) -> Result<(), TextError> {
     if let Some(edits) = value.get_mut("edits").and_then(Value::as_array_mut) {
         for edit in edits {
             if edit.get("op").and_then(Value::as_str) == Some("insert") {
@@ -237,7 +261,7 @@ pub(crate) fn transform(
     value: &mut Value,
     connection: &Connection,
     importing: bool,
-) -> Result<(), String> {
+) -> Result<(), TextError> {
     if let Some(base) = value.get_mut("baseline") {
         transform_baseline(base, connection, importing)?;
     }
@@ -281,9 +305,9 @@ pub(crate) fn migrate(connection: &Connection) -> Result<(), String> {
         let mut value: Value = match serde_json::from_str(&text) {
             Ok(value) => value,
             Err(error) => {
-                // Loading this row already yields no state. Leave its bytes
-                // untouched so one damaged session cannot prevent all others
-                // from opening or migrating their valid state.
+                // Leave its bytes untouched, so one damaged session cannot
+                // prevent all others from opening or migrating their valid
+                // state. The chat's next start sets the row aside.
                 tracing::warn!(
                     %session,
                     %error,
@@ -292,7 +316,7 @@ pub(crate) fn migrate(connection: &Connection) -> Result<(), String> {
                 continue;
             }
         };
-        transform(&mut value, connection, true)?;
+        transform(&mut value, connection, true).map_err(|error| error.to_string())?;
         let mut used = BTreeSet::new();
         fn reference(value: &Value, used: &mut BTreeSet<String>) {
             if let Some(id) = value.get("mode3_text").and_then(Value::as_str) {

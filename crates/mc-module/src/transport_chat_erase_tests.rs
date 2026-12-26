@@ -493,3 +493,25 @@ async fn chat_erase_on_a_chat_id_a_retire_holds_closed() {
     assert_eq!(gate.retired(QUICK), Some(Retired::Deleted));
     assert_eq!(f.rows(QUICK), before);
 }
+
+/// The saved state says the chat is a head, which may not be erased. When it
+/// can't be read, nothing says so, and that is no permission.
+#[tokio::test]
+async fn chat_erase_waits_for_a_saved_state_that_cannot_be_read() {
+    let f = Fixture::new();
+    let session = "head-marked-as-subagent";
+    f.seed(session, Some(Preset::Head), HistorySource::Subagent);
+    f.bind(1, "prefrontal").await;
+    let before = f.rows(session);
+    let rename = |sql: &str| {
+        rusqlite::Connection::open(f._dir.path().join("sessions.db"))
+            .unwrap()
+            .execute_batch(sql)
+            .unwrap();
+    };
+    rename("ALTER TABLE sessions RENAME TO sessions_hidden");
+    let reply = f.call(1, &request(session)).await;
+    assert_eq!(reply["error"]["code"], "store_unavailable", "{reply}");
+    rename("ALTER TABLE sessions_hidden RENAME TO sessions");
+    assert_eq!(f.rows(session), before);
+}

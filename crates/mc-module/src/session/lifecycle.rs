@@ -487,10 +487,12 @@ impl Session {
         session
     }
 
-    /// Restore a chat for a job that has no runner route of its own.
+    /// Restore a chat for a job that has no runner route of its own, from
+    /// what the stores hold of it. `summaries` is `None` without `mc.db`.
     pub(crate) fn restore_cold(
         key: &SessionRef,
         durable: crate::store::Durable,
+        summaries: Option<Vec<StoredCompartment>>,
         db: Option<Arc<ContextDb>>,
         store: Option<Arc<crate::store::Store>>,
     ) -> Self {
@@ -507,7 +509,9 @@ impl Session {
             session.agent_id.clone_from(&scope.agent_id);
         }
         session.set_store(store);
-        session.load_summaries();
+        if let Some(summaries) = summaries {
+            session.take_summaries(summaries);
+        }
         session.restore(durable);
         session
     }
@@ -714,7 +718,11 @@ impl Session {
         // that read succeeds no view is built, or the next one would carry
         // none of the earlier edits and every dropped part would come back.
         self.latest_unknown = self.latest.is_none() && self.version > 0;
-        self.distrust_state_ahead_of_summaries();
+        // Summaries that could not be read say nothing about the saved state.
+        // The read that succeeds compares them (`summaries_ready`).
+        if !self.summaries_unread {
+            self.distrust_state_ahead_of_summaries();
+        }
         self.share_baseline_text();
         // The first read after a restart starts at the cut: nothing before
         // it is visible to the model.

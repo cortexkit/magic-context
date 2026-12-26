@@ -211,7 +211,7 @@ fn surface_ride_cost() {
                 assert!(!answer.starts_with("Error"),"{answer}");
                 drain(&module,&fixture.key).await;
                 module.search_idle(&fixture.key).await.unwrap();
-                let before = Store::open(&fixture.path("sessions.db")).unwrap().load(&fixture.key).unwrap();
+                let before = Store::open(&fixture.path("sessions.db")).unwrap().read_state(&fixture.key).unwrap().unwrap();
                 assert!(!before.queued.is_empty(), "prepare a drop that has not already landed in view 2");
                 let cold_mural = std::env::var_os("SURFACE_COLD_MURAL").is_some();
                 if cold_mural {
@@ -233,7 +233,7 @@ fn surface_ride_cost() {
                 assert_eq!(view.version,3);
                 assert_eq!(client.0.lock().unwrap().foreground_reads,reads);
                 assert!(stages.iter().any(|s| s.stage=="head.fold"));
-                let saved = Store::open(&fixture.path("sessions.db")).unwrap().load(&fixture.key).unwrap();
+                let saved = Store::open(&fixture.path("sessions.db")).unwrap().read_state(&fixture.key).unwrap().unwrap();
                 assert!(saved.queued.is_empty(), "the SurfaceChange ride must land queued drops");
                 assert_eq!(saved.baseline.as_ref().unwrap().through_sequence, summaries as i64-1);
                 let view_json = serde_json::to_vec(&view).unwrap();

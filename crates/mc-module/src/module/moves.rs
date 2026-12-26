@@ -52,9 +52,11 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         let Some(store) = &self.inner.store else {
             return;
         };
-        if !store
-            .load(key)
-            .is_some_and(|state| state.reminder_records.has_ride_sends())
+        // A state that can't be read is left to the worker, which leaves it
+        // alone too.
+        if store
+            .peek_state(key)
+            .is_ok_and(|state| state.is_none_or(|state| !state.reminder_records.has_ride_sends()))
         {
             return;
         }
@@ -90,8 +92,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 .inner
                 .store
                 .as_ref()
-                .and_then(|store| store.load(key))
-                .is_some()
+                .is_some_and(|store| store.may_have_state(key))
         {
             if let Err(gated) = self.worker_slot(&mut workers, key) {
                 let _ = reply.send(SwitchWrapupAnswer::Gated(gated.refusal()));

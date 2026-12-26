@@ -105,8 +105,14 @@ fn rekey_cli_refuses_a_session_a_move_holds_with_its_code_and_cut() {
         }
     }
     let store = Store::open(&root.path().join("sessions.db")).unwrap();
-    assert!(store.load(&SessionRef::new("old", "pi", "s")).is_some());
-    assert!(store.load(&SessionRef::new("new", "pi", "s")).is_none());
+    assert!(store
+        .read_state(&SessionRef::new("old", "pi", "s"))
+        .unwrap()
+        .is_some());
+    assert!(store
+        .read_state(&SessionRef::new("new", "pi", "s"))
+        .unwrap()
+        .is_none());
     assert!(!root.path().join("must-not-open-context.db").exists());
 }
 
@@ -135,11 +141,17 @@ fn rekey_cli_dry_run_and_write_need_no_context_database() {
         assert!(!root.path().join("must-not-open-context.db").exists());
         let store = Store::open(&root.path().join("sessions.db")).unwrap();
         assert_eq!(
-            store.load(&SessionRef::new("old", "pi", "s")).is_some(),
+            store
+                .read_state(&SessionRef::new("old", "pi", "s"))
+                .unwrap()
+                .is_some(),
             dry
         );
         assert_eq!(
-            store.load(&SessionRef::new("new", "pi", "s")).is_some(),
+            store
+                .read_state(&SessionRef::new("new", "pi", "s"))
+                .unwrap()
+                .is_some(),
             !dry
         );
     }
@@ -180,8 +192,14 @@ fn rekey_cli_fails_closed_without_lsof() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("process_check_failed"));
     let store = Store::open(&root.path().join("sessions.db")).unwrap();
-    assert!(store.load(&SessionRef::new("old", "pi", "s")).is_some());
-    assert!(store.load(&SessionRef::new("new", "pi", "s")).is_none());
+    assert!(store
+        .read_state(&SessionRef::new("old", "pi", "s"))
+        .unwrap()
+        .is_some());
+    assert!(store
+        .read_state(&SessionRef::new("new", "pi", "s"))
+        .unwrap()
+        .is_none());
 }
 
 #[test]
@@ -342,8 +360,14 @@ fn rekey_cli_unreadable_process_requires_explicit_ignore_pid() {
         String::from_utf8_lossy(&output.stderr)
     );
     let store = Store::open(&root.path().join("sessions.db")).unwrap();
-    assert!(store.load(&SessionRef::new("old", "pi", "s")).is_none());
-    assert!(store.load(&SessionRef::new("new", "pi", "s")).is_some());
+    assert!(store
+        .read_state(&SessionRef::new("old", "pi", "s"))
+        .unwrap()
+        .is_none());
+    assert!(store
+        .read_state(&SessionRef::new("new", "pi", "s"))
+        .unwrap()
+        .is_some());
 }
 
 #[test]

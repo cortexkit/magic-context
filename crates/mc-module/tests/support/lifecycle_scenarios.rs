@@ -306,7 +306,10 @@ fn lifecycle_move_refuses_unrenderable_memories_and_profile_without_writes() {
                 .is_err_and(|error| error.starts_with("history_head_unavailable:")),
             "{table}: {result:?}"
         );
-        assert!(store.load(&move_request(&dir).session).is_none());
+        assert!(store
+            .read_state(&move_request(&dir).session)
+            .unwrap()
+            .is_none());
         assert_eq!(fenced(&dir), 0);
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
@@ -329,7 +332,7 @@ fn lifecycle_move_refuses_incompatible_message_ordinals() {
         "{result:?}"
     );
     assert_eq!(fenced(&dir), 0);
-    assert!(store.load(&request.session).is_none());
+    assert!(store.read_state(&request.session).unwrap().is_none());
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
 }

@@ -399,7 +399,8 @@ async fn replacement_requires_and_uses_the_installed_part_digest() {
             .contains("Missing destination digest for message b, part call-part"));
         assert!(Store::open(&f.engine.session_store)
             .unwrap()
-            .load(&f.route.session)
+            .read_state(&f.route.session)
+            .unwrap()
             .is_none());
     }
     // The list key used for legacy alignment is not the renderer's part id.
@@ -610,7 +611,8 @@ async fn omp_before_list_history_has_no_cut_and_uses_project_settings() {
     assert!(tail(&done.view).is_empty());
     let stored = Store::open(&f.engine.session_store)
         .unwrap()
-        .load(&f.route.session)
+        .read_state(&f.route.session)
+        .unwrap()
         .unwrap();
     let baseline = stored.baseline.unwrap();
     let shape = baseline.shape.as_ref().unwrap();
@@ -797,7 +799,8 @@ async fn first_setup_adopts_imported_version_and_checksum_without_rebuilding() {
     assert!(client.0.offered.lock().unwrap().is_empty());
     let stored = Store::open(&f.engine.session_store)
         .unwrap()
-        .load(&f.route.session)
+        .read_state(&f.route.session)
+        .unwrap()
         .unwrap();
     assert_eq!(stored.version, done.view.version);
     assert_eq!(stored.newest_applied, done.view.version);

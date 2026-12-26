@@ -578,7 +578,11 @@ fn saved_evidence(
         for (runner, harness) in &keys {
             evidence.owner(request, runner, harness)?;
             let key = SessionRef::new(runner.clone(), harness.clone(), request.session.clone());
-            if let Some(name) = store.load(&key).and_then(|state| state.preset) {
+            if let Some(name) = store
+                .peek_state(&key)
+                .map_err(unavailable)?
+                .and_then(|state| state.preset)
+            {
                 evidence.preset(Preset::parse(&name), format!("saved {key:?} ({name})"));
             }
         }

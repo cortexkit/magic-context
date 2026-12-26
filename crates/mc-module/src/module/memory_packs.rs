@@ -25,11 +25,12 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         .await
     }
 
-    /// A chat's memory context, ready to render a first view from.
+    /// A chat's memory context, ready to render a first view from; `Err` when
+    /// its saved state could not be read.
     pub(crate) async fn memories_of(
         &self,
         chat: &SessionRef,
-    ) -> Option<crate::memory_profile::MemoryContext> {
+    ) -> Result<Option<crate::memory_profile::MemoryContext>, String> {
         project_packs::of_stored_chat(&self.inner, chat).await
     }
 

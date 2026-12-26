@@ -242,7 +242,13 @@ async fn trailing_left_out_summary_end_snaps_and_survives_setup() {
     let moved = f.run().unwrap();
     assert_eq!(f.boundaries(), ["1:u1-2:a2", "3:u3-4:u4"]);
     f.assert_reference_range("3-4");
-    let cut = f.store.load(&f.request.session).unwrap().cut.unwrap();
+    let cut = f
+        .store
+        .read_state(&f.request.session)
+        .unwrap()
+        .unwrap()
+        .cut
+        .unwrap();
     assert!(cut <= 4, "first view cut {cut} exceeds summary coverage");
     assert!(moved
         .view
@@ -251,7 +257,7 @@ async fn trailing_left_out_summary_end_snaps_and_survives_setup() {
         .any(|e| matches!(&e.op, EditOp::Cut { through } if through == "u3")));
 
     let (mut session, route, mut setup) = f.session();
-    session.restore(f.store.load(&f.request.session).unwrap());
+    session.restore(f.store.read_state(&f.request.session).unwrap().unwrap());
     setup.applied_view = Some(moved.view.applied());
     let runner = MockRunner {
         entries: tail()

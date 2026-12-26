@@ -64,6 +64,7 @@ mod project_packs_tests;
 mod project_removal;
 mod retire;
 mod routing_changes;
+mod saved_state;
 mod sharing;
 #[path = "summary/stretch/write/worker.rs"]
 mod stretch_worker;
@@ -854,9 +855,10 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             // run before the queue's next one once it no longer holds them.
             let mut held: VecDeque<Job> = VecDeque::new();
             let mut ready: VecDeque<Job> = VecDeque::new();
-            // Setups and notices that wait for summaries a resume could not
-            // read again, in the order they arrived.
+            // Setups and notices that wait for a saved state or summaries that
+            // could not be read, in the order they arrived.
             let mut unread: VecDeque<Job> = VecDeque::new();
+            let mut read_again = saved_state::Again::default();
             // Every session withdraws pending tool-result sends at run end.
             // Only a session without a summarizer is then freed sooner.
             let run_end = inner.client.run_ends().map(|ends| {
@@ -918,6 +920,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         } else {
                             !finishing_write
                         };
+                        let read_again_at = read_again.due(!unread.is_empty());
                         // Biased, so a job that is waiting always runs before
                         // the session is freed.
                         tokio::select! {
@@ -928,6 +931,13 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             },
                             event = stretches.next() => Job::Stretch(event),
                             deadline = wrapup_timer.next() => Job::WrapupRetry(deadline),
+                            () = tokio::time::sleep_until(read_again_at.unwrap_or(now)), if read_again_at.is_some() => {
+                                read_again.tried();
+                                if saved_state::readable(&inner, &held_key, session.as_mut()) {
+                                    ready.extend(unread.drain(..));
+                                }
+                                continue;
+                            }
                             () = tokio::time::sleep_until(quiet_at), if time_to_rest => {
                                 // No further text write starts once the
                                 // quiet time has passed.
@@ -1141,9 +1151,9 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         timing.mark("resume");
                     }
                 }
-                // Nothing runs on summaries a resume could not read again:
-                // each such job tries the read first. Setups and notices wait
-                // for it, in order; then they run before this job.
+                // Nothing runs on a saved state or summaries that could not be
+                // read: each such job tries the read first. Setups and notices
+                // wait for it, in order; then they run before this job.
                 let on_summaries = matches!(
                     &job,
                     Job::Setup(..)
@@ -1157,21 +1167,26 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         | Job::SummaryFinished(..)
                         | Job::AccountWait(_)
                 );
-                if on_summaries {
-                    if session
-                        .as_mut()
-                        .is_some_and(|session| !session.summaries_ready())
-                    {
-                        hold_unread(job, &mut unread);
-                        continue;
-                    }
-                    if !unread.is_empty() {
-                        let rest = std::mem::take(&mut ready);
-                        ready.extend(unread.drain(..));
-                        ready.push_back(job);
-                        ready.extend(rest);
-                        continue;
-                    }
+                let starts = saved_state::needs(&job, session.as_ref(), !unread.is_empty());
+                let mut stored = None;
+                if starts {
+                    stored = saved_state::read_for(&inner, &held_key, &job, !unread.is_empty());
+                }
+                let live = session.as_mut().filter(|session| session.compacting());
+                let readable = match live {
+                    Some(session) => !on_summaries || session.summaries_ready(),
+                    None => !starts || stored.is_some(),
+                };
+                if !readable {
+                    hold_unread(job, &mut unread);
+                    continue;
+                }
+                if (starts || on_summaries) && !unread.is_empty() {
+                    let rest = std::mem::take(&mut ready);
+                    ready.extend(unread.drain(..));
+                    ready.push_back(job);
+                    ready.extend(rest);
+                    continue;
                 }
                 // Restore before resolving settings: the first job without a
                 // route uses the saved folder and project just like later jobs.
@@ -1185,8 +1200,10 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             | Job::Recent { .. }
                     )
                 {
-                    if let Some(durable) =
-                        inner.store.as_ref().and_then(|store| store.load(&held_key))
+                    if let Some(saved_state::Stored {
+                        state: Some(durable),
+                        summaries,
+                    }) = stored.take()
                     {
                         inner.app_read.activate(&held_key).await;
                         if matches!(&job, Job::Command { .. }) {
@@ -1196,6 +1213,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         session = Some(Session::restore_cold(
                             &held_key,
                             durable,
+                            summaries,
                             inner.db.clone(),
                             inner.store.clone(),
                         ));
@@ -1579,8 +1597,10 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         if let Some(session) = &mut session {
                             summary_stopped = session.stop_summary_route_retry();
                             session.stop_wrapup_retry();
-                        } else if let Some(store) = &inner.store {
-                            stop_saved_wrapup(store, &held_key);
+                        } else if let (Some(store), Some(saved)) =
+                            (&inner.store, stored.take().and_then(|stored| stored.state))
+                        {
+                            stop_saved_wrapup(store, &held_key, saved);
                         }
                         wrapup_stop_reply = Some((mark, reply));
                     }
@@ -1627,12 +1647,11 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             fresh.use_live_move_gate(Arc::clone(inner.journal.gate()));
                             fresh.set_store(inner.store.clone());
                             fresh.share_refused_reads(&inner.refused_reads);
-                            fresh.load_summaries();
-                            match inner
-                                .store
-                                .as_ref()
-                                .and_then(|store| store.load(&route.session))
-                            {
+                            let stored = stored.take().expect("a first Setup reads the stores");
+                            if let Some(summaries) = stored.summaries {
+                                fresh.take_summaries(summaries);
+                            }
+                            match stored.state {
                                 Some(durable) => fresh.restore(durable),
                                 None => fresh.arrived_without_state(),
                             }
@@ -1798,14 +1817,16 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         if session.is_none() {
                             let mut fresh = Session::tools_only(&route, inner.db.clone());
                             fresh.set_store(inner.store.clone());
-                            if let Some(durable) = inner
-                                .store
-                                .as_ref()
-                                .and_then(|store| store.load(&route.session))
+                            if let Some(saved_state::Stored {
+                                state: Some(durable),
+                                summaries,
+                            }) = stored.take()
                             {
                                 // Summaries first: restoring checks the saved
                                 // state against them.
-                                fresh.load_summaries();
+                                if let Some(summaries) = summaries {
+                                    fresh.take_summaries(summaries);
+                                }
                                 fresh.restore(durable);
                                 fresh.restore_for_tools(inner.client.as_ref()).await;
                                 timing.mark("restore");
@@ -2089,8 +2110,15 @@ fn retry_checkpoint(
 
 /// A switch can withdraw a cold chat's queued sends without reading its transcript.
 async fn retract_cold_sends<C: RunnerClient>(store: &Store, client: &C, key: &SessionRef) {
-    let Some(mut state) = store.load(key) else {
-        return;
+    // Only the reminders' cadence is at stake, and the sends expire by
+    // themselves: a state that can't be read is left as it is.
+    let mut state = match store.read_state(key) {
+        Ok(Some(state)) => state,
+        Ok(None) => return,
+        Err(error) => {
+            tracing::warn!(session = %key.session, %error, "ck-mc: session: its queued sends stay: its saved state can't be read");
+            return;
+        }
     };
     let changed = state
         .reminder_records
@@ -2109,13 +2137,10 @@ async fn retract_cold_sends<C: RunnerClient>(store: &Store, client: &C, key: &Se
     }
 }
 
-fn stop_saved_wrapup(store: &Store, key: &SessionRef) {
-    let Some(mut saved) = store
-        .load(key)
-        .filter(|saved| saved.wrapup_target.is_some())
-    else {
+fn stop_saved_wrapup(store: &Store, key: &SessionRef, mut saved: crate::store::Durable) {
+    if saved.wrapup_target.is_none() {
         return;
-    };
+    }
     saved.wrapup_retry.get_or_insert_default().stop();
     let keeps_asking_for_sign_in = saved
         .wrapup_retry
@@ -2451,11 +2476,11 @@ async fn resume<C: RunnerClient + Router + Send + Sync + 'static>(
     session
 }
 
-/// What a worker does with a job that needs a session whose summaries a
-/// resume could not read again ([`Session::summaries_ready`]). A Setup or
-/// notice waits in `unread`, in order, for the read to succeed, as do a
-/// summarizer run's result and an account wait. A ride gets no view, and a
-/// tool call or a person's command is refused for now.
+/// What a worker does with a job that needs a saved state or summaries that
+/// could not be read ([`saved_state`], [`Session::summaries_ready`]). A Setup
+/// or notice waits in `unread`, in order, for the read to succeed, as do a
+/// summarizer run's result, an account wait and a stop. A ride gets no view,
+/// and a tool call or a person's command is refused for now.
 fn hold_unread(job: Job, unread: &mut VecDeque<Job>) {
     match job {
         Job::RetrySummaryRoutes(_) => {}
@@ -2472,10 +2497,18 @@ fn hold_unread(job: Job, unread: &mut VecDeque<Job>) {
             )));
         }
         Job::Command { reply, .. } => {
-            let _ = reply.send(Err(subc_protocol::ErrorBody::new(
-                "store_unavailable",
-                "The session's history can't be read right now; try again shortly.",
-            )));
+            let _ = reply.send(Err(saved_state::unreadable_command()));
+        }
+        Job::Recent { reply, .. } => {
+            let _ = reply.send(Err(crate::context_read::transcript_pending()));
+        }
+        // The stop stands: its mark waits with the job. Whoever asked is not
+        // kept waiting for a store that may stay unreadable.
+        Job::WrapupStop(mark, reply) => {
+            if let Some(reply) = reply {
+                let _ = reply.send(());
+            }
+            unread.push_back(Job::WrapupStop(mark, None));
         }
         Job::SwitchWrapup(reply) => {
             let _ = reply.send(crate::session::wrapup_switch::SwitchWrapupAnswer::SummariesUnread);

@@ -28,6 +28,10 @@ use crate::memory_profile::MemoryContext;
 use crate::summary::head::Baseline;
 
 pub(crate) mod chat_rows;
+pub(crate) mod saved_state;
+
+pub(crate) use saved_state::may_pass;
+pub use saved_state::LoadError;
 
 /// A person's run answer, saved with the view decision it reports.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -741,6 +745,9 @@ impl Store {
             )
             .map_err(|error| format!("store {}: {error}", path.display()))?;
         connection
+            .execute_batch(saved_state::SCHEMA)
+            .map_err(|error| format!("store {}: {error}", path.display()))?;
+        connection
             .execute_batch(
                 "CREATE TABLE IF NOT EXISTS state_texts (id TEXT PRIMARY KEY, text TEXT NOT NULL);
                  CREATE TABLE IF NOT EXISTS state_text_refs (runner TEXT,harness TEXT,session TEXT,id TEXT,PRIMARY KEY(runner,harness,session,id));
@@ -1022,35 +1029,64 @@ impl Store {
         found.map_err(|error: rusqlite::Error| error.to_string())
     }
 
-    pub fn load(&self, key: &SessionRef) -> Option<Durable> {
-        let connection = self.lock();
-        let text: Option<String> = connection
+    /// The state saved for `key`, `None` only when the store has no row of
+    /// it. Whoever saves the chat's state later must have started from this
+    /// answer, or from [`Self::restore_state`]'s.
+    pub fn read_state(&self, key: &SessionRef) -> Result<Option<Durable>, LoadError> {
+        saved_state::read(&self.lock(), key)
+    }
+
+    /// [`Self::read_state`] for readers that never save what they read. A
+    /// damaged row answers with the members that still decode, as the chat's
+    /// next start will take them; `Err` when the store could not be read.
+    pub(crate) fn peek_state(&self, key: &SessionRef) -> Result<Option<Durable>, String> {
+        LoadError::kept(self.read_state(key))
+    }
+
+    /// The state a chat starts from: [`Self::read_state`], and a row that
+    /// can never be decoded is first copied unchanged to `unreadable_states`,
+    /// with the texts it refers to, so the chat can go on without the only
+    /// copy being overwritten. The chat keeps the members that still decode.
+    /// `Err` when the store could not be read, or the copy not be made; the
+    /// chat must then wait, and nothing may be saved for it.
+    pub(crate) fn restore_state(&self, key: &SessionRef) -> Result<Option<Durable>, String> {
+        match self.read_state(key) {
+            Ok(state) => Ok(state),
+            Err(LoadError::Unread(error)) => Err(error),
+            Err(LoadError::Undecodable(_)) => self.set_state_aside(key),
+        }
+    }
+
+    fn set_state_aside(&self, key: &SessionRef) -> Result<Option<Durable>, String> {
+        self.fence(key)?;
+        let mut saved = self.last_saved.lock().expect("last saved session state");
+        let mut cached = self.text_cache.lock().expect("store text cache");
+        let mut connection = self.lock();
+        let set_aside = saved_state::set_aside(&mut connection, key)?;
+        // Both may name rows that have just changed or are known to be gone.
+        if saved.as_ref().is_some_and(|(old, _)| old == key) {
+            *saved = None;
+        }
+        *cached = Default::default();
+        Ok(set_aside)
+    }
+
+    /// Whether `key` may have a saved state. True also when the store could
+    /// not say: the chat's worker then finds out before it does anything.
+    pub(crate) fn may_have_state(&self, key: &SessionRef) -> bool {
+        self.lock()
             .query_row(
-                "SELECT state FROM sessions WHERE runner = ?1 AND harness = ?2 AND session = ?3",
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE runner=?1 AND harness=?2 AND session=?3)",
                 params![key.runner, key.harness, key.session],
                 |row| row.get(0),
             )
-            .optional()
-            .unwrap_or_else(|error| {
-                tracing::warn!(
-                    session = %key.session,
-                    %error,
-                    "ck-mc: session: loading its state failed"
-                );
-                None
-            });
-        text.and_then(|text| {
-            let mut value: serde_json::Value = serde_json::from_str(&text).ok()?;
-            if let Err(error) = crate::store_text::transform(&mut value, &connection, false) {
-                tracing::warn!(
-                    session = %key.session,
-                    %error,
-                    "ck-mc: session: loading state failed"
-                );
-                return None;
-            }
-            serde_json::from_value(value).ok()
-        })
+            .unwrap_or(true)
+    }
+
+    /// The saved state a test expects to be readable.
+    #[cfg(test)]
+    pub(crate) fn load(&self, key: &SessionRef) -> Option<Durable> {
+        self.read_state(key).expect("the saved state can be read")
     }
 
     pub(crate) fn move_source_cut(
@@ -1126,7 +1162,10 @@ impl Store {
         read().map_err(|error| error.to_string())
     }
 
-    pub(crate) fn has_saved_wrapup_target(&self, key: &SessionRef) -> bool {
+    /// Whether a "Summarize history" may still be waiting in the saved state.
+    /// True also when the store could not say, so a stop is not dropped: the
+    /// chat's worker keeps it until the state can be read.
+    pub(crate) fn may_have_wrapup_target(&self, key: &SessionRef) -> bool {
         self.lock()
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sessions WHERE runner=?1 AND harness=?2 AND session=?3
@@ -1134,16 +1173,21 @@ impl Store {
                 params![key.runner, key.harness, key.session],
                 |row| row.get(0),
             )
-            .unwrap_or(false)
+            .unwrap_or(true)
     }
 
+    /// The chats whose "Summarize history" an earlier process left unfinished.
+    /// A row that is not JSON is passed over: read as JSON it would fail the
+    /// whole query, and no chat's work would resume.
     pub(crate) fn saved_wrapups(path: &Path) -> rusqlite::Result<Vec<SessionRef>> {
         let connection =
             Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let mut query = connection.prepare(
             "SELECT runner, harness, session FROM sessions
-             WHERE json_type(state, '$.wrapup_target') = 'object'
-               AND json_extract(state, '$.wrapup_retry.stopped') = 0",
+             WHERE CASE WHEN json_valid(state)
+                        THEN json_type(state, '$.wrapup_target') = 'object'
+                         AND json_extract(state, '$.wrapup_retry.stopped') = 0
+                        ELSE 0 END",
         )?;
         let rows = query.query_map([], |row| {
             Ok(SessionRef::new(

@@ -766,6 +766,6 @@ fn move_in_refuses_a_session_a_move_holds_with_its_code_and_cut() {
         assert!(stderr(&output).contains(expected), "{}", stderr(&output));
         assert!(output.stdout.is_empty());
         let store = mc_module::store::Store::open(&data.join("sessions.db")).unwrap();
-        assert!(store.load(&target).is_none());
+        assert!(store.read_state(&target).unwrap().is_none());
     }
 }

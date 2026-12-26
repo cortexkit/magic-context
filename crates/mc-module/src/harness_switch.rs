@@ -915,7 +915,10 @@ where
         read => read?,
     };
     let list = list::parse(&bytes, &params.source, &params.destination)?;
-    let memories = module.memories_of(&params.source.session_ref()).await;
+    let memories = module
+        .memories_of(&params.source.session_ref())
+        .await
+        .map_err(|error| Refusal::new(STORE_UNAVAILABLE, error, None))?;
     Ok(list.with_source_memories(memories))
 }
 
@@ -1135,29 +1138,17 @@ where
 }
 
 /// The move reply saved with `chat`'s state, read as the mover reads it
-/// (`Store::load`), on a read-only connection of its own. `None` when the
-/// chat has no state, or its state holds no reply or can't be read as
-/// state.
+/// ([`crate::store::Store::peek_state`]), on a read-only connection of its
+/// own. `None` when the chat has no state or its state holds no reply.
 fn saved_move_reply(
     sessions_db: &std::path::Path,
     chat: &Chat,
 ) -> Result<Option<crate::store::MoveReplyReceipt>, Refusal> {
     let conn = read_only(sessions_db)?;
-    let text: Option<String> = conn
-        .query_row(
-            "SELECT state FROM sessions WHERE runner = ?1 AND harness = ?2 AND session = ?3",
-            rusqlite::params![chat.runner, chat.harness, chat.session],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(|error| Refusal::new(STORE_UNAVAILABLE, error.to_string(), None))?;
-    Ok(text.and_then(|text| {
-        let mut value: Value = serde_json::from_str(&text).ok()?;
-        crate::store_text::transform(&mut value, &conn, false).ok()?;
-        serde_json::from_value::<crate::store::Durable>(value)
-            .ok()?
-            .move_reply
-    }))
+    let state =
+        crate::store::LoadError::kept(crate::store::saved_state::read(&conn, &chat.session_ref()))
+            .map_err(|error| Refusal::new(STORE_UNAVAILABLE, error, None))?;
+    Ok(state.and_then(|state| state.move_reply))
 }
 
 /// Replay a finished move without taking a hold or touching either chat's

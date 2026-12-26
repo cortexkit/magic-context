@@ -43,7 +43,12 @@ async fn a_workspace_heads_stored_memories_come_with_its_workspace() {
     let chat = &fixture.route.session;
     let store = module.inner.store.as_ref().unwrap();
     assert!(store.memory_context(chat).unwrap().workspace_head.is_none());
-    let head = module.memories_of(chat).await.unwrap().workspace_head;
+    let head = module
+        .memories_of(chat)
+        .await
+        .unwrap()
+        .unwrap()
+        .workspace_head;
     let head = head.expect("the fleet says where it belongs");
     assert_eq!(
         (head.agent.as_str(), head.workspace.as_str()),
@@ -51,7 +56,12 @@ async fn a_workspace_heads_stored_memories_come_with_its_workspace() {
     );
     // The agent became a project's meanwhile: it is no workspace head.
     fixture.client.0.lock().unwrap().fleet = Some(fleet("head", Some(PROJECT)));
-    let head = module.memories_of(chat).await.unwrap().workspace_head;
+    let head = module
+        .memories_of(chat)
+        .await
+        .unwrap()
+        .unwrap()
+        .workspace_head;
     assert!(head.is_none());
 }
 
@@ -81,6 +91,7 @@ async fn a_stored_chat_does_not_ask_for_a_gone_agents_workspace() {
         module
             .memories_of(chat)
             .await
+            .unwrap()
             .unwrap()
             .workspace_head
             .is_none(),

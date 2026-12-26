@@ -173,8 +173,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 .inner
                 .store
                 .as_ref()
-                .and_then(|store| store.load(&key))
-                .is_some();
+                .is_some_and(|store| store.may_have_state(&key));
         if restores && self.admit(&key).is_err() {
             return Err(session_moving_command());
         }
@@ -232,7 +231,12 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         };
         #[cfg(test)]
         COLD_PREVIEW_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let saved = self.inner.store.as_ref()?.load(key)?;
+        let saved = match self.inner.store.as_ref()?.peek_state(key) {
+            Ok(saved) => saved?,
+            // Answered as a chat ck-mc doesn't hold, it would look as if
+            // there were nothing to summarize.
+            Err(_) => return Some(Err(saved_state::unreadable_command())),
+        };
         // A chat that a move holds closed gets the same refusal as when it
         // is in memory.
         if self.admit(key).is_err() {

@@ -166,7 +166,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     self.inner
                         .store
                         .as_ref()
-                        .is_some_and(|store| store.load(key).is_some())
+                        .is_some_and(|store| store.may_have_state(key))
                 })
                 .ok_or_else(crate::context_read::unknown_session)?,
         };

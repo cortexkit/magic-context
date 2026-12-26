@@ -1211,7 +1211,7 @@ async fn a_stored_chats_memories_come_with_the_pack_that_shows_them() {
 
     let reads = fixture.catalog_reads();
     let context_reads = fixture.reads();
-    let warm = module.memories_of(chat).await.unwrap();
+    let warm = module.memories_of(chat).await.unwrap().unwrap();
     assert!(Reader::checked_for_session(Some(&warm)).is_some());
     assert!(warm.same_outcome(&stored));
     assert_eq!(fixture.catalog_reads(), reads);
@@ -1222,19 +1222,27 @@ async fn a_stored_chats_memories_come_with_the_pack_that_shows_them() {
     );
 
     let restarted = fixture.start();
-    let cold = restarted.memories_of(chat).await.unwrap();
+    let cold = restarted.memories_of(chat).await.unwrap().unwrap();
     assert!(Reader::checked_for_session(Some(&cold)).is_some());
     assert!(cold.same_outcome(&stored));
     assert!(fixture.catalog_reads() > reads);
 
     fixture.stop_serving();
     let restarted = fixture.start();
-    let without = restarted.memories_of(chat).await.unwrap();
+    let without = restarted.memories_of(chat).await.unwrap().unwrap();
     assert!(Reader::checked_for_session(Some(&without)).is_none());
     assert!(without.same_outcome(&stored));
 
     let unknown = SessionRef::new("runner", "mock", "never-set-up");
-    assert!(module.memories_of(&unknown).await.is_none());
+    assert!(module.memories_of(&unknown).await.unwrap().is_none());
+
+    // An unreadable state is not a chat without one: the switch waits rather
+    // than make a first view that lacks the pack's memories.
+    let sessions = rusqlite::Connection::open(module.store_paths().unwrap().1).unwrap();
+    sessions
+        .execute_batch("ALTER TABLE sessions RENAME TO sessions_hidden")
+        .unwrap();
+    assert!(module.memories_of(chat).await.is_err());
 }
 
 /// A chat whose route names no project still reads the project's folder.

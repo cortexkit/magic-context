@@ -522,7 +522,7 @@ async fn lifecycle_only_setup_replaces_the_saved_scope_of_a_cold_chat() {
     assert!(tool.agent_id.is_none());
     assert_eq!(tool.durable().setup_scope, saved.setup_scope);
 
-    let mut cold = Session::restore_cold(&route.session, saved, None, None);
+    let mut cold = Session::restore_cold(&route.session, saved, None, None, None);
     assert_eq!(cold.workdir.as_deref(), Some("/project-checkout"));
     assert_eq!(cold.project, Some(project));
     assert_eq!(cold.agent_id.as_deref(), Some("setup-agent"));
@@ -532,7 +532,7 @@ async fn lifecycle_only_setup_replaces_the_saved_scope_of_a_cold_chat() {
     later.workdir = Some("/new-checkout".into());
     cold.setup(&client, &settings, &later, &request, features)
         .await;
-    let cold = Session::restore_cold(&later.session, cold.durable(), None, None);
+    let cold = Session::restore_cold(&later.session, cold.durable(), None, None, None);
     assert_eq!(cold.workdir.as_deref(), Some("/new-checkout"));
     assert!(cold.project.is_none());
     assert!(cold.agent_id.is_none());

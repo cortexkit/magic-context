@@ -41,7 +41,9 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
     /// Otherwise the saved row decides, as it does when a tool call restores
     /// the chat before its next Setup: a saved chat compacts with its saved
     /// preset (`head` when the row names none), and a chat with no row only
-    /// uses tools, under the `head` preset a tools-only session gets.
+    /// uses tools, under the `head` preset a tools-only session gets. A chat
+    /// whose row can't be read counts as saved: its tools stay listed, and a
+    /// call is refused until the state can be read.
     pub(crate) fn chat_tool_selection(
         &self,
         session: &SessionRef,
@@ -55,13 +57,13 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         {
             return (held.preset, true);
         }
-        match self
-            .inner
-            .store
-            .as_ref()
-            .and_then(|store| store.load(session))
-        {
-            Some(durable) => (
+        let saved = match &self.inner.store {
+            Some(store) => store.peek_state(session),
+            None => Ok(None),
+        };
+        match saved {
+            Err(_) => (crate::catalog::Preset::Head, true),
+            Ok(Some(durable)) => (
                 durable
                     .preset
                     .as_deref()
@@ -69,7 +71,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     .unwrap_or(crate::catalog::Preset::Head),
                 true,
             ),
-            None => (crate::catalog::Preset::Head, false),
+            Ok(None) => (crate::catalog::Preset::Head, false),
         }
     }
 

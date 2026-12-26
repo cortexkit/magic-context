@@ -11,7 +11,7 @@ fn checkpoint_flush_readback_for_offline_runner_rekey() {
     crate::sqlite_checkpoint::assert_readback(&writer, "offline runner rekey");
 }
 
-const TABLES: [&str; 8] = [
+const TABLES: [&str; 9] = [
     "app_read_headers",
     "app_read_message_index",
     "app_read_messages",
@@ -19,6 +19,7 @@ const TABLES: [&str; 8] = [
     "memory_contexts",
     "sessions",
     "state_text_refs",
+    "unreadable_states",
     "view_decisions",
 ];
 
@@ -278,9 +279,17 @@ fn rekey_preserves_every_table_and_restores_session_state() {
         store.save(&key, &Durable::default()).unwrap();
     }
     drop(store);
+    let connection = Connection::open(&path).unwrap();
+    for id in &request.sessions {
+        connection
+            .execute(
+                "INSERT INTO unreadable_states VALUES (?1, 'pi', ?2, 1, 'state', 'state: not JSON', 'x')",
+                params![request.from, id],
+            )
+            .unwrap();
+    }
     let context_before = dump(&context_path);
     let before = dump(&path);
-    let connection = Connection::open(&path).unwrap();
     let mut projection = crate::app_read::persistence::load(&connection).unwrap();
     let texts: Vec<(String, String)> = connection
         .prepare("SELECT id,text FROM state_texts ORDER BY id")

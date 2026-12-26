@@ -30,7 +30,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         .inner
                         .store
                         .as_ref()
-                        .is_some_and(|store| store.has_saved_wrapup_target(&session));
+                        .is_some_and(|store| store.may_have_wrapup_target(&session));
                     workers = self.inner.workers.lock().expect("worker map");
                     moving = move_holds_chat()?;
                 }

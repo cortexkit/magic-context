@@ -1686,3 +1686,57 @@ mod guards {
         );
     }
 }
+
+/// A move reads the old chat's saved state for its cut, its queued removals
+/// and its project, and the new chat's for the reply of a finished move. A
+/// store that can't answer is no reason to go on without them, or to call a
+/// repeat another move.
+#[test]
+fn a_move_stops_while_a_saved_state_cannot_be_read() {
+    let hide = |fixture: &ClosedFixture, hidden: bool| {
+        let (from, to) = if hidden {
+            ("sessions", "sessions_hidden")
+        } else {
+            ("sessions_hidden", "sessions")
+        };
+        Connection::open(fixture.dir.path().join("sessions.db"))
+            .unwrap()
+            .execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
+            .unwrap();
+    };
+    let mut version_1 = list_json(6, 2, 2);
+    for name in ["list_version", "sealed_through", "source_newest", "view"] {
+        version_1.as_object_mut().unwrap().remove(name);
+    }
+    version_1["messages"] = (1..=6)
+        .map(|n| json!({"mid": format!("m{n}"), "entry": n, "source_entry": n}))
+        .collect();
+    for (value, written) in [(list_json(6, 2, 2), 3), (version_1, 5)] {
+        let fixture = ClosedFixture::new(6, 2, written, 2);
+        let list = parse(&value);
+        hide(&fixture, true);
+        let error = fixture.run(&list, RUNNER).unwrap_err();
+        assert!(error.starts_with("state_read_failed:"), "{error}");
+        hide(&fixture, false);
+        let moved = json!(fixture.run(&list, RUNNER).unwrap());
+
+        hide(&fixture, true);
+        let error = fixture.run(&list, RUNNER).unwrap_err();
+        assert!(error.starts_with("state_read_failed:"), "{error}");
+        hide(&fixture, false);
+        assert_eq!(json!(fixture.run(&list, RUNNER).unwrap()), moved);
+    }
+}
+
+#[test]
+fn a_damaged_source_state_does_not_move() {
+    let fixture = ClosedFixture::new(6, 2, 3, 2);
+    Connection::open(fixture.dir.path().join("sessions.db"))
+        .unwrap()
+        .execute_batch("UPDATE sessions SET state = json_set(state, '$.queued', 7)")
+        .unwrap();
+    let error = fixture
+        .run(&parse(&list_json(6, 2, 2)), RUNNER)
+        .unwrap_err();
+    assert!(error.starts_with("state_read_failed:"), "{error}");
+}

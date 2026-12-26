@@ -45,6 +45,12 @@ pub(crate) fn progress_key(harness: &str, session: &str) -> String {
     format!("{PROGRESS_PREFIX}{harness}:{session}")
 }
 
+/// The refusal of a move whose chat has a saved state the store could not
+/// give. Taken for a chat without one, it would lose what the state holds.
+fn state_unread(error: impl std::fmt::Display) -> String {
+    format!("state_read_failed: {error}")
+}
+
 enum Prepared {
     Reply(Moved),
     Resume {
@@ -115,10 +121,11 @@ impl<'a> RunnerMove<'a> {
     /// then its first view is already in use.
     fn head_owner(&self, store: &Store) -> Result<snapshot::HeadOwner, String> {
         let source = self.source_state(store)?;
-        let scope = source
-            .as_ref()
-            .and_then(|key| store.load(key))
-            .and_then(|state| state.setup_scope);
+        let state = match &source {
+            Some(key) => store.peek_state(key).map_err(state_unread)?,
+            None => None,
+        };
+        let scope = state.and_then(|state| state.setup_scope);
         let (own, agent_id) = scope.map_or((None, None), |scope| (scope.project, scope.agent_id));
         let project = self.request.project.clone().or(own);
         // A list can name another project than the source chat's. What was
@@ -299,7 +306,8 @@ impl<'a> RunnerMove<'a> {
             return Err(refused());
         }
         let receipt = store
-            .load(target)
+            .peek_state(target)
+            .map_err(state_unread)?
             .and_then(|state| state.move_reply)
             .ok_or_else(refused)?;
         if receipt.checksum != checksum {
@@ -899,7 +907,9 @@ fn run(
                 &progress,
                 movement.head_owner(store)?,
             )?;
-            session.load_summaries();
+            if !session.load_summaries() {
+                return Err(SUMMARIES_UNREAD.into());
+            }
             let view = session.first_view_after_move(
                 &settings,
                 cut.as_ref().map(|(n, mid)| (*n, mid.as_str())),

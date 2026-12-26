@@ -184,6 +184,7 @@ sessions owner_command_answers unrelated answer,caller,principal,request_digest,
 sessions sessions deleted harness,runner,session,state the chat's state, cleared with it
 sessions state_text_refs deleted harness,id,runner,session the chat's state, cleared with it
 sessions state_texts deleted id,text a text no remaining chat refers to goes with the chat
+sessions unreadable_states deleted content,harness,item,kept_at,reason,runner,session the chat's state, cleared with it
 sessions view_decisions deleted at_ms,harness,record,runner,session,view_version the chat's state, cleared with it
 # Historic leftovers: tables no current migration creates that real stores
 # carry from earlier plugin versions. A store may hold any of them or none;

@@ -141,6 +141,7 @@ pub(crate) const DELETED_ELSEWHERE: &[(&str, &str, ChatRows)] = &[
     ("sessions", "state_text_refs", ALL),
     // A text another chat still refers to stays.
     ("sessions", "state_texts", SOME_STAY),
+    ("sessions", "unreadable_states", ALL),
     ("sessions", "view_decisions", ALL),
 ];
 

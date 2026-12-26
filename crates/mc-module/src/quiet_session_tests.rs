@@ -835,3 +835,6 @@ async fn quiet_a_switch_wrapup_on_unreadable_summaries_is_answered_unread() {
         "{answer:?}"
     );
 }
+
+#[path = "unread_state_tests.rs"]
+mod unread_state_tests;

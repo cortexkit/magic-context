@@ -196,7 +196,7 @@ async fn audit_restart_without_summaries_preserves_the_warm_head() {
     setup.newest = runner.newest();
     setup.applied_view = Some(frozen.applied());
     let mut restarted = Session::new(&route, &setup, features, None);
-    restarted.restore(store.load(&route.session).unwrap());
+    restarted.restore(store.read_state(&route.session).unwrap().unwrap());
     restarted
         .setup(&runner, &settings, &route, &setup, features)
         .await;

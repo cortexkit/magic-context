@@ -424,3 +424,48 @@ fn a_fold_reads_3700_summaries_back() {
     drop(session);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// Having no summaries and not knowing them must not look alike: compared
+/// with an unread list, every saved cut and baseline would seem to be ahead
+/// of `mc.db`, and would be thrown away.
+#[test]
+fn a_restore_over_unread_summaries_keeps_the_saved_cut_and_head() {
+    let dir = scratch("unread-summaries");
+    let (mut session, settings) = head(&dir);
+    build(&mut session, &settings).expect("the first render");
+    let mut saved = session.durable();
+    saved.cut = Some(12);
+
+    let (mut restored, _, _, _, _) = fixture();
+    restored.db = session.db.clone();
+    restored.features.summarizer = true;
+    execute(
+        &session,
+        "ALTER TABLE compartments RENAME TO compartments_hidden",
+    );
+    assert!(!restored.load_summaries());
+    restored.restore(saved.clone());
+    assert!(!restored.summaries_ready());
+    assert_eq!(restored.cut, saved.cut);
+    assert_eq!(restored.baseline, saved.baseline);
+    execute(
+        &session,
+        "ALTER TABLE compartments_hidden RENAME TO compartments",
+    );
+    assert!(restored.summaries_ready());
+    assert_eq!(restored.summaries.len(), 3);
+    assert_eq!(restored.cut, saved.cut);
+    assert_eq!(restored.baseline, saved.baseline);
+
+    // Once they are read, a state that is ahead of them is still set right.
+    let (mut ahead, _, _, _, _) = fixture();
+    ahead.db = session.db.clone();
+    assert!(ahead.load_summaries());
+    ahead.restore(crate::store::Durable {
+        cut: Some(40),
+        ..saved
+    });
+    assert_eq!(ahead.cut, Some(12));
+    drop((session, restored, ahead));
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -130,7 +130,7 @@ mod cold_stop_tests {
             assert_eq!(before["on"], word);
             assert_eq!(before["until_ms"], T);
 
-            stop_saved_wrapup(&store, &key);
+            stop_saved_wrapup(&store, &key, store.load(&key).unwrap());
             let retry = store.load(&key).unwrap().wrapup_retry.unwrap();
             assert!(retry.stopped());
             assert!(retry.next().is_none());

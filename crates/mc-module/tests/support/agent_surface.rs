@@ -229,7 +229,7 @@ async fn surface_reminder_ids_survive_saved_state_and_setup_notice_resets() {
     first.nudges = Default::default();
     first.seq = 3;
     first.remind(&client, &settings, false, false).await;
-    let saved = serde_json::to_string(&store.load(&first.key).unwrap()).unwrap();
+    let saved = serde_json::to_string(&store.read_state(&first.key).unwrap().unwrap()).unwrap();
     let mut restarted = session("worker");
     restarted.restore(serde_json::from_str(&saved).unwrap());
     restarted.index.extend(ceiling_tail());

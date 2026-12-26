@@ -24,7 +24,10 @@ impl RunnerMove<'_> {
             return Err(mismatch());
         }
         let key = self.source_state(store)?.ok_or_else(mismatch)?;
-        let mut state = store.load(&key).ok_or_else(mismatch)?;
+        let mut state = store
+            .read_state(&key)
+            .map_err(state_unread)?
+            .ok_or_else(mismatch)?;
         // A freeze applies the newest view the runner accepted, and an idle
         // chat sends no notice that would report it. When the list states a
         // view this module handed over, the runner applies that view, and

@@ -473,7 +473,9 @@ pub fn move_in(
     };
     let db = Arc::new(db);
     let mut session = Session::new(&route, &setup, features, Some(Arc::clone(&db)));
-    session.load_summaries();
+    if !session.load_summaries() {
+        return Err(SUMMARIES_UNREAD.into());
+    }
     let reaches = session.last_summary_end();
     if !reaches.as_deref().is_some_and(|end| ends.contains(&end))
         || session.last_summary_ordinal() != Some(request.newest.ordinal)
@@ -583,6 +585,9 @@ pub(crate) fn move_list_from_runner(
     }
 }
 
+/// The refusal of a move whose chat's summaries could not be read: a first
+/// view made without them would show no history.
+const SUMMARIES_UNREAD: &str = "state_read_failed: the chat's summaries could not be read";
 /// The refusal [`refuse_retired`] gives.
 const SESSION_RETIRED: &str = "session_retired";
 

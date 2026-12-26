@@ -496,7 +496,7 @@ impl Fixture {
             view
         };
         let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        let durable = store.load(&key).unwrap();
+        let durable = store.read_state(&key).unwrap().unwrap();
         Self {
             dir,
             key,
@@ -985,7 +985,7 @@ fn notice_cost_live_migration() {
     let store = Store::open(&path).unwrap();
     for (index, (key, state)) in before.iter().enumerate() {
         assert_eq!(
-            store.load(key).as_ref(),
+            store.read_state(key).unwrap().as_ref(),
             Some(state),
             "decoded state differs at offline-copy session {index}"
         );
