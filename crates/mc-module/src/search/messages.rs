@@ -121,6 +121,10 @@ pub(crate) fn content_of(entry: &Entry) -> String {
 mod reach_tests;
 
 #[cfg(test)]
+#[path = "messages_ranking_tests.rs"]
+mod ranking_tests;
+
+#[cfg(test)]
 #[path = "reconcile_tests.rs"]
 mod reconcile_tests;
 
@@ -1226,6 +1230,12 @@ pub enum Reach {
     /// so matches are screened by the session's mapped rowids before any
     /// row's stored content is read.
     Mapped,
+    /// As [`Reach::Mapped`], and each row's map entry also carries that row's
+    /// own message number. Matches are then ranked from the full-text index
+    /// and the map alone, and only the messages a search returns are read from
+    /// the store. Without this proof the number has to come from the stored
+    /// row, and reading any column of it loads the whole text.
+    Paired,
     /// Some full-text rows of the session are missing from the map (rows
     /// written before the map existed), and the coverage proof found every
     /// one of them: these are their rowids, in ascending order. Matches are
@@ -1242,11 +1252,66 @@ pub enum Reach {
 /// the `session_id` column is read: that column is `UNINDEXED`, so reading
 /// it loads the whole stored row, and an ORed query matches about half the
 /// store. The unary `+` keeps SQLite from running the full-text query again
-/// for each mapped rowid. The session-id test after it stays, so a map row
-/// naming the wrong session can never let another session's message
-/// through. `?1` is the session in every statement that uses it.
+/// for each mapped rowid. The test of the row's owner after it stays (see
+/// [`Matches`]), so a map row naming the wrong session can never let another
+/// session's message through. `?1` is the session in every statement that
+/// uses it.
 const SESSION_SCREEN: &str = "+message_history_fts.rowid IN (
     SELECT fts_rowid FROM message_fts_rowid_map WHERE session_id = ?1) AND";
+
+/// [`SESSION_SCREEN`] for the messages already in the model's view alone:
+/// those after `?6` up to `?5`, and those listed at `?7`. It finds them by the
+/// numbers in the map, so it needs [`Reach::Paired`].
+const LIVE_SCREEN: &str = "+message_history_fts.rowid IN (
+    SELECT fts_rowid FROM message_fts_rowid_map
+     WHERE session_id = ?1 AND message_ordinal > ?6 AND message_ordinal <= ?5
+    UNION ALL SELECT fts_rowid FROM message_fts_rowid_map
+     WHERE session_id = ?1 AND message_ordinal IN (SELECT value FROM json_each(?7))) AND";
+
+/// The number of a match, read from its stored row.
+const STORED_NUMBER: &str = "CAST(message_history_fts.message_ordinal AS INTEGER)";
+
+/// Finds a match's map entry. The `CROSS JOIN` keeps the matches the outer
+/// loop: once `ANALYZE` has recorded that a chat has few messages on average,
+/// SQLite would otherwise start from the chat's map entries and run the
+/// full-text query again for each of them.
+const MAP_JOIN: &str = "CROSS JOIN message_fts_rowid_map AS map
+    ON map.session_id = ?1 AND map.fts_rowid = message_history_fts.rowid";
+
+/// How a ranked read learns a match's number and that it is the session's.
+struct Matches {
+    join: &'static str,
+    number: &'static str,
+    owned: &'static str,
+}
+
+impl Matches {
+    fn of(reach: &Reach, dated: bool) -> Self {
+        if *reach == Reach::Paired {
+            Self {
+                join: MAP_JOIN,
+                number: "map.message_ordinal",
+                // Every row has its own entry in the map, so a rowid with one
+                // entry is described by it. An entry can also be stale and
+                // name a rowid that another message has now; only then does
+                // the stored row have to say whose it is. `CASE` and not
+                // `OR`: SQLite would test the stored row first in an `OR`.
+                owned: "CASE (SELECT COUNT(*) FROM message_fts_rowid_map AS entry
+                               WHERE entry.fts_rowid = message_history_fts.rowid)
+                        WHEN 1 THEN 1
+                        ELSE message_history_fts.session_id = ?1
+                         AND CAST(message_history_fts.message_ordinal AS INTEGER) = map.message_ordinal
+                        END",
+            }
+        } else {
+            Self {
+                join: if dated { MAP_JOIN } else { "" },
+                number: STORED_NUMBER,
+                owned: "message_history_fts.session_id = ?1",
+            }
+        }
+    }
+}
 
 /// The screen a read of `reach` starts its conditions with: for
 /// [`Reach::Partly`], [`SESSION_SCREEN`] widened by the session's rowids
@@ -1255,7 +1320,7 @@ const SESSION_SCREEN: &str = "+message_history_fts.rowid IN (
 /// stored row of every match in the store to test its session.
 fn screen(reach: &Reach, slot: usize) -> String {
     match reach {
-        Reach::Mapped => SESSION_SCREEN.to_owned(),
+        Reach::Mapped | Reach::Paired => SESSION_SCREEN.to_owned(),
         Reach::Partly(_) => format!(
             "+message_history_fts.rowid IN (
                 SELECT fts_rowid FROM message_fts_rowid_map WHERE session_id = ?1
@@ -1438,7 +1503,7 @@ fn unmapped_sessions(conn: &Connection) -> rusqlite::Result<Incomplete> {
 
 /// How the message lane reaches the rows of the chat stored under `name`. A
 /// dated read joins the rowid map anyway, so it only ever finds mapped rows
-/// and can always be screened by them alone, as the plugin does.
+/// and can always be screened by them, as the plugin does.
 pub fn reach(
     conn: &Connection,
     coverage: &mut Coverage,
@@ -1459,7 +1524,7 @@ pub fn reach(
         Ok(_) => {}
         Err(_) => return Reach::Unmapped,
     }
-    if dates.is_some() {
+    if dates.is_some() && !row_map::stable_pairs(conn, name.id()).unwrap_or(false) {
         return Reach::Mapped;
     }
     screened_reach(conn, coverage, name.id())
@@ -1467,7 +1532,7 @@ pub fn reach(
 
 pub(crate) fn screened_reach(conn: &Connection, coverage: &mut Coverage, id: &StorageId) -> Reach {
     if row_map::stable_pairs(conn, id).unwrap_or(false) {
-        return Reach::Mapped;
+        return Reach::Paired;
     }
     match coverage.unmapped(conn, id) {
         Some(rowids) if rowids.is_empty() => Reach::Mapped,
@@ -1545,8 +1610,54 @@ fn current_rows(through: rusqlite::Result<i64>) -> i64 {
 /// the limit, so newer matches never crowd out older ones. Ties in rank
 /// and message number fall to the rowid, so a shorter page is always the
 /// start of a longer one.
-fn query_raw(conn: &Connection, within: Within, fts: &str, page: (usize, usize)) -> Vec<Row> {
-    query_raw_after(conn, within, fts, page, None).unwrap_or_default()
+///
+/// With `counted`, the answer also says how many messages match, whatever the
+/// page and including those matched only by an old hint.
+fn query_raw(
+    conn: &Connection,
+    within: Within,
+    fts: &str,
+    page: (usize, usize),
+    counted: bool,
+) -> ChatMatches {
+    query_raw_after(conn, within, fts, page, None, counted).unwrap_or_default()
+}
+
+/// The statement of [`query_raw_after`]. It sorts numbers alone: a common word
+/// matches much of a chat, and a sort that carried the texts would copy all of
+/// them to show a few.
+fn ranked_sql(within: &Within, after: bool) -> String {
+    let Matches {
+        join,
+        number,
+        owned,
+    } = Matches::of(within.reach, within.dates.is_some());
+    let date_filter = match within.dates {
+        Some(_) => "AND map.message_time_ms BETWEEN ?4 AND ?5",
+        None => "",
+    };
+    let (after_filter, screen_start) = if after {
+        (
+            format!(
+                "AND (bm25(message_history_fts), {number}, message_history_fts.rowid)
+                    > (?7, ?8, ?9)"
+            ),
+            10,
+        )
+    } else {
+        (String::new(), 7)
+    };
+    let screen = screen(within.reach, screen_start);
+    let role_filter = LabRole::filter(within.lab_role);
+    format!(
+        "SELECT bm25(message_history_fts), {number}, message_history_fts.rowid
+           FROM message_history_fts {join}
+          WHERE {screen} {owned} AND message_history_fts MATCH ?2
+            AND {number} <= ?3 {date_filter}
+            AND {number} NOT IN (SELECT value FROM json_each(?6))
+            {after_filter} {role_filter}
+          ORDER BY bm25(message_history_fts), {number} ASC, message_history_fts.rowid ASC"
+    )
 }
 
 fn query_raw_after(
@@ -1555,64 +1666,26 @@ fn query_raw_after(
     fts: &str,
     page: (usize, usize),
     after: Option<AppPosition>,
-) -> rusqlite::Result<Vec<Row>> {
+    counted: bool,
+) -> rusqlite::Result<ChatMatches> {
     if fts.is_empty() || *within.reach == Reach::Nothing {
-        return Ok(Vec::new());
+        return Ok(ChatMatches::default());
     }
-    // The table also indexes `role`, so restrict matching to the content.
-    let matching = format!("content : ({fts})");
-    let (join, date_filter) = match within.dates {
-        Some(_) => (
-            "JOIN message_fts_rowid_map AS map ON map.session_id = message_history_fts.session_id
-                AND map.fts_rowid = message_history_fts.rowid",
-            "AND map.message_time_ms BETWEEN ?4 AND ?5",
-        ),
-        None => ("", ""),
-    };
-    let (after_filter, screen_start) = if after.is_some() {
-        ("AND (bm25(message_history_fts), CAST(message_history_fts.message_ordinal AS INTEGER), \
-          message_history_fts.rowid) > (?7, ?8, ?9)", 10)
-    } else {
-        ("", 7)
-    };
-    let screen = screen(within.reach, screen_start);
-    let role_filter = LabRole::filter(within.lab_role);
-    let sql = format!(
-        "SELECT message_history_fts.message_ordinal, message_history_fts.message_id,
-                message_history_fts.role, message_history_fts.content,
-                bm25(message_history_fts), message_history_fts.rowid
-           FROM message_history_fts {join}
-          WHERE {screen} message_history_fts.session_id = ?1 AND message_history_fts MATCH ?2
-            AND CAST(message_history_fts.message_ordinal AS INTEGER) <= ?3 {date_filter}
-             AND CAST(message_history_fts.message_ordinal AS INTEGER) NOT IN (SELECT value FROM json_each(?6))
-             {after_filter}{role_filter}
-          ORDER BY bm25(message_history_fts), CAST(message_history_fts.message_ordinal AS INTEGER) ASC,
-                    message_history_fts.rowid ASC"
-    );
-    let read = |conn: &Connection| -> rusqlite::Result<Vec<Row>> {
+    let sql = ranked_sql(&within, after.is_some());
+    let read = |conn: &Connection| -> rusqlite::Result<ChatMatches> {
         let mut statement = conn.prepare_cached(&sql)?;
-        let map = |row: &rusqlite::Row| -> rusqlite::Result<Row> {
-            let number: rusqlite::types::Value = row.get(0)?;
-            let number = match number {
-                rusqlite::types::Value::Integer(number) => number,
-                rusqlite::types::Value::Text(text) => text.trim().parse().unwrap_or(-1),
-                _ => -1,
-            };
-            let content: String = row.get(3)?;
-            Ok(Row {
-                number,
-                message_id: row.get(1)?,
-                role: row.get(2)?,
-                content: crate::cjk::restore(content),
-                bm25: row.get(4)?,
-                rowid: row.get(5)?,
-            })
-        };
+        // The number is tested again: the map's word for it is only as good
+        // as the map.
+        let mut stored = conn.prepare_cached(
+            "SELECT message_ordinal, message_id, role, content FROM message_history_fts
+              WHERE rowid = ?1 AND session_id = ?2 AND CAST(message_ordinal AS INTEGER) = ?3",
+        )?;
         let visible = serde_json::to_string(&within.visible.cloned().unwrap_or_default())
             .expect("ordinals serialize");
         let mut values: Vec<rusqlite::types::Value> = vec![
             within.id.as_str().to_owned().into(),
-            matching.into(),
+            // The table also indexes `role`, so restrict matching to the content.
+            format!("content : ({fts})").into(),
             within.cutoff.into(),
             within.dates.map(|dates| dates.from).into(),
             within.dates.map(|dates| dates.to).into(),
@@ -1623,14 +1696,36 @@ fn query_raw_after(
         }
         values.extend(unmapped_rowids(within.reach));
         let mut recheck = None;
-        let mut rows = Vec::new();
+        let mut found = ChatMatches::default();
         let mut skip = page.1;
         // Keep the ordered cursor open when a hint was the only match. Starting
-        // another ranked query would load and sort the same stored rows again.
-        let mut candidates = statement.query_map(rusqlite::params_from_iter(values), map)?;
-        while rows.len() < page.0 {
-            let Some(row) = candidates.next() else { break };
-            let mut row = row?;
+        // another ranked query would find and sort the same matches again.
+        let mut ranked = statement.query(rusqlite::params_from_iter(values))?;
+        while counted || found.rows.len() < page.0 {
+            let Some(next) = ranked.next()? else { break };
+            found.count += 1;
+            if found.rows.len() == page.0 {
+                continue;
+            }
+            let (bm25, number, rowid): (f64, i64, i64) = (next.get(0)?, next.get(1)?, next.get(2)?);
+            let row = stored
+                .query_row(params![rowid, within.id, number], |row| {
+                    let number = match row.get::<_, rusqlite::types::Value>(0)? {
+                        rusqlite::types::Value::Integer(number) => number,
+                        rusqlite::types::Value::Text(text) => text.trim().parse().unwrap_or(-1),
+                        _ => -1,
+                    };
+                    Ok(Row {
+                        number,
+                        message_id: row.get(1)?,
+                        role: row.get(2)?,
+                        content: crate::cjk::restore(row.get(3)?),
+                        bm25,
+                        rowid,
+                    })
+                })
+                .optional()?;
+            let Some(mut row) = row else { continue };
             if row.role == "user" {
                 if let Cow::Owned(cleaned) = crate::pre_user::without_normalized_hint(&row.content)
                 {
@@ -1643,15 +1738,15 @@ fn query_raw_after(
             if skip > 0 {
                 skip -= 1;
             } else {
-                rows.push(row);
+                found.rows.push(row);
             }
         }
-        Ok(rows)
+        Ok(found)
     };
     match read(conn) {
         // A query that FTS5 can't take, malformed or too large, finds nothing.
         Err(rusqlite::Error::SqliteFailure(_, Some(why))) if why.starts_with("fts5") => {
-            Ok(Vec::new())
+            Ok(ChatMatches::default())
         }
         read => read,
     }
@@ -1764,14 +1859,15 @@ fn app_rows(
     };
     let base = sanitize_fts_query(text.trim());
     let read = |fts: &str| -> rusqlite::Result<Vec<_>> {
-        let mut rows = query_raw_after(conn, within, fts, (limit, offset), after)?;
+        let mut rows = query_raw_after(conn, within, fts, (limit, offset), after, false)?.rows;
         rows.retain(|row| within.admits(row));
         Ok(rows)
     };
     let rows = read(&base)?;
     if rows.is_empty()
         && (offset == 0 && after.is_none()
-            || query_raw_after(conn, within, &base, (1, 0), None)?
+            || query_raw_after(conn, within, &base, (1, 0), None, false)?
+                .rows
                 .iter()
                 .all(|row| !within.admits(row)))
     {
@@ -1781,94 +1877,35 @@ fn app_rows(
     }
 }
 
-/// How many messages up to the cutoff match `fts`, for one probe's weight.
-fn count_matches(conn: &Connection, within: Within, fts: &str, visible_count: bool) -> u64 {
-    if fts.is_empty() || *within.reach == Reach::Nothing {
-        return 0;
-    }
-    let matching = format!("content : ({fts})");
-    let visible = serde_json::to_string(&within.visible.cloned().unwrap_or_default())
-        .expect("ordinals serialize");
-    let role_filter = LabRole::filter(within.lab_role);
-    // Fetch the content of matching user messages containing the search-hint
-    // marker in the same scan that counts matches. A second scan would reload
-    // every stored match.
-    let columns = if visible_count {
-        "CASE WHEN message_history_fts.role = 'user'
-                AND instr(message_history_fts.content, '<ctx-search-hint>') > 0
-              THEN message_history_fts.content END"
+/// The statement of [`count_live_matches`]. A match comes with its text only
+/// when it is a person's message with a search hint in it.
+fn live_sql(reach: &Reach, dated: bool) -> String {
+    let screen = if *reach == Reach::Paired {
+        LIVE_SCREEN.to_owned()
     } else {
-        "COUNT(*)"
+        screen(reach, 8)
     };
-    let (sql, mut values): (String, Vec<rusqlite::types::Value>) = match within.dates {
-        Some(dates) => (
-            format!(
-                "SELECT {columns} FROM message_history_fts
-                   JOIN message_fts_rowid_map AS map ON map.session_id = message_history_fts.session_id
-                    AND map.fts_rowid = message_history_fts.rowid
-                  WHERE {} message_history_fts.session_id = ?1 AND message_history_fts MATCH ?2
-                    AND map.message_time_ms BETWEEN ?3 AND ?4
-                    AND CAST(message_history_fts.message_ordinal AS INTEGER) <= ?5
-                     AND CAST(message_history_fts.message_ordinal AS INTEGER) NOT IN (SELECT value FROM json_each(?6)){role_filter}",
-                screen(within.reach, 7)
-            ),
-            vec![
-                within.id.as_str().to_owned().into(),
-                matching.into(),
-                dates.from.into(),
-                dates.to.into(),
-                within.cutoff.into(),
-                visible.into(),
-            ],
-        ),
-        None => (
-            format!(
-                "SELECT {columns} FROM message_history_fts
-                  WHERE {} message_history_fts.session_id = ?1 AND message_history_fts MATCH ?2
-                    AND CAST(message_history_fts.message_ordinal AS INTEGER) <= ?3
-                     AND CAST(message_history_fts.message_ordinal AS INTEGER) NOT IN (SELECT value FROM json_each(?4)){role_filter}",
-                screen(within.reach, 5)
-            ),
-            vec![
-                within.id.as_str().to_owned().into(),
-                matching.into(),
-                within.cutoff.into(),
-                visible.into(),
-            ],
-        ),
+    let (join, date_filter) = if dated {
+        (MAP_JOIN, "AND map.message_time_ms BETWEEN ?3 AND ?4")
+    } else {
+        ("", "")
     };
-    values.extend(unmapped_rowids(within.reach));
-    if visible_count {
-        let visible_matches = || -> rusqlite::Result<u64> {
-            let mut statement = conn.prepare_cached(&sql)?;
-            let mut recheck = None;
-            let mut count = 0;
-            for content in statement.query_map(rusqlite::params_from_iter(&values), |row| {
-                row.get::<_, Option<String>>(0)
-            })? {
-                if let Some(content) = content? {
-                    let content = crate::cjk::original(&content);
-                    if let Cow::Owned(cleaned) = crate::pre_user::without_normalized_hint(&content)
-                    {
-                        if !matches_without_hint(&mut recheck, &cleaned, fts)? {
-                            continue;
-                        }
-                    }
-                }
-                count += 1;
-            }
-            Ok(count)
-        };
-        return visible_matches().unwrap_or_default();
-    }
-    conn.query_row(&sql, rusqlite::params_from_iter(values), |row| {
-        row.get::<_, i64>(0)
-    })
-    .map_or(0, |count| count.max(0) as u64)
+    format!(
+        "SELECT CASE WHEN message_history_fts.role = 'user'
+                      AND instr(message_history_fts.content, '<ctx-search-hint>') > 0
+                     THEN message_history_fts.content END
+           FROM message_history_fts {join}
+          WHERE {screen} message_history_fts.session_id = ?1 AND message_history_fts MATCH ?2
+            {date_filter} AND {STORED_NUMBER} <= ?5
+            AND ({STORED_NUMBER} > ?6 OR {STORED_NUMBER} IN (SELECT value FROM json_each(?7)))"
+    )
 }
 
-/// How many indexed matches are newer than the cutoff, so a result can say
-/// they were left out because the model already sees them.
+/// How many indexed matches are newer than the cutoff or still in view, so a
+/// result can say they were left out because the model already sees them.
+///
+/// Those messages alone are read. A chat's view holds a small part of a long
+/// history, while a common word can match much of it.
 pub fn count_live_matches(
     conn: &Connection,
     id: &StorageId,
@@ -1880,21 +1917,42 @@ pub fn count_live_matches(
 ) -> u64 {
     let fts = sanitize_fts_query(query.trim());
     let through = current_rows(rows_through_id(conn, id));
-    let eligible = Within {
-        id,
-        cutoff: cutoff.min(through),
-        dates,
-        visible,
-        reach,
-        lab_role: None,
+    let visible = visible.filter(|visible| !visible.is_empty());
+    if fts.is_empty() || *reach == Reach::Nothing || (cutoff >= through && visible.is_none()) {
+        return 0;
+    }
+    let count = || -> rusqlite::Result<u64> {
+        let mut statement = conn.prepare_cached(&live_sql(reach, dates.is_some()))?;
+        let mut values: Vec<rusqlite::types::Value> = vec![
+            id.as_str().to_owned().into(),
+            format!("content : ({fts})").into(),
+            dates.map(|dates| dates.from).into(),
+            dates.map(|dates| dates.to).into(),
+            through.into(),
+            cutoff.into(),
+            serde_json::to_string(&visible.cloned().unwrap_or_default())
+                .expect("ordinals serialize")
+                .into(),
+        ];
+        values.extend(unmapped_rowids(reach));
+        let mut recheck = None;
+        let mut count = 0;
+        for content in statement.query_map(rusqlite::params_from_iter(values), |row| {
+            row.get::<_, Option<String>>(0)
+        })? {
+            if let Some(content) = content? {
+                let content = crate::cjk::original(&content);
+                if let Cow::Owned(cleaned) = crate::pre_user::without_normalized_hint(&content) {
+                    if !matches_without_hint(&mut recheck, &cleaned, &fts)? {
+                        continue;
+                    }
+                }
+            }
+            count += 1;
+        }
+        Ok(count)
     };
-    let everything = Within {
-        cutoff: through,
-        visible: None,
-        ..eligible
-    };
-    let total = count_matches(conn, everything, &fts, true);
-    total.saturating_sub(count_matches(conn, eligible, &fts, true))
+    count().unwrap_or_default()
 }
 
 fn linear_decay(rank: usize, total: usize) -> f64 {
@@ -2011,8 +2069,7 @@ fn search_ranked(
         within.cutoff,
         relaxed,
         || watermark(conn, name.chat()).unwrap_or(0),
-        |fts| query_raw(conn, within, fts, (deepest, 0)),
-        |fts| count_matches(conn, within, fts, false),
+        |fts, counted| query_raw(conn, within, fts, (deepest, 0), counted),
     )
 }
 
@@ -2071,16 +2128,16 @@ impl RankedMessage {
     }
 }
 
-/// The ranking of [`search_at`], over the rows `read` returns for a full-text
-/// query, best first, and how many messages `count` says match a probe.
+/// The ranking of [`search_at`], over what `read` returns for a full-text
+/// query: the best rows and, only when its second argument asks for it, how
+/// many messages match, which weighs a probe.
 fn rank_at(
     wanted: &Query,
     limits: &[usize],
     cutoff: i64,
     relaxed: bool,
     indexed: impl FnOnce() -> i64,
-    mut read: impl FnMut(&str) -> Vec<Row>,
-    mut count: impl FnMut(&str) -> u64,
+    mut read: impl FnMut(&str, bool) -> ChatMatches,
 ) -> Vec<Vec<RankedMessage>> {
     let Query {
         text: query,
@@ -2089,14 +2146,15 @@ fn rank_at(
     } = *wanted;
     let base = sanitize_fts_query(query.trim());
     if probes.is_empty() {
-        let strict = read(&base);
+        let strict = read(&base, false).rows;
         let mut loose: Option<Vec<Row>> = None;
         return limits
             .iter()
             .map(|&limit| {
                 let mut rows = window(&strict, rows_read(limit), cutoff);
                 if rows.is_empty() && relaxed {
-                    let loose = loose.get_or_insert_with(|| read(&relaxed_fts_query(query)));
+                    let loose =
+                        loose.get_or_insert_with(|| read(&relaxed_fts_query(query), false).rows);
                     rows = window(loose, rows_read(limit), cutoff);
                 }
                 rows.truncate(limit);
@@ -2114,7 +2172,7 @@ fn rank_at(
     let corpus = indexed().min(cutoff.max(0)) as f64;
     let mut lists: Vec<(Vec<Row>, f64)> = Vec::new();
     if !base.is_empty() {
-        lists.push((read(&base), 1.0));
+        lists.push((read(&base, false).rows, 1.0));
     }
     let mut weights: HashMap<&str, f64> = HashMap::new();
     for probe in probes {
@@ -2122,14 +2180,15 @@ fn rank_at(
         if fts.is_empty() {
             continue;
         }
-        let df = count(&fts) as f64;
+        let found = read(&fts, true);
+        let df = found.count as f64;
         let weight = if corpus <= 0.0 || df <= 0.0 {
             1.0
         } else {
             1.0 / (1.0 + IDF_FALLOFF * df / corpus)
         };
         weights.insert(probe.as_str(), weight);
-        lists.push((read(&fts), weight));
+        lists.push((found.rows, weight));
     }
     limits
         .iter()
@@ -2225,8 +2284,7 @@ pub(super) fn rank_each_chat(
                 cutoffs[index],
                 true,
                 || watermark(conn, name.chat()).unwrap_or(0),
-                |fts| of(fts, index).rows.clone(),
-                |fts| of(fts, index).count,
+                |fts, _| of(fts, index).clone(),
             )
             .pop()
             .unwrap_or_default()
@@ -2236,14 +2294,14 @@ pub(super) fn rank_each_chat(
 
 /// One chat's share of a full-text query: how many of its messages match, and
 /// the best of them.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ChatMatches {
     count: u64,
     rows: Vec<Row>,
 }
 
 /// Run one full-text query over all of `chats`, with the conditions and the
-/// order of [`query_raw`] and the count of [`count_matches`].
+/// order of [`query_raw`].
 fn deal_matches(
     conn: &Connection,
     chats: &HashMap<&str, usize>,

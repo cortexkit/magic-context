@@ -867,8 +867,8 @@ fn fuse_history(messages: Vec<MessageHit>, chunks: Vec<ChunkHit>, limit: usize) 
 fn reach_detail(reach: &messages::Reach, scanned: bool) -> &'static str {
     match (reach, scanned) {
         (messages::Reach::Nothing, _) => "nothing",
-        (messages::Reach::Mapped, false) => "mapped",
-        (messages::Reach::Mapped, true) => "mapped,scan",
+        (messages::Reach::Mapped | messages::Reach::Paired, false) => "mapped",
+        (messages::Reach::Mapped | messages::Reach::Paired, true) => "mapped,scan",
         (messages::Reach::Partly(_), false) => "partly",
         (messages::Reach::Partly(_), true) => "partly,scan",
         (messages::Reach::Unmapped, false) => "unmapped",
@@ -877,7 +877,7 @@ fn reach_detail(reach: &messages::Reach, scanned: bool) -> &'static str {
 }
 
 /// How many literal probes the message lane read besides the query, each a
-/// count and a full-text read of its own, for a slow call's log line.
+/// full-text read of its own, for a slow call's log line.
 fn probes_detail(count: usize) -> &'static str {
     match count {
         0 => "",

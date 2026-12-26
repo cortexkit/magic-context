@@ -881,7 +881,9 @@ impl History {
                             let reach = messages::reach(conn, coverage, name, query.dates);
                             (session, name, reach)
                         })
-                        .partition(|(_, _, reach)| *reach == messages::Reach::Mapped);
+                        .partition(|(_, _, reach)| {
+                            matches!(reach, messages::Reach::Mapped | messages::Reach::Paired)
+                        });
                     let mapped: Vec<_> = mapped
                         .into_iter()
                         .map(|(session, name, _)| (session, name))

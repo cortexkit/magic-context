@@ -510,7 +510,10 @@ fn count_reads(event: TraceEvent<'_>) {
 }
 
 /// The ranked message reads and all message reads `work` runs on `conn`.
-fn reads_during(conn: &mut Connection, work: impl FnOnce(&Connection)) -> (usize, usize) {
+pub(super) fn reads_during(
+    conn: &mut Connection,
+    work: impl FnOnce(&Connection),
+) -> (usize, usize) {
     RANKED_READS.with(|reads| reads.set(0));
     MESSAGE_READS.with(|reads| reads.set(0));
     conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(count_reads))
@@ -522,7 +525,7 @@ fn reads_during(conn: &mut Connection, work: impl FnOnce(&Connection)) -> (usize
 }
 
 /// How many stored rows of the full-text table `work` loads on `conn`.
-fn row_loads_during(conn: &mut Connection, work: impl FnOnce(&Connection)) -> usize {
+pub(super) fn row_loads_during(conn: &mut Connection, work: impl FnOnce(&Connection)) -> usize {
     ROW_LOADS.with(|loads| loads.set(0));
     conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(count_reads))
         .unwrap();
@@ -549,16 +552,19 @@ fn ranked_refill_loads_each_stored_match_once() {
         cutoff: 100,
         dates: None,
         visible: None,
-        reach: &Reach::Mapped,
+        reach: &Reach::Paired,
         lab_role: None,
     };
     let fts = sanitize_fts_query("privateaardvark");
     let loads = row_loads_during(&mut conn, |conn| {
-        assert!(query_raw(conn, within, &fts, (10, 0)).is_empty());
+        assert!(query_raw(conn, within, &fts, (10, 0), false)
+            .rows
+            .is_empty());
     });
     // Trying a query again that FTS5 can't take is no use, so it is no error.
-    assert!(query_raw_after(&conn, within, "(", (10, 0), None)
+    assert!(query_raw_after(&conn, within, "(", (10, 0), None, false)
         .unwrap()
+        .rows
         .is_empty());
     assert_eq!(loads, 100, "ranked refill reread stored FTS rows");
 }
@@ -596,33 +602,29 @@ fn a_partly_mapped_session_loads_only_its_own_stored_rows() {
             &StorageName::own("mock", session),
             None,
         );
-        // The two counts of `count_live_matches` each load every match they
-        // test for its session once.
+        // Counting the live matches loads every match it tests for its
+        // session and number once.
         let loads = |conn: &mut Connection, reach: &Reach| {
             row_loads_during(conn, |conn| {
                 count_live_matches(
                     conn,
                     &StorageId::own(session),
                     "alpha",
-                    20,
+                    1,
                     None,
                     None,
                     reach,
                 );
             })
         };
-        assert_eq!(loads(&mut conn, &reach), 2 * own, "{session} {reach:?}");
+        assert_eq!(loads(&mut conn, &reach), own, "{session} {reach:?}");
         // The count is not vacuous: unscreened, every match in the store loads.
-        assert_eq!(
-            loads(&mut conn, &Reach::Unmapped),
-            2 * everywhere,
-            "{session}"
-        );
+        assert_eq!(loads(&mut conn, &Reach::Unmapped), everywhere, "{session}");
         conn.execute_batch("COMMIT").unwrap();
     }
 }
 
-fn scope<'a>(
+pub(super) fn scope<'a>(
     session: &'a str,
     seen: &'a std::collections::BTreeMap<i64, String>,
 ) -> super::super::Scope<'a> {
