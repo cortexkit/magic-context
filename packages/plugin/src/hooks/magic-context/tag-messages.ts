@@ -63,11 +63,7 @@ import {
     type ToolSweepVariantResolver,
 } from "./tool-drop-target";
 import { logTransformTiming } from "./transform-stage-logger";
-import {
-    isTextAsWritten,
-    isUnnumberedText,
-    type UnnumberedReplies,
-} from "./unnumbered-replies";
+import { isTextAsWritten, isUnnumberedText, type UnnumberedReplies } from "./unnumbered-replies";
 
 interface ToolOwnerDerivationCache {
     candidateOwnersByCallId: Map<string, string[]>;

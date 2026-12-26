@@ -683,13 +683,13 @@ import {
 	PiServedIdentityError,
 } from "./served-array-ledger";
 import { stripPiDroppedPlaceholderMessages } from "./strip-placeholders-pi";
-import { isPiTextAsWritten } from "./strip-tag-prefix";
 import {
 	piImageWireTokens,
 	piMessagesWithWireImages,
 	piModelAcceptsImages,
 	stripPiProcessedImages,
 } from "./strip-processed-images-pi";
+import { isPiTextAsWritten } from "./strip-tag-prefix";
 import {
 	adoptPiCompactionSystemSnapshot,
 	isPiSystemEntry,

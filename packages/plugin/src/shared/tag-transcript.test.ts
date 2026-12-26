@@ -7,7 +7,7 @@ import { initializeDatabase } from "../features/magic-context/storage-db";
 import type { Tagger, ToolTagAccounting } from "../features/magic-context/tagger";
 import { createTagger } from "../features/magic-context/tagger";
 import { Database } from "./sqlite";
-import { tagTranscript } from "./tag-transcript";
+import { type TagTranscriptOptions, tagTranscript } from "./tag-transcript";
 import type { Transcript, TranscriptPart, TranscriptPartKind } from "./transcript";
 
 class FakeTagger implements Tagger {
@@ -644,5 +644,87 @@ describe("tagTranscript with stored tags only", () => {
         const { targets } = tagTranscript(sessionId, later.transcript, tagger, db);
         expect(targets.size).toBe(ownTargets.size + 4);
         db.close();
+    });
+});
+
+describe("tagTranscript texts without a number", () => {
+    const written = "Reading both files.";
+
+    /** One pass over a reply whose text the model wrote without a number. */
+    function run(options: TagTranscriptOptions, replyId = "a1") {
+        const db = new Database(":memory:");
+        initializeDatabase(db);
+        runMigrations(db);
+        const tagger = createTagger();
+        const kept: Array<[string, readonly number[]]> = [];
+        const saved = new Set<string>();
+        const pass = (extra: TagTranscriptOptions) => {
+            let text = written;
+            const part = {
+                kind: "text",
+                getText: () => text,
+                setText: (value: string) => {
+                    text = value;
+                    return true;
+                },
+            } as unknown as TranscriptPart;
+            const transcript = {
+                harness: "pi",
+                messages: [{ info: { id: replyId, role: "assistant" }, parts: [part] }],
+                commit: () => {},
+            } as Transcript;
+            const { targets } = tagTranscript("ses", transcript, tagger, db, {
+                unnumberedReplies: {
+                    has: (id, position) => saved.has(`${id}:${position}`),
+                    keep: (id, positions) => {
+                        kept.push([id, positions]);
+                        for (const position of positions) saved.add(`${id}:${position}`);
+                    },
+                },
+                newestReply: {
+                    messageId: "a1",
+                    isAsWritten: (position, value) => position === 0 && value === written,
+                },
+                ...extra,
+            });
+            return { text: () => text, targets };
+        };
+        return { kept, pass, first: pass(options) };
+    }
+
+    it("keeps the newest reply as written, and a drop still names its tag", () => {
+        const { kept, first } = run({});
+        expect(kept).toEqual([["a1", [0]]]);
+        expect(first.text()).toBe(written);
+        expect(first.targets.get(1)?.textPrefix).toBe("");
+        first.targets.get(1)?.setContent("[dropped §1§]");
+        expect(first.text()).toBe("[dropped §1§]");
+    });
+
+    it("numbers an older reply", () => {
+        const { kept, first } = run({}, "a0");
+        expect(kept).toEqual([]);
+        expect(first.text()).toBe(`§1§ ${written}`);
+    });
+
+    it("chooses nothing for a text that has a tag, or whose ids drifted", () => {
+        const { kept, pass } = run({ newestReply: undefined });
+        expect(pass({}).text()).toBe(`§1§ ${written}`);
+        pass({ textIdentityDriftMessageIds: new Set(["a1"]) });
+        expect(kept).toEqual([]);
+    });
+
+    it("chooses nothing in a side turn or while numbers are not shown", () => {
+        const { kept, pass } = run({ storedTagsOnly: true });
+        pass({ skipPrefixInjection: true });
+        expect(kept).toEqual([]);
+    });
+
+    it("chooses nothing for a text that the model did not write so", () => {
+        const { kept, first } = run({
+            newestReply: { messageId: "a1", isAsWritten: () => false },
+        });
+        expect(kept).toEqual([]);
+        expect(first.text()).toBe(`§1§ ${written}`);
     });
 });

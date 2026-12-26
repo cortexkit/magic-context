@@ -12,6 +12,7 @@ import { captureLkgSlot, replayLkg } from "./lkg-replay";
 import { resetLkgSlotsForTest } from "./lkg-slot";
 import { type MessageLike, type TagMessagesResult, tagMessages } from "./tag-messages";
 import { createTextCompleteHandler } from "./text-complete";
+import { createTransform } from "./transform";
 import {
     forgetWrittenReply,
     isTextAsWritten,
@@ -186,6 +187,37 @@ describe("an OpenCode 1 reply that the model wrote without its number", () => {
         queuePendingOp(db, SESSION, 2, "drop");
         applyPendingOperations(SESSION, db, last.targets, new Set());
         expect(textsOf(served)[1]).toBe("[dropped §2§]");
+    });
+
+    it("goes back as it was written through the whole transform", async () => {
+        const transform = createTransform({
+            tagger,
+            scheduler: { shouldExecute: () => "defer" },
+            contextUsageMap: new Map([
+                [SESSION, { usage: { percentage: 5, inputTokens: 5_000 }, updatedAt: Date.now() }],
+            ]),
+            db,
+            historyRefreshSessions: new Set<string>(),
+            pendingMaterializationSessions: new Set<string>(),
+            lastHeuristicsTurnId: new Map<string, string>(),
+            clearReasoningAge: 50,
+            protectedTokens: 0,
+        });
+        const input = [
+            question,
+            await reply("msg_a1", ["Reading.", "§9§ Both."]),
+            user("u2", "ok"),
+        ];
+        for (let request = 0; request < 2; request += 1) {
+            const messages = structuredClone(input);
+            await transform({}, { messages: messages as never });
+            expect(textsOf(messages).slice(-4)).toEqual([
+                "§1§ question",
+                "Reading.",
+                "§3§ Both.",
+                "§4§ ok",
+            ]);
+        }
     });
 
     it("has the same bytes when the last good request is replayed", async () => {
