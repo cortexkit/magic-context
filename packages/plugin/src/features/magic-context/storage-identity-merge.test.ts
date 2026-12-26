@@ -330,6 +330,44 @@ describe("project identity merge", () => {
         ).toEqual({ seen_count: 4, status: "active", updated_at: 50 });
     });
 
+    test("a live memory stays live in the collision survivor", () => {
+        const state = (source: string, target: string) => {
+            const database = makeDb();
+            const sourceId = insertMemory(database, "dir:old", "canonical", "same-hash");
+            const targetId = insertMemory(database, "git:new", "canonical", "same-hash");
+            database.exec(`UPDATE memories SET ${source} WHERE id = ${sourceId};
+                UPDATE memories SET ${target} WHERE id = ${targetId}`);
+            mergeProjectIdentities(database, "dir:old", "git:new", { now: 50 });
+            const row = database
+                .prepare("SELECT status, expires_at, importance FROM memories WHERE id = ?")
+                .get(targetId);
+            closeQuietly(database);
+            return row;
+        };
+        // An archived or expired survivor takes over the live row's state.
+        expect(
+            state(
+                "status = 'permanent', importance = 80",
+                "status = 'archived', expires_at = 20, importance = 10",
+            ),
+        ).toEqual({ status: "permanent", expires_at: null, importance: 80 });
+        expect(state("expires_at = 90", "expires_at = 20")).toMatchObject({
+            status: "active",
+            expires_at: 90,
+        });
+        // A live survivor keeps the stronger of the two.
+        expect(
+            state(
+                "status = 'active', importance = 30, classified_at = 40",
+                "status = 'permanent', importance = 70, classified_at = 10",
+            ),
+        ).toEqual({ status: "permanent", expires_at: null, importance: 70 });
+        // A memory that isn't live revives nothing.
+        expect(state("expires_at = 20", "status = 'archived'")).toMatchObject({
+            status: "archived",
+        });
+    });
+
     test("rekeys a memory with an audit timestamp", () => {
         const database = makeDb();
         const sourceId = insertMemory(database, "dir:old", "legacy", "old-hash");

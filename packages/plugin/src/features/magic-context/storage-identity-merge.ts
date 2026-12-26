@@ -1,5 +1,6 @@
 import type { Database } from "../../shared/sqlite";
 import { nextDueAtMs } from "./dreamer/cron";
+import { inheritLiveMemoryState } from "./memory/relocate-memory";
 
 const IDENTITY_COLUMNS = new Set(["project_path", "project_identity"]);
 const DERIVED_TABLE_SUFFIXES = [
@@ -274,9 +275,10 @@ function mergeMemoryRow(
             collision.status === undefined
         ) {
             db.prepare(
-                "UPDATE memories SET seen_count = ?, status = CASE WHEN ? = 'active' THEN 'active' ELSE COALESCE(status, 'active') END, updated_at = ? WHERE id = ?",
-            ).run(mergedSeen, row.status, mergedAt, targetId);
+                "UPDATE memories SET seen_count = ?, status = COALESCE(status, 'active'), updated_at = ? WHERE id = ?",
+            ).run(mergedSeen, mergedAt, targetId);
         }
+        inheritLiveMemoryState(db, row, collision, mergedAt);
         db.prepare(
             `UPDATE memories SET first_seen_at = MIN(first_seen_at, ?), last_seen_at = MAX(last_seen_at, ?), retrieval_count = COALESCE(retrieval_count, 0) + ?, merged_from = CASE WHEN merged_from IS NULL OR merged_from = '' THEN ? ELSE merged_from || ',' || ? END WHERE id = ?`,
         ).run(

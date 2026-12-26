@@ -681,6 +681,34 @@ describe("applyMigrateSession — memory actions", () => {
         ).toBe(5);
     });
 
+    for (const action of ["move-originated", "copy-originated"] as const) {
+        it(`${action}: a live memory is live at a target that held it as archived`, () => {
+            const { oc, ctx } = setup();
+            insertMemory(ctx, FROM, SID, { status: "permanent", withEmbedding: true });
+            ctx.prepare(
+                `INSERT INTO memories (project_path, category, content, normalized_hash, status)
+                 VALUES (?, 'ARCHITECTURE', 'dup', ?, 'archived')`,
+            ).run(TO, `hash-${hashCounter}`);
+            const plan = planMigrateSession(SID, "/home/u/benchmarks", makeDeps(oc, ctx));
+            const res = applyMigrateSession(plan, action, makeDeps(oc, ctx));
+            expect(res).toMatchObject({
+                memoriesRelocated: 0,
+                memoriesMerged: 1,
+                memoriesSkipped: 0,
+            });
+            // Sessions of the target project read the revived memory only after this change.
+            expect(res.epochsBumped).toContain(TO);
+            expect(
+                ctx
+                    .prepare(
+                        `SELECT status, e.model_id FROM memories m
+                         JOIN memory_embeddings e ON e.memory_id = m.id WHERE project_path = ?`,
+                    )
+                    .all(TO),
+            ).toEqual([{ status: "permanent", model_id: "m" }]);
+        });
+    }
+
     it("copy collision: equivalent already at target is skipped (no duplicate)", () => {
         const { oc, ctx } = setup();
         insertMemory(ctx, FROM, SID, { category: "NAMING", content: "dup" });

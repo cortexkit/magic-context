@@ -219,6 +219,22 @@ describe("runDeferredV22Backfill", () => {
         expect(total.c).toBe(1);
     });
 
+    test("a live memory stays live when its project already holds it as archived", async () => {
+        const database = makeDb();
+        const archivedId = insertMemory(database, "git:shared", "same");
+        database.prepare("UPDATE memories SET status = 'archived' WHERE id = ?").run(archivedId);
+        insertMemory(database, "/legacy/path", "same");
+
+        await runDeferredV22Backfill(database, {
+            resolveIdentity: () => "git:shared",
+            yieldToEventLoop: async () => {},
+        });
+
+        expect(database.prepare("SELECT id, status FROM memories").all()).toEqual([
+            { id: archivedId, status: "active" },
+        ]);
+    });
+
     test("concurrent project_path mutation is a guarded no-op", async () => {
         const database = makeDb();
         const rowId = insertMemory(database, "/race", "race");

@@ -123,9 +123,9 @@ export interface MigrateSessionResult {
     dryRun: boolean;
     /** Memory rows relocated/copied under the new identity. */
     memoriesRelocated: number;
-    /** Memory rows merged into a pre-existing equivalent at the target (move only). */
+    /** Memory rows merged into a pre-existing equivalent at the target. */
     memoriesMerged: number;
-    /** Memory rows skipped because an equivalent already existed (copy only). */
+    /** Memory rows skipped because the target already held them (copy only). */
     memoriesSkipped: number;
     chunkEmbeddingsRestamped: number;
     epochsBumped: string[];
@@ -462,8 +462,14 @@ export function applyMigrateSession(
                       ids,
                       plan.fromMcIdentity,
                       plan.toMcIdentity,
+                      now,
                   )
-                : copyMemoriesToProject(deps.contextDb as DatabaseType, ids, plan.toMcIdentity);
+                : copyMemoriesToProject(
+                      deps.contextDb as DatabaseType,
+                      ids,
+                      plan.toMcIdentity,
+                      now,
+                  );
             memoriesRelocated = result.relocated;
             memoriesMerged = result.merged;
             memoriesSkipped = result.skipped;

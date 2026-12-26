@@ -45,12 +45,131 @@ export function selectRelocatableMemoryIds(
     return rows.map((row) => row.id);
 }
 
+type MemoryRow = Record<string, unknown>;
+
+/** What a target needs from a live row to be that memory again, as far as the table has it. */
+const LIVE_STATE_COLUMNS = [
+    "status",
+    "expires_at",
+    // Scope and sharing are set together with the importance. A private memory must
+    // not become shared because an old row with its text was.
+    "importance",
+    "scope",
+    "shareable",
+    "classified_at",
+    "verification_status",
+    "verified_at",
+    "source_session_id",
+    "source_type",
+    "superseded_by_memory_id",
+    // Holds the reason the target was archived, among other things.
+    "metadata_json",
+] as const;
+
+/** What a new memory gets when nobody has rated it. */
+const UNSET_IMPORTANCE = 50;
+
+function isLiveMemory(row: MemoryRow, now: number): boolean {
+    const status = row.status ?? "active";
+    if (status !== "active" && status !== "permanent") return false;
+    return typeof row.expires_at !== "number" || row.expires_at > now;
+}
+
+function importanceOf(row: MemoryRow): number {
+    return typeof row.importance === "number" ? row.importance : UNSET_IMPORTANCE;
+}
+
+/**
+ * Two rows with the same text become one, and `target` is the one that stays. A
+ * live memory must not disappear because the target was archived, replaced or has
+ * expired, so such a target takes over the live row's state. When both are live,
+ * the target keeps its state and gets the stronger of the two for permanence,
+ * importance and end date. A source that isn't live changes nothing.
+ *
+ * Expects complete rows, read before the caller changed either of them.
+ */
+export function inheritLiveMemoryState(
+    db: Database,
+    source: MemoryRow,
+    target: MemoryRow,
+    now: number,
+): "revived" | "strengthened" | "unchanged" {
+    if (!isLiveMemory(source, now)) return "unchanged";
+    const revived = !isLiveMemory(target, now);
+    const next: MemoryRow = {};
+    if (revived) {
+        for (const column of LIVE_STATE_COLUMNS) {
+            if (column in target) next[column] = source[column];
+        }
+        next.status = source.status ?? "active";
+    } else {
+        if (source.status === "permanent" && target.status !== "permanent") {
+            next.status = "permanent";
+        }
+        if (importanceOf(source) > importanceOf(target)) next.importance = source.importance;
+        if (
+            typeof target.expires_at === "number" &&
+            (typeof source.expires_at !== "number" || source.expires_at > target.expires_at)
+        ) {
+            next.expires_at = source.expires_at;
+        }
+        if (Object.keys(next).length === 0) return "unchanged";
+    }
+    if ("updated_at" in target) next.updated_at = now;
+    const columns = Object.keys(next);
+    db.prepare(
+        `UPDATE memories SET ${columns.map((column) => `${column} = ?`).join(", ")} WHERE id = ?`,
+    ).run(...(Object.values(next) as Array<string | number | null>), target.id as number);
+    return revived ? "revived" : "strengthened";
+}
+
+function readMemoryRow(db: Database, id: number): MemoryRow | undefined {
+    return (
+        (db.prepare("SELECT * FROM memories WHERE id = ?").get(id) as
+            | MemoryRow
+            | null
+            | undefined) ?? undefined
+    );
+}
+
+/** The other row that holds this memory's text under an identity, if there is one. */
+function findEquivalentMemory(
+    db: Database,
+    row: MemoryRow,
+    identity: string,
+): MemoryRow | undefined {
+    const found = db
+        .prepare(
+            `SELECT * FROM memories
+             WHERE project_path = ? AND category = ? AND normalized_hash = ? AND id <> ?
+             LIMIT 1`,
+        )
+        .get(identity, row.category as string, row.normalized_hash as string, row.id as number) as
+        | MemoryRow
+        | null
+        | undefined;
+    return found ?? undefined;
+}
+
+/** A revived memory keeps the files the live row was checked against, not the old row's. */
+function moveMemoryVerifications(db: Database, sourceId: number, targetId: number): void {
+    const exists = db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
+        .get("memory_verifications");
+    if (!exists) return;
+    db.prepare("DELETE FROM memory_verifications WHERE memory_id = ?").run(targetId);
+    db.prepare("UPDATE memory_verifications SET memory_id = ? WHERE memory_id = ?").run(
+        targetId,
+        sourceId,
+    );
+}
+
 /**
  * Collision-aware single-row rekey. If the target identity already holds an
  * equivalent memory (same category + normalized_hash), merge into it (keep the
- * larger seen_count, delete the source — embedding FK-cascades) instead of
- * aborting the transaction on the UNIQUE violation; otherwise do the guarded
- * UPDATE. Returns true if the row was rekeyed or merged. MUST run inside a
+ * larger seen_count and a live state, delete the source — embedding FK-cascades)
+ * instead of aborting the transaction on the UNIQUE violation; otherwise do the
+ * guarded UPDATE. Returns true if the row was rekeyed or merged. MUST run inside a
  * transaction.
  */
 export function rekeyMemoryRowWithCollisionMerge(
@@ -58,31 +177,21 @@ export function rekeyMemoryRowWithCollisionMerge(
     rowId: number,
     fromProjectPath: string,
     toIdentity: string,
+    now = Date.now(),
 ): boolean {
-    const row = db
-        .prepare("SELECT category, normalized_hash, seen_count FROM memories WHERE id = ?")
-        .get(rowId) as
-        | { category: string; normalized_hash: string; seen_count: number }
-        | undefined;
+    const row = readMemoryRow(db, rowId);
     if (!row) return false;
 
-    const collision = db
-        .prepare(
-            `SELECT id, seen_count FROM memories
-             WHERE project_path = ? AND category = ? AND normalized_hash = ?
-             LIMIT 1`,
-        )
-        .get(toIdentity, row.category, row.normalized_hash) as
-        | { id: number; seen_count: number }
-        | undefined;
-
-    if (collision && collision.id !== rowId) {
-        const mergedSeen = Math.max(collision.seen_count ?? 1, row.seen_count ?? 1);
-        if (mergedSeen !== (collision.seen_count ?? 1)) {
-            db.prepare("UPDATE memories SET seen_count = ? WHERE id = ?").run(
-                mergedSeen,
-                collision.id,
-            );
+    const collision = findEquivalentMemory(db, row, toIdentity);
+    if (collision) {
+        const targetId = collision.id as number;
+        const targetSeen = Number(collision.seen_count ?? 1);
+        const mergedSeen = Math.max(targetSeen, Number(row.seen_count ?? 1));
+        if (mergedSeen !== targetSeen) {
+            db.prepare("UPDATE memories SET seen_count = ? WHERE id = ?").run(mergedSeen, targetId);
+        }
+        if (inheritLiveMemoryState(db, row, collision, now) === "revived") {
+            moveMemoryVerifications(db, rowId, targetId);
         }
         // Preserve an embedding on the surviving target BEFORE the source row's
         // embedding FK-cascades away on DELETE (memory_embeddings.memory_id
@@ -93,7 +202,7 @@ export function rekeyMemoryRowWithCollisionMerge(
         db.prepare(
             `INSERT OR IGNORE INTO memory_embeddings (memory_id, embedding, model_id)
              SELECT ?, embedding, model_id FROM memory_embeddings WHERE memory_id = ?`,
-        ).run(collision.id, rowId);
+        ).run(targetId, rowId);
         db.prepare("DELETE FROM memories WHERE id = ?").run(rowId);
         return true;
     }
@@ -107,9 +216,10 @@ export function rekeyMemoryRowWithCollisionMerge(
 export interface RelocateResult {
     /** Rows rekeyed/inserted under the target identity. */
     relocated: number;
-    /** Rows merged into a pre-existing equivalent at the target (move only). */
+    /** Rows merged into a pre-existing equivalent at the target. A copy counts one
+     *  only when it changed that equivalent. */
     merged: number;
-    /** Rows skipped because an equivalent already existed at the target (copy only). */
+    /** Rows skipped because the target already held them (copy only). */
     skipped: number;
 }
 
@@ -124,6 +234,7 @@ export function moveMemoriesToProject(
     ids: number[],
     fromProjectPath: string,
     toIdentity: string,
+    now = Date.now(),
 ): RelocateResult {
     let relocated = 0;
     let merged = 0;
@@ -139,7 +250,7 @@ export function moveMemoriesToProject(
                 `SELECT id FROM memories WHERE project_path = ? AND category = ? AND normalized_hash = ? LIMIT 1`,
             )
             .get(toIdentity, row.category, row.normalized_hash) as { id: number } | undefined;
-        const changed = rekeyMemoryRowWithCollisionMerge(db, id, fromProjectPath, toIdentity);
+        const changed = rekeyMemoryRowWithCollisionMerge(db, id, fromProjectPath, toIdentity, now);
         if (!changed) continue;
         if (collision && collision.id !== id) merged += 1;
         else relocated += 1;
@@ -164,7 +275,8 @@ function getMemoryCopyColumns(db: Database): string[] {
  * COPY a set of memory ids under `toIdentity`, leaving the source rows intact.
  * Each copy gets a fresh id; its embedding (if any) is duplicated. Collision-safe
  * via INSERT OR IGNORE against the UNIQUE constraint — a row already present at
- * the target is skipped (no duplicate). `project_path` is overridden to the
+ * the target is not duplicated: it takes over the source's live state when it needs
+ * it (see inheritLiveMemoryState) and is skipped otherwise. `project_path` is overridden to the
  * target; all other columns (including source_session_id and timestamps) are
  * preserved for provenance. MUST run inside a transaction.
  */
@@ -172,6 +284,7 @@ export function copyMemoriesToProject(
     db: Database,
     ids: number[],
     toIdentity: string,
+    now = Date.now(),
 ): RelocateResult {
     const columns = getMemoryCopyColumns(db);
     const selectExprs = columns.map((c) => (c === "project_path" ? "? AS project_path" : c));
@@ -183,6 +296,7 @@ export function copyMemoriesToProject(
          SELECT ?, embedding, model_id FROM memory_embeddings WHERE memory_id = ?`,
     );
     let relocated = 0;
+    let merged = 0;
     let skipped = 0;
     for (const id of ids) {
         const result = insertStmt.run(toIdentity, id) as {
@@ -192,9 +306,16 @@ export function copyMemoriesToProject(
         if ((result.changes ?? 0) > 0) {
             relocated += 1;
             copyEmbeddingStmt.run(Number(result.lastInsertRowid), id);
+            continue;
+        }
+        const row = readMemoryRow(db, id);
+        const existing = row && findEquivalentMemory(db, row, toIdentity);
+        if (row && existing && inheritLiveMemoryState(db, row, existing, now) !== "unchanged") {
+            merged += 1;
+            copyEmbeddingStmt.run(existing.id as number, id);
         } else {
             skipped += 1;
         }
     }
-    return { relocated, merged: 0, skipped };
+    return { relocated, merged, skipped };
 }
