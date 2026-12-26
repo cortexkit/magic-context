@@ -122,6 +122,34 @@ fn a_damaged_store_is_refused_whatever_state_a_program_left_it_in() {
     }
 }
 
+/// Damage can shorten the list of tables without making it unreadable. The
+/// table it lost then looks like one the store never had.
+#[test]
+fn a_table_that_damage_took_off_the_list_of_tables_is_noticed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("context.db");
+    let open = || Connection::open(&path).unwrap();
+    open()
+        .execute_batch("CREATE TABLE sessions (id TEXT); CREATE TABLE tags (id INTEGER);")
+        .unwrap();
+    check(&open()).unwrap();
+    // The list is one page here, the first. Its header, after the file's 100
+    // bytes, has the number of rows at offset 3.
+    let mut bytes = fs::read(&path).unwrap();
+    assert_eq!(bytes[103..105], [0, 2]);
+    bytes[104] = 1;
+    fs::write(&path, bytes).unwrap();
+    let tables: Vec<String> = open()
+        .prepare("SELECT name FROM sqlite_schema")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(tables, ["sessions"], "SQLite itself reads on");
+    check(&open()).unwrap_err();
+}
+
 #[test]
 fn the_check_covers_every_table_an_import_reads_and_its_indexes() {
     let mut covered = std::collections::BTreeSet::new();

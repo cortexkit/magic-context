@@ -930,6 +930,33 @@ mod tests {
         assert_eq!(state, ("closed".into(), 0));
     }
 
+    /// The review takes the categories of the project's own pack. Without a
+    /// tool that reads the files a pass with memories to look at is skipped.
+    #[tokio::test]
+    async fn a_pass_reviews_the_categories_of_the_projects_own_pack() {
+        for (category, expected) in [
+            ("test.desk:places", "skipped"),
+            ("swe:architecture", "nothing_to_do"),
+        ] {
+            let fixture = KeeperFixture::new(3);
+            fixture.db.with_connection(|conn| {
+                conn.execute("UPDATE memories SET category=?1", [category])
+                    .unwrap()
+            });
+            fixture.engine.see_project(
+                &fixture.db,
+                &fixture.project,
+                fixture._dir.path().to_str().unwrap(),
+                Arc::new(crate::memory_profile::desk_tests::desk_with_keeper()),
+                &fixture.settings,
+                now_ms(),
+            );
+            let client = Arc::new(Client::new(&["p/a"], &[]));
+            let (outcome, _, error, _) = fixture.run(&client).await;
+            assert_eq!(outcome, expected, "{category}: {error:?}");
+        }
+    }
+
     /// A pass whose copy fails leaves no plan: a reserved memory would wait
     /// for a session that never comes.
     #[tokio::test]
