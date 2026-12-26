@@ -281,6 +281,52 @@ fn record_folder_end(
 mod tests {
     use super::*;
 
+    /// Each docs run that waits carries on the budget of every run before it,
+    /// though the record of its folders follows the record of its wait.
+    #[test]
+    fn docs_runs_that_wait_twice_keep_the_first_runs_spend() {
+        const START: i64 = 1_800_000_000_000;
+        let mut conn = ContextDb::fresh_in_memory();
+        let owner = OwnerKey::project("test");
+        let task = "test:maintain-docs";
+        let kind = tasks::maintain_docs::KIND;
+        store::ensure_schedule(&conn, &owner, task, "0 5 * * *", START).unwrap();
+        store::due_at(&conn, &owner, task, START).unwrap();
+        let mut at = START;
+        let mut prior = None;
+        for tokens in [20, 5] {
+            let due = store::schedule_of(&conn, &owner, task).unwrap().unwrap();
+            let run = restart::start_run(&mut conn, &due, kind, "swe", at, "holder", 1).unwrap();
+            let reset = at + 60_000;
+            let mut end = RunEnd::default();
+            let waited = RunEnd {
+                outcome: "waiting".into(),
+                input_tokens: tokens,
+                batches: vec![json!({"wait_until": reset, "resumed_run": prior})],
+                ..RunEnd::default()
+            };
+            let skipped = RunEnd {
+                outcome: "skipped".into(),
+                ..RunEnd::default()
+            };
+            record_folder_end(&mut end, waited, &due, run, "/first");
+            record_folder_end(&mut end, skipped, &due, run, "/second");
+            let wait = Settled::Waiting {
+                until: reset,
+                reason: "full".into(),
+            };
+            store::finish_slot(&mut conn, &due, run, &end, &wait, at, "holder").unwrap();
+            prior = Some(run);
+            at = reset;
+        }
+        let due = store::schedule_of(&conn, &owner, task).unwrap().unwrap();
+        let third = restart::start_run(&mut conn, &due, kind, "swe", at, "holder", 1).unwrap();
+        assert_eq!(
+            store::resumed_budget(&conn, &due, third).unwrap().carry,
+            prior.map(|run| (run, 25))
+        );
+    }
+
     #[test]
     fn route_retry_provenance_requires_an_unambiguous_winning_folder() {
         let due = store::Due {

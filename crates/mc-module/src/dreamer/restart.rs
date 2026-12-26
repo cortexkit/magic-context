@@ -324,17 +324,28 @@ pub(super) fn history(
     task: &str,
     prior: i64,
 ) -> rusqlite::Result<History> {
+    // A docs run records each folder's end after the folder's wait, so the
+    // link to its predecessor is not always in the last entry.
+    let resumed = |batches: &str| {
+        format!(
+            "(SELECT json_extract({batches}, entry.fullkey || '.resumed_run')
+                FROM json_each({batches}) entry
+               WHERE json_extract({batches}, entry.fullkey || '.resumed_run') IS NOT NULL
+               ORDER BY entry.key DESC LIMIT 1)"
+        )
+    };
     conn.query_row(
-        "WITH RECURSIVE lineage(id, outcome, spent, predecessor, due_at) AS (
+        &format!(
+            "WITH RECURSIVE lineage(id, outcome, spent, predecessor, due_at) AS (
             SELECT id, outcome, input_tokens + output_tokens,
-                    CASE WHEN outcome IN ('waiting', 'pack_changed') THEN json_extract(batches_json, '$[#-1].resumed_run')
+                    CASE WHEN outcome IN ('waiting', 'pack_changed') THEN {first}
                        ELSE json_extract(batches_json, '$[0].scheduled_run.predecessor') END,
                    json_extract(batches_json, '$[0].scheduled_run.due_at')
               FROM dream_task_runs WHERE id = ?1 AND level = ?2 AND owner_id = ?3 AND task = ?4
                 AND outcome IN ('waiting', 'interrupted', 'pack_changed')
             UNION ALL
             SELECT r.id, r.outcome, r.input_tokens + r.output_tokens,
-                    CASE WHEN r.outcome IN ('waiting', 'pack_changed') THEN json_extract(r.batches_json, '$[#-1].resumed_run')
+                    CASE WHEN r.outcome IN ('waiting', 'pack_changed') THEN {next}
                         ELSE json_extract(r.batches_json, '$[0].scheduled_run.predecessor') END,
                    json_extract(r.batches_json, '$[0].scheduled_run.due_at')
               FROM lineage l JOIN dream_task_runs r ON r.id = l.predecessor
@@ -344,6 +355,9 @@ pub(super) fn history(
                    COALESCE(MAX(CASE WHEN id = ?1 THEN outcome = 'waiting' END), 0),
                    (SELECT due_at FROM lineage WHERE due_at IS NOT NULL ORDER BY id LIMIT 1)
               FROM lineage",
+            first = resumed("batches_json"),
+            next = resumed("r.batches_json"),
+        ),
         params![prior, owner.level, owner.owner_id, task],
         |row| {
             Ok(History {
