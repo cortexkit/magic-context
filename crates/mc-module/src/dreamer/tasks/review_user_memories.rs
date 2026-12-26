@@ -1082,6 +1082,9 @@ impl ReviewBatch {
         Ok(Some(memory))
     }
 
+    /// File observations as a new global memory. An observation describes the
+    /// person and not the project it was made in, so one from a project with a
+    /// private memory pack may also become a memory every chat reads.
     fn promote(
         &self,
         writes: &mut Writes<'_>,
