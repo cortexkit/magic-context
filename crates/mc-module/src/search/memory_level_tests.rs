@@ -79,6 +79,7 @@ fn scope<'a>(
         memory_reader: Default::default(),
         cutoff: i64::MAX,
         visible_messages: None,
+        visible_summaries: None,
         seen,
         memory_enabled: true,
         git_commits_enabled: false,

@@ -118,7 +118,7 @@ impl Fixture {
         self.handler.module.store_db().unwrap().with_connection(|conn| {
             for sql in [
                 "INSERT INTO compartments(session_id,harness,sequence,start_message,end_message,title,content,created_at)
-                 VALUES (?1,?2,1,1,1,'Summary','Text from the chat',1)",
+                 VALUES (?1,?2,1,1,1,'Summary','Text from the chat ' || replace(?1,'-',''),1)",
                 "INSERT INTO notes(session_id,harness,type,content,created_at,updated_at)
                  VALUES (?1,?2,'session','A note from the chat',1,1)",
                 "INSERT INTO historian_runs(session_id,harness,run_kind,status,created_at)
@@ -278,6 +278,12 @@ async fn assert_subagent_is_erased(preset: Preset, stamped: bool) {
     }
     f.seed_archive(session);
     f.seed_archive(HEAD);
+    let indexed = || {
+        f.handler.module.store_db().unwrap().with_connection(|conn| {
+        conn.query_row("SELECT count(*) FROM compartments_fts WHERE compartments_fts MATCH 'delegatedchat'", [], |row| row.get::<_, i64>(0)).unwrap()
+    })
+    };
+    assert_eq!(indexed(), 1);
     assert!(f.rows(session).0.iter().all(Option::is_some));
     assert!(f.rows(session).1.is_some());
     f.assert_archive_rows(session, 1);
@@ -292,6 +298,7 @@ async fn assert_subagent_is_erased(preset: Preset, stamped: bool) {
     assert_eq!(f.rows(session), ([None, None, None], None));
     assert!(f.stamps(session).is_empty());
     f.assert_archive_rows(session, 0);
+    assert_eq!(indexed(), 0);
     assert_eq!(f.rows(HEAD), head_before);
     f.assert_archive_rows(HEAD, 1);
     assert_eq!(

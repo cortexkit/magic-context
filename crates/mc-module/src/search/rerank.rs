@@ -283,6 +283,7 @@ pub struct Lanes {
     pub primer_vector: Vec<Hit>,
     pub message_fts: Vec<Hit>,
     pub chunk_vector: Vec<Hit>,
+    pub chunk_fts: Vec<Hit>,
     pub git_fts: Vec<Hit>,
     pub git_vector: Vec<Hit>,
     pub notes: Vec<Hit>,
@@ -305,19 +306,22 @@ pub fn key(hit: &Hit) -> String {
 /// At most [`POOL`] hits, best fused score first, ties in first-seen order.
 pub fn fuse(lanes: &Lanes) -> Vec<Hit> {
     let chunks: Vec<&super::sources::ChunkHit> = lanes
-        .chunk_vector
+        .chunk_fts
         .iter()
+        .take(LANE_LIMIT)
+        .chain(lanes.chunk_vector.iter().take(LANE_LIMIT))
         .filter_map(|hit| match hit {
             Hit::Chunk(chunk) => Some(chunk),
             _ => None,
         })
         .collect();
-    let ordered: [(&str, &Vec<Hit>); 9] = [
+    let ordered: [(&str, &Vec<Hit>); 10] = [
         ("memory_fts", &lanes.memory_fts),
         ("memory_vector", &lanes.memory_vector),
         ("primer_fts", &lanes.primer_fts),
         ("primer_vector", &lanes.primer_vector),
         ("message_fts", &lanes.message_fts),
+        ("chunk_fts", &lanes.chunk_fts),
         ("chunk_vector", &lanes.chunk_vector),
         ("git_fts", &lanes.git_fts),
         ("git_vector", &lanes.git_vector),
@@ -331,7 +335,11 @@ pub fn fuse(lanes: &Lanes) -> Vec<Hit> {
             let hit = match original {
                 Hit::Message(message) if name == "message_fts" => chunks
                     .iter()
-                    .find(|chunk| message.number >= chunk.start && message.number <= chunk.end)
+                    .find(|chunk| {
+                        !chunk.detached()
+                            && message.number >= chunk.start
+                            && message.number <= chunk.end
+                    })
                     .map_or_else(|| original.clone(), |chunk| Hit::Chunk((*chunk).clone())),
                 _ => original.clone(),
             };
@@ -501,10 +509,12 @@ pub(super) fn candidate_texts(
                         "compartment {} {session} @{}-{}",
                         chunk.compartment_id, chunk.start, chunk.end
                     );
-                    (
-                        chunk.title.clone(),
-                        chunk_text(conn, stored, chunk.window.0.max(chunk.start), chunk.window.1.min(chunk.end)),
-                    )
+                    let body = if chunk.match_type == "fts" {
+                        super::summary_words::candidate_body(conn, chunk.compartment_id, session)?
+                    } else {
+                        chunk_text(conn, stored, chunk.window.0.max(chunk.start), chunk.window.1.min(chunk.end))
+                    };
+                    (chunk.title.clone(), body)
                 }
             };
             Some(candidate_text(&location, &title, &body))

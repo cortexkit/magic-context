@@ -545,6 +545,11 @@ fn regenerate(stores: &[(&str, &Connection)]) -> String {
         ("context", "message_history_fts_idx", "deleted|the full-text index of message_history_fts; FTS5 removes the chat's entries when its rows go"),
         ("context", "message_history_fts_docsize", "deleted|the full-text index of message_history_fts; FTS5 removes the chat's entries when its rows go"),
         ("context", "message_history_fts_config", "unrelated|the message index's settings"),
+        ("context", "compartments_fts", "deleted|summary word rows removed by the compartments delete trigger"),
+        ("context", "compartments_fts_data", "deleted|the summary word index's segments, with the deleted summary's entries removed"),
+        ("context", "compartments_fts_idx", "deleted|the summary word index's segments, with the deleted summary's entries removed"),
+        ("context", "compartments_fts_docsize", "deleted|one row per indexed summary, removed with the summary"),
+        ("context", "compartments_fts_config", "unrelated|the summary word index's settings"),
         ("sessions", "owner_command_answers", "unrelated|answers to owner commands, not keyed by a chat"),
     ];
     let mut out = String::from(

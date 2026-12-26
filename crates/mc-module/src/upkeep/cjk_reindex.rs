@@ -8,8 +8,8 @@ use rusqlite::{params, types::Value, Connection, OptionalExtension, TransactionB
 
 use crate::{context_db::ContextDb, context_migrations::cjk_117::CURSOR};
 
-const SCAN_ROWS: usize = 200;
-const WRITE_HOLD: Duration = Duration::from_millis(25);
+pub(super) const SCAN_ROWS: usize = 200;
+pub(crate) const WRITE_HOLD: Duration = Duration::from_millis(25);
 const LOG_ROWS: usize = 100_000;
 
 pub(crate) fn spawn(path: PathBuf) {

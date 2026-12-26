@@ -1,7 +1,7 @@
 //! Bounded project upkeep for the module's own session-history vectors.
 
 use super::*;
-use crate::chunk_embedding::{self, FtsRow, Window};
+use crate::chunk_embedding::{self, FtsRow, Window, SUMMARY_WINDOW};
 use crate::storage_name::{rows_through, storage_of, StorageId, StorageName};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -91,8 +91,7 @@ struct Source {
     start: i64,
     end: i64,
     title: String,
-    p1: String,
-    content: String,
+    body: String,
     rows: Vec<FtsRow>,
 }
 
@@ -103,8 +102,9 @@ fn summary(conn: &Connection, id: i64) -> rusqlite::Result<Option<(Source, Stora
         .query_row(
             &format!(
                 "SELECT id, harness, session_id, start_message, end_message, title,
-                        COALESCE(p1, ''), content FROM compartments
+                        {} FROM compartments
                   WHERE id = ?1 AND NOT {}",
+                crate::context_migrations::summary_search_123::body("compartments"),
                 crate::preset::HistorySource::is_clean_slate("compartments"),
             ),
             [id],
@@ -116,8 +116,7 @@ fn summary(conn: &Connection, id: i64) -> rusqlite::Result<Option<(Source, Stora
                     start: row.get(3)?,
                     end: row.get(4)?,
                     title: row.get(5)?,
-                    p1: row.get(6)?,
-                    content: row.get(7)?,
+                    body: row.get(6)?,
                     rows: Vec::new(),
                 })
             },
@@ -209,7 +208,7 @@ fn stamp(
     }
     let all = serde_json::to_vec(&(
         (&source.harness, &source.session, source.start, source.end),
-        (&source.title, &source.p1, &source.content),
+        (&source.title, &source.body),
         (name.harness(), name.session()),
         messages,
         stored_windows(conn, source, project, model)?,
@@ -262,21 +261,6 @@ fn stored_windows(
         })?
         .collect();
     rows
-}
-
-fn current(
-    conn: &Connection,
-    source: &Source,
-    project: &str,
-    model: &str,
-    windows: &[Window],
-) -> rusqlite::Result<bool> {
-    let rows = stored_windows(conn, source, project, model)?;
-    Ok(rows.len() == windows.len()
-        && rows
-            .iter()
-            .zip(windows)
-            .all(|((index, hash), w)| *index == w.window_index && hash == &w.chunk_hash))
 }
 
 #[derive(Debug)]
@@ -494,40 +478,62 @@ async fn drain(
             store_cursor(last_id);
         }
         let raw = chunk_embedding::canonical_text(&snapshot.rows);
-        let text = if raw.is_empty() {
-            chunk_embedding::summary_fallback(&snapshot.title, &snapshot.p1, &snapshot.content)
-        } else {
-            raw
-        };
+        let limit = provider.chunk_max_input_tokens();
         // Lines numbered outside the summary's range can't be placed, so such
         // a text has no windows, like an empty one.
-        let windows = chunk_embedding::windows(
+        let mut windows =
+            chunk_embedding::windows(&raw, snapshot.start, snapshot.end, limit).unwrap_or_default();
+        let text = chunk_embedding::summary_fallback(&snapshot.title, &snapshot.body, "");
+        windows.extend(chunk_embedding::summary_window(
             &text,
             snapshot.start,
             snapshot.end,
-            provider.chunk_max_input_tokens(),
-        )
-        .unwrap_or_default();
-        let current = if windows.is_empty() {
-            Ok(true)
-        } else {
-            db.with_connection(|conn| current(conn, &snapshot, project, &model, &windows))
+            limit,
+            SUMMARY_WINDOW,
+        ));
+        let Ok(stored) =
+            db.with_connection(|conn| stored_windows(conn, &snapshot, project, &model))
+        else {
+            break ChunkStop::StoreError;
         };
-        if let Ok(true) = &current {
+        let missing: Vec<_> = windows
+            .iter()
+            .filter(|w| {
+                stored
+                    .binary_search_by_key(&w.window_index, |(index, _)| *index)
+                    .ok()
+                    .is_none_or(|at| stored[at].1 != w.chunk_hash)
+            })
+            .collect();
+        if missing.is_empty() && stored.len() == windows.len() {
             rounds.open.remove(&id);
             if let Some(stamp) = stamp {
                 rounds.up_to_date.insert(id, stamp);
             }
-        }
-        if !current.unwrap_or(true) {
+        } else {
+            // Before summaries had their own slot, a summary with no raw
+            // text could already have a vector for this exact input. Move
+            // that vector to its stable slot instead of sending it again.
+            let reused = missing.last().filter(|w| w.window_index == SUMMARY_WINDOW)
+                .and_then(|w| stored.iter().find(|(_, hash)| hash == &w.chunk_hash))
+                .and_then(|(index, hash)| db.with_connection(|conn| {
+                    conn.query_row(
+                        "SELECT vector FROM compartment_chunk_embeddings
+                         WHERE compartment_id=?1 AND project_path=?2 AND model_id=?3 AND window_index=?4
+                           AND chunk_hash=?5",
+                        params![snapshot.id, project, model, *index as i64, hash],
+                        |row| row.get::<_, Vec<u8>>(0),
+                    ).ok().and_then(|blob| crate::embedding::decode(&blob))
+                }));
+            let send = &missing[..missing.len() - usize::from(reused.is_some())];
             // Charge attempts, not saves: empty slots and concurrent edits
             // still spend provider capacity. Current hashes cost no attempt.
-            attempted += 1;
+            attempted += usize::from(!send.is_empty());
             // The request can take long, and a summary that keeps failing
             // must not be the first one again after a restart.
             store_cursor(last_id);
             let mut vectors = Vec::new();
-            for batch in windows.chunks(VECTOR_BATCH) {
+            for batch in send.chunks(VECTOR_BATCH) {
                 if now() >= deadline {
                     break 'scan ChunkStop::Deadline;
                 }
@@ -553,7 +559,8 @@ async fn drain(
                 };
                 vectors.extend(answer);
             }
-            if vectors.len() != windows.len() {
+            vectors.extend(reused);
+            if vectors.len() != missing.len() {
                 continue;
             }
             match save(
@@ -562,6 +569,7 @@ async fn drain(
                 &model,
                 &snapshot,
                 &windows,
+                &missing,
                 &vectors,
                 clock(),
                 owned,
@@ -610,6 +618,7 @@ fn save(
     model: &str,
     snapshot: &Source,
     windows: &[Window],
+    missing: &[&Window],
     vectors: &[Vec<f32>],
     now: i64,
     owned: &(impl Fn() -> Vec<(String, String)> + Sync),
@@ -623,40 +632,45 @@ fn save(
                 && source(conn, snapshot.id)?.as_ref() == Some(snapshot),
         )
     };
-    for (batch, vectors) in windows
+    let mut count = 0;
+    for (batch, vectors) in missing
         .chunks(VECTOR_BATCH)
         .zip(vectors.chunks(VECTOR_BATCH))
     {
         let blobs: Vec<_> = vectors.iter().map(|v| encode(v)).collect();
-        let written = db.with_connection(|conn| -> rusqlite::Result<bool> {
+        let written = db.with_connection(|conn| -> rusqlite::Result<Option<usize>> {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             if !valid(&tx)? {
-                return Ok(false);
+                return Ok(None);
             }
-            if batch[0].window_index == 0 && current(&tx, snapshot, project, model, windows)? {
-                return Ok(false);
-            }
-            tx.execute(
-                "DELETE FROM compartment_chunk_embeddings WHERE compartment_id = ?1 AND model_id = ?2
-                   AND window_index BETWEEN ?3 AND ?4",
-                params![snapshot.id, model, batch[0].window_index as i64, batch.last().unwrap().window_index as i64],
-            )?;
+            let mut written = 0;
             for ((w, vector), blob) in batch.iter().zip(vectors).zip(blobs) {
-                tx.execute(
+                written += tx.execute(
                     "INSERT INTO compartment_chunk_embeddings
                      (compartment_id, session_id, project_path, harness, window_index, start_ordinal, end_ordinal, chunk_hash, model_id, dims, vector, created_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                      ON CONFLICT(compartment_id, model_id, window_index) DO UPDATE SET
+                        session_id=excluded.session_id, project_path=excluded.project_path,
+                        harness=excluded.harness, start_ordinal=excluded.start_ordinal,
+                        end_ordinal=excluded.end_ordinal, chunk_hash=excluded.chunk_hash,
+                        dims=excluded.dims, vector=excluded.vector, created_at=excluded.created_at
+                      WHERE chunk_hash <> excluded.chunk_hash OR project_path <> excluded.project_path",
                     params![snapshot.id, snapshot.session, project, snapshot.harness, w.window_index as i64,
                         w.start_ordinal, w.end_ordinal, w.chunk_hash, model, vector.len() as i64, blob, now],
                 )?;
             }
             tx.commit()?;
-            Ok(true)
+            Ok(Some(written))
         })?;
-        if !written {
+        let Some(written) = written else {
             return Ok(0);
-        }
+        };
+        count += written;
     }
+    let has_summary_slot = windows
+        .last()
+        .is_some_and(|w| w.window_index == SUMMARY_WINDOW);
+    let contiguous = windows.len() - usize::from(has_summary_slot);
     loop {
         let deleted = db.with_connection(|conn| -> rusqlite::Result<Option<usize>> {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -664,15 +678,15 @@ fn save(
             let count = tx.execute(
                 "DELETE FROM compartment_chunk_embeddings WHERE id IN (
                    SELECT id FROM compartment_chunk_embeddings WHERE compartment_id = ?1 AND model_id = ?2
-                     AND window_index >= ?3 LIMIT ?4)",
-                params![snapshot.id, model, windows.len() as i64, VECTOR_BATCH as i64],
+                      AND window_index >= ?3 AND (?5 = 0 OR window_index <> ?6) LIMIT ?4)",
+                params![snapshot.id, model, contiguous as i64, VECTOR_BATCH as i64, has_summary_slot, SUMMARY_WINDOW as i64],
             )?;
             tx.commit()?;
             Ok(Some(count))
         })?;
         match deleted {
             Some(VECTOR_BATCH) => continue,
-            Some(_) => return Ok(windows.len()),
+            Some(_) => return Ok(count),
             None => return Ok(0),
         }
     }

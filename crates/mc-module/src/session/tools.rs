@@ -586,6 +586,11 @@ impl Session {
                     .map(|entry| entry.ordinal as i64)
                     .collect()
             }),
+            visible_summaries: match self.unconfirmed.first() {
+                Some(pending) => pending.before.baseline.as_ref(),
+                None => self.baseline.as_ref(),
+            }
+            .map(|head| &head.summary_items),
             seen: self
                 .baseline
                 .as_ref()

@@ -154,6 +154,7 @@ fn an_older_build_refuses_the_store_and_leaves_it_alone() {
         .unwrap();
     set(&conn, ("broca", "new"), &StorageName::own("pi", "chat")).unwrap();
     drop(conn);
+    crate::context_db::rollback_context_123(&path).unwrap();
     rollback_context_122(&path).unwrap();
     for rollback in [check_rollback_context_121, rollback_context_121] {
         let refused = rollback(&path).unwrap_err();
@@ -179,6 +180,7 @@ fn rollback_121_restores_the_older_schema_also_while_a_retire_fence_stands() {
                 && sql.contains("chat_storage_names")));
     });
     drop(db);
+    crate::context_db::rollback_context_123(&path).unwrap();
     rollback_context_122(&path).unwrap();
     check_rollback_context_121(&path).unwrap();
     rollback_context_121(&path).unwrap();

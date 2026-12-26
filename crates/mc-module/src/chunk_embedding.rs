@@ -1,10 +1,11 @@
 //! The standalone plugin's canonical history text and chunk windows.
 //!
-//! Raw indexed conversation is the source; the title and most detailed summary
-//! tier (p1) are a fallback only when the ordinal-to-FTS rowid mapping is
-//! complete and the span has no indexable conversation.
+//! The raw conversation and the summary use the same vector lane.
 
 use sha2::{Digest, Sha256};
+
+/// A separate slot so revising the summary cannot renumber raw windows.
+pub(crate) const SUMMARY_WINDOW: usize = i32::MAX as usize;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -106,6 +107,44 @@ fn window(text: String, start: i64, end: i64, index: usize) -> Window {
         end_ordinal: end,
         window_index: index,
     }
+}
+
+/// Fit the title and body into one window. Summary text can quote numbered
+/// lines, but those aren't ordinal boundaries of this window.
+pub(crate) fn summary_window(
+    text: &str,
+    start: i64,
+    end: i64,
+    max_tokens: u64,
+    index: usize,
+) -> Option<Window> {
+    use mc_tokenizer::estimate_tokens as tokens;
+    let text = text
+        .split('\n')
+        .map(trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if end < start || text.is_empty() {
+        return None;
+    }
+    let budget = ((max_tokens.max(1) as f64 * 0.9).floor() as usize).max(1);
+    if tokens(&text) <= budget {
+        return Some(window(text, start, end, index));
+    }
+    let mut lo = 0;
+    let mut hi = text.len();
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let prefix = text.floor_char_boundary(mid);
+        if tokens(&text[..prefix]) <= budget {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let prefix = trim(&text[..text.floor_char_boundary(lo)]);
+    (!prefix.is_empty()).then(|| window(prefix.to_owned(), start, end, index))
 }
 
 pub(crate) fn windows(text: &str, start: i64, end: i64, max_tokens: u64) -> Option<Vec<Window>> {

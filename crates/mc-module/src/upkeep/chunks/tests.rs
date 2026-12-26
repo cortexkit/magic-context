@@ -549,7 +549,7 @@ async fn upkeep_chunk_rows_match_search_and_leave_standalone_sessions_untouched(
             [own], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)),
         ).unwrap();
         assert_eq!((&fields.0, &fields.1, &fields.2), (&"managed".to_string(), &"project".to_string(), &"opencode".to_string()));
-        assert_eq!((fields.3, fields.4, fields.5), (0, 1, 3));
+        assert_eq!((fields.3, fields.4, fields.5), (SUMMARY_WINDOW as i64, 1, 3));
         assert_eq!(fields.6, model);
         assert_eq!(fields.7, 2);
         assert_eq!(fields.9, 1234);
@@ -573,11 +573,18 @@ async fn upkeep_changed_summary_replaces_windows_and_deletes_surplus() {
     );
     let (provider, inputs) = endpoint(Box::new(|| {})).await;
     let owned = || vec![("opencode".into(), "managed".into())];
+    db.with_connection(|conn| conn.execute(
+        "WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<20)
+         INSERT INTO compartment_chunk_embeddings(compartment_id, session_id, project_path, harness, window_index, start_ordinal, end_ordinal, chunk_hash, model_id, dims, vector, created_at)
+         SELECT ?1, 'managed', 'project', 'opencode', i, 1, 3, 'old fallback', ?2, 2, ?3, 0 FROM n",
+        params![own, provider.chunk_model_id(), encode(&[1., 0.])],
+    ).unwrap());
     let first = upkeep(&db, Some(provider.clone()), &owned)
         .await
         .chunks_embedded;
-    assert!(first > VECTOR_BATCH);
-    assert_eq!(inputs.lock().unwrap()[0].len(), VECTOR_BATCH);
+    assert_eq!(first, 1);
+    assert_eq!(inputs.lock().unwrap()[0].len(), 1);
+    assert_eq!(row_dump(&db, own).len(), 1);
     let old = row_dump(&db, own);
     db.with_connection(|conn| {
         conn.execute(
@@ -610,7 +617,8 @@ async fn upkeep_does_not_save_a_summary_edited_during_http() {
     let (provider, _) = endpoint(Box::new(move || {
         requests += 1;
         // A second connection can take the write lock while the request is in flight.
-        let conn = Connection::open(&path).unwrap();
+        let conn =
+            crate::context_db::open_connection(&path, rusqlite::OpenFlags::default()).unwrap();
         let tx = conn.unchecked_transaction().unwrap();
         if requests == 2 {
             tx.execute(
@@ -695,9 +703,9 @@ async fn upkeep_revalidates_managed_session_scope_after_http() {
 }
 
 #[tokio::test]
-async fn upkeep_uses_mapped_raw_conversation_before_summary_fallback() {
+async fn upkeep_adds_and_replaces_the_summary_window_without_reembedding_current_raw() {
     let (_dir, db) = database();
-    let own = compartment(&db, "managed", "Do not embed this paraphrase.");
+    let own = compartment(&db, "managed", "First summary paraphrase.");
     db.with_connection(|conn| {
         conn.execute("UPDATE message_fts_rowid_map_backfill_state SET completed = 0", []).unwrap();
         for (ordinal, role, text) in [(1, "user", "  Find\n the history. "), (2, "user", "Group adjacent roles."), (3, "assistant", "Read the raw chunks.")] {
@@ -708,6 +716,14 @@ async fn upkeep_uses_mapped_raw_conversation_before_summary_fallback() {
         }
     });
     let (provider, inputs) = endpoint(Box::new(|| {})).await;
+    let raw = "[1-2] U: Find the history. / Group adjacent roles.\n[3] A: Read the raw chunks.";
+    // A row at the raw slot as an older build would have left it.
+    db.with_connection(|conn| conn.execute(
+        "INSERT INTO compartment_chunk_embeddings(compartment_id, session_id, project_path, harness, window_index, start_ordinal, end_ordinal, chunk_hash, model_id, dims, vector, created_at)
+         VALUES (?1, 'managed', 'project', 'opencode', 0, 1, 3, ?2, ?3, 2, ?4, 17)",
+        params![own, format!("{:x}", Sha256::digest(raw.as_bytes())), provider.chunk_model_id(), encode(&[1., 0.])],
+    ).unwrap());
+    let raw_before = row_dump(&db, own)[0].clone();
     let owned = || vec![("opencode".into(), "managed".into())];
     assert_eq!(
         upkeep(&db, Some(provider.clone()), &owned)
@@ -717,9 +733,29 @@ async fn upkeep_uses_mapped_raw_conversation_before_summary_fallback() {
     );
     assert_eq!(
         inputs.lock().unwrap()[0],
-        vec!["[1-2] U: Find the history. / Group adjacent roles.\n[3] A: Read the raw chunks."]
+        vec!["History\nFirst summary paraphrase."]
+    );
+    assert_eq!(row_dump(&db, own).len(), 2);
+    assert_eq!(row_dump(&db, own)[0], raw_before);
+    db.with_connection(|conn| {
+        conn.execute(
+            "UPDATE compartments SET p1='Second summary paraphrase.' WHERE id=?1",
+            [own],
+        )
+        .unwrap()
+    });
+    assert_eq!(
+        upkeep(&db, Some(provider.clone()), &owned)
+            .await
+            .chunks_embedded,
+        1
+    );
+    assert_eq!(
+        inputs.lock().unwrap()[1],
+        vec!["History\nSecond summary paraphrase."]
     );
     let first = row_dump(&db, own);
+    assert_eq!(first[0], raw_before);
     db.with_connection(|conn| {
         conn.execute("UPDATE message_history_fts SET content = 'Changed raw text.' WHERE session_id = 'managed' AND message_ordinal = 3", []).unwrap();
         conn.execute("DELETE FROM message_fts_rowid_map WHERE session_id = 'managed' AND message_ordinal = 3", []).unwrap();
@@ -734,7 +770,9 @@ async fn upkeep_uses_mapped_raw_conversation_before_summary_fallback() {
     db.with_connection(|conn| conn.execute("INSERT INTO message_fts_rowid_map(session_id, message_ordinal, fts_rowid) SELECT 'managed', 3, rowid FROM message_history_fts WHERE session_id = 'managed' AND message_ordinal = 3", []).unwrap());
     assert_eq!(upkeep(&db, Some(provider), &owned).await.chunks_embedded, 1);
     assert_ne!(row_dump(&db, own), first);
-    assert!(inputs.lock().unwrap()[1][0].ends_with("[3] A: Changed raw text."));
+    assert_eq!(inputs.lock().unwrap()[2].len(), 1);
+    assert!(inputs.lock().unwrap()[2][0].ends_with("[3] A: Changed raw text."));
+    assert_eq!(row_dump(&db, own)[1], first[1]);
 }
 
 /// A chat that switched harness is embedded from the messages stored under

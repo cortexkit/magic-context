@@ -431,6 +431,7 @@ fn search<T>(chat: &Chat, read: impl FnOnce(&mut Connection, &crate::search::Sco
         memory_reader: Default::default(),
         cutoff: i64::MAX,
         visible_messages: None,
+        visible_summaries: None,
         seen: &seen,
         memory_enabled: true,
         git_commits_enabled: false,

@@ -239,6 +239,7 @@ pub(crate) fn scope<'a>(
         memory_reader: Default::default(),
         cutoff,
         visible_messages: None,
+        visible_summaries: None,
         seen,
         memory_enabled: true,
         git_commits_enabled: true,

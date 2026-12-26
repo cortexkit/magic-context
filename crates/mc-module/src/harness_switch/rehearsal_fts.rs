@@ -28,6 +28,7 @@ pub(super) enum Kind {
     Internal,
     External(&'static str),
     PartialExternal(&'static str),
+    Contentless,
 }
 
 const INDEXES: &[(&str, Kind)] = &[
@@ -35,11 +36,12 @@ const INDEXES: &[(&str, Kind)] = &[
     ("git_commits_fts", Kind::Internal),
     ("primers_fts", Kind::External("primers")),
     ("memories_fts", Kind::PartialExternal("memories")),
+    ("compartments_fts", Kind::Contentless),
 ];
 
 impl Kind {
     pub(super) fn postings(self, level: Level) -> bool {
-        level == Level::Postings || matches!(self, Self::PartialExternal(_))
+        level == Level::Postings || matches!(self, Self::PartialExternal(_) | Self::Contentless)
     }
 }
 
@@ -66,12 +68,15 @@ pub(super) fn inventory(conn: &Connection, store: &str) -> Result<BTreeMap<&'sta
             .chars()
             .filter(|ch| !ch.is_whitespace())
             .collect();
-        if contentful {
+        if contentful && !matches!(kind, Kind::Contentless) {
             kind = Kind::Internal;
         }
         let matches_layout = compact.contains("usingfts5(")
             && match kind {
                 Kind::Internal => !compact.contains("content="),
+                Kind::Contentless => {
+                    compact.contains("content=''") && !compact.contains("contentless_delete=1")
+                }
                 Kind::External(content) | Kind::PartialExternal(content) => {
                     compact.contains(&format!("content='{content}'"))
                         && compact.contains("content_rowid='id'")

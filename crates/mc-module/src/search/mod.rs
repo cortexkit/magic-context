@@ -17,6 +17,7 @@ pub mod messages;
 pub mod rerank;
 pub mod sources;
 pub(crate) mod stop;
+mod summary_words;
 pub mod text;
 
 #[cfg(test)]
@@ -74,6 +75,8 @@ pub struct Scope<'a> {
     /// Without summaries, visibility follows the applied part edits rather
     /// than a single history boundary.
     pub visible_messages: Option<BTreeSet<i64>>,
+    /// Attribution for the applied history head, not an unconfirmed view.
+    pub visible_summaries: Option<&'a crate::summary::head::SummaryItems>,
     /// The memory text the model's view shows in full, by memory id. A
     /// memory whose current text it shows is left out of the results.
     pub seen: &'a BTreeMap<i64, String>,
@@ -112,6 +115,7 @@ pub struct OwnedScope {
     memory_reader: MemoryReader,
     pub cutoff: i64,
     pub visible_messages: Option<BTreeSet<i64>>,
+    pub visible_summaries: Option<crate::summary::head::SummaryItems>,
     pub seen: BTreeMap<i64, String>,
     pub memory_enabled: bool,
     pub git_commits_enabled: bool,
@@ -130,6 +134,7 @@ impl OwnedScope {
             memory_reader: scope.memory_reader.clone(),
             cutoff: scope.cutoff,
             visible_messages: scope.visible_messages.clone(),
+            visible_summaries: scope.visible_summaries.cloned(),
             seen: scope.seen.clone(),
             memory_enabled: scope.memory_enabled,
             git_commits_enabled: scope.git_commits_enabled,
@@ -148,6 +153,7 @@ impl OwnedScope {
             memory_reader: self.memory_reader.clone(),
             cutoff: self.cutoff,
             visible_messages: self.visible_messages.clone(),
+            visible_summaries: self.visible_summaries.as_ref(),
             seen: &self.seen,
             memory_enabled: self.memory_enabled,
             git_commits_enabled: self.git_commits_enabled,
@@ -827,11 +833,16 @@ pub(crate) fn wants_meaning(input: &Value, scope: &OwnedScope) -> bool {
 /// plugin does: a message inside a summary's range adds its rank to that
 /// summary and lends it its text as the snippet, instead of being listed on
 /// its own. Fusion only orders and trims; each hit keeps its own score.
-fn fuse_history(messages: Vec<MessageHit>, chunks: Vec<ChunkHit>, limit: usize) -> Vec<Hit> {
-    if chunks.is_empty() {
+fn fuse_history(
+    messages: Vec<MessageHit>,
+    words: &[ChunkHit],
+    chunks: Vec<ChunkHit>,
+    limit: usize,
+) -> Vec<Hit> {
+    if chunks.is_empty() && words.is_empty() {
         return messages.into_iter().map(Hit::Message).collect();
     }
-    if messages.is_empty() {
+    if messages.is_empty() && words.is_empty() {
         return chunks.into_iter().map(Hit::Chunk).collect();
     }
     struct Fused {
@@ -857,18 +868,21 @@ fn fuse_history(messages: Vec<MessageHit>, chunks: Vec<ChunkHit>, limit: usize) 
         ));
         fused.len() - 1
     }
-    for (rank, chunk) in chunks.iter().enumerate() {
-        add(
-            &mut fused,
-            format!("compartment:{}", chunk.compartment_id),
-            Hit::Chunk(chunk.clone()),
-            1.0 / (RRF_K + rank as f64),
-            chunk.start,
-        );
+    for lane in [words, &chunks] {
+        for (rank, chunk) in lane.iter().enumerate() {
+            add(
+                &mut fused,
+                format!("compartment:{}", chunk.compartment_id),
+                Hit::Chunk(chunk.clone()),
+                1.0 / (RRF_K + rank as f64),
+                chunk.start,
+            );
+        }
     }
+    let mut counted = BTreeSet::new();
     for (rank, message) in messages.into_iter().enumerate() {
         let contribution = 1.0 / (RRF_K + rank as f64);
-        let containing = chunks.iter().find(|chunk| {
+        let containing = words.iter().chain(&chunks).find(|chunk| {
             !chunk.detached() && message.number >= chunk.start && message.number <= chunk.end
         });
         let Some(chunk) = containing else {
@@ -880,7 +894,11 @@ fn fuse_history(messages: Vec<MessageHit>, chunks: Vec<ChunkHit>, limit: usize) 
             &mut fused,
             format!("compartment:{}", chunk.compartment_id),
             Hit::Chunk(chunk.clone()),
-            contribution,
+            if words.is_empty() || counted.insert(chunk.compartment_id) {
+                contribution
+            } else {
+                0.0
+            },
             chunk.start,
         );
         let entry = &mut fused[at].1;
@@ -989,6 +1007,7 @@ fn collect(
         tier
     };
     let mut hits: Vec<Hit> = Vec::new();
+    let mut fused_history = Vec::new();
     if owners.any() && active("memory") && scope.memory_enabled {
         let mut halves = lanes.is_some().then(sources::Halves::default);
         let (found, suppressed) = sources::search_memories_with_suppression(
@@ -1080,6 +1099,14 @@ fn collect(
         go_on()?;
         let found = depths.next().unwrap_or_default();
         let deeper = depths.next().unwrap_or_default();
+        let words = if explicit {
+            let words = summary_words::search(conn, scope, name.as_ref(), query, dates, lane_tier);
+            stamps.mark("summary_fts");
+            go_on()?;
+            words
+        } else {
+            Vec::new()
+        };
         let chunks = match (scope.semantic, project) {
             (Some(semantic), Some(project)) => {
                 let chunks = sources::search_chunks(
@@ -1109,9 +1136,19 @@ fn collect(
                 .cloned()
                 .map(Hit::Chunk)
                 .collect();
+            lanes.chunk_fts = words
+                .iter()
+                .take(rerank::LANE_LIMIT)
+                .cloned()
+                .map(Hit::Chunk)
+                .collect();
         }
         go_on()?;
-        hits.extend(fuse_history(found, chunks, tier));
+        let history = fuse_history(found, &words, chunks, tier);
+        if !words.is_empty() {
+            fused_history.clone_from(&history);
+        }
+        hits.extend(history);
     }
     if let Some(project) = project.filter(|_| active("git_commit") && scope.git_commits_enabled) {
         let mut halves = lanes.is_some().then(sources::Halves::default);
@@ -1153,6 +1190,16 @@ fn collect(
         stamps.mark("note");
     }
     hits.sort_by(compare);
+    // Keep the cross-source slots chosen by the boosted scores, but rank the
+    // history results in those slots by their three lanes' reciprocal ranks.
+    if !fused_history.is_empty() {
+        let mut history = fused_history.into_iter();
+        for hit in &mut hits {
+            if matches!(hit, Hit::Message(_) | Hit::Chunk(_)) {
+                *hit = history.next().expect("one ranked hit per history slot");
+            }
+        }
+    }
     hits.truncate(limit);
     Ok(hits)
 }
@@ -1636,6 +1683,7 @@ mod tests {
                 memory_reader: Default::default(),
                 cutoff: 0,
                 visible_messages: None,
+                visible_summaries: None,
                 seen: &seen,
                 memory_enabled,
                 git_commits_enabled: false,

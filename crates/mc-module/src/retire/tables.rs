@@ -126,6 +126,11 @@ const SOME_STAY: ChatRows = ChatRows::SomeStay;
 /// tables, which `Store::clear_session` empties for each of the chat's
 /// `(runner, harness)` holders.
 pub(crate) const DELETED_ELSEWHERE: &[(&str, &str, ChatRows)] = &[
+    // The trigger on compartments removes the indexed row and its postings.
+    ("context", "compartments_fts", ALL),
+    ("context", "compartments_fts_docsize", ALL),
+    ("context", "compartments_fts_data", SOME_STAY),
+    ("context", "compartments_fts_idx", SOME_STAY),
     // One row per indexed message: the chat's go.
     ("context", "message_history_fts_content", ALL),
     ("context", "message_history_fts_docsize", ALL),

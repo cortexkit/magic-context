@@ -126,6 +126,7 @@ fn rollback_118_drops_only_queued_agent_sends_and_restores_the_117_capture_rules
         (agent, project)
     });
     drop(db);
+    crate::context_db::rollback_context_123(&path).unwrap();
     crate::context_db::rollback_context_122(&path).unwrap();
     crate::context_db::rollback_context_121(&path).unwrap();
     crate::context_db::rollback_context_120(&path).unwrap();

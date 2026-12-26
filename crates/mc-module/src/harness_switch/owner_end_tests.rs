@@ -67,7 +67,8 @@ fn operator(path: &Path, list: &Value) -> Result<Moved, String> {
 fn seed_plugin(path: &Path, plugin: &SessionRef) {
     ContextDb::create_for_tests(&path.join("context.db")).unwrap();
     Store::open(&path.join("sessions.db")).unwrap();
-    let conn = Connection::open(path.join("context.db")).unwrap();
+    let conn =
+        crate::context_db::open_connection(&path.join("context.db"), Default::default()).unwrap();
     for (sequence, start, end, first, last) in [(1, 1, 2, 1, 2), (2, 3, 4, 4, 5), (3, 5, 5, 7, 7)] {
         conn.execute(
             "INSERT INTO compartments(session_id,harness,sequence,start_message,end_message,start_message_id,end_message_id,title,content,p1,created_at)
@@ -326,7 +327,7 @@ async fn legacy_owner_ends_survive_a_round_trip() {
     let returned = name("broca", "returned");
     seed_plugin(service_dir.path(), &plugin);
     let context = service_dir.path().join("context.db");
-    let conn = Connection::open(&context).unwrap();
+    let conn = crate::context_db::open_connection(&context, Default::default()).unwrap();
     // Split the first plugin range so the import writes a one-caller summary
     // between an exact first summary and the remaining summaries.
     conn.execute_batch(
@@ -422,6 +423,37 @@ async fn legacy_owner_ends_survive_a_round_trip() {
                 ]
             );
             assert!(endpoints(path, from).is_empty());
+            let mut conn =
+                crate::context_db::open_connection(&path.join("context.db"), Default::default())
+                    .unwrap();
+            for (chat, found) in [(to, true), (from, false)] {
+                let result = crate::search::run(
+                    &mut conn,
+                    &crate::search::Scope {
+                        harness: &chat.harness,
+                        session: &chat.session,
+                        project: None,
+                        workspace: None,
+                        agent: None,
+                        memory_reader: Default::default(),
+                        cutoff: i64::MAX,
+                        visible_messages: None,
+                        visible_summaries: None,
+                        seen: &Default::default(),
+                        memory_enabled: false,
+                        git_commits_enabled: false,
+                        git_repository: None,
+                        semantic: None,
+                    },
+                    &json!({"query":"Carried summary", "sources":["message"]}),
+                )
+                .unwrap();
+                assert_eq!(
+                    result.contains("match=fts title=Carried summary"),
+                    found,
+                    "{result}"
+                );
+            }
             assert_search(path, to, from == &away);
             assert_saved_cut(path, to, false);
         }

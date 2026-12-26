@@ -676,6 +676,11 @@ pub const NOT_MOVED: &[NotMoved] = &[
         install: Install::DeletedOnOtherLineage(Id, "the discarded chat's lease cannot hold the restored chat"),
     },
     NotMoved {
+        name: "compartments_fts",
+        reason: SEARCH_INDEX,
+        install: Install::Untouched("the compartments triggers remove old postings and index the incoming summaries"),
+    },
+    NotMoved {
         name: "compression_depth",
         reason: HOST_STATE,
         install: Install::DeletedOnOtherLineage(HarnessAndId, "depth refers to the discarded ordinals"),

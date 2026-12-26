@@ -392,6 +392,28 @@ fn run_cli(mut args: &[OsString], started: tokio::time::Instant) -> CliResult {
                 }
             }
         }
+        Command::Rollback123 => {
+            let (path, check) = match rollback_args(args.iter().cloned()) {
+                Ok(parsed) => parsed,
+                Err(error) => return Ok(usage_error(command, error)),
+            };
+            use mc_module::context_db;
+            let result = if check {
+                context_db::check_rollback_context_123(&path)
+            } else {
+                context_db::rollback_context_123(&path)
+            };
+            match result {
+                Ok(()) if check => {
+                    println!("{}: would downgrade schema 123 to 122", path.display())
+                }
+                Ok(()) => println!("{}: downgraded schema 123 to 122", path.display()),
+                Err(error) => {
+                    eprintln!("ck-mc rollback-context-123: {}: {error}", path.display());
+                    return Ok(ExitCode::FAILURE);
+                }
+            }
+        }
         Command::Doctor | Command::DoctorManifest | Command::DoctorCheck | Command::DoctorFix => {
             return Ok(mc_module::doctor::run(&original_args[1..]))
         }
@@ -1137,6 +1159,7 @@ mod rollback_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mc.db");
         drop(ContextDb::create(&path).unwrap());
+        mc_module::context_db::rollback_context_123(&path).unwrap();
         mc_module::context_db::rollback_context_122(&path).unwrap();
         mc_module::context_db::rollback_context_121(&path).unwrap();
         mc_module::context_db::rollback_context_120(&path).unwrap();
@@ -1261,6 +1284,7 @@ mod tests {
             "rollback-context-120",
             "rollback-context-121",
             "rollback-context-122",
+            "rollback-context-123",
             "rollback-context-117",
             "rollback-context-116",
             "rollback-context-115",

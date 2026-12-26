@@ -1,0 +1,134 @@
+//! Migration 123: a derived word index of the history summaries.
+
+use std::path::Path;
+
+use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
+
+use super::{live_schema_version, moved_numbers_122, open_rollback_store};
+
+pub(crate) const VERSION: i64 = 123;
+pub(crate) const CURSOR: &str = "compartments_fts_backfill";
+
+/// Old flat summaries have `content` instead of P1. A partly populated row
+/// may have neither but still carry a shorter tier.
+pub(crate) fn body(row: &str) -> String {
+    let columns = ["p1", "content", "p2", "p3", "p4"]
+        .map(|column| format!("NULLIF(trim({row}.{column}), '')"));
+    format!("COALESCE({}, '')", columns.join(", "))
+}
+
+// Match the chat inside FTS, not after reading hits for every other chat.
+// The separators are outside hex; the final digit prevents Porter stemming.
+pub(crate) const SCOPE: &str = "'h' || hex(%h) || 'x' || hex(%s) || '0'";
+
+pub(crate) fn insert_values(row: &str) -> String {
+    let scope = SCOPE
+        .replace("%h", &format!("{row}.harness"))
+        .replace("%s", &format!("{row}.session_id"));
+    format!(
+        "{row}.id, mc_cjk_split({row}.title), mc_cjk_split({}), {scope}",
+        body(row)
+    )
+}
+
+pub(super) fn upgrade(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    let values = insert_values("new");
+    let old_values = insert_values("old");
+    // FTS5 can remove postings securely when given the old tokens. With
+    // contentless_delete=1 it would leave those postings on disk until merge.
+    let remove = format!(
+        "INSERT INTO compartments_fts(compartments_fts, rowid, title, body, chat)
+         SELECT 'delete', {old_values}
+          WHERE EXISTS (SELECT 1 FROM compartments_fts_docsize WHERE id = old.id);"
+    );
+    tx.execute_batch(&format!(
+        "CREATE VIRTUAL TABLE compartments_fts USING fts5(
+             title, body, chat, content='', tokenize='porter unicode61');
+         INSERT INTO compartments_fts(compartments_fts, rank) VALUES ('secure-delete', 1);
+         CREATE TRIGGER compartments_fts_insert AFTER INSERT ON compartments BEGIN
+             INSERT INTO compartments_fts(rowid, title, body, chat) VALUES ({values});
+         END;
+         CREATE TRIGGER compartments_fts_delete AFTER DELETE ON compartments BEGIN
+             {remove}
+         END;
+         CREATE TRIGGER compartments_fts_update
+         AFTER UPDATE OF id, title, p1, p2, p3, p4, content, harness, session_id ON compartments
+         WHEN old.id IS NOT new.id OR old.title IS NOT new.title
+           OR old.harness IS NOT new.harness OR old.session_id IS NOT new.session_id
+           OR {old_body} IS NOT {new_body}
+         BEGIN
+             {remove}
+             INSERT INTO compartments_fts(rowid, title, body, chat) VALUES ({values});
+         END;",
+        old_body = body("old"),
+        new_body = body("new"),
+    ))?;
+    tx.execute(
+        "INSERT INTO schema_migrations_meta(key, value)
+         SELECT ?1, '0' WHERE EXISTS (SELECT 1 FROM compartments)",
+        [CURSOR],
+    )?;
+    Ok(())
+}
+
+fn check(conn: &Connection) -> Result<(), String> {
+    let found = live_schema_version(conn).map_err(|error| error.to_string())?;
+    if found != VERSION {
+        return Err(format!("expected schema version {VERSION}, found {found}"));
+    }
+    let parent: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = ?1)",
+            [moved_numbers_122::VERSION],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    if !parent {
+        return Err("schema migration 122 is missing".into());
+    }
+    Ok(())
+}
+
+/// Check whether the offline rollback from 123 to 122 can run.
+pub fn check_rollback_context_123(path: &Path) -> Result<(), String> {
+    let mut conn = open_rollback_store(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let tx = conn.transaction().map_err(|error| error.to_string())?;
+    check(&tx)
+}
+
+/// Downgrade to 122, dropping the words and vectors derived from summaries.
+pub fn rollback_context_123(path: &Path) -> Result<(), String> {
+    let _serving = crate::serving_lock::try_acquire(path)?;
+    let mut conn = open_rollback_store(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| error.to_string())?;
+    check(&tx)?;
+    tx.execute_batch(
+        "DROP TRIGGER compartments_fts_insert;
+         DROP TRIGGER compartments_fts_delete;
+         DROP TRIGGER compartments_fts_update;
+         DROP TABLE compartments_fts;",
+    )
+    .map_err(|error| error.to_string())?;
+    tx.execute(
+        "DELETE FROM schema_migrations_meta WHERE key = ?1",
+        [CURSOR],
+    )
+    .map_err(|error| error.to_string())?;
+    tx.execute(
+        "DELETE FROM compartment_chunk_embeddings WHERE window_index = ?1",
+        [crate::chunk_embedding::SUMMARY_WINDOW as i64],
+    )
+    .map_err(|error| error.to_string())?;
+    tx.execute(
+        "DELETE FROM schema_migrations WHERE version = ?1",
+        [VERSION],
+    )
+    .map_err(|error| error.to_string())?;
+    tx.commit().map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+#[path = "context_migrations_123_tests.rs"]
+mod tests;

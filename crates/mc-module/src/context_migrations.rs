@@ -32,6 +32,8 @@ pub(crate) mod removal_119;
 pub(crate) mod removal_120;
 #[path = "context_migrations_121.rs"]
 pub(crate) mod storage_names_121;
+#[path = "context_migrations_123.rs"]
+pub(crate) mod summary_search_123;
 
 #[cfg(test)]
 #[path = "context_migrations_117_tests.rs"]
@@ -53,7 +55,7 @@ pub(crate) use catch_up::RELEASED_PLUGIN_VERSION as OLDEST_PLUGIN_SCHEMA;
 pub(crate) const FIRST_MODULE_VERSION: u32 = 106;
 
 /// The schema version this build reads and writes.
-pub const SCHEMA_VERSION: u32 = moved_numbers_122::VERSION as u32;
+pub const SCHEMA_VERSION: u32 = summary_search_123::VERSION as u32;
 
 const HISTORY_STRETCHES_VERSION: i64 = 113;
 const SESSION_AGENT_VERSION: i64 = 114;
@@ -194,6 +196,12 @@ const MIGRATIONS: &[Migration] = &[
         description: "what memory and note numbers meant to a chat before it moved here",
         rebuilds_referenced_table: false,
         up: moved_numbers_122::upgrade,
+    },
+    Migration {
+        version: summary_search_123::VERSION as u32,
+        description: "word search over history summaries",
+        rebuilds_referenced_table: false,
+        up: summary_search_123::upgrade,
     },
 ];
 

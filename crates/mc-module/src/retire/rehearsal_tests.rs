@@ -547,6 +547,9 @@ fn mark_chosen(census: &Connection, chats: &BTreeSet<String>, chosen: &[Chosen])
 /// as the delete finds them; `None` when the table holds none of them.
 fn chosen_rows(table: &str) -> Option<String> {
     let chats = "session_id IN (SELECT s FROM temp.rc_sessions)";
+    if table == "compartments_fts_docsize" {
+        return Some(format!("id IN (SELECT id FROM compartments WHERE {chats})"));
+    }
     if table == "schema_migrations_meta" {
         return Some(
             "key IN (SELECT key FROM temp.rc_move_keys) OR EXISTS (

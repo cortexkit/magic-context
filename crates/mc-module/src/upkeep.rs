@@ -41,6 +41,7 @@ use crate::dreamer::checkout::keep_output;
 use crate::embedding::{encode, DocumentsFailure, Provider};
 
 pub(crate) mod cjk_reindex;
+pub(crate) mod summary_fts;
 
 /// How often a project's upkeep runs: the plugin's maintenance cadence.
 pub const INTERVAL: Duration = Duration::from_secs(15 * 60);
@@ -2416,6 +2417,7 @@ mod tests {
                     memory_reader: Default::default(),
                     cutoff: i64::MAX,
                     visible_messages: None,
+                    visible_summaries: None,
                     seen: &seen,
                     memory_enabled: false,
                     git_commits_enabled: true,

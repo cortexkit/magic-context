@@ -57,6 +57,10 @@ const FAMILIES: &[(&str, Class)] = &[
     (crate::summary::two_pass::stored_text::CURSOR, Global),
     (crate::child_scopes::STORE_KEY_PREFIX, Global),
     (crate::context_migrations::cjk_117::CURSOR, Global),
+    (
+        crate::context_migrations::summary_search_123::CURSOR,
+        Global,
+    ),
     (crate::search::messages::row_map::CLEANUP_DONE, Global),
     (crate::search::messages::row_map::cleanup::SCAN, Global),
     (crate::search::messages::row_map::cleanup::RETRY, Global),

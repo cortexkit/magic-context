@@ -584,7 +584,7 @@ async fn both_legacy_schemas_drive_all_four_ops_without_writes() {
             assert_eq!((check.floor, check.summaries), (2, 1));
             let raw_check: CheckReply = decode(&fixture.call(&check_request(true)).await);
             assert_eq!((raw_check.floor, raw_check.summaries), (0, 0));
-            let db = fixture.db();
+            let mut db = fixture.db();
             assert_eq!(
                 scalar::<u32>(&db, "SELECT count(*) FROM mc_import_replies"),
                 0
@@ -632,6 +632,31 @@ async fn both_legacy_schemas_drive_all_four_ops_without_writes() {
                 "A session note"
             );
             assert_eq!(scalar::<u32>(&db, "SELECT count(*) FROM pending_ops"), 0);
+            let found = mc_module::search::run(
+                &mut db,
+                &mc_module::search::Scope {
+                    harness: "opencode2",
+                    session: TARGET,
+                    project: Some("project-0"),
+                    workspace: None,
+                    agent: None,
+                    memory_reader: Default::default(),
+                    cutoff: i64::MAX,
+                    visible_messages: None,
+                    visible_summaries: None,
+                    seen: &Default::default(),
+                    memory_enabled: false,
+                    git_commits_enabled: false,
+                    git_repository: None,
+                    semantic: None,
+                },
+                &json!({"query":"Imported history", "sources":["message"]}),
+            )
+            .unwrap();
+            assert!(
+                found.contains("range=1-1 match=fts title=Imported title"),
+                "{found}"
+            );
 
             let (_, raw): (_, RunDone) = fixture.done(&fixture.run(raw_check.floor, true)).await;
             assert_eq!(

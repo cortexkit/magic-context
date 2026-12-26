@@ -27,7 +27,10 @@ fn migration_122_adds_the_table_a_fresh_store_has() {
     drop(store_at_121(&path));
     let db = ContextDb::open(&path).unwrap();
     db.with_connection(|conn| {
-        assert_eq!(live_schema_version(conn).unwrap(), VERSION);
+        assert_eq!(
+            live_schema_version(conn).unwrap(),
+            super::super::summary_search_123::VERSION
+        );
         assert_eq!(schema(conn), schema(&ContextDb::fresh_in_memory()));
         let rows: i64 = conn
             .query_row(&format!("SELECT count(*) FROM {TABLE}"), [], |row| {
@@ -71,6 +74,7 @@ fn rollback_122_forgets_the_old_numbers_also_while_a_retire_fence_stands() {
         damaged_summaries: 1,
         discards: 1,
     };
+    crate::context_db::rollback_context_123(&path).unwrap();
     assert_eq!(check_rollback_context_122(&path), Ok(given_up));
     assert_eq!(rollback_context_122(&path), Ok(given_up));
     let conn = crate::sqlite_checkpoint::open_context(&path, OpenFlags::default()).unwrap();

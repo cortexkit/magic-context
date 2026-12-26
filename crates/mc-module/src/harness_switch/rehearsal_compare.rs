@@ -22,6 +22,8 @@ enum Scope<'a> {
     DocumentShadow,
     Postings(&'static str),
     Document(bool),
+    SummaryDocument,
+    SummaryIndexConfig,
     Schema,
     UserVersion,
     Untouched,
@@ -37,6 +39,10 @@ fn scope<'a>(store: &str, table: &str, columns: &BTreeSet<&'a str>) -> Result<Sc
         ("context", "sqlite_sequence") => Sequence,
         ("context", "message_history_fts_data" | "message_history_fts_idx") => Segments,
         ("context", "message_history_fts_content" | "message_history_fts_docsize") => DocumentShadow,
+        ("context", "compartments_fts_docsize") => Sql(
+            "t.id IN (SELECT id FROM compartments WHERE (harness,session_id) IN ((?1,?2),(?3,?4)))",
+        ),
+        ("context", "compartments_fts_config") => SummaryIndexConfig,
         ("context", "memory_pending_facts" | "memory_activity_ledger") =>
             Sql("t.publication_id IN (SELECT publication_id FROM memory_publications WHERE source_session_id IN (?2,?4))"),
         ("context", "memory_fact_block_links") => Sql(
@@ -86,7 +92,11 @@ fn tables(
         let table = table?;
         let empty = BTreeSet::new();
         let rule = if fts.contains_key(table.as_str()) {
-            Scope::Document(table == "message_history_fts")
+            if table == "compartments_fts" {
+                Scope::SummaryDocument
+            } else {
+                Scope::Document(table == "message_history_fts")
+            }
         } else if fts
             .keys()
             .any(|name| table == format!("{name}_idx") || table == format!("{name}_data"))
@@ -321,6 +331,7 @@ impl Snapshot {
                 capture,
                 owners,
                 documents: BTreeMap::new(),
+                summary_documents: BTreeMap::new(),
                 decision_cutoff,
             };
             let mut inventory = tables(conn, name, level)?;
@@ -334,7 +345,9 @@ impl Snapshot {
                 }
                 let (group, meter) = match rule {
                     Scope::Postings(_) => ("postings", &mut audit.postings),
-                    Scope::Document(_) => ("documents", &mut audit.documents),
+                    Scope::Document(_) | Scope::SummaryDocument => {
+                        ("documents", &mut audit.documents)
+                    }
                     _ => ("ordinary", &mut audit.ordinary),
                 };
                 let rows = scan.table(conn, &table, rule, meter, |bytes| tick.row(group, bytes))?;
@@ -349,26 +362,34 @@ impl Snapshot {
     }
 
     pub(super) fn same_all(&self, other: &Self, level: Level) -> Result<()> {
-        self.compare(other, level, "all rows", |a, b| a.all == b.all)
+        self.compare(other, level, "all rows", |_, a, b| a.all == b.all)
     }
 
     /// Compare every row of the startup prediction and result, except for
     /// expired view decisions and outgoing move holds. The audit checks
     /// those against the retention cutoff and move journal separately.
     pub(super) fn same_outside_startup(&self, other: &Self, level: Level) -> Result<()> {
-        self.compare(other, level, "rows outside startup maintenance", |a, b| {
-            a.all.without(&a.startup_rows) == b.all.without(&b.startup_rows)
-        })
+        self.compare(
+            other,
+            level,
+            "rows outside startup maintenance",
+            |_, a, b| a.all.without(&a.startup_rows) == b.all.without(&b.startup_rows),
+        )
     }
 
     pub(super) fn same_others(&self, case: usize, other: &Self, level: Level) -> Result<()> {
-        self.compare(other, level, "other rows", |a, b| {
+        self.compare(other, level, "other rows", |_, a, b| {
             a.all.without(&a.cases[case].excluded) == b.all.without(&b.cases[0].excluded)
         })
     }
 
     pub(super) fn same_moved(&self, other: &Self, level: Level) -> Result<()> {
-        self.compare(other, level, "moved rows", |a, b| {
+        self.compare(other, level, "moved rows", |table, a, b| {
+            // These derived rows are rebuilt as the summaries move. The
+            // indexed chat term changes even if the body and rowid do not.
+            if table.starts_with("context.compartments_fts") {
+                return true;
+            }
             let (a, b) = (&a.cases[0], &b.cases[0]);
             a.moved == b.moved && a.moved_postings == b.moved_postings
         })
@@ -379,12 +400,15 @@ impl Snapshot {
         other: &Self,
         level: Level,
         what: &str,
-        same: impl Fn(&Table, &Table) -> bool,
+        same: impl Fn(&str, &Table, &Table) -> bool,
     ) -> Result<()> {
         fn wanted(table: &str, level: Level) -> bool {
             level == Level::Postings
                 || !table.ends_with("_postings")
-                || table == "context.memories_fts_postings"
+                || matches!(
+                    table,
+                    "context.memories_fts_postings" | "context.compartments_fts_postings"
+                )
         }
         let keys = self.tables.keys().filter(|t| wanted(t, level));
         if keys
@@ -394,7 +418,7 @@ impl Snapshot {
             return Err(format!("table inventory changed comparing {what}").into());
         }
         for table in keys {
-            if !same(&self.tables[table], &other.tables[table]) {
+            if !same(table, &self.tables[table], &other.tables[table]) {
                 return Err(format!("{what} differ in {table}").into());
             }
         }
@@ -429,6 +453,7 @@ struct Scan<'a> {
     capture: bool,
     owners: Vec<Owners>,
     documents: BTreeMap<i64, Vec<usize>>,
+    summary_documents: BTreeMap<i64, Vec<usize>>,
     decision_cutoff: Option<u64>,
 }
 
@@ -447,6 +472,9 @@ impl Scan<'_> {
             }
             Scope::Owner(column, false) => Some(format!("t.{column} IN (?2,?4)")),
             Scope::Document(true) => Some("t.session_id IN (?2,?4)".into()),
+            Scope::SummaryDocument => Some(
+                "t.rowid IN (SELECT id FROM compartments WHERE (harness,session_id) IN ((?1,?2),(?3,?4)))".into(),
+            ),
             Scope::Sql(sql) => Some(sql.to_owned()),
             _ => None,
         };
@@ -479,7 +507,14 @@ impl Scan<'_> {
             }
             Scope::Schema => "SELECT type,name,tbl_name,sql FROM main.sqlite_schema".into(),
             Scope::UserVersion => "SELECT user_version FROM pragma_user_version".into(),
-            Scope::Document(_) => format!("SELECT {prefix}t.rowid,t.* FROM {q} t"),
+            // FTS5 advances its on-disk format the first time secure deletion
+            // runs. The setting itself and all other index settings must match.
+            Scope::SummaryIndexConfig => {
+                format!("SELECT k, CASE WHEN k='version' AND v IN (4,5) THEN 5 ELSE v END FROM {q}")
+            }
+            Scope::Document(_) | Scope::SummaryDocument => {
+                format!("SELECT {prefix}t.rowid,t.* FROM {q} t")
+            }
             _ => format!("SELECT {prefix}t.* FROM {q} t"),
         };
         let mut statement = conn.prepare(&sql)?;
@@ -539,6 +574,11 @@ impl Scan<'_> {
                         chosen.extend(indices.iter().copied().map(|i| (i, true)));
                     }
                 }
+                Scope::Postings("compartments_fts") => {
+                    if let Some(indices) = self.summary_documents.get(&row.get::<_, i64>(0)?) {
+                        chosen.extend(indices.iter().copied().map(|i| (i, true)));
+                    }
+                }
                 _ => {
                     for i in 0..flags {
                         if row.get::<_, Option<bool>>(i)?.unwrap_or(false) {
@@ -547,6 +587,10 @@ impl Scan<'_> {
                     }
                     if matches!(rule, Scope::Document(true)) && !chosen.is_empty() {
                         self.documents
+                            .insert(row.get(flags)?, chosen.iter().map(|&(i, _)| i).collect());
+                    }
+                    if matches!(rule, Scope::SummaryDocument) && !chosen.is_empty() {
+                        self.summary_documents
                             .insert(row.get(flags)?, chosen.iter().map(|&(i, _)| i).collect());
                     }
                 }

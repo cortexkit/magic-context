@@ -10,6 +10,11 @@ context compartment_score_revisions deleted attempt_id,batch_id,compartment_id,c
 context compartment_score_selections deleted attempt_id,batch_id,compartment_id,job_id,origin,revision_id,sequence,session_id the session's summaries and rows derived from them
 context compartment_state_lease deleted acquired_at,expires_at,holder_id,owner_pid,session_id the session's summaries and rows derived from them
 context compartments deleted content,created_at,end_block_index,end_message,end_message_id,episode_type,harness,id,importance,legacy,p1,p1_embedding,p1_embedding_model_id,p2,p3,p4,rebase_status,sequence,session_id,start_block_index,start_message,start_message_id,title the session's summaries and rows derived from them
+context compartments_fts deleted body,chat,title summary word rows removed by the compartments delete trigger
+context compartments_fts_config unrelated k,v the summary word index's settings
+context compartments_fts_data deleted block,id the summary word index's segments, with the deleted summary's entries removed
+context compartments_fts_docsize deleted id,sz one row per indexed summary, removed with the summary
+context compartments_fts_idx deleted pgno,segid,term the summary word index's segments, with the deleted summary's entries removed
 context compression_depth deleted depth,harness,message_ordinal,session_id a standalone plugin host's per-session transform state
 context context_privilege_state unrelated enabled,id holds nothing of a chat
 context context_store_meta unrelated key,value holds nothing of a chat

@@ -378,6 +378,7 @@ fn cjk_rollback_restores_116_schema_and_rows_on_a_copy() {
         .contains(&2))
     });
     drop(migrated);
+    crate::context_db::rollback_context_123(&copy).unwrap();
     crate::context_db::rollback_context_122(&copy).unwrap();
     crate::context_db::rollback_context_121(&copy).unwrap();
     crate::context_db::rollback_context_120(&copy).unwrap();
@@ -671,6 +672,7 @@ fn review_cjk_117_upgrade_walk_and_rollback_round_trip_exactly() {
     drop(db);
     later_writes(&pristine, false);
 
+    crate::context_db::rollback_context_123(&path).unwrap();
     crate::context_db::rollback_context_122(&path).unwrap();
     crate::context_db::rollback_context_121(&path).unwrap();
     crate::context_db::rollback_context_120(&path).unwrap();
@@ -897,6 +899,7 @@ fn review_cjk_117_rollback_leaves_no_planner_table_behind() {
         assert!(schema(conn).iter().all(|(name, _)| name != "sqlite_stat4"));
     });
     drop(migrated);
+    crate::context_db::rollback_context_123(&path).unwrap();
     crate::context_db::rollback_context_122(&path).unwrap();
     crate::context_db::rollback_context_121(&path).unwrap();
     crate::context_db::rollback_context_120(&path).unwrap();

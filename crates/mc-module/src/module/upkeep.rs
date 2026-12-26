@@ -88,6 +88,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             return;
         };
         crate::upkeep::cjk_reindex::spawn(path.clone());
+        crate::upkeep::summary_fts::spawn(path.clone());
         crate::summary::two_pass::stored_text::spawn(
             path.clone(),
             std::sync::Arc::clone(&self.inner.journal),
