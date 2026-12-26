@@ -17,6 +17,7 @@ import {
     HiddenCompletionRefusal,
     type HiddenRunIdentity,
 } from "../../hooks/magic-context/compartment-runner-types";
+import { splitFilesFromContent } from "../../hooks/magic-context/image-token-estimate";
 import { remoteAddressRefusal } from "../../hooks/magic-context/local-files-only";
 import { createTokenCountMemo } from "../../hooks/magic-context/read-session-formatting";
 import { stripWellFormedLeadingTagPrefix } from "../../hooks/magic-context/tag-content-primitives";
@@ -905,11 +906,12 @@ export class HiddenChildHook {
                 256,
                 2 * 1024 * 1024,
             ));
-            const messageTokens = draft.messages.reduce(
-                (total, message) =>
-                    total + count(JSON.stringify(message.content ?? message.parts) ?? ""),
-                0,
-            );
+            const messageTokens = draft.messages.reduce((total, message) => {
+                const { text, fileTokens } = splitFilesFromContent(
+                    message.content ?? message.parts,
+                );
+                return total + count(text) + fileTokens;
+            }, 0);
             const toolTokens = Object.values(draft.tools).reduce(
                 (total, tool) =>
                     total + count(tool.description) + count(JSON.stringify(tool.input) ?? ""),

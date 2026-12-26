@@ -127,6 +127,30 @@ export function estimateToolAttachmentImageTokens(state: unknown): number {
     return tokens;
 }
 
+/**
+ * The JSON text of message content without the encoded bytes of its files, and the
+ * tokens of these files. Base64 is not text for a model, and to tokenize it holds
+ * the serving thread for about 0.45 s for each million characters.
+ */
+export function splitFilesFromContent(content: unknown): { text: string; fileTokens: number } {
+    let fileTokens = 0;
+    const text = JSON.stringify(content, (_key, value: unknown) => {
+        if (isRecord(value) && value.type === "media" && isRecord(value.media)) {
+            fileTokens += estimateNativeMediaImageTokens(value) || ATTACHMENT_FALLBACK_TOKENS;
+            return { ...value, media: undefined };
+        }
+        if (typeof value !== "string" || !value.startsWith("data:")) return value;
+        // The media type and its parameters are short; do not scan a long text for the mark.
+        const mark = value.slice(0, 256).indexOf(";base64,");
+        if (mark < 0) return value;
+        fileTokens += value.startsWith("data:image/")
+            ? estimateImageTokensFromDataUrl(value)
+            : ATTACHMENT_FALLBACK_TOKENS;
+        return value.slice(0, mark);
+    });
+    return { text: text ?? "", fileTokens };
+}
+
 function clampImageTokens(n: number): number {
     if (n < 1) return 1;
     if (n > IMAGE_TOKEN_CAP) return IMAGE_TOKEN_CAP;
