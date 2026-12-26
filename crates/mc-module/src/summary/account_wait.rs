@@ -21,9 +21,11 @@
 //! A spending limit the person set doesn't end a run either: the runner
 //! pauses it before its next model step and would hold it until the limit
 //! starts anew. Nothing is on its way to a provider then, so we cancel the
-//! run and the work waits. The person can raise the limit at any time and
-//! nothing reports that, so it asks again every hour until the limit starts
-//! anew.
+//! run and ask routing for another route: a subscription or a local model may
+//! have no limit. The limited route counts as one of the ordinary fallbacks,
+//! not as a failure. Without another route the work waits. The person can
+//! raise the limit at any time and nothing reports that, so it asks again
+//! every hour until the limit starts anew.
 
 use std::time::Duration;
 
@@ -229,6 +231,24 @@ impl AccountWait {
     /// The spending limit that holds the work back, when that is the cause.
     pub(crate) fn spend_limit(&self) -> Option<SpendHold> {
         self.spend_limit.as_deref().copied()
+    }
+
+    /// The wait for work that several routes hold back. A spending limit is
+    /// the cause to show, because the person can lift it; of two limits, the
+    /// one that ends first. The next try comes as soon as any of the routes
+    /// may be ready.
+    pub(crate) fn or_sooner(mut self, other: Option<Self>) -> Self {
+        let Some(mut other) = other else {
+            return self;
+        };
+        let until_ms = self.until_ms.min(other.until_ms);
+        if let (Some(hold), Some(others)) = (self.spend_limit(), other.spend_limit()) {
+            if others.ends_ms < hold.ends_ms {
+                std::mem::swap(&mut self, &mut other);
+            }
+        }
+        self.until_ms = until_ms;
+        self
     }
 
     /// Only the initial historian select can prove this wait preceded any

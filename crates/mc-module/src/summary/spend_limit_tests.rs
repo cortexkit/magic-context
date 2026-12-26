@@ -174,3 +174,96 @@ async fn the_persons_history_shows_no_failed_run() {
     );
     assert_eq!(observed["invocations"], serde_json::json!([]));
 }
+
+/// Runs the summary on the stand-in whose routes answer in this order.
+async fn on_routes(
+    answers: Vec<account_wait_send_tests::Answer>,
+) -> (Result<bool, SummaryError>, account_wait_send_tests::Client) {
+    let mut client = account_wait_send_tests::Client::new(*answers.last().unwrap());
+    client.scripted_answers = answers;
+    let result = TEST_NOW_MS
+        .scope(NOW, run(&client, None, &account_wait_send_tests::job()))
+        .await
+        .map(|summary| summary.is_some());
+    (result, client)
+}
+
+#[tokio::test(start_paused = true)]
+async fn another_route_writes_the_summary_and_only_the_limited_one_is_left_out() {
+    use account_wait_send_tests::Answer;
+
+    let (result, client) = on_routes(vec![
+        Answer::PausedForSpendLimit(NOW + HOUR),
+        Answer::Completed,
+    ])
+    .await;
+    assert_eq!(result, Ok(true));
+    let requests = client.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].exclude, None);
+    // The route key alone: the same model of another provider stays allowed.
+    assert_eq!(requests[1].exclude, Some(vec!["test/model-1".to_owned()]));
+    assert_eq!(requests[1].exclude_providers, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn limited_routes_stay_inside_the_ordinary_number_of_fallbacks() {
+    use account_wait_send_tests::Answer;
+
+    let (result, client) = on_routes(vec![
+        Answer::PausedForSpendLimit(NOW + 9 * HOUR),
+        Answer::PausedForSpendLimit(NOW + 30 * MINUTE),
+        Answer::PausedForSpendLimit(NOW + 5 * HOUR),
+        Answer::Completed,
+    ])
+    .await;
+    let Err(SummaryError::AccountWait(wait)) = result else {
+        panic!("no wait: {result:?}");
+    };
+    assert_eq!(client.requests.lock().unwrap().len(), 1 + MAX_FALLBACKS);
+    // The first of the limits to start anew frees a route.
+    assert_eq!(wait.spend_limit().unwrap().ends_ms, NOW + 30 * MINUTE);
+    assert_eq!(wait.until_ms, NOW + 30 * MINUTE);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_account_that_frees_up_sooner_moves_only_the_next_try() {
+    use account_wait_send_tests::Answer;
+
+    let client = account_wait_send_tests::Client::new(Answer::PausedForSpendLimit(NOW + 9 * HOUR))
+        .with_route_refusal_after(
+            1,
+            routing::RouteError {
+                code: "no_route".into(),
+                message: "the other accounts are out".into(),
+                detail: Some(serde_json::json!({
+                    "reason": "quota_or_cooldown", "reset_at_ms": NOW + 20 * MINUTE,
+                })),
+            },
+        );
+    let result = TEST_NOW_MS
+        .scope(NOW, run(&client, None, &account_wait_send_tests::job()))
+        .await;
+    let Err(SummaryError::AccountWait(wait)) = result else {
+        panic!("no wait: {result:?}");
+    };
+    assert_eq!(wait.code, "spend_limit");
+    assert_eq!(wait.spend_limit().unwrap().ends_ms, NOW + 9 * HOUR);
+    assert_eq!(wait.until_ms, NOW + 20 * MINUTE);
+}
+
+#[tokio::test(start_paused = true)]
+async fn another_models_failure_is_still_a_failure() {
+    use account_wait_send_tests::Answer;
+
+    let (result, _) = on_routes(vec![
+        Answer::PausedForSpendLimit(NOW + HOUR),
+        Answer::InvalidSummary,
+        Answer::PausedForSpendLimit(NOW + HOUR),
+    ])
+    .await;
+    let Err(SummaryError::Failed(error)) = result else {
+        panic!("the failure was hidden: {result:?}");
+    };
+    assert!(error.contains("invalid turn-one reply"), "{error}");
+}

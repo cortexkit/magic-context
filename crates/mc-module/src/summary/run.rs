@@ -418,6 +418,9 @@ async fn run_inner<C: RunnerClient + Router>(
     let mut failure: Option<String> = None;
     let mut paid_failure: Option<String> = None;
     let mut person_ending: Option<AccountWait> = None;
+    // A route the person's spending limit holds back. It says nothing
+    // against the model, and another route may be free or have no limit.
+    let mut spend_limit: Option<AccountWait> = None;
     // Every child the run creates is attributed to this session, its agent
     // and its project, before the child's first send.
     let purpose = crate::attribution::Purpose::summary(
@@ -434,9 +437,11 @@ async fn run_inner<C: RunnerClient + Router>(
     let mut selections_left = 1 + MAX_FALLBACKS;
     while next.is_some() || selections_left > 0 {
         if crate::stop_session::stopping() {
-            return Err(stopped_before_summary_send(
-                paid_failure.or(failure),
+            return Err(stopped_before_next_route(
+                paid_failure,
+                failure,
                 person_ending,
+                spend_limit,
             ));
         }
         if tokio::time::Instant::now() >= deadline {
@@ -454,6 +459,15 @@ async fn run_inner<C: RunnerClient + Router>(
             match tokio::time::timeout_at(deadline, client.select(select.clone())).await {
                 Ok(Ok(answer)) if tokio::time::Instant::now() < deadline => answer,
                 Ok(Ok(_)) | Err(_) => break,
+                Ok(Err(error)) if spend_limit.is_some() && paid_failure.is_none() => {
+                    // Routing's own time for the other routes only moves the
+                    // next try forward.
+                    let now = now_ms();
+                    let other = AccountWait::of_routing_unready(&error, SendKind::TurnOne, now)
+                        .or_else(|| AccountWait::of_routing(&error, SendKind::TurnOne, now));
+                    spend_limit = spend_limit.map(|wait| wait.or_sooner(other));
+                    break;
+                }
                 Ok(Err(error)) => {
                     // Waiting charges no failure, so a fallback refusal must not
                     // erase the route failure that made the fallback necessary.
@@ -552,7 +566,11 @@ async fn run_inner<C: RunnerClient + Router>(
             .recorded_usage
             .extend(usage.into_iter().map(|(_, counts)| counts));
         let (wait, failed_on_route) = match outcome {
-            Ok(None) if failure.is_none() && paid_failure.is_none() && person_ending.is_some() => {
+            Ok(None)
+                if failure.is_none()
+                    && paid_failure.is_none()
+                    && (person_ending.is_some() || spend_limit.is_some()) =>
+            {
                 break;
             }
             Ok(result) => return Ok(result),
@@ -567,6 +585,17 @@ async fn run_inner<C: RunnerClient + Router>(
                 tried.push(answer.route.route_key());
                 paid_failure = Some(error);
                 person_ending = Some(wait);
+                continue;
+            }
+            Err(Failure::AccountWait(wait)) if wait.spend_limit().is_some() => {
+                tried.push(answer.route.route_key());
+                spend_limit = Some(wait.or_sooner(spend_limit));
+                continue;
+            }
+            Err(Failure::PaidThenWait { error, wait }) if wait.spend_limit().is_some() => {
+                tried.push(answer.route.route_key());
+                paid_failure = Some(error);
+                spend_limit = Some(wait.or_sooner(spend_limit));
                 continue;
             }
             Err(Failure::AccountWait(wait)) => (wait, None),
@@ -591,9 +620,11 @@ async fn run_inner<C: RunnerClient + Router>(
             Err(Failure::Stopped(error)) => {
                 let error = match *error {
                     SummaryError::StoppedBeforeSend => {
-                        return Err(stopped_before_summary_send(
-                            paid_failure.or(failure),
+                        return Err(stopped_before_next_route(
+                            paid_failure,
+                            failure,
                             person_ending,
+                            spend_limit,
                         ));
                     }
                     SummaryError::Uncertain(error) => SummaryError::Failed(error),
@@ -643,6 +674,10 @@ async fn run_inner<C: RunnerClient + Router>(
                 paid_failure = failed_on_route.or(paid_failure);
             }
             Err(wait) => {
+                let wait = match spend_limit {
+                    Some(limit) => limit.or_sooner(Some(wait)),
+                    None => wait,
+                };
                 let with_sign_in = |error| with_person_ending(error, person_ending.as_ref());
                 return Err(match failed_on_route {
                     Some(error) => SummaryError::PaidThenWait {
@@ -661,11 +696,16 @@ async fn run_inner<C: RunnerClient + Router>(
             }
         }
     }
-    Err(exhausted_routes(
-        paid_failure.or(failure),
-        person_ending,
-        || TIMED_OUT.into(),
-    ))
+    match spend_limit {
+        // A failure of another model is what the person has to know, and it
+        // backs off by itself.
+        Some(wait) if paid_failure.is_none() => Err(SummaryError::AccountWait(wait)),
+        _ => Err(exhausted_routes(
+            paid_failure.or(failure),
+            person_ending,
+            || TIMED_OUT.into(),
+        )),
+    }
 }
 
 fn with_person_ending(mut error: String, wait: Option<&AccountWait>) -> String {
@@ -696,6 +736,22 @@ fn exhausted_routes(
         (Some(error), wait) => SummaryError::Failed(with_person_ending(error, wait.as_ref())),
         (None, Some(wait)) => SummaryError::AccountWait(wait),
         (None, None) => SummaryError::Failed(fallback_error()),
+    }
+}
+
+/// A stop between two routes. A route that a spending limit held back is no
+/// failure for the stop to be charged with.
+fn stopped_before_next_route(
+    paid_failure: Option<String>,
+    failure: Option<String>,
+    person_ending: Option<AccountWait>,
+    spend_limit: Option<AccountWait>,
+) -> SummaryError {
+    match spend_limit {
+        Some(wait) if paid_failure.is_none() => {
+            SummaryError::AccountWait(wait).interrupted_by_stop()
+        }
+        _ => stopped_before_summary_send(paid_failure.or(failure), person_ending),
     }
 }
 

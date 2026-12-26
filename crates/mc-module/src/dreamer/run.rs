@@ -31,8 +31,10 @@
 //! twice. Every routing decision's outcome is reported back to routing. An
 //! account refusal from the runner re-selects on the same ladder, because the
 //! wait names one account, not the work. If the ladder is blocked, the engine
-//! schedules another try at routing's reset. Capacity waits, person-owned
-//! waits and a spending limit still park the run without counting a failure.
+//! schedules another try at routing's reset. A route that a spending limit
+//! holds back is left out like a failed one, but is no failure; without
+//! another route the run waits for the limit. Capacity and person-owned waits
+//! still park the run without counting a failure.
 
 use std::time::Duration;
 
@@ -384,6 +386,9 @@ async fn run_inner<C: RunnerClient + Router>(
     let mut total = None;
     let mut only_request_failures = true;
     let mut unfit = false;
+    // A route the person's spending limit holds back, kept for when no other
+    // route does the work.
+    let mut spend_limit: Option<AccountWait> = None;
     let mut reselect = Reselect::default();
     let mut next = None;
     let keeper_bench = keeper.as_ref().is_some_and(|run| run.session.is_bench());
@@ -423,7 +428,7 @@ async fn run_inner<C: RunnerClient + Router>(
                 Err(error) => {
                     // A wait after a failed model would hide the failure that
                     // made the fallback necessary.
-                    if paid_failure.is_none() && failure.is_none() {
+                    if paid_failure.is_none() && (failure.is_none() || spend_limit.is_some()) {
                         let now = now_ms();
                         let wait =
                             match AccountWait::of_routing_unready(&error, SendKind::Dream, now) {
@@ -432,6 +437,12 @@ async fn run_inner<C: RunnerClient + Router>(
                                 Some(wait) => Some(wait),
                                 None => AccountWait::of_routing(&error, SendKind::Dream, now),
                             };
+                        // Routing's own time for the other routes only moves
+                        // the next try forward.
+                        let wait = match spend_limit.take() {
+                            Some(limit) => Some(limit.or_sooner(wait)),
+                            None => wait,
+                        };
                         if let Some(wait) = wait {
                             let pre_admission_no_model = decisions == 0
                                 && lab.is_none()
@@ -700,12 +711,23 @@ async fn run_inner<C: RunnerClient + Router>(
                         has_tool_result: false,
                     });
                 }
+                Ok(Err(SummaryError::AccountWait(wait))) if spend_limited => {
+                    report(Outcome::Cancelled, &reports).await;
+                    only_request_failures = false;
+                    spend_limit = Some(wait.or_sooner(spend_limit));
+                    tried.push(answer.route.route_key());
+                    continue;
+                }
                 Ok(Err(
                     SummaryError::AccountWait(wait)
                     | SummaryError::NeverRan(wait)
                     | SummaryError::PaidThenWait { wait, .. },
                 )) => {
                     report(Outcome::Cancelled, &reports).await;
+                    let wait = match spend_limit {
+                        Some(limit) => limit.or_sooner(Some(wait)),
+                        None => wait,
+                    };
                     return Err(TaskError::account_wait(wait, total.map(Box::new)));
                 }
                 Err(_) => {
@@ -1311,6 +1333,12 @@ async fn run_inner<C: RunnerClient + Router>(
             Err(AttemptError::Wait(wait)) => {
                 report(Outcome::Cancelled, &reports).await;
                 total = batch_usage(usage);
+                if wait.spend_limit().is_some() {
+                    only_request_failures = false;
+                    spend_limit = Some(wait.or_sooner(spend_limit));
+                    tried.push(answer.route.route_key());
+                    continue;
+                }
                 let rerouting = wait.refusal.is_some();
                 if rerouting && budget_spent(job.remaining_tokens, total) {
                     return Err(TaskError::BudgetStopped(total));
@@ -1321,6 +1349,10 @@ async fn run_inner<C: RunnerClient + Router>(
                 {
                     Ok(answer) => next = Some(answer),
                     Err(wait) => {
+                        let wait = match spend_limit {
+                            Some(limit) => limit.or_sooner(Some(wait)),
+                            None => wait,
+                        };
                         let keep_wait =
                             rerouting || wait.code == crate::summary::run::CATALOG_WITHDRAWN;
                         return Err(waiting(
@@ -1333,6 +1365,9 @@ async fn run_inner<C: RunnerClient + Router>(
                 }
             }
         }
+    }
+    if let Some(wait) = spend_limit.filter(|_| paid_failure.is_none()) {
+        return Err(TaskError::account_wait(wait, total.map(Box::new)));
     }
     Err(TaskError::Failed {
         request_specific: (paid_failure.is_some() || unfit) && only_request_failures,

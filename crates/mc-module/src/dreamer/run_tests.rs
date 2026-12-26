@@ -1412,6 +1412,52 @@ async fn an_unanswered_cancel_of_a_spend_limited_run_ends_the_task_run() {
     assert_eq!(client.children(), ["mc-dream:17:0.0"]);
 }
 
+fn spend_limited(reset: i64) -> Ends {
+    Ends::Result(Box::new(
+        crate::summary::run::run_awaits_tests::spend_limit_tests::paused(reset, None),
+    ))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_spend_limited_route_leaves_the_same_model_of_another_provider() {
+    let mut client = Client::new(
+        &["metered/m", "subscription/m"],
+        &[spend_limited(now_ms() + 60_000), Ends::Reply("ok")],
+    );
+    client.status = Some(RunStatus::new(states::PAUSED));
+    let reply = run(&client, &job(), &Task { fits: true }).await.unwrap();
+    assert_eq!(reply.model.provider, "subscription");
+    let selects = client.selects.lock().unwrap();
+    assert_eq!(selects[1].exclude, Some(vec!["metered/m".to_owned()]));
+    assert_eq!(selects[1].exclude_providers, None);
+    assert_eq!(
+        *client.reports.lock().unwrap(),
+        ["decision-m cancelled", "decision-m completed"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_task_run_waits_when_every_route_is_spend_limited() {
+    let sooner = now_ms() + 30 * 60_000;
+    let mut client = Client::new(
+        &["p/a", "p/b"],
+        &[
+            spend_limited(sooner + 6 * 60 * 60_000),
+            spend_limited(sooner),
+        ],
+    );
+    client.status = Some(RunStatus::new(states::PAUSED));
+    let error = run(&client, &job(), &Task { fits: true })
+        .await
+        .unwrap_err();
+    let TaskError::AccountWait { wait, usage, .. } = error else {
+        panic!("a limit failed the run: {error:?}");
+    };
+    assert_eq!((wait.code.as_str(), wait.until_ms), ("spend_limit", sooner));
+    assert_eq!(usage, None);
+    assert_eq!(client.cancels.lock().unwrap().len(), 2);
+}
+
 fn verify() -> TaskRun<'static> {
     TaskRun {
         demand: DREAM_DEMANDS

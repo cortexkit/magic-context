@@ -260,6 +260,12 @@ async fn write<C: RunnerClient + Router>(
                         send_errors.push(route.clone());
                         tried.push(route);
                     }
+                    // Another route may be free or have no limit.
+                    Failure::AccountWait(wait) | Failure::PaidThenWait { wait, .. }
+                        if wait.spend_limit().is_some() =>
+                    {
+                        tried.push(route);
+                    }
                     Failure::AccountWait(wait) | Failure::PaidThenWait { wait, .. } => {
                         send_errors.push(route);
                         next = reselect

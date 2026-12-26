@@ -256,8 +256,9 @@ pub enum Outcome {
     /// A send or check outcome is unknown: its facts stay reserved for
     /// recovery.
     InFlight,
-    /// An account refused this decision. The revoked stage's facts wait for
-    /// the next summary's child, but the next summary can select at once.
+    /// An account or a spending limit refused this decision. The revoked
+    /// stage's facts wait for the next summary's child, but the next summary
+    /// can select at once.
     Requeued,
     /// The stage is revoked without spending an attempt, and the owning
     /// session needs to honor a wait before resuming work.
@@ -267,7 +268,7 @@ pub enum Outcome {
 
 impl Outcome {
     fn after_wait(wait: AccountWait) -> Self {
-        if wait.refusal.is_some() {
+        if wait.refusal.is_some() || wait.spend_limit().is_some() {
             Self::Requeued
         } else {
             Self::AccountWait(wait)

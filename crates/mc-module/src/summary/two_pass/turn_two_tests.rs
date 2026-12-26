@@ -1921,7 +1921,12 @@ async fn confirmed_turn_two_timeout_cancel_releases_the_reservations() {
 #[tokio::test]
 async fn account_wait_turn_two_revokes_its_stage_without_spending_attempts() {
     use crate::summary::run::account_wait_send_tests::{Answer, Client};
-    for answer in [Answer::RefuseSend, Answer::RunEndsRefused] {
+    let reset = crate::summary::account_wait::now_ms() + 60 * 60_000;
+    for answer in [
+        Answer::RefuseSend,
+        Answer::RunEndsRefused,
+        Answer::PausedForSpendLimit(reset),
+    ] {
         let (_dir, db, job) = store_with_candidates();
         let client = Client::new(answer);
         let outcome = run(&client, &db, &job).await;

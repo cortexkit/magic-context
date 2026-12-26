@@ -28,6 +28,8 @@ enum Answer {
     Wait,
     Uncertain,
     Transient,
+    /// Starts a run that a spending limit pauses.
+    SpendLimited,
 }
 
 struct Seen {
@@ -105,20 +107,35 @@ impl RunnerClient for Client {
                 "concurrency_full",
                 "no account capacity",
             )),
+            Answer::SpendLimited => {
+                *self.result.lock().unwrap() = None;
+                let mut active = SendReply::new(states::ACTIVE);
+                active.run_id = Some("run".into());
+                Ok(active)
+            }
             Answer::Uncertain => Err(ClientError::unanswered("lost receipt")),
             Answer::Transient => Err(ClientError::refused("transient", "retry the send")),
         }
     }
     async fn child_result(&self, _: &Child, _: RunResultRequest) -> Result<RunResult, ClientError> {
+        let Some(text) = self.result.lock().unwrap().take() else {
+            let reset = crate::summary::account_wait::now_ms() + 60 * 60_000;
+            return Ok(
+                crate::summary::run::run_awaits_tests::spend_limit_tests::paused(reset, None),
+            );
+        };
         let mut result = RunResult::new("run", states::COMPLETED);
         // No usage: an accepted terminal reply alone is enough to count a
         // failed validation as an attempt.
         result.final_message = Some(FinalMessage {
             ordinal: 1,
             mid: "answer".into(),
-            text: self.result.lock().unwrap().take().unwrap(),
+            text,
         });
         Ok(result)
+    }
+    async fn cancel_child_run(&self, _: &Child, _: &str) -> Result<bool, ClientError> {
+        Ok(true)
     }
 }
 
@@ -389,6 +406,22 @@ async fn malformed_first_reply_falls_back_without_shortening_that_model() {
     );
     let sends = client.sends.lock().unwrap();
     assert_ne!(sends[0].child, sends[1].child);
+}
+
+#[tokio::test]
+async fn a_spend_limited_model_is_passed_over_without_an_attempt() {
+    let (outcome, client, _dir) =
+        write(2, [Answer::SpendLimited, forms("5000-6000", "title")]).await;
+    assert_eq!(written(outcome).model, "test/model-2");
+    assert_eq!(
+        reports(&client),
+        [
+            ("first", Outcome::Cancelled),
+            ("second", Outcome::Completed)
+        ]
+    );
+    let (outcome, _client, _dir) = write(1, [Answer::SpendLimited]).await;
+    assert!(matches!(outcome, WriteOutcome::NotAnAttempt), "{outcome:?}");
 }
 
 #[tokio::test]
