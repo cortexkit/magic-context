@@ -165,39 +165,50 @@ fn a_summary_of_only_unlisted_messages_after_a_mapped_one_refuses() {
 }
 
 #[test]
-fn a_boundary_id_listed_at_another_ordinal_still_refuses() {
+fn a_summary_whose_ids_are_listed_at_other_ordinals_sits_at_its_ids() {
     // Ordinal 2 has no row, but its stored id is listed at entry 3: the list
     // is numbered differently from the stored history.
     let rows = [("m1", 1), ("m2", 3), ("m3", 4), ("m4", 5)]
         .map(|(mid, entry)| (mid.to_owned(), Some(entry)));
-    assert_refused(
-        native(&list(&rows), &[(1, 2, 4, "m2", "m3")]),
-        ListMismatchCause::OrdinalUnanchored,
-        "Summary 1 boundary ids",
+    assert_eq!(
+        native(&list(&rows), &[(1, 2, 4, "m2", "m3")]).unwrap(),
+        [row(3, 4, "m2", "m3")]
     );
     // The same for an end on an unlisted ordinal whose id is listed earlier.
     let rows = [("m1", 1), ("m2", 2), ("m3", 3), ("m5", 5)]
         .map(|(mid, entry)| (mid.to_owned(), Some(entry)));
-    assert_refused(
+    assert_eq!(
         native(
             &list(&rows),
             &[(1, 1, 4, "m1", "m3"), (2, 5, 5, "m5", "m5")],
-        ),
-        ListMismatchCause::OrdinalUnanchored,
-        "Summary 1 boundary ids",
+        )
+        .unwrap(),
+        [row(1, 3, "m1", "m3"), row(5, 5, "m5", "m5")]
     );
 }
 
 #[test]
-fn a_listed_row_at_the_wrong_ordinal_still_refuses() {
+fn a_summary_behind_a_missing_row_ends_at_its_own_last_message() {
     // m3 is missing and the rows after it moved up one: entry 4 now holds m5.
     let rows = [("m1", 1), ("m2", 2), ("m4", 3), ("m5", 4), ("m6", 5)]
         .map(|(mid, entry)| (mid.to_owned(), Some(entry)));
-    assert_refused(
+    assert_eq!(
         native(
             &list(&rows),
             &[(1, 2, 4, "m2", "m4"), (2, 5, 5, "m6", "m6")],
-        ),
+        )
+        .unwrap(),
+        [row(2, 3, "m2", "m4"), row(5, 5, "m6", "m6")]
+    );
+}
+
+#[test]
+fn a_boundary_listed_nowhere_at_a_listed_ordinal_still_refuses() {
+    // Entry 2 is m2, and the id that the summary begins with isn't listed:
+    // neither the numbers nor the ids say where it lies.
+    let list = list_without(6, &[]);
+    assert_refused(
+        native(&list, &[(1, 2, 4, "gone", "m4"), (2, 5, 6, "m5", "m6")]),
         ListMismatchCause::OrdinalUnanchored,
         "Summary 1 boundary ids",
     );
