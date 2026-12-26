@@ -670,7 +670,8 @@ impl Http {
                 Keyed::Answered(result) => result,
                 // No key to send yet, or a key the provider refused: the
                 // request fails as one the endpoint could not answer.
-                Keyed::NoKey | Keyed::Unauthorized => Err(RequestFailure::Unavailable),
+                Keyed::NoKey => Err(RequestFailure::Unavailable(None)),
+                Keyed::Unauthorized => Err(RequestFailure::Unavailable(Some(401))),
             });
         match result {
             Ok(Ok(vectors)) => {
@@ -705,8 +706,15 @@ impl Http {
                 }
                 (None, outcome("refused", "refused,probe"))
             }
-            Ok(Err(RequestFailure::Unavailable | RequestFailure::Unauthorized)) => {
-                tracing::warn!(operation = %what, "ck-mc: embedding failed or timed out");
+            Ok(Err(failure @ (RequestFailure::Unavailable(_) | RequestFailure::Unauthorized))) => {
+                // The status alone tells a wrong model name or missing
+                // authorization from an endpoint that is down. The answer's text stays out:
+                // it can repeat what was sent.
+                let status = match failure {
+                    RequestFailure::Unavailable(status) => status,
+                    _ => Some(401),
+                };
+                tracing::warn!(operation = %what, status, "ck-mc: embedding failed or timed out");
                 attempt.failure();
                 (None, outcome("failed", "failed,probe"))
             }
@@ -739,13 +747,15 @@ impl Http {
         if let Some(dimensions) = self.dimensions {
             body["dimensions"] = json!(dimensions);
         }
-        let client = client_for(&self.endpoint).ok_or(RequestFailure::Unavailable)?;
+        let client = client_for(&self.endpoint).ok_or(RequestFailure::Unavailable(None))?;
         let mut request = client
             .post(format!("{}/embeddings", self.endpoint))
             .timeout(timeout)
             .header("content-type", "application/json");
         if let Some(key) = key {
-            let authorization = key.authorization().ok_or(RequestFailure::Unavailable)?;
+            let authorization = key
+                .authorization()
+                .ok_or(RequestFailure::Unavailable(None))?;
             request = request.header(reqwest::header::AUTHORIZATION, authorization);
         }
         let response = self
@@ -772,13 +782,13 @@ impl Http {
                 // Stored texts can be sent again one at a time. A search has
                 // one query, and an endpoint that refuses it counts as failed.
                 400 | 413 | 422 if background => RequestFailure::Refused(status),
-                _ => RequestFailure::Unavailable,
+                _ => RequestFailure::Unavailable(Some(status)),
             });
         }
         let body = response.json().await.map_err(RequestFailure::of)?;
         let vectors = body
             .and_then(|body| parse_vectors(&body, &self.model, count))
-            .ok_or(RequestFailure::Unavailable)?;
+            .ok_or(RequestFailure::Unavailable(None))?;
         // A gateway may ignore dimensions and return the model's default
         // subspace. Never store those vectors under a requested-width identity.
         if let Some(dimensions) = self.dimensions {
@@ -787,7 +797,7 @@ impl Http {
                 .flatten()
                 .any(|vector| vector.len() as u64 != dimensions)
             {
-                return Err(RequestFailure::Unavailable);
+                return Err(RequestFailure::Unavailable(None));
             }
         }
         Ok(vectors)
@@ -800,7 +810,9 @@ enum RequestFailure {
     /// this HTTP status.
     Refused(u16),
     RateLimited,
-    Unavailable,
+    /// The endpoint gave no vectors: it answered with this HTTP status, or it
+    /// could not be reached or its answer could not be used (`None`).
+    Unavailable(Option<u16>),
     /// HTTP 401: the key was refused. A vault key is read again and the
     /// request sent once more; otherwise it counts as [`Self::Unavailable`].
     Unauthorized,
@@ -814,7 +826,7 @@ impl RequestFailure {
         if error.is_timeout() {
             Self::TimedOut
         } else {
-            Self::Unavailable
+            Self::Unavailable(None)
         }
     }
 }

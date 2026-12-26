@@ -319,6 +319,40 @@ async fn only_a_refusal_of_the_texts_themselves_is_told_apart() {
     assert!(provider.embed_query("still admitted").await.is_some());
 }
 
+/// Endpoints answer 404 for a model name they don't know. The log names the
+/// status of such an answer and nothing the endpoint wrote. A request without
+/// an answer has none to name.
+#[tokio::test]
+async fn a_failed_request_is_logged_with_the_status_the_endpoint_gave() {
+    for (status, named) in [
+        (401, Some("status=401")),
+        (403, Some("status=403")),
+        (404, Some("status=404")),
+        (500, Some("status=500")),
+        // An invalid HTTP status makes reqwest report a transport error.
+        (0, None),
+    ] {
+        let logs = crate::test_log::capture();
+        let server = Endpoint::hanging().await;
+        server.respond(status, "the endpoint's own words", false);
+        let provider = server.provider();
+        let _ = provider.try_embed_documents(&["text".into()]).await;
+        let text = logs.text();
+        assert_eq!(
+            logs.count("ck-mc: embedding failed or timed out"),
+            1,
+            "{text}"
+        );
+        assert_eq!(
+            logs.count("status="),
+            usize::from(named.is_some()),
+            "{text}"
+        );
+        assert!(named.is_none_or(|named| text.contains(named)), "{text}");
+        assert_eq!(logs.count("own words"), 0, "{text}");
+    }
+}
+
 /// A refusal is logged with its status, not as a failure or a timeout, and
 /// once for a model and hour however many requests it takes.
 #[tokio::test]
