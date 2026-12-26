@@ -1236,6 +1236,18 @@ export class SynapseEmbeddingProvider implements EmbeddingProvider {
                 if (state === "done" && page === pageCount) return;
                 continue;
             }
+            // All pages may be read while the job is still running. In that case the
+            // next poll returns its final status, not another page of vectors.
+            if (
+                state === "done" &&
+                parsed.vectors === undefined &&
+                parsed.page === undefined &&
+                page > 0 &&
+                parsed.page_count === page &&
+                parsed.pages_available === page &&
+                typeof parsed.request_key === "string"
+            )
+                return;
             if (
                 parsed.vectors !== undefined ||
                 parsed.page !== undefined ||

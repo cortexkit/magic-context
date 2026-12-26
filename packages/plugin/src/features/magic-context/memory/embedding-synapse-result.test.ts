@@ -11,6 +11,7 @@ import {
 } from "./embedding-synapse";
 
 const fixtureDir = new URL("./__fixtures__/synapse-embed-result-v1/", import.meta.url);
+const nextFixtureDir = new URL("./__fixtures__/synapse-embed-result-v1-20261226/", import.meta.url);
 const fixtureFiles = readdirSync(fixtureDir).filter((file) => file.endsWith(".json"));
 
 type WireRow = { id: string; vector: number[] };
@@ -23,12 +24,12 @@ type Sample = {
     };
 };
 
-function sample(name: string): Sample {
-    return JSON.parse(readFileSync(new URL(`${name}.json`, fixtureDir), "utf8"));
+function sample(name: string, fixtures = fixtureDir): Sample {
+    return JSON.parse(readFileSync(new URL(`${name}.json`, fixtures), "utf8"));
 }
 
-function result(name: string): NonNullable<Sample["response"]["result"]> {
-    const body = sample(name).response.result;
+function result(name: string, fixtures = fixtureDir): NonNullable<Sample["response"]["result"]> {
+    const body = sample(name, fixtures).response.result;
     if (!body) throw new Error(`No result in ${name}`);
     return body;
 }
@@ -44,8 +45,8 @@ const pagedJob = "job-paged-sample";
 const finishedPages = ["done-page-0", "done-page-1", "done-page-2"];
 const inline = result("batch-inline");
 
-function batchFor(jobId: string): Sample["response"] {
-    return { result: { ...result("batch-job"), job_id: jobId } };
+function batchFor(jobId: string, fixtures = fixtureDir): Sample["response"] {
+    return { result: { ...result("batch-job", fixtures), job_id: jobId } };
 }
 
 function runningWithPageZero(): Sample["response"] {
@@ -71,8 +72,14 @@ type Step =
 function setup(
     batch: Step[],
     poll: Step[],
-    options: { pollTimeoutMs?: number; onSleep?: (signal?: AbortSignal) => Promise<void> } = {},
+    options: {
+        fixtures?: URL;
+        pollTimeoutMs?: number;
+        onSleep?: (signal?: AbortSignal) => Promise<void>;
+    } = {},
 ) {
+    const fixtures = options.fixtures ?? fixtureDir;
+    const metadata = result("batch-inline", fixtures);
     const requests: { method: string; params: unknown; timeoutMs?: number }[] = [];
     const sleeps: number[] = [];
     let now = 0;
@@ -109,7 +116,7 @@ function setup(
             }
             const reply =
                 typeof next === "string"
-                    ? sample(next).response
+                    ? sample(next, fixtures).response
                     : typeof next === "function"
                       ? await next()
                       : next;
@@ -131,9 +138,9 @@ function setup(
         session: "synapse-result-test",
         metadata: {
             model: "test-minilm",
-            fingerprint: inline.fingerprint as string,
-            table_epoch: inline.table_epoch as number,
-            dims: inline.dims as number,
+            fingerprint: metadata.fingerprint as string,
+            table_epoch: metadata.table_epoch as number,
+            dims: metadata.dims as number,
             laneIdentity: "fixture-only",
             max_tokens: 512,
             max_tokens_source: "worker_bucket",
@@ -156,14 +163,22 @@ function params(jobId: string, ...pages: number[]) {
     return pages.map((page) => ({ job_id: jobId, page }));
 }
 
-function expectRows(vectors: Map<string, Float32Array>, ...names: string[]) {
-    const wireRows = names.flatMap((name) => result(name).vectors ?? []);
+function expectRowsFromFixtures(
+    vectors: Map<string, Float32Array>,
+    fixtures: URL,
+    names: string[],
+) {
+    const wireRows = names.flatMap((name) => result(name, fixtures).vectors ?? []);
     expect([...vectors.keys()]).toEqual(wireRows.map(({ id }) => id));
     for (const { id, vector } of wireRows) {
         const actual = vectors.get(id);
         expect(actual?.[0]).toBe(Math.fround(vector[0] ?? 0));
         expect(actual).toEqual(Float32Array.from(vector));
     }
+}
+
+function expectRows(vectors: Map<string, Float32Array>, ...names: string[]) {
+    expectRowsFromFixtures(vectors, fixtureDir, names);
 }
 
 describe("Synapse embed.result wire protocol", () => {
@@ -471,4 +486,93 @@ describe("Synapse embed.result wire protocol", () => {
             [expect.stringMatching(/job-paged-sample.*state=running.*pages_read=1/)],
         ]);
     }, 1000);
+});
+
+describe("Synapse next-engine embed.batch and embed.result wire protocol", () => {
+    const options = { fixtures: nextFixtureDir };
+
+    it("matches the upstream checksums of the copied samples", () => {
+        const files = readdirSync(nextFixtureDir).filter((file) => file.endsWith(".json"));
+        expect(files).toHaveLength(9);
+        const manifest = readFileSync(new URL("SHA256SUMS", nextFixtureDir), "utf8")
+            .trimEnd()
+            .split("\n")
+            .filter((line) => files.includes(line.split("  ")[1]));
+        const actual = files.map(
+            (file) => `${sha256(readFileSync(new URL(file, nextFixtureDir)))}  ${file}`,
+        );
+        expect(actual.sort()).toEqual(manifest.sort());
+    });
+
+    it("returns the same Float32 vectors from next-engine inline and paged decimals", async () => {
+        const wire = setup(["batch-inline", "batch-job"], [...finishedPages], options);
+        expectRows(await wire.provider.embedItems(items.slice(0, 1)), "batch-inline");
+        const rows = await wire.provider.embedItems(items);
+        expectRowsFromFixtures(rows, nextFixtureDir, finishedPages);
+        for (const name of finishedPages) {
+            for (const { id, vector } of result(name).vectors ?? []) {
+                expect(rows.get(id)).toEqual(Float32Array.from(vector));
+            }
+        }
+        expect(wire.resultParams()).toEqual(params(pagedJob, 0, 1, 2));
+    });
+
+    it("ends without an error when the next-engine page after the last is a done status", async () => {
+        const logs = captureSynapseLogs();
+        // The last page may be committed before the job status changes to done.
+        const remainingRunningPages = finishedPages.slice(1).map((name) => ({
+            result: { ...result(name, nextFixtureDir), state: "running" },
+        }));
+        const wire = setup(
+            ["batch-job", "batch-inline"],
+            ["running-page-0", ...remainingRunningPages, "page-after-last"],
+            options,
+        );
+        expectRowsFromFixtures(
+            await wire.provider.embedItems(items),
+            nextFixtureDir,
+            finishedPages,
+        );
+        expect(wire.resultParams()).toEqual(params(pagedJob, 0, 1, 2, 3));
+        expect(wire.sleeps).toEqual([]);
+        expect(wire.provider.getLastFailureReason()).toBeNull();
+        expectRows(await wire.provider.embedItems(items.slice(0, 1)), "batch-inline");
+        expect(logs()).toEqual([]);
+    });
+
+    it("does not treat an inconsistent done status as the page after the last", async () => {
+        const premature = {
+            result: { ...result("page-after-last", nextFixtureDir), pages_available: 1 },
+        };
+        const wire = setup(["batch-job"], ["running-page-0", premature], options);
+        await expect(wire.provider.embedItems(items)).rejects.toMatchObject({
+            code: "schema_violation",
+        });
+        expect(wire.resultParams()).toEqual(params(pagedJob, 0, 1));
+    });
+
+    it("throws the next-engine inline idempotency conflict without polling or resubmitting", async () => {
+        const wire = setup(["batch-key-conflict"], [], options);
+        await expect(wire.provider.embedItems(items)).rejects.toMatchObject({
+            code: "idempotency_conflict",
+            permanent: true,
+        });
+        expect(wire.provider.getLastFailureReason()).toMatchObject({ retryable: false });
+        expectRows(await wire.provider.embedItems(items));
+        expect(wire.requests.map(({ method }) => method)).toEqual(["embed.batch"]);
+    });
+
+    it("keeps the next-engine damaged-artifact job failure permanent without rethrowing", async () => {
+        const job = "job-permanent-sample";
+        const wire = setup([batchFor(job, nextFixtureDir)], ["failed-permanent"], options);
+        expectRows(await wire.provider.embedItems(items));
+        expect(wire.resultParams()).toEqual(params(job, 0));
+        expect(wire.provider.getLastFailureReason()).toEqual({
+            class: "invalid_envelope",
+            reason: "a file of the model is damaged",
+            retryable: false,
+        });
+        expectRows(await wire.provider.embedItems(items));
+        expect(wire.requests.map(({ method }) => method)).toEqual(["embed.batch", "embed.result"]);
+    });
 });

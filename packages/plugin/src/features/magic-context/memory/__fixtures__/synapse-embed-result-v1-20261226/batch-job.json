@@ -1,0 +1,5 @@
+{
+  "name": "batch-job",
+  "request": {"method":"embed.batch","params":{"items":[{"id":"a","text":"hello world"},{"id":"b","text":"hello"},{"id":"c","text":"world again"}],"model":"test-minilm","request_key":"paged-sample"}},
+  "response": {"result":{"job_id":"job-paged-sample","module_generation":1,"pages_available":0,"request_key":"paged-sample","state":"queued"}}
+}
