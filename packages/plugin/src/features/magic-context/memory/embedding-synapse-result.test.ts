@@ -548,11 +548,12 @@ describe("Synapse next-engine embed.batch and embed.result wire protocol", () =>
             ["running-page-0", status({ pages_available: 1 })],
             [status({ page_count: 0, pages_available: 0 })],
         ]) {
+            const pages = [...poll.keys()];
             const wire = setup(["batch-job"], poll, options);
             await expect(wire.provider.embedItems(items)).rejects.toMatchObject({
                 code: "schema_violation",
             });
-            expect(wire.resultParams()).toEqual(params(pagedJob, ...poll.keys()));
+            expect(wire.resultParams()).toEqual(params(pagedJob, ...pages));
         }
     });
 
