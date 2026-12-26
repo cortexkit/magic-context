@@ -1064,6 +1064,66 @@ function getFtsScores(matches: Memory[]): Map<number, number> {
     return new Map(matches.map((memory, rank) => [memory.id, 1 / (rank + 1)]));
 }
 
+const SHORT_CJK_TERM =
+    /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]{2,8}$/u;
+/** Every short term is compared with every memory of the project; this bounds that work. */
+const MAX_SHORT_CJK_TERMS = 4;
+
+/**
+ * Add what each short Chinese, Japanese or Korean term of a search finds.
+ *
+ * unicode61 keeps an unspaced run of these characters in one token, so the index
+ * finds such a term only where it stands alone. Each term is therefore also
+ * looked up as literal text in the scoped, date-filtered rows. The other terms
+ * run as a search of their own, because the index requires all terms together and
+ * would drop every memory that has only them.
+ *
+ * Every lookup ranks its own hits from the top: first those the whole search
+ * found, then those with more of the short terms. A memory keeps its best rank.
+ * So many hits of one term can't push the other terms' hits out.
+ */
+function addShortCjkTermScores(
+    scores: Map<number, number>,
+    query: string,
+    memories: Memory[],
+    ftsMatches: Memory[],
+    searchFts: (query: string) => Memory[],
+): void {
+    const terms = [...new Set(query.split(/\s+/).filter((term) => term.length > 0))];
+    const literals = terms
+        .filter((term) => SHORT_CJK_TERM.test(term))
+        .slice(0, MAX_SHORT_CJK_TERMS);
+    if (literals.length === 0) return;
+
+    const keepBestRank = (id: number, rank: number) =>
+        scores.set(id, Math.max(scores.get(id) ?? 0, 1 / (rank + 1)));
+    const matched = new Set(ftsMatches.map((memory) => memory.id));
+    const found = memories
+        .filter((memory) => !matched.has(memory.id))
+        .map((memory) => ({
+            id: memory.id,
+            terms: literals.filter((term) => memory.content.includes(term)),
+        }))
+        .filter(({ terms: own }) => own.length > 0)
+        .sort((left, right) => right.terms.length - left.terms.length);
+    for (const term of literals) {
+        let rank = 0;
+        for (const memory of ftsMatches) {
+            if (memory.content.includes(term)) keepBestRank(memory.id, rank++);
+        }
+        for (const { id, terms: own } of found) {
+            if (rank >= FTS_SEMANTIC_CANDIDATE_LIMIT) break;
+            if (own.includes(term)) keepBestRank(id, rank++);
+        }
+    }
+    const rest = terms.filter((term) => !literals.includes(term)).join(" ");
+    if (!rest) return;
+    let rank = ftsMatches.length;
+    for (const memory of searchFts(rest)) {
+        if (!matched.has(memory.id)) keepBestRank(memory.id, rank++);
+    }
+}
+
 function selectSemanticCandidates(args: {
     db: Database;
     memories: Memory[];
@@ -1230,20 +1290,12 @@ async function searchMemories(args: {
         queryModelId: args.queryModelId,
         workspace: args.workspace,
     });
-    // unicode61 keeps an unspaced CJK run in one token. Only supplement explicit
-    // lookups, after choosing semantic candidates from the original FTS hits.
-    // Reuse the scoped, date-filtered rows; never interpret the query as a pattern.
-    const term = args.query.trim();
-    if (
-        args.explicitSearch &&
-        ftsScores.size < FTS_SEMANTIC_CANDIDATE_LIMIT &&
-        /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]{2,8}$/u.test(term)
-    ) {
-        for (const memory of memories) {
-            if (ftsScores.has(memory.id) || !memory.content.includes(term)) continue;
-            ftsScores.set(memory.id, 1 / (ftsScores.size + 1));
-            if (ftsScores.size >= FTS_SEMANTIC_CANDIDATE_LIMIT) break;
-        }
+    // Only supplement explicit lookups, after choosing semantic candidates from
+    // the original FTS hits.
+    if (args.explicitSearch) {
+        addShortCjkTermScores(ftsScores, args.query, memories, ftsMatches, (rest) =>
+            getFtsMatches({ ...args, query: rest, limit: FTS_SEMANTIC_CANDIDATE_LIMIT }),
+        );
     }
     const semanticScores = await getSemanticScores({
         db: args.db,

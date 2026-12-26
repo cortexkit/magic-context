@@ -458,9 +458,81 @@ describe("unifiedSearch", () => {
             expect(await search(term)).toEqual([id]);
         }
         add("prefixcacheSuffix and src/file.tsx and pre重启_task");
-        for (const query of ["cache", "src/file.ts", "重启_tas", "更新 服务"]) {
+        for (const query of ["cache", "src/file.ts", "重启_tas"]) {
             expect(await search(query)).toEqual(await search(query, { explicitSearch: false }));
         }
+    });
+
+    it("finds what each short CJK term of a search finds, and what the other terms find", async () => {
+        const projectPath = "/repo/cjk-terms";
+        const add = (content: string) =>
+            insertMemory(db, { projectPath, category: "NAMING", content }).id;
+        const restart = add("更新后先重启再检查");
+        const service = add("所有服务都要登记");
+        const both = add("先停服务，然后重启机器");
+        const serverOnly = add("The server keeps its port");
+        const serverRestart = add("server 重启 需要批准");
+        const extra = ["缓存", "日志", "端口"].map((term) => add(`关于${term}的说明`));
+        const search = async (query: string, options: UnifiedSearchOptions = {}) => {
+            const hits = await unifiedSearch(db, "session-1", projectPath, query, {
+                sources: ["memory"],
+                memoryEnabled: true,
+                embeddingEnabled: false,
+                explicitSearch: true,
+                countRetrievals: false,
+                limit: 20,
+                ...options,
+            });
+            return hits.filter((hit) => hit.source === "memory").map((hit) => hit.memoryId);
+        };
+        const sorted = (ids: number[]) => [...ids].sort((a, b) => a - b);
+        const union = async (...terms: string[]) =>
+            sorted([...new Set((await Promise.all(terms.map((term) => search(term)))).flat())]);
+
+        expect(sorted(await search("重启 服务"))).toEqual(
+            sorted([restart, service, both, serverRestart]),
+        );
+        expect(sorted(await search("重启 服务"))).toEqual(await union("重启", "服务"));
+        expect((await search("重启 服务"))[0]).toBe(both);
+        // Full-width spaces separate terms too.
+        expect(await search("重启　服务")).toEqual(await search("重启 服务"));
+
+        // One memory matches both words, so the index alone would return only it.
+        expect(await search("重启 server", { explicitSearch: false })).toEqual([serverRestart]);
+        const mixed = await search("重启 server");
+        expect(mixed[0]).toBe(serverRestart);
+        expect(sorted(mixed)).toEqual(await union("重启", "server"));
+        expect(mixed).toContain(serverOnly);
+
+        // At most four terms are looked up as text; the fifth is not.
+        const many = await search("重启 服务 缓存 日志 端口");
+        expect(many).toContain(extra[0]!);
+        expect(many).toContain(extra[1]!);
+        expect(many).not.toContain(extra[2]!);
+    });
+
+    it("keeps a short CJK term visible behind many hits of another term", async () => {
+        const projectPath = "/repo/cjk-crowd";
+        for (let index = 0; index < 60; index++)
+            insertMemory(db, {
+                projectPath,
+                category: "NAMING",
+                content: `server number ${index}`,
+            });
+        const restart = insertMemory(db, {
+            projectPath,
+            category: "NAMING",
+            content: "更新后先重启再检查",
+        }).id;
+        const hits = await unifiedSearch(db, "session-1", projectPath, "重启 server", {
+            sources: ["memory"],
+            memoryEnabled: true,
+            embeddingEnabled: false,
+            explicitSearch: true,
+            countRetrievals: false,
+            limit: 5,
+        });
+        expect(hits.map((hit) => hit.source === "memory" && hit.memoryId)).toContain(restart);
     });
 
     it("keeps semantic-only candidates when the CJK literal is the only lexical hit", async () => {
