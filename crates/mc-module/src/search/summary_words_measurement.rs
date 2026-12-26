@@ -3,10 +3,20 @@ use std::{
     time::{Duration, Instant},
 };
 
+use rusqlite::{params, Connection};
 use serde_json::json;
 
 use super::super::{prepare, sources, Scope};
 use crate::context_db::ContextDb;
+
+fn seed_window(conn: &Connection, index: usize, blob: &[u8]) {
+    conn.execute(
+        "INSERT INTO compartment_chunk_embeddings(compartment_id, session_id, project_path, harness, window_index, start_ordinal, end_ordinal, chunk_hash, model_id, dims, vector, created_at)
+         SELECT id, session_id, 'project', harness, ?1, start_message, end_message, 'sample', 'model', 1024, ?2, 1
+         FROM compartments WHERE session_id='large'",
+        params![index as i64, blob],
+    ).unwrap();
+}
 
 #[test]
 #[ignore = "generates a 140,000-message chat and backfills a 50,000-summary store"]
@@ -34,7 +44,22 @@ fn compare_summary_search_and_time_the_backfill() {
                 CASE WHEN i%11=0 THEN 'the parser cache' ELSE 'an import' END), 1 FROM n;
          COMMIT;",
     ).unwrap();
+    let vector = vec![0.03125_f32; 1024];
+    let blob = crate::embedding::encode(&vector);
+    for index in 0..2 {
+        seed_window(&conn, index, &blob);
+    }
+    // Let each fixture retain its warm page and statement caches. Repeated
+    // DDL in the timed connection would invalidate one side of the comparison.
+    let baseline_path = dir.path().join("baseline.db");
+    conn.execute("VACUUM INTO ?1", [baseline_path.to_str().unwrap()])
+        .unwrap();
     drop(conn);
+    let baseline = crate::context_db::open_connection(
+        &baseline_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
     let db = ContextDb::open(&path).unwrap();
     let start = Instant::now();
     let mut batches = 1;
@@ -51,16 +76,7 @@ fn compare_summary_search_and_time_the_backfill() {
         assert_eq!(count, 50_000);
         eprintln!("summary backfill: {count} in {batches} batches; {:.3}s including lock-release pauses, plus {:.0}s startup quiet time", elapsed.as_secs_f64(), crate::upkeep::BOOT_QUIET.as_secs_f64());
 
-        let vector = vec![0.03125_f32; 1024];
-        let blob = crate::embedding::encode(&vector);
-        for index in [0, 1, crate::chunk_embedding::SUMMARY_WINDOW] {
-            conn.execute(
-                "INSERT INTO compartment_chunk_embeddings(compartment_id, session_id, project_path, harness, window_index, start_ordinal, end_ordinal, chunk_hash, model_id, dims, vector, created_at)
-                 SELECT id, session_id, 'project', harness, ?1, start_message, end_message, 'sample', 'model', 1024, ?2, 1
-                 FROM compartments WHERE session_id='large'",
-                rusqlite::params![index as i64, blob],
-            ).unwrap();
-        }
+        seed_window(conn, crate::chunk_embedding::SUMMARY_WINDOW, &blob);
         let seen = BTreeMap::new();
         let mut scope = Scope {
             harness: "mock", session: "large", project: Some("project"),
@@ -73,42 +89,31 @@ fn compare_summary_search_and_time_the_backfill() {
             scope.semantic = vectors.then_some(sources::Semantic {vector: &vector, model_id: "model", chunk_model_id: "model"});
             for query in ["search transcript", "parser cache", "triage 030", "investigation 030"] {
                 let input = json!({"query":query,"sources":["message"]});
-                let sample = |before: bool| {
-                    if before {
-                        conn.execute_batch(&format!(
-                            "SAVEPOINT before; DROP TABLE compartments_fts;
-                             DELETE FROM compartment_chunk_embeddings WHERE window_index={}",
-                            crate::chunk_embedding::SUMMARY_WINDOW,
-                        )).unwrap();
-                    }
+                let sample = |conn: &Connection| {
                     let mut coverage = Default::default();
                     prepare(conn, &mut coverage, &scope, &input, None).unwrap();
                     let start = Instant::now();
                     for _ in 0..5 {
                         std::hint::black_box(prepare(conn, &mut coverage, &scope, &input, None).unwrap());
                     }
-                    let time = start.elapsed() / 5;
-                    if before {
-                        conn.execute_batch("ROLLBACK TO before; RELEASE before;").unwrap();
-                    }
-                    time
+                    start.elapsed() / 5
                 };
-                let mut baseline: Vec<Duration> = Vec::new();
+                let mut before: Vec<Duration> = Vec::new();
                 let mut summary = Vec::new();
                 for round in 0..5 {
                     if round % 2 == 0 {
-                        baseline.push(sample(true));
-                        summary.push(sample(false));
+                        before.push(sample(&baseline));
+                        summary.push(sample(conn));
                     } else {
-                        summary.push(sample(false));
-                        baseline.push(sample(true));
+                        summary.push(sample(conn));
+                        before.push(sample(&baseline));
                     }
                 }
-                baseline.sort_unstable();
+                before.sort_unstable();
                 summary.sort_unstable();
-                let ratio = summary[2].as_secs_f64() / baseline[2].as_secs_f64();
+                let ratio = summary[2].as_secs_f64() / before[2].as_secs_f64();
                 worst = worst.max(ratio);
-                eprintln!("summary search: {query:?} vectors={vectors}: {:.3}ms -> {:.3}ms ({ratio:.3}x)", baseline[2].as_secs_f64()*1000.0, summary[2].as_secs_f64()*1000.0);
+                eprintln!("summary search: {query:?} vectors={vectors}: {:.3}ms -> {:.3}ms ({ratio:.3}x)", before[2].as_secs_f64()*1000.0, summary[2].as_secs_f64()*1000.0);
             }
         }
         assert!(worst <= 1.10, "slowest paired median: {worst:.3}x baseline");

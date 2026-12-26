@@ -509,12 +509,14 @@ pub(super) fn candidate_texts(
                         "compartment {} {session} @{}-{}",
                         chunk.compartment_id, chunk.start, chunk.end
                     );
-                    let body = if chunk.match_type == "fts" {
-                        super::summary_words::candidate_body(conn, chunk.compartment_id, session)?
+                    if chunk.match_type == "fts" {
+                        super::summary_words::candidate_summary(conn, chunk.compartment_id, session)?
                     } else {
-                        chunk_text(conn, stored, chunk.window.0.max(chunk.start), chunk.window.1.min(chunk.end))
-                    };
-                    (chunk.title.clone(), body)
+                        (
+                            chunk.title.clone(),
+                            chunk_text(conn, stored, chunk.window.0.max(chunk.start), chunk.window.1.min(chunk.end)),
+                        )
+                    }
                 }
             };
             Some(candidate_text(&location, &title, &body))

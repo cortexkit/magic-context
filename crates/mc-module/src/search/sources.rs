@@ -1373,6 +1373,28 @@ type VectorBlob = Vec<u8>;
 #[cfg(test)]
 use chunk_tests::CountedBlob as VectorBlob;
 
+// Every window uses the same query. Score its stored bytes directly so an
+// extra summary window costs neither a decoded vector allocation nor another
+// pass over the query to compute its norm.
+fn chunk_similarity(query: &[f32], query_norm: f64, blob: &[u8]) -> f64 {
+    let (values, remainder) = blob.as_chunks::<4>();
+    if values.len() != query.len() || !remainder.is_empty() || query_norm == 0.0 {
+        return 0.0;
+    }
+    let (mut dot, mut norm) = (0.0, 0.0);
+    for (&x, &bytes) in query.iter().zip(values) {
+        let y = f64::from(f32::from_le_bytes(bytes));
+        dot += f64::from(x) * y;
+        norm += y * y;
+    }
+    let score = dot / (query_norm * norm.sqrt());
+    if score.is_finite() {
+        score.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
 fn search_chunks_scoped(
     conn: &Connection,
     session: ChunkSession<'_>,
@@ -1385,6 +1407,12 @@ fn search_chunks_scoped(
     if limit == 0 {
         return Vec::new();
     }
+    let mut norm = 0.0;
+    for &value in semantic.vector {
+        let value = f64::from(value);
+        norm += value * value;
+    }
+    let query_norm = f64::sqrt(norm);
     type Row = (
         i64,
         String,
@@ -1457,10 +1485,7 @@ fn search_chunks_scoped(
         let mut best: BTreeMap<i64, ChunkHit> = BTreeMap::new();
         for row in rows {
             let (id, title, start, end, blob, window, snippet) = row?;
-            let Some(vector) = embedding::decode(blob.as_ref()) else {
-                continue;
-            };
-            let score = embedding::similarity(semantic.vector, &vector);
+            let score = chunk_similarity(semantic.vector, query_norm, blob.as_ref());
             if score <= 0.0 {
                 continue;
             }

@@ -1,11 +1,18 @@
 //! Lexical history hits sourced from summaries, not from their messages.
 
+use std::sync::LazyLock;
+
 use rusqlite::{params, Connection};
 
 use super::{messages::DateRange, sources::ChunkHit, text, Scope, StorageName};
 use crate::context_migrations::summary_search_123 as schema;
 
-pub(super) fn statement() -> String {
+pub(super) fn statement() -> &'static str {
+    static SQL: LazyLock<String> = LazyLock::new(query_sql);
+    &SQL
+}
+
+fn query_sql() -> String {
     let chat = schema::SCOPE.replace("%h", "?1").replace("%s", "?2");
     let body = schema::body("c");
     let clean_slate = crate::preset::HistorySource::is_clean_slate("c");
@@ -50,7 +57,7 @@ pub(super) fn search(
             .filter_map(|item| item.compartment_id.parse().ok())
             .collect();
         let visible = serde_json::to_string(&visible).expect("summary sequences serialize");
-        let mut stmt = conn.prepare_cached(&statement())?;
+        let mut stmt = conn.prepare_cached(statement())?;
         let mut read = |terms: String| -> rusqlite::Result<Vec<ChunkHit>> {
             if terms.is_empty() {
                 return Ok(Vec::new());
@@ -100,13 +107,17 @@ pub(super) fn search(
     run().unwrap_or_default()
 }
 
-pub(super) fn candidate_body(conn: &Connection, id: i64, session: &str) -> Option<String> {
+pub(super) fn candidate_summary(
+    conn: &Connection,
+    id: i64,
+    session: &str,
+) -> Option<(String, String)> {
     conn.prepare_cached(&format!(
-        "SELECT {} FROM compartments AS c WHERE c.id = ?1 AND c.session_id = ?2",
+        "SELECT c.title, {} FROM compartments AS c WHERE c.id = ?1 AND c.session_id = ?2",
         schema::body("c"),
     ))
     .ok()?
-    .query_row(params![id, session], |row| row.get(0))
+    .query_row(params![id, session], |row| Ok((row.get(0)?, row.get(1)?)))
     .ok()
 }
 
