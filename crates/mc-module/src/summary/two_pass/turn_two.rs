@@ -909,8 +909,42 @@ fn rank_neighbours(
         .collect()
 }
 
-/// A fact's neighbouring memories by words and, with an embedding, by
-/// meaning (`retrieveTurnTwoNeighbours`). The flag is true when meaning
+/// Every vector under `model` a fact of `job` can be compared with: its
+/// agent's memories or its project's, and those of `workspace`.
+fn eligible_vectors(
+    conn: &Connection,
+    job: &Job,
+    workspace: Option<&str>,
+    model: &str,
+    reader: &Reader,
+) -> Vec<(i64, Vec<f32>)> {
+    let mut stored: Vec<(i64, Vec<f32>)> = if let Some(agent) = job.own_agent() {
+        owner_vectors(conn, "agent", agent, model, reader)
+    } else {
+        crate::search::sources::memory_vectors(conn, &job.project, model, reader)
+            .into_iter()
+            .collect()
+    };
+    if let Some(workspace) = workspace {
+        stored.extend(owner_vectors(conn, "workspace", workspace, model, reader));
+    }
+    stored
+}
+
+/// How close each memory of `stored` is to `query`, closest first.
+fn by_meaning(query: &[f32], stored: &[(i64, Vec<f32>)]) -> Vec<(i64, f64)> {
+    let mut scored: Vec<(i64, f64)> = stored
+        .iter()
+        .filter(|(_, stored)| stored.len() == query.len())
+        .map(|(id, stored)| (*id, crate::embedding::similarity(query, stored)))
+        .collect();
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    scored
+}
+
+/// A fact's neighbouring memories by words and by `meaning`, the memories
+/// closest to it as [`by_meaning`] lists them, empty without an embedding
+/// (`retrieveTurnTwoNeighbours`). The flag is true when meaning
 /// played no part. With `workspace`, the workspace's memories are
 /// candidates too, and the candidate list grows by one share so the
 /// project's own candidates keep the room they have without it.
@@ -920,7 +954,7 @@ fn neighbours(
     job: &Job,
     workspace: Option<&str>,
     fact: &str,
-    query: Option<(&[f32], &str)>,
+    meaning: &[(i64, f64)],
     reader: &Reader,
 ) -> rusqlite::Result<(Vec<Neighbour>, bool)> {
     let project = &job.project;
@@ -953,30 +987,6 @@ fn neighbours(
             reader,
         ));
     }
-    let mut semantic: Vec<i64> = Vec::new();
-    let mut scores = BTreeMap::new();
-    if let Some((vector, model)) = query {
-        let mut stored: Vec<(i64, Vec<f32>)> = if let Some(agent) = agent {
-            owner_vectors(conn, "agent", agent, model, reader)
-        } else {
-            crate::search::sources::memory_vectors(conn, project, model, reader)
-                .into_iter()
-                .collect()
-        };
-        if let Some(workspace) = workspace {
-            stored.extend(owner_vectors(conn, "workspace", workspace, model, reader));
-        }
-        let mut scored: Vec<(i64, f64)> = stored
-            .iter()
-            .filter(|(_, stored)| stored.len() == vector.len())
-            .map(|(id, stored)| (*id, crate::embedding::similarity(vector, stored)))
-            .collect();
-        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        for (id, score) in scored {
-            scores.insert(id, score);
-            semantic.push(id);
-        }
-    }
     let cap = NEIGHBOUR_SHORTLIST_CAP * if workspace.is_some() { 3 } else { 2 };
     let mut ordered: Vec<i64> = Vec::new();
     for id in lexical {
@@ -984,7 +994,7 @@ fn neighbours(
             ordered.push(id);
         }
     }
-    for id in &semantic {
+    for (id, _) in meaning {
         if ordered.len() >= cap {
             break;
         }
@@ -998,9 +1008,10 @@ fn neighbours(
     for id in ordered {
         candidates.extend(neighbour_of(conn, project, workspace, agent, id, reader)?);
     }
+    let scores = meaning.iter().copied().collect();
     Ok((
         rank_neighbours(fact, candidates, &scores),
-        semantic.is_empty(),
+        meaning.is_empty(),
     ))
 }
 
@@ -3374,33 +3385,44 @@ pub(in crate::summary) fn lab_verdict<C: RunnerClient>(
     )
 }
 
-async fn prepare(
+/// Each fact with its evidence and its neighbouring memories, by fact id, and
+/// whether one of them was matched by words alone. `queries` holds each fact's
+/// embedding and the model it is under. `None` once the session is stopping.
+///
+/// The memories' vectors are read once for all facts. They can fill many
+/// megabytes, and the connection they are read on is the one every other call
+/// uses, so it is given back before they are compared, and between two facts.
+/// A memory changed meanwhile is read as it is now before it is shown.
+fn prompt_facts(
     db: &ContextDb,
     job: &Job,
-    carrier: &Carrier,
+    workspace: Option<&str>,
     facts: &[FactRow],
-    rule: Option<&Rule>,
-    lexical_source: Option<Connection>,
-) -> Result<Option<Reserved>, String> {
-    let workspace = rule.as_ref().map(|rule| rule.workspace.as_str());
-    let expected = Expected::from_prompts(&job.continuation.prompts);
-    let generation = visibility::generation();
-    let Ok((reader, reader_digest)) = reader_for_send(&expected) else {
-        return Ok(None);
-    };
-    // One query embedding per fact, under the provider's current model.
+    queries: &[Option<(Vec<f32>, String)>],
+    lexical_source: Option<&Connection>,
+    reader: &Reader,
+) -> Result<Option<(BTreeMap<i64, PromptFact>, bool)>, String> {
     let mut prompt_facts = BTreeMap::new();
     let mut lexical_only = false;
-    for fact in facts {
+    let mut vectors: Option<(&str, Vec<(i64, Vec<f32>)>)> = None;
+    for (fact, query) in facts.iter().zip(queries) {
         if stop_session::stopping() {
             return Ok(None);
         }
-        let vector = match &job.embedding {
-            Some(provider) => provider.embed_query(&fact.content).await,
-            None => None,
+        let meaning = match query {
+            Some((query, model)) => {
+                let stored = match vectors.take().filter(|(read, _)| read == model) {
+                    Some((_, stored)) => stored,
+                    None => db.with_connection(|conn| {
+                        eligible_vectors(conn, job, workspace, model, reader)
+                    }),
+                };
+                let meaning = by_meaning(query, &stored);
+                vectors = Some((model.as_str(), stored));
+                meaning
+            }
+            None => Vec::new(),
         };
-        let model = job.embedding.as_ref().map(|provider| provider.model_id());
-        let query = vector.as_deref().zip(model.as_deref());
         let (blocks, session, (neighbours, lexical)) = db
             .with_connection(|conn| -> rusqlite::Result<_> {
                 // Full-text ranking uses corpus-wide statistics, but the
@@ -3411,12 +3433,12 @@ async fn prepare(
                     publication_session(conn, &fact.publication)?,
                     neighbours(
                         conn,
-                        lexical_source.as_ref().unwrap_or(conn),
+                        lexical_source.unwrap_or(conn),
                         job,
                         workspace,
                         &fact.content,
-                        query,
-                        &reader,
+                        &meaning,
+                        reader,
                     )?,
                 ))
             })
@@ -3446,6 +3468,50 @@ async fn prepare(
             },
         );
     }
+    Ok(Some((prompt_facts, lexical_only)))
+}
+
+async fn prepare(
+    db: &ContextDb,
+    job: &Job,
+    carrier: &Carrier,
+    facts: &[FactRow],
+    rule: Option<&Rule>,
+    lexical_source: Option<Connection>,
+) -> Result<Option<Reserved>, String> {
+    let workspace = rule.as_ref().map(|rule| rule.workspace.as_str());
+    let expected = Expected::from_prompts(&job.continuation.prompts);
+    let generation = visibility::generation();
+    let Ok((reader, reader_digest)) = reader_for_send(&expected) else {
+        return Ok(None);
+    };
+    // One query embedding per fact, under the provider's current model. All of
+    // them come first: each waits for the provider, and the memories are read
+    // once after the last.
+    let mut queries = Vec::with_capacity(facts.len());
+    for fact in facts {
+        if stop_session::stopping() {
+            return Ok(None);
+        }
+        let vector = match &job.embedding {
+            Some(provider) => provider.embed_query(&fact.content).await,
+            None => None,
+        };
+        let model = job.embedding.as_ref().map(|provider| provider.model_id());
+        queries.push(vector.zip(model));
+    }
+    let Some((prompt_facts, lexical_only)) = prompt_facts(
+        db,
+        job,
+        workspace,
+        facts,
+        &queries,
+        lexical_source.as_ref(),
+        &reader,
+    )?
+    else {
+        return Ok(None);
+    };
     if stop_session::stopping() {
         return Ok(None);
     }
@@ -3705,3 +3771,7 @@ mod line_tests;
 #[cfg(test)]
 #[path = "profile_tests.rs"]
 mod profile_tests;
+
+#[cfg(test)]
+#[path = "turn_two_vector_tests.rs"]
+mod vector_tests;
