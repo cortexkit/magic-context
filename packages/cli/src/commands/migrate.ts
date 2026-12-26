@@ -739,12 +739,6 @@ interface BuildEntriesResult {
      * (it captures all parts of that source message).
      */
     messageIdToLastPiEntryId: Map<string, string>;
-    /**
-     * Source-message ids in chronological order. Used for nearest-at-or-before
-     * remapping when a compartment's start_message_id doesn't directly
-     * match (e.g. its part-only synthetic boundary).
-     */
-    orderedSourceMessageIds: string[];
 }
 
 function buildPiEntries(params: {
@@ -809,7 +803,6 @@ function buildPiEntries(params: {
 
     const messageIdToFirstPiEntryId = new Map<string, string>();
     const messageIdToLastPiEntryId = new Map<string, string>();
-    const orderedSourceMessageIds: string[] = [];
 
     let parentId = boundary.id as string;
     for (const message of params.messages) {
@@ -841,7 +834,6 @@ function buildPiEntries(params: {
         if (lastEntryIdForMessage !== null && firstEntryIdForMessage !== null) {
             messageIdToFirstPiEntryId.set(message.id, firstEntryIdForMessage);
             messageIdToLastPiEntryId.set(message.id, lastEntryIdForMessage);
-            orderedSourceMessageIds.push(message.id);
         }
     }
 
@@ -850,7 +842,6 @@ function buildPiEntries(params: {
         piSessionId: sessionUuid,
         messageIdToFirstPiEntryId,
         messageIdToLastPiEntryId,
-        orderedSourceMessageIds,
     };
 }
 
@@ -909,6 +900,16 @@ function fetchRows(db: DatabaseLike, sessionId: string, maxMessages: number | un
     }
 }
 
+/** The migrated source messages and the Pi entries made from them. */
+interface SourceMessageMap {
+    /** Every migrated message in chat order, also those without an entry. */
+    messageIds: readonly string[];
+    /** The index of each id in `messageIds`. */
+    positions: ReadonlyMap<string, number>;
+    firstPiEntryId: ReadonlyMap<string, string>;
+    lastPiEntryId: ReadonlyMap<string, string>;
+}
+
 /**
  * Translate an OpenCode boundary id to the equivalent Pi entry id.
  *
@@ -920,44 +921,33 @@ function fetchRows(db: DatabaseLike, sessionId: string, maxMessages: number | un
  *      stays fully inside the compartment on both sides.
  *      A START message without an entry of its own is handled before this:
  *      see remapEmptyStart.
- *   2. Otherwise find the nearest source message whose chronological
- *      position is at-or-before the missing one and use ITS LAST Pi entry —
- *      the closest point still at-or-before the missing boundary, for start
- *      and end edges alike. "At-or-before" is by index in
- *      `orderedSourceMessageIds`.
- *   3. If no message at-or-before exists (boundary precedes the
- *      earliest migrated message), return undefined and the caller
- *      drops the compartment.
+ *   2. Otherwise find the nearest earlier source message that has an entry and
+ *      use ITS LAST Pi entry — the closest point still before the missing
+ *      boundary, for start and end edges alike.
+ *   3. If there is none, or the id isn't among the migrated messages and so
+ *      lies before them, return undefined and the caller drops the compartment.
+ *
+ * "Earlier" is a position in `source.messageIds`, never a comparison of the ids.
+ * The time in an OpenCode id has 48 bits and starts again at zero every 2.2 years,
+ * last on 2026-08-14, so a newer message can have the smaller id.
  *
  * Returns `{ piEntryId, exact }` so the caller can count approximations.
  */
 function remapBoundaryId(
     openCodeMessageId: string,
     edge: "start" | "end",
-    messageIdToFirstPiEntryId: Map<string, string>,
-    messageIdToLastPiEntryId: Map<string, string>,
-    orderedSourceMessageIds: readonly string[],
+    source: SourceMessageMap,
 ): { piEntryId: string; exact: boolean } | undefined {
-    const directMap = edge === "start" ? messageIdToFirstPiEntryId : messageIdToLastPiEntryId;
+    const directMap = edge === "start" ? source.firstPiEntryId : source.lastPiEntryId;
     const direct = directMap.get(openCodeMessageId);
     if (direct !== undefined) return { piEntryId: direct, exact: true };
 
-    // Boundary id wasn't a top-level message id — find nearest at-or-before.
-    // Use string comparison as a proxy for chronological order: OpenCode
-    // message ids are ULID-ish (`msg_${time}_${random}`), so lexicographic
-    // order matches creation order for messages in the same session.
-    let nearestAtOrBefore: string | undefined;
-    for (const id of orderedSourceMessageIds) {
-        if (id <= openCodeMessageId) {
-            nearestAtOrBefore = id;
-        } else {
-            break;
-        }
+    const position = source.positions.get(openCodeMessageId) ?? 0;
+    for (let index = position - 1; index >= 0; index--) {
+        const piEntryId = source.lastPiEntryId.get(source.messageIds[index] as string);
+        if (piEntryId !== undefined) return { piEntryId, exact: false };
     }
-    if (nearestAtOrBefore === undefined) return undefined;
-    const piEntryId = messageIdToLastPiEntryId.get(nearestAtOrBefore);
-    if (piEntryId === undefined) return undefined;
-    return { piEntryId, exact: false };
+    return undefined;
 }
 
 /**
@@ -972,18 +962,17 @@ function remapBoundaryId(
 function remapEmptyStart(
     startMessageId: string,
     endMessageId: string,
-    firstSourceMessageId: string | undefined,
-    messageIdToFirstPiEntryId: Map<string, string>,
-    orderedSourceMessageIds: readonly string[],
+    source: SourceMessageMap,
 ): { piEntryId: string; exact: boolean } | undefined {
-    if (messageIdToFirstPiEntryId.has(startMessageId)) return undefined;
-    if (firstSourceMessageId === undefined || startMessageId < firstSourceMessageId) {
-        return undefined;
+    if (source.firstPiEntryId.has(startMessageId)) return undefined;
+    const start = source.positions.get(startMessageId);
+    const end = source.positions.get(endMessageId);
+    if (start === undefined || end === undefined) return undefined;
+    for (let index = start + 1; index <= end; index++) {
+        const piEntryId = source.firstPiEntryId.get(source.messageIds[index] as string);
+        if (piEntryId !== undefined) return { piEntryId, exact: false };
     }
-    const next = orderedSourceMessageIds.find((id) => id > startMessageId);
-    if (next === undefined || next > endMessageId) return undefined;
-    const piEntryId = messageIdToFirstPiEntryId.get(next);
-    return piEntryId === undefined ? undefined : { piEntryId, exact: false };
+    return undefined;
 }
 
 interface CopyMagicContextStateResult {
@@ -1099,9 +1088,8 @@ function copyMagicContextState(args: {
     targetHarness: "pi" | "omp";
     messageIdToFirstPiEntryId: Map<string, string>;
     messageIdToLastPiEntryId: Map<string, string>;
-    orderedSourceMessageIds: readonly string[];
-    /** The oldest migrated source message, whether or not it has an entry. */
-    firstSourceMessageId: string | undefined;
+    /** Every migrated source message in chat order, also those without an entry. */
+    sourceMessageIds: readonly string[];
     now: number;
     dryRun: boolean;
 }): CopyMagicContextStatePlan {
@@ -1123,38 +1111,34 @@ function copyMagicContextState(args: {
      ORDER BY category ASC, id ASC`,
     ).all(args.sourceSessionId);
 
+    const source: SourceMessageMap = {
+        messageIds: args.sourceMessageIds,
+        positions: new Map(args.sourceMessageIds.map((id, index) => [id, index])),
+        firstPiEntryId: args.messageIdToFirstPiEntryId,
+        lastPiEntryId: args.messageIdToLastPiEntryId,
+    };
     let boundariesApproximated = 0;
     const remappedCompartments: RemappedCompartment[] = [];
 
     for (const c of sourceCompartments) {
+        // A start that is there proves that a missing end isn't older than the
+        // migrated messages: that message was deleted. Ending the summary where it
+        // starts keeps it, and leaves the messages after it visible.
+        const endMessageId = source.positions.has(c.end_message_id)
+            ? c.end_message_id
+            : c.start_message_id;
         const startRemap =
-            remapEmptyStart(
-                c.start_message_id,
-                c.end_message_id,
-                args.firstSourceMessageId,
-                args.messageIdToFirstPiEntryId,
-                args.orderedSourceMessageIds,
-            ) ??
-            remapBoundaryId(
-                c.start_message_id,
-                "start",
-                args.messageIdToFirstPiEntryId,
-                args.messageIdToLastPiEntryId,
-                args.orderedSourceMessageIds,
-            );
-        const endRemap = remapBoundaryId(
-            c.end_message_id,
-            "end",
-            args.messageIdToFirstPiEntryId,
-            args.messageIdToLastPiEntryId,
-            args.orderedSourceMessageIds,
-        );
+            remapEmptyStart(c.start_message_id, endMessageId, source) ??
+            remapBoundaryId(c.start_message_id, "start", source);
+        const endRemap = remapBoundaryId(endMessageId, "end", source);
         // If either boundary doesn't translate (precedes our migrated
         // range entirely), skip that compartment. The remaining compartments
         // still form a contiguous prefix from the perspective of the trim
         // machinery, just shorter.
         if (!startRemap || !endRemap) continue;
-        if (!startRemap.exact || !endRemap.exact) boundariesApproximated++;
+        if (!startRemap.exact || !endRemap.exact || endMessageId !== c.end_message_id) {
+            boundariesApproximated++;
+        }
         remappedCompartments.push({
             sequence: c.sequence,
             start_message: c.start_message,
@@ -1553,8 +1537,7 @@ export function migrateOpenCodeSessionToPi(
                 targetHarness,
                 messageIdToFirstPiEntryId: buildResult.messageIdToFirstPiEntryId,
                 messageIdToLastPiEntryId: buildResult.messageIdToLastPiEntryId,
-                orderedSourceMessageIds: buildResult.orderedSourceMessageIds,
-                firstSourceMessageId: messages[0]?.id,
+                sourceMessageIds: messages.map((message) => message.id),
                 now: now.getTime(),
                 dryRun: Boolean(opts.dryRun),
             });

@@ -791,6 +791,97 @@ describe("migrateOpenCodeSessionToPi — token & magic-context bridging", () => 
         expect(rows[1]!.start).toBeGreaterThan(rows[0]!.end);
     });
 
+    it("keeps every summary of a chat whose newer message ids are the smaller ones", () => {
+        const db = makeDb();
+        const sessionId = "ses_wrap";
+        db.prepare(
+            "INSERT INTO session (id, title, directory, path, time_created) VALUES (?, 'T', '/tmp/p', NULL, 1)",
+        ).run(sessionId);
+        // The time in the ids started again at zero between "answer" and the notice.
+        const messages: Array<[string, string, string, boolean]> = [
+            ["msg_fffffffff000a", "user", "question", false],
+            ["msg_fffffffff001a", "assistant", "answer", false],
+            ["msg_fffffffff002a", "user", "NOTICE at an end", true],
+            ["msg_000000001000a", "user", "NOTICE at a start", true],
+            ["msg_000000002000a", "user", "more", false],
+            ["msg_000000003000a", "assistant", "done", false],
+            ["msg_000000004000a", "user", "NOTICE at the last end", true],
+            ["msg_000000005000a", "user", "still open", false],
+        ];
+        for (const [index, [id, role, text, ignored]] of messages.entries()) {
+            db.prepare(
+                "INSERT INTO message (id, session_id, time_created, data) VALUES (?, ?, ?, ?)",
+            ).run(id, sessionId, 1000 + index, JSON.stringify({ role }));
+            db.prepare(
+                "INSERT INTO part (id, message_id, session_id, time_created, data) VALUES (?, ?, ?, ?, ?)",
+            ).run(
+                `prt_${id}`,
+                id,
+                sessionId,
+                1000 + index,
+                JSON.stringify({ type: "text", text, ignored }),
+            );
+        }
+        const ck = makeCortexkitDb();
+        const insertCompartment = ck.prepare(
+            "INSERT INTO compartments (session_id, sequence, start_message, end_message, start_message_id, end_message_id, title, content, created_at, harness) VALUES (?, ?, ?, ?, ?, ?, ?, 'summary', 5, 'opencode')",
+        );
+        insertCompartment.run(sessionId, 0, 1, 3, messages[0]![0], messages[2]![0], "Before");
+        insertCompartment.run(sessionId, 1, 4, 7, messages[3]![0], messages[6]![0], "After");
+
+        const migrate = (maxMessages?: number) => {
+            const result = migrateOpenCodeSessionToPi({
+                db,
+                cortexkitDb: ck,
+                sessionId,
+                maxMessages,
+                piSessionsRoot: join(tempDir(), "sessions"),
+            });
+            const entries = readJsonl(result.outputPath);
+            const textOf = (id: string) =>
+                entries.find((entry) => entry.id === id)?.message?.content?.[0]?.text;
+            return (
+                ck
+                    .prepare(
+                        "SELECT title, start_message_id AS startId, end_message_id AS endId FROM compartments WHERE session_id = ? ORDER BY sequence",
+                    )
+                    .all(result.piSessionId) as Array<{
+                    title: string;
+                    startId: string;
+                    endId: string;
+                }>
+            ).map((row) => [row.title, textOf(row.startId), textOf(row.endId)]);
+        };
+        expect(migrate()).toEqual([
+            ["Before", "question", "answer"],
+            ["After", "more", "done"],
+        ]);
+        // The first summary starts before the migrated messages, although its ids are
+        // greater than theirs.
+        expect(migrate(5)).toEqual([["After", "more", "done"]]);
+    });
+
+    it("a summary whose last message was deleted ends at its start and hides nothing", () => {
+        const db = makeDb();
+        const { sessionId } = insertSyntheticSession(db);
+        const ck = makeCortexkitDb();
+        ck.prepare(
+            "INSERT INTO compartments (session_id, sequence, start_message, end_message, start_message_id, end_message_id, title, content, created_at, harness) VALUES (?, 0, 1, 2, 'msg_1', 'msg_9deleted', 'Kept', 'summary', 5, 'opencode')",
+        ).run(sessionId);
+        const result = migrateOpenCodeSessionToPi({
+            db,
+            cortexkitDb: ck,
+            sessionId,
+            piSessionsRoot: join(tempDir(), "sessions"),
+        });
+        expect(result.compartmentsCopied).toBe(1);
+        expect(result.boundariesApproximated).toBe(1);
+        const entries = readJsonl(result.outputPath);
+        const firstKept = entries.find((entry) => entry.type === "compaction")?.firstKeptEntryId;
+        const kept = entries.find((entry) => entry.id === firstKept);
+        expect(kept?.message?.content?.[0]?.thinking).toBe("thinking text");
+    });
+
     it("stores the copied history under Oh My Pi's label, also over rows an older version left", () => {
         const db = makeDb();
         const { sessionId } = insertSyntheticSession(db);
@@ -881,8 +972,8 @@ describe("migrateOpenCodeSessionToPi — token & magic-context bridging", () => 
             0,
             5,
         );
-        // Compartment 1: end boundary "msg_unknown" doesn't directly map →
-        // must remap to nearest at-or-before. Stored as a legacy (v1) row to
+        // Compartment 1: its end message no longer exists, so it ends where it
+        // starts. Stored as a legacy (v1) row to
         // confirm the legacy flag is preserved verbatim through migration.
         ck.prepare(
             "INSERT INTO compartments (session_id, sequence, start_message, end_message, start_message_id, end_message_id, title, content, importance, legacy, created_at, harness) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'opencode')",
@@ -902,7 +993,7 @@ describe("migrateOpenCodeSessionToPi — token & magic-context bridging", () => 
 
         expect(result.compartmentsCopied).toBe(2);
         expect(result.factsCopied).toBe(1);
-        expect(result.boundariesApproximated).toBe(1); // msg_zzzz_unknown remapped to nearest
+        expect(result.boundariesApproximated).toBe(1); // msg_zzzz_unknown replaced by the start
 
         // Read back the copied rows under the new Pi session id with
         // harness='pi'. Boundary IDs must match Pi entry IDs that
