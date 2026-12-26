@@ -311,6 +311,9 @@ pub struct Session {
     /// chat's state is as the restart left it, so a follow that gives its
     /// run up leaves the chat so.
     following_restart: Option<FollowStart>,
+    /// The chat has asked for the second-turn replies saved before a restart
+    /// ([`Session::saved_turn_two`]), which it does once.
+    saved_turn_two_asked: bool,
     /// Set by a full history fold or summary publication, then consumed by
     /// the session worker to queue a stretch check outside the request pass.
     stretch_check_pending: bool,

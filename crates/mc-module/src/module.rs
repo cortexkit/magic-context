@@ -1442,6 +1442,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     &job,
                     Job::Setup(..) | Job::Notice(_) | Job::Ride(..) | Job::SummaryFinished(..)
                 );
+                let may_take_up_replies = matches!(&job, Job::Setup(..) | Job::Notice(_));
                 let mut retract_reply = None;
                 match job {
                     Job::Stretch(event) => {
@@ -2074,6 +2075,13 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 }
                 if let Some(session) = &mut session {
                     session.finish_revert();
+                }
+                if may_take_up_replies && inner.journal.gate().check(&held_key).is_ok() {
+                    if let Some(session) = &mut session {
+                        if let Some(job) = session.saved_turn_two(settings) {
+                            start_second_turn(&inner, own.clone(), job, session, SecondTurn::Saved);
+                        }
+                    }
                 }
                 if may_unblock_stretch {
                     stretches.ordinary_changed();
@@ -2780,6 +2788,25 @@ fn start_turn_two<C: RunnerClient + Router + Send + Sync + 'static>(
     job: crate::summary::two_pass::turn_two::Job,
     session: &Session,
 ) {
+    start_second_turn(inner, worker, job, session, SecondTurn::New);
+}
+
+/// What a second-turn job does.
+#[derive(Clone, Copy)]
+enum SecondTurn {
+    /// Settle the chat's open second turns, then send a new one.
+    New,
+    /// Only settle the open ones, a reply saved before a restart included.
+    Saved,
+}
+
+fn start_second_turn<C: RunnerClient + Router + Send + Sync + 'static>(
+    inner: &Arc<Inner<C>>,
+    worker: mpsc::WeakUnboundedSender<Job>,
+    job: crate::summary::two_pass::turn_two::Job,
+    session: &Session,
+    kind: SecondTurn,
+) {
     let Some(db) = inner.db.clone() else {
         return;
     };
@@ -2788,13 +2815,14 @@ fn start_turn_two<C: RunnerClient + Router + Send + Sync + 'static>(
     let authority = session.live_pack_authority();
     let inner = Arc::clone(inner);
     tokio::spawn(async move {
-        let run = crate::summary::two_pass::turn_two::run_live(
-            inner.client.as_ref(),
-            &db,
-            &job,
-            inner.stop_sessions.clone(),
-            authority,
-        );
+        let run = async {
+            use crate::summary::two_pass::turn_two::{recover_live, run_live};
+            let (client, stops) = (inner.client.as_ref(), inner.stop_sessions.clone());
+            match kind {
+                SecondTurn::New => run_live(client, &db, &job, stops, authority).await,
+                SecondTurn::Saved => recover_live(client, &db, &job, stops, authority).await,
+            }
+        };
         let outcome = crate::job_panic::caught("turn_two", &job.owner.session, run).await;
         // Turn two reserves and settles the project's candidate facts and
         // writes its memories; one notice after it covers all of them.

@@ -97,6 +97,14 @@ impl Current {
         (!self.matches(expected)).then_some(CHANGED)
     }
 
+    /// Whether this chat knows its memory pack well enough to say that the
+    /// pack a send was made under has changed. After a module start a chat's
+    /// pack is read anew; until then it shows no reader, and a send that
+    /// recorded one (`reader`) would look changed.
+    pub fn can_judge(&self, reader: Option<&str>) -> bool {
+        !self.refused && (reader.is_none() || self.reader_digest.is_some())
+    }
+
     fn matches(&self, expected: &Expected) -> bool {
         match &expected.digest {
             Some(digest) => self.digest.as_ref() == Some(digest),

@@ -130,6 +130,7 @@ impl Session {
             refusal_summary_due: false,
             summarizing: false,
             following_restart: None,
+            saved_turn_two_asked: false,
             stretch_check_pending: false,
             pending_publication: None,
             account_wait: None,

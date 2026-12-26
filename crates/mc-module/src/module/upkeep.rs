@@ -114,6 +114,11 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         let _ = db.with_connection(|conn| {
                             crate::app_read::project_removal::sweep(conn, now_ms())
                         });
+                        if let Err(error) =
+                            crate::summary::two_pass::turn_two::release_unclaimed(&db)
+                        {
+                            tracing::warn!(%error, "ck-mc: turn two: could not release the facts of old saved replies; the next upkeep round tries again");
+                        }
                         done
                     })
                     .await

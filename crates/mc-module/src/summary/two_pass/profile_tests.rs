@@ -554,8 +554,8 @@ async fn a_scoring_only_stage_of_another_pack_is_left_as_it_is() {
 /// A stage that records no pack was built before stages recorded one, when
 /// the bundled coding pack was the only pack. It records no process either,
 /// so it was built by an earlier module process: no chat reattaches it, its
-/// owner included, and a module start applies its saved reply as the
-/// coding pack's.
+/// owner included. Its saved reply names no pack digest to check it against,
+/// so a module start releases it.
 #[tokio::test]
 async fn a_stage_that_records_no_pack_counts_as_the_coding_packs() {
     let legacy = |state: &str, reply: Option<&str>| {

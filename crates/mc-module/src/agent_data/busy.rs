@@ -13,8 +13,10 @@
 //! - `facts_in_flight`: a fact of the session's committed publications is
 //!   held by a second-turn send, of this or any session of the project.
 //!   The chat that owns the send can settle or recover it. A pack change
-//!   releases stale sends, and a module start releases earlier-process sends
-//!   before serving. A move never releases a second turn's facts.
+//!   releases stale sends, and a module start releases an earlier process's
+//!   unanswered sends before serving. A reply that process saved holds its
+//!   facts until its chat is set up again, or for a day. A move never
+//!   releases a second turn's facts.
 //!
 //! Whether a model turn is in flight is the runner's to report.
 

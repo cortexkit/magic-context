@@ -2109,6 +2109,16 @@ async fn catalog_withdrawn_turn_two_requeues_facts_for_a_new_summary_child() {
     assert_eq!(client.selections.lock().unwrap().len(), 1);
 }
 
+/// The hold of a stage that is not in the store, for a check run by itself.
+fn a_reservation() -> Reservation {
+    Reservation {
+        stage_key: "stage".into(),
+        fact_id: 1,
+        project: "project".into(),
+        attempts: 0,
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn never_ran_fact_check_forgets_its_unrun_ledger_entry() {
     use crate::summary::run::never_ran_tests::{active, handover, not_delivered, Client};
@@ -2142,7 +2152,10 @@ async fn never_ran_fact_check_forgets_its_unrun_ledger_entry() {
             input: "Releases need two reviewers.".into(),
         };
         assert!(matches!(
-            resolver.check("decision", &check).await.unwrap(),
+            resolver
+                .check("decision", &check, &a_reservation())
+                .await
+                .unwrap(),
             Err(Stopped::AccountWait(_))
         ));
         let checks: i64 = db.with_connection(|conn| {
@@ -2216,7 +2229,11 @@ async fn account_wait_fact_check_stops_the_stage_and_forgets_the_check() {
             pairs: Vec::new(),
             input: "Releases need two reviewers.".into(),
         };
-        match resolver.check("decision", &check).await.unwrap() {
+        match resolver
+            .check("decision", &check, &a_reservation())
+            .await
+            .unwrap()
+        {
             Err(Stopped::AccountWait(wait)) => assert_eq!(wait.send, SendKind::FactCheck),
             Err(Stopped::Unknown { .. }) => panic!("an unknown outcome"),
             Err(Stopped::Session) => panic!("this check was not stopped"),

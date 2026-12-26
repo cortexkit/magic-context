@@ -1,6 +1,7 @@
-//! A second turn interrupted by a module restart: the next module process
-//! applies nothing, hands every held fact back and closes the stage, before
-//! any Setup, notice or upkeep runs ([`release_at_restart`]).
+//! A second turn interrupted by a module restart. Before any Setup, notice or
+//! upkeep runs, the next module process hands the facts of an unanswered one
+//! back and keeps one whose reply was saved ([`release_at_restart`]). The
+//! chat applies that reply when it is live again ([`take_up`]).
 
 use super::tests::store_with_candidates;
 use super::*;
@@ -147,6 +148,39 @@ fn snapshot(db: &ContextDb) -> Snapshot {
         })
         .unwrap();
     (stages, fact_states(db), memories(db), receipts)
+}
+
+/// A chat that is live again settles what its second turns left open. The
+/// runner has one more answer, so a reply that is asked for again shows.
+async fn live_again(db: &ContextDb, job: &Job) -> usize {
+    let client = Client::new(vec![active()], vec![reply()]);
+    assert_eq!(recover(&client, db, job).await.unwrap(), None);
+    let sends = client.sends.lock().unwrap().len();
+    sends
+}
+
+/// A stage of an earlier process with a saved reply.
+async fn saved_by_an_earlier_process(db: &ContextDb, job: &Job) -> String {
+    let saved = reserved(db, job).await;
+    set_state(db, &saved.stage, "sending");
+    journal_reply(db, job, &saved.stage);
+    from_earlier_process(db, &saved.stage);
+    saved.stage
+}
+
+/// The process ended while it worked on the saved decisions of `facts`.
+fn ended_working_on(db: &ContextDb, stage: &str, facts: &[i64]) {
+    update(db, stage, |request| request["factsInWork"] = json!(facts));
+}
+
+fn age(db: &ContextDb, stage: &str, by_ms: i64) {
+    db.with_connection(|conn| {
+        conn.execute(
+            "UPDATE memory_stage_attempts SET started_at = started_at - ?2 WHERE stage_key = ?1",
+            params![stage, by_ms],
+        )
+    })
+    .unwrap();
 }
 
 const HOUR_MS: i64 = 60 * 60 * 1000;
@@ -337,6 +371,8 @@ async fn restart_releases_the_facts_still_held_at_each_crash_boundary() {
                 }
                 if matches!(boundary, AfterReplyJournaled | MidReleaseAtRestart) {
                     set_state(&db, &saved.stage, "sending");
+                }
+                if boundary == AfterReplyJournaled {
                     journal_reply(&db, &job, &saved.stage);
                 }
                 Some(saved.stage)
@@ -358,7 +394,7 @@ async fn restart_releases_the_facts_still_held_at_each_crash_boundary() {
             let stage = stage.as_deref().unwrap();
             assert_eq!(
                 row(&db, stage).state,
-                "replied",
+                "sending",
                 "nothing of the crashed restart stays"
             );
             assert_eq!(
@@ -376,8 +412,7 @@ async fn restart_releases_the_facts_still_held_at_each_crash_boundary() {
                     [("retryable".into(), 0), ("retryable".into(), 0)]
                 );
             }
-            AfterReservation | AfterSendRecorded | AfterDelivery | AfterReplyJournaled
-            | MidReleaseAtRestart => {
+            AfterReservation | AfterSendRecorded | AfterDelivery | MidReleaseAtRestart => {
                 assert_eq!(
                     row(&db, stage.as_deref().unwrap()).state,
                     RELEASED_AT_RESTART,
@@ -385,23 +420,26 @@ async fn restart_releases_the_facts_still_held_at_each_crash_boundary() {
                 );
                 assert_eq!(
                     fact_states(&db),
-                    [("retryable".into(), 1), ("retryable".into(), 1)],
+                    [("retryable".into(), 0), ("retryable".into(), 0)],
                     "{boundary:?}"
                 );
                 assert_eq!(memories(&db), before, "{boundary:?}");
             }
-            MidApplyInEarlierProcess => {
-                assert_eq!(
-                    row(&db, stage.as_deref().unwrap()).state,
-                    RELEASED_AT_RESTART,
-                    "{boundary:?}"
-                );
+            AfterReplyJournaled => {
+                assert_eq!(row(&db, stage.as_deref().unwrap()).state, "replied");
                 assert_eq!(
                     fact_states(&db),
-                    [("applied".into(), 0), ("retryable".into(), 1)],
-                    "{boundary:?}"
+                    [("in_flight".into(), 0), ("in_flight".into(), 0)]
                 );
-                assert_eq!(memories(&db), before + 1, "{boundary:?}");
+                assert_eq!(memories(&db), before);
+            }
+            MidApplyInEarlierProcess => {
+                assert_eq!(row(&db, stage.as_deref().unwrap()).state, "replied");
+                assert_eq!(
+                    fact_states(&db),
+                    [("applied".into(), 0), ("in_flight".into(), 0)]
+                );
+                assert_eq!(memories(&db), before + 1);
             }
         }
         let settled = snapshot(&db);
@@ -412,11 +450,25 @@ async fn restart_releases_the_facts_still_held_at_each_crash_boundary() {
             settled,
             "{boundary:?}: a second restart changed something"
         );
+        if matches!(boundary, AfterReplyJournaled | MidApplyInEarlierProcess) {
+            assert_eq!(
+                live_again(&db, &job).await,
+                0,
+                "{boundary:?}: the reply was asked for again"
+            );
+            assert_eq!(row(&db, stage.as_deref().unwrap()).state, "resolved");
+            assert_eq!(
+                fact_states(&db),
+                [("applied".into(), 0), ("applied".into(), 0)],
+                "{boundary:?}"
+            );
+            assert_eq!(memories(&db), before + 2, "{boundary:?}");
+        }
     }
 }
 
 #[tokio::test]
-async fn a_journaled_reply_of_another_pack_is_released_not_applied() {
+async fn a_saved_reply_of_another_pack_is_released_by_its_chat_not_applied() {
     let (_dir, db, job) = store_with_candidates();
     let before = memories(&db);
     let saved = reserved(&db, &job).await;
@@ -427,7 +479,10 @@ async fn a_journaled_reply_of_another_pack_is_released_not_applied() {
     from_earlier_process(&db, &saved.stage);
     let module = restart(&db);
     assert_no_runner_call(&module);
-    assert_eq!(row(&db, &saved.stage).state, RELEASED_AT_RESTART);
+    assert_eq!(row(&db, &saved.stage).state, "replied");
+    assert_eq!(live_again(&db, &job).await, 0);
+    assert_eq!(row(&db, &saved.stage).state, RELEASED_ON_PACK_CHANGE);
+    // As for a reply that arrives now, a changed pack spends an attempt.
     assert_eq!(
         fact_states(&db),
         [("retryable".into(), 1), ("retryable".into(), 1)]
@@ -450,7 +505,7 @@ async fn restart_releases_a_reply_without_a_recorded_pack_digest() {
 
     assert_eq!(memories(&db), before);
     assert_eq!(row(&db, &saved.stage).state, RELEASED_AT_RESTART);
-    assert_eq!(fact_states(&db), vec![("retryable".into(), 1); 2]);
+    assert_eq!(fact_states(&db), vec![("retryable".into(), 0); 2]);
 }
 
 #[tokio::test]
@@ -477,7 +532,7 @@ async fn restart_does_not_leave_earlier_process_facts_reserved_after_a_busy_writ
     let client = module.runner_client();
     assert_eq!(recover(client, &db, &job).await.unwrap(), None);
     assert_no_runner_call(&module);
-    assert_eq!(fact_states(&db), vec![("retryable".into(), 1); 2]);
+    assert_eq!(fact_states(&db), vec![("retryable".into(), 0); 2]);
     assert_eq!(row(&db, &saved.stage).state, RELEASED_AT_RESTART);
 }
 
@@ -508,22 +563,220 @@ async fn startup_cannot_serve_when_the_store_outlasts_its_busy_budget() {
     assert_eq!(row(&db, &saved.stage).state, RELEASED_AT_RESTART);
 }
 
+/// Restarts lose no fact, however often they happen in ordinary use. But a
+/// fact that ends the process each time it is sent must reach an end too.
 #[tokio::test]
-async fn repeated_restarts_charge_each_released_fact_up_to_its_attempt_cap() {
+async fn a_facts_first_restarts_are_free_and_later_ones_spend_its_attempts() {
     let (_dir, db, job) = store_with_candidates();
-    for attempts in 1..=MAX_STAGE2_ATTEMPTS {
+    for restarts in 1..=FREE_RESTARTS + MAX_STAGE2_ATTEMPTS {
         let saved = reserved(&db, &job).await;
         from_earlier_process(&db, &saved.stage);
         assert_no_runner_call(&restart(&db));
+        assert_eq!(row(&db, &saved.stage).state, RELEASED_AT_RESTART);
+        let attempts = (restarts - FREE_RESTARTS).max(0);
         let state = if attempts < MAX_STAGE2_ATTEMPTS {
             "retryable"
         } else {
             "decided_pending"
         };
-        assert_eq!(row(&db, &saved.stage).state, RELEASED_AT_RESTART);
-        assert_eq!(fact_states(&db), vec![(state.into(), attempts); 2]);
+        assert_eq!(
+            fact_states(&db),
+            vec![(state.into(), attempts); 2],
+            "restart {restarts}"
+        );
     }
     assert!(turn_facts(&db, &job).unwrap().is_empty());
+}
+
+/// A saved reply that is taken up but never finished counts the same way: it
+/// is kept for its chat, and each process that took it up and ended is one
+/// interruption of the facts it still holds.
+#[tokio::test]
+async fn a_saved_reply_taken_up_again_and_again_spends_its_facts_attempts() {
+    let (_dir, db, job) = store_with_candidates();
+    let stage = saved_by_an_earlier_process(&db, &job).await;
+    for taken in 0..FREE_RESTARTS {
+        restart(&db);
+        assert_eq!(
+            fact_states(&db),
+            vec![("in_flight".into(), 0); 2],
+            "taken up {taken} times"
+        );
+        assert!(take_up(&db, &stage, &row(&db, &stage)).unwrap());
+        from_earlier_process(&db, &stage);
+    }
+    restart(&db);
+    assert_eq!(fact_states(&db), vec![("retryable".into(), 1); 2]);
+}
+
+/// A fact whose own decision ends the process: each time, it alone spends an
+/// attempt, the reply still serves the other fact, and it ends pending.
+#[tokio::test]
+async fn a_fact_that_ends_the_process_spends_its_own_attempts_only() {
+    let (_dir, db, job) = store_with_candidates();
+    let stage = saved_by_an_earlier_process(&db, &job).await;
+    ended_working_on(&db, &stage, &[2]);
+    restart(&db);
+    assert_eq!(
+        fact_states(&db),
+        [("in_flight".into(), 0), ("retryable".into(), 1)]
+    );
+    let settled = snapshot(&db);
+    restart(&db);
+    assert_eq!(snapshot(&db), settled, "a second restart charged it again");
+    assert_eq!(live_again(&db, &job).await, 0);
+    assert_eq!(row(&db, &stage).state, "resolved");
+    assert_eq!(
+        fact_states(&db),
+        [("applied".into(), 0), ("retryable".into(), 1)]
+    );
+
+    for attempts in 2..=MAX_STAGE2_ATTEMPTS {
+        let stage = saved_by_an_earlier_process(&db, &job).await;
+        ended_working_on(&db, &stage, &[2]);
+        restart(&db);
+        // Nobody is left for the reply to serve.
+        assert_eq!(row(&db, &stage).state, RELEASED_AT_RESTART);
+        assert_eq!(fact_states(&db)[1].1, attempts);
+    }
+    assert_eq!(
+        fact_states(&db)[1],
+        ("decided_pending".into(), MAX_STAGE2_ATTEMPTS)
+    );
+    assert!(turn_facts(&db, &job).unwrap().is_empty());
+}
+
+/// The stage names the facts in work before each step that could end the
+/// process, and none once the reply is settled.
+#[tokio::test]
+async fn a_saved_reply_names_the_facts_in_work_step_by_step() {
+    let (_dir, db, job) = store_with_candidates();
+    let stage = saved_by_an_earlier_process(&db, &job).await;
+    db.with_connection(|conn| {
+        conn.execute_batch(
+            "CREATE TEMP TABLE work_seen(step INTEGER PRIMARY KEY, facts TEXT);
+             CREATE TEMP TRIGGER see_noted AFTER UPDATE OF request_json ON memory_stage_attempts
+             WHEN NEW.state = 'replied'
+             BEGIN INSERT INTO work_seen(facts)
+                 VALUES ('noted ' || COALESCE(json_extract(NEW.request_json, '$.factsInWork'), '-')); END;
+             CREATE TEMP TRIGGER see_applied AFTER UPDATE OF state ON memory_pending_facts
+             WHEN NEW.state = 'applied'
+             BEGIN INSERT INTO work_seen(facts) VALUES ('applied ' || NEW.id); END;",
+        )
+    })
+    .unwrap();
+    assert_eq!(live_again(&db, &job).await, 0);
+    let seen: Vec<String> = db
+        .with_connection(|conn| {
+            conn.prepare("SELECT facts FROM work_seen ORDER BY step")?
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()
+        })
+        .unwrap();
+    assert_eq!(
+        seen,
+        [
+            "noted -",
+            "noted [1,2]",
+            "noted [1]",
+            "applied 1",
+            "noted [2]",
+            "applied 2"
+        ]
+    );
+    let settled = row(&db, &stage);
+    assert_eq!(settled.state, "resolved");
+    assert!(settled.request.get("factsInWork").is_none());
+}
+
+/// The chat stayed away: its facts go back for the project's other chats,
+/// without a charge, from the module's upkeep and from a module start alike.
+#[tokio::test]
+async fn a_saved_reply_whose_chat_stays_away_lets_its_facts_go_after_a_day() {
+    for at_start in [false, true] {
+        let (_dir, db, job) = store_with_candidates();
+        let stage = saved_by_an_earlier_process(&db, &job).await;
+        let release = || {
+            if at_start {
+                restart(&db);
+            } else {
+                release_unclaimed(&db).unwrap();
+            }
+        };
+        age(&db, &stage, UNREACHABLE_MAX_AGE_MS - HOUR_MS);
+        release();
+        assert_eq!(row(&db, &stage).state, "replied");
+        assert_eq!(fact_states(&db), vec![("in_flight".into(), 0); 2]);
+        age(&db, &stage, HOUR_MS);
+        release();
+        assert_eq!(row(&db, &stage).state, "expired", "at start: {at_start}");
+        assert_eq!(fact_states(&db), vec![("retryable".into(), 0); 2]);
+        assert_eq!(turn_facts(&db, &job).unwrap().len(), 2);
+    }
+}
+
+/// Upkeep leaves the stages this process works on alone, whatever their age.
+#[tokio::test]
+async fn upkeep_does_not_release_a_stage_of_this_process() {
+    let (_dir, db, job) = store_with_candidates();
+    let saved = reserved(&db, &job).await;
+    journal_reply(&db, &job, &saved.stage);
+    age(&db, &saved.stage, 2 * UNREACHABLE_MAX_AGE_MS);
+    release_unclaimed(&db).unwrap();
+    assert_eq!(row(&db, &saved.stage).state, "replied");
+}
+
+/// Right after a start a chat's memory pack is not read yet. A reply sent
+/// under a known pack waits for it instead of counting as another pack's.
+#[tokio::test]
+async fn a_saved_reply_waits_until_its_chats_pack_is_known() {
+    let (_dir, db, mut job) = store_with_candidates();
+    let context = super::tests::coding_choice();
+    job.authority = crate::memory_levels::Authority::from_context(&context);
+    let known = Live::default();
+    known.update(&context, job.authority.as_ref());
+    let stage = LIVE_PACK
+        .scope(known.clone(), saved_by_an_earlier_process(&db, &job))
+        .await;
+    assert!(row(&db, &stage).request[READER_DIGEST].is_string());
+    restart(&db);
+
+    let held = snapshot(&db);
+    let recovered = |live: Live| {
+        let (db, job) = (&db, &job);
+        async move {
+            let client = Client::new(vec![active()], vec![reply()]);
+            let outcome = recover_live(&client, db, job, Arc::default(), live).await;
+            assert_eq!(outcome, Outcome::Recovered);
+            assert!(client.sends.lock().unwrap().is_empty());
+        }
+    };
+    let saved = |live: &Live| {
+        saved_reply(
+            &db,
+            &job.owner,
+            &job.project,
+            None,
+            live,
+            job.continuation.prompts.clone(),
+            false,
+        )
+        .unwrap()
+    };
+    let unread = Live::default();
+    assert!(matches!(saved(&unread), SavedReply::Waiting));
+    recovered(unread).await;
+    assert_eq!(snapshot(&db), held);
+
+    let SavedReply::Ready(continuation) = saved(&known) else {
+        panic!("the reply is ready once the pack is known");
+    };
+    assert_eq!(continuation.publication_id, job.continuation.publication_id);
+    assert_eq!(continuation.child.session, job.continuation.child.session);
+    recovered(known.clone()).await;
+    assert_eq!(row(&db, &stage).state, "resolved");
+    assert_eq!(fact_states(&db), vec![("applied".into(), 0); 2]);
+    assert!(matches!(saved(&known), SavedReply::Nothing));
 }
 
 #[tokio::test]
@@ -536,8 +789,8 @@ async fn restart_logs_retryable_facts_separately_from_capped_facts() {
         )
     })
     .unwrap();
-    let saved = reserved(&db, &job).await;
-    from_earlier_process(&db, &saved.stage);
+    let stage = saved_by_an_earlier_process(&db, &job).await;
+    ended_working_on(&db, &stage, &[1, 2]);
     let capture = crate::test_log::capture();
     assert_no_runner_call(&restart(&db));
     assert_eq!(
@@ -558,7 +811,7 @@ async fn restart_logs_retryable_facts_separately_from_capped_facts() {
 }
 
 #[tokio::test]
-async fn restart_respects_the_projects_disabled_auto_promotion() {
+async fn a_saved_reply_respects_the_projects_disabled_auto_promotion() {
     let (dir, db, mut job) = store_with_candidates();
     let project = dir.path().join("project");
     let project_config = project.join(".cortexkit");
@@ -599,8 +852,10 @@ async fn restart_respects_the_projects_disabled_auto_promotion() {
     .unwrap();
 
     assert_no_runner_call(&module);
+    assert_eq!(live_again(&db, &job).await, 0);
     assert_eq!(memories(&db), before);
-    assert_eq!(row(&db, &saved.stage).state, RELEASED_AT_RESTART);
+    assert_eq!(row(&db, &saved.stage).state, "resolved");
+    assert_eq!(fact_states(&db), vec![("decided_pending".into(), 0); 2]);
 }
 
 #[tokio::test]

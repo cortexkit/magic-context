@@ -1588,6 +1588,45 @@ impl Session {
             agent_id: self.agent_id.clone(),
         })
     }
+
+    /// The recovery of the second-turn replies an earlier module process saved
+    /// for this chat and did not apply, if there are any. Asked after each
+    /// Setup and notice, because the chat's memory pack can arrive later than
+    /// its Setup; once the pack is known, the store is read once.
+    pub(crate) fn saved_turn_two(
+        &mut self,
+        settings: &Settings,
+    ) -> Option<crate::summary::two_pass::turn_two::Job> {
+        use crate::summary::two_pass::turn_two::{saved_reply, SavedReply};
+        if self.saved_turn_two_asked || !self.features.summarizer {
+            return None;
+        }
+        let db = self.db.clone()?;
+        let project = self.writable_memory_level()?;
+        let prompts =
+            crate::summary::prompts::SummaryPrompts::for_context(self.memory_context.as_ref())
+                .ok()?;
+        let saved = saved_reply(
+            &db,
+            &self.key,
+            &project,
+            self.workdir.clone(),
+            &self.live_pack_authority,
+            prompts,
+            settings.keep_subagents,
+        );
+        let continuation = match saved {
+            Ok(SavedReply::Waiting) => return None,
+            Ok(SavedReply::Nothing) => None,
+            Ok(SavedReply::Ready(continuation)) => Some(*continuation),
+            Err(error) => {
+                tracing::warn!(session = %self.key.session, %error, "ck-mc: turn two: reading replies saved before a restart failed; the chat's next second turn takes them up");
+                None
+            }
+        };
+        self.saved_turn_two_asked = true;
+        self.turn_two_job(settings, continuation?)
+    }
 }
 
 #[cfg(test)]

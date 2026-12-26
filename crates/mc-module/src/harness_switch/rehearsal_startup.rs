@@ -349,7 +349,33 @@ fn harness_switch_rehearsal_audits_an_earlier_process_turn_two_release() -> Resu
                      'sending', '{\"visibilityProcess\":\"earlier process\"}', 1);
              INSERT INTO memory_pending_facts(project_path, publication_id, fact_index, category, content, state, reserved_stage_key)
              VALUES ('project', 'publication', 0, 'CONSTRAINTS', 'A held fact.', 'in_flight', 'held');",
-        )
+        )?;
+        // A saved reply whose first fact was in work when the process ended,
+        // and one no process has worked on yet.
+        for (stage, work) in [("worked", ",\"factsInWork\":[2]"), ("untouched", "")] {
+            conn.execute(
+                "INSERT INTO memory_publications(publication_id, project_path, source_session_id)
+                 VALUES (?1, 'project', 'chat')",
+                [stage],
+            )?;
+            conn.execute(
+                "INSERT INTO memory_stage_attempts(stage_key, project_path, publication_id, run_attempt,
+                     stage, session_id, harness, carrier, state, request_json, reply_json, started_at)
+                 VALUES (?1, 'project', ?1, 1, 'turn_two', 'chat', 'mock', 'ck-mc:runner', 'replied', ?2, '{}', ?3)",
+                params![
+                    stage,
+                    format!("{{\"visibilityProcess\":\"earlier process\",\"memoryPackDigest\":\"d\"{work}}}"),
+                    crate::app_read::now_ms() as i64
+                ],
+            )?;
+            conn.execute(
+                "INSERT INTO memory_pending_facts(project_path, publication_id, fact_index, category, content, state, reserved_stage_key)
+                 VALUES ('project', ?1, 0, 'CONSTRAINTS', 'A held fact.', 'in_flight', ?1),
+                        ('project', ?1, 1, 'CONSTRAINTS', 'Another one.', 'in_flight', ?1)",
+                [stage],
+            )?;
+        }
+        Ok::<_, rusqlite::Error>(())
     })?;
     drop(db);
     drop(Store::open(&input.sessions)?);
@@ -358,8 +384,10 @@ fn harness_switch_rehearsal_audits_an_earlier_process_turn_two_release() -> Resu
     let clock = crate::app_read::now_ms();
     let (audit, second) = rehearse_pair(working, Level::Content, clock)?;
     second?;
-    // Close the stage, charge and unreserve the fact, and record the receipt.
-    assert_eq!(audit.turn_two_release_changes, 4);
+    // The unanswered stage closes and its fact is unreserved. The fact in work
+    // is charged, unreserved and gets a receipt, and its stage no longer names
+    // it. The untouched reply is kept as it is.
+    assert_eq!(audit.turn_two_release_changes, 2 + 4);
     let state = |path: &Path| -> Result<_> {
         Ok(read_db(path)?.query_row(
             "SELECT s.state, f.state, f.fact_attempts, f.reserved_stage_key
@@ -382,7 +410,23 @@ fn harness_switch_rehearsal_audits_an_earlier_process_turn_two_release() -> Resu
     );
     assert_eq!(
         state(&working_path)?,
-        ("released_at_restart".into(), "retryable".into(), 1, None)
+        ("released_at_restart".into(), "retryable".into(), 0, None)
+    );
+    let facts: Vec<(String, i64, Option<String>)> = read_db(&working_path)?
+        .prepare(
+            "SELECT state, fact_attempts, reserved_stage_key FROM memory_pending_facts
+             WHERE publication_id <> 'publication' ORDER BY id",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    assert_eq!(
+        facts,
+        [
+            ("retryable".into(), 1, None),
+            ("in_flight".into(), 0, Some("worked".into())),
+            ("in_flight".into(), 0, Some("untouched".into())),
+            ("in_flight".into(), 0, Some("untouched".into())),
+        ]
     );
     let resolved_at: i64 = read_db(&working_path)?.query_row(
         "SELECT resolved_at FROM memory_decision_receipts",

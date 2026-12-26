@@ -824,6 +824,81 @@ async fn setup_and_pack_notice_release_a_quiet_chats_stale_stages_immediately() 
     }
 }
 
+/// A chat applies the reply an earlier module process saved for it as soon as
+/// it is set up again and its pack is known, without a new summary.
+#[tokio::test(start_paused = true)]
+async fn setup_after_a_restart_applies_the_chats_saved_second_turn() {
+    let fixture = Fixture::new(Reply::NoPin);
+    let first = fixture.start();
+    fixture.setup(&first).await;
+    drop(first);
+    let coding = crate::memory_profile::bundled_swe().unwrap();
+    let key = &fixture.route.session;
+    let request = json!({
+        "model": {"provider": "test", "model": "model", "decision": "decision",
+                  "outputTokens": 1000, "childHarness": "mock"},
+        "factAttempts": {"1": 0},
+        "items": [],
+        "memoryPack": coding.name,
+        "memoryPackDigest": coding.digest,
+        "memoryReaderDigest": coding.digest,
+        "visibilityGeneration": 0,
+        "visibilityProcess": "earlier process",
+    });
+    let text = json!({"result": {"step": "turn_two", "decisions": [
+        {"fact_id": 1, "action": "new", "check": "new fact"}
+    ]}})
+    .to_string();
+    ContextDb::open(&fixture.dir.path().join("context.db"))
+        .unwrap()
+        .with_connection(|conn| -> rusqlite::Result<()> {
+            conn.execute(
+                "INSERT INTO memory_publications(publication_id, project_path, source_session_id)
+                 VALUES ('publication', ?1, ?2)",
+                [PROJECT, &key.session],
+            )?;
+            conn.execute(
+                "INSERT INTO memory_stage_attempts(stage_key, project_path, publication_id, run_attempt, stage,
+                     session_id, harness, child_session_id, carrier, state, request_json, reply_json, started_at)
+                 VALUES ('saved', ?1, 'publication', 1, 'turn_two', ?2, ?3, 'child', ?4, 'replied', ?5, ?6, ?7)",
+                rusqlite::params![
+                    PROJECT,
+                    key.session,
+                    key.harness,
+                    format!("ck-mc:{}", key.runner),
+                    request.to_string(),
+                    json!({"text": text, "lengthCapped": false}).to_string(),
+                    now_ms()
+                ],
+            )?;
+            conn.execute(
+                "INSERT INTO memory_pending_facts(id, project_path, publication_id, fact_index, category, content, state, reserved_stage_key)
+                 VALUES (1, ?1, 'publication', 0, 'CONSTRAINTS', 'Releases need two reviewers.', 'in_flight', 'saved')",
+                [PROJECT],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let module = fixture.start();
+    fixture.setup(&module).await;
+    module.idle_foreground(key).await.unwrap();
+    let applied: (String, String, i64) = module
+        .context_store()
+        .unwrap()
+        .with_connection(|conn| {
+            conn.query_row(
+                "SELECT s.state, f.state, (SELECT COUNT(*) FROM memories WHERE content = f.content)
+                 FROM memory_stage_attempts s JOIN memory_pending_facts f USING (publication_id)
+                 WHERE s.stage_key = 'saved'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+        })
+        .unwrap();
+    assert_eq!(applied, ("resolved".into(), "applied".into(), 1));
+}
+
 async fn write(
     module: &Module<Client>,
     route: &Route,

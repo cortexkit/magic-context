@@ -11,19 +11,36 @@
 //! What spends one of a fact's three attempts: a send that fails, a reply
 //! that is no valid envelope (every fact of the send), a check that fails
 //! to send, a source that moved since the decision read it, giving up on a
-//! send whose outcome stays unknown, and a release: a stage left open by an
-//! earlier module process, or one whose memory pack changed, hands its held
-//! facts back to the backlog. A decision that is malformed, refused by a
-//! gate or a check, or abstains leaves its fact pending at once.
+//! send whose outcome stays unknown, a memory pack that changed while the
+//! stage held the fact, and a module process that ended while it worked on
+//! the fact itself. A decision that is malformed, refused by a gate or a
+//! check, or abstains leaves its fact pending at once.
+//!
+//! A module restart spends none: people restart the module many times a day,
+//! and three restarts must not lose a fact. But a fact can also be the
+//! reason the module ended, and without a limit it would end the next
+//! process too, and the one after it. Two rules tell the cases apart:
+//! - While a saved reply is worked on, the stage names the facts in work
+//!   ([`IN_WORK`]): every one it holds while the reply is parsed, then each
+//!   in turn. It names none while a fact waits for a check's model. A fact
+//!   still named when the next process starts spends an attempt.
+//! - Reading or sending text about a fact can end the process too, and looks
+//!   the same as a restart during the wait for the model. So only a fact's
+//!   first [`FREE_RESTARTS`] interruptions are free.
 //!
 //! Differences from the plugin: every call names its model, and the runner
 //! reports none back, so the second turn and its checks run on the first
 //! turn's model and settings and no reply is matched against a frozen
 //! identity. Within one module process, a send whose outcome is unknown is
 //! reattached by sending it again under the same send id, which a runner
-//! answers with the run it already started. A send of an earlier process is
-//! never resumed: module start releases everything it still holds without
-//! applying its reply ([`release_at_restart`]).
+//! answers with the run it already started. An unanswered send of an earlier
+//! process is never resumed: module start hands its facts back to the
+//! backlog ([`release_at_restart`]). A reply an earlier process saved is
+//! kept, because it is paid for. Its stage keeps its facts until the chat is
+//! live again and can say which settings and memory authority apply; then it
+//! is checked and applied like a reply that just came in ([`take_up`]). If
+//! the chat stays away for [`UNREACHABLE_MAX_AGE_MS`], the facts go back
+//! ([`release_unclaimed`]).
 //!
 //! Workspace level: a project in a workspace of two or more projects (its
 //! memory context's workspace, as Entorhinal lists that workspace's
@@ -77,6 +94,16 @@ pub const UNKNOWN_MAX_VISITS: i64 = 3;
 /// How long recovery may rely on a child: the runner can delete an unkept
 /// child a day after its last activity.
 pub const UNREACHABLE_MAX_AGE_MS: i64 = 24 * 60 * 60 * 1000;
+/// The restarts that may interrupt one fact without spending an attempt. A
+/// fact that ends the process while it is sent looks like an ordinary restart,
+/// and nobody restarts eleven times while the same fact is under way.
+pub const FREE_RESTARTS: i64 = 10;
+/// The member of a stage's request that lists the facts whose saved decision
+/// this process is working on.
+const IN_WORK: &str = "$.factsInWork";
+/// The member that counts the module processes after the first that worked on
+/// a stage's saved reply.
+const TAKEN_UP: &str = "$.replyTakenUp";
 /// How long one send or check may take.
 const TIMEOUT: Duration = Duration::from_secs(20 * 60);
 /// What a check's child session adds to its parent's.
@@ -263,6 +290,8 @@ pub enum Outcome {
     /// The stage is revoked without spending an attempt, and the owning
     /// session needs to honor a wait before resuming work.
     AccountWait(AccountWait),
+    /// Only the chat's open sends were recovered; nothing new was to be sent.
+    Recovered,
     Failed(String),
 }
 
@@ -1221,21 +1250,38 @@ fn charge_stage_in(
     reason: &str,
     state: &str,
 ) -> rusqlite::Result<bool> {
-    Ok(charge_stage_counted(tx, stage, reason, state)?.is_some())
+    Ok(close_stage(tx, stage, reason, state, |_, _| Ok(true))?.is_some())
 }
 
+/// What became of the facts a stage let go.
 #[derive(Default)]
-struct Charged {
+struct Released {
+    /// Back in the backlog, with or without an attempt spent.
     retryable: usize,
+    /// Out of attempts.
     capped: usize,
 }
 
-fn charge_stage_counted(
+impl Released {
+    fn count(&mut self, receipt: &applier::Receipt) {
+        if receipt.state == "retryable" {
+            self.retryable += 1;
+        } else if receipt.state == "decided_pending" {
+            self.capped += 1;
+        }
+    }
+}
+
+/// Close an open stage as `state` and let go of every fact it still holds.
+/// `costs` says, by project and fact, whether that spends an attempt.
+/// `None` when the stage was no longer open.
+fn close_stage(
     tx: &Transaction<'_>,
     stage: &str,
     reason: &str,
     state: &str,
-) -> rusqlite::Result<Option<Charged>> {
+    costs: impl Fn(&str, i64) -> rusqlite::Result<bool>,
+) -> rusqlite::Result<Option<Released>> {
     let open: Option<i64> = tx
         .query_row(
             "SELECT 1 FROM memory_stage_attempts WHERE stage_key = ?1 AND state IN ('reserved', 'sending', 'replied')",
@@ -1252,20 +1298,24 @@ fn charge_stage_counted(
         )?
         .query_map(params![stage], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<Result<_, _>>()?;
-    let mut charged = Charged::default();
+    let mut released = Released::default();
     for (fact, project) in facts {
-        let receipt = applier::charge(
+        if !costs(&project, fact)? {
+            tx.execute(
+                "UPDATE memory_pending_facts SET state = 'retryable', reason = ?2, reserved_stage_key = NULL
+                 WHERE id = ?1",
+                params![fact, reason],
+            )?;
+            released.retryable += 1;
+            continue;
+        }
+        released.count(&applier::charge(
             tx,
             &json!([stage, fact, reason]).to_string(),
             &project,
             fact,
             reason,
-        )?;
-        if receipt.state == "retryable" {
-            charged.retryable += 1;
-        } else if receipt.state == "decided_pending" {
-            charged.capped += 1;
-        }
+        )?);
     }
     // A failed attempt keeps its texts for a while: they explain the failure.
     // A send already older than that was passed by the background clean-up, so
@@ -1284,7 +1334,7 @@ fn charge_stage_counted(
     )?;
     // A retired session's material it held is gone: its copies go too.
     crate::retire::scrub::after_close(tx, stage)?;
-    Ok(Some(charged))
+    Ok(Some(released))
 }
 
 /// The checks a reply goes through before it is consumed, and the revoke
@@ -1522,7 +1572,7 @@ impl<C: RunnerClient> Resolver<'_, C> {
                 },
             );
             if let Some(reason) = refusal {
-                let released = release_in(tx, stage, RELEASED_ON_PACK_CHANGE)?;
+                let released = release_changed_pack(tx, stage)?;
                 return Ok((None, released.map(|facts| (reason, facts))));
             }
             Ok((Some(apply(tx, current)?), None))
@@ -1591,9 +1641,37 @@ impl<C: RunnerClient> Resolver<'_, C> {
         .map_err(|error| error.to_string())
     }
 
+    /// Write down in the stage which facts are in work now, or that none is
+    /// ([`IN_WORK`]), before the work that could end the process.
+    fn note_work(&self, stage: &str, facts: Option<&[i64]>) -> Result<(), String> {
+        self.db
+            .with_connection(|conn| match facts {
+                Some(facts) => conn.execute(
+                    "UPDATE memory_stage_attempts SET request_json = json_set(request_json, ?2, json(?3))
+                     WHERE stage_key = ?1 AND state = 'replied'",
+                    params![stage, IN_WORK, json!(facts).to_string()],
+                ),
+                None => conn.execute(
+                    "UPDATE memory_stage_attempts SET request_json = json_remove(request_json, ?2)
+                     WHERE stage_key = ?1 AND json_type(request_json, ?2) IS NOT NULL",
+                    params![stage, IN_WORK],
+                ),
+            })
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
     /// Resolve every fact of a replied stage in reply order. `Err` when stopped, a check's
     /// outcome is unknown, or a check met an account wait.
     async fn stage(&self, stage: &str) -> Result<Result<(), Stopped>, String> {
+        let done = self.resolve_reply(stage).await;
+        // However the work ended, it didn't end the process. The result
+        // stands if this write fails: at worst the next start charges a fact.
+        let _ = self.note_work(stage, None);
+        done
+    }
+
+    async fn resolve_reply(&self, stage: &str) -> Result<Result<(), Stopped>, String> {
         let row = self.read(|conn| stage_row(conn, stage))?;
         let Some(row) = row.filter(|row| row.reply.is_some()) else {
             return Ok(Ok(()));
@@ -1619,6 +1697,9 @@ impl<C: RunnerClient> Resolver<'_, C> {
         let items = sent_items(&row.request);
         // The workspace whose rule and memories the request showed, if any.
         let workspace = row.request["workspace"].as_str();
+        let facts = self.read(|conn| reserved_facts_in(conn, stage))?;
+        let held: Vec<i64> = facts.iter().map(|fact| fact.id).collect();
+        self.note_work(stage, Some(&held))?;
         let parsed = envelope::parse(
             reply["text"].as_str().unwrap_or(""),
             reply["lengthCapped"].as_bool().unwrap_or(false),
@@ -1644,12 +1725,12 @@ impl<C: RunnerClient> Resolver<'_, C> {
         if !extra.is_empty() {
             tracing::info!(extra_ids = ?extra, "ck-mc: turn two: ignored extra fact ids");
         }
-        let facts = self.read(|conn| reserved_facts_in(conn, stage))?;
         let mut stopped = None;
         for fact in &facts {
             if stop_session::stopping() {
                 return Ok(Err(Stopped::Session));
             }
+            self.note_work(stage, Some(&[fact.id]))?;
             let attempts = sent.get(&fact.id).copied().unwrap_or(fact.attempts);
             let reservation = self.reservation(fact, stage, attempts);
             match self
@@ -2175,7 +2256,7 @@ impl<C: RunnerClient> Resolver<'_, C> {
             RevisionPreparation::Ready { revision, plan } => (revision, plan),
         };
         for check in &plan.checks {
-            match self.check(key, check).await? {
+            match self.check(key, check, reservation).await? {
                 Err(stopped) => return Ok(Err(stopped)),
                 Ok(Err((reason, retryable))) => return failed(&revision, &reason, retryable),
                 Ok(Ok(())) => {}
@@ -2205,6 +2286,7 @@ impl<C: RunnerClient> Resolver<'_, C> {
         &self,
         decision_key: &str,
         check: &Check,
+        reservation: &Reservation,
     ) -> Result<Result<Result<(), (String, bool)>, Stopped>, String> {
         let model = self.carrier.model_json();
         let key = gates::check_key(decision_key, check, &model);
@@ -2255,7 +2337,10 @@ impl<C: RunnerClient> Resolver<'_, C> {
                 let generation = visibility::generation();
                 let authorize =
                     dispatch_check(self.expected_pack.clone(), reader_digest, generation);
-                match self
+                // The model can take minutes. A restart meanwhile finds the
+                // check under its send id and is not the fact's doing.
+                self.note_work(&reservation.stage_key, None)?;
+                let sent = self
                     .carrier
                     .send_guarded(
                         self.client,
@@ -2267,8 +2352,9 @@ impl<C: RunnerClient> Resolver<'_, C> {
                         Some(run::SendFence::new(authorize)),
                     )
                     .await
-                    .map_err(SummaryError::split_stop)
-                {
+                    .map_err(SummaryError::split_stop);
+                self.note_work(&reservation.stage_key, Some(&[reservation.fact_id]))?;
+                match sent {
                     Ok(reply) => {
                         let reply = json!({
                             "verdicts": if reply.length_capped { Vec::new() } else { gates::parse_verdicts(&reply.text) },
@@ -2531,8 +2617,8 @@ fn reserve(
     request[PACK_NAME] = json!(crate::memory_levels::categories(job.authority.as_ref()).pack());
     request[PACK_DIGEST] = json!(job.continuation.prompts.digest);
     request[READER_DIGEST] = json!(stamp.0);
-    // The process that built the stage: a later module process releases it
-    // at start ([`release_at_restart`]).
+    // The process that built the stage: at the next module start the stage
+    // is released, or kept with its saved reply ([`release_at_restart`]).
     request["visibilityProcess"] = json!(visibility::process_token());
     request["visibilityGeneration"] = json!(stamp.1);
     tx.execute(
@@ -2583,10 +2669,7 @@ fn accept_reply(
 ) -> Result<Option<&'static str>, String> {
     let refusal = write(db, |tx, current| -> rusqlite::Result<_> {
         if let Some(reason) = stamp_refusal(current, expected, reader_digest, generation) {
-            return Ok(Some((
-                reason,
-                release_in(tx, stage, RELEASED_ON_PACK_CHANGE)?,
-            )));
+            return Ok(Some((reason, release_changed_pack(tx, stage)?)));
         }
         record_reply(tx, stage, carrier, reply)?;
         Ok(None)
@@ -2616,41 +2699,44 @@ pub(in crate::summary) fn count_visit(conn: &Connection, stage: &str) -> rusqlit
     Ok(visits)
 }
 
-/// The closing state of a stage an earlier module process left open.
+/// The closing state of a stage an earlier module process left open and
+/// unanswered, or whose saved reply can't be used.
 pub const RELEASED_AT_RESTART: &str = "released_at_restart";
+/// Why the facts of a saved reply went back: its chat did not return in time.
+const SAVED_REPLY_UNCLAIMED: &str = "saved_reply_unclaimed";
 /// The closing state of a stage of this process whose memory pack, or whose
 /// pack registry generation or reader, changed before it was settled.
 pub const RELEASED_ON_PACK_CHANGE: &str = "released_on_pack_change";
 
-/// Close an open stage and charge its held facts. Facts with attempts left
-/// return to the backlog; the rest become pending. The child is left alone
-/// and a late reply cannot reopen the stage.
-fn release_in(
-    tx: &Transaction<'_>,
-    stage: &str,
-    reason: &str,
-) -> rusqlite::Result<Option<Charged>> {
-    if reason == RELEASED_ON_PACK_CHANGE {
-        // A stage not yet claimed for sending did not spend any scoring sends.
-        tx.execute(
-            "UPDATE memory_stage_attempts
-             SET request_json = json_set(json_remove(request_json, '$.items'),
-                                         '$.itemsHeldForPackChange', json(json_extract(request_json, '$.items')))
-             WHERE stage_key = ?1 AND state = 'reserved'
-                AND json_type(request_json, '$.items') = 'array'",
-            [stage],
-        )?;
-    }
-    charge_stage_counted(tx, stage, reason, reason)
+/// Close an open stage whose memory pack changed and charge its held facts.
+/// Facts with attempts left return to the backlog; the rest become pending.
+/// The child is left alone and a late reply cannot reopen the stage.
+fn release_changed_pack(tx: &Transaction<'_>, stage: &str) -> rusqlite::Result<Option<Released>> {
+    // A stage not yet claimed for sending did not spend any scoring sends.
+    tx.execute(
+        "UPDATE memory_stage_attempts
+         SET request_json = json_set(json_remove(request_json, '$.items'),
+                                     '$.itemsHeldForPackChange', json(json_extract(request_json, '$.items')))
+         WHERE stage_key = ?1 AND state = 'reserved'
+            AND json_type(request_json, '$.items') = 'array'",
+        [stage],
+    )?;
+    close_stage(
+        tx,
+        stage,
+        RELEASED_ON_PACK_CHANGE,
+        RELEASED_ON_PACK_CHANGE,
+        |_, _| Ok(true),
+    )
 }
 
-fn log_release(session: &str, facts: Charged, reason: &str) {
+fn log_release(session: &str, facts: Released, reason: &str) {
     if facts.retryable != 0 || facts.capped != 0 {
         tracing::info!(%session, retryable_facts = facts.retryable, capped_facts = facts.capped, %reason, "ck-mc: turn two: released held facts");
     }
 }
 
-fn log_pack_release(carrier: &Carrier, refusal: &str, facts: Charged) {
+fn log_pack_release(carrier: &Carrier, refusal: &str, facts: Released) {
     if let Some(telemetry) = &carrier.telemetry {
         telemetry.pack_rejected(refusal, facts.retryable + facts.capped);
     }
@@ -2716,7 +2802,7 @@ pub(crate) fn release_on_project_pack(
                 .is_none()
             });
             if !matches {
-                if let Some(facts) = release_in(tx, &stage, RELEASED_ON_PACK_CHANGE)? {
+                if let Some(facts) = release_changed_pack(tx, &stage)? {
                     released.push((session, facts));
                 }
             }
@@ -2754,7 +2840,7 @@ fn release_on_pack_change(
                 params![stage, unsent],
             )?;
         }
-        release_in(tx, stage, RELEASED_ON_PACK_CHANGE)
+        release_changed_pack(tx, stage)
     })
     .map_err(|error: rusqlite::Error| error.to_string())?;
     if let Some(facts) = released {
@@ -2763,14 +2849,35 @@ fn release_on_pack_change(
     Ok(())
 }
 
-/// Release every open second turn an earlier process left. No reply is
-/// applied: only a live chat can establish its settings and memory authority.
+/// Settle every open second turn an earlier process left: hand the facts of
+/// an unanswered one back to the backlog, and keep one whose reply was saved.
+/// No reply is applied here: only a live chat can establish its settings and
+/// memory authority ([`take_up`]).
 pub(crate) fn release_at_restart(conn: &mut Connection) -> rusqlite::Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let released = release_at_restart_in(&tx)?;
     tx.commit()?;
-    for (session, facts) in released {
-        log_release(&session, facts, RELEASED_AT_RESTART);
+    for facts in released {
+        log_release(&facts.session, facts.facts, facts.reason);
+    }
+    Ok(())
+}
+
+/// Hand back the facts of the replies an earlier process saved whose chats
+/// did not come back in time. The module's upkeep asks for it, since the chat
+/// may never do so itself and its project's other chats wait for the facts.
+pub(crate) fn release_unclaimed(db: &ContextDb) -> rusqlite::Result<()> {
+    let released = write(db, |tx, _| -> rusqlite::Result<_> {
+        let cutoff = unclaimed_before();
+        earlier_stages(tx)?
+            .iter()
+            .filter(|stage| stage.replied && stage.started_at <= cutoff)
+            .filter_map(|stage| release_earlier(tx, stage, cutoff).transpose())
+            .collect::<rusqlite::Result<Vec<_>>>()
+    })?;
+    for facts in released {
+        db.changed(crate::app_read::Change::project_memories(&facts.project));
+        log_release(&facts.session, facts.facts, facts.reason);
     }
     Ok(())
 }
@@ -2781,33 +2888,285 @@ pub(crate) fn predict_restart_release(tx: &Transaction<'_>) -> rusqlite::Result<
     release_at_restart_in(tx).map(drop)
 }
 
-fn release_at_restart_in(tx: &Transaction<'_>) -> rusqlite::Result<Vec<(String, Charged)>> {
-    let stages = {
-        tx.prepare_cached(
-            "SELECT stage_key, session_id FROM memory_stage_attempts
-             WHERE stage = ?1 AND carrier LIKE 'ck-mc:%' AND state IN ('reserved', 'sending', 'replied')
-               AND CASE WHEN json_valid(request_json)
-                        THEN json_extract(request_json, '$.visibilityProcess') END IS NOT ?2
-             ORDER BY started_at, stage_key",
-        )?
-        .query_map(params![STAGE, visibility::process_token()], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    let mut released = Vec::new();
-    for (stage, session) in stages {
-        if let Some(facts) = release_in(tx, &stage, RELEASED_AT_RESTART)? {
-            released.push((session, facts));
-        }
-    }
-    Ok(released)
+/// The facts one stage of an earlier process let go.
+struct EarlierRelease {
+    session: String,
+    project: String,
+    facts: Released,
+    reason: &'static str,
 }
 
-/// Recover this chat's open second turns that no job is working on. Every
-/// stage an earlier process left open was released at start
-/// ([`release_at_restart`]), so each is this process's own. A recorded
-/// reply is resolved without sending again. An unanswered send is made
+fn release_at_restart_in(tx: &Transaction<'_>) -> rusqlite::Result<Vec<EarlierRelease>> {
+    let cutoff = unclaimed_before();
+    earlier_stages(tx)?
+        .iter()
+        .filter_map(|stage| release_earlier(tx, stage, cutoff).transpose())
+        .collect()
+}
+
+/// A saved reply whose send started by then is no longer kept for its chat.
+/// The harness-switch rehearsal freezes this clock, so that its predicted and
+/// its real start decide alike.
+fn unclaimed_before() -> i64 {
+    crate::app_read::now_ms() as i64 - UNREACHABLE_MAX_AGE_MS
+}
+
+/// An open stage an earlier module process built.
+struct EarlierStage {
+    key: String,
+    session: String,
+    project: String,
+    started_at: i64,
+    /// It holds a reply, and the memory pack the reply can be checked against.
+    replied: bool,
+    /// The facts that process was working on when it ended ([`IN_WORK`]).
+    /// `None` when it was working on none.
+    in_work: Option<BTreeSet<i64>>,
+}
+
+/// The open stages of earlier processes. A request or reply that can't be read
+/// is no reason to fail the module's start: its stage counts as unanswered.
+fn earlier_stages(tx: &Transaction<'_>) -> rusqlite::Result<Vec<EarlierStage>> {
+    tx.prepare_cached(
+        "SELECT stage_key, session_id, project_path, started_at,
+                state = 'replied' AND reply_json IS NOT NULL
+                  AND CASE WHEN json_valid(request_json)
+                           THEN json_type(request_json, ?3) IS NOT NULL ELSE 0 END,
+                CASE WHEN json_valid(request_json) THEN json_extract(request_json, ?4) END
+         FROM memory_stage_attempts
+         WHERE stage = ?1 AND carrier LIKE 'ck-mc:%' AND state IN ('reserved', 'sending', 'replied')
+           AND CASE WHEN json_valid(request_json)
+                    THEN json_extract(request_json, '$.visibilityProcess') END IS NOT ?2
+         ORDER BY started_at, stage_key",
+    )?
+    .query_map(
+        params![
+            STAGE,
+            visibility::process_token(),
+            format!("$.{PACK_DIGEST}"),
+            IN_WORK
+        ],
+        |row| {
+            Ok(EarlierStage {
+                key: row.get(0)?,
+                session: row.get(1)?,
+                project: row.get(2)?,
+                started_at: row.get(3)?,
+                replied: row.get(4)?,
+                in_work: row
+                    .get::<_, Option<String>>(5)?
+                    .and_then(|facts| serde_json::from_str(&facts).ok()),
+            })
+        },
+    )?
+    .collect()
+}
+
+/// How many module processes may have ended because of `fact`: they held it in
+/// a stage that a restart then released, or took up a saved reply that holds
+/// a decision about it.
+fn interruptions(conn: &Connection, project: &str, fact: i64) -> rusqlite::Result<i64> {
+    conn.prepare_cached(
+        "SELECT COALESCE(SUM((state = ?4) + COALESCE(json_extract(request_json, ?5), 0)), 0)
+         FROM memory_stage_attempts
+         WHERE project_path = ?1 AND stage = ?2
+           AND CASE WHEN typeof(request_json) = 'text' AND json_valid(request_json)
+                    THEN json_type(request_json, ?3) END IS NOT NULL",
+    )?
+    .query_row(
+        params![
+            project,
+            STAGE,
+            format!("$.factAttempts.\"{fact}\""),
+            RELEASED_AT_RESTART,
+            TAKEN_UP
+        ],
+        |row| row.get(0),
+    )
+}
+
+/// Settle one stage of an earlier process: keep it while its saved reply can
+/// still be used, and release it otherwise. Either way a fact that process
+/// was working on when it ended, and one interrupted more often than
+/// [`FREE_RESTARTS`], spends an attempt. `None` when no fact was let go.
+fn release_earlier(
+    tx: &Transaction<'_>,
+    stage: &EarlierStage,
+    cutoff: i64,
+) -> rusqlite::Result<Option<EarlierRelease>> {
+    let costs = |project: &str, fact: i64| -> rusqlite::Result<bool> {
+        Ok(stage
+            .in_work
+            .as_ref()
+            .is_some_and(|facts| facts.contains(&fact))
+            || interruptions(tx, project, fact)? >= FREE_RESTARTS)
+    };
+    let of = |facts: Released, reason: &'static str| EarlierRelease {
+        session: stage.session.clone(),
+        project: stage.project.clone(),
+        facts,
+        reason,
+    };
+    if !stage.replied {
+        return Ok(close_stage(
+            tx,
+            &stage.key,
+            RELEASED_AT_RESTART,
+            RELEASED_AT_RESTART,
+            costs,
+        )?
+        .map(|facts| of(facts, RELEASED_AT_RESTART)));
+    }
+    if stage.started_at <= cutoff {
+        return Ok(
+            close_stage(tx, &stage.key, SAVED_REPLY_UNCLAIMED, "expired", costs)?
+                .map(|facts| of(facts, SAVED_REPLY_UNCLAIMED)),
+        );
+    }
+    let mut released = Released::default();
+    for fact in reserved_facts_in(tx, &stage.key)? {
+        if costs(&fact.project, fact.id)? {
+            // A receipt under a decision key of this stage says that the
+            // stage settled the fact, so the reply still serves the others
+            // ([`reservations_intact`]).
+            released.count(&applier::charge(
+                tx,
+                &decision_key(&fact.project, fact.id, fact.attempts, None, &stage.key),
+                &fact.project,
+                fact.id,
+                RELEASED_AT_RESTART,
+            )?);
+        }
+    }
+    if stage.in_work.is_some() {
+        if still_reserved(tx, &stage.key)? == 0 {
+            // Only the reply's scores could be left, and working on them may
+            // be what ended the process.
+            close_stage(
+                tx,
+                &stage.key,
+                RELEASED_AT_RESTART,
+                RELEASED_AT_RESTART,
+                costs,
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE memory_stage_attempts SET request_json = json_remove(request_json, ?2)
+                 WHERE stage_key = ?1",
+                params![stage.key, IN_WORK],
+            )?;
+        }
+    }
+    Ok((released.retryable + released.capped > 0).then(|| of(released, RELEASED_AT_RESTART)))
+}
+
+/// What a chat's replies saved before a restart are waiting for.
+pub(crate) enum SavedReply {
+    /// There is none.
+    Nothing,
+    /// The chat's memory pack is not known yet.
+    Waiting,
+    /// The conversation of the oldest one.
+    Ready(Box<Continuation>),
+}
+
+/// Whether `owner`, a chat that is live in this process, can now take up a
+/// reply an earlier process saved for it.
+pub(crate) fn saved_reply(
+    db: &ContextDb,
+    owner: &SessionRef,
+    project: &str,
+    project_root: Option<String>,
+    live: &Live,
+    prompts: Arc<crate::summary::prompts::SummaryPrompts>,
+    keep_child: bool,
+) -> rusqlite::Result<SavedReply> {
+    let found: Option<(String, String)> = db.with_connection(|conn| {
+        conn.query_row(
+            "SELECT stage_key, publication_id FROM memory_stage_attempts
+             WHERE project_path = ?1 AND stage = ?2 AND state = 'replied'
+               AND carrier = ?3 AND harness = ?4 AND session_id = ?5
+               AND CASE WHEN json_valid(request_json)
+                        THEN json_extract(request_json, '$.visibilityProcess') END IS NOT ?6
+             ORDER BY started_at, stage_key LIMIT 1",
+            params![
+                project,
+                STAGE,
+                format!("ck-mc:{}", owner.runner),
+                owner.harness,
+                owner.session,
+                visibility::process_token()
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+    })?;
+    let Some((stage, publication_id)) = found else {
+        return Ok(SavedReply::Nothing);
+    };
+    let Some(row) = db.with_connection(|conn| stage_row(conn, &stage))? else {
+        return Ok(SavedReply::Nothing);
+    };
+    if !live.read().can_judge(row.request[READER_DIGEST].as_str()) {
+        return Ok(SavedReply::Waiting);
+    }
+    let Some(carrier) = Carrier::from_stage(&row, project_root, keep_child) else {
+        return Ok(SavedReply::Nothing);
+    };
+    Ok(SavedReply::Ready(Box::new(Continuation {
+        child: carrier.child(&carrier.child),
+        telemetry: None,
+        model: carrier.model,
+        decision_id: carrier.decision_id,
+        output_tokens: carrier.output_tokens,
+        history: None,
+        language: carrier.language,
+        publication_id,
+        prompts,
+        keep_child,
+    })))
+}
+
+/// Make a reply an earlier process saved this process's own, so that it is
+/// checked and applied like one that arrives now. The pack registry's
+/// generation counts changes within one process, so the stage takes this
+/// process's; the pack and the reader it was sent under are recorded by digest
+/// and are still compared. False when the chat can't judge the stage yet, or
+/// it was released meanwhile.
+fn take_up(db: &ContextDb, stage: &str, row: &StageRow) -> Result<bool, String> {
+    if LIVE_PACK
+        .try_with(|live| !live.read().can_judge(row.request[READER_DIGEST].as_str()))
+        .unwrap_or(false)
+    {
+        return Ok(false);
+    }
+    let taken = write(db, |tx, _| {
+        tx.execute(
+            "UPDATE memory_stage_attempts
+             SET request_json = json_set(request_json, '$.visibilityProcess', ?2,
+                                         '$.visibilityGeneration', ?3,
+                                         ?4, COALESCE(json_extract(request_json, ?4), 0) + 1)
+             WHERE stage_key = ?1 AND state = 'replied'",
+            params![
+                stage,
+                visibility::process_token(),
+                visibility::generation() as i64,
+                TAKEN_UP
+            ],
+        )
+    })
+    .map_err(|error| error.to_string())?;
+    if taken == 1 {
+        tracing::info!(session = %row.session, %stage, "ck-mc: turn two: taking up a reply saved before a restart");
+    }
+    Ok(taken == 1)
+}
+
+/// Recover this chat's open second turns that no job is working on. Module
+/// start released what an earlier process left unanswered
+/// ([`release_at_restart`]), so each is this process's own or holds a reply
+/// that this process takes up ([`take_up`]). A recorded reply is resolved
+/// without sending again. An unanswered send is made
 /// again under its own send id only while the child is young enough to
 /// still be retained. A stage whose memory pack, pack registry generation
 /// or reader changed is released instead ([`RELEASED_ON_PACK_CHANGE`]). An
@@ -2914,16 +3273,20 @@ async fn recover_one<C: RunnerClient>(
     job: &Job,
     stage: &str,
 ) -> Result<Option<AccountWait>, Unrecovered> {
-    let row = db
-        .with_connection(|conn| stage_row(conn, stage))
-        .map_err(|error| Unrecovered::Unverified(error.to_string()))?
-        .ok_or_else(|| Unrecovered::Unverified("the stage is gone".into()))?;
+    let read = || {
+        db.with_connection(|conn| stage_row(conn, stage))
+            .map_err(|error| Unrecovered::Unverified(error.to_string()))?
+            .ok_or_else(|| Unrecovered::Unverified("the stage is gone".into()))
+    };
+    let mut row = read()?;
     if !stage_open(&row) || !owned_by(&row, job) {
         return Ok(None);
     }
-    // A stage another process built is that process's to settle, or is
-    // released at the next module start.
-    if row.request["visibilityProcess"].as_str() != Some(visibility::process_token()) {
+    // An unanswered stage another process built is that process's to settle,
+    // or is released at the next module start. So is a reply that names no
+    // pack to check it against.
+    let earlier = row.request["visibilityProcess"].as_str() != Some(visibility::process_token());
+    if earlier && (row.state != "replied" || row.request.get(PACK_DIGEST).is_none()) {
         return Ok(None);
     }
     if let Some(runner) = row.carrier.strip_prefix("ck-mc:") {
@@ -2934,6 +3297,12 @@ async fn recover_one<C: RunnerClient>(
         {
             return Ok(None);
         }
+    }
+    if earlier {
+        if !take_up(db, stage, &row).map_err(Unrecovered::Unverified)? {
+            return Ok(None);
+        }
+        row = read()?;
     }
     let expected = Expected::from_request(&row.request);
     let refusal = LIVE_PACK
@@ -3179,6 +3548,18 @@ async fn reattach<C: RunnerClient>(
 /// publication's candidates and some older ones with the project's
 /// memories in the first turn's conversation.
 pub async fn run<C: RunnerClient>(client: &C, db: &ContextDb, job: &Job) -> Outcome {
+    if let Some(ended) = run_recovery(client, db, job).await {
+        return ended;
+    }
+    match send(client, db, job).await {
+        Ok(outcome) => outcome,
+        Err(error) => Outcome::Failed(error),
+    }
+}
+
+/// Recover the chat's open sends, if its pack and settings let it write
+/// memories. `Some` when nothing may be sent after it.
+async fn run_recovery<C: RunnerClient>(client: &C, db: &ContextDb, job: &Job) -> Option<Outcome> {
     let expected = Expected::from_prompts(&job.continuation.prompts);
     if let Some(reason) = LIVE_PACK
         .try_with(|live| live.read().refusal(&expected))
@@ -3192,10 +3573,10 @@ pub async fn run<C: RunnerClient>(client: &C, db: &ContextDb, job: &Job) -> Outc
             )).unwrap_or_default();
             telemetry.pack_rejected(reason, facts as usize);
         }
-        return Outcome::Skipped(reason);
+        return Some(Outcome::Skipped(reason));
     }
     if !job.memory_enabled {
-        return Outcome::Skipped("memory_disabled");
+        return Some(Outcome::Skipped("memory_disabled"));
     }
     // A session whose categories let it write no memory (its pack was
     // refused, or can't be written with here) sends nothing and leaves every
@@ -3204,18 +3585,15 @@ pub async fn run<C: RunnerClient>(client: &C, db: &ContextDb, job: &Job) -> Outc
         .refused()
         .is_some()
     {
-        return Outcome::Skipped("memory_refused");
+        return Some(Outcome::Skipped("memory_refused"));
     }
     match recover(client, db, job).await {
         Ok(None) => {}
         // This publication's own send would ask for the same accounts.
-        Ok(Some(wait)) => return Outcome::after_wait(wait),
+        Ok(Some(wait)) => return Some(Outcome::after_wait(wait)),
         Err(error) => tracing::warn!(%error, "ck-mc: turn two: recovery failed"),
     }
-    match send(client, db, job).await {
-        Ok(outcome) => outcome,
-        Err(error) => Outcome::Failed(error),
-    }
+    None
 }
 
 pub(crate) async fn run_tracked<C: RunnerClient>(
@@ -3241,6 +3619,30 @@ pub(crate) async fn run_live<C: RunnerClient>(
         .scope(authority, run_tracked(client, db, job, sessions))
         .await
 }
+
+/// Settle what the chat's second turns left open, a reply saved before a
+/// restart included, and send nothing new.
+pub(crate) async fn recover_live<C: RunnerClient>(
+    client: &C,
+    db: &ContextDb,
+    job: &Job,
+    sessions: Arc<Sessions>,
+    authority: Live,
+) -> Outcome {
+    let marker = Arc::new(sessions.memory_job());
+    let recovery = async {
+        run_recovery(client, db, job)
+            .await
+            .unwrap_or(Outcome::Recovered)
+    };
+    LIVE_PACK
+        .scope(
+            authority,
+            SESSION_STOPS.scope(sessions, STOP_JOB.scope(marker, recovery)),
+        )
+        .await
+}
+
 /// The workspace rule a send carries, and the workspace it names.
 #[derive(Clone, Debug)]
 pub(in crate::summary) struct Rule {

@@ -515,7 +515,7 @@ async fn a_new_memory_for_the_workspace_is_owned_by_it_with_this_project_as_sour
 }
 
 #[tokio::test]
-async fn restart_does_not_file_a_workspace_decision_in_the_project() {
+async fn a_reply_saved_before_a_restart_files_a_workspace_decision_in_the_workspace() {
     let (_dir, db, _, _) = store("ws-restart");
     let client = client(Some(entorhinal("ws-restart", &["one", "two"])), None);
     let job = job(Some(authority(Some("ws-restart"))));
@@ -554,12 +554,25 @@ async fn restart_does_not_file_a_workspace_decision_in_the_project() {
 
     db.with_connection(release_at_restart).unwrap();
 
-    // At start we have no live workspace authority. The fact must stay
-    // available for a later turn rather than be stored at a different level.
-    let (state, reason, id) = fact(&db);
+    // At start there is no live workspace authority. The fact waits for its
+    // chat rather than be stored at a different level.
+    let waiting: String = db
+        .with_connection(|conn| {
+            conn.query_row(
+                "SELECT state FROM memory_pending_facts WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .unwrap();
+    assert_eq!(waiting, "in_flight");
+    assert_eq!(recover(&client, &db, &job).await.unwrap(), None);
+    let (state, _, id) = fact(&db);
+    assert_eq!(state, "applied");
+    let (level, owner, ..) = memory(&db, id.unwrap());
     assert_eq!(
-        (state.as_str(), reason.as_str(), id),
-        ("retryable", RELEASED_AT_RESTART, None)
+        (level.as_str(), owner.as_str()),
+        ("workspace", "ws-restart")
     );
 }
 

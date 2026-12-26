@@ -22,7 +22,8 @@ const START_BUSY_LIMIT: Duration = Duration::from_secs(30);
 /// 1. settle the retire's fence before anything writes: an earlier
 ///    process's fence goes once no delete is unfinished, and is made
 ///    complete while one is;
-/// 2. release the earlier process's open second turns without applying replies;
+/// 2. release the earlier process's unanswered second turns and keep those
+///    whose reply was saved, for their chats to apply;
 /// 3. read the move journal, so a session a move holds is refused from the
 ///    first request on, and name the sessions it holds;
 /// 4. delete the files of cuts that ended ([`crate::agent_data::source::sweep`])
