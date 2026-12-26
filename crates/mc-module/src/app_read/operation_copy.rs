@@ -3,7 +3,7 @@
 //! do, the title names the operation and the description stands below it.
 
 /// Name, title and description, one row for each relayed operation.
-const COPY: [(&str, &str, &str); 21] = [
+const COPY: [(&str, &str, &str); 22] = [
     (
         "context.cache_why",
         "See why a chat was read again in full",
