@@ -492,10 +492,6 @@ pub(crate) struct Profile {
     pub role: Option<Role>,
     pub body: Value,
     pub packages: Vec<Package>,
-    /// What loading a third-party profile noticed. ck-mc installs none yet,
-    /// so only tests read it.
-    #[allow(dead_code)]
-    pub warnings: Vec<String>,
 }
 
 impl Profile {
@@ -537,11 +533,6 @@ pub(crate) fn load_chain(chain: &[Package]) -> Result<Profile> {
         role: Role::of(leaf),
         body,
         packages: chain.to_vec(),
-        warnings: if scope(text(leaf, "name")) != "cortexkit" {
-            vec!["third-party memory profile".into()]
-        } else {
-            vec![]
-        },
     };
     validate_resolved(&profile.body, &profile.name, Some(&profile))?;
     Ok(profile)

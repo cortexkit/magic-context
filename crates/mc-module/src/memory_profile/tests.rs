@@ -862,8 +862,7 @@ fn all_28_generated_negative_variants_refuse_with_authored_detail() {
 }
 
 #[test]
-fn third_party_profile_warns_and_cannot_claim_foreign_default() {
-    assert_eq!(legal().warnings, ["third-party memory profile"]);
+fn third_party_profile_cannot_claim_foreign_default() {
     let mut packages = vec![bundled::packages()[0].clone(), legal_package()];
     for field in ["serves", "default_for"] {
         packages[1].env["body"][field]
@@ -1322,13 +1321,8 @@ fn non_project_packs_are_not_domain_defaults() {
 
 fn same_profile(kept: &Profile, loaded: &Profile) {
     assert_eq!(
-        (&kept.name, &kept.version, &kept.digest, &kept.warnings),
-        (
-            &loaded.name,
-            &loaded.version,
-            &loaded.digest,
-            &loaded.warnings
-        )
+        (&kept.name, &kept.version, &kept.digest),
+        (&loaded.name, &loaded.version, &loaded.digest)
     );
     assert_eq!(kept.body, loaded.body);
     assert_eq!(kept.packages.len(), loaded.packages.len());

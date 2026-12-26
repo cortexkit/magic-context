@@ -72,8 +72,6 @@ pub(crate) fn context() -> MemoryContext {
 fn the_desk_profile_passes_the_loader_and_is_chosen_for_its_domain() {
     let desk = desk();
     assert_eq!(desk.name, "@test/memory-desk");
-    // Not a CortexKit package, so the loader warns, as for any third party.
-    assert_eq!(desk.warnings, ["third-party memory profile"]);
     let context = context();
     assert_eq!(context.profile.state, "resolved");
     assert_eq!(
