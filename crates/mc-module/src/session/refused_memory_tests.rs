@@ -106,6 +106,33 @@ async fn a_refused_sessions_summary_keeps_no_fact_and_no_observation() {
     }
 }
 
+/// Until Entorhinal's first answer nobody knows whose pack an observation
+/// about the person would count as, so the summary keeps none. It still takes
+/// the project's facts, and the first answer ends the wait.
+#[tokio::test]
+async fn a_summary_before_entorhinals_first_answer_keeps_no_observation() {
+    use crate::memory_context::ContextAnswer;
+    let silent = crate::memory_profile::resolve(
+        &ContextAnswer::NotAnswering,
+        &ContextAnswer::NotAnswering,
+        &[],
+    );
+    assert_eq!(silent.profile.state, "entorhinal_not_answering");
+    for (context, observations) in [(silent, 0), (desk_tests::context(), 1)] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut session, settings) = session_with(dir.path(), context);
+        assert!(
+            session
+                .begin_summary(&settings, 1, 5, true, false)
+                .memory_enabled,
+            "the summary still takes the project's facts"
+        );
+        let db = summarize_and_publish(&mut session, &settings).await;
+        assert!(count(&db, "compartments") > 0);
+        assert_eq!(count(&db, "memory_observations"), observations);
+    }
+}
+
 /// A refused session keeps no primer candidate either: a stored candidate is
 /// input the nightly primer tasks recall and promote later. Nothing else of
 /// what the reply carries about memory is kept; its events stay with its

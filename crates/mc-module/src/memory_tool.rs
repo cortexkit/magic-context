@@ -378,6 +378,15 @@ fn call_on(
                 }
                 Level::Workspace => write_workspace(conn, who, category, content, reader),
                 Level::Global => {
+                    if who
+                        .authority
+                        .is_some_and(|authority| !authority.may_observe())
+                    {
+                        return Err(
+                            "Error: It is not known yet which memory pack this project uses, so nothing about the person can be saved; memory was not saved. Try again in a minute."
+                                .into(),
+                        );
+                    }
                     memory_writes::observe(conn, who, category, content, ordinal).map_err(store)?;
                     // The apps' global page counts the review's pending
                     // observations, so its reload hint covers this one.

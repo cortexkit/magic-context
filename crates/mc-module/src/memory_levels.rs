@@ -143,6 +143,15 @@ impl Authority {
             .is_some_and(|levels| levels.iter().any(|allowed| allowed == level))
     }
 
+    /// Whether a fact about the person may be left for the review of the
+    /// user profile. The review shows a fact to the chats of the pack it came
+    /// from. Until Entorhinal has answered once, the session works under the
+    /// coding pack without knowing its project's own, so a private pack's
+    /// fact would count as the coding pack's, which every pack may read.
+    pub(crate) fn may_observe(&self) -> bool {
+        self.state != "entorhinal_not_answering"
+    }
+
     pub(crate) fn own_agent(&self) -> Option<&str> {
         self.agent_id
             .as_deref()

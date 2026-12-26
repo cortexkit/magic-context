@@ -1420,9 +1420,14 @@ impl Session {
             }
             _ => None,
         };
+        let observed = self
+            .authority
+            .as_ref()
+            .is_none_or(crate::memory_levels::Authority::may_observe);
         let observations = validated
             .user_observations
             .iter()
+            .filter(|_| observed)
             .map(|observation| {
                 let source = observation
                     .origin_compartment_index

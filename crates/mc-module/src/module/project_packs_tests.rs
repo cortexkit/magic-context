@@ -596,6 +596,41 @@ async fn a_chat_set_up_in_another_project_without_an_answer_leaves_the_former_co
     }
 }
 
+/// A new chat whose first Setup got no answer from Entorhinal saves facts
+/// about its project, and none about the person until the first answer.
+#[tokio::test(start_paused = true)]
+async fn a_fact_about_the_person_waits_for_entorhinals_first_answer() {
+    let fixture = Fixture::new(Reply::ProjectMissing);
+    let module = fixture.start();
+    fixture.setup(&module).await;
+    let observe = || {
+        module.tool(
+            &fixture.route,
+            "ctx_memory",
+            json!({"action":"write","level":"global","category":"PREFERENCES","content":"Prefers short answers."}),
+        )
+    };
+    let observed = || {
+        module.context_store().unwrap().with_connection(|conn| {
+            conn.query_row("SELECT count(*) FROM memory_observations", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+        })
+    };
+    assert!(fixture.write(&module).await.is_ok());
+    let Err(ModuleError::Tool(refused)) = observe().await else {
+        panic!("the fact must be refused");
+    };
+    assert!(refused.contains("memory was not saved"), "{refused}");
+    assert_eq!(observed(), 0);
+
+    fixture.reply(Reply::NoPin);
+    tokio::time::advance(Duration::from_secs(60)).await;
+    observe().await.unwrap();
+    assert_eq!(observed(), 1);
+}
+
 async fn refresh(module: &Module<Client>, keys: &[&SessionRef]) {
     module.observe_workspace_reads();
     module.registry_changed();
