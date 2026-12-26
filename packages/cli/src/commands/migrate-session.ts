@@ -4,6 +4,8 @@
  *
  * OpenCode (`opencode.db`):
  *   - UPDATE session SET project_id, directory, path, workspace_id=NULL.
+ *     OpenCode 2 reads the chat's folder from `session_v2`. A store it converted
+ *     has the chat in both tables, and both rows are updated.
  *   - The target project row must ALREADY exist (we never fabricate OpenCode
  *     rows): non-git target → the shared `global` project; a target anywhere in
  *     a git repo, also a subfolder or a linked worktree → the repo's project row
@@ -38,7 +40,10 @@ import {
     SubcModuleTransport,
 } from "@magic-context/core/hooks/magic-context/module-transport";
 import { getMagicContextStorageDir } from "@magic-context/core/shared/data-path";
-import { assertOpenCodeStoreGeneration } from "@magic-context/core/shared/opencode-db-path";
+import {
+    assertOpenCodeStoreGeneration,
+    isOpenCodeV2Store,
+} from "@magic-context/core/shared/opencode-db-path";
 import type { Database as DatabaseType } from "@magic-context/core/shared/sqlite";
 
 import { hasHelpFlag, renderHelp } from "../lib/cli-help";
@@ -51,6 +56,7 @@ import {
     openExistingDatabase,
 } from "../lib/database-access";
 import { getOpenCodeDatabasePath } from "../lib/migration-paths";
+import { openCode2HoldsChat } from "../lib/opencode-chat";
 import { promptIO } from "../lib/prompts";
 import { assertNoUnmigratedAuthority } from "../lib/single-store-safety";
 
@@ -95,6 +101,8 @@ export interface MigrateSessionDeps {
 
 export interface MigrateSessionPlan {
     sessionId: string;
+    /** The label under which Magic Context keeps the chat's rows now. */
+    harness: "opencode" | "opencode2";
     currentDirectory: string | null;
     targetDirectory: string;
     /** OpenCode project id the session will attach to. */
@@ -139,9 +147,25 @@ export interface MigrateSessionSafetyResult {
     warnings: string[];
 }
 
-function existingSessionColumns(db: DatabaseLike): Set<string> {
-    const rows = db.prepare("PRAGMA table_info(session)").all() as Array<{ name?: string }>;
+type SessionTable = "session" | "session_v2";
+
+function columnNames(db: DatabaseLike, table: SessionTable | "project"): Set<string> {
+    const rows = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name?: string }>;
     return new Set(rows.map((r) => r.name).filter((n): n is string => typeof n === "string"));
+}
+
+/** The tables that hold a row of the chat, OpenCode 2's first. */
+function tablesOfSession(db: DatabaseLike, sessionId: string): SessionTable[] {
+    return (["session_v2", "session"] as const).filter(
+        (table) =>
+            columnNames(db, table).size > 0 &&
+            Boolean(db.prepare(`SELECT 1 FROM ${table} WHERE id = ?`).get(sessionId)),
+    );
+}
+
+/** A folder as OpenCode 2 stores it: with `/` also on Windows, where OpenCode 1 stored `\`. */
+function openCode2Folder(folder: string): string {
+    return process.platform === "win32" ? folder.replaceAll("\\", "/") : folder;
 }
 
 function isModuleCacheStatePresent(status: unknown): boolean {
@@ -207,9 +231,17 @@ function findProjectRow(
     targetDirectory: string,
     checkout: GitCheckout | null,
 ): ProjectRow | undefined {
-    const byFolder = opencodeDb.prepare(
-        "SELECT id, worktree FROM project WHERE worktree = ? AND id <> 'global'",
+    // A repository gets a new project id when its remote changes, and the old project
+    // stays with the same folder. OpenCode 2 records which one was used last.
+    const newestFirst = columnNames(opencodeDb, "project").has("time_active")
+        ? "ORDER BY time_active DESC"
+        : "";
+    const folderQuery = opencodeDb.prepare(
+        `SELECT id, worktree FROM project WHERE worktree IN (?, ?) AND id <> 'global' ${newestFirst}`,
     );
+    const byFolder = {
+        get: (folder: string) => folderQuery.get(folder, openCode2Folder(folder)),
+    };
     const byId = opencodeDb.prepare(
         "SELECT id, worktree FROM project WHERE id = ? AND id <> 'global'",
     );
@@ -234,12 +266,15 @@ export function planMigrateSession(
     rawTargetDirectory: string,
     deps: MigrateSessionDeps,
 ): MigrateSessionPlan {
-    const sessionRow = deps.opencodeDb
-        .prepare("SELECT id, directory FROM session WHERE id = ?")
-        .get(sessionId) as { id: string; directory: string | null } | undefined;
-    if (!sessionRow) {
+    const tables = tablesOfSession(deps.opencodeDb, sessionId);
+    const harness = openCode2HoldsChat(deps.opencodeDb, sessionId) ? "opencode2" : "opencode";
+    const table = harness === "opencode2" ? "session_v2" : (tables.at(-1) ?? "session");
+    if (tables.length === 0) {
         throw new Error(`Session ${sessionId} not found in opencode.db.`);
     }
+    const sessionRow = deps.opencodeDb
+        .prepare(`SELECT directory FROM ${table} WHERE id = ?`)
+        .get(sessionId) as { directory: string | null };
 
     const targetDirectory = deps.realpath(rawTargetDirectory);
     const checkout = deps.findGitCheckout(targetDirectory);
@@ -265,7 +300,7 @@ export function planMigrateSession(
         if (!globalRow) {
             throw new Error(
                 "The OpenCode 'global' project row is missing.\n" +
-                    "Open any folder in OpenCode once to create it, then re-run.",
+                    "Open the target folder in OpenCode once to create a project for it, then re-run.",
             );
         }
         ocProjectId = "global";
@@ -281,11 +316,14 @@ export function planMigrateSession(
     // The Magic Context identity this session is CURRENTLY keyed under is the
     // authoritative session_projects row if present (what MC actually used),
     // falling back to recomputing from the current directory.
+    // A chat that went on in the other version of OpenCode can have a row for each.
     const ownershipRow = deps.contextDb
         .prepare(
-            "SELECT project_path FROM session_projects WHERE session_id = ? AND harness = 'opencode'",
+            `SELECT project_path FROM session_projects
+              WHERE session_id = ? AND harness IN ('opencode', 'opencode2')
+              ORDER BY harness = ? DESC`,
         )
-        .get(sessionId) as { project_path: string } | undefined;
+        .get(sessionId, harness) as { project_path: string } | undefined;
     const fromMcIdentity =
         ownershipRow?.project_path ??
         (sessionRow.directory ? deps.resolveIdentity(sessionRow.directory) : "");
@@ -308,6 +346,7 @@ export function planMigrateSession(
 
     return {
         sessionId,
+        harness,
         currentDirectory: sessionRow.directory,
         targetDirectory,
         ocProjectId,
@@ -333,75 +372,81 @@ export function applyMigrateSession(
 ): MigrateSessionResult {
     const now = deps.now ?? Date.now();
 
-    // 1. OpenCode side — update only the columns that exist (schema-resilient).
-    const cols = existingSessionColumns(deps.opencodeDb);
-    const sets: string[] = ["directory = ?"];
-    const params: Array<string | null> = [plan.targetDirectory];
-    if (cols.has("project_id")) {
-        sets.push("project_id = ?");
-        params.push(plan.ocProjectId);
-    }
-    if (cols.has("path")) {
-        sets.push("path = ?");
-        params.push(plan.sessionPath);
-    }
-    if (cols.has("workspace_id")) {
-        sets.push("workspace_id = ?");
-        params.push(null);
-    }
+    // 1. OpenCode side — update every table that has the chat, and only the columns that
+    // exist (schema-resilient).
     // The two databases are separate files, so a single ACID transaction across
     // them is impossible. To avoid a split-brain (OpenCode moved, context.db not),
     // capture the session's PRIOR column values now; if the (larger, second)
     // context.db transaction fails, we compensate by restoring OpenCode to these
     // values so the user is never left half-migrated.
-    const restoreCols = ["directory", ...sets.map((s) => s.split(" = ")[0]).slice(1)];
-    const priorRow = deps.opencodeDb
-        .prepare(`SELECT ${restoreCols.join(", ")} FROM session WHERE id = ?`)
-        .get(plan.sessionId) as Record<string, string | null> | undefined;
+    type SessionValues = Record<string, string | null>;
+    const rows = tablesOfSession(deps.opencodeDb, plan.sessionId).map((table) => {
+        const cols = columnNames(deps.opencodeDb, table);
+        const target: SessionValues = {
+            directory:
+                table === "session_v2"
+                    ? openCode2Folder(plan.targetDirectory)
+                    : plan.targetDirectory,
+        };
+        if (cols.has("project_id")) target.project_id = plan.ocProjectId;
+        if (cols.has("path")) target.path = plan.sessionPath;
+        if (cols.has("workspace_id")) target.workspace_id = null;
+        const read = () =>
+            deps.opencodeDb
+                .prepare(`SELECT ${Object.keys(target).join(", ")} FROM ${table} WHERE id = ?`)
+                .get(plan.sessionId) as SessionValues | null | undefined;
+        const write = (values: SessionValues) =>
+            deps.opencodeDb
+                .prepare(
+                    `UPDATE ${table} SET ${Object.keys(values)
+                        .map((column) => `${column} = ?`)
+                        .join(", ")} WHERE id = ?`,
+                )
+                .run(...Object.values(values), plan.sessionId);
+        return { table, target, prior: { ...read() } as SessionValues, read, write };
+    });
     // If the session row vanished between planning and applying (it shouldn't —
     // the precondition is "OpenCode stopped"), refuse rather than mutate context
     // for a session OpenCode no longer has and leave nothing to compensate with.
-    if (!priorRow) {
+    if (rows.length === 0) {
         throw new Error(
             `Session ${plan.sessionId} not found in opencode.db — aborting (is OpenCode still running, or was the session deleted?).`,
         );
     }
 
-    deps.opencodeDb.exec("BEGIN IMMEDIATE");
-    try {
-        deps.opencodeDb
-            .prepare(`UPDATE session SET ${sets.join(", ")} WHERE id = ?`)
-            .run(...params, plan.sessionId);
-        deps.opencodeDb.exec("COMMIT");
-    } catch (error) {
+    const writeOpenCode = (values: "target" | "prior"): void => {
+        deps.opencodeDb.exec("BEGIN IMMEDIATE");
         try {
-            deps.opencodeDb.exec("ROLLBACK");
-        } catch {
-            // ignore — nothing committed yet, the throw below is what matters
-        }
-        throw error;
-    }
-
-    const compensateOpenCode = (): void => {
-        if (!priorRow) return;
-        try {
-            const restoreSets = restoreCols.map((c) => `${c} = ?`).join(", ");
-            const restoreParams = restoreCols.map((c) => priorRow[c] ?? null);
-            deps.opencodeDb.exec("BEGIN IMMEDIATE");
-            deps.opencodeDb
-                .prepare(`UPDATE session SET ${restoreSets} WHERE id = ?`)
-                .run(...restoreParams, plan.sessionId);
+            for (const row of rows) row.write(row[values]);
             deps.opencodeDb.exec("COMMIT");
-        } catch {
-            // Best-effort: the original error is what we rethrow. If even the
-            // compensation fails the user still has their pre-run backup.
+        } catch (error) {
             try {
                 deps.opencodeDb.exec("ROLLBACK");
             } catch {
-                // ignore
+                // ignore — nothing committed yet, the throw below is what matters
             }
+            throw error;
         }
     };
+    const compensateOpenCode = (): void => {
+        try {
+            writeOpenCode("prior");
+        } catch {
+            // Best-effort: the original error is what we rethrow. If even the
+            // compensation fails the user still has their pre-run backup.
+        }
+    };
+
+    writeOpenCode("target");
+    for (const { table, target, read } of rows) {
+        const after = read();
+        const wrong = Object.keys(target).find((column) => after?.[column] !== target[column]);
+        if (wrong === undefined) continue;
+        compensateOpenCode();
+        throw new Error(
+            `OpenCode's ${table} row for ${plan.sessionId} did not take the new ${wrong}, so nothing was moved. Close OpenCode completely, then re-run.`,
+        );
+    }
 
     // 2. Magic Context side — re-stamp + memory action in one transaction.
     let memoriesRelocated = 0;
@@ -421,11 +466,28 @@ export function applyMigrateSession(
         deps.contextDb
             .prepare(
                 `INSERT INTO session_projects (session_id, harness, project_path, updated_at)
-                 VALUES (?, 'opencode', ?, ?)
+                 VALUES (?, ?, ?, ?)
                  ON CONFLICT(session_id, harness)
                  DO UPDATE SET project_path = excluded.project_path, updated_at = excluded.updated_at`,
             )
-            .run(plan.sessionId, plan.toMcIdentity, now);
+            .run(plan.sessionId, plan.harness, plan.toMcIdentity, now);
+        // A row from the time in the other version of OpenCode must not keep the chat in
+        // the old project. Its time stays, because it tells which row is the newer one.
+        deps.contextDb
+            .prepare(
+                "UPDATE session_projects SET project_path = ? WHERE session_id = ? AND harness IN ('opencode', 'opencode2')",
+            )
+            .run(plan.toMcIdentity, plan.sessionId);
+        const ownership = deps.contextDb
+            .prepare(
+                "SELECT project_path FROM session_projects WHERE session_id = ? AND harness = ?",
+            )
+            .get(plan.sessionId, plan.harness) as { project_path: string } | null | undefined;
+        if (ownership?.project_path !== plan.toMcIdentity) {
+            throw new Error(
+                `Magic Context's project row for ${plan.sessionId} did not change, so nothing was moved.`,
+            );
+        }
 
         // compartment chunk embeddings are project-stamped but session-scoped.
         const chunkResult = deps.contextDb
@@ -664,7 +726,9 @@ export async function runMigrateSessionCli(args: string[]): Promise<number> {
                 `OpenCode database not found at ${opencodeDbPath}; nothing to migrate.`,
             );
         }
-        assertOpenCodeStoreGeneration(opencodeDb, "v1", opencodeDbPath);
+        if (!isOpenCodeV2Store(opencodeDb)) {
+            assertOpenCodeStoreGeneration(opencodeDb, "v1", opencodeDbPath);
+        }
         contextDb = dryRun
             ? openExistingContextDatabase(contextDbPath, { readonly: true })
             : openExistingContextDatabaseForMutation(contextDbPath);
@@ -726,11 +790,16 @@ export async function runMigrateSessionCli(args: string[]): Promise<number> {
         // OpenCode lists chats by project, so a chat of a repository that lands in
         // the shared `global` project is not listed when the person opens the
         // repository. Warn and let them abort to register the repository first.
-        if (plan.targetIsGit && !plan.ocProjectResolvedFromRow) {
+        // In OpenCode 2 a folder outside any repository has a project of its own, too.
+        if ((plan.targetIsGit || plan.harness === "opencode2") && !plan.ocProjectResolvedFromRow) {
             promptIO.log.warn(
-                `${plan.targetDirectory} is in a git repository that has no project in OpenCode yet, ` +
-                    `so the session would go to the shared 'global' project and OpenCode would not list it for the repository. ` +
-                    `For a dedicated project: make sure the repository has a commit or a remote, open OpenCode there once, then re-run.`,
+                plan.targetIsGit
+                    ? `${plan.targetDirectory} is in a git repository that has no project in OpenCode yet, ` +
+                          `so the session would go to the shared 'global' project and OpenCode would not list it for the repository. ` +
+                          `For a dedicated project: make sure the repository has a commit or a remote, open OpenCode there once, then re-run.`
+                    : `${plan.targetDirectory} has no project in OpenCode yet, ` +
+                          `so the session would go to the shared 'global' project and OpenCode would not list it for the folder. ` +
+                          `For a project of its own: open OpenCode there once, then re-run.`,
             );
             if (!dryRun) {
                 if (skipConfirm) {
@@ -742,7 +811,7 @@ export async function runMigrateSessionCli(args: string[]): Promise<number> {
                     );
                     if (!proceed) {
                         promptIO.log.warn(
-                            "Aborted. Open OpenCode in the repository once, then re-run.",
+                            "Aborted. Open OpenCode in the target folder once, then re-run.",
                         );
                         return 1;
                     }

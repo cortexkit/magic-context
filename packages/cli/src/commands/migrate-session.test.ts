@@ -475,6 +475,162 @@ describe("applyMigrateSession — OpenCode + context re-stamp", () => {
     });
 });
 
+describe("a chat that OpenCode 2 holds", () => {
+    /** Add OpenCode 2's tables, as its conversion of an older store leaves them. */
+    function convert(oc: Database): void {
+        oc.exec(`
+            CREATE TABLE session_v2 (
+                id TEXT PRIMARY KEY, project_id TEXT, directory TEXT, path TEXT,
+                workspace_id TEXT, time_updated INTEGER
+            );
+            CREATE TABLE session_message (
+                id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, time_updated INTEGER
+            );
+            ALTER TABLE project ADD time_active INTEGER NOT NULL DEFAULT 0;
+            INSERT INTO session_v2 (id, project_id, directory, path)
+                VALUES ('${SID}', 'global', '/old/dir', 'old/dir');`);
+    }
+    function converted() {
+        const oc = makeOpencodeDb();
+        const ctx = makeContextDb();
+        seedSession(oc, ctx);
+        convert(oc);
+        ctx.prepare(
+            "UPDATE session_projects SET project_path = 'git:left-long-ago' WHERE session_id = ?",
+        ).run(SID);
+        ctx.prepare(
+            "INSERT INTO session_projects (session_id, harness, project_path, updated_at) VALUES (?, 'opencode2', ?, 5)",
+        ).run(SID, FROM);
+        return { oc, ctx };
+    }
+    const folders = (oc: Database) =>
+        ["session", "session_v2"].map(
+            (table) =>
+                oc
+                    .prepare(`SELECT project_id AS project, directory, path FROM ${table}`)
+                    .get() as object,
+        );
+    const owners = (ctx: Database) =>
+        ctx
+            .prepare(
+                "SELECT harness, project_path AS project FROM session_projects ORDER BY harness",
+            )
+            .all() as object[];
+    const TARGET = "/home/u/benchmarks";
+    const OLD = { project: "global", directory: "/old/dir", path: "old/dir" };
+    const OLD_OWNERS = [
+        { harness: "opencode", project: "git:left-long-ago" },
+        { harness: "opencode2", project: FROM },
+    ];
+
+    it("moves the row that OpenCode 2 reads, the old one, and the project of both labels", () => {
+        const { oc, ctx } = converted();
+        // The repository's remote changed, so OpenCode 2 gave it a second project.
+        oc.exec(`INSERT INTO project (id, worktree, time_active)
+                 VALUES ('proj_before', '${TARGET}', 1), ('proj_now', '${TARGET}', 9)`);
+        const plan = planMigrateSession(SID, TARGET, makeDeps(oc, ctx));
+        expect(plan.harness).toBe("opencode2");
+        expect(plan.fromMcIdentity).toBe(FROM);
+        applyMigrateSession(plan, "leave", makeDeps(oc, ctx));
+
+        const moved = { project: "proj_now", directory: TARGET, path: "" };
+        expect(folders(oc)).toEqual([moved, moved]);
+        expect(owners(ctx)).toEqual([
+            { harness: "opencode", project: TO },
+            { harness: "opencode2", project: TO },
+        ]);
+    });
+
+    it("moves a chat that was started in OpenCode 2", () => {
+        const { oc, ctx } = converted();
+        oc.exec("DELETE FROM session");
+        ctx.exec("DELETE FROM session_projects");
+        applyMigrateSession(
+            planMigrateSession(SID, TARGET, makeDeps(oc, ctx)),
+            "leave",
+            makeDeps(oc, ctx),
+        );
+        expect(folders(oc)[1]).toMatchObject({ directory: TARGET });
+        expect(owners(ctx)).toEqual([{ harness: "opencode2", project: TO }]);
+    });
+
+    it("reports a failure and moves nothing when a row doesn't keep the new folder", () => {
+        for (const [store, table, message] of [
+            ["oc", "session_v2 SET directory = '/old/dir'", "session_v2 row"],
+            ["ctx", `session_projects SET project_path = '${FROM}'`, "project row"],
+        ] as const) {
+            const stores = converted();
+            const { oc, ctx } = stores;
+            const plan = planMigrateSession(SID, TARGET, makeDeps(oc, ctx));
+            const [name] = table.split(" ");
+            // Stands for anything else that writes the row while the command runs.
+            stores[store].exec(
+                `CREATE TRIGGER put_back AFTER UPDATE ON ${name} BEGIN UPDATE ${table}; END`,
+            );
+            expect(() => applyMigrateSession(plan, "leave", makeDeps(oc, ctx))).toThrow(message);
+            expect(folders(oc)).toEqual([OLD, OLD]);
+            expect(owners(ctx)).toEqual(OLD_OWNERS);
+        }
+    });
+
+    it("runs on a store that never saw OpenCode 1, and warns about a folder without a project", async () => {
+        const root = realpathSync(createTestTempDirFromPath(join(tmpdir(), "mc-migrate-oc2-")));
+        const target = join(root, "notes");
+        const storeDir = join(root, "data", "cortexkit", "magic-context");
+        const env = {
+            XDG_CONFIG_HOME: join(root, "config"),
+            XDG_DATA_HOME: join(root, "data"),
+            MAGIC_CONTEXT_TEST_DATA_DIR: join(root, "data"),
+            OPENCODE_DB: join(root, "opencode.db"),
+        };
+        const saved = Object.fromEntries(Object.keys(env).map((key) => [key, process.env[key]]));
+        const warnings: string[] = [];
+        const callSpy = spyOn(SubcModuleTransport.prototype, "call").mockResolvedValue({
+            row_version: null,
+        });
+        const warnSpy = spyOn(promptIO.log, "warn").mockImplementation((message) => {
+            warnings.push(message);
+        });
+        try {
+            for (const dir of [target, env.XDG_CONFIG_HOME, storeDir]) {
+                mkdirSync(dir, { recursive: true });
+            }
+            Object.assign(process.env, env);
+            const opencodeDb = new Database(env.OPENCODE_DB);
+            opencodeDb.exec(`
+                CREATE TABLE project (id TEXT PRIMARY KEY, worktree TEXT NOT NULL);
+                INSERT INTO project (id, worktree) VALUES ('global', '/');`);
+            convert(opencodeDb);
+            opencodeDb.prepare("UPDATE session_v2 SET directory = ?").run(root);
+            opencodeDb.close();
+            const contextDb = new Database(join(storeDir, "context.db"));
+            initializeDatabase(contextDb);
+            runMigrations(contextDb);
+            contextDb.close();
+
+            const args = ["--session", SID, "--to", target, "--memories", "leave", "--yes"];
+            expect(await runMigrateSessionCli(args)).toBe(0);
+            expect(warnings.join("\n")).toContain(`${target} has no project in OpenCode yet`);
+            const moved = new Database(env.OPENCODE_DB);
+            try {
+                expect(moved.prepare("SELECT directory FROM session_v2").get()).toEqual({
+                    directory: target,
+                });
+            } finally {
+                moved.close();
+            }
+        } finally {
+            callSpy.mockRestore();
+            warnSpy.mockRestore();
+            for (const [key, value] of Object.entries(saved)) {
+                if (value === undefined) delete process.env[key];
+                else process.env[key] = value;
+            }
+            rmSync(root, { recursive: true, force: true });
+        }
+    });
+});
+
 describe("runMigrateSessionCli subc configuration", () => {
     it("constructs its transport with configured subc.connection_file", async () => {
         const root = createTestTempDirFromPath(join(tmpdir(), "mc-migrate-session-cli-"));

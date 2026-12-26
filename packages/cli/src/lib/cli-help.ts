@@ -132,7 +132,7 @@ export const COMMAND_HELP: Readonly<Record<string, CommandHelp>> = {
         },
     },
     "doctor migrate-session": {
-        description: "Move an OpenCode 1 session to another working directory or project.",
+        description: "Move an OpenCode session to another working directory or project.",
         writes: "Backs up and updates opencode.db and context.db. Quit OpenCode before moving the session.",
         required: "--session <id> --to <dir>",
         options: {
