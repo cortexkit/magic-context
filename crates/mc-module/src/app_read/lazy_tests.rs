@@ -258,6 +258,121 @@ fn app_read_lazy_eviction_bounds_idle_payloads_and_pins_live_updates() {
     assert!(lazy.snapshots.is_empty());
 }
 
+/// A chat's first load finds when each summary's first and last message were
+/// written with one query to each store that knows some of them, and an added
+/// summary asks only for its own two messages.
+#[test]
+fn app_read_lazy_summary_times_take_one_query_for_all_and_later_only_the_new_ones() {
+    use crate::sql_work::SqlWork;
+    use cortexkit_role_compaction::{
+        part::{Part, PartBody},
+        read::{Entry, Role},
+    };
+    // The query for times in `sessions.db`, and the one in `mc.db`.
+    const SAVED_TIMES: &str = "at_ms FROM app_read_message_index";
+    const INDEXED_TIMES: &str = "message_history_source";
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(&dir.path().join("sessions.db")).unwrap();
+    let snapshot = saved(&store, "many");
+    let key = snapshot.key.clone();
+    let mut context =
+        crate::sqlite_checkpoint::open_context(&context_path(&store), Default::default()).unwrap();
+    let save_times = |ordinals: std::ops::RangeInclusive<u64>| {
+        let rows: Vec<_> = ordinals
+            .map(|ordinal| IndexRow {
+                mid: format!("p{ordinal}"),
+                ordinal,
+                at_ms: ordinal * 10,
+            })
+            .collect();
+        store.save_app_index(&key, &rows, None).unwrap();
+    };
+    // Each summary after the fixture's one covers two messages.
+    let add_summary = |context: &Connection, sequence: i64| {
+        let (start, end) = (sequence * 2, sequence * 2 + 1);
+        context
+            .execute(
+                "INSERT INTO compartments (session_id, sequence, start_message, end_message,
+                     start_message_id, end_message_id, title, content, created_at, harness)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'Work', 'A summary', 40, 'opencode2')",
+                params![
+                    key.session,
+                    sequence,
+                    start,
+                    end,
+                    format!("p{start}"),
+                    format!("p{end}")
+                ],
+            )
+            .unwrap();
+    };
+    // Half of the messages only the search index knows.
+    save_times(4..=43);
+    let entries: Vec<_> = (1..=83)
+        .map(|ordinal| {
+            Entry::new(
+                ordinal,
+                format!("p{ordinal}"),
+                Role::Assistant,
+                ordinal * 10,
+                vec![Part::new(
+                    "p",
+                    PartBody::Text {
+                        text: format!("message {ordinal}").into(),
+                    },
+                )],
+            )
+        })
+        .collect();
+    crate::search::messages::index(&mut context, &key.harness, &key.session, &entries).unwrap();
+    for sequence in 2..=41 {
+        add_summary(&context, sequence);
+    }
+
+    let mut replica = cold(&store);
+    let saved_reads = SqlWork::watch(replica.store.as_mut().unwrap());
+    let indexed_reads = SqlWork::watch(replica.context.as_mut().unwrap());
+    let assert_times = |replica: &Replica, count: usize| {
+        let summaries = &replica.snapshots[&key].compartments;
+        assert_eq!(summaries.len(), count);
+        for summary in &summaries[1..] {
+            let at = |ordinal: i64| Some(u64::try_from(ordinal).unwrap() * 10);
+            assert_eq!(
+                summary.at_ms,
+                [
+                    at(summary.first_message_ordinal),
+                    at(summary.last_message_ordinal)
+                ],
+                "{summary:?}"
+            );
+        }
+    };
+    replica.ensure_loaded(&key).unwrap();
+    assert_times(&replica, 41);
+    let (loaded, looked_up) = (saved_reads.take(), indexed_reads.take());
+    assert_eq!(loaded.running(SAVED_TIMES), 1, "{:?}", loaded.statements);
+    assert_eq!(
+        looked_up.running(INDEXED_TIMES),
+        1,
+        "{:?}",
+        looked_up.statements
+    );
+
+    save_times(84..=85);
+    add_summary(&context, 42);
+    replica.update(Update {
+        rows: Vec::new(),
+        summaries_changed: true,
+        ..delta(&snapshot)
+    });
+    assert_times(&replica, 42);
+    let (loaded, looked_up) = (saved_reads.take(), indexed_reads.take());
+    assert_eq!(loaded.running(SAVED_TIMES), 1, "{:?}", loaded.statements);
+    assert_eq!(loaded.rows, 2, "times of summaries it had were read again");
+    assert_eq!(looked_up.running(INDEXED_TIMES), 0);
+}
+
 async fn stats(app: &AppRead) -> (usize, usize) {
     let (tx, rx) = oneshot::channel();
     app.tx.send(Command::CacheStats(tx)).unwrap();

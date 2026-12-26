@@ -1107,6 +1107,11 @@ impl Replica {
                 }
             }
         }
+        // A test hands in a whole snapshot, whose summaries can differ from
+        // the ones held before in more than their number.
+        for summary in &mut snapshot.compartments {
+            summary.at_ms = [None; 2];
+        }
         self.enrich(&mut snapshot);
         if self.snapshots.get(&snapshot.key) == Some(&snapshot) {
             return;
@@ -1119,16 +1124,18 @@ impl Replica {
     }
 
     /// Read the session's summary index from `mc.db`, and find when
-    /// each summary's first and last message were written: from the rows
-    /// the replica holds, then the saved message index, then the message
-    /// search index. If `mc.db` refuses the read, the summaries the
-    /// snapshot held stay, and the session's next read tries again. With no
-    /// `mc.db` (a fixture), the snapshot's own list is kept.
+    /// each summary's first and last message were written
+    /// ([`Replica::find_times`]). A summary the snapshot held already keeps
+    /// the times it has, so one that was added is all that is looked up. If
+    /// `mc.db` refuses the read, the summaries the snapshot held stay, and
+    /// the session's next read tries again. With no `mc.db` (a fixture), the
+    /// snapshot's own list is kept.
     fn enrich(&self, snapshot: &mut Snapshot) {
         if let Some(conn) = &self.context {
             match summaries::read_index(conn, &snapshot.key) {
                 Ok(index) => {
-                    snapshot.compartments = index;
+                    let held = std::mem::replace(&mut snapshot.compartments, index);
+                    summaries::keep_times(&held, &mut snapshot.compartments);
                     self.summaries_unread.borrow_mut().remove(&snapshot.key);
                 }
                 Err(error) => {
@@ -1143,32 +1150,46 @@ impl Replica {
                 }
             }
         }
-        for position in 0..snapshot.compartments.len() {
-            let times = self.summary_times(
-                &snapshot.key,
-                &snapshot.messages,
-                &snapshot.compartments[position],
-            );
-            snapshot.compartments[position].at_ms = times;
-        }
+        self.find_times(
+            &snapshot.key,
+            &snapshot.messages,
+            &mut snapshot.compartments,
+        );
     }
 
-    /// When the summary's first and last message were written: from the
-    /// rows the replica holds, then the saved message index, then the
-    /// message search index.
-    fn summary_times(
+    /// Find when the first and last message of each of `summaries` were
+    /// written, where that is not known yet: from the rows the replica holds,
+    /// then the saved message index, then the message search index. A long
+    /// session has thousands of summaries, so each store is asked once for
+    /// all of them.
+    fn find_times(
         &self,
         key: &SessionRef,
         messages: &BTreeMap<String, Arc<Message>>,
-        summary: &summaries::Summary,
-    ) -> [Option<u64>; 2] {
-        let mut times = [None; 2];
-        for (time, (mid, ordinal)) in times.iter_mut().zip(summary.boundaries()) {
-            *time = messages.get(mid).map(|message| message.at_ms)
-            .or_else(|| self.store.as_ref().and_then(|conn| conn.query_row("SELECT at_ms FROM app_read_message_index WHERE runner=?1 AND harness=?2 AND session=?3 AND message_id=?4",params![key.runner,key.harness,key.session,mid], |row| crate::store::read_unsigned(row, 0)).ok()))
-            .or_else(|| self.stored(key).and_then(|(conn, name)| conn.query_row("SELECT map.message_time_ms FROM message_fts_rowid_map map JOIN message_history_source src USING(session_id,message_ordinal) WHERE map.session_id=?1 AND src.harness=?2 AND src.message_id=?3 AND map.message_ordinal=?4 AND map.message_ordinal<=?5", params![name.id(),name.harness(),mid,(ordinal >= 0).then_some(ordinal),rows_through(conn, &name).ok()?], |row| crate::store::read_optional_unsigned(row, 0)).ok().flatten()));
+        summaries: &mut [summaries::Summary],
+    ) {
+        summaries::fill_times(summaries, |mid, _| {
+            messages.get(mid).map(|message| message.at_ms)
+        });
+        let unknown = summaries::without_time(summaries);
+        if unknown.is_empty() {
+            return;
         }
-        times
+        if let Some(conn) = &self.store {
+            let mids: Vec<&str> = unknown.iter().map(|(mid, _)| mid.as_str()).collect();
+            let saved = crate::store::saved_message_times(conn, key, &mids).unwrap_or_default();
+            summaries::fill_times(summaries, |mid, _| saved.get(mid).copied());
+        }
+        let unknown = summaries::without_time(summaries);
+        if unknown.is_empty() {
+            return;
+        }
+        if let Some((conn, name)) = self.stored(key) {
+            let indexed = summaries::indexed_times(conn, &name, &unknown).unwrap_or_default();
+            summaries::fill_times(summaries, |mid, ordinal| {
+                indexed.get(&(mid.to_owned(), ordinal)).copied()
+            });
+        }
     }
 
     /// The connection to `mc.db` with the name the chat's message index is
@@ -1613,7 +1634,9 @@ impl Replica {
                     .flatten()
                     .ok_or_else(not_found)?;
                 let at_ms = if stored_only {
-                    self.summary_times(&key, &snapshot.messages, summary)
+                    let mut alone = [summary.clone()];
+                    self.find_times(&key, &snapshot.messages, &mut alone);
+                    alone[0].at_ms
                 } else {
                     summary.at_ms
                 };

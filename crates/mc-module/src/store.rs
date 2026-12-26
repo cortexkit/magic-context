@@ -618,6 +618,26 @@ pub(crate) fn oldest_view_decision_at(
     )
 }
 
+/// When each of the messages `mids` was written, as `key`'s session saved it
+/// ([`Store::message_times`]), a time of 0 included. One query for all.
+pub(crate) fn saved_message_times(
+    connection: &Connection,
+    key: &SessionRef,
+    mids: &[&str],
+) -> rusqlite::Result<std::collections::HashMap<String, u64>> {
+    let wanted = serde_json::json!(mids).to_string();
+    let mut statement = connection.prepare_cached(
+        "SELECT message_id, at_ms FROM app_read_message_index
+          WHERE runner = ?1 AND harness = ?2 AND session = ?3
+            AND message_id IN (SELECT value FROM json_each(?4))",
+    )?;
+    let rows = statement.query_map(
+        params![key.runner, key.harness, key.session, wanted],
+        |row| Ok((row.get(0)?, read_unsigned(row, 1)?)),
+    )?;
+    rows.collect()
+}
+
 /// Delete every view decision older than [`VIEW_DECISION_RETENTION_MS`].
 fn prune_view_decisions(connection: &Connection, now_ms: u64) -> rusqlite::Result<usize> {
     connection.execute(
@@ -1609,23 +1629,9 @@ impl Store {
         if mids.is_empty() {
             return Default::default();
         }
-        let Ok(wanted) = serde_json::to_string(mids) else {
-            return Default::default();
-        };
-        let connection = self.lock();
-        let read = || -> rusqlite::Result<std::collections::HashMap<String, u64>> {
-            let mut statement = connection.prepare_cached(
-                "SELECT message_id, at_ms FROM app_read_message_index
-                  WHERE runner = ?1 AND harness = ?2 AND session = ?3
-                    AND message_id IN (SELECT value FROM json_each(?4))",
-            )?;
-            let rows = statement.query_map(
-                params![key.runner, key.harness, key.session, wanted],
-                |row| Ok((row.get::<_, String>(0)?, read_unsigned(row, 1)?)),
-            )?;
-            rows.filter(|row| !matches!(row, Ok((_, 0)))).collect()
-        };
-        read().unwrap_or_default()
+        let mut times = saved_message_times(&self.lock(), key, mids).unwrap_or_default();
+        times.retain(|_, at_ms| *at_ms != 0);
+        times
     }
 
     /// The timed message `near` asks for among the times this session saved

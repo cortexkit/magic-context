@@ -6,11 +6,15 @@
 //! from `mc.db` and renders its JSON on the spot. The bodies are most of
 //! a long session's memory, and no prompt is made from these reads.
 
+use std::collections::HashMap;
+
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use cortexkit_role_compaction::read::SessionRef;
+
+use crate::storage_name::{rows_through, StorageName};
 
 /// One summary of a session: what places it among the session's messages,
 /// and when its first and last message were written, as far as the replica
@@ -70,6 +74,84 @@ pub(crate) fn read_index(conn: &Connection, key: &SessionRef) -> rusqlite::Resul
         })
     })?
     .collect()
+}
+
+/// Take over the times of the summaries in `held` that `index` still has with
+/// the same messages: when a message was written doesn't change.
+pub(crate) fn keep_times(held: &[Summary], index: &mut [Summary]) {
+    for summary in index {
+        let known = held
+            .binary_search_by_key(&summary.sequence, |held| held.sequence)
+            .map(|at| &held[at]);
+        if let Ok(known) = known {
+            if known.boundaries() == summary.boundaries() {
+                summary.at_ms = known.at_ms;
+            }
+        }
+    }
+}
+
+/// Set each time still missing to what `find` answers for the message, by its
+/// id and ordinal.
+pub(crate) fn fill_times(summaries: &mut [Summary], find: impl Fn(&str, i64) -> Option<u64>) {
+    for summary in summaries {
+        let mut at_ms = summary.at_ms;
+        for (time, (mid, ordinal)) in at_ms.iter_mut().zip(summary.boundaries()) {
+            if time.is_none() && !mid.is_empty() {
+                *time = find(mid, ordinal);
+            }
+        }
+        summary.at_ms = at_ms;
+    }
+}
+
+/// The first and last messages of `summaries` whose time is still missing, by
+/// id and ordinal.
+pub(crate) fn without_time(summaries: &[Summary]) -> Vec<(String, i64)> {
+    summaries
+        .iter()
+        .flat_map(|summary| summary.at_ms.iter().zip(summary.boundaries()))
+        .filter(|(time, (mid, _))| time.is_none() && !mid.is_empty())
+        .map(|(_, (mid, ordinal))| (mid.to_owned(), ordinal))
+        .collect()
+}
+
+/// When each of `messages`, given by id and ordinal, was written, as the
+/// message search index knows it. One query for all of them. A message the
+/// index doesn't hold at that ordinal, or has no time for, is left out.
+pub(crate) fn indexed_times(
+    conn: &Connection,
+    name: &StorageName,
+    messages: &[(String, i64)],
+) -> rusqlite::Result<HashMap<(String, i64), u64>> {
+    let wanted = json!(messages).to_string();
+    // CROSS JOIN keeps the order as written: from each wanted message to its
+    // one row in both tables, never over a chat's whole index.
+    let mut statement = conn.prepare_cached(
+        "SELECT src.message_id, src.message_ordinal, map.message_time_ms
+           FROM json_each(?3) AS wanted
+          CROSS JOIN message_history_source AS src
+          CROSS JOIN message_fts_rowid_map AS map
+          WHERE src.session_id = ?1 AND src.harness = ?2
+            AND src.message_id = json_extract(wanted.value, '$[0]')
+            AND src.message_ordinal = json_extract(wanted.value, '$[1]')
+            AND src.message_ordinal BETWEEN 0 AND ?4
+            AND map.session_id = src.session_id
+            AND map.message_ordinal = src.message_ordinal",
+    )?;
+    let mut rows = statement.query(params![
+        name.id(),
+        name.harness(),
+        wanted,
+        rows_through(conn, name)?
+    ])?;
+    let mut times = HashMap::new();
+    while let Some(row) = rows.next()? {
+        if let Some(at_ms) = crate::store::read_optional_unsigned(row, 2)? {
+            times.insert((row.get(0)?, row.get(1)?), at_ms);
+        }
+    }
+    Ok(times)
 }
 
 /// A summary's row as `mc.db` stores it, read as the session reads its
