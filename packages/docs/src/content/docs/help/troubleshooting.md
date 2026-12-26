@@ -129,7 +129,7 @@ After each Magic Context release, update both hosts before using either one, so 
 
 ### A summary model is skipped because its window is too small
 
-Every summary request carries instructions that are longer than a very small context window can hold. If your historian model can't hold them and `fallback_models` names another model, Magic Context skips the small model and the next one in the list writes the summary. A notice names the skipped model, the reason and the model that was used. It appears once per model until the host restarts, in the same place as the notice about free models below.
+Every summary request carries instructions that are longer than a very small context window can hold. If your historian model can't hold them and `fallback_models` names another model, Magic Context skips the small model and the next one in the list writes the summary. A notice names the skipped model, the reason and the model that is tried next. It appears once per model until the host restarts, in the same place as the notice about free models below.
 
 To avoid the skip, set a historian model with a larger context window.
 

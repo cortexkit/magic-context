@@ -2231,7 +2231,7 @@ describe("Pi historian prompt sized to the producer window", () => {
 		expect(shown[0]).toContain(
 			"test/failure-primary was skipped when writing a history summary",
 		);
-		expect(shown[0]).toContain("used test/fail-first instead");
+		expect(shown[0]).toContain("Magic Context tries test/fail-first next");
 		expect(skipped.models).toEqual(["test/fail-first", "test/fail-last"]);
 		expect(skipped.requests).toBe(unskipped.requests);
 		expect(skipped.accounts.failureCount).toBe(1);

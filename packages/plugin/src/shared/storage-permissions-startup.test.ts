@@ -479,6 +479,7 @@ describe.skipIf(process.platform === "win32")("startup permission certificate", 
             "rpc",
             "rpc/0123456789abcdef",
             "rpc/0123456789abcdef/port-1.json",
+            `project-identities/${"a".repeat(64)}.json`,
         ];
         const others = [
             "notes.txt",
@@ -492,6 +493,8 @@ describe.skipIf(process.platform === "win32")("startup permission certificate", 
             "heap-snapshots/mine.txt",
             "models",
             "models/weights.bin",
+            "project-identities",
+            "project-identities/other-program.txt",
         ];
         for (const name of [...own, ...others]) {
             const file = join(root, name);
@@ -526,6 +529,10 @@ describe.skipIf(process.platform === "win32")("startup permission certificate", 
         // A certificate would let the next start skip the check.
         expect(fs.existsSync(join(root, markerName))).toBe(false);
         expect(inspectSharedStorageFolder(alias)).toMatchObject({ openEntries: 0 });
+        // A loose folder in a closed one can't be reached.
+        fs.chmodSync(join(root, "rpc/0123456789abcdef"), 0o755);
+        expect(inspectSharedStorageFolder(alias)).toMatchObject({ openEntries: 0 });
+        fs.chmodSync(join(root, "rpc/0123456789abcdef"), 0o700);
 
         // A file that turns up loose later is closed at the next start.
         fs.chmodSync(join(root, "context.db"), 0o644);

@@ -549,7 +549,7 @@ test("a skipped summary model is named once per model, on the first UI that is a
             {
                 title: "Magic Context: summary model skipped",
                 message:
-                    "test/small was skipped when writing a history summary. Its context window of 16,384 tokens is too small for the request. Magic Context used test/large instead. To avoid this, choose a model with a larger window in `historian.opencode` in magic-context.jsonc.",
+                    "test/small was skipped when writing a history summary. Its context window of 16,384 tokens is too small for the request. Magic Context tries test/large next. To avoid this, choose a model with a larger window in `historian.opencode` in magic-context.jsonc.",
             },
             expect.objectContaining({ message: expect.stringContaining("test/other") }),
         ]);

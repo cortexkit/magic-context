@@ -4717,7 +4717,7 @@ describe("historian prompt sized to the producer window", () => {
             expect(run.notices).toEqual([]);
             expect(hostNotices).toHaveLength(1);
             expect(hostNotices[0]).toContain("issue-window/small was skipped");
-            expect(hostNotices[0]).toContain("used issue-window/large instead");
+            expect(hostNotices[0]).toContain("Magic Context tries issue-window/large next");
             const skips = log.mock.calls
                 .map(([, message]) => message)
                 .filter((message) => message.startsWith("historian: skipping issue-window/small:"));

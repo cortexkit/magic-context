@@ -277,7 +277,9 @@ describe("redactSecretText — diagnostic metric shapes stay visible (issue 1129
 
 describe("public diagnostic credential shapes", () => {
     test("redacts an unquoted colon credential at the end of a longer key", () => {
-        expect(redactSecretText("db_password: hunter2 PGPASSWORD: s3cr3t! x.y-secret: abc123")).toBe(
+        expect(
+            redactSecretText("db_password: hunter2 PGPASSWORD: s3cr3t! x.y-secret: abc123"),
+        ).toBe(
             "db_password: <REDACTED:credential> PGPASSWORD: <REDACTED:credential> x.y-secret: <REDACTED:credential>",
         );
         // A longer word that goes on names something else.

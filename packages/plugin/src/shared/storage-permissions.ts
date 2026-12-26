@@ -88,7 +88,7 @@ export const MAGIC_CONTEXT_STORAGE_ENTRIES: readonly (string | RegExp)[] = [
 const HOST_LOG_ENTRIES: readonly RegExp[] = [/^magic-context\.log(?:\.|$)/, /^historian$/];
 
 /**
- * Folders whose names other programs use too, with the entries that Magic
+ * Folders whose names other programs could use too, with the entries that Magic
  * Context creates in each. In a data folder that it shares with other files, a
  * folder called `backups` can belong to somebody else, so only these entries
  * count as Magic Context's. `models` is empty on purpose: it holds public
@@ -108,6 +108,7 @@ const COMMONLY_NAMED_FOLDERS: ReadonlyMap<string, readonly RegExp[]> = new Map([
     ["config-backups", [/\.?(?:user|project-[a-f0-9]{12})\.(?:s\d{20}\..*|lock)$/]],
     ["heap-snapshots", [/^\d{4}-\d{2}-.*Z-\d+\.heapsnapshot$/]],
     ["rpc", [/^[a-f0-9]{16}$/]],
+    ["project-identities", [/^[a-f0-9]{64}\.json(?:\.|$)/]],
 ]);
 
 /**

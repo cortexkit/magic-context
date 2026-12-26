@@ -302,7 +302,7 @@ export function logSkippedHistorianWindow(
             title: "Magic Context: summary model skipped",
             message:
                 `${modelKey} was skipped when writing a history summary. Its context window${size === undefined ? "" : ` of ${size.toLocaleString("en-US")} tokens`} is too small for the request. ` +
-                `Magic Context used ${nextModel} instead. ` +
+                `Magic Context tries ${nextModel} next. ` +
                 `To avoid this, choose a model with a larger window in \`historian.${block}\` in magic-context.jsonc.`,
         });
     }

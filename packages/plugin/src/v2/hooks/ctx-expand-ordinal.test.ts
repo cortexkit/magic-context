@@ -125,9 +125,7 @@ describe("OpenCode 2 ctx_expand ordinal resolution", () => {
             addLegacyUser(db, "other-marker", "This is a different checkpoint.");
             addLegacyUser(db, "missing-parts");
             addLegacyUser(db, "not-the-person", "Said by the model.");
-            db.exec(
-                `UPDATE message SET data = '{"role":"assistant"}' WHERE id = 'not-the-person'`,
-            );
+            db.exec(`UPDATE message SET data = '{"role":"assistant"}' WHERE id = 'not-the-person'`);
             addLegacyUser(db, "after-last", "Record the run ID.");
             addLegacyPart(db, "missing-message", "first", 1, {
                 type: "text",

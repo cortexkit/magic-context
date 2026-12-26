@@ -417,7 +417,20 @@ export function applyMigrateSession(
     const writeOpenCode = (values: "target" | "prior"): void => {
         deps.opencodeDb.exec("BEGIN IMMEDIATE");
         try {
-            for (const row of rows) row.write(row[values]);
+            for (const { table, write, read, ...row } of rows) {
+                write(row[values]);
+                if (values === "prior") continue;
+                // Read back before the commit, so that a row that does not keep the new
+                // values leaves nothing changed.
+                const after = read();
+                const wrong = Object.keys(row.target).find(
+                    (column) => after?.[column] !== row.target[column],
+                );
+                if (wrong !== undefined)
+                    throw new Error(
+                        `OpenCode's ${table} row for ${plan.sessionId} did not take the new ${wrong}, so nothing was moved. Close OpenCode completely, then re-run.`,
+                    );
+            }
             deps.opencodeDb.exec("COMMIT");
         } catch (error) {
             try {
@@ -438,15 +451,6 @@ export function applyMigrateSession(
     };
 
     writeOpenCode("target");
-    for (const { table, target, read } of rows) {
-        const after = read();
-        const wrong = Object.keys(target).find((column) => after?.[column] !== target[column]);
-        if (wrong === undefined) continue;
-        compensateOpenCode();
-        throw new Error(
-            `OpenCode's ${table} row for ${plan.sessionId} did not take the new ${wrong}, so nothing was moved. Close OpenCode completely, then re-run.`,
-        );
-    }
 
     // 2. Magic Context side — re-stamp + memory action in one transaction.
     let memoriesRelocated = 0;
