@@ -226,9 +226,9 @@ async fn r2_cross_plain_move_back_over_closed_copy() {
         .lines()
         .filter_map(|line| line.strip_prefix("R2MOVE stable "))
         .collect();
-    // What embeds the schema 122 snapshot, with its line of numbers, differs:
-    // the replies, the journals and the install's record. So does the table
-    // that holds the numbers. Keep every other line of the old witness.
+    // Schema 122 adds the numbers line and its table. Schema 123 changes the
+    // snapshot header and builds a local word index from the moved summaries.
+    // Keep every line of the original expected output these changes did not affect.
     // A table's line names the table before its rows' count and hash.
     let key = |line: &str| {
         if line.contains(".table ") {
@@ -237,7 +237,11 @@ async fn r2_cross_plain_move_back_over_closed_copy() {
             line.split_once(' ').unwrap().0.to_owned()
         }
     };
-    for line in include_str!("../../testdata/harness-change-move/cross-schema-122.txt").lines() {
+    let changes = [
+        include_str!("../../testdata/harness-change-move/cross-schema-122.txt"),
+        include_str!("../../testdata/harness-change-move/cross-schema-123.txt"),
+    ];
+    for line in changes.into_iter().flat_map(str::lines) {
         match expected.iter_mut().find(|old| key(old) == key(line)) {
             Some(previous) => *previous = line,
             None => expected.push(line),

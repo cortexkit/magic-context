@@ -1,4 +1,4 @@
-use super::{move_in, ContextDb, MoveRequest, Settings, Store};
+use super::{move_in, open_connection, ContextDb, MoveRequest, Settings, Store};
 use cortexkit_role_compaction::read::SessionRef;
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};

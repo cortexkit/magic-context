@@ -438,7 +438,13 @@ async fn until_the_clean_up_no_reader_takes_a_row_after_the_border() {
             )
             .unwrap();
             let candidates = prepared.candidates().join("\n");
-            assert!(candidates.contains("page 6"), "{candidates}");
+            // A summary word hit reranks the summary itself rather than
+            // reading from the old message stream across the border.
+            if input["query"] == "zirconium parser" {
+                assert!(candidates.contains("Reading the parser\nSummary detail"), "{candidates}");
+            } else {
+                assert!(candidates.contains("page 6"), "{candidates}");
+            }
             assert!(!old_words(&candidates), "{candidates}");
             let reply =
                 crate::search::run(conn, &twins::scope(NOW, &seen, i64::MAX), &input).unwrap();

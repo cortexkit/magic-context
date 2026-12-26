@@ -291,7 +291,7 @@ async fn move_release_journal_matches_the_legacy_bytes() {
         .replace("2872", "2960")
         .replace(
             "3b7990fab921039df430dfa91de863ef262e297c8323d55497526bdbe09a444f",
-            "fa086a0a852baf597b47ce1fa5eee7d5440dc1ba8aed1f5578ae10fbd04f830d",
+            "30adbc6bd93e944cba5b1d567505444a964825e0a1013f3f8fd32e364be5fc72",
         )
         .replace(
             "d5ff09f58d2f1ca5ac9d14f7d2c11823aee0706dcbf856e5022ed4c71172f015",

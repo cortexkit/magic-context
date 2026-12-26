@@ -1,4 +1,4 @@
-use super::{ContextDb, MoveRequest, Store};
+use super::{open_connection, ContextDb, MoveRequest, Store};
 use cortexkit_role_compaction::read::SessionRef;
 use rusqlite::params;
 
