@@ -73,7 +73,6 @@ impl Drop for Hold {
 pub(super) enum ProjectChatFailureKind {
     RetireHoldsChat,
     Frozen,
-    ImportActive,
     ImportBusy,
     ImportUnreadable,
     Store,
@@ -306,9 +305,10 @@ impl<C: RunnerClient + Router> Module<C> {
                     if host.frozen(&session) {
                         return Err(ProjectChatFailure::new(Failure::Frozen, "a move froze a reviewed chat"));
                     }
+                    // `frozen` covers a running import. The journal keeps every
+                    // finished one for good, so a listed chat may be erased.
                     match host.imports() {
-                        Imports::Read(imports) if imports.iter().all(|one| one.session != session) => {}
-                        Imports::Read(_) => return Err(ProjectChatFailure::new(Failure::ImportActive, "an import still owns a reviewed chat")),
+                        Imports::Read(_) => {}
                         Imports::Busy => return Err(ProjectChatFailure::new(Failure::ImportBusy, "the import journal is busy")),
                         Imports::Unreadable(error) => return Err(ProjectChatFailure::new(Failure::ImportUnreadable, error)),
                     }
@@ -489,12 +489,10 @@ impl<C: RunnerClient + Router> Module<C> {
         if host.frozen(&request.session) {
             return Err(chat_live());
         }
+        // `frozen` covers a running import. The journal keeps every finished
+        // one for good, so a listed chat may be erased.
         match host.imports() {
-            Imports::Read(imports) => {
-                if let Some(holder) = imports.iter().find(|one| one.session == request.session) {
-                    return Err(conflict(&request, &holder.harness));
-                }
-            }
+            Imports::Read(_) => {}
             Imports::Busy | Imports::Unreadable(_) => return Err(chat_live()),
         }
 

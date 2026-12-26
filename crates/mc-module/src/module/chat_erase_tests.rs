@@ -2,6 +2,7 @@ use super::*;
 
 use crate::app_read::project_removal::{self, receipt, Scope};
 use crate::replica::sharing::State;
+use cortexkit_role_agent_data::step::Step;
 
 #[tokio::test]
 async fn project_removal_resumes_started_chat_and_keeps_a_chat_with_new_rows() {
@@ -384,6 +385,103 @@ async fn project_removal_waits_for_both_stores_when_retire_gate_says_deleted() {
         .await
         .unwrap();
     assert_eq!(chat_progress(&db), ("done".into(), 2, 0));
+}
+
+/// Record a move from another computer that brought `key` here, as running
+/// or as finished. A finished one stays in the journal for good.
+fn import_of(module: &Module<crate::transport::SubcRunnerClient>, key: &SessionRef, step: Step) {
+    use crate::agent_data::journal::{Cut, Moving, MovingState, Prepared};
+    let imported = Prepared {
+        ref_kind: "opencode2-session".into(),
+        reference: "ref-moved-in".into(),
+        runner: key.runner.clone(),
+        harness: key.harness.clone(),
+        session: key.session.clone(),
+        session_ref: "session-ref".into(),
+        start: 0,
+        end: 10,
+        digest: "d".repeat(64),
+        body: "b".repeat(64),
+    };
+    module
+        .journal()
+        .change(|contents| {
+            contents
+                .session_mut(&key.runner, &key.harness, &key.session)
+                .moving = (step != Step::Activated).then(|| Moving {
+                cut: "cut-in".into(),
+                state: MovingState::Staged,
+            });
+            contents.cuts.insert(
+                "cut-in".into(),
+                Cut {
+                    step,
+                    imported: vec![imported],
+                    ..Cut::default()
+                },
+            );
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn project_removal_waits_for_a_running_import_only() {
+    let (_dir, db, module) = chat_fixture();
+    let removal = reviewed_chats(&db);
+    let key = SessionRef::new("thalamus-harness", "opencode", "a-first");
+    import_of(&module, &key, Step::Imported);
+    let held = module
+        .erase_reviewed_project_chats(&db, &removal, BOX_ID)
+        .await
+        .expect_err("the import still installs the chat");
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].kind, ProjectChatFailureKind::Frozen);
+    assert_eq!(chat_progress(&db).0, "deleting");
+
+    import_of(&module, &key, Step::Activated);
+    module
+        .erase_reviewed_project_chats(&db, &removal, BOX_ID)
+        .await
+        .unwrap();
+    assert_eq!(chat_progress(&db), ("done".into(), 2, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn chat_erase_erases_a_chat_that_was_moved_here() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("mc.db")).unwrap();
+    let store = crate::store::Store::open(&dir.path().join("sessions.db")).unwrap();
+    let key = SessionRef::new("broca", "broca", "moved-worker");
+    let state = crate::store::Durable {
+        preset: Some(Preset::Worker.as_str().into()),
+        ..Default::default()
+    };
+    store.save(&key, &state).unwrap();
+    let module = Module::new(
+        crate::transport::SubcRunnerClient::new(
+            dir.path().join("unused.sock"),
+            Arc::new(crate::child_scopes::ChildScopes::new("test")),
+        ),
+        Settings::default(),
+        Some(db),
+        Some(store),
+    );
+    let erase = || {
+        crate::embedding::circuit_tests::without_auto_advance(
+            "chat erase",
+            module.erase_chat(Request {
+                harness: key.harness.clone(),
+                session: key.session.clone(),
+            }),
+        )
+    };
+    import_of(&module, &key, Step::Imported);
+    assert_eq!(erase().await.unwrap_err().code, "chat_live");
+
+    import_of(&module, &key, Step::Activated);
+    assert_eq!(erase().await.unwrap(), json!({"erased": true}));
+    let store = module.retire_host().unwrap().store.unwrap();
+    assert!(!store.has_rows(&key).unwrap());
 }
 
 #[tokio::test]

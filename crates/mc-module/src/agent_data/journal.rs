@@ -659,7 +659,9 @@ impl Journal {
     /// change being made holds that lock from its read to its gate update,
     /// so this never sees one half done; while one is being made it answers
     /// [`Imports::Busy`] instead of waiting. A cut that was aborted, or
-    /// staged and not activated, installed nothing and is not listed.
+    /// staged and not activated, installed nothing and is not listed. A
+    /// finished cut stays in the journal for good, so a listed session tells
+    /// what a move's ref stood for, not that an import still holds the chat.
     pub fn activated_imports(&self) -> Imports {
         let contents = match self.contents.try_lock() {
             Ok(contents) => contents,
