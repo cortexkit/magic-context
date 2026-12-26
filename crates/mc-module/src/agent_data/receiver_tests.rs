@@ -807,16 +807,18 @@ fn finds_a_saved_reply(machine: &Machine, owner: &str) -> bool {
 
 /// Nobody works on a reply an earlier process saved, so it doesn't hold a
 /// move back, whether the moving chat asked for it or another chat of the
-/// project did. The cut gives it up: its facts wait for a second turn again,
+/// project did, or the moving chat asked about the other one's fact alone.
+/// The move gives it up: its facts wait for a second turn again,
 /// here for the chat that stays and there for the one that moved, and none
 /// spends an attempt.
 #[tokio::test]
 async fn a_saved_reply_nobody_took_up_does_not_hold_a_move_back() {
-    for owner in ["s1", "s2"] {
+    let both = ["pub-s1", "pub-s2"];
+    for (owner, held) in [("s1", &both[..]), ("s2", &both[..]), ("s1", &both[1..])] {
         let (a, b) = machines(&["s1"]);
         seed(&a.conn(), "s1", PROJECT);
         seed(&a.conn(), "s2", PROJECT);
-        saved_reply_of_an_earlier_process(&a.conn(), owner, &["pub-s1", "pub-s2"]);
+        saved_reply_of_an_earlier_process(&a.conn(), owner, held);
         assert!(finds_a_saved_reply(&a, owner), "{owner}");
         let busy = a
             .call("agent_data.busy", json!({"refs": refs(&["s1"])}))

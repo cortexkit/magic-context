@@ -2895,7 +2895,7 @@ pub(crate) fn unclaimed_reply(alias: &str) -> String {
     )
 }
 
-/// The saved replies a move gave up, to log after its transaction commits.
+/// The saved replies given up, to log after the transaction commits.
 pub(crate) struct GivenUp(Vec<EarlierRelease>);
 
 impl GivenUp {
@@ -2906,27 +2906,35 @@ impl GivenUp {
     }
 }
 
-/// Give up every saved reply nobody has taken up ([`unclaimed_reply`]) that
-/// holds one of the facts `facts` selects, in the transaction of the move
-/// that carries those facts to another computer. All facts of such a stage go
-/// back to the backlog and none spends an attempt. `facts` is a condition on
-/// `memory_pending_facts f` with `params`.
+/// The stage, chat and project of every saved reply nobody has taken up
+/// ([`unclaimed_reply`]) that holds a fact and that `which` selects: a
+/// condition on the held fact `memory_pending_facts f` and its stage
+/// `memory_stage_attempts s`, with `params`.
+pub(crate) fn unclaimed_stages(
+    conn: &Connection,
+    which: &str,
+    params: &[&dyn rusqlite::ToSql],
+) -> rusqlite::Result<Vec<(String, String, String)>> {
+    conn.prepare(&format!(
+        "SELECT DISTINCT s.stage_key, s.session_id, s.project_path
+         FROM memory_pending_facts f JOIN memory_stage_attempts s ON s.stage_key = f.reserved_stage_key
+         WHERE f.state = 'in_flight' AND {} AND ({which}) ORDER BY s.stage_key",
+        unclaimed_reply("s")
+    ))?
+    .query_map(params, |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+    .collect()
+}
+
+/// Give up the saved replies `which` selects ([`unclaimed_stages`]), in the
+/// transaction of the move or before the deletion that takes a chat away. All
+/// facts of such a stage go back to the backlog and none spends an attempt.
 pub(crate) fn give_up_unclaimed(
     tx: &Transaction<'_>,
-    facts: &str,
+    which: &str,
     params: &[&dyn rusqlite::ToSql],
 ) -> rusqlite::Result<GivenUp> {
-    let stages: Vec<(String, String, String)> = tx
-        .prepare(&format!(
-            "SELECT DISTINCT s.stage_key, s.session_id, s.project_path
-             FROM memory_pending_facts f JOIN memory_stage_attempts s ON s.stage_key = f.reserved_stage_key
-             WHERE f.state = 'in_flight' AND {} AND {facts} ORDER BY s.stage_key",
-            unclaimed_reply("s")
-        ))?
-        .query_map(params, |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-        .collect::<rusqlite::Result<_>>()?;
     let mut given_up = Vec::new();
-    for (stage, session, project) in stages {
+    for (stage, session, project) in unclaimed_stages(tx, which, params)? {
         if let Some(facts) = close_stage(
             tx,
             &stage,

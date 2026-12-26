@@ -281,6 +281,68 @@ fn a_closed_check_about_the_sessions_fact_loses_its_prompt_and_keeps_its_verdict
     assert_eq!(prompt(&rows[2]), "the fact's text");
 }
 
+/// A reply an earlier module process saved, which nobody has taken up, does
+/// not outlive a chat it belongs to or whose fact it holds: the other chat's
+/// fact waits for a second turn again and no attempt is spent.
+#[test]
+fn a_delete_gives_up_the_saved_replies_nobody_took_up() {
+    for owner in [GONE, OTHER] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = seeded(dir.path());
+        let (gone_fact, other_fact) = (fact(&conn, GONE), fact(&conn, OTHER));
+        // The deleted chat's own reply holds only the other chat's fact.
+        let held = if owner == GONE {
+            vec![other_fact]
+        } else {
+            vec![gone_fact, other_fact]
+        };
+        stage(&conn, "saved", "replied", &held, &[]);
+        conn.execute(
+            "UPDATE memory_stage_attempts SET session_id = ?1, carrier = 'ck-mc:runner' WHERE stage_key = 'saved'",
+            [owner],
+        )
+        .unwrap();
+        for fact in held {
+            conn.execute(
+                "UPDATE memory_pending_facts SET state = 'in_flight', reserved_stage_key = 'saved' WHERE id = ?1",
+                [fact],
+            )
+            .unwrap();
+        }
+        let of_other = |conn: &Connection| -> (String, i64, Option<String>) {
+            conn.query_row(
+                "SELECT state, fact_attempts, reserved_stage_key FROM memory_pending_facts WHERE id = ?1",
+                [other_fact],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap()
+        };
+        let attempts = of_other(&conn).1;
+
+        delete_session(&mut conn, everything(HARNESS, GONE)).unwrap();
+
+        assert_eq!(
+            of_other(&conn),
+            ("retryable".into(), attempts, None),
+            "{owner}"
+        );
+        let stages: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM memory_stage_attempts WHERE stage_key = 'saved'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stages, i64::from(owner == OTHER), "{owner}");
+        if owner == OTHER {
+            assert!(raw(&conn, "saved").ends_with("released_at_restart"));
+            let (request, reply) = stage_row(&conn, "saved");
+            assert_eq!(request["prompt"], Value::Null, "the chat's text stays");
+            assert_eq!(reply["text"], Value::Null, "the chat's text stays");
+        }
+    }
+}
+
 /// A stage of another session that holds a fact of the retired session and
 /// one of its own, open when the delete runs: the delete completes, and when
 /// the stage's reply is checked before being consumed it is revoked without

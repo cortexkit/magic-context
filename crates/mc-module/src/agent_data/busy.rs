@@ -182,7 +182,8 @@ fn held_fact_sql() -> String {
 }
 
 /// Give up the saved replies nobody has taken up that hold a fact of the
-/// session, so that a move can take the fact.
+/// session, so that a move can take the fact, and the session's own ones that
+/// hold other chats' facts: once it has left, it can't take them up here.
 pub(crate) fn give_up_unclaimed(
     tx: &Transaction<'_>,
     harness: &str,
@@ -190,7 +191,7 @@ pub(crate) fn give_up_unclaimed(
 ) -> rusqlite::Result<turn_two::GivenUp> {
     turn_two::give_up_unclaimed(
         tx,
-        &format!("f.publication_id IN ({COMMITTED})"),
+        &format!("f.publication_id IN ({COMMITTED}) OR (s.session_id = ?1 AND s.harness = ?2)"),
         &[&session, &harness],
     )
 }
