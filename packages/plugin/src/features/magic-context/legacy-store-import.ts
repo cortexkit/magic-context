@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import {
     closeSync,
+    existsSync,
     fsyncSync,
     linkSync,
     lstatSync,
@@ -16,6 +17,7 @@ import { isPidAlive, readProcessStartTime } from "../../shared/rpc-utils";
 import { Database, isTransientSqliteError } from "../../shared/sqlite";
 import { closeQuietly } from "../../shared/sqlite-helpers";
 import {
+    copyStorageTreeSync,
     LEGACY_IMPORT_TEMP_NAME,
     syncStorageDirectorySync,
     writeStorageFileSync,
@@ -70,7 +72,9 @@ export function removeAbandonedLegacyImports(targetDbDir: string): void {
         if (pid === undefined) continue;
         const path = join(targetDbDir, name);
         try {
-            if (isTempOwnerGone(Number(pid), lstatSync(path).mtimeMs)) rmSync(path);
+            if (isTempOwnerGone(Number(pid), lstatSync(path).mtimeMs)) {
+                rmSync(path, { recursive: true });
+            }
         } catch (error) {
             log(
                 `[magic-context] failed to remove an abandoned storage copy ${path}: ${getErrorMessage(error)}`,
@@ -269,5 +273,34 @@ export function importLegacyStore(
             failedImports.set(targetDbPath, failure);
         }
         throw failure;
+    }
+}
+
+/**
+ * Copy the embedding model cache of the old store, so that the model isn't
+ * downloaded again. A failure is only logged. The folder appears under its final
+ * name when it is complete: a partial one would be taken for the whole model at
+ * every later start. A folder that is there already stays as it is.
+ */
+export function importLegacyModelCache(legacyModelsPath: string, targetModelsPath: string): void {
+    if (!existsSync(legacyModelsPath) || isPathTaken(targetModelsPath)) return;
+    const tempPath = join(
+        dirname(targetModelsPath),
+        `${basename(targetModelsPath)}.importing-${process.pid}.${randomBytes(6).toString("hex")}.tmp`,
+    );
+    try {
+        copyStorageTreeSync(legacyModelsPath, tempPath);
+        // Fails when another process has finished its copy in the meantime.
+        renameSync(tempPath, targetModelsPath);
+    } catch (error) {
+        log("[magic-context] failed to copy embedding model cache:", getErrorMessage(error));
+    } finally {
+        try {
+            rmSync(tempPath, { recursive: true, force: true });
+        } catch (error) {
+            log(
+                `[magic-context] failed to remove the temporary storage copy ${tempPath}: ${getErrorMessage(error)}`,
+            );
+        }
     }
 }

@@ -20,6 +20,7 @@ import { closeQuietly } from "../../shared/sqlite-helpers";
 import { MAGIC_CONTEXT_STORAGE_ENTRIES } from "../../shared/storage-permissions";
 import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
 import {
+    importLegacyModelCache,
     importLegacyStore,
     type LegacyStoreImportSteps,
     removeAbandonedLegacyImports,
@@ -241,12 +242,21 @@ describe("legacy store import", () => {
             join(targetDir, `context.db.importing-${pid}.0123456789ab.tmp${suffix}`);
         const dead = [temp(deadPid), temp(deadPid, "-journal")];
         const live = temp(process.pid);
+        const models = (pid: number) => {
+            const path = join(targetDir, `models.importing-${pid}.0123456789ab.tmp`);
+            mkdirSync(join(path, "onnx"), { recursive: true });
+            writeFileSync(join(path, "onnx", "model.onnx"), "partial");
+            return path;
+        };
+        const deadModels = models(deadPid);
+        const liveModels = models(process.pid);
         const unrelated = join(targetDir, "context.db.importing-notes.txt");
         for (const path of [...dead, live, unrelated]) writeFileSync(path, "x");
 
         removeAbandonedLegacyImports(targetDir);
-        expect(dead.map(existsSync)).toEqual([false, false]);
+        expect([...dead, deadModels].filter((path) => existsSync(path))).toEqual([]);
         expect(existsSync(live)).toBe(true);
+        expect(existsSync(join(liveModels, "onnx", "model.onnx"))).toBe(true);
         expect(existsSync(unrelated)).toBe(true);
 
         // Last written long before this process started: the number was used again.
@@ -254,6 +264,25 @@ describe("legacy store import", () => {
         removeAbandonedLegacyImports(targetDir);
         expect(existsSync(live)).toBe(false);
         expect(existsSync(unrelated)).toBe(true);
+    });
+
+    test("a model cache that is there already stays as it is, and no temporary folder is left", () => {
+        const oldModels = join(root, "models");
+        const models = join(targetDir, "models");
+        for (const [folder, content] of [
+            [oldModels, "old"],
+            [models, "new"],
+        ] as const) {
+            mkdirSync(folder);
+            writeFileSync(join(folder, "model.onnx"), content);
+        }
+        importLegacyModelCache(oldModels, models);
+        expect(readFileSync(join(models, "model.onnx"), "utf8")).toBe("new");
+
+        rmSync(models, { recursive: true });
+        importLegacyModelCache(oldModels, models);
+        expect(readFileSync(join(models, "model.onnx"), "utf8")).toBe("old");
+        expect(readdirSync(targetDir)).toEqual(["models"]);
     });
 
     test("works on Node's SQLite too", async () => {

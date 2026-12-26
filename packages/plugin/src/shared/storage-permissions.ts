@@ -42,10 +42,11 @@ const LEGACY_FENCE_TEMP_MIN_AGE_MS = 10 * 60_000;
 
 /**
  * The temporary copy of the old OpenCode-only store while it is imported, with
- * SQLite's companion files. The first group is the PID of the process that writes it.
+ * SQLite's companion files, or of its model cache folder. The first group is the PID
+ * of the process that writes it.
  */
 export const LEGACY_IMPORT_TEMP_NAME =
-    /^context\.db\.importing-([1-9]\d*)\.[a-f0-9]{12}\.tmp(?:-(?:journal|wal|shm))?$/;
+    /^(?:context\.db|models)\.importing-([1-9]\d*)\.[a-f0-9]{12}\.tmp(?:-(?:journal|wal|shm))?$/;
 
 /** Top-level names that Magic Context creates in its data folder. */
 export const MAGIC_CONTEXT_STORAGE_ENTRIES: readonly (string | RegExp)[] = [

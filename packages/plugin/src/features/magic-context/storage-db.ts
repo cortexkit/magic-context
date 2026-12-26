@@ -45,7 +45,6 @@ import { configureContextDatabasePragmas } from "../../shared/sqlite-context-pra
 import { closeQuietly } from "../../shared/sqlite-helpers";
 import { importPluginModule } from "../../shared/stale-plugin-build";
 import {
-    copyStorageTreeSync,
     ensureStorageDirectorySync,
     shouldEnforcePrivateStoragePermissions,
     tightenStorageTreeSync,
@@ -61,6 +60,7 @@ import {
     type FailClosedProcessKind,
 } from "./fail-closed-block";
 import {
+    importLegacyModelCache,
     importLegacyStore,
     isPathTaken,
     removeAbandonedLegacyImports,
@@ -406,15 +406,7 @@ function migrateLegacyStorageIfNeeded(
     importLegacyStore(legacyDbPath, targetDbPath, busyTimeoutMs);
 
     // Copy the embedding model cache subdir to avoid re-downloading on first boot.
-    const legacyModelsDir = join(legacyDir, "models");
-    const targetModelsDir = join(targetDbDir, "models");
-    if (existsSync(legacyModelsDir) && !existsSync(targetModelsDir)) {
-        try {
-            copyStorageTreeSync(legacyModelsDir, targetModelsDir);
-        } catch (error) {
-            log("[magic-context] failed to copy embedding model cache:", getErrorMessage(error));
-        }
-    }
+    importLegacyModelCache(join(legacyDir, "models"), join(targetDbDir, "models"));
     return true;
 }
 

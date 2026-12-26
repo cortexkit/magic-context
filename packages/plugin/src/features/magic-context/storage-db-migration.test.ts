@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import {
     existsSync,
     mkdirSync,
+    readdirSync,
     readFileSync,
     renameSync,
     rmdirSync,
@@ -253,6 +254,30 @@ describe("storage-db legacy migration", () => {
         expect(readFileSync(join(sharedModelsDir, "model-1.onnx"), "utf8")).toBe("fake-onnx-bytes");
         expect(existsSync(join(sharedModelsDir, "vocab", "tokens.txt"))).toBe(true);
     });
+
+    test.skipIf(process.platform === "win32")(
+        "a model cache whose copy stops halfway does not appear at the shared location",
+        () => {
+            const legacyDir = join(tmpRoot, "opencode", "storage", "plugin", "magic-context");
+            const legacyModelsDir = join(legacyDir, "models");
+            mkdirSync(legacyModelsDir, { recursive: true });
+            const seed = new Database(join(legacyDir, "context.db"));
+            seed.run("CREATE TABLE x (id INTEGER)");
+            closeQuietly(seed);
+            writeFileSync(join(legacyModelsDir, "model-1.onnx"), "fake-onnx-bytes");
+            // A socket can't be read as a file, also not by root. It gets its name in the
+            // cache by a rename because the full path is too long to listen on.
+            const listener = Bun.listen({ unix: join(tmpRoot, "s"), socket: { data() {} } });
+            try {
+                renameSync(join(tmpRoot, "s"), join(legacyModelsDir, "model-2.onnx"));
+                expect(openDatabase()).not.toBeNull();
+            } finally {
+                listener.stop(true);
+            }
+            const names = readdirSync(join(tmpRoot, "cortexkit", "magic-context"));
+            expect(names.filter((name) => name.startsWith("models"))).toEqual([]);
+        },
+    );
 
     test("migration is idempotent across multiple openDatabase calls", () => {
         const legacyDir = join(tmpRoot, "opencode", "storage", "plugin", "magic-context");
