@@ -944,8 +944,27 @@ async fn a_restart_during_a_check_is_free_and_the_check_is_found_again() {
         )
     );
 
+    // From a check's answer on, a restart is the fact's doing again.
+    db.with_connection(|conn| {
+        conn.execute_batch(
+            "CREATE TEMP TABLE at_answer(named INTEGER);
+             CREATE TEMP TRIGGER see_answer AFTER UPDATE OF state ON memory_check_attempts
+             WHEN OLD.state = 'in_flight' AND NEW.state <> 'in_flight'
+             BEGIN INSERT INTO at_answer
+                 SELECT json_array_length(request_json, '$.factsInWork') FROM memory_stage_attempts; END;",
+        )
+    })
+    .unwrap();
     let after = Client::new(vec![active()], check_verdicts());
     assert_eq!(recover(&after, &db, &job).await.unwrap(), None);
+    let named: Vec<Option<i64>> = db
+        .with_connection(|conn| {
+            conn.prepare("SELECT named FROM at_answer")?
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()
+        })
+        .unwrap();
+    assert_eq!(named, [Some(1), Some(1)], "one fact for each answered check");
     let (sent, found) = (before.sends.lock().unwrap(), after.sends.lock().unwrap());
     assert_eq!(found.len(), 2, "the open check and the next one");
     assert_eq!(found[0].0, sent[1].0);
