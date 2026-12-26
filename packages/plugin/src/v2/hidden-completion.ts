@@ -332,12 +332,19 @@ function isLengthCapped(row: StoreRow): boolean {
 const OUTPUT_LIMIT_CONTINUATION_TEXT =
     "Your last response hit the output token limit (stop reason: length). Do not apologize, recap, or repeat yourself. Break the remaining work into smaller pieces.";
 
-function outputLimitChainStart(rows: readonly StoreRow[], finalSeq: number): number {
-    let firstSeq = finalSeq;
+function hasToolParts(row: StoreRow): boolean {
+    return (row.data.content ?? []).some(
+        (part) => part.type === "tool" || part.type === "tool-call" || part.type === "tool-result",
+    );
+}
+
+function outputLimitChainStart(rows: readonly StoreRow[], final: StoreRow<"assistant">): number {
+    let firstSeq = final.seq;
+    if (hasToolParts(final)) return firstSeq;
     // OpenCode stores a synthetic user instruction, not a flag on the assistant.
-    // Walk only those instructions between consecutive capped replies, so earlier
-    // tool steps and any real user input end the chain.
-    for (let i = rows.findIndex((row) => row.seq === finalSeq); i >= 2; i -= 2) {
+    // Only the reply before each instruction must be capped; the last may finish
+    // normally. Tool steps and real user input end the chain.
+    for (let i = rows.findIndex((row) => row.seq === final.seq); i >= 2; i -= 2) {
         const instruction = rows[i - 1];
         const prior = rows[i - 2];
         if (
@@ -345,12 +352,7 @@ function outputLimitChainStart(rows: readonly StoreRow[], finalSeq: number): num
             instruction.data.text !== OUTPUT_LIMIT_CONTINUATION_TEXT ||
             prior?.type !== "assistant" ||
             !isLengthCapped(prior) ||
-            prior.data.content?.some(
-                (part) =>
-                    part.type === "tool" ||
-                    part.type === "tool-call" ||
-                    part.type === "tool-result",
-            )
+            hasToolParts(prior)
         ) {
             break;
         }
@@ -368,6 +370,7 @@ function outputLimitChainStart(rows: readonly StoreRow[], finalSeq: number): num
 export function toolLoopMessages(
     attempt: HiddenChildAttempt,
     rows?: readonly StoreRow<"assistant">[],
+    continuation?: { startSeq: number; text: string | null },
 ): unknown[] {
     const messages = attempt.observedMessages ?? [];
     const results = new Map<string, { status: string; output?: string }>();
@@ -392,7 +395,15 @@ export function toolLoopMessages(
     // Persisted rows include the final reply, which never passes through the next
     // context hook. Keep earlier text too: a manifest can span investigation steps.
     const transcript = rows
-        ? rows.map((row) => ({ role: "assistant", content: row.data.content ?? [] }))
+        ? rows.flatMap((row, index) => {
+              if (!continuation || row.seq < continuation.startSeq)
+                  return [{ role: "assistant", content: row.data.content ?? [] }];
+              // Validators join separate steps with newlines, which can split a word or tag.
+              // Expose the stitched reply as one text part without losing earlier tool evidence.
+              return index === rows.length - 1 && continuation.text !== null
+                  ? [{ role: "assistant", content: [{ type: "text", text: continuation.text }] }]
+                  : [];
+          })
         : messages;
     return transcript.flatMap((message) => {
         if (message.role !== "assistant") return [];
@@ -465,6 +476,33 @@ function assistantText(row: StoreRow<"assistant">): string | null {
         )
         .join("");
     return text.length > 0 ? text : null;
+}
+
+function replyOpening(text: string): string {
+    // A restart repeats the opening XML tag name, first JSON object key, or first
+    // line of plain text, ignoring leading whitespace. A bare JSON brace is not enough.
+    const trimmed = text.trimStart();
+    const tag = /^<([\w:.-]+)(?=[\s/>])/.exec(trimmed)?.[1];
+    if (tag !== undefined) return `xml:${tag}`;
+    const key = /^\{\s*("(?:[^"\\]|\\.)*")\s*:/.exec(trimmed)?.[1];
+    if (key !== undefined) return `json:${key}`;
+    const line = (trimmed.split(/\r?\n/, 1)[0] ?? "").trimEnd();
+    return line === "{" || line === "[" ? "" : line;
+}
+
+function continuedText(rows: readonly StoreRow<"assistant">[], startSeq: number): string | null {
+    let opening: string | undefined;
+    let joined = "";
+    for (const row of rows) {
+        if (row.seq < startSeq) continue;
+        const text = assistantText(row);
+        if (text === null) continue;
+        const candidate = replyOpening(text);
+        if (opening && candidate === opening) joined = "";
+        opening ??= candidate;
+        joined += text;
+    }
+    return joined || null;
 }
 
 /**
@@ -1295,7 +1333,6 @@ export async function createV2HiddenCompletionExecutor(
                         true,
                     );
                 }
-                const text = assistantText(row);
                 const system =
                     typeof request.body.system === "string"
                         ? request.body.system
@@ -1308,9 +1345,7 @@ export async function createV2HiddenCompletionExecutor(
                 const attemptRows = withReader(
                     options.openReader,
                     (reader) =>
-                        (outputLimit
-                            ? reader.range?.(run.child.id, baseline, row.seq)
-                            : undefined) ??
+                        reader.range?.(run.child.id, baseline, row.seq) ??
                         reader.assistantSince?.(run.child.id, baseline) ?? [row],
                 );
                 const steps = attemptRows.filter(
@@ -1324,18 +1359,17 @@ export async function createV2HiddenCompletionExecutor(
                     await stopWithinWork("token-budget");
                     throw exceeded;
                 }
-                const cappedChainStart = outputLimit
-                    ? outputLimitChainStart(attemptRows, row.seq)
-                    : row.seq;
+                const chainStart = outputLimitChainStart(attemptRows, row);
+                const hasContinuation = chainStart < row.seq;
+                const finalText = assistantText(row);
+                const text = hasContinuation ? continuedText(steps, chainStart) : finalText;
+                const lengthCapped = outputLimit || isLengthCapped(row);
                 // Report every earlier real step and the returned reply. In a continuation chain
                 // this is the host's last repeat, whose input is larger because it includes the
                 // earlier replies and instructions. The local budget still charges every request.
-                const usageRows =
-                    cappedChainStart < row.seq
-                        ? steps.filter(
-                              (step) => step.seq < cappedChainStart || step.seq === row.seq,
-                          )
-                        : steps;
+                const usageRows = hasContinuation
+                    ? steps.filter((step) => step.seq < chainStart || step.seq === row.seq)
+                    : steps;
                 const reportedUsage = usageRows.some(
                     (step) =>
                         tokenNumber(step.data.tokens?.input) !== undefined ||
@@ -1361,14 +1395,24 @@ export async function createV2HiddenCompletionExecutor(
                         row.data.finish,
                     ),
                     ...(hiddenToolLoop(run.identity)
-                        ? { messages: toolLoopMessages(attempt, steps) }
+                        ? {
+                              messages: toolLoopMessages(
+                                  attempt,
+                                  steps,
+                                  hasContinuation && !lengthCapped
+                                      ? { startSeq: chainStart, text }
+                                      : undefined,
+                              ),
+                          }
                         : {}),
                     reasoning: text ? null : assistantReasoning(row),
                     // If either side is numeric, retain the provider's partial usage
-                    // and floor omitted components to zero. With no numeric usage,
-                    // use the local meter so budget accounting remains finite.
-                    usage: reportedUsage ? usage : meter(system, promptText(request), text ?? ""),
-                    lengthCapped: outputLimit || isLengthCapped(row),
+                    // and floor omitted components to zero. The local meter also
+                    // reports only the last repeat when the provider omits usage.
+                    usage: reportedUsage
+                        ? usage
+                        : meter(system, promptText(request), finalText ?? ""),
+                    lengthCapped,
                     providerId: row.data.model?.providerID ?? requested.providerID,
                     modelId: row.data.model?.id ?? requested.modelID,
                     attemptedModel: requestedRef,

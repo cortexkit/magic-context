@@ -83,7 +83,7 @@ Setup sets `compaction.background: false` when Magic Context manages compaction.
 
 ## Hidden completions
 
-OpenCode 2 gives plugins no child-session prompt loop, so hidden model work runs through `hidden-completion.ts`, a `generate`-backed executor. `hooks/hidden-child.ts` registers three hidden agents with no tools (`historian`, `dreamer-classifier`, and the base `dreamer` agent), shapes prompts that match a known marker into text-only drafts, applies output caps and temperature only when configured, and refuses unrecognised prompts on sessions it owns. Empty or length-capped completions are rejected before parsing.
+OpenCode 2 gives plugins no child-session prompt loop, so hidden model work runs through `hidden-completion.ts`, a `generate`-backed executor. `hooks/hidden-child.ts` registers three hidden agents with no tools (`historian`, `dreamer-classifier`, and the base `dreamer` agent), shapes prompts that match a known marker into text-only drafts, and refuses unrecognised prompts on sessions it owns. Temperature and explicit caps are set only when configured; without an explicit cap, the hook keeps any output limit the host supplied and fits it to the room left by the rewritten request. Host continuations are joined before parsing; empty replies and chains that still end at the limit are rejected.
 
 What runs through it:
 

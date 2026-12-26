@@ -1,5 +1,6 @@
 import { describe, expect, it, test } from "bun:test";
 import { createDreamTokenBudget } from "../../features/magic-context/dreamer/token-budget";
+import { estimateTokens } from "../../hooks/magic-context/read-session-formatting";
 import {
     HiddenAgentStepLimit,
     HiddenChildHook,
@@ -19,6 +20,95 @@ function draft(message: SessionContext["messages"][number]): SessionContext {
         options: {},
     };
 }
+
+describe("hidden output limit options", () => {
+    function setup(maxOutputTokens?: number, prompt = "calibrated", agent = "historian") {
+        const hook = new HiddenChildHook();
+        const marker = "mc:hidden:output-limit";
+        const placeholder = { role: "user", content: [{ type: "text", text: marker }] };
+        const candidate = draft(placeholder);
+        candidate.model = { providerID: "mock", id: "unknown-output-limit-model" };
+        candidate.agent = agent;
+        hook.registerAttempt(marker, {
+            childSessionId: candidate.sessionID,
+            identity: {
+                agent,
+                kind: agent === "historian" ? "historian" : "dreamer-task",
+                system: "calibrated system",
+                title: "output limit test",
+                directory: "/tmp",
+                timeoutMs: 1000,
+                maxOutputTokens,
+            },
+            request: {
+                path: { id: candidate.sessionID },
+                body: { parts: [{ type: "text", text: prompt }], temperature: 0.25 },
+            },
+            shaped: false,
+        });
+        return { hook, candidate, placeholder };
+    }
+
+    test("keeps just the host cap when the rewritten prompt leaves room", () => {
+        const { hook, candidate } = setup();
+        candidate.model.limit = { context: 10_000 };
+        candidate.options = { maxTokens: 4096, temperature: 0.9, providerOption: true };
+        expect(hook.apply(candidate)).toBe(true);
+        expect(candidate.options).toEqual({ maxTokens: 4096, temperature: 0.25 });
+    });
+
+    test("configured cap wins without clipping it to the host cap or window", () => {
+        const { hook, candidate } = setup(4096);
+        candidate.model.limit = { context: 3000 };
+        candidate.options = { maxTokens: 2048 };
+        expect(hook.apply(candidate)).toBe(true);
+        expect(candidate.options).toEqual({
+            maxTokens: 4096,
+            maxOutputTokens: 4096,
+            temperature: 0.25,
+        });
+    });
+
+    test("does not invent a cap when the host omitted maxTokens", () => {
+        const { hook, candidate } = setup();
+        candidate.model.limit = { context: 10_000 };
+        candidate.options = { maxOutputTokens: 4096, providerOption: true };
+        expect(hook.apply(candidate)).toBe(true);
+        expect(candidate.options).toEqual({ temperature: 0.25 });
+    });
+
+    test("keeps the host cap when the window is unknown", () => {
+        const { hook, candidate } = setup();
+        candidate.options = { maxTokens: 65_536 };
+        expect(hook.apply(candidate)).toBe(true);
+        expect(candidate.options).toEqual({ maxTokens: 65_536, temperature: 0.25 });
+    });
+
+    test("fits the cap to the shaped system and prompt, then to growing dreamer history", () => {
+        const prompt = " context".repeat(5000);
+        const { hook, candidate, placeholder } = setup(undefined, prompt, "dreamer");
+        candidate.model.limit = { context: 10_000 };
+        candidate.options = { maxTokens: 8192 };
+        expect(hook.apply(candidate)).toBe(true);
+        const promptTokens = estimateTokens(JSON.stringify([{ type: "text", text: prompt }]));
+        const systemTokens = estimateTokens("calibrated system");
+        const remaining = 9900 - Math.ceil((promptTokens + systemTokens) * 1.15);
+        expect(remaining).toBeGreaterThan(1024);
+        expect(remaining).toBeLessThan(8192);
+        expect(candidate.options.maxTokens).toBe(remaining);
+
+        const next: SessionContext = {
+            ...candidate,
+            options: { maxTokens: 8192 },
+            messages: [
+                placeholder,
+                { role: "assistant", content: [{ type: "text", text: " history".repeat(9000) }] },
+            ],
+        };
+        expect(hook.apply(next)).toBe(true);
+        expect(next.options.maxTokens).toBe(1024);
+    });
+});
 
 test("documentation proposals share the read-only mapper carrier", () => {
     expect(

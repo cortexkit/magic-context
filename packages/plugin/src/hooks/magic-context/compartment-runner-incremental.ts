@@ -1378,7 +1378,7 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             // at any pressure level must be recorded.
             sessionLog(
                 sessionId,
-                `historian failure: source=validation reason="${validatedPass.error}" chunkRange=${chunk.startIndex}-${chunk.endIndex} fallbackModel=${deps.fallbackModelId ?? "<none>"} twoPass=${deps.historianTwoPass ? "true" : "false"}`,
+                `historian failure: source=validation reason="${validatedPass.error}" chunkRange=${chunk.startIndex}-${chunk.endIndex} sessionModel=${deps.fallbackModelId ?? "<none>"} twoPass=${deps.historianTwoPass ? "true" : "false"}`,
             );
             const failCount = incrementHistorianFailure(db, sessionId, validatedPass.error);
             telemetry.failureReason = validatedPass.failureReason ?? validatedPass.error;

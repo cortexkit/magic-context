@@ -17,6 +17,7 @@ import {
     HiddenCompletionRefusal,
     type HiddenRunIdentity,
 } from "../../hooks/magic-context/compartment-runner-types";
+import { resolveHistorianProducerLimits } from "../../hooks/magic-context/derive-budgets";
 import { splitFilesFromContent } from "../../hooks/magic-context/image-token-estimate";
 import { remoteAddressRefusal } from "../../hooks/magic-context/local-files-only";
 import { createTokenCountMemo } from "../../hooks/magic-context/read-session-formatting";
@@ -306,32 +307,27 @@ export function newestUserText(draft: SessionContext): string | undefined {
 }
 
 /**
- * Generation options for one hidden prompt, carrying only what the user asked
- * for. An output cap is sent under both of OpenCode's names for the same
- * budget: the public option is `maxOutputTokens`, while its GA
- * GenerationOptions carrier serializes the value from `maxTokens`.
- *
- * Nothing is sent by default. A fixed cap used to go out on every hidden
- * prompt, which made every run fail on backends that reject the parameter
- * outright — an OpenAI subscription login answers "Unsupported parameter:
- * max_output_tokens" — and the cap was never load-bearing here. Reserving room
- * for the producer's output is arithmetic done before the run (see
- * `producerInputTokenLimit`), and a producer that runs away is caught
- * afterwards by the length-capped output check.
- *
- * `identity.maxOutputTokens` and `request.body.temperature` are authored
- * values: absent means the user configured nothing, so neither may be filled
- * in with a fallback on the way here.
+ * Send authored options only, except for the host's default `maxTokens`.
+ * Don't invent a cap when the host omitted it: some backends reject it.
+ * An authored cap sets both the public and wire option names and wins unchanged.
  */
-function authoredOptions(attempt: HiddenChildAttempt): Record<string, number> {
+function authoredOptions(attempt: HiddenChildAttempt, hostCap: unknown): Record<string, number> {
     const cap = attempt.identity.maxOutputTokens;
     const temperature = attempt.request.body.temperature;
     return {
         ...(typeof cap === "number" && Number.isFinite(cap) && cap > 0
             ? { maxOutputTokens: cap, maxTokens: cap }
-            : {}),
+            : typeof hostCap === "number" && Number.isFinite(hostCap) && hostCap > 0
+              ? { maxTokens: hostCap }
+              : {}),
         ...(typeof temperature === "number" && Number.isFinite(temperature) ? { temperature } : {}),
     };
+}
+
+function hiddenContextWindow(model: SessionContext["model"]): number | undefined {
+    const context = model.limit?.context;
+    if (typeof context === "number" && Number.isFinite(context) && context > 0) return context;
+    return resolveHistorianProducerLimits(`${model.providerID}/${model.id}`).context;
 }
 
 /** The registered prompt as text parts, or undefined when it is not text-only. */
@@ -853,9 +849,6 @@ export class HiddenChildHook {
                 ...draft.messages.slice(start + 1),
             ];
         }
-        // Replaced wholesale, never merged: the carrier sends exactly the
-        // authored options and never inherits the host's own generation defaults.
-        draft.options = authoredOptions(selected);
         const allowed = AGENT_TOOLS[hiddenAgentFor(selected.identity)] ?? [];
         draft.tools = Object.fromEntries(
             allowed.flatMap((id) => (draft.tools[id] ? [[id, draft.tools[id]]] : [])),
@@ -881,7 +874,10 @@ export class HiddenChildHook {
                     onBudgetUpdate({ ...selected.budget.snapshot(), sessionId: draft.sessionID });
             }
         }
-        if (selected.budget) {
+        const options = authoredOptions(selected, draft.options.maxTokens);
+        const hostCap = options.maxOutputTokens === undefined ? options.maxTokens : undefined;
+        const window = hostCap === undefined ? undefined : hiddenContextWindow(draft.model);
+        if (selected.budget || window !== undefined) {
             // Count the rewritten request, not the placeholder the host stored as the user prompt.
             // Later steps resend earlier tool calls and results as input.
             const count = (selected.countRequestText ??= createTokenCountMemo(
@@ -899,10 +895,16 @@ export class HiddenChildHook {
                     total + count(tool.description) + count(JSON.stringify(tool.input) ?? ""),
                 0,
             );
-            (selected.requestTokenEstimates ??= []).push(
-                count(system) + messageTokens + toolTokens,
-            );
+            const estimate = count(system) + messageTokens + toolTokens;
+            if (selected.budget) (selected.requestTokenEstimates ??= []).push(estimate);
+            if (hostCap !== undefined && window !== undefined) {
+                // Fit the rewritten request on every step, using the host's headroom,
+                // estimator margin and minimum rather than its placeholder-based count.
+                const room = Math.floor(window * 0.99) - Math.ceil(estimate * 1.15);
+                options.maxTokens = Math.min(hostCap, Math.max(1024, room));
+            }
         }
+        draft.options = options;
         selected.observedMessages = draft.messages;
         selected.shaped = true;
         return true;

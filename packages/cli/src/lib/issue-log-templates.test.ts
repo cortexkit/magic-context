@@ -190,10 +190,10 @@ test("template slots keep individual measurements, enums, models, versions and i
     );
     expect(
         line(
-            'historian failure: source=validation reason="private-tool-output" chunkRange=12-18 fallbackModel=opencode/deepseek-v4.1-flash-free twoPass=true',
+            'historian failure: source=validation reason="private-tool-output" chunkRange=12-18 sessionModel=opencode/deepseek-v4.1-flash-free twoPass=true',
         ),
     ).toContain(
-        'historian failure: source=validation reason="<text omitted>" chunkRange=12-18 fallbackModel=opencode/deepseek-v4.1-flash-free twoPass=true',
+        'historian failure: source=validation reason="<text omitted>" chunkRange=12-18 sessionModel=opencode/deepseek-v4.1-flash-free twoPass=true',
     );
     expect(
         line(
@@ -221,7 +221,7 @@ test("shared Oh My Pi refusal logs keep the Codex WebSocket remedies and version
 
 test("raw message preserves quoted and duplicate fields without changing existing parsed values", () => {
     const message =
-        'historian failure: source=validation reason="tool output with spaces" chunkRange=12-18 fallbackModel=opencode/model twoPass=true count=1 count=2';
+        'historian failure: source=validation reason="tool output with spaces" chunkRange=12-18 sessionModel=opencode/model twoPass=true count=1 count=2';
     for (const envelope of [
         `[2026-09-05T10:41:07.130Z] [magic-context][ses_private] `,
         "2026-09-05T10:41:07.130Z INFO  magic-context session=opencode:ses_private tag=historian ",
@@ -237,7 +237,7 @@ test("raw message preserves quoted and duplicate fields without changing existin
                 source: "validation",
                 reason: "tool output with spaces",
                 chunkRange: "12-18",
-                fallbackModel: "opencode/model",
+                sessionModel: "opencode/model",
                 twoPass: "true",
                 count: "2",
             },

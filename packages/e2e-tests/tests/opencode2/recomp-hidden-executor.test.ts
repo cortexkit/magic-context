@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { OpenCode } from "@opencode/client";
 import { Database } from "../../../plugin/src/shared/sqlite";
+import { expectedOpenCode2Version } from "../../src/opencode2-runner/cli-resolution";
 import {
 	spawnOpencode2,
 	waitForPluginActive,
@@ -14,10 +15,11 @@ import {
 	recordCommandStoreContainment,
 } from "../../src/opencode2-runner/command-store";
 
-for (const { kind, reopen } of [
+for (const { kind, reopen, continued = false } of [
 	{ kind: "pure-v2", reopen: false },
 	{ kind: "pure-v2", reopen: true },
 	{ kind: "converted-v1", reopen: true },
+	{ kind: "pure-v2", reopen: false, continued: true },
 ] as const) {
 	// /ctx-recomp on OpenCode 2 used to fail every time with MC-R01 ("undefined is
 	// not an object (evaluating 'client.session')"): the rebuild reached for the
@@ -25,14 +27,18 @@ for (const { kind, reopen } of [
 	// the historian through the same hidden-completion executor the incremental
 	// historian uses here. The test proves the whole loop on a real host: the
 	// command publishes compartments, and the next turn renders them.
-	test(`OpenCode 2 /ctx-recomp publishes through the hidden executor and the next pass renders it (${kind}, reopen=${reopen})`, async () => {
+	// 2.0.22 stops at max_tokens instead of sending a continuation request.
+	const runTest = test.skipIf(continued && expectedOpenCode2Version() === "2.0.22");
+	runTest(`OpenCode 2 /ctx-recomp publishes through the hidden executor and the next pass renders it (${kind}, reopen=${reopen}${continued ? ", continued output" : ""})`, async () => {
 		const { fixture, mock, provider, sessionId } =
 			await commandStoreFixture(kind);
 		const logPath = join(fixture.root, "recomp.log");
 		fixture.env.MAGIC_CONTEXT_LOG_PATH = logPath;
+		const providerID = continued ? "anthropic" : "openai";
 		const options = {
 			existingIsolation: fixture,
 			existingMock: { mock, baseURL: provider.baseURL },
+			providerID,
 			modelContextLimit: 200_000,
 			modelOutputLimit: 1_024,
 			magicContextConfig: {
@@ -54,7 +60,7 @@ for (const { kind, reopen } of [
 				: await client.session.create({
 						title: "recomp hidden completion",
 						location: { directory: host.cwd },
-						model: { providerID: "openai", id: "mock-model" },
+						model: { providerID, id: "mock-model" },
 					});
 			await waitForPluginActive(client, host.cwd);
 			host.mock.setDefault({
@@ -72,13 +78,32 @@ for (const { kind, reopen } of [
 				);
 			}
 			let historianCalls = 0;
+			let continuationCalls = 0;
+			const wholeSentence = "The rebuilt history keeps the source turns.";
 			host.mock.addMatcher((body) => {
-				const range = JSON.stringify(body).match(/Messages (\d+)-(\d+):/);
+				const request = JSON.stringify(body);
+				const range = request.match(/Messages (\d+)-(\d+):/);
 				if (!range) return null;
 				historianCalls++;
+				const usage = { input_tokens: 100, output_tokens: 40 };
+				if (
+					continued &&
+					request.includes("Your last response hit the output token limit")
+				) {
+					continuationCalls++;
+					return { text: "ce turns.</p1></compartment>", usage };
+				}
+				const opening = `<compartment start="${range[1]}" end="${range[2]}" title="Rebuilt by recomp"><p1>`;
+				if (continued) {
+					return {
+						text: `${opening}The rebuilt history keeps the sour`,
+						stop_reason: "max_tokens",
+						usage,
+					};
+				}
 				return {
-					text: `<compartment start="${range[1]}" end="${range[2]}" title="Rebuilt by recomp"><p1>The rebuilt history keeps the source turns.</p1></compartment>`,
-					usage: { input_tokens: 100, output_tokens: 40 },
+					text: `${opening}${wholeSentence}</p1></compartment>`,
+					usage,
 				};
 			});
 			// Commands must also work on a reopened session before its first context hook.
@@ -133,6 +158,12 @@ for (const { kind, reopen } of [
 					}),
 				).toBe(true);
 				expect(count()).toBeGreaterThan(0);
+				if (continued) {
+					expect(continuationCalls).toBeGreaterThan(0);
+					expect(
+						db.prepare("SELECT p1 FROM compartments WHERE session_id = ? ORDER BY sequence LIMIT 1").get(session.id),
+					).toEqual({ p1: wholeSentence });
+				}
 			} finally {
 				db.close();
 			}
@@ -174,9 +205,7 @@ for (const { kind, reopen } of [
 				.slice(before)
 				.filter((request) => JSON.stringify(request.body).includes(marker));
 			expect(served).toHaveLength(1);
-			expect(JSON.stringify(served[0]!.body)).toContain(
-				"The rebuilt history keeps the source turns.",
-			);
+			expect(JSON.stringify(served[0]!.body)).toContain(wholeSentence);
 		} catch (error) {
 			console.error(
 				host.stderr().slice(-4_000),

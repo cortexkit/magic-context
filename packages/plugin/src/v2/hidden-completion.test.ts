@@ -226,7 +226,7 @@ const request = (
 class Rows {
     private readonly rows = new Map<string, StoreRow<"assistant">[]>();
     private readonly idle = new Map<string, StoreRow<"idle">[]>();
-    private readonly synthetic: StoreRow<"synthetic">[] = [];
+    private readonly instructions: StoreRow<"synthetic" | "user">[] = [];
     private seq = 0;
     latestAssistantCalls = 0;
     latestIdleCalls = 0;
@@ -243,7 +243,7 @@ class Rows {
     }
 
     range(sessionID: string, afterSeq: number, throughSeq: number): StoreRow[] {
-        return [...this.assistantSince(sessionID, afterSeq), ...this.synthetic]
+        return [...this.assistantSince(sessionID, afterSeq), ...this.instructions]
             .filter(
                 (row) =>
                     row.session_id === sessionID && row.seq > afterSeq && row.seq <= throughSeq,
@@ -251,11 +251,11 @@ class Rows {
             .sort((left, right) => left.seq - right.seq);
     }
 
-    appendSynthetic(sessionID: string, text: string) {
-        this.synthetic.push({
+    appendInstruction(sessionID: string, text: string, type: "synthetic" | "user" = "synthetic") {
+        this.instructions.push({
             id: `message-${++this.seq}`,
             session_id: sessionID,
-            type: "synthetic",
+            type,
             seq: this.seq,
             data: { text, time: { created: Date.now() } },
         });
@@ -2404,15 +2404,14 @@ describe("OpenCode 2 hidden child completion", () => {
         type: "output-limit",
         message: "Response still truncated after two output token limit continuations",
     };
+    const continueInstruction =
+        "Your last response hit the output token limit (stop reason: length). Do not apologize, recap, or repeat yourself. Break the remaining work into smaller pieces.";
 
     function writeContinuedLengthRows(rows: Rows, sessionID: string, continuations = 2) {
         // OpenCode persists a synthetic instruction before each continuation.
         for (let call = 0; call <= continuations; call++) {
             if (call > 0) {
-                rows.appendSynthetic(
-                    sessionID,
-                    "Your last response hit the output token limit (stop reason: length). Do not apologize, recap, or repeat yourself. Break the remaining work into smaller pieces.",
-                );
+                rows.appendInstruction(sessionID, continueInstruction);
             }
             const row = rows.append(sessionID, "", { finish: "length" });
             row.data.rawFinish = "max_output_tokens";
@@ -2425,6 +2424,195 @@ describe("OpenCode 2 hidden child completion", () => {
             };
         }
     }
+
+    test.each([
+        {
+            name: "joins a normally finished continuation",
+            texts: ["<compartment>partial", " sentence</compartment>"],
+            expected: "<compartment>partial sentence</compartment>",
+        },
+        {
+            name: "discards a restarted XML answer before joining the third reply",
+            texts: [
+                '<compartment start="1">stale',
+                ' \n<compartment start="2">new',
+                " answer</compartment>",
+            ],
+            expected: ' \n<compartment start="2">new answer</compartment>',
+        },
+        {
+            name: "discards a restarted JSON answer",
+            texts: ['{"findings":["stale', ' \n{ "findings" : ["new"]}'],
+            expected: ' \n{ "findings" : ["new"]}',
+        },
+        {
+            name: "discards a restarted plain-text answer with the same first line",
+            texts: ["Review findings\nStale answer", "\nReview findings\nNew answer"],
+            expected: "\nReview findings\nNew answer",
+        },
+        {
+            name: "keeps the capped outcome and final-repeat usage while joining three replies",
+            texts: ["<compartment>", "partial", " sentence"],
+            expected: "<compartment>partial sentence",
+            capped: true,
+        },
+    ])("hidden output limit $name", async ({ texts, expected, capped = false }) => {
+        const state = await setup(undefined, {
+            writeRows(rows, sessionID) {
+                for (const [index, text] of texts.entries()) {
+                    if (index > 0) rows.appendInstruction(sessionID, continueInstruction);
+                    const last = index === texts.length - 1;
+                    const row = rows.append(sessionID, text, {
+                        finish: last && !capped ? "stop" : "length",
+                    });
+                    row.data.tokens = {
+                        input: 100 + index,
+                        output: 1 + index,
+                        reasoning: 2 + index,
+                        cache: { read: 3 + index, write: 4 + index },
+                    };
+                    row.data.content?.push({
+                        type: "reasoning",
+                        text: `reasoning at step ${index}`,
+                    });
+                }
+                rows.appendIdle(
+                    sessionID,
+                    capped ? "failed" : "succeeded",
+                    capped ? outputLimit : undefined,
+                );
+            },
+        });
+        const handle = await state.executor.open(run);
+        try {
+            await state.executor.attempt(handle, request());
+            const last = texts.length - 1;
+            expect(await state.executor.collect(handle, 50)).toMatchObject({
+                text: expected,
+                reasoning: null,
+                lengthCapped: capped,
+                usage: {
+                    input: 100 + last,
+                    output: 1 + last,
+                    reasoning: 2 + last,
+                    cacheRead: 3 + last,
+                    cacheWrite: 4 + last,
+                },
+                tokenLog: {
+                    input: 100 + last,
+                    output: 1 + last,
+                    finish_reason: capped ? "length" : "stop",
+                },
+            });
+        } finally {
+            await close(state.executor, handle, true);
+            state.db.close();
+        }
+    });
+
+    test.each([
+        "tool",
+        "user",
+    ] as const)("hidden output limit chain stops at a %s row", async (boundary) => {
+        const state = await setup(undefined, {
+            writeRows(rows, sessionID) {
+                rows.append(sessionID, "unrelated", { finish: "length" });
+                if (boundary === "tool") {
+                    const tool = rows.append(sessionID, "", { finish: "length" });
+                    tool.data.content = [{ type: "tool-call", name: "read" }];
+                    rows.appendInstruction(sessionID, continueInstruction);
+                } else {
+                    rows.appendInstruction(sessionID, continueInstruction, "user");
+                }
+                rows.append(sessionID, "new", { finish: "length" });
+                rows.appendInstruction(sessionID, continueInstruction);
+                rows.append(sessionID, " reply");
+                rows.appendIdle(sessionID, "succeeded");
+            },
+        });
+        const handle = await state.executor.open(run);
+        try {
+            await state.executor.attempt(handle, request());
+            expect(await state.executor.collect(handle, 50)).toMatchObject({
+                text: "new reply",
+                lengthCapped: false,
+                usage: { input: boundary === "tool" ? 303 : 202 },
+            });
+        } finally {
+            await close(state.executor, handle, true);
+            state.db.close();
+        }
+    });
+
+    test("hidden output limit joins the tool-loop transcript but charges the full local budget", async () => {
+        const state = await setup(undefined, {
+            writeRows(rows, sessionID) {
+                const tool = rows.append(sessionID, "", { finish: "tool-calls" });
+                tool.data.content = [
+                    {
+                        type: "tool",
+                        name: "read",
+                        state: { status: "completed", input: { filePath: "source.ts" } },
+                    },
+                ];
+                rows.append(sessionID, '{"find', { finish: "length" });
+                rows.appendInstruction(sessionID, continueInstruction);
+                rows.append(sessionID, 'ings":[]}');
+                rows.appendIdle(sessionID, "succeeded");
+            },
+        });
+        const spent: number[] = [];
+        const handle = await state.executor.open({
+            ...dreamerRun,
+            agent: HIDDEN_CURATE_AGENT,
+            metadata: {
+                tokenBudget: 1000,
+                onBudgetUpdate: (state: { spent: number }) => spent.push(state.spent),
+            },
+        });
+        try {
+            await state.executor.attempt(handle, request());
+            expect(await state.executor.collect(handle, 50)).toMatchObject({
+                text: '{"findings":[]}',
+                lengthCapped: false,
+                usage: { input: 202, output: 22, cacheRead: 14, cacheWrite: 10, reasoning: 6 },
+                messages: [
+                    { parts: [{ type: "tool", tool: "read", state: { status: "completed" } }] },
+                    { parts: [{ type: "text", text: '{"findings":[]}' }] },
+                ],
+            });
+            expect(spent).toEqual([113, 226, 339]);
+        } finally {
+            await close(state.executor, handle, true);
+            state.db.close();
+        }
+    });
+
+    test("hidden output limit estimates only the final repeat when provider usage is absent", async () => {
+        const state = await setup(undefined, {
+            writeRows(rows, sessionID) {
+                rows.append(sessionID, "The provider cut off this sentence", {
+                    finish: "length",
+                    usage: false,
+                });
+                rows.appendInstruction(sessionID, continueInstruction);
+                rows.append(sessionID, ".", { finish: "length", usage: false });
+                rows.appendIdle(sessionID, "failed", outputLimit);
+            },
+        });
+        const handle = await state.executor.open(run);
+        try {
+            await state.executor.attempt(handle, request());
+            expect(await state.executor.collect(handle, 50)).toMatchObject({
+                text: "The provider cut off this sentence.",
+                usage: { output: 1, cacheRead: 0, cacheWrite: 0 },
+                lengthCapped: true,
+            });
+        } finally {
+            await close(state.executor, handle, true);
+            state.db.close();
+        }
+    });
 
     test("collects the last assistant when OpenCode ends a hidden run at the output limit", async () => {
         const state = await setup(undefined, {
