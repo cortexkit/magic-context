@@ -53,13 +53,26 @@ fn rollback_122_forgets_the_old_numbers_also_while_a_retire_fence_stands() {
         )
         .unwrap();
         crate::retire::rows::begin_delete(conn, "gone", "agent", 1).unwrap();
+        conn.execute(
+            "INSERT INTO schema_migrations_meta(key, value) VALUES ('engram_discard:ref', '{}')",
+            [],
+        )
+        .unwrap();
         assert!(schema(conn)
             .iter()
             .any(|(name, _)| *name == format!("retire_fence_{TABLE}")));
     });
     drop(db);
-    assert_eq!(check_rollback_context_122(&path), Ok(1));
-    assert_eq!(rollback_context_122(&path), Ok(1));
+    let copies = dir.path().join("damaged-summaries");
+    std::fs::create_dir(&copies).unwrap();
+    std::fs::write(copies.join("a.json"), "{}").unwrap();
+    let given_up = GivenUp {
+        chats: 1,
+        damaged_summaries: 1,
+        discards: 1,
+    };
+    assert_eq!(check_rollback_context_122(&path), Ok(given_up));
+    assert_eq!(rollback_context_122(&path), Ok(given_up));
     let conn = crate::sqlite_checkpoint::open_context(&path, OpenFlags::default()).unwrap();
     assert_eq!(live_schema_version(&conn).unwrap(), 121);
     let left: Vec<_> = schema(&conn)

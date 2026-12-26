@@ -44,6 +44,11 @@ fn folder(context_db: &Path) -> PathBuf {
     context_db.with_file_name("damaged-summaries")
 }
 
+/// How many files there are, of any chat.
+pub(crate) fn count(context_db: &Path) -> usize {
+    std::fs::read_dir(folder(context_db)).map_or(0, |files| files.flatten().count())
+}
+
 /// A harness or session id as part of a file name, which can hold neither
 /// every character nor every length.
 fn key(id: &str) -> String {

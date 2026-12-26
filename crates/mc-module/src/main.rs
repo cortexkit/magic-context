@@ -359,14 +359,33 @@ fn run_cli(mut args: &[OsString], started: tokio::time::Instant) -> CliResult {
                 context_db::rollback_context_122(&path)
             };
             match result {
-                Ok(chats) if check => println!(
-                    "{}: would downgrade schema 122 to 121 and forget the old memory and note numbers of {chats} chats",
-                    path.display()
-                ),
-                Ok(chats) => println!(
-                    "{}: downgraded schema 122 to 121; forgot the old memory and note numbers of {chats} chats",
-                    path.display()
-                ),
+                Ok(given_up) => {
+                    let chats = given_up.chats;
+                    if check {
+                        println!(
+                            "{}: would downgrade schema 122 to 121 and forget the old memory and note numbers of {chats} chats",
+                            path.display()
+                        );
+                    } else {
+                        println!(
+                            "{}: downgraded schema 122 to 121; forgot the old memory and note numbers of {chats} chats",
+                            path.display()
+                        );
+                    }
+                    if given_up.damaged_summaries > 0 {
+                        println!(
+                            "{} files in {} hold texts of damaged summaries. An older ck-mc doesn't delete them with their chat. Delete the folder yourself if you don't need them.",
+                            given_up.damaged_summaries,
+                            path.with_file_name("damaged-summaries").display()
+                        );
+                    }
+                    if given_up.discards > 0 {
+                        println!(
+                            "Backup and Restore still has {} copies of deleted chats, which an older ck-mc doesn't have deleted. Let this version run beside Backup and Restore for a few minutes before you go back, or accept that they stay.",
+                            given_up.discards
+                        );
+                    }
+                }
                 Err(error) => {
                     eprintln!("ck-mc rollback-context-122: {}: {error}", path.display());
                     return Ok(ExitCode::FAILURE);
