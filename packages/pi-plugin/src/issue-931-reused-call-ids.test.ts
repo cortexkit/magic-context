@@ -360,6 +360,34 @@ for (const host of hosts)
 			).toContain("expectedRows=");
 		});
 
+		test("a reused plain id of another model keeps its unusual letters", () => {
+			// The same provider's plain ids go out as the model wrote them, so the
+			// renamed call must not be cleaned a second time.
+			const spoken = reply(2, "r1", ["call.0", "call.0"]);
+			const messages = [
+				user,
+				{
+					...spoken,
+					model: "another-model",
+					providerPayload: undefined,
+					content: spoken.content.map((block: any) =>
+						block.type === "toolCall" ? { ...block, id: "call.0" } : block,
+					),
+				},
+				{ ...result(3, "r1", 1, "call.0"), toolCallId: "call.0" },
+				{ ...result(4, "r1", 2, "call.0"), toolCallId: "call.0" },
+			];
+			const prepared = preparePiDispatch(messages, model, true, "/work");
+			const input = encode(host, prepared.messages, true);
+			expect([calls(input), outputs(input)]).toEqual([
+				["call.0", "call.0_dup1"],
+				["call.0", "call.0_dup1"],
+			]);
+			expect(
+				piPreparedStructureMismatch({ input }, prepared.structure),
+			).toBeUndefined();
+		});
+
 		test("a stored call the prepared turn does not have is still refused", () => {
 			const prepared = prepare("duplicates within one reply");
 			const input = encode(host, prepared.messages, true);
@@ -530,3 +558,21 @@ for (const host of hosts)
 				}
 			});
 	});
+
+test("a continuation renames reused ids as the running Oh My Pi release does", () => {
+	// 17.1.7 pairs a call and its result by the whole id, so these two differ
+	// already. Later releases pair by the call half and rename the second one.
+	const answered = (version: string) =>
+		piPreparedHistory(
+			structuredClone(histories["duplicates within one reply"]) as never,
+			hostModel,
+			version,
+		)
+			?.continuation?.delta.filter(
+				(item) =>
+					(item as { type?: string }).type === "function_call_output",
+			)
+			.map((item) => (item as { call_id?: string }).call_id);
+	expect(answered("17.1.7")).toEqual(["call_0", "call_0"]);
+	expect(answered("18.20.3")).toEqual(["call_0", "call_0_dup1"]);
+});
