@@ -54,3 +54,10 @@ current store.
   ignored `record_context_121_snapshot` test writes the same bytes with
   `MC_RECORD_CONTEXT_121` set to the output path. Migration 122 adds what
   memory and note numbers mean to a chat, which this snapshot doesn't have.
+- `context-db-122.snapshot`: the same seeded chat in a schema 122 database,
+  recorded on Linux using the snapshot recorder from
+  `d7434c43404ff1f5eeae833540f542ef231068a1`, without rolling back that
+  build's current schema. Its SHA-256 is
+  `fa086a0a852baf597b47ce1fa5eee7d5440dc1ba8aed1f5578ae10fbd04f830d`.
+  Migration 123 adds only the local summary word index; restoring the chat
+  builds postings from the carried summary rows.
