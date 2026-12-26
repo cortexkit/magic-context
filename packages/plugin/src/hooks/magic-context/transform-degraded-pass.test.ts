@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, mock, spyOn } from "bun:test";
 import { createHash } from "node:crypto";
 import { existsSync, writeFileSync } from "node:fs";
 import { createScheduler, type Scheduler } from "../../features/magic-context/scheduler";
+import * as storage from "../../features/magic-context/storage";
 import {
     closeDatabase,
     getOrCreateSessionMeta,
@@ -24,7 +25,7 @@ import {
     getNoteNudgeAnchors,
     thinkingBindingRecoveryFrozenId,
 } from "../../features/magic-context/storage-meta-persisted";
-import { markTagDropped } from "../../features/magic-context/storage-tags";
+import { insertTag, markTagDropped } from "../../features/magic-context/storage-tags";
 import * as coordinateRebase from "../../features/magic-context/store-generation-rebase";
 import { createTagger } from "../../features/magic-context/tagger";
 import { __test as decisionLogInternals } from "../../features/magic-context/transform-decision-log";
@@ -48,6 +49,7 @@ import { requestPendingMaterialization } from "./pending-materialization";
 import { STORAGE_BUSY_MESSAGE } from "./storage-busy-refusal";
 import { createTransform } from "./transform";
 import * as transformOperations from "./transform-operations";
+import * as postprocess from "./transform-postprocess-phase";
 
 type Message = { info: Record<string, unknown>; parts: Array<Record<string, unknown>> };
 type Output = Parameters<ReturnType<typeof createMessagesTransformHandler>>[1];
@@ -256,6 +258,49 @@ async function sessionWithPersistedDrop(
         },
     };
 }
+
+it("a warm defer serves the same bytes without rereading active tags for refusal", async () => {
+    const sessionId = "healthy-refusal-tag-reads";
+    const { db, serve } = await sessionWithPersistedDrop(sessionId);
+    db.transaction(() => {
+        for (let n = 1; n <= 2000; n++) {
+            insertTag(db, sessionId, `saved-tool-${n}`, "tool", 100, 100 + n, 0, "read");
+        }
+        updateSessionMeta(db, sessionId, { counter: 2100 });
+    })();
+    const getActiveTags = storage.getActiveTagsBySession;
+    const activeRows = getActiveTags(db, sessionId).length;
+    let rows = 0;
+    const trace = spyOn(storage, "getActiveTagsBySession").mockImplementation((database, id) => {
+        const tags = getActiveTags(database, id);
+        rows += tags.length;
+        return tags;
+    });
+    try {
+        const evaluate = postprocess.evaluateEmergencyFailClosed;
+        const eager = spyOn(postprocess, "evaluateEmergencyFailClosed").mockImplementation(
+            (input) =>
+                evaluate({
+                    ...input,
+                    protectedToolTokens:
+                        typeof input.protectedToolTokens === "function"
+                            ? input.protectedToolTokens()
+                            : input.protectedToolTokens,
+                }),
+        );
+        const expected = JSON.stringify(
+            await serve(history(sessionId)).finally(() => eager.mockRestore()),
+        );
+        const eagerRows = rows;
+        rows = 0;
+        expect(JSON.stringify(await serve(history(sessionId)))).toBe(expected);
+        expect(trace).toHaveBeenCalled();
+        expect(rows).toBeGreaterThanOrEqual(activeRows);
+        expect(eagerRows - rows).toBe(activeRows);
+    } finally {
+        trace.mockRestore();
+    }
+});
 
 function expectReplayOfManaged(served: Message[], managed: string, sessionId: string): void {
     const previous = JSON.parse(managed) as Message[];

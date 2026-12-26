@@ -75,7 +75,7 @@ export interface ContextRefusalEstimate {
 export function outgoingContextRefusal(
     estimate: ContextRefusalEstimate | undefined,
     limit: number | undefined,
-    protectedToolTokens = 0,
+    protectedToolTokens: number | (() => number) = 0,
 ): string | undefined {
     if (
         estimate?.refusalGrade !== true ||
@@ -84,11 +84,12 @@ export function outgoingContextRefusal(
         !limit ||
         !Number.isFinite(limit) ||
         limit <= 0 ||
-        estimate.refusalTokens <= limit ||
-        !Number.isFinite(protectedToolTokens) ||
-        protectedToolTokens <= limit
+        estimate.refusalTokens <= limit
     )
         return undefined;
+    const protectedTokens =
+        typeof protectedToolTokens === "function" ? protectedToolTokens() : protectedToolTokens;
+    if (!Number.isFinite(protectedTokens) || protectedTokens <= limit) return undefined;
     return PROTECTED_TOOL_RESULTS_OVER_LIMIT;
 }
 

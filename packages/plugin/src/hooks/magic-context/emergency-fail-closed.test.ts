@@ -168,3 +168,72 @@ it("partial estimates and fitting reclaimed requests do not cause a new refusal"
         ),
     ).toBeUndefined();
 });
+
+it("lazy protected counting preserves all refusal decisions, even below the emergency band", () => {
+    const over = { tokens: 2000, trusted: false, refusalGrade: true, refusalTokens: 2000 };
+    const estimates = [
+        undefined,
+        over,
+        { ...over, refusalGrade: false },
+        { ...over, refusalTokens: undefined },
+        { ...over, refusalTokens: Infinity },
+        { ...over, refusalTokens: NaN },
+        { ...over, refusalTokens: 1000 },
+        { ...over, tokens: 500, refusalTokens: 500, trusted: true },
+    ];
+    let healthyRefusals = 0;
+    for (const finalWireEstimate of estimates) {
+        for (const contextLimitTokens of [undefined, 0, -1, 1000, NaN, Infinity]) {
+            for (const protectedTokens of [0, 1000, 2000, NaN, Infinity]) {
+                for (const recovery of [
+                    {
+                        usagePercentage: 40,
+                        emergencyRecoveryArmed: false,
+                        emergencyRecoveryOrigin: null,
+                    },
+                    {
+                        usagePercentage: 99,
+                        emergencyRecoveryArmed: true,
+                        emergencyRecoveryOrigin: "provider_overflow",
+                    },
+                    {
+                        usagePercentage: 99,
+                        emergencyRecoveryArmed: true,
+                        emergencyRecoveryOrigin: "proactive_model_shrink",
+                    },
+                ] as const) {
+                    const input = {
+                        ...recovery,
+                        finalWireEstimate,
+                        contextLimitTokens,
+                        providerProvenLimitTokens: 1000,
+                        foldMaterializedThisPass: false,
+                        recoveryServedRequest: { tokens: 2000, lineTokens: 1000 },
+                    };
+                    const expected = evaluateEmergencyFailClosed({
+                        ...input,
+                        protectedToolTokens: protectedTokens,
+                    });
+                    let counts = 0;
+                    const actual = evaluateEmergencyFailClosed({
+                        ...input,
+                        protectedToolTokens: () => {
+                            counts++;
+                            return protectedTokens;
+                        },
+                    });
+                    expect(actual).toEqual(expected);
+                    expect(counts).toBe(
+                        finalWireEstimate === over &&
+                            (contextLimitTokens === undefined || contextLimitTokens === 1000)
+                            ? 1
+                            : 0,
+                    );
+                    if (recovery.usagePercentage === 40 && actual.refusalMessage === golden.message)
+                        healthyRefusals++;
+                }
+            }
+        }
+    }
+    expect(healthyRefusals).toBe(2);
+});

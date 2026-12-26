@@ -2132,7 +2132,7 @@ export function evaluateEmergencyFailClosed(input: {
     /** A current-model limit parsed from a provider overflow response, never a catalog fallback. */
     providerProvenLimitTokens?: number;
     contextLimitTokens?: number;
-    protectedToolTokens?: number;
+    protectedToolTokens?: number | (() => number);
     /**
      * The request this pass will send, counted the way the served-request
      * sizing counts it, and the most it may be: the 95% line of the current

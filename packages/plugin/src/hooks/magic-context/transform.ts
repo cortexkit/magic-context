@@ -4840,11 +4840,16 @@ export function createTransform(deps: TransformDeps) {
                 finalWireEstimate,
                 providerProvenLimitTokens,
                 contextLimitTokens: boundaryContextLimit,
-                protectedToolTokens: protectedToolTokenCount(
-                    getActiveTagsBySession(db, sessionId),
-                    deps.protectedTools,
-                    resolveDecisionCalibration(modelForBudget?.providerID, modelForBudget?.modelID),
-                ),
+                // Read the post-drain tags only when the wire estimate can prove a refusal.
+                protectedToolTokens: () =>
+                    protectedToolTokenCount(
+                        getActiveTagsBySession(db, sessionId),
+                        deps.protectedTools,
+                        resolveDecisionCalibration(
+                            modelForBudget?.providerID,
+                            modelForBudget?.modelID,
+                        ),
+                    ),
                 recoveryServedRequest,
                 refusedRequestReducedToFit,
             });
