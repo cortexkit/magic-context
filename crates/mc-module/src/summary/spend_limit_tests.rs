@@ -295,6 +295,21 @@ async fn another_models_failure_is_still_a_failure() {
     assert!(error.contains("invalid turn-one reply"), "{error}");
 }
 
+/// A stop charges the summary with a failure only when a model was paid for
+/// it, and never with the limit.
+#[test]
+fn a_stop_after_a_limited_route_is_charged_with_no_failure() {
+    let wait = || AccountWait::of_spend_limit(None, SendKind::TurnOne, NOW);
+    let held = Some("the route is held back".to_owned());
+    let stopped = stopped_before_next_route(None, held.clone(), None, Some(wait()));
+    let (error, stopped) = stopped.split_stop();
+    assert!(stopped);
+    assert!(matches!(error, SummaryError::AccountWait(_)), "{error:?}");
+    let paid = Some("the model gave no usable summary".to_owned());
+    let error = stopped_before_next_route(paid, held, None, Some(wait()));
+    assert!(matches!(error, SummaryError::Failed(_)), "{error:?}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_send_asks_to_refuse_only_where_the_runner_can() {
     for (declared, word) in [(true, Some("refuse")), (false, None)] {

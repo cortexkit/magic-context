@@ -369,6 +369,7 @@ async fn a_held_refusal_covers_what_its_limit_covers() {
         assert!(remote_scores(&rerank, "query", &["doc".into()])
             .await
             .is_err());
+        assert_eq!(endpoint.connections.load(Ordering::SeqCst), 0);
         let mut other = embedding.clone();
         other.set_spend_project(Some("pj-other"));
         endpoint.respond(200, EMBED, false);

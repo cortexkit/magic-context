@@ -491,6 +491,24 @@ fn an_older_project_view_takes_the_persons_newer_settings() {
     }
 }
 
+/// After a start the project's view can be there first. It then knows more
+/// than the general view from the run before.
+#[test]
+fn a_new_project_view_counts_before_the_saved_general_one() {
+    let home = home(&file_at_80());
+    let start = || Loader::with_user_path(home.user.clone()).managed(&home.data);
+    start()
+        .config_apply(&view(json!({"memory": {"enabled": true}}), 1))
+        .unwrap();
+    let next = start();
+    next.config_apply(&project_view(
+        "pj-a",
+        &[(ConfigLayer::User, r#"{"memory":{"enabled":false}}"#)],
+    ))
+    .unwrap();
+    assert!(!project_config(&next, "pj-a").memory_enabled);
+}
+
 #[test]
 fn a_project_the_daemon_does_not_know_leaves_no_settings_behind() {
     let home = home(&file_at_80());
