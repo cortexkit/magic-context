@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use super::lines::{Line, Lines};
 use super::mirror::WatchedFile;
-use crate::dreamer::tasks::{directive::directive_shaped_rule, verify::manifest::js_trim};
+use crate::dreamer::tasks::{directive::PROJECT_RULES, verify::manifest::js_trim};
 use crate::memory_profile::{visibility::Reader, Profile};
 use crate::memory_writes::{get_memory, normalized_hash, MemoryRow};
 
@@ -295,10 +295,11 @@ pub(super) fn proposal_reason(
         format!("confidence below {apply_min_confidence}")
     } else if verdict.kind == Kind::Merge && verdict.new_text.is_some() {
         "merge changes survivor text".to_owned()
-    } else if verdict.kind.changes_text()
-        && directive_shaped_rule(&source.memory.category_id, &source.memory.content)
-    {
-        "directive-shaped project rule".to_owned()
+    } else if verdict.kind.changes_text() && source.memory.category_id == PROJECT_RULES {
+        // Agents follow a rule's exact words, so a person decides on new ones.
+        // The category says that it's a rule in every language; its wording
+        // would say so only in the languages somebody wrote patterns for.
+        "new text for a project rule".to_owned()
     } else if verdict.kind == Kind::Rewrite
         && verdict.new_text.as_deref().is_some_and(|new| {
             js_trim(new).encode_utf16().count() * 2

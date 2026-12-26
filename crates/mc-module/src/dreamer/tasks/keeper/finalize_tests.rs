@@ -863,6 +863,43 @@ fn proposal_only_text_and_live_line_rules_do_not_hide_hard_errors() {
 }
 
 #[test]
+fn a_new_text_for_a_project_rule_is_a_proposal_in_every_language() {
+    let texts = [
+        "Always review the active migration plans before editing files.",
+        "提交之前必须先运行全部测试，并且不要修改数据库迁移文件。",
+        "Vor jedem Release laufen alle Tests, auch die langsamen.",
+        "Releases go out on Tuesdays, after the nightly build.",
+    ];
+    let f = Fixture::new();
+    let mut verdicts = Vec::new();
+    for (index, content) in texts.iter().enumerate() {
+        let id = 2 * index as i64 + 1;
+        f.memory(id, "swe:project-rules", content);
+        f.memory(id + 1, "swe:architecture", content);
+        for id in [id, id + 1] {
+            let kind = if index % 2 == 0 { "rewrite" } else { "shorten" };
+            verdicts.push(text(id, kind, 100, &format!("{content} (reworded)")));
+        }
+    }
+    f.memory(9, "swe:project-rules", "A rule that nothing needs any more");
+    verdicts.push(verdict(9, "retire", 100));
+    let key = f.start(91, &verdicts);
+    f.finish(&key);
+    for (index, content) in texts.iter().enumerate() {
+        let id = 2 * index as i64 + 1;
+        assert_eq!(f.receipt(&key, id), "proposed", "{content}");
+        assert_eq!(f.row(id).content, *content);
+        assert_eq!(f.receipt(&key, id + 1), "applied", "{content}");
+    }
+    assert_eq!(f.receipt(&key, 9), "applied", "only new texts are held");
+    assert!(f
+        .list()
+        .iter()
+        .filter(|(kind, _)| kind == "proposal")
+        .all(|(_, item)| item["reason"] == "new text for a project rule"));
+}
+
+#[test]
 fn every_write_check_takes_the_categories_of_the_projects_own_pack() {
     let pack = crate::memory_profile::desk_tests::desk_with_keeper();
     let categories = gate::categories(&pack);

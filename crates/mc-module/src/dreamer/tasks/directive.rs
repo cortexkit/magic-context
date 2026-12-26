@@ -6,11 +6,15 @@ use regex::RegexSet;
 
 use super::verify::manifest::js_trim;
 
+/// The coding pack's category for a project's rules. A memory pack has no way
+/// to mark a category of its own as rules, so this is the only one known.
+pub(super) const PROJECT_RULES: &str = "swe:project-rules";
+
 /// The plugin's project-rule patterns use JavaScript whitespace, ASCII
 /// word boundaries, and ASCII digits. Mapping and verification must agree:
 /// files named in a directive are subjects to act on, not backing code.
 pub(super) fn directive_shaped_rule(category: &str, content: &str) -> bool {
-    if category != "swe:project-rules" {
+    if category != PROJECT_RULES {
         return false;
     }
     static PATTERNS: OnceLock<RegexSet> = OnceLock::new();
