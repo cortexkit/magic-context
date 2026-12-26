@@ -54,7 +54,7 @@ bun -e '
 const output = await Bun.file(process.argv[1]).text();
 console.log(output);
 const failures = output.split("\n").filter(line => line.startsWith("(fail) "));
-const expected = ["fitHistorianPrompt > render review: memory-off historian request must not contain project memories", "render review: first compaction before context initializes durable storage"];
+const expected = ["fitHistorianPrompt > render review: memory-off historian request must not contain project memories", "render review: first compaction before any context pass renders once on the next pass"];
 if (failures.length !== 2 || expected.some(name => !failures.some(line => line.startsWith(`(fail) ${name} [`)))) throw new Error("baseline did not reproduce exactly the two named witnesses");
 console.log("BASELINE_WITNESSES exactly 2 named failures; no other test failed");
 ' "$ROOT/witnesses.log"

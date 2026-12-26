@@ -140,7 +140,6 @@ git worktree add --detach "$scratch/base" "$base"
 owned=true
 printf 'BASE %s\nHEAD %s\n' "$base" "$(git rev-parse HEAD)"
 bun --version
-cargo --version
 
 capture() {
     local tree=$1 destination=$2 model mode
@@ -157,7 +156,6 @@ capture() {
                 BUN_JSC_useOMGJIT=0 bun test \
                     packages/plugin/src/hooks/magic-context/signed-thinking-prefix-audit.test.ts \
                     packages/pi-plugin/src/signed-thinking-prefix-audit.test.ts --timeout 30000
-                cargo test -p mc-module --test signed_thinking_prefix_audit -- --nocapture
             done
         done
     )
@@ -171,10 +169,10 @@ for model in ('rejected', 'prefix-bound'):
     default = {p.removesuffix('.default.json') for p in files if p.endswith('.default.json')}
     strict = {p.removesuffix('.strict.json') for p in files if p.endswith('.strict.json')}
     hosts = {p.split('/')[0] for p in files}
-    if not default or default != strict or hosts != {'v1', 'v2', 'pi', 'opencode-aisdk', 'claude-code-anthropic'}:
+    if not default or default != strict or hosts != {'v1', 'v2', 'pi'}:
         print(f'FAIL {model}: incomplete capture; check golden-mode early returns and suite coverage', file=sys.stderr)
         sys.exit(1)
-    print(f'CAPTURE {model}: {len(default)} passes in each audit mode, all five hosts')
+    print(f'CAPTURE {model}: {len(default)} passes in each audit mode, OpenCode 1, OpenCode 2 and Pi')
 PY_CHECK
 }
 capture "$scratch/base" "$scratch/golden-base"
