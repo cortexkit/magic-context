@@ -343,35 +343,41 @@ async fn a_refusal_holds_through_silence_until_its_period_ends_or_an_allow_comes
     }
 }
 
+/// A limit counts every kind of paid call, so what it refused once stays
+/// refused for all calls it covers, also for those never asked about before.
 #[tokio::test]
-async fn a_held_refusal_is_the_projects_own_and_only_for_its_kind_of_call() {
-    let endpoint = Endpoint::hanging().await;
-    let reporter = Reporter::default();
-    let _budget = tracker(
-        &reporter,
-        [
-            Answer::Reply(REFUSE),
-            Answer::Down,
-            Answer::Down,
-            Answer::Down,
-        ],
-    );
-    let (embedding, rerank) = configured(&endpoint, &reporter, true).await;
-    let Reranker::Remote(rerank) = rerank else {
-        panic!("expected a remote reranker")
-    };
-    crate::clock_note::set_test_now(Some(ENDS - 1));
-    assert!(embedding.embed_search_query("query").await.is_none());
-    assert!(embedding.embed_search_query("query").await.is_none());
-    endpoint.respond(200, RERANK, false);
-    assert!(remote_scores(&rerank, "query", &["doc".into()])
-        .await
-        .is_ok());
-    let mut other = embedding.clone();
-    other.set_spend_project(Some("pj-other"));
-    endpoint.respond(200, EMBED, false);
-    assert!(other.embed_search_query("query").await.is_some());
-    crate::clock_note::set_test_now(None);
+async fn a_held_refusal_covers_what_its_limit_covers() {
+    for (refusal, other_project_too) in [(REFUSE, false), (REFUSE_OVERALL, true)] {
+        let endpoint = Endpoint::hanging().await;
+        let reporter = Reporter::default();
+        let _budget = tracker(
+            &reporter,
+            [
+                Answer::Reply(refusal),
+                Answer::Down,
+                Answer::Down,
+                Answer::Down,
+            ],
+        );
+        let (embedding, rerank) = configured(&endpoint, &reporter, true).await;
+        let Reranker::Remote(rerank) = rerank else {
+            panic!("expected a remote reranker")
+        };
+        crate::clock_note::set_test_now(Some(ENDS - 1));
+        assert!(embedding.embed_search_query("query").await.is_none());
+        assert!(embedding.embed_search_query("query").await.is_none());
+        assert!(remote_scores(&rerank, "query", &["doc".into()])
+            .await
+            .is_err());
+        let mut other = embedding.clone();
+        other.set_spend_project(Some("pj-other"));
+        endpoint.respond(200, EMBED, false);
+        assert_eq!(
+            other.embed_search_query("query").await.is_none(),
+            other_project_too
+        );
+        crate::clock_note::set_test_now(None);
+    }
 }
 
 #[tokio::test]

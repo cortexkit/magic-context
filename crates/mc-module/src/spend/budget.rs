@@ -170,16 +170,69 @@ pub(super) struct Budget {
     /// gets one log line and not one for each search.
     silent: AtomicBool,
     background: Mutex<HashMap<Option<String>, Backoff>>,
-    /// The last answers that weren't an allow. A tracker that restarts gives
-    /// no answer for a while, and a project it had stopped must not spend then.
-    refusals: Mutex<HashMap<Question, Refusal>>,
+    /// A tracker that restarts gives no answer for a while, and what it had
+    /// stopped must not spend then.
+    answers: Mutex<Answers>,
 }
 
 /// Whose spending on what an answer is about.
-type Question = (Option<String>, &'static str);
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Question {
+    project: Option<String>,
+    credential: String,
+    kind: &'static str,
+}
+
+/// The last answer to each question, in the order they came.
+#[derive(Default)]
+struct Answers {
+    count: u64,
+    allowed: HashMap<Question, u64>,
+    refused: HashMap<Question, (u64, Refusal)>,
+}
+
+impl Answers {
+    /// The limit that still holds `question` back at `now`: the one its own
+    /// last answer named, or a newer one that another question met and that
+    /// covers this one too.
+    fn holding(&self, question: &Question, now: u64) -> Option<Limit> {
+        let allowed = self.allowed.get(question).copied().unwrap_or_default();
+        self.refused
+            .iter()
+            .filter(|(asked, (at, refusal))| {
+                refusal.ends.is_none_or(|ends| now < ends)
+                    && (*asked == question
+                        || (*at > allowed && refusal.covers.includes(asked, question)))
+            })
+            .max_by_key(|(asked, (at, _))| (*asked == question, *at))
+            .map(|(_, (_, refusal))| refusal.limit)
+    }
+}
+
+/// The calls a limit counts. Every limit counts all kinds of paid calls.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Covers {
+    Everything,
+    Project,
+    Credential,
+    /// Nothing says what else the answer is about.
+    Asked,
+}
+
+impl Covers {
+    fn includes(&self, asked: &Question, question: &Question) -> bool {
+        match self {
+            Self::Everything => true,
+            Self::Project => asked.project == question.project,
+            Self::Credential => asked.credential == question.credential,
+            Self::Asked => false,
+        }
+    }
+}
 
 struct Refusal {
     limit: Limit,
+    covers: Covers,
     /// When the limit's period ends, in milliseconds since 1970, if the answer
     /// named one.
     ends: Option<u64>,
@@ -189,6 +242,12 @@ impl Refusal {
     fn of(limit: &SpendLimit) -> Self {
         Self {
             limit: Limit::of(limit),
+            covers: match limit.scope {
+                Scope::Overall => Covers::Everything,
+                Scope::Project => Covers::Project,
+                Scope::SignIn => Covers::Credential,
+                _ => Covers::Asked,
+            },
             ends: Some(limit.resets_at_ms),
         }
     }
@@ -196,6 +255,7 @@ impl Refusal {
     /// An answer that isn't an allow and names no limit that can be read.
     const UNNAMED: Self = Self {
         limit: Limit::Other,
+        covers: Covers::Asked,
         ends: None,
     };
 }
@@ -252,13 +312,13 @@ impl Budget {
             no_estimate_logged: AtomicBool::new(false),
             silent: AtomicBool::new(false),
             background: Mutex::default(),
-            refusals: Mutex::default(),
+            answers: Mutex::default(),
         }
     }
 
     /// Ask before a paid call. Only a limit that says no stops a search: when
     /// the tracker is silent the search goes ahead, as it does without a
-    /// tracker, unless its last answer was a refusal that still holds.
+    /// tracker, unless a limit that covers it refused before and still holds.
     /// Background work can wait, so it waits for the answer.
     pub(super) async fn check(
         &self,
@@ -268,13 +328,14 @@ impl Budget {
     ) -> Result<Option<Allow>, Blocked> {
         let background = work.background();
         let project = &report.owner.project_id;
-        let question = (
-            project.clone(),
-            match work {
+        let question = Question {
+            project: project.clone(),
+            credential: report.account_ref.clone(),
+            kind: match work {
                 Retrieval::Embedding { .. } => "embedding",
                 Retrieval::Rerank { .. } => "rerank",
             },
-        );
+        };
         if background {
             // The drains stop on a missing batch. The next upkeep round tries
             // again without delaying the drains of other projects.
@@ -390,38 +451,34 @@ impl Budget {
         }
     }
 
-    /// An allow lifts the refusal before it.
+    /// An allow lifts the refusals before it, for this question.
     fn allowed(&self, question: &Question) {
         self.silent.store(false, Ordering::Relaxed);
-        self.refusals
-            .lock()
-            .expect("budget refusals")
-            .remove(question);
+        let mut answers = self.answers.lock().expect("budget answers");
+        answers.count += 1;
+        let at = answers.count;
+        answers.refused.remove(question);
+        answers.allowed.insert(question.clone(), at);
     }
 
     /// Keep the refusal for the times when the tracker gives no answer.
     fn refused(&self, question: &Question, refusal: Refusal) -> Blocked {
         self.silent.store(false, Ordering::Relaxed);
         let limit = refusal.limit;
-        self.refusals
-            .lock()
-            .expect("budget refusals")
-            .insert(question.clone(), refusal);
+        let mut answers = self.answers.lock().expect("budget answers");
+        answers.count += 1;
+        let at = answers.count;
+        answers.refused.insert(question.clone(), (at, refusal));
         Blocked::Refused(limit)
     }
 
-    /// The limit of the last answer to `question`, if that was a refusal and
-    /// the limit's period isn't over.
+    /// The limit that a refusal from before the silence still names for
+    /// `question`.
     fn refused_before(&self, question: &Question) -> Option<Limit> {
-        let refusals = self.refusals.lock().expect("budget refusals");
-        refusals
-            .get(question)
-            .filter(|refusal| {
-                refusal
-                    .ends
-                    .is_none_or(|ends| crate::clock_note::now_ms() < ends)
-            })
-            .map(|refusal| refusal.limit)
+        self.answers
+            .lock()
+            .expect("budget answers")
+            .holding(question, crate::clock_note::now_ms())
     }
 
     fn no_answer(&self, background: bool) -> Blocked {
@@ -486,6 +543,53 @@ impl Drop for Hold {
                 );
                 let _ = tokio::time::timeout(PUSH_TIMEOUT, route.call(body, PUSH_TIMEOUT)).await;
             });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn question(project: &str, credential: &str, kind: &'static str) -> Question {
+        Question {
+            project: Some(project.into()),
+            credential: credential.into(),
+            kind,
+        }
+    }
+
+    #[test]
+    fn a_refusal_holds_what_its_limit_covers_until_that_call_is_allowed_again() {
+        let asked = question("p", "key", "embedding");
+        let same = question("p", "key", "rerank");
+        let other_key = question("p", "other", "embedding");
+        let elsewhere = question("q", "key", "embedding");
+        for (covers, held) in [
+            (Covers::Everything, [true, true, true, true]),
+            (Covers::Project, [true, true, true, false]),
+            (Covers::Credential, [true, true, false, true]),
+            (Covers::Asked, [true, false, false, false]),
+        ] {
+            let refusal = |ends| Refusal {
+                limit: Limit::Other,
+                covers: covers.clone(),
+                ends,
+            };
+            let mut answers = Answers::default();
+            // An allow from before the refusal says nothing about it.
+            answers.allowed.insert(same.clone(), 1);
+            answers.refused.insert(asked.clone(), (2, refusal(Some(9))));
+            let calls = [&asked, &same, &other_key, &elsewhere];
+            let holding =
+                |answers: &Answers, now| calls.map(|call| answers.holding(call, now).is_some());
+            assert_eq!(holding(&answers, 8), held, "{covers:?}");
+            assert_eq!(holding(&answers, 9), [false; 4], "{covers:?}: it ended");
+            // A later allow lifts it for the call that got it, and no other.
+            answers.allowed.insert(same.clone(), 3);
+            let mut now_held = held;
+            now_held[1] = false;
+            assert_eq!(holding(&answers, 8), now_held, "{covers:?}");
         }
     }
 }
