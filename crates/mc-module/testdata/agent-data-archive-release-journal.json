@@ -1,0 +1,32 @@
+{
+  "format": "mc-agent-data-journal/1",
+  "cuts": {
+    "7f3a9c2e5b8d41f6a0c3e9b7d2f84a15": {
+      "step": "released",
+      "refs": [{ "ref_kind": "pi-session", "ref": "sample-head" }],
+      "receipts": {
+        "agent_data.release": {
+          "request": "{\"archive\":\"112233445566778899aabbccddeeff00\",\"cutId\":\"7f3a9c2e5b8d41f6a0c3e9b7d2f84a15\",\"refs\":[{\"ref\":\"sample-head\",\"ref_kind\":\"pi-session\"}]}",
+          "reply": "{\"enforced\":true}"
+        }
+      },
+      "snapshots": {},
+      "undo_images": {},
+      "activate_request": null
+    }
+  },
+  "sessions": [
+    {
+      "runner": "thalamus-harness",
+      "harness": "pi",
+      "session": "sample-head",
+      "moving": null,
+      "released": {
+        "cut": "7f3a9c2e5b8d41f6a0c3e9b7d2f84a15",
+        "holder": "",
+        "archive": "112233445566778899aabbccddeeff00"
+      },
+      "baseline": null
+    }
+  ]
+}

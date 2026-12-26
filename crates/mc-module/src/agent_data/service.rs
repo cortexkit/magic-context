@@ -33,7 +33,6 @@ use contract::describe::{sync_class, DescribeReply, Store};
 use contract::errors::{may_refuse, Detail, ErrorBody, InvalidStateDetail, RefusalCode};
 use contract::idempotency::{self, Repeat};
 use contract::refs::CutId;
-use contract::release::ReleaseTarget;
 use contract::request::Request;
 use contract::status::StatusReply;
 use contract::step::{self, Step, StepRefusal};
@@ -61,10 +60,6 @@ const STORES: &[(&str, &str)] = &[
 /// How long `describe` waits for the daemon's catalog. A catalog that does
 /// not answer in time counts as one that could not be read.
 const CATALOG_BUDGET: Duration = Duration::from_secs(5);
-
-/// Turn on writing and advertising together, only after the deployed
-/// rollback build can read an archive tombstone.
-const ARCHIVE_RELEASES: bool = true;
 
 /// What the service needs from the module it runs in. The module itself
 /// ([`crate::module::Module`]) is the one real host; tests use stand-ins.
@@ -252,20 +247,14 @@ async fn carry_out<H: Host>(host: &H, after: Vec<After>) {
 pub struct Service {
     /// Whether this build serves moves at all ([`super::switch`]).
     enabled: bool,
-    archive_releases: bool,
     locks: CutLocks,
     store_version_unreadable: AtomicBool,
 }
 
 impl Service {
     pub fn new(enabled: bool) -> Self {
-        Self::with_archive_releases(enabled, ARCHIVE_RELEASES)
-    }
-
-    pub(crate) fn with_archive_releases(enabled: bool, archive_releases: bool) -> Self {
         Self {
             enabled,
-            archive_releases,
             locks: CutLocks::default(),
             store_version_unreadable: AtomicBool::new(false),
         }
@@ -302,18 +291,8 @@ impl Service {
         }
         let request = decode(body)?;
         let op = request.op();
-        let refuse_first = (!self.archive_releases
-            && matches!(&request, Request::Release(release) if matches!(release.target, ReleaseTarget::Archive { .. })))
-            .then(|| {
-                ErrorBody::new(
-                    RefusalCode::InvalidRequest,
-                    "This build of ck-mc does not accept archive releases.",
-                )
-            });
         let answer = match &request {
-            Request::Describe(_) => {
-                describe(host, self.archive_releases, &self.store_version_unreadable).await
-            }
+            Request::Describe(_) => describe(host, &self.store_version_unreadable).await,
             Request::Busy(busy) => super::busy::busy(host, &busy.refs).await,
             Request::Status(status) => status_reply(host.journal(), status.cut_id.as_str()),
             Request::Diverged(diverged) => {
@@ -323,7 +302,6 @@ impl Service {
                 .keyed_then(
                     host.journal(),
                     &request,
-                    refuse_first,
                     |key| host.active(key),
                     |cut| run(host, &request, cut),
                 )
@@ -351,7 +329,7 @@ impl Service {
         F: FnOnce(Option<Cut>) -> Fut,
         Fut: Future<Output = Result<Done, ErrorBody>>,
     {
-        self.keyed_then(journal, request, None, |_| false, run)
+        self.keyed_then(journal, request, |_| false, run)
             .await
             .map(|(reply, _)| reply)
     }
@@ -360,8 +338,7 @@ impl Service {
     /// before the receipt is looked up and held until the reply and its
     /// receipt are durable, so a second request for the cut, a repeat of
     /// this one included, waits and then replays the receipt or runs
-    /// against the state this one left. `refuse_first` can block a new
-    /// request before the step machine without blocking a recorded reply.
+    /// against the state this one left.
     /// `run` gets the cut's record as it stands, and only runs for a first
     /// request the step machine and one-ref-set rule allow. A refusal records
     /// nothing, so the same request is decided afresh next time. A replayed
@@ -370,7 +347,6 @@ impl Service {
         &self,
         journal: &Journal,
         request: &Request,
-        refuse_first: Option<ErrorBody>,
         active: impl Fn(&SessionRef) -> bool,
         run: F,
     ) -> Result<(Vec<u8>, Vec<After>), ErrorBody>
@@ -385,10 +361,7 @@ impl Service {
             .expect("every state-changing op carries refs")
             .clone();
         let _lock = self.locks.lock(&cut_id).await;
-        let contents = match journal.contents() {
-            Some(contents) => contents,
-            None => return Err(refuse_first.unwrap_or_else(journal_unreadable)),
-        };
+        let contents = journal.contents().ok_or_else(journal_unreadable)?;
         let record = contents.cuts.get(&cut_id).cloned();
         if let Some(receipt) = record
             .as_ref()
@@ -409,11 +382,6 @@ impl Service {
                 }
                 Repeat::NewKey | Repeat::Exempt => {}
             }
-        }
-        // A rollback build still answers recorded archive releases. It
-        // declines new ones even when the cut has not reached export.
-        if let Some(refusal) = refuse_first {
-            return Err(refusal);
         }
         let current = record.as_ref().map_or(Step::None, |cut| cut.step);
         let next = step::advance(op, current).map_err(|refusal| step_refused(&cut_id, refusal))?;
@@ -683,11 +651,7 @@ fn allowed(op: Op, refusal: ErrorBody) -> ErrorBody {
 /// declared, the reply also says which snapshot formats this build writes
 /// and reads ([`super::formats`]), so Entorhinal can refuse a restore of a
 /// file this build cannot install before anything is frozen.
-async fn describe<H: Host>(
-    host: &H,
-    archive_releases: bool,
-    unreadable: &AtomicBool,
-) -> Result<Vec<u8>, ErrorBody> {
+async fn describe<H: Host>(host: &H, unreadable: &AtomicBool) -> Result<Vec<u8>, ErrorBody> {
     let providers = match tokio::time::timeout(
         CATALOG_BUDGET,
         host.ready_participants(contract::PROVIDES),
@@ -747,7 +711,7 @@ async fn describe<H: Host>(
     // Formats are declared per ref kind, so a reply that declares no kind
     // sends none and stays as a build before formats answered.
     let formats = (!ref_kinds.is_empty()).then(|| super::formats::formats(&ref_kinds));
-    let mut reply = DescribeReply::new(ref_kinds, stores, false).with_archive(archive_releases);
+    let mut reply = DescribeReply::new(ref_kinds, stores, false).with_archive(true);
     if let Some(formats) = formats {
         reply = reply.with_formats(formats);
     }

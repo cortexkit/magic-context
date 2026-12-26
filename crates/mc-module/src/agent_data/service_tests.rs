@@ -351,6 +351,7 @@ async fn malformed_archive_targets_are_refused_by_the_contract_decoder() {
     let host = Stand::new(journal);
     let archive = "112233445566778899aabbccddeeff00";
     let method = contract::ops::RELEASE;
+    let service = Service::new(true);
     for (target, member) in [
         (json!({"holder": "mac-b", "archive": archive}), "archive"),
         (json!({}), "holder"),
@@ -371,15 +372,10 @@ async fn malformed_archive_targets_are_refused_by_the_contract_decoder() {
         let decoded = Request::decode(method, &params).unwrap_err();
         assert_eq!(decoded.code, RefusalCode::InvalidRequest);
         assert!(decoded.message.contains(member), "{decoded:?}");
-        for enabled in [false, true] {
-            let service = Service::with_archive_releases(true, enabled);
-            let refused = call(&service, &host, method, params.clone())
-                .await
-                .unwrap_err();
-            assert_eq!(refused.code, decoded.code);
-            assert_eq!(refused.message, decoded.message);
-            assert_eq!(refused.detail, None);
-        }
+        let refused = call(&service, &host, method, params).await.unwrap_err();
+        assert_eq!(refused.code, decoded.code);
+        assert_eq!(refused.message, decoded.message);
+        assert_eq!(refused.detail, None);
     }
     assert_eq!(host.reads(), 0);
 }
@@ -682,18 +678,17 @@ async fn describe_declares_its_stores_and_broca_session_only_while_broca_is_a_re
 }
 
 #[tokio::test]
-async fn describe_advertises_archive_only_when_release_accepts_it() {
+async fn a_serving_build_advertises_archive_release() {
     let host = Stand::new(Journal::in_memory());
-    for enabled in [false, true] {
-        let service = Service::with_archive_releases(true, enabled);
-        let describe = call(&service, &host, contract::ops::DESCRIBE, json!({}))
-            .await
-            .unwrap();
-        assert_eq!(
-            describe.get("archive"),
-            enabled.then_some(&Value::Bool(true))
-        );
-    }
+    let describe = call(
+        &Service::new(true),
+        &host,
+        contract::ops::DESCRIBE,
+        json!({}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(describe.get("archive"), Some(&Value::Bool(true)));
 }
 
 #[tokio::test]
@@ -757,13 +752,11 @@ async fn busy_reply_bytes_still_omit_detail_for_idle_and_busy_refs() {
     }
     host.historian.lock().unwrap().insert(pi("s2"));
     let ask = body(contract::ops::BUSY, busy_request(&["s1", "s2"]));
-    for enabled in [false, true] {
-        let service = Service::with_archive_releases(true, enabled);
-        assert_eq!(
-            service.handle(&host, ENTORHINAL, &ask).await.unwrap(),
-            br#"{"refs":[{"state":"idle"},{"reason":"A summarizer run or its second turn is in flight for this session.","reason_code":"historian_running","state":"busy"}]}"#,
-        );
-    }
+    let service = Service::new(true);
+    assert_eq!(
+        service.handle(&host, ENTORHINAL, &ask).await.unwrap(),
+        br#"{"refs":[{"state":"idle"},{"reason":"A summarizer run or its second turn is in flight for this session.","reason_code":"historian_running","state":"busy"}]}"#,
+    );
 }
 
 #[tokio::test]

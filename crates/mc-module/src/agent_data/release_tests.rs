@@ -61,111 +61,81 @@ async fn request(
 }
 
 #[tokio::test]
-async fn with_archive_writes_off_no_op_can_record_an_archive_release() {
+async fn only_release_accepts_an_archive_target() {
     use cortexkit_role_agent_data::{Op, REQUIRED_OPS};
 
     let f = Fixture::new();
-    let path = journal_file::path(&f.db);
-    let release = cortexkit_role_agent_data::ops::RELEASE;
-    let params = archive_params(CUT, &["s1"], ARCHIVE);
-    // The pinned describe reply says whether this build should admit a new
-    // archive request as far as the step machine, regardless of what the
-    // service actually advertises or which default the constructor picks.
-    let declared: Value = serde_json::from_str(include_str!(
-        "../../testdata/mc-agent-data-samples-v4/service-describe-runner-reply.json"
-    ))
-    .unwrap();
-    let refusal = request(&Service::new(true), &f, release, params.clone())
-        .await
-        .unwrap_err();
-    if declared.get("archive") == Some(&json!(true)) {
-        assert_eq!(refusal.code, RefusalCode::CutUnknown);
-    } else {
-        assert_archive_writes_off(refusal);
-    }
-    let service = Service::with_archive_releases(true, false);
-    assert_archive_writes_off(
-        request(&service, &f, release, params.clone())
-            .await
-            .unwrap_err(),
-    );
-    assert!(!path.exists(), "a refused unknown cut records nothing");
-
+    let service = Service::new(true);
     exported(&f, CUT, "s1").await;
+    let path = journal_file::path(&f.db);
     let before = std::fs::read(&path).unwrap();
-
     for &method in REQUIRED_OPS.iter() {
         let params = match Op::from_method(method).unwrap() {
+            Op::Release => continue,
             Op::Describe => json!({"archive": ARCHIVE}),
             Op::Busy => json!({"refs": refs(&["s1"]), "archive": ARCHIVE}),
             _ => archive_params(CUT, &["s1"], ARCHIVE),
         };
         let refusal = request(&service, &f, method, params).await.unwrap_err();
         assert_eq!(refusal.code, RefusalCode::InvalidRequest, "{method}");
-        if method == release {
-            assert_archive_writes_off(refusal);
-        }
         assert_eq!(std::fs::read(&path).unwrap(), before, "{method}");
     }
-    assert_eq!(f.status(CUT).await, "exported");
-    assert_eq!(f.moving("s1"), Some((CUT.into(), MovingState::Frozen)));
-    assert_eq!(f.released("s1"), None);
-
-    f.release(CUT, &["s1"], "mac-b", Some(BOX)).await.unwrap();
-    let before = std::fs::read(&path).unwrap();
-    let refusal = request(&service, &f, release, params).await.unwrap_err();
-    assert_eq!(refusal.code, RefusalCode::IdReused);
-    assert_eq!(f.status(CUT).await, "released");
-    assert_eq!(std::fs::read(path).unwrap(), before);
-}
-
-fn assert_archive_writes_off(refusal: ErrorBody) {
-    assert_eq!(refusal.code, RefusalCode::InvalidRequest);
-    assert_eq!(
-        refusal.message,
-        "This build of ck-mc does not accept archive releases."
-    );
 }
 
 #[tokio::test]
-async fn rollback_replays_an_archive_release_from_the_journal_without_reopening_the_writer() {
-    let f = Fixture::new();
-    exported(&f, CUT, "s1").await;
-    let params = archive_params(CUT, &["s1"], ARCHIVE);
-    let method = cortexkit_role_agent_data::ops::RELEASE;
-    let writer = Service::with_archive_releases(true, true);
-    let first = request(&writer, &f, method, params.clone()).await.unwrap();
-    assert_eq!(first, br#"{"enforced":true}"#);
-
-    let path = journal_file::path(&f.db);
-    let before = std::fs::read(&path).unwrap();
-    let Fixture { module, db, _dir } = f;
+async fn replays_a_saved_archive_release_from_the_older_contract() {
+    // The receipt uses a request recorded by an older build. Keep
+    // the journal fixture independent of the current service's writer.
+    let old_request: Value = serde_json::from_str(include_str!(
+        "../../testdata/mc-agent-data-archive-v1/archive-release-request.json"
+    ))
+    .unwrap();
+    let params = &old_request["params"];
+    let cut = params["cutId"].as_str().unwrap();
+    let session = params["refs"][0]["ref"].as_str().unwrap();
+    let before = include_bytes!("../../testdata/agent-data-archive-release-journal.json");
+    let Fixture { module, db, _dir } = Fixture::new();
     drop(module);
-    // A restart reloads the durable receipt; no runner or store is needed
-    // to answer a repeat, and neither a replay nor a refusal changes disk.
+    let path = journal_file::path(&db);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, before).unwrap();
+    let journal = Arc::new(Journal::load(path.clone()));
+    let gated = journal.gate().check(&key(session)).unwrap_err();
+    assert_eq!(gated.code, SESSION_MOVED);
+    assert_eq!(gated.detail, Some(json!({"archive": ARCHIVE})));
+
+    // A repeat uses the saved receipt without opening a runner or store.
     let f = Fixture {
         module: Module::with_journal(
             Mover::default(),
             Settings::default(),
             None,
             None,
-            Arc::new(Journal::load(path.clone())),
+            journal,
             true,
         ),
         db,
         _dir,
     };
-    let reader = Service::with_archive_releases(true, false);
-    assert_eq!(request(&reader, &f, method, params).await.unwrap(), first);
+    let service = Service::new(true);
+    let method = cortexkit_role_agent_data::ops::RELEASE;
+    let refused = request(&Service::new(false), &f, method, params.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, RefusalCode::Unavailable);
+    assert_eq!(
+        request(&service, &f, method, params.clone()).await.unwrap(),
+        br#"{"enforced":true}"#,
+    );
     for different in [
-        archive_params(CUT, &["s1"], OTHER_ARCHIVE),
-        json!({"cutId": CUT, "refs": refs(&["s1"]), "holder": "mac-b", "holderBox": BOX}),
+        archive_params(cut, &[session], OTHER_ARCHIVE),
+        json!({"cutId": cut, "refs": refs(&[session]), "holder": "mac-b", "holderBox": BOX}),
     ] {
-        let refusal = request(&reader, &f, method, different).await.unwrap_err();
+        let refusal = request(&service, &f, method, different).await.unwrap_err();
         assert_eq!(refusal.code, RefusalCode::IdReused);
     }
-    assert_eq!(f.status(CUT).await, "released");
-    assert_eq!(std::fs::read(path).unwrap(), before);
+    assert_eq!(f.status(cut).await, "released");
+    assert_eq!(std::fs::read(path).unwrap().as_slice(), before);
 }
 
 #[tokio::test]
@@ -173,7 +143,7 @@ async fn archive_release_refuses_bad_steps_and_ref_sets_like_move_release() {
     let f = Fixture::new();
     seed(&f.conn(), "s1", "content");
     f.bind("s1");
-    let service = Service::with_archive_releases(true, true);
+    let service = Service::new(true);
     let release = |names: &'static [&'static str]| {
         request(
             &service,
@@ -212,7 +182,7 @@ async fn archive_release_is_durable_and_repeats_only_the_same_target() {
     f.prepare(CUT, &["s1"]).await.unwrap();
     f.export(CUT, &["s1"]).await.unwrap();
     exported(&f, OTHER_CUT, "s2").await;
-    let service = Service::with_archive_releases(true, true);
+    let service = Service::new(true);
     let release = |params| request(&service, &f, "agent_data.release", params);
     let moved = f
         .release(OTHER_CUT, &["s2"], "mac-b", Some(BOX))
