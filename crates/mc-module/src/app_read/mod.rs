@@ -26,6 +26,7 @@ pub(crate) mod head;
 pub(crate) mod idle;
 mod inbox;
 mod memories;
+mod open;
 pub(crate) mod operation_copy;
 mod pages;
 pub(crate) mod persistence;
@@ -439,6 +440,8 @@ enum Command {
     SummarizerReadAt(SessionRef, i64, oneshot::Sender<Result<Value, Refusal>>),
     #[cfg(test)]
     FreezeClock(Option<u64>, oneshot::Sender<()>),
+    #[cfg(test)]
+    ForgetStoreTry(oneshot::Sender<()>),
     ObserveExit(mpsc::Sender<()>),
     Activate(SessionRef, oneshot::Sender<()>),
     #[cfg(test)]
@@ -476,6 +479,13 @@ enum Command {
     Changed(Change),
     PackProjection(SessionRef, Value),
     Attach(sessions::Attachment),
+}
+
+impl Command {
+    /// Whether a caller waits for an answer from the stores.
+    fn reads(&self) -> bool {
+        self.is_read() || matches!(self, Self::KnowsProject(..))
+    }
 }
 
 /// Where the module's writers tell the app reads what they changed, so open
@@ -555,6 +565,7 @@ struct Replica {
     idle_heads: std::cell::RefCell<HashMap<SessionRef, idle::KeptHead>>,
     head_warnings: std::cell::RefCell<HashSet<(SessionRef, u64)>>,
     apps: sessions::Apps,
+    stores: open::Stores,
 }
 
 impl AppRead {
@@ -579,20 +590,7 @@ impl AppRead {
                 // No caller waits on this thread's start, so it has no way to
                 // report a failure.
                 crate::thread_protection::protect_or_abort("app read");
-                let store_expected = store.is_some();
                 let fit_lane = fit::Lane::new(context.clone(), store.clone());
-                let store = store.and_then(|path| {
-                    Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()
-                });
-                if let Some(conn) = &store {
-                    let _ = conn.busy_timeout(std::time::Duration::ZERO);
-                }
-                let context = context.and_then(|path| {
-                    Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()
-                });
-                if let Some(conn) = &context {
-                    let _ = conn.busy_timeout(std::time::Duration::ZERO);
-                }
                 let mut replica = Replica {
                     cache: cache::Cache {
                         anew: asked,
@@ -602,9 +600,9 @@ impl AppRead {
                     boundaries: HashMap::new(),
                     summaries_unread: Default::default(),
                     known: HashSet::new(),
-                    load_failed: store_expected && store.is_none(),
-                    store,
-                    context,
+                    load_failed: false,
+                    store: None,
+                    context: None,
                     sharing,
                     packs,
                     message_index,
@@ -615,10 +613,15 @@ impl AppRead {
                     idle_heads: Default::default(),
                     head_warnings: Default::default(),
                     apps: Default::default(),
+                    stores: open::Stores {
+                        store,
+                        context,
+                        ..Default::default()
+                    },
                 };
                 let mut exit_waiters = Vec::new();
                 let mut inbox = inbox::Inbox::new(rx);
-                replica.load();
+                replica.open_stores(std::time::Instant::now());
                 loop {
                     replica.evict_idle(std::time::Instant::now());
                     let now = summarizer::status_now();
@@ -633,6 +636,9 @@ impl AppRead {
                         .expire(summarizer::status_now(), &mut replica.watches);
                     if command.caller_left() {
                         continue;
+                    }
+                    if command.reads() {
+                        replica.open_stores(std::time::Instant::now());
                     }
                     match command {
                         #[cfg(test)]
@@ -664,6 +670,11 @@ impl AppRead {
                         #[cfg(test)]
                         Command::FreezeClock(at, reply) => {
                             FROZEN_NOW_MS.with(|frozen| frozen.set(at));
+                            let _ = reply.send(());
+                        }
+                        #[cfg(test)]
+                        Command::ForgetStoreTry(reply) => {
+                            replica.stores.tried = None;
                             let _ = reply.send(());
                         }
                         Command::ObserveExit(waiter) => exit_waiters.push(waiter),
@@ -807,6 +818,14 @@ impl AppRead {
     pub(crate) async fn freeze_clock(&self, at: Option<u64>) {
         let (reply, done) = oneshot::channel();
         self.tx.send(Command::FreezeClock(at, reply)).unwrap();
+        done.await.unwrap();
+    }
+
+    /// Let the next read try a closed store again at once.
+    #[cfg(test)]
+    async fn forget_store_try(&self) {
+        let (reply, done) = oneshot::channel();
+        self.tx.send(Command::ForgetStoreTry(reply)).unwrap();
         done.await.unwrap();
     }
 

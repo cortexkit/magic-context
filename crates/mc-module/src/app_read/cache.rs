@@ -57,17 +57,21 @@ impl Replica {
                 .collect()
         };
         match keys("sessions") {
-            Ok(keys) => self.known = keys,
+            Ok(keys) => self.known.extend(keys),
             Err(error) => {
                 self.load_failed = true;
-                tracing::warn!(%error, "ck-mc: app session lookup failed");
+                if !self.stores.logged {
+                    tracing::warn!(%error, "ck-mc: app session lookup failed");
+                }
             }
         }
         match keys("app_read_headers") {
-            Ok(keys) => self.cache.checkpoints = keys,
+            Ok(keys) => self.cache.checkpoints.extend(keys),
             Err(error) => {
                 self.load_failed = true;
-                tracing::warn!(%error, "ck-mc: app replica load failed");
+                if !self.stores.logged {
+                    tracing::warn!(%error, "ck-mc: app replica load failed");
+                }
             }
         }
         self.load_projects();

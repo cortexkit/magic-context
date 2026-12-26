@@ -127,9 +127,8 @@ impl Apps {
 }
 
 impl Replica {
-    /// Learn each stored session's project. Called once, when the replica
-    /// loads; a failure leaves those projects unknown until their sessions
-    /// set up again.
+    /// Learn each stored session's project, when the replica loads; a failure
+    /// leaves those projects unknown until their sessions set up again.
     pub(super) fn load_projects(&mut self) {
         let Some(conn) = &self.store else { return };
         let rows = conn
@@ -153,9 +152,17 @@ impl Replica {
             });
         match rows {
             Ok(rows) => {
-                // The table has one row per session and no Setup was seen
-                // before this read, so no session can be in two projects.
+                // The table has one row per session. When the store was opened
+                // late, a Setup may have named a session's project already,
+                // and that is the newer answer.
+                let seen: HashSet<SessionRef> = self
+                    .apps
+                    .projects
+                    .values()
+                    .flat_map(|project| project.sessions.iter().cloned())
+                    .collect();
                 for (key, project) in rows {
+                    let project = project.filter(|_| !seen.contains(&key));
                     if let Some(project) = project.filter(|project| !project.is_empty()) {
                         self.apps.file(key, &project);
                     }

@@ -96,6 +96,7 @@ fn replica_of(s: Snapshot, context: Option<Connection>) -> Replica {
         idle_heads: Default::default(),
         head_warnings: Default::default(),
         apps: Default::default(),
+        stores: Default::default(),
     }
 }
 pub(super) fn request(extra: Value) -> Value {
