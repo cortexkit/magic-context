@@ -3,7 +3,7 @@ use super::*;
 use crate::catalog::{self, Surface};
 use crate::dreamer::git_path::canonicalize_for_git;
 use crate::memory_tool::{self, Reply};
-use crate::memory_writes::{get_memory, normalized_hash, person, MemoryRow, Writer};
+use crate::memory_writes::{get_memory, immediate, normalized_hash, person, MemoryRow, Writer};
 
 pub(crate) const PROJECT: &str = "keeper-project";
 const NOW: i64 = 1_796_889_600_000;
@@ -1109,20 +1109,54 @@ fn after_a_change_of_the_pack_a_proposal_can_be_declined_but_not_accepted() {
 
     let refused = "Error: Memory 1 is not an active, unprotected keeper memory of this project.";
     assert_eq!(
-        accept(&mut f.conn, PROJECT, 1, left, "", &policy(), access).unwrap_err(),
+        accept(
+            immediate(&mut f.conn).unwrap(),
+            PROJECT,
+            1,
+            left,
+            "",
+            &policy(),
+            access
+        )
+        .unwrap_err(),
         refused
     );
     // Without a proposal, `keep` is a verdict of the keeper's own kind.
     assert_eq!(
-        keep(&mut f.conn, PROJECT, 1, None, &policy(), access).unwrap_err(),
+        keep(
+            immediate(&mut f.conn).unwrap(),
+            PROJECT,
+            1,
+            None,
+            &policy(),
+            access
+        )
+        .unwrap_err(),
         refused
     );
     assert_eq!(f.status(left), "open");
-    keep(&mut f.conn, PROJECT, 1, Some(left), &policy(), access).unwrap();
+    keep(
+        immediate(&mut f.conn).unwrap(),
+        PROJECT,
+        1,
+        Some(left),
+        &policy(),
+        access,
+    )
+    .unwrap();
     assert_eq!(f.status(left), "declined");
     assert_eq!(f.row(1).status, "active");
 
-    accept(&mut f.conn, PROJECT, 2, stayed, "", &policy(), access).unwrap();
+    accept(
+        immediate(&mut f.conn).unwrap(),
+        PROJECT,
+        2,
+        stayed,
+        "",
+        &policy(),
+        access,
+    )
+    .unwrap();
     assert_eq!(f.status(stayed), "accepted");
 }
 
