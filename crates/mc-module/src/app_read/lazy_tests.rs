@@ -280,6 +280,25 @@ async fn app_read_lazy_two_first_reads_load_one_checkpoint() {
     assert_eq!(stats(&app).await, (1, 1));
 }
 
+/// An app that closed its page, or gave the read up, waits for nothing: the
+/// chat is not loaded for it.
+#[tokio::test]
+async fn app_read_lazy_a_read_whose_caller_left_loads_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(&dir.path().join("sessions.db")).unwrap();
+    let snapshot = saved(&store, "left");
+    let app = AppRead::new(Some(store.path.clone()), Some(context_path(&store)));
+    let p = json!({"session":snapshot.key,"message_ids":["m1","m2"]});
+    let running = app.gate_thread().await;
+    let mut left = Box::pin(app.read("context.states", p.clone()));
+    assert!(futures_util::poll!(&mut left).is_pending());
+    drop(left);
+    drop(running);
+    assert_eq!(stats(&app).await, (0, 0));
+    app.read("context.states", p).await.unwrap();
+    assert_eq!(stats(&app).await, (1, 1));
+}
+
 #[tokio::test]
 async fn app_read_lazy_load_racing_update_loses_no_saved_or_new_rows() {
     let dir = tempfile::tempdir().unwrap();

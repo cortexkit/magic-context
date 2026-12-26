@@ -24,6 +24,7 @@ mod dreamer;
 mod fit;
 pub(crate) mod head;
 pub(crate) mod idle;
+mod inbox;
 mod memories;
 pub(crate) mod operation_copy;
 mod pages;
@@ -43,6 +44,8 @@ pub const ROLE: (&str, &str) = ("mc-app-read", "v1");
 pub(crate) const FIT_METHOD: &str = fit::METHOD;
 pub(crate) const REPLY_BUDGET: usize = 512 * 1024;
 const APP_READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs(3);
+/// A chat's worker that waited this long for the reader is worth a log line.
+const LONG_ACTIVATION: std::time::Duration = std::time::Duration::from_millis(100);
 
 pub(crate) fn reply_bytes(method: &str, value: Value) -> Result<Vec<u8>, Refusal> {
     let bytes = result_bytes(value);
@@ -605,12 +608,13 @@ impl AppRead {
                     apps: Default::default(),
                 };
                 let mut exit_waiters = Vec::new();
+                let mut inbox = inbox::Inbox::new(rx);
                 replica.load();
                 loop {
                     replica.evict_idle(std::time::Instant::now());
                     let now = summarizer::status_now();
                     replica.summarizers.expire(now, &mut replica.watches);
-                    let command = match rx.recv_timeout(replica.summarizers.sleep(now)) {
+                    let command = match inbox.next(replica.summarizers.sleep(now)) {
                         Ok(command) => command,
                         Err(mpsc::RecvTimeoutError::Timeout) => continue,
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -618,6 +622,9 @@ impl AppRead {
                     replica
                         .summarizers
                         .expire(summarizer::status_now(), &mut replica.watches);
+                    if command.caller_left() {
+                        continue;
+                    }
                     match command {
                         #[cfg(test)]
                         Command::FitProbe(clock, reply) => {
@@ -796,7 +803,8 @@ impl AppRead {
         rx
     }
 
-    /// Pause the replica before its next command until the sender is signalled or dropped.
+    /// Pause the replica until the sender is signalled or dropped. The pause
+    /// takes its turn among the reads ([`inbox`]).
     #[cfg(test)]
     pub(crate) async fn gate_thread(&self) -> mpsc::Sender<()> {
         let (started, waiting) = oneshot::channel();
@@ -808,8 +816,17 @@ impl AppRead {
 
     pub(crate) async fn activate(&self, key: &SessionRef) {
         let (tx, rx) = oneshot::channel();
+        let asked = std::time::Instant::now();
         if self.tx.send(Command::Activate(key.clone(), tx)).is_ok() {
             let _ = rx.await;
+        }
+        let waited = asked.elapsed();
+        if waited >= LONG_ACTIVATION {
+            tracing::info!(
+                session = %key.session,
+                waited_ms = %waited.as_millis(),
+                "ck-mc: session: a job waited for the app reads before it started"
+            );
         }
     }
 
