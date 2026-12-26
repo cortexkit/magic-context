@@ -593,3 +593,94 @@ fn empty_list_or_empty_history_needs_no_numbering() {
     assert_eq!(mapped.cut(), None);
     assert_eq!(mapped.rows[0].mid, "x");
 }
+
+/// A converted chat as the runner lists it now: `lost` is a prompt that
+/// OpenCode's conversion had dropped, so 0.49 never numbered it.
+fn list_with_a_restored_prompt() -> ImportList {
+    list(vec![
+        row("a", Some(1)),
+        row("b", Some(2)),
+        row("lost", Some(3)),
+        row("c", Some(4)),
+        row("d", Some(5)),
+        row("e", Some(6)),
+    ])
+}
+
+/// Third-Party Harnesses gives lost prompts back. Every summary written in
+/// OpenCode 2 after such a prompt then has numbers that are too low.
+#[test]
+fn a_restored_prompt_moves_the_summaries_after_it_to_their_messages() {
+    let db = snapshot();
+    summary(&db, "opencode2", 0, (1, "a"), (2, "b"));
+    summary(&db, "opencode2", 1, (3, "c"), (4, "d"));
+    for (ordinal, mid) in [(1, "a"), (2, "b"), (3, "c"), (4, "d"), (5, "e")] {
+        source_ordinal(&db, "opencode2", ordinal, mid);
+    }
+    let list = list_with_a_restored_prompt();
+    let positions = positions(&db, "opencode2", &list, None).unwrap();
+    assert_eq!(
+        bounds(&positions),
+        [(1, 2, "opencode2"), (4, 5, "opencode2")]
+    );
+    assert_eq!(positions.ordinal("opencode2", 2), Some(2));
+    assert_eq!(positions.ordinal("opencode2", 3), Some(4));
+    assert_eq!(positions.ordinal("opencode2", 5), Some(6));
+    assert_eq!(positions.cut(), Some((5, "d")));
+}
+
+/// The plugin's record can begin late in a long chat. A summary before it
+/// keeps its numbers where they fit, and one behind the prompt still moves.
+#[test]
+fn a_record_that_begins_late_is_enough_for_the_summaries_it_covers() {
+    let db = snapshot();
+    summary(&db, "opencode2", 0, (1, "a"), (2, "b"));
+    summary(&db, "opencode2", 1, (3, "c"), (4, "d"));
+    for (ordinal, mid) in [(3, "c"), (4, "d"), (5, "e")] {
+        source_ordinal(&db, "opencode2", ordinal, mid);
+    }
+    let list = list_with_a_restored_prompt();
+    let positions = positions(&db, "opencode2", &list, None).unwrap();
+    assert_eq!(
+        bounds(&positions),
+        [(1, 2, "opencode2"), (4, 5, "opencode2")]
+    );
+    assert_eq!(positions.ordinal("opencode2", 4), Some(5));
+}
+
+/// Without a usable record the summary's own message ids are proof enough of
+/// its place. A bare number is not placed at all rather than on the wrong row.
+#[test]
+fn without_a_record_a_summary_sits_at_its_own_messages() {
+    for conflicting in [false, true] {
+        let db = snapshot();
+        summary(&db, "opencode2", 0, (1, "a"), (2, "b"));
+        summary(&db, "opencode2", 1, (3, "c"), (4, "d"));
+        if conflicting {
+            // One message under two numbers: such a record can't be used.
+            source_ordinal(&db, "opencode", 3, "d");
+            source_ordinal(&db, "opencode2", 4, "d");
+        }
+        let list = list_with_a_restored_prompt();
+        let positions = positions(&db, "opencode2", &list, None).unwrap();
+        assert_eq!(
+            bounds(&positions),
+            [(1, 2, "opencode2"), (4, 5, "opencode2")]
+        );
+        assert_eq!(positions.ordinal("opencode2", 5), None);
+    }
+}
+
+/// Ids that contradict each other or aren't listed prove nothing.
+#[test]
+fn a_shifted_summary_without_proof_is_refused() {
+    for (start, end) in [("d", "c"), ("c", "gone"), ("gone", "d"), ("b", "d")] {
+        let db = snapshot();
+        summary(&db, "opencode2", 0, (1, "a"), (2, "b"));
+        summary(&db, "opencode2", 1, (3, start), (4, end));
+        assert_cause(
+            positions(&db, "opencode2", &list_with_a_restored_prompt(), None),
+            ListMismatchCause::OrdinalUnanchored,
+        );
+    }
+}
