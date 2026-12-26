@@ -600,6 +600,29 @@ fn a_record_that_begins_late_is_enough_for_the_summaries_it_covers() {
     assert_eq!(positions.ordinal("opencode2", 4), Some(5));
 }
 
+/// The runner's list leaves out an empty message. When a shifted summary ends
+/// on one, only the record says where it ends.
+#[test]
+fn the_record_places_a_shifted_summary_that_ends_on_an_unlisted_message() {
+    let db = snapshot();
+    summary(&db, "opencode2", 0, (1, "a"), (2, "b"));
+    summary(&db, "opencode2", 1, (3, "c"), (4, "empty"));
+    summary(&db, "opencode2", 2, (5, "d"), (5, "d"));
+    for (ordinal, mid) in [(1, "a"), (2, "b"), (3, "c"), (4, "empty"), (5, "d")] {
+        source_ordinal(&db, "opencode2", ordinal, mid);
+    }
+    let list = list_with_a_restored_prompt();
+    let positions = positions(&db, "opencode2", &list, None).unwrap();
+    assert_eq!(
+        bounds(&positions),
+        [
+            (1, 2, "opencode2"),
+            (4, 4, "opencode2"),
+            (5, 5, "opencode2")
+        ]
+    );
+}
+
 /// Without a usable record the summary's own message ids are proof enough of
 /// its place. A bare number is not placed at all rather than on the wrong row.
 #[test]
@@ -638,4 +661,42 @@ fn a_shifted_summary_without_proof_is_refused() {
             ListMismatchCause::OrdinalUnanchored,
         );
     }
+}
+
+/// A message that was removed after its summary was written leaves a gap in the
+/// stored numbers of an OpenCode 1 chat. The summaries keep their messages.
+#[test]
+fn an_opencode1_chat_with_a_gap_in_its_numbers_keeps_its_summaries_by_their_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("opencode.db");
+    v1_table(&database);
+    let list = list(vec![
+        row("m1", Some(1)),
+        row("m2", Some(2)),
+        row("m3", Some(3)),
+        row("tail", Some(4)),
+    ]);
+    for recorded in [false, true] {
+        let db = snapshot();
+        summary(&db, "opencode", 1, (1, "m1"), (3, "m2"));
+        summary(&db, "opencode", 2, (4, "m3"), (4, "m3"));
+        if recorded {
+            for (ordinal, mid) in [(1, "m1"), (2, "m2"), (3, "m3")] {
+                source_ordinal(&db, "opencode", ordinal, mid);
+            }
+        }
+        let mapped = positions(&db, "opencode2", &list, Some(&database)).unwrap();
+        assert_eq!(bounds(&mapped), [(1, 2, "opencode"), (3, 3, "opencode")]);
+        // Only the record can place a bare number.
+        assert_eq!(mapped.ordinal("opencode", 3), recorded.then_some(3));
+    }
+
+    // The ids are in another order than the chat, so nothing proves the place.
+    let db = snapshot();
+    summary(&db, "opencode", 1, (1, "m2"), (3, "m1"));
+    summary(&db, "opencode", 2, (4, "m3"), (4, "m3"));
+    assert_cause(
+        positions(&db, "opencode2", &list, Some(&database)),
+        ListMismatchCause::OrdinalUnanchored,
+    );
 }
