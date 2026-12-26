@@ -791,6 +791,50 @@ describe("migrateOpenCodeSessionToPi — token & magic-context bridging", () => 
         expect(rows[1]!.start).toBeGreaterThan(rows[0]!.end);
     });
 
+    it("stores the copied history under Oh My Pi's label, also over rows an older version left", () => {
+        const db = makeDb();
+        const { sessionId } = insertSyntheticSession(db);
+        const ck = makeCortexkitDb();
+        const insertCompartment = ck.prepare(
+            "INSERT INTO compartments (session_id, sequence, start_message, end_message, start_message_id, end_message_id, title, content, created_at, harness) VALUES (?, 0, 1, 3, 'msg_1', 'msg_2', ?, 'summary', 5, ?)",
+        );
+        const insertFact = ck.prepare(
+            "INSERT INTO session_facts (session_id, category, content, created_at, updated_at, harness) VALUES (?, 'NAMING', ?, 1, 1, ?)",
+        );
+        insertCompartment.run(sessionId, "Source", "opencode");
+        insertFact.run(sessionId, "Source", "opencode");
+        // An interrupted run whose files were lost keeps its journal row, and the next
+        // run uses the same chat id again.
+        const root = tempDir();
+        const key = migrationKeyFor(sessionId, "omp");
+        insertCompartment.run("omp-session", "Older run", "pi");
+        insertFact.run("omp-session", "Older run", "pi");
+        ck.prepare(
+            "INSERT INTO migration_pending VALUES (?, ?, 'omp', 'omp-session', ?, ?, '', 'db_committed', 1)",
+        ).run(key, sessionId, join(root, "final.jsonl"), join(root, "stage.jsonl"));
+
+        const result = migrateOpenCodeSessionToPi({
+            db,
+            cortexkitDb: ck,
+            sessionId,
+            targetHarness: "omp",
+            piSessionsRoot: join(root, "sessions"),
+        });
+        expect(result.piSessionId).toBe("omp-session");
+        expect(
+            ck
+                .prepare(
+                    `SELECT title AS text, harness FROM compartments WHERE session_id = 'omp-session'
+                     UNION ALL
+                     SELECT content, harness FROM session_facts WHERE session_id = 'omp-session'`,
+                )
+                .all(),
+        ).toEqual([
+            { text: "Source", harness: "omp" },
+            { text: "Source", harness: "omp" },
+        ]);
+    });
+
     it("still drops a summary that starts before the migrated messages", () => {
         const db = makeDb();
         const { sessionId } = insertSyntheticSession(db);

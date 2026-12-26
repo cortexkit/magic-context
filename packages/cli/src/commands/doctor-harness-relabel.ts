@@ -26,3 +26,71 @@ export function reportUnresolvedHarnessRelabel(args: {
     for (const line of rest) args.detail(line);
     return true;
 }
+
+const MIGRATED_HISTORY_TABLES = ["compartments", "session_facts"] as const;
+
+/**
+ * Oh My Pi chats whose copied history carries Pi's label. `doctor migrate --to omp`
+ * once stored it that way, and search by meaning only reads history whose label
+ * matches the harness that opened the chat. `session_projects` records that
+ * harness. A chat that Pi has opened too is left alone, because its rows can be
+ * Pi's own.
+ */
+const OMP_CHATS_WITH_PI_HISTORY_SQL = `
+    SELECT sp.session_id AS id FROM session_projects sp
+     WHERE sp.harness = 'omp'
+       AND NOT EXISTS (
+           SELECT 1 FROM session_projects other
+            WHERE other.session_id = sp.session_id AND other.harness = 'pi'
+       )
+       AND (${MIGRATED_HISTORY_TABLES.map(
+           (table) =>
+               `EXISTS (SELECT 1 FROM ${table} t WHERE t.session_id = sp.session_id AND t.harness = 'pi')`,
+       ).join(" OR ")})`;
+
+/**
+ * Give the history of migrated Oh My Pi chats the right label when `fix` is set,
+ * otherwise only report it. The summaries then get their search vectors in the
+ * next background run. Returns the number of affected chats.
+ */
+export function repairMigratedOmpHistoryLabels(args: {
+    db: Pick<Database, "prepare" | "exec">;
+    fix: boolean;
+    warn: (message: string) => void;
+    info: (message: string) => void;
+}): number {
+    const { db } = args;
+    const read = () =>
+        (db.prepare(OMP_CHATS_WITH_PI_HISTORY_SQL).all() as Array<{ id: string }>).map(
+            (row) => row.id,
+        );
+    if (!args.fix) {
+        const count = read().length;
+        if (count > 0) {
+            args.warn(
+                `${count} chat(s) migrated to Oh My Pi can't be found by meaning in ctx_search, because their history is labelled as Pi's. Run doctor --fix to repair them.`,
+            );
+        }
+        return count;
+    }
+    db.exec("BEGIN IMMEDIATE");
+    try {
+        const ids = read();
+        for (const table of MIGRATED_HISTORY_TABLES) {
+            const relabel = db.prepare(
+                `UPDATE ${table} SET harness = 'omp' WHERE session_id = ? AND harness = 'pi'`,
+            );
+            for (const id of ids) relabel.run(id);
+        }
+        db.exec("COMMIT");
+        if (ids.length > 0) {
+            args.info(
+                `Repaired the history label of ${ids.length} chat(s) migrated to Oh My Pi. ctx_search finds them by meaning after the next background run.`,
+            );
+        }
+        return ids.length;
+    } catch (error) {
+        db.exec("ROLLBACK");
+        throw error;
+    }
+}

@@ -28,7 +28,7 @@ export interface MigrateOpenCodeSessionToPiOptions {
      * Magic Context shared-DB handle (`~/.local/share/cortexkit/magic-context/context.db`).
      * The migrator reads source compartments + facts under
      * `harness='opencode'` keyed by source session_id and writes copies
-     * keyed by the new Pi session_id under `harness='pi'`. When omitted,
+     * keyed by the new session_id under the target harness. When omitted,
      * the migrator opens the canonical path read-write.
      *
      * Pass `null` explicitly to skip the cortexkit copy entirely (the
@@ -46,8 +46,9 @@ export interface MigrateOpenCodeSessionToPiOptions {
     provider?: string;
     modelId?: string;
     /**
-     * Target harness recorded in the migration journal key. Defaults to "pi";
-     * pass "omp" when the session JSONL is written into OMP's sessions root.
+     * Target harness recorded in the migration journal key and on the copied
+     * compartments and facts. Defaults to "pi"; pass "omp" when the session JSONL
+     * is written into OMP's sessions root.
      */
     targetHarness?: "pi" | "omp";
 }
@@ -1094,6 +1095,8 @@ function copyMagicContextState(args: {
     cortexkitDb: DatabaseLike;
     sourceSessionId: string;
     piSessionId: string;
+    /** The label the target registers its sessions under. Search by meaning matches on it. */
+    targetHarness: "pi" | "omp";
     messageIdToFirstPiEntryId: Map<string, string>;
     messageIdToLastPiEntryId: Map<string, string>;
     orderedSourceMessageIds: readonly string[];
@@ -1183,7 +1186,7 @@ function copyMagicContextState(args: {
 
     // Defer all writes into a single transaction the caller runs AFTER the Pi
     // JSONL file persists. Insert compartments + facts under
-    // (harness='pi', session_id=<new>). The shared DB schema includes
+    // (harness=<target>, session_id=<new>). The shared DB schema includes
     // `harness TEXT NOT NULL DEFAULT 'opencode'` on both tables, and
     // (session_id, sequence) is UNIQUE on compartments.
     const commit = (journalKey?: string) => {
@@ -1194,13 +1197,13 @@ function copyMagicContextState(args: {
        start_message_id, end_message_id, title, content,
        p1, p2, p3, p4, importance, episode_type, legacy,
        created_at, harness
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pi')`,
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         );
         const insertFact = stmt(
             args.cortexkitDb,
             `INSERT INTO session_facts (
        session_id, category, content, created_at, updated_at, harness
-     ) VALUES (?, ?, ?, ?, ?, 'pi')`,
+     ) VALUES (?, ?, ?, ?, ?, ?)`,
         );
         args.cortexkitDb.exec("BEGIN IMMEDIATE");
         try {
@@ -1209,15 +1212,15 @@ function copyMagicContextState(args: {
             // before the staged file reached its final path) leaves rows under
             // it. Replacing any prior rows for this session inside the same
             // transaction keeps the replay idempotent — no UNIQUE collision on
-            // compartments(session_id, sequence), no duplicated facts.
-            stmt(
-                args.cortexkitDb,
-                "DELETE FROM compartments WHERE session_id = ? AND harness = 'pi'",
-            ).run(args.piSessionId);
-            stmt(
-                args.cortexkitDb,
-                "DELETE FROM session_facts WHERE session_id = ? AND harness = 'pi'",
-            ).run(args.piSessionId);
+            // compartments(session_id, sequence), no duplicated facts. The id was
+            // made for this migration, so every row under it is replaced, also one
+            // that an older version stored with another harness label.
+            stmt(args.cortexkitDb, "DELETE FROM compartments WHERE session_id = ?").run(
+                args.piSessionId,
+            );
+            stmt(args.cortexkitDb, "DELETE FROM session_facts WHERE session_id = ?").run(
+                args.piSessionId,
+            );
             for (const c of remappedCompartments) {
                 insertCompartment.run(
                     args.piSessionId,
@@ -1241,10 +1244,18 @@ function copyMagicContextState(args: {
                     c.episode_type,
                     c.legacy,
                     args.now,
+                    args.targetHarness,
                 );
             }
             for (const f of sourceFacts) {
-                insertFact.run(args.piSessionId, f.category, f.content, f.created_at, f.updated_at);
+                insertFact.run(
+                    args.piSessionId,
+                    f.category,
+                    f.content,
+                    f.created_at,
+                    f.updated_at,
+                    args.targetHarness,
+                );
             }
             if (journalKey !== undefined) {
                 // Advance the journal phase INSIDE this transaction: the sweep's
@@ -1539,6 +1550,7 @@ export function migrateOpenCodeSessionToPi(
                 cortexkitDb,
                 sourceSessionId: session.id,
                 piSessionId,
+                targetHarness,
                 messageIdToFirstPiEntryId: buildResult.messageIdToFirstPiEntryId,
                 messageIdToLastPiEntryId: buildResult.messageIdToLastPiEntryId,
                 orderedSourceMessageIds: buildResult.orderedSourceMessageIds,

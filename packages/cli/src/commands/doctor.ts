@@ -26,6 +26,7 @@ import {
     runV22BackfillCommands,
     type V22BackfillCommandArgs,
 } from "../lib/v22-backfill-commands";
+import { repairMigratedOmpHistoryLabels } from "./doctor-harness-relabel";
 import { diagnoseIdentitySplits } from "./doctor-identity-splits";
 import { runDoctor as runOmpDoctor } from "./doctor-omp";
 import { runDoctor as runOpenCodeDoctor } from "./doctor-opencode";
@@ -120,6 +121,20 @@ export async function runDoctor(options: RunDoctorOptions): Promise<number> {
             // should be visible, but must not abort the whole doctor run.
             log.warn(
                 `Session-migration recovery sweep failed: ${
+                    error instanceof Error ? error.message : String(error)
+                }`,
+            );
+        }
+        try {
+            repairMigratedOmpHistoryLabels({
+                db: sweepDb,
+                fix: Boolean(options.fix || options.force),
+                warn: log.warn,
+                info: log.info,
+            });
+        } catch (error) {
+            log.warn(
+                `Could not check the history labels of chats migrated to Oh My Pi: ${
                     error instanceof Error ? error.message : String(error)
                 }`,
             );
