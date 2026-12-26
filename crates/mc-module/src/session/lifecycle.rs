@@ -107,6 +107,7 @@ impl Session {
             seq: 0,
             summaries: Summaries::default(),
             summaries_unread: false,
+            reverted_summaries: None,
             head_summaries: None,
             baseline: None,
             next_baseline: None,
@@ -630,6 +631,7 @@ impl Session {
             signed_floor: self.signed_floor.clone(),
             numbers_unknown_tags: self.numbers_unknown_tags.clone(),
             summary_witness: self.witness.clone(),
+            reverted_summaries: self.reverted_summaries,
         }
     }
 
@@ -686,6 +688,8 @@ impl Session {
         self.clock_note = durable.clock_note;
         self.cut = durable.cut;
         self.witness = durable.summary_witness;
+        self.reverted_summaries = durable.reverted_summaries;
+        self.leave_out_reverted();
         self.pruned_turns = durable.pruned_turns;
         self.caveman = durable.caveman;
         self.drain = durable.drain;

@@ -5,6 +5,24 @@
 use super::*;
 use cortexkit_role_compaction::read::Entry;
 
+/// Summaries a revert took from a chat while `mc.db` could not delete their
+/// rows: those from `sequence` on. The next summary takes that number again,
+/// so they go in the transaction that stores it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RevertedSummaries {
+    sequence: i64,
+    /// The `created_at` of the first of them. A process can end after the
+    /// next summary was stored and before this record was cleared; the row
+    /// then has another time, and is not to be taken for the reverted one.
+    created_at: i64,
+}
+
+impl RevertedSummaries {
+    pub(super) fn sequence(self) -> i64 {
+        self.sequence
+    }
+}
+
 /// Whether `entries` hold the message `mid` at `ordinal`.
 fn holds(entries: &[Entry], mid: &str, ordinal: i64) -> bool {
     entries
@@ -194,7 +212,26 @@ impl Session {
     /// Hold `summaries`, every row `mc.db` has of the session.
     pub(crate) fn take_summaries(&mut self, summaries: Vec<StoredCompartment>) {
         self.summaries.replace(summaries);
+        self.leave_out_reverted();
         self.app_projection.summaries_dirty = true;
+    }
+
+    /// Do not hold summaries a revert took away whose rows `mc.db` still has.
+    pub(super) fn leave_out_reverted(&mut self) {
+        let Some(reverted) = self.reverted_summaries else {
+            return;
+        };
+        let first = self
+            .summaries
+            .partition_point(|summary| summary.sequence < reverted.sequence);
+        let Some(row) = self.summaries.get(first) else {
+            return;
+        };
+        if row.sequence == reverted.sequence && row.created_at == reverted.created_at {
+            self.summaries.truncate(first);
+        } else {
+            self.reverted_summaries = None;
+        }
     }
 
     /// Every summary's index entry, oldest first.
@@ -284,20 +321,27 @@ impl Session {
         else {
             return;
         };
-        let sequence = self.summaries[first].sequence;
+        let reverted = RevertedSummaries {
+            sequence: self.summaries[first].sequence,
+            created_at: self.summaries[first].created_at,
+        };
+        let sequence = reverted.sequence;
         let shown = self.baseline.is_some()
             || self
                 .latest
                 .as_ref()
                 .is_some_and(|view| view.edits.iter().any(|edit| head::is_head(&edit.op)));
         if let Some(db) = &self.db {
-            if let Err(error) =
-                db.delete_compartments_from(&self.key.harness, &self.key.session, sequence)
-            {
+            let deleted =
+                db.delete_compartments_from(&self.key.harness, &self.key.session, sequence);
+            // An earlier revert's rows come after these, so this delete
+            // covers them, or has to wait together with them.
+            self.reverted_summaries = deleted.is_err().then_some(reverted);
+            if let Err(error) = deleted {
                 tracing::warn!(
                     session = %self.key.session,
                     %error,
-                    "ck-mc: session: deleting reverted summaries failed"
+                    "ck-mc: session: deleting reverted summaries failed; they go when the next summary is stored"
                 );
             }
         }

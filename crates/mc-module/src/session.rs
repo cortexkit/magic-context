@@ -273,6 +273,8 @@ pub struct Session {
     /// none, or only the newest after it was freed while quiet. Nothing
     /// runs on it until a read succeeds ([`Session::summaries_ready`]).
     summaries_unread: bool,
+    /// Reverted summaries whose rows are still in `mc.db`.
+    reverted_summaries: Option<RevertedSummaries>,
     /// What newer summaries add to the history head, kept from the last view
     /// build until the summaries or the baseline's summary items change.
     head_summaries: Option<HeadSummaries>,
@@ -1472,6 +1474,7 @@ pub use reminders::ReminderRecords;
 pub(crate) mod render_failed;
 pub(crate) mod stand_in;
 mod summaries;
+pub use summaries::RevertedSummaries;
 mod summarizer;
 pub(crate) mod summary_route_retry;
 mod tools;

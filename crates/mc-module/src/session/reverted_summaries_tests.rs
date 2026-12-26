@@ -1,0 +1,219 @@
+//! A revert takes summaries away. When `mc.db` can't delete their rows then,
+//! the next summary, which takes the first of their numbers, has to.
+
+use super::*;
+
+const REFUSE: &str = "CREATE TRIGGER refuse BEFORE DELETE ON compartments
+    BEGIN SELECT RAISE(ABORT, 'the disk is full'); END;";
+const ALLOW: &str = "DROP TRIGGER refuse;";
+
+struct Chat {
+    session: Session,
+    client: Client,
+    settings: Settings,
+    db: Arc<ContextDb>,
+    _dir: tempfile::TempDir,
+}
+
+impl Chat {
+    /// Twelve messages, the first six in summaries 0, 1 and 2.
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(ContextDb::create_for_tests(&dir.path().join("mc.db")).unwrap());
+        let (mut session, client, _, _, settings) = fixture();
+        session.db = Some(Arc::clone(&db));
+        let entries: Vec<_> = (1..=12).map(|n| text(n, &format!("m{n}"))).collect();
+        *client.entries.lock().unwrap() = entries.clone();
+        session.index.extend_counted(entries, None);
+        session.index_ready = true;
+        for sequence in 0..3_i64 {
+            let start = sequence * 2 + 1;
+            db.with_connection(|conn| {
+                conn.execute(
+                    "INSERT INTO compartments (session_id, harness, sequence, start_message, end_message,
+                        start_message_id, end_message_id, title, content, p1, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'm' || ?4, 'm' || ?5, 'Old', 'Old', 'Old', 1)",
+                    rusqlite::params![
+                        session.key.session,
+                        session.key.harness,
+                        sequence,
+                        start,
+                        start + 1
+                    ],
+                )
+            })
+            .unwrap();
+        }
+        assert!(session.load_summaries());
+        Self {
+            session,
+            client,
+            settings,
+            db,
+            _dir: dir,
+        }
+    }
+
+    fn sql(&self, sql: &str) {
+        self.db
+            .with_connection(|conn| conn.execute_batch(sql))
+            .unwrap();
+    }
+
+    /// Revert the messages from `ordinal` on while no summary can be deleted.
+    fn revert_undeleted(&mut self, ordinal: u64) {
+        self.sql(REFUSE);
+        self.session.invalidate_transcript_from(ordinal);
+        self.sql(ALLOW);
+    }
+
+    /// The next run summarized messages `from` to `through`.
+    async fn summarize(&mut self, from: u64, through: u64, now: i64) {
+        let entries = self.client.entries.lock().unwrap().clone();
+        let compartment = serde_json::from_value(serde_json::json!({
+            "sequence": self.session.summaries.len(), "start_message": from, "end_message": through,
+            "start_message_id": format!("m{from}"), "end_message_id": format!("m{through}"),
+            "title": "New", "content": "New", "p1": "New"
+        }))
+        .unwrap();
+        let summarized = run::Summarized {
+            telemetry: None,
+            validated: crate::summary::validate::ValidatedChunk {
+                compartments: vec![compartment],
+                ..Default::default()
+            },
+            source: run::PublicationSource::new(from, through + 1, &entries),
+            publication: None,
+            continuation: None,
+        };
+        self.session
+            .summary_finished(&self.client, &self.settings, Ok(Some(summarized)), now)
+            .await;
+    }
+
+    /// What `mc.db` holds: each summary's number and title.
+    fn rows(&self) -> Vec<(i64, String)> {
+        self.db
+            .compartments(&self.session.key.harness, &self.session.key.session)
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.sequence, row.title))
+            .collect()
+    }
+
+    /// The numbers of the summaries the session holds.
+    fn held(&self) -> Vec<i64> {
+        self.session
+            .summaries
+            .iter()
+            .map(|summary| summary.sequence)
+            .collect()
+    }
+
+    /// Start the session again from `saved`, as text, over the same `mc.db`.
+    fn restart(&mut self, saved: &str) {
+        let (mut session, _, _, _, _) = fixture();
+        session.db = Some(Arc::clone(&self.db));
+        assert!(session.load_summaries());
+        session.restore(serde_json::from_str(saved).unwrap());
+        self.session = session;
+    }
+
+    fn saved(&self) -> String {
+        serde_json::to_string(&self.session.durable()).unwrap()
+    }
+}
+
+fn rows(expected: &[(i64, &str)]) -> Vec<(i64, String)> {
+    expected
+        .iter()
+        .map(|(sequence, title)| (*sequence, (*title).to_owned()))
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_next_summary_deletes_what_the_revert_could_not() {
+    let mut chat = Chat::new();
+    chat.revert_undeleted(4);
+    assert_eq!(chat.held(), [0]);
+    assert_eq!(chat.rows().len(), 3, "the delete failed");
+    // Read from `mc.db` again, as after a quiet time: the revert stands.
+    assert!(chat.session.load_summaries());
+    assert_eq!(chat.held(), [0]);
+
+    chat.summarize(3, 4, 100).await;
+    assert!(!chat.session.has_pending_publication());
+    assert_eq!(chat.rows(), rows(&[(0, "Old"), (1, "New")]));
+    assert_eq!(chat.held(), [0, 1]);
+    chat.summarize(5, 6, 200).await;
+    assert_eq!(chat.rows(), rows(&[(0, "Old"), (1, "New"), (2, "New")]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restart_does_not_bring_reverted_summaries_back() {
+    let mut chat = Chat::new();
+    chat.revert_undeleted(4);
+    let saved = chat.saved();
+    chat.restart(&saved);
+    assert_eq!(chat.held(), [0]);
+    chat.summarize(3, 4, 100).await;
+    assert_eq!(chat.rows(), rows(&[(0, "Old"), (1, "New")]));
+}
+
+/// The new summary is stored in one file and the end of the revert saved in
+/// another, so a process can end in between.
+#[tokio::test(start_paused = true)]
+async fn a_restart_keeps_the_summary_that_replaced_a_reverted_one() {
+    let mut chat = Chat::new();
+    chat.revert_undeleted(4);
+    let saved = chat.saved();
+    chat.summarize(3, 4, 100).await;
+    chat.restart(&saved);
+    assert_eq!(chat.held(), [0, 1]);
+    chat.summarize(5, 6, 200).await;
+    assert_eq!(chat.rows(), rows(&[(0, "Old"), (1, "New"), (2, "New")]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_later_revert_reaches_further_back() {
+    for second_fails in [true, false] {
+        let mut chat = Chat::new();
+        chat.revert_undeleted(5);
+        assert_eq!(chat.held(), [0, 1]);
+        if second_fails {
+            chat.revert_undeleted(3);
+        } else {
+            chat.session.invalidate_transcript_from(3);
+            assert_eq!(chat.rows(), rows(&[(0, "Old")]), "both are deleted now");
+            assert!(chat.session.durable().reverted_summaries.is_none());
+        }
+        chat.summarize(3, 4, 100).await;
+        assert_eq!(
+            chat.rows(),
+            rows(&[(0, "Old"), (1, "New")]),
+            "{second_fails}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_summary_that_cannot_be_stored_leaves_the_delete_owed() {
+    let mut chat = Chat::new();
+    chat.revert_undeleted(4);
+    chat.sql(
+        "CREATE TRIGGER full BEFORE INSERT ON compartments
+             BEGIN SELECT RAISE(ABORT, 'the disk is full'); END;",
+    );
+    chat.summarize(3, 4, 100).await;
+    assert!(chat.session.has_pending_publication());
+    assert_eq!(
+        chat.rows(),
+        rows(&[(0, "Old"), (1, "Old"), (2, "Old")]),
+        "both happen or neither"
+    );
+    chat.sql("DROP TRIGGER full;");
+    chat.session
+        .retry_summary_publication(&chat.client, 200)
+        .await;
+    assert_eq!(chat.rows(), rows(&[(0, "Old"), (1, "New")]));
+}

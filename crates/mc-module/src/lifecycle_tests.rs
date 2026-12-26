@@ -146,6 +146,8 @@ mod head_cache_differential_tests;
 
 #[path = "session/held_summaries_tests.rs"]
 mod held_summaries_tests;
+#[path = "session/reverted_summaries_tests.rs"]
+mod reverted_summaries_tests;
 
 #[path = "session/summaries_index_review_tests.rs"]
 mod summaries_index_review_tests;

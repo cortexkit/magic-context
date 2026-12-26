@@ -222,6 +222,11 @@ pub struct Durable {
     /// saved text while there is none; an older build ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary_witness: Option<crate::session::stand_in::SummaryWitness>,
+    /// The summaries a revert took from the chat whose rows `mc.db` could not
+    /// delete then. Left out of the saved text while there are none, so other
+    /// sessions' rows don't change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reverted_summaries: Option<crate::session::RevertedSummaries>,
 }
 
 impl Durable {

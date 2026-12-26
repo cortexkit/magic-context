@@ -1399,6 +1399,7 @@ impl Session {
                 &publication.result.validated.compartments,
                 publication.result.publication.as_ref(),
                 &publication.recall,
+                self.reverted_summaries.map(|reverted| reverted.sequence()),
                 now_ms,
             )?;
             if let Some(telemetry) = &publication.result.telemetry {
@@ -1430,6 +1431,8 @@ impl Session {
         } = summarized;
         self.note_stretch_check();
         self.no_progress = None;
+        // Stored together with these summaries, the delete is done.
+        self.reverted_summaries = None;
         self.app_projection.summaries_dirty = true;
         self.summaries
             .extend(validated.compartments.iter().map(|compartment| {

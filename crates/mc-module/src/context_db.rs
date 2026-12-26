@@ -851,11 +851,16 @@ impl ContextDb {
             compartments,
             publication,
             recall,
+            None,
             now_ms,
         )
         .map(|stored| stored.candidates)
     }
 
+    /// [`Self::publish_summaries`], after deleting the session's summaries
+    /// from the sequence `reverted_from` on in the same transaction: a revert
+    /// took them, and their delete failed then.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn publish_summaries_with_receipt(
         &self,
         harness: &str,
@@ -863,12 +868,17 @@ impl ContextDb {
         compartments: &[ValidatedCompartment],
         publication: Option<&turn_one::Publication>,
         recall: &Recall,
+        reverted_from: Option<i64>,
         now_ms: i64,
     ) -> Result<PublishedSummaries, String> {
         let mut connection = self.lock();
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
+        if let Some(sequence) = reverted_from {
+            Self::delete_compartments_in(&transaction, harness, session, sequence)
+                .map_err(|error| error.to_string())?;
+        }
         let mut ids = Vec::with_capacity(compartments.len());
         {
             let mut insert = transaction
@@ -1386,24 +1396,35 @@ impl ContextDb {
     ) -> Result<(), String> {
         self.with_connection(|conn| -> rusqlite::Result<()> {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            // An event without a compartment id cannot be attributed to
-            // one of the summaries being removed.
-            tx.execute(
-                "DELETE FROM compartment_events WHERE session_id = ?1 AND harness = ?2
-                  AND compartment_id IN (SELECT id FROM compartments
-                   WHERE session_id = ?1 AND harness = ?2 AND sequence >= ?3)",
-                params![session, harness, sequence],
-            )?;
-            tx.execute(
-                "DELETE FROM compartments WHERE session_id = ?1 AND harness = ?2 AND sequence >= ?3",
-                params![session, harness, sequence],
-            )?;
-            tx.execute(
-                "DELETE FROM history_stretches WHERE session_id = ?1 AND harness = ?2 AND last_sequence >= ?3",
-                params![session, harness, sequence],
-            )?;
+            Self::delete_compartments_in(&tx, harness, session, sequence)?;
             tx.commit()
-        }).map_err(|error| error.to_string())
+        })
+        .map_err(|error| error.to_string())
+    }
+
+    fn delete_compartments_in(
+        tx: &Connection,
+        harness: &str,
+        session: &str,
+        sequence: i64,
+    ) -> rusqlite::Result<()> {
+        // An event without a compartment id cannot be attributed to
+        // one of the summaries being removed.
+        tx.execute(
+            "DELETE FROM compartment_events WHERE session_id = ?1 AND harness = ?2
+              AND compartment_id IN (SELECT id FROM compartments
+               WHERE session_id = ?1 AND harness = ?2 AND sequence >= ?3)",
+            params![session, harness, sequence],
+        )?;
+        tx.execute(
+            "DELETE FROM compartments WHERE session_id = ?1 AND harness = ?2 AND sequence >= ?3",
+            params![session, harness, sequence],
+        )?;
+        tx.execute(
+            "DELETE FROM history_stretches WHERE session_id = ?1 AND harness = ?2 AND last_sequence >= ?3",
+            params![session, harness, sequence],
+        )?;
+        Ok(())
     }
 
     #[cfg(not(feature = "context-db-timing"))]
