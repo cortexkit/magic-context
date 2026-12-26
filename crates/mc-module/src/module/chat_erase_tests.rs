@@ -203,6 +203,129 @@ fn reviewed_chats_in(db: &ContextDb, sessions: Option<&std::path::Path>) -> rece
     removal
 }
 
+/// Save what a Setup of the chat in `project` leaves in `sessions.db`.
+fn set_up_in(module: &Module<crate::transport::SubcRunnerClient>, session: &str, project: &str) {
+    let state = crate::store::Durable {
+        preset: Some(Preset::Head.as_str().into()),
+        setup_scope: Some(crate::store::SetupScope {
+            project: Some(crate::route::Project {
+                id: project.into(),
+                root: "/work".into(),
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let key = SessionRef::new("thalamus-harness", "opencode", session);
+    module.serving_store().unwrap().save(&key, &state).unwrap();
+}
+
+/// `session_projects` names the project of a chat's newest summary. A chat
+/// that went on in another project since is no part of the removal, and one
+/// that has no summary yet is. The answer is the same just before deleting.
+#[tokio::test]
+async fn project_removal_goes_by_the_project_a_chat_is_set_up_in_now() {
+    let dir = tempfile::tempdir().unwrap();
+    let module = module_in(dir.path());
+    let db = module.inner.db.clone().unwrap();
+    db.with_connection(|conn| {
+        for session in ["went-on", "no-state", "moves-on"] {
+            conn.execute(
+                "INSERT INTO session_projects(session_id,harness,project_path,updated_at)
+                 VALUES (?1,'opencode','pj-remove',1)",
+                [session],
+            )
+            .unwrap();
+        }
+        for session in ["went-on", "no-state", "moves-on", "no-summary"] {
+            conn.execute(
+                "INSERT INTO notes(type,status,content,harness,session_id,project_path,created_at,updated_at)
+                 VALUES ('session','active','A note.','opencode',?1,'pj-remove',1,1)",
+                [session],
+            )
+            .unwrap();
+        }
+        crate::search::messages::index(
+            conn,
+            "opencode",
+            "no-summary",
+            &crate::storage_name::chat_tests::entries(1..=3),
+        )
+        .unwrap();
+    });
+    set_up_in(&module, "went-on", "pj-other");
+    set_up_in(&module, "moves-on", "pj-remove");
+    set_up_in(&module, "no-summary", "pj-remove");
+
+    let sessions = dir.path().join("sessions.db");
+    let review = project_removal::review(
+        &db,
+        Some(&sessions),
+        "pj-remove",
+        BOX_ID,
+        State::Disabled,
+        100,
+    )
+    .unwrap();
+    let group = review["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|group| group["group"] == "chats")
+        .unwrap();
+    let listed: Vec<_> = group["chats"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|chat| chat["session_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(listed, ["moves-on", "no-state", "no-summary"]);
+    assert_eq!(group["counts"]["chats"], 3);
+    assert_eq!(group["counts"]["notes_in_chats"], 3);
+
+    let removal = receipt::Receipt {
+        removal_id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+        project_id: "pj-remove".into(),
+        removed_at_ms: 101,
+        owners: vec![receipt::Owner {
+            computer: BOX_ID.into(),
+            module: crate::MODULE_ID.into(),
+            scope: Scope::ThisComputer,
+            review_digest: review["review_digest"].as_str().unwrap().into(),
+            selected: vec!["chats".into()],
+            shared_with: None,
+        }],
+    };
+    project_removal::local::apply_with_sharing(&db, &removal, BOX_ID, 101, || false).unwrap();
+    set_up_in(&module, "moves-on", "pj-other");
+    module
+        .erase_reviewed_project_chats(&db, &removal, BOX_ID)
+        .await
+        .unwrap();
+    assert_eq!(chat_progress(&db), ("done".into(), 2, 1));
+    db.with_connection(|conn| {
+        let kept: Vec<String> = conn
+            .prepare("SELECT session_id FROM notes ORDER BY session_id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(kept, ["moves-on", "went-on"]);
+        assert_eq!(
+            crate::storage_name::chat_tests::rows_of(conn, "no-summary"),
+            0
+        );
+    });
+    let store = module.serving_store().unwrap();
+    let saved = |session: &str| {
+        store
+            .has_rows(&SessionRef::new("thalamus-harness", "opencode", session))
+            .unwrap()
+    };
+    assert!(saved("went-on") && saved("moves-on") && !saved("no-summary"));
+}
+
 fn chat_fixture() -> (
     tempfile::TempDir,
     ContextDb,

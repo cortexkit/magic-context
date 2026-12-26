@@ -1,9 +1,12 @@
-//! Enumerate project-owned rows. Chat ownership starts at `session_projects`,
-//! never at a session's folder, suffix, or last recorded runner.
+//! Enumerate project-owned rows. A chat belongs to the project its last Setup
+//! named, saved in `sessions.db`; a chat without that belongs to the project
+//! `session_projects` names, which is written only with a summary and can be
+//! older ([`chat_projects`]). A session's folder, suffix or last recorded
+//! runner never decides.
 
 use rusqlite::types::ValueRef;
 use rusqlite::{params, Connection, Row};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::{json, Chat, Digest, Group, Item, Scope, Sha256, Value};
 use crate::retire::tables::{self, Scope as ChatScope};
@@ -279,19 +282,77 @@ pub(super) fn record_order(kind: &str) -> usize {
         .unwrap_or(usize::MAX)
 }
 
+/// The project each chat belongs to now, by harness and session id; `None`
+/// when its saved states name different ones. With `session`, only the chats
+/// that have this id.
+///
+/// The project saved by the chat's last Setup wins over `session_projects`,
+/// whose row is written with a chat's summaries: a chat that went on in
+/// another project keeps its old row until its next summary, and one without
+/// a summary has none.
+fn chat_projects(
+    context: &Connection,
+    sessions: Option<&Connection>,
+    session: Option<&str>,
+) -> rusqlite::Result<BTreeMap<(String, String), Option<String>>> {
+    let mut projects: BTreeMap<(String, String), Option<String>> = context
+        .prepare(
+            "SELECT harness, session_id, project_path FROM session_projects
+              WHERE ?1 IS NULL OR session_id = ?1",
+        )?
+        .query_map([session], |row| {
+            Ok(((row.get(0)?, row.get(1)?), row.get(2)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let Some(sessions) = sessions else {
+        return Ok(projects);
+    };
+    // A fleet join gives a project a new id in `mc.db` only.
+    let joined = crate::legacy_projects::joins::project_aliases(context).unwrap_or_default();
+    let mut saved = BTreeMap::<(String, String), BTreeSet<String>>::new();
+    let mut states = sessions.prepare(
+        "SELECT harness, session, project FROM (
+             SELECT harness, session, CASE WHEN json_valid(state)
+                    THEN json_extract(state, '$.setup_scope.project.id') END AS project
+               FROM sessions WHERE ?1 IS NULL OR session = ?1)
+          WHERE project IS NOT NULL",
+    )?;
+    let mut rows = states.query([session])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(2)?;
+        let id = joined.get(&id).cloned().unwrap_or(id);
+        saved
+            .entry((row.get(0)?, row.get(1)?))
+            .or_default()
+            .insert(id);
+    }
+    for ((harness, session), named) in saved {
+        // The state a chat left under the name it had before a move is no
+        // chat of its own; it goes with the chat that has the name now.
+        if crate::retire::move_records::name_left(context, &harness, &session)? {
+            continue;
+        }
+        let mut named = named.into_iter();
+        let only = named.next().filter(|_| named.next().is_none());
+        projects.insert((harness, session), only);
+    }
+    Ok(projects)
+}
+
+/// The project's chats that a removal offers, and the session ids another
+/// chat has too: one left out here, or one of another project. Tables that
+/// know a chat by its id alone can't tell those chats apart.
 pub(super) fn eligible_chats(
     context: &Connection,
     sessions: Option<&Connection>,
     project: &str,
 ) -> rusqlite::Result<(Vec<Chat>, HashSet<String>)> {
     let clean_slate = crate::preset::HistorySource::is_clean_slate("p");
-    let mut project_chats = context.prepare(&format!(
-        "SELECT p.harness, p.session_id, {clean_slate}
-           FROM session_projects p WHERE p.project_path = ?1 ORDER BY p.harness, p.session_id"
+    let mut clean_slate = context.prepare(&format!(
+        "SELECT {clean_slate} FROM (SELECT ?1 AS harness, ?2 AS session_id) p"
     ))?;
-    let mut candidates = project_chats.query([project])?;
     let mut chats = Vec::new();
-    let mut excluded_ids = HashSet::new();
+    let mut shared_ids = HashSet::new();
     let mut state = sessions
         .map(|sessions| {
             let states = crate::store::chat_rows::Table::Sessions
@@ -304,8 +365,13 @@ pub(super) fn eligible_chats(
             ))
         })
         .transpose()?;
-    while let Some(row) = candidates.next()? {
-        let (harness, session_id, clean_slate) = (row.get(0)?, row.get(1)?, row.get::<_, bool>(2)?);
+    for ((harness, session_id), belongs) in chat_projects(context, sessions, None)? {
+        if belongs.as_deref() != Some(project) {
+            shared_ids.insert(session_id);
+            continue;
+        }
+        let clean_slate: bool =
+            clean_slate.query_row(params![harness, session_id], |row| row.get(0))?;
         let (runner, non_head) = match &mut state {
             Some(state) => state.query_row(params![harness, session_id], |row| {
                 Ok((row.get(0)?, row.get::<_, bool>(1)?))
@@ -316,7 +382,7 @@ pub(super) fn eligible_chats(
         // deletion, even if ck-mc only has their clean-slate marker. A saved
         // non-head preset also excludes the chat; a missing preset alone doesn't.
         if clean_slate || non_head {
-            excluded_ids.insert(session_id);
+            shared_ids.insert(session_id);
         } else {
             chats.push(Chat {
                 harness,
@@ -326,7 +392,7 @@ pub(super) fn eligible_chats(
             });
         }
     }
-    Ok((chats, excluded_ids))
+    Ok((chats, shared_ids))
 }
 
 fn read_chats(
@@ -335,7 +401,7 @@ fn read_chats(
     project: &str,
     group: &mut Group,
 ) -> rusqlite::Result<()> {
-    let (mut chats, excluded_ids) = eligible_chats(context, sessions, project)?;
+    let (mut chats, shared_ids) = eligible_chats(context, sessions, project)?;
     if chats.is_empty() {
         return Ok(());
     }
@@ -343,10 +409,9 @@ fn read_chats(
     for chat in &mut chats {
         let keys = chat_keys(
             context,
-            project,
             &chat.harness,
             &chat.session_id,
-            !excluded_ids.contains(&chat.session_id),
+            !shared_ids.contains(&chat.session_id),
         )?;
         let start = group.items.len();
         read_chat_rows(
@@ -368,7 +433,6 @@ fn read_chats(
 /// know a chat by its id alone.
 fn chat_keys(
     context: &Connection,
-    project: &str,
     harness: &str,
     session: &str,
     by_id: bool,
@@ -385,7 +449,6 @@ fn chat_keys(
         .map(|name| [name.harness(), name.session()])
         .collect();
     Ok(json!({
-        "project": project,
         "pairs": [[harness, session]],
         "ids": ids,
         "stored_pairs": stored_pairs,
@@ -520,16 +583,15 @@ pub(super) fn read_chat(
     harness: &str,
     session: &str,
 ) -> rusqlite::Result<CurrentChat> {
-    let (owners, matches) = context.query_row(
-        "SELECT count(*), count(*) FILTER (WHERE project_path = ?1 AND harness = ?2)
-         FROM session_projects WHERE session_id = ?3",
-        params![project, harness, session],
-        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-    )?;
-    if owners > 0 && (owners, matches) != (1, 1) {
+    let owners = chat_projects(context, sessions, Some(session))?;
+    let owned = owners.len() == 1
+        && owners
+            .iter()
+            .all(|((held, _), belongs)| held == harness && belongs.as_deref() == Some(project));
+    if !owners.is_empty() && !owned {
         return Ok(CurrentChat::Unowned);
     }
-    let keys = chat_keys(context, project, harness, session, true)?;
+    let keys = chat_keys(context, harness, session, true)?;
     let mut group = Group::new("chats", Scope::ThisComputer, &[]);
     read_chat_rows(context, sessions, [harness, session], &keys, &mut group)?;
     let mut evidence = Group::new("chats", Scope::ThisComputer, &[]);
@@ -554,7 +616,7 @@ pub(super) fn read_chat(
         return Ok(CurrentChat::Gone);
     }
     // Missing ownership cannot authorize an erase of leftover rows.
-    Ok(if owners > 0 {
+    Ok(if owned {
         CurrentChat::Rows(group.items)
     } else {
         CurrentChat::Unowned
@@ -573,12 +635,9 @@ fn chat_pair(harness: &str, id: &str) -> String {
 }
 
 fn chat_id(id: &str) -> String {
-    // Older tables key by session id alone. The ids already omit collisions
-    // with excluded chats; a collision with another project is ambiguous too.
-    format!(
-        "{id} IN (SELECT value FROM json_each(?1, '$.ids'))
-          AND {id} NOT IN (SELECT p.session_id FROM session_projects p WHERE p.project_path <> (?1 ->> 'project'))"
-    )
+    // Older tables key by session id alone. The ids already leave out the
+    // ones another chat has too.
+    format!("{id} IN (SELECT value FROM json_each(?1, '$.ids'))")
 }
 
 /// [`chat_pair`] for a message table, whose rows carry the storage name.
@@ -588,15 +647,9 @@ fn stored_pair(harness: &str, id: &str) -> String {
     )
 }
 
-/// [`chat_id`] for a message table: the rows carry the storage id, and the
-/// chat's current id must be this project's alone, as there.
+/// [`chat_id`] for a message table: the rows carry the storage id.
 fn stored_id(id: &str) -> String {
-    format!(
-        "{id} IN (SELECT value FROM json_each(?1, '$.stored_ids'))
-          AND NOT EXISTS (SELECT 1 FROM session_projects p
-                WHERE p.session_id IN (SELECT value FROM json_each(?1, '$.ids'))
-                  AND p.project_path <> (?1 ->> 'project'))"
-    )
+    format!("{id} IN (SELECT value FROM json_each(?1, '$.stored_ids'))")
 }
 
 fn scan(

@@ -516,6 +516,15 @@ pub(crate) fn left_for(
         .map(|(harness, chat)| (harness.to_owned(), chat.to_owned())))
 }
 
+/// Whether the name `harness`/`chat` is one a chat on this computer had
+/// before it moved to another harness: its record says that the chat went on
+/// under another name.
+pub(crate) fn name_left(conn: &Connection, harness: &str, chat: &str) -> rusqlite::Result<bool> {
+    let record = name_record(conn, harness, chat)?;
+    Ok(record["state"] == "moved"
+        && pair(&record, "harness", "session").is_some_and(|now| now != (harness, chat)))
+}
+
 /// The record of the newest move that names the chat `harness`/`chat`.
 fn name_record(conn: &Connection, harness: &str, chat: &str) -> rusqlite::Result<Value> {
     let found = conn

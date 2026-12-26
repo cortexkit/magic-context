@@ -108,3 +108,100 @@ fn a_chat_names_its_runner_only_when_its_saved_rows_agree() {
         [("chat", None), ("one", Some("c")), ("unknown", None)]
     );
 }
+
+fn set_up(sessions: &Connection, runner: &str, harness: &str, session: &str, project: &str) {
+    let state = json!({"preset": "head", "setup_scope": {"project": {"id": project, "root": "/"}}});
+    sessions
+        .execute(
+            "INSERT OR REPLACE INTO sessions(runner, harness, session, state)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![runner, harness, session, state.to_string()],
+        )
+        .unwrap();
+}
+
+fn listed(context: &Connection, sessions: &Connection) -> Vec<String> {
+    let (chats, _) = eligible_chats(context, Some(sessions), PROJECT).unwrap();
+    chats
+        .into_iter()
+        .map(|chat| format!("{}/{}", chat.harness, chat.session_id))
+        .collect()
+}
+
+/// A chat that two runners set up in different projects can't be placed, so
+/// it stays; and the state left under the name a chat had before it moved to
+/// another harness is no second chat.
+#[test]
+fn only_a_chat_whose_saved_states_agree_is_listed_and_only_under_its_present_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let (context, sessions) = stores(dir.path());
+    set_up(&sessions, "c", "pi", "one", PROJECT);
+    set_up(&sessions, "d", "pi", "one", "pj-other");
+    set_up(&sessions, "c", "pi", "before", PROJECT);
+    set_up(&sessions, "c", "opencode", "after", PROJECT);
+    assert_eq!(
+        listed(&context, &sessions),
+        ["opencode/after", "pi/before", "pi/chat", "pi/unknown"]
+    );
+    let moved = json!({
+        "version": 3, "state": "moved", "source_runner_entries": true,
+        "source_harness": "pi", "source_session": "before",
+        "runner": "c", "harness": "opencode", "session": "after",
+    })
+    .to_string();
+    for (harness, session) in [("pi", "before"), ("opencode", "after")] {
+        context
+            .execute(
+                "INSERT INTO schema_migrations_meta(key, value) VALUES (?1, ?2)",
+                [crate::move_in::fence_key(harness, session), moved.clone()],
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        listed(&context, &sessions),
+        ["opencode/after", "pi/chat", "pi/unknown"]
+    );
+    for session in ["one", "before"] {
+        assert!(matches!(
+            read_chat(&context, Some(&sessions), PROJECT, "pi", session).unwrap(),
+            CurrentChat::Unowned
+        ));
+    }
+}
+
+/// A fleet join gives a project a new id in `mc.db`. The saved states keep
+/// the old one, and still name the same project.
+#[test]
+fn a_saved_state_from_before_a_fleet_join_names_the_joined_project() {
+    use crate::replica::join_history::FinishedJoin;
+    use crate::replica::join_status::{IdChange, Kind};
+
+    const OLD: &str = "pj-0000000000000001";
+    const NEW: &str = "pj-0000000000000002";
+    let dir = tempfile::tempdir().unwrap();
+    let (context, sessions) = stores(dir.path());
+    set_up(&sessions, "c", "pi", "joined", OLD);
+    let join = FinishedJoin {
+        seq: 1,
+        hub_id: "cd".repeat(32),
+        done_at_ms: 1,
+        id_changes: vec![IdChange {
+            kind: Kind::Project,
+            old_id: OLD.into(),
+            new_id: NEW.into(),
+        }],
+    };
+    context
+        .execute(
+            "INSERT INTO context_store_meta(key, value) VALUES ('hub_join_applied_seq:1', ?1)",
+            [serde_json::to_string(&join).unwrap()],
+        )
+        .unwrap();
+    let of = |project: &str| {
+        eligible_chats(&context, Some(&sessions), project)
+            .unwrap()
+            .0
+    };
+    assert_eq!(of(NEW).len(), 1);
+    assert!(of(OLD).is_empty());
+}
