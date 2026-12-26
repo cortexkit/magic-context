@@ -304,51 +304,150 @@ fn local_project_removal_forgets_imports_when_its_last_group_expires() {
     assert_eq!(origins(), 0);
 }
 
-/// The person can keep the memories or the notes of a removed project. While an
-/// imported one is there, the import must not offer the same rows again.
+impl Fixture {
+    /// Import entries of the project: the old rows 1 and 2 became 7 and 8.
+    fn imported(&self, table: &str) {
+        self.execute(&format!(
+            "INSERT INTO mc_import_origins VALUES
+                ('pj-removal', '{table}', '1', '7', 'import'),
+                ('pj-removal', '{table}', '2', '8', 'import');"
+        ));
+    }
+
+    /// End a removal of the project's answers, which ends after `groups` did,
+    /// and name the import entries that are left.
+    fn entries_left_after(&self, groups: &[&str]) -> Vec<String> {
+        self.execute(
+            "INSERT INTO primers(project_path,question,answer,created_at,updated_at,last_observed_at)
+             VALUES ('pj-removal','What?','Reviewed answer',1,1,1);",
+        );
+        let receipt = self.receipt(&["answers_local"]);
+        for group in groups {
+            self.execute(&format!(
+                "INSERT INTO project_removal_groups(removal_id,computer,group_id,scope,state)
+                 VALUES ('{}','{COMPUTER}','{group}','this_computer','done');",
+                receipt.removal_id
+            ));
+        }
+        apply(&self.db, &receipt, COMPUTER, NOW + 1).unwrap();
+        assert!(self.answers().is_empty(), "the removal ended");
+        self.db.with_connection(|conn| {
+            conn.prepare(
+                "SELECT source_table || ' ' || source_key FROM mc_import_origins
+                  ORDER BY source_table, source_key",
+            )
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+        })
+    }
+}
+
+fn kept_memory(level: &str, owner: &str, source_project: &str) -> String {
+    format!(
+        "INSERT INTO memories(id, level, owner_id, source_project_id, category, origin_category,
+                              content, normalized_hash, created_at, updated_at, first_seen_at,
+                              last_seen_at)
+         VALUES (7, '{level}', '{owner}', '{source_project}', 'architecture', 'architecture',
+                 'Kept', 'kept', 1, 1, 1, 1);"
+    )
+}
+
+/// The person can keep the memories or the notes of a removed project. While
+/// an imported one is there, the import must not offer the same row again.
 #[test]
 fn local_project_removal_remembers_imports_while_an_imported_row_is_kept() {
-    // The rows the removal finds left, and how many entries it forgets.
-    for (table, owner, forgotten) in [
-        ("memories", "pj-removal", 0),
-        ("notes", "pj-removal", 0),
+    let note = |project: &str| {
+        format!(
+            "INSERT INTO notes(id,type,status,content,project_path,created_at,updated_at)
+             VALUES (7, 'project', 'active', 'Kept', '{project}', 1, 1);"
+        )
+    };
+    // The rows the removal finds left, and whether their entry stays.
+    for (table, row, stays) in [
+        ("memories", kept_memory("project", PROJECT, PROJECT), true),
+        // The dreamer moved it to the workspace.
+        ("memories", kept_memory("workspace", "ws", PROJECT), true),
+        ("notes", note(PROJECT), true),
         // Another project's row can have the same number.
-        ("memories", "pj-other", 2),
-        ("notes", "pj-other", 2),
+        (
+            "memories",
+            kept_memory("project", "pj-other", "pj-other"),
+            false,
+        ),
+        ("notes", note("pj-other"), false),
     ] {
         let f = Fixture::new();
-        let row = match table {
-            "memories" => format!(
-                "INSERT INTO memories(id, level, owner_id, category, origin_category, content,
-                                      normalized_hash, created_at, updated_at, first_seen_at,
-                                      last_seen_at)
-                 VALUES (7, 'project', '{owner}', 'architecture', 'architecture', 'Kept', 'kept',
-                         1, 1, 1, 1);"
-            ),
-            _ => format!(
-                "INSERT INTO notes(id,type,status,content,project_path,created_at,updated_at)
-                 VALUES (7, 'project', 'active', 'Kept', '{owner}', 1, 1);"
-            ),
+        f.execute(&row);
+        f.imported(table);
+        let left = f.entries_left_after(&["memories_local", "notes"]);
+        // The other old row's copy is gone, so it can be imported again.
+        let expected = if stays {
+            vec![format!("{table} 1")]
+        } else {
+            Vec::new()
         };
-        f.execute(&format!(
-            "{row}
-             INSERT INTO mc_import_origins VALUES ('pj-removal', '{table}', '1', '7', 'import');
-             INSERT INTO mc_import_origins VALUES ('pj-removal', '{table}', '2', '8', 'import');
-             INSERT INTO primers(project_path,question,answer,created_at,updated_at,last_observed_at)
-             VALUES ('pj-removal','What?','Reviewed answer',1,1,1);"
-        ));
-        let receipt = f.receipt(&["answers_local"]);
-        apply(&f.db, &receipt, COMPUTER, NOW + 1).unwrap();
-        assert!(f.answers().is_empty(), "the removal ended");
-        let left: i64 =
-            f.db.with_connection(|conn| {
-                conn.query_row("SELECT count(*) FROM mc_import_origins", [], |row| {
-                    row.get(0)
-                })
-            })
-            .unwrap();
-        assert_eq!(left, 2 - forgotten, "{table} of {owner}");
+        assert_eq!(left, expected, "{row}");
     }
+}
+
+/// An import copies a memory's history and vectors under their own entries.
+/// Copied again under a memory that was kept, they would break a unique key.
+#[test]
+fn local_project_removal_keeps_the_entries_of_what_belongs_to_a_kept_memory() {
+    let f = Fixture::new();
+    f.execute(&kept_memory("project", PROJECT, PROJECT));
+    f.imported("memories");
+    f.execute(
+        "INSERT INTO memory_history(id, memory_id, revision, previous_text, applied_at, reason,
+                                    evidence_json, source_ids_json, decision_key)
+         VALUES (70, 7, 1, 'Before', 1, 'fixture', '[]', '[]', 'fixture');
+         INSERT INTO mc_import_origins VALUES
+            ('pj-removal', 'memory_history', '10', '70', 'import'),
+            ('pj-removal', 'memory_history', '20', '80', 'import'),
+            ('pj-removal', 'memory_embeddings', '[1,\"m\"]', '[7,\"m\"]', 'import'),
+            ('pj-removal', 'memory_embeddings', '[2,\"m\"]', '[8,\"m\"]', 'import'),
+            ('pj-removal', 'primers', '1', '1', 'import');",
+    );
+    assert_eq!(
+        f.entries_left_after(&["memories_local"]),
+        [
+            "memories 1",
+            "memory_embeddings [1,\"m\"]",
+            "memory_history 10"
+        ]
+    );
+}
+
+/// A memory or note the person deleted by hand is not there either, but no
+/// removal took it.
+#[test]
+fn local_project_removal_forgets_only_imports_of_the_kinds_it_removed() {
+    let cases: [(&[&str], &[&str]); 3] = [
+        (&[], &["memories 1", "memories 2", "notes 1", "notes 2"]),
+        (&["notes"], &["memories 1", "memories 2"]),
+        (&["memories_local"], &["notes 1", "notes 2"]),
+    ];
+    for (groups, left) in cases {
+        let f = Fixture::new();
+        f.imported("memories");
+        f.imported("notes");
+        assert_eq!(f.entries_left_after(groups), left, "{groups:?}");
+    }
+}
+
+/// A memory moved to the workspace names the id its project had before a
+/// fleet join.
+#[test]
+fn local_project_removal_after_a_fleet_join_finds_the_imports_of_the_old_project_id() {
+    let f = Fixture::new();
+    f.execute(&kept_memory("workspace", "ws", "pj-before-join"));
+    f.imported("memories");
+    f.execute("UPDATE mc_import_origins SET namespace = 'pj-before-join';");
+    crate::legacy_projects::joins::apply_project_join_for_test(&f.db, "pj-before-join", PROJECT);
+    assert_eq!(f.entries_left_after(&["memories_local"]), ["memories 1"]);
 }
 
 #[test]

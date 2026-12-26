@@ -234,29 +234,17 @@ fn open(conn: &Connection, removal_id: &str, computer: &str) -> rusqlite::Result
     )
 }
 
-/// Whether an imported memory or note still belongs to `project`.
-fn keeps_imported(conn: &Connection, project: &str) -> rusqlite::Result<bool> {
-    conn.query_row(
-        "SELECT EXISTS(
-             SELECT 1 FROM mc_import_origins o JOIN memories m
-                 ON o.source_table = 'memories' AND m.id = CAST(o.destination_key AS INTEGER)
-              WHERE o.namespace = ?1 AND m.level = 'project' AND m.owner_id = ?1
-             UNION ALL
-             SELECT 1 FROM mc_import_origins o JOIN notes n
-                 ON o.source_table = 'notes' AND n.id = CAST(o.destination_key AS INTEGER)
-              WHERE o.namespace = ?1 AND n.project_path = ?1)",
-        [project],
-        |row| row.get(0),
-    )
-}
-
 /// Once the removal's last group has ended, forget which old rows were
-/// imported into the project, so that `import.projects` offers them again: the
-/// person no longer has the copies. A memory deleted by hand leaves its entry,
-/// which is why it does not come back.
+/// imported into the project, so that `import.projects` offers those the
+/// removal took again. Each entry is decided on its own: one whose memory or
+/// note the person still has stays, or the row would be offered, and copied, a
+/// second time. The person also still has a memory that the dreamer moved to
+/// the project's workspace; it names the project it came from.
 ///
-/// When the person kept some of the imported memories or notes, all entries
-/// stay: those rows would be offered, and copied, a second time.
+/// A removal without memories or notes forgets nothing, and one with only
+/// notes leaves the memories' entries. A memory the person deleted by hand
+/// leaves its entry, which is why it does not come back; it must not come back
+/// because the project's chats were removed later.
 ///
 /// Call it only in the transaction that ends a group. The receipts are read
 /// again at every start, and a later call would also forget an import made
@@ -266,15 +254,64 @@ pub(crate) fn forget_imports(
     receipt: &Receipt,
     computer: &str,
 ) -> rusqlite::Result<()> {
-    if open(conn, &receipt.removal_id, computer)? || keeps_imported(conn, &receipt.project_id)? {
+    if open(conn, &receipt.removal_id, computer)? {
         return Ok(());
     }
-    for table in ["mc_import_origins", "mc_import_decisions"] {
-        conn.execute(
-            &format!("DELETE FROM {table} WHERE namespace = ?1"),
-            [&receipt.project_id],
-        )?;
+    let project = receipt.project_id.as_str();
+    let (memories, notes): (bool, bool) = conn.query_row(
+        "SELECT COALESCE(MAX(group_id IN ('memories_local', 'memories_shared')), 0),
+                COALESCE(MAX(group_id = 'notes'), 0)
+           FROM project_removal_groups WHERE removal_id = ?1 AND computer = ?2",
+        [receipt.removal_id.as_str(), computer],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if !memories && !notes {
+        return Ok(());
     }
+    // A fleet join gives a project a new id, but a memory moved to the
+    // workspace before it still names the old one.
+    let mut names: Vec<String> = crate::legacy_projects::joins::project_aliases(conn)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, new)| new == project)
+        .map(|(old, _)| old)
+        .collect();
+    names.push(project.to_owned());
+    // A kept memory's history, evidence, vectors and file checks keep their
+    // entries too: the import would insert them a second time under the same
+    // memory, which their unique keys refuse. What the import copies from the
+    // other tables it leaves out by itself when the row is there.
+    conn.execute(
+        "DELETE FROM mc_import_origins
+          WHERE namespace = ?1 AND CASE
+            WHEN source_table = 'notes' THEN ?3 AND NOT EXISTS (
+                SELECT 1 FROM notes
+                 WHERE notes.id = CAST(mc_import_origins.destination_key AS INTEGER)
+                   AND notes.project_path = ?1)
+            WHEN source_table IN ('memories', 'memory_history', 'memory_clause_evidence',
+                                  'memory_embeddings', 'memory_verifications')
+            THEN ?2 AND NOT EXISTS (
+                SELECT 1 FROM memories
+                 WHERE memories.id = CASE mc_import_origins.source_table
+                         WHEN 'memories' THEN CAST(mc_import_origins.destination_key AS INTEGER)
+                         WHEN 'memory_history' THEN (
+                             SELECT memory_id FROM memory_history
+                              WHERE id = CAST(mc_import_origins.destination_key AS INTEGER))
+                         ELSE json_extract(mc_import_origins.destination_key, '$[0]') END
+                   AND ((memories.level = 'project' AND memories.owner_id = ?1)
+                        OR memories.source_project_id IN (SELECT value FROM json_each(?4))))
+            ELSE 1 END",
+        params![
+            project,
+            memories,
+            notes,
+            serde_json::to_string(&names).expect("project ids serialize")
+        ],
+    )?;
+    conn.execute(
+        "DELETE FROM mc_import_decisions WHERE namespace = ?1",
+        [project],
+    )?;
     Ok(())
 }
 

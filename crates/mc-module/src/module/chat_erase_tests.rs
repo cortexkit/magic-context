@@ -732,7 +732,16 @@ async fn chat_erase_clears_the_earlier_name_of_a_switched_chat() {
 async fn project_removal_retries_held_chat_without_stopping_other_chats() {
     let (_dir, db, module) = chat_fixture();
     let removal = reviewed_chats(&db);
-    // What an import into the project recorded goes with its last group.
+    // What an import into the project recorded goes with its last group, here
+    // after the memories, which ended first.
+    db.with_connection(|conn| {
+        conn.execute(
+            "INSERT INTO project_removal_groups(removal_id, computer, group_id, scope, state)
+             VALUES (?1, ?2, 'memories_local', 'this_computer', 'done')",
+            [removal.removal_id.as_str(), BOX_ID],
+        )
+    })
+    .unwrap();
     let imported = || -> i64 {
         db.with_connection(|conn| {
             conn.query_row(

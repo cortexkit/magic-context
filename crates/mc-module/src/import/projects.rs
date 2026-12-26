@@ -231,7 +231,8 @@ impl Old {
 
 /// How many rows of each key no import has copied. Keys with none are left
 /// out. An import into any project counts, because the person has the row,
-/// until that project is removed: its removal deletes its origins.
+/// until that project is removed: its removal deletes the origins of the rows
+/// it took.
 fn left_to_bring<'a>(
     rows: &'a BTreeMap<String, Rows>,
     module: &ContextDb,

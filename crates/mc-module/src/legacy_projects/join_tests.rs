@@ -387,6 +387,45 @@ async fn fleet_join_moves_project_and_agent_rows_at_start_and_keeps_history() {
     });
 }
 
+/// Which old rows were imported into a project follows it to its new id. A row
+/// both projects imported is recorded once there.
+#[test]
+fn fleet_join_moves_the_import_entries_of_a_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    db.with_connection(|conn| {
+        conn.execute_batch(&format!(
+            "INSERT INTO mc_import_origins VALUES
+                ('{OLD}', 'memories', '1', '5', 'old'), ('{OLD}', 'memories', '2', '6', 'old'),
+                ('{OLD}', 'notes', '1', '7', 'old'), ('{NEW}', 'memories', '1', '9', 'new'),
+                ('user', 'user_memories', '1', '3', 'old');"
+        ))
+        .unwrap();
+    });
+    joins::apply(&db, &join()).unwrap();
+    db.with_connection(|conn| {
+        let entries = conn
+            .prepare(
+                "SELECT namespace || ' ' || source_table || ' ' || source_key || ' ' || destination_key
+                   FROM mc_import_origins ORDER BY 1",
+            )
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            entries,
+            [
+                format!("{NEW} memories 1 9"),
+                format!("{NEW} memories 2 6"),
+                format!("{NEW} notes 1 7"),
+                "user user_memories 1 3".to_owned(),
+            ]
+        );
+    });
+}
+
 #[test]
 fn fleet_join_keeps_workspace_cache_while_the_legacy_source_keeps_its_guard() {
     for conflicting in [false, true] {

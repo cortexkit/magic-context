@@ -236,6 +236,9 @@ impl Progress {
                 tables.retain(|table| table.name != "workspace_members");
                 if kind == Some(Kind::Project) {
                     tables.push(store::shape(conn, "docs_proposals", "project", None)?);
+                    // Which old rows were imported into the project. When both
+                    // projects imported the same row, the target's entry stays.
+                    tables.push(store::shape(conn, "mc_import_origins", "namespace", None)?);
                 }
                 for name in ["dream_schedules", "dream_locks", "dream_task_runs"] {
                     tables.push(store::shape(conn, name, "owner_id", None)?);
