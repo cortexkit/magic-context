@@ -32,7 +32,7 @@ fn scope(seen: &BTreeMap<i64, String>) -> Scope<'_> {
 fn message(conn: &Connection, ordinal: i64, text: &str) {
     conn.execute(
         "INSERT INTO message_history_fts(session_id,message_ordinal,message_id,role,content)
-                  VALUES('main',?1,?1,'user',?2)",
+                  VALUES('main',?1,'m'||?1,'user',?2)",
         params![ordinal, text],
     )
     .unwrap();

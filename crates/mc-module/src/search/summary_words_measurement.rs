@@ -89,24 +89,27 @@ fn compare_summary_search_and_time_the_backfill() {
             scope.semantic = vectors.then_some(sources::Semantic {vector: &vector, model_id: "model", chunk_model_id: "model"});
             for query in ["search transcript", "parser cache", "triage 030", "investigation 030"] {
                 let input = json!({"query":query,"sources":["message"]});
-                let sample = |conn: &Connection| {
+                let sample = |conn: &Connection, before: bool| {
+                    sources::BASELINE_CHUNK_SCORER.set(before);
                     let mut coverage = Default::default();
                     prepare(conn, &mut coverage, &scope, &input, None).unwrap();
                     let start = Instant::now();
                     for _ in 0..5 {
                         std::hint::black_box(prepare(conn, &mut coverage, &scope, &input, None).unwrap());
                     }
-                    start.elapsed() / 5
+                    let elapsed = start.elapsed() / 5;
+                    sources::BASELINE_CHUNK_SCORER.set(false);
+                    elapsed
                 };
                 let mut before: Vec<Duration> = Vec::new();
                 let mut summary = Vec::new();
                 for round in 0..5 {
                     if round % 2 == 0 {
-                        before.push(sample(&baseline));
-                        summary.push(sample(conn));
+                        before.push(sample(&baseline, true));
+                        summary.push(sample(conn, false));
                     } else {
-                        summary.push(sample(conn));
-                        before.push(sample(&baseline));
+                        summary.push(sample(conn, false));
+                        before.push(sample(&baseline, true));
                     }
                 }
                 before.sort_unstable();

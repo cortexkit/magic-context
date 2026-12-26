@@ -1373,6 +1373,13 @@ type VectorBlob = Vec<u8>;
 #[cfg(test)]
 use chunk_tests::CountedBlob as VectorBlob;
 
+#[cfg(test)]
+thread_local! {
+    /// The timing check compares the new scorer with the old scorer, not
+    /// just the two schema versions both running the new scorer.
+    pub(super) static BASELINE_CHUNK_SCORER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 // Every window uses the same query. Score its stored bytes directly so an
 // extra summary window costs neither a decoded vector allocation nor another
 // pass over the query to compute its norm.
@@ -1413,6 +1420,16 @@ fn search_chunks_scoped(
         norm += value * value;
     }
     let query_norm = f64::sqrt(norm);
+    #[cfg(test)]
+    let baseline_scorer = BASELINE_CHUNK_SCORER.get();
+    let score_blob = |blob: &[u8]| {
+        #[cfg(test)]
+        if baseline_scorer {
+            return embedding::decode(blob)
+                .map_or(0.0, |row| embedding::similarity(semantic.vector, &row));
+        }
+        chunk_similarity(semantic.vector, query_norm, blob)
+    };
     type Row = (
         i64,
         String,
@@ -1485,7 +1502,7 @@ fn search_chunks_scoped(
         let mut best: BTreeMap<i64, ChunkHit> = BTreeMap::new();
         for row in rows {
             let (id, title, start, end, blob, window, snippet) = row?;
-            let score = chunk_similarity(semantic.vector, query_norm, blob.as_ref());
+            let score = score_blob(blob.as_ref());
             if score <= 0.0 {
                 continue;
             }

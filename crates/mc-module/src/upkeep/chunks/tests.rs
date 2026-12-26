@@ -383,11 +383,21 @@ async fn chunk_drain_stops_at_first_refusal_and_resumes_after_cursor() {
 #[tokio::test]
 async fn chunk_drain_passes_empty_answers_without_saving_partial_summaries() {
     let (_dir, db) = database();
-    let first = compartment(
-        &db,
-        "first",
-        &"Detailed history of the SQLite store. ".repeat(2000),
-    );
+    let first = compartment(&db, "first", "The summary of a long raw message.");
+    db.with_connection(|conn| {
+        conn.execute(
+            "INSERT INTO message_history_fts(session_id,message_ordinal,message_id,role,content)
+             VALUES ('first',1,'m1','user',?1)",
+            ["Detailed history of the SQLite store. ".repeat(2000)],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message_fts_rowid_map(session_id,message_ordinal,fts_rowid)
+             VALUES ('first',1,?1)",
+            [conn.last_insert_rowid()],
+        )
+        .unwrap();
+    });
     let second = compartment(&db, "second", "Gets a vector this round.");
     let owned = || {
         vec![
