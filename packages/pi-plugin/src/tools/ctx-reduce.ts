@@ -17,11 +17,13 @@ import {
 	type ContextDatabase,
 	getOrCreateSessionMeta,
 	getPendingOps,
-	getTagsBySession,
 	queuePendingOp,
 	updateSessionMeta,
 } from "@magic-context/core/features/magic-context/storage";
-import { getInertWhitespaceAssistantTagsByNumbers } from "@magic-context/core/features/magic-context/storage-tags";
+import {
+	getInertWhitespaceAssistantTagsByNumbers,
+	getTagsByNumbers,
+} from "@magic-context/core/features/magic-context/storage-tags";
 import { getErrorMessage } from "@magic-context/core/shared/error-message";
 import {
 	CTX_REDUCE_DESCRIPTION,
@@ -106,8 +108,8 @@ export function createCtxReduceTool(
 
 			const allIds = [...new Set(dropIds)];
 
-			const allTags = getTagsBySession(deps.db, sessionId);
-			const foundSet = new Set(allTags.map((tag) => tag.tagNumber));
+			const requestedTags = getTagsByNumbers(deps.db, sessionId, allIds);
+			const foundSet = new Set(requestedTags.map((tag) => tag.tagNumber));
 			const unknownIds = allIds.filter((id) => !foundSet.has(id));
 			if (unknownIds.length > 0) {
 				return err(
@@ -116,7 +118,7 @@ export function createCtxReduceTool(
 			}
 
 			const ctxReduceSelfStampIds = new Set(
-				allTags
+				requestedTags
 					.filter((tag) => tag.toolName?.toLowerCase() === "ctx_reduce")
 					.map((tag) => tag.tagNumber),
 			);
@@ -126,7 +128,7 @@ export function createCtxReduceTool(
 			dropIds = dropIds.filter((id) => !ctxReduceSelfStampIds.has(id));
 
 			const tagStatusMap = new Map(
-				allTags.map((tag) => [tag.tagNumber, tag.status]),
+				requestedTags.map((tag) => [tag.tagNumber, tag.status]),
 			);
 			// Only membership of the requested tags is consulted below, so look
 			// up just those instead of every inert tag in the session.

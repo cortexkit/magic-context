@@ -14,16 +14,18 @@
  * messaging to know which drops are immediate vs deferred.
  */
 
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import { readFileSync } from "node:fs";
 import {
 	getPendingOps,
 	queuePendingOp,
 	updateSessionMeta,
 } from "@magic-context/core/features/magic-context/storage";
+import * as tags from "@magic-context/core/features/magic-context/storage-tags";
 import {
 	insertTag,
 	markWhitespaceAssistantTagInert,
+	TAG_SELECT_COLUMNS,
 	updateTagStatus,
 	updateTagTokenCount,
 } from "@magic-context/core/features/magic-context/storage-tags";
@@ -78,6 +80,87 @@ async function callDrop(args: {
 }
 
 describe("Pi ctx_reduce tool", () => {
+	it("reads only requested tag rows and matches the full-ledger reply and queue", async () => {
+		const db = createTestDb();
+		const sessionId = "ses-reduce-targeted";
+		try {
+			db.transaction(() => {
+				for (let n = 1; n <= 50_000; n++) {
+					const type = n === 2 ? "tool" : "message";
+					insertTag(
+						db,
+						sessionId,
+						`message-${n}`,
+						type,
+						100,
+						n,
+						0,
+						n === 2 ? "CTX_REDUCE" : null,
+					);
+				}
+				updateTagStatus(db, sessionId, 3, "dropped");
+				markWhitespaceAssistantTagInert(db, sessionId, 4, "message-4");
+				updateTagStatus(db, sessionId, 6, "compacted");
+				insertTag(db, "other-session", "collision", "message", 100, 50_001);
+			})();
+			const prepare = db.prepare.bind(db);
+			let rowsRead = 0;
+			const trace = spyOn(db, "prepare").mockImplementation((sql) => {
+				const statement = prepare(sql);
+				if (
+					!sql.startsWith(
+						`SELECT ${TAG_SELECT_COLUMNS} FROM tags WHERE session_id = ?`,
+					)
+				)
+					return statement;
+				return {
+					all(...args: unknown[]) {
+						const rows = statement.all(...args);
+						rowsRead += rows.length;
+						return rows;
+					},
+				} as typeof statement;
+			});
+			const run = async (drop: string) => {
+				db.prepare("DELETE FROM pending_ops WHERE session_id = ?").run(
+					sessionId,
+				);
+				queuePendingOp(db, sessionId, 5, "drop", 1);
+				rowsRead = 0;
+				const { result } = await callDrop({ db, sessionId, drop });
+				const ops = getPendingOps(db, sessionId).map(
+					({ tagId, operation }) => ({
+						tagId,
+						operation,
+					}),
+				);
+				return { result, ops };
+			};
+			try {
+				for (const [drop, expectedRows] of [
+					["50000,2,3,4,5,50000", 5],
+					["2,6,6", 2],
+					["1,50001,50001", 1],
+					["10-1009", 1000],
+				] as const) {
+					// Run the same command with the former full-ledger read so only
+					// row selection differs between the reference and the real tool.
+					const reference = spyOn(tags, "getTagsByNumbers").mockImplementation(
+						(database, session) => tags.getTagsBySession(database, session),
+					);
+					const old = await run(drop).finally(() => reference.mockRestore());
+					expect(rowsRead).toBe(50_000);
+					expect(await run(drop)).toEqual(old);
+					expect(rowsRead).toBe(expectedRows);
+				}
+			} finally {
+				trace.mockRestore();
+			}
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
 	it("matches the shared cross-runtime ctx_reduce reply cases", () => {
 		const cases = JSON.parse(
 			readFileSync(

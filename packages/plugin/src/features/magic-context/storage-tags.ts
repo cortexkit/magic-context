@@ -3145,8 +3145,8 @@ export function getTagsBySession(db: Database, sessionId: string): TagEntry[] {
 // about. Benchmarked at ~110× speedup on a 49k-tag session (67ms → 0.6ms).
 //
 // We do NOT remove `getTagsBySession`. It remains the right call for the
-// few non-hot-path consumers (compartment-trigger, ctx-reduce tool, etc.)
-// where the full list is genuinely needed. Hot-path consumers (transform,
+// consumers that need the full session ledger (such as compartment-trigger).
+// Hot-path consumers (transform,
 // apply-operations, heuristic-cleanup, nudger) should switch to these.
 
 const getActiveTagsBySessionStatements = new WeakMap<Database, PreparedStatement>();
