@@ -678,21 +678,24 @@ fn map_history(
         Ok(mapped) => (mapping, mapped),
         // A converted OpenCode 1 chat whose summaries don't fit the
         // plugin's numbering may already be in the list's numbering. Its
-        // recorded history decides; without that proof the plugin's
-        // refusal stands.
+        // recorded history decides, and without that its message ids. When
+        // they prove nothing either, the plugin's refusal stands.
         Err(plugin) => {
             let Some(summaries) = retry else {
                 return Err(plugin);
             };
-            match translate_summaries(
-                out,
-                harness,
-                &Mapping::History,
-                summaries,
-                &provenance,
-                &added,
-                &mut by_ids,
-            ) {
+            let mut translate = |mapping: &Mapping| {
+                translate_summaries(
+                    out,
+                    harness,
+                    mapping,
+                    summaries.clone(),
+                    &provenance,
+                    &added,
+                    &mut by_ids,
+                )
+            };
+            match translate(&Mapping::History) {
                 Ok(mapped) => {
                     tracing::info!(
                         plugin_refusal = %refusal_text(&plugin),
@@ -701,15 +704,27 @@ fn map_history(
                     );
                     (Mapping::History, mapped)
                 }
-                Err(history) => {
-                    tracing::warn!(
-                        plugin_refusal = %refusal_text(&plugin),
-                        history_refusal = %refusal_text(&history),
-                        history_usable = out.history().usable,
-                        "ck-mc: import: OpenCode 1 summaries fit neither the plugin numbering nor the recorded message history"
-                    );
-                    return Err(plugin);
-                }
+                // The stored numbers of an old chat can have a gap where a
+                // message was removed later. The ids still say where each
+                // summary lies.
+                Err(history) => match translate(&Mapping::Ids) {
+                    Ok(mapped) => {
+                        if out.history().usable {
+                            (Mapping::History, mapped)
+                        } else {
+                            (Mapping::Ids, mapped)
+                        }
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            plugin_refusal = %refusal_text(&plugin),
+                            history_refusal = %refusal_text(&history),
+                            history_usable = out.history().usable,
+                            "ck-mc: import: OpenCode 1 summaries fit neither the plugin numbering nor the recorded message history"
+                        );
+                        return Err(plugin);
+                    }
+                },
             }
         }
     };
@@ -962,7 +977,13 @@ fn translate_summaries(
                         return Err(unanchored(sequence));
                     }
                 },
-                Mapping::Ids => unreachable!("chosen only after the summaries are placed"),
+                Mapping::Ids => match id_span(out, &mapped) {
+                    Some(listed) => Some(listed),
+                    None => {
+                        log_unanchored(out, &mapped, None);
+                        return Err(unanchored(sequence));
+                    }
+                },
                 Mapping::Plugin(_) | Mapping::Omp(_, _) => {
                     let first = ((start - offset).max(1) - 1) as usize;
                     let end_exclusive = (end - offset) as usize;

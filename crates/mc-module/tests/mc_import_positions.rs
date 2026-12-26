@@ -710,3 +710,41 @@ fn a_shifted_summary_without_proof_is_refused() {
         );
     }
 }
+
+/// A message that was removed after its summary was written leaves a gap in the
+/// stored numbers of an OpenCode 1 chat. The summaries keep their messages.
+#[test]
+fn an_opencode1_chat_with_a_gap_in_its_numbers_keeps_its_summaries_by_their_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("opencode.db");
+    v1_table(&database);
+    let list = list(vec![
+        row("m1", Some(1)),
+        row("m2", Some(2)),
+        row("m3", Some(3)),
+        row("tail", Some(4)),
+    ]);
+    for recorded in [false, true] {
+        let db = snapshot();
+        summary(&db, "opencode", 1, (1, "m1"), (3, "m2"));
+        summary(&db, "opencode", 2, (4, "m3"), (4, "m3"));
+        if recorded {
+            for (ordinal, mid) in [(1, "m1"), (2, "m2"), (3, "m3")] {
+                source_ordinal(&db, "opencode", ordinal, mid);
+            }
+        }
+        let mapped = positions(&db, "opencode2", &list, Some(&database)).unwrap();
+        assert_eq!(bounds(&mapped), [(1, 2, "opencode"), (3, 3, "opencode")]);
+        // Only the record can place a bare number.
+        assert_eq!(mapped.ordinal("opencode", 3), recorded.then_some(3));
+    }
+
+    // The ids are in another order than the chat, so nothing proves the place.
+    let db = snapshot();
+    summary(&db, "opencode", 1, (1, "m2"), (3, "m1"));
+    summary(&db, "opencode", 2, (4, "m3"), (4, "m3"));
+    assert_cause(
+        positions(&db, "opencode2", &list, Some(&database)),
+        ListMismatchCause::OrdinalUnanchored,
+    );
+}
