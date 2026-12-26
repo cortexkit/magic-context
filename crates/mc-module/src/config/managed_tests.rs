@@ -691,6 +691,8 @@ fn settings_approved_before_the_plugin_came_stay_in_force() {
     let loader = Loader::with_user_path(home.user.clone()).start_managed(&home.data);
     assert!(loader.config_declaration().is_none());
     assert!(loader.settings_source() == SettingsSource::SavedBesidePlugin);
+    // Without a declaration the daemon has no project settings either.
+    assert!(!loader.project_settings_available());
     assert_eq!(read(&home.user), PLUGIN_FILE);
 }
 
