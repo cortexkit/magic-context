@@ -3524,6 +3524,14 @@ fn send_refused(error: &crate::client::ClientError, send: SendKind) -> SummaryEr
     let text = send_error(error);
     if transient {
         if let Some(floor) = retry_floor(refusal_retry_after_secs(detail)) {
+            // A dreamer run has no retry of its own for such a send. It would
+            // take the model as failed, and with no other model it would end
+            // and drop its remaining batches.
+            if send == SendKind::Dream && !error.outcome_unknown {
+                let code = error.code.as_deref().unwrap_or("transient");
+                let delay = backoff(MAX_RETRIES - 1).max(floor);
+                return SummaryError::NeverRan(runner_wait(code, send, delay));
+            }
             return SummaryError::RetryableSend { error: text, floor };
         }
     }
@@ -3961,6 +3969,26 @@ mod tests {
                 SummaryError::Failed(_)
             ));
         }
+        // A refusal the runner itself calls transient.
+        let mut busy = crate::client::ClientError::new("no account decision in time");
+        busy.code = Some("routing_unavailable".into());
+        busy.detail = Some(serde_json::json!({"class": "transient", "retry_after_secs": 30}));
+        match send_refused(&busy, SendKind::Dream) {
+            SummaryError::NeverRan(wait) => {
+                assert_eq!(wait.code, "routing_unavailable");
+                assert!(wait.until_ms - wait.at_ms >= 30_000);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            send_refused(&busy, SendKind::TurnOne),
+            SummaryError::RetryableSend { .. }
+        ));
+        busy.outcome_unknown = true;
+        assert!(matches!(
+            send_refused(&busy, SendKind::Dream),
+            SummaryError::RetryableSend { .. }
+        ));
         let mut other = crate::client::ClientError::new("route.open failed");
         other.code = Some("target_not_found".into());
         assert!(matches!(
