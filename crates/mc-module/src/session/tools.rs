@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::config::ToolOptions;
-use crate::dreamer::tasks::keeper::{gate, lines::Lines, proposals};
+use crate::dreamer::tasks::keeper::{gate, lines::Lines, page, proposals};
 use crate::search::stop::Stop;
 
 impl Session {
@@ -180,22 +180,21 @@ impl Session {
                 // The newest message the session has seen: a fact the agent
                 // passes to the user-profile review names it as its source.
                 let ordinal = self.index.entries().last().map(|entry| entry.ordinal);
-                // The shared connection may be held by another call; the
-                // stamp inside separates waiting for it from the call itself.
-                let answer = db.with_connection(|conn| {
-                    timing.mark("write_wait");
-                    let reader = crate::memory_profile::visibility::Reader::for_session(
-                        self.memory_context.as_ref(),
-                    );
-                    crate::memory_tool::call_with_keeper(
-                        conn,
-                        &who,
-                        input,
-                        ordinal,
-                        &reader,
-                        policy.as_ref(),
-                    )
-                });
+                let reader = crate::memory_profile::visibility::Reader::for_session(
+                    self.memory_context.as_ref(),
+                );
+                let answer = crate::memory_tool::call_with_keeper(
+                    Shared {
+                        db: db.as_ref(),
+                        timing: &mut *timing,
+                        waited: false,
+                    },
+                    &who,
+                    input,
+                    ordinal,
+                    &reader,
+                    policy.as_ref(),
+                );
                 timing.mark("memory");
                 // A call may change the project's memories, the workspace's,
                 // or the person's pending observations; each owner's app
@@ -931,4 +930,24 @@ fn tool_read_failure(mut error: String, remaining: Option<std::time::Duration>) 
         ));
     }
     error
+}
+
+/// The shared connection as one `ctx_memory` call takes it, once or several
+/// times. The stamps separate waiting for it from the call's own work.
+struct Shared<'a> {
+    db: &'a crate::context_db::ContextDb,
+    timing: &'a mut crate::tool_timing::ToolTiming,
+    waited: bool,
+}
+
+impl page::Store for Shared<'_> {
+    fn with<T>(&mut self, work: impl FnOnce(&mut rusqlite::Connection) -> T) -> T {
+        if std::mem::replace(&mut self.waited, true) {
+            self.timing.mark("memory");
+        }
+        self.db.with_connection(|conn| {
+            self.timing.mark("write_wait");
+            work(conn)
+        })
+    }
 }

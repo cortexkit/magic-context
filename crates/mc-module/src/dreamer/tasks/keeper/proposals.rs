@@ -47,6 +47,7 @@ pub(crate) struct Access<'a> {
     pub(crate) categories: &'a Categories,
 }
 
+#[derive(PartialEq, Eq)]
 pub(super) struct Proposal {
     pub(super) number: i64,
     pub(super) memory: i64,

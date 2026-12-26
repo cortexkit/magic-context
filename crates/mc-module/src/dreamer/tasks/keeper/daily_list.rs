@@ -317,7 +317,8 @@ fn left_out(tx: &Transaction<'_>, project: &str, date: NaiveDate) -> rusqlite::R
         now: started.unwrap_or(0),
         lines: None,
     };
-    let offers = offers::choose(tx, project, &policy, None)?;
+    let candidates = offers::candidates(tx, project, policy.now, None)?;
+    let offers = offers::choose(&candidates, &policy);
     let outdated = offers.outdated.iter().map(|(proposal, _)| proposal.number);
     Ok(offers.held_back.iter().copied().chain(outdated).collect())
 }

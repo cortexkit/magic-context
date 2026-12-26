@@ -821,3 +821,519 @@ fn the_word_for_proposals_can_never_be_a_packs_category() {
         "{memories}"
     );
 }
+
+/// A page as it was read when everything, the files included, was looked at
+/// in one transaction. It asks the same questions in the same order.
+fn in_one_transaction(f: &mut Fixture, offset: usize, policy: &Policy<'_>, locked: bool) -> String {
+    let (who, reader) = (WRITER, reader());
+    let access = Access {
+        reader: &reader,
+        categories: who.categories(),
+    };
+    let tx = if locked {
+        f.conn.transaction().unwrap()
+    } else {
+        f.conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap()
+    };
+    let candidates = offers::candidates(&tx, PROJECT, policy.now, Some(access)).unwrap();
+    let offers = offers::choose(&candidates, policy);
+    if !locked {
+        for (proposal, why) in &offers.outdated {
+            proposals::supersede(&tx, proposal, *why).unwrap();
+        }
+    }
+    let dates: Vec<Option<String>> = offers
+        .offered
+        .iter()
+        .map(|candidate| {
+            tx.query_row(
+                "SELECT i.pass_date FROM keeper_list_item_memories m JOIN keeper_list_items i USING(item_id)
+                  WHERE m.memory_id=?1 AND i.project_id=?2 AND i.kind='proposal'
+                    AND json_extract(i.payload_json,'$.proposal_id')=?3
+                  ORDER BY i.item_id LIMIT 1",
+                rusqlite::params![candidate.proposal.memory, PROJECT, candidate.proposal.number],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap()
+        })
+        .collect();
+    let mut open: Vec<Open<'_>> = offers
+        .offered
+        .iter()
+        .zip(&dates)
+        .map(|(candidate, reviewed)| Open {
+            proposal: &candidate.proposal,
+            checked: &candidate.checked,
+            reviewed,
+        })
+        .collect();
+    open.sort_by_key(|open| {
+        (
+            std::cmp::Reverse(open.reviewed.clone()),
+            std::cmp::Reverse(open.checked.verdict.confidence),
+            open.proposal.number,
+        )
+    });
+    let mut counts = Counts {
+        offered: open.len(),
+        held_back: offers.held_back.len(),
+    };
+    let (mut shown, mut passed, mut bytes) = (Vec::new(), Vec::new(), 0);
+    for next in open.into_iter().skip(offset) {
+        if shown.len() == PAGE_PROPOSALS || bytes > PAGE_BYTES {
+            break;
+        }
+        if let Some(outdated) = offers::outdated(next.checked, policy) {
+            counts.offered -= 1;
+            if locked {
+                passed.push(shown.len());
+            } else {
+                proposals::supersede(&tx, next.proposal, outdated).unwrap();
+            }
+            continue;
+        }
+        bytes += describe(&next).len();
+        shown.push(next);
+    }
+    let text = loop {
+        let left_over = passed.iter().filter(|at| **at <= shown.len()).count();
+        let text = render(&shown, offset, left_over, &counts);
+        if shown.len() <= 1 || (text.len() <= PAGE_BYTES && crate::tool_output::fits(&text)) {
+            break text;
+        }
+        shown.pop();
+    };
+    if !locked {
+        let numbers: Vec<i64> = shown.iter().map(|open| open.proposal.number).collect();
+        if !numbers.is_empty() {
+            daily_list::mark_read(&tx, PROJECT, &numbers, policy.today).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    text
+}
+
+/// Everything the keeper's lists and answers leave in the store.
+fn keeper_rows(f: &Fixture) -> Vec<String> {
+    [
+        "SELECT json_array(proposal_id,memory_id,memory_revision,status,last_listed_date) FROM keeper_proposals ORDER BY proposal_id",
+        "SELECT json_array(item_id,pass_date,list_date,payload_json) FROM keeper_list_items ORDER BY item_id",
+        "SELECT json_array(item_id,memory_id) FROM keeper_list_item_memories ORDER BY item_id,memory_id",
+        "SELECT json_array(memory_id,last_revision,last_verdict) FROM keeper_memory_state ORDER BY memory_id",
+        "SELECT json_array(list_date,sealed) FROM keeper_daily_lists ORDER BY list_date",
+    ]
+    .iter()
+    .flat_map(|sql| {
+        f.conn
+            .prepare(sql)
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    })
+    .collect()
+}
+
+/// A checkout with one line, `main`, whose files hold `text`.
+fn worktree(files: &[&str], text: &str) -> (tempfile::TempDir, Lines) {
+    let folder = tempfile::tempdir().unwrap();
+    for name in files {
+        std::fs::write(folder.path().join(name), text).unwrap();
+    }
+    let lines = Lines {
+        live: Vec::new(),
+        shown: vec![Line {
+            name: "main".into(),
+            worktree: crate::dreamer::git_path::canonicalize_for_git(folder.path()).unwrap(),
+            commit: "abc".into(),
+        }],
+    };
+    (folder, lines)
+}
+
+fn watched(name: &str, text: &str) -> WatchedFile {
+    use sha2::{Digest, Sha256};
+    WatchedFile {
+        line: "main".into(),
+        path: name.into(),
+        sha256: format!("{:x}", Sha256::digest(text)),
+    }
+}
+
+/// Two stores with the same generated proposals get the same calls. One reads
+/// its pages as the module does, the other in one transaction. Every page and
+/// everything they leave in the store is the same.
+#[test]
+fn generated_pages_are_what_one_transaction_would_read_and_record() {
+    use super::super::proposals::siblings_tests::proposed_by;
+    const FILES: [&str; 4] = ["a.txt", "b.txt", "c.txt", "d.txt"];
+    let mut random = 0x2545_f491_4f6c_dd1d_u64;
+    let mut next = |below: usize| {
+        random ^= random << 13;
+        random ^= random >> 7;
+        random ^= random << 17;
+        (random % below as u64) as usize
+    };
+    let (mut closed, mut held_back, mut listed) = (0, 0, 0);
+    for _ in 0..12 {
+        let (folder, lines) = worktree(&FILES, "original");
+        let policy = |date: u32| Policy {
+            lines: Some(&lines),
+            ..policy(date)
+        };
+        let mut pair = [Fixture::new(), Fixture::new()];
+        let memories = 20 + next(60) as i64;
+        let runs: Vec<usize> = (0..memories).map(|_| next(3)).collect();
+        let proposed: Vec<(i64, &str, Value, &str)> = (1..=memories)
+            .map(|id| {
+                let into = 1 + (id + next(memories as usize - 1) as i64) % memories;
+                let mut fields = json!({"confidence": 60 + next(5), "note": "n".repeat(next(900))});
+                let kind = match next(6) {
+                    0 | 1 if into != id => {
+                        fields["into"] = json!(into);
+                        if next(2) == 0 {
+                            fields["new_text"] = json!(format!("Text of both {id}."));
+                        }
+                        "merge"
+                    }
+                    2 => "retire",
+                    3 => {
+                        fields["new_text"] = json!(format!("Better {id}."));
+                        "rewrite"
+                    }
+                    _ => {
+                        fields["until"] = json!("Later");
+                        if next(4) == 0 {
+                            fields["until_date"] = json!("2026-12-10");
+                        }
+                        "end"
+                    }
+                };
+                (id, kind, fields, FILES[next(FILES.len())])
+            })
+            .collect();
+        for f in &pair {
+            for id in 1..=memories {
+                f.memory(id, "swe:architecture", &format!("Memory text {id}."));
+            }
+            for run in 0..3 {
+                let ids: Vec<i64> = (1..=memories)
+                    .filter(|id| runs[*id as usize - 1] == run)
+                    .collect();
+                proposed_by(f, &format!("run-{run}"), &ids);
+            }
+            for (id, kind, fields, file) in &proposed {
+                let number = f.proposal(*id, kind, fields.clone(), &[watched(file, "original")]);
+                item(f, 8 + (*id % 3) as u32, *id, number, kind);
+            }
+        }
+        for round in 0..12 {
+            match next(4) {
+                // A file of some proposals changes, or changes back.
+                0 => {
+                    let text = ["original", "changed"][next(2)];
+                    std::fs::write(folder.path().join(FILES[next(4)]), text).unwrap();
+                }
+                1 => {
+                    let id = 1 + next(memories as usize) as i64;
+                    let number: Option<i64> = pair[0]
+                        .conn
+                        .query_row(
+                            "SELECT proposal_id FROM keeper_proposals WHERE memory_id=?1 AND status='open'",
+                            [id],
+                            |row| row.get(0),
+                        )
+                        .optional()
+                        .unwrap();
+                    if let Some(number) = number {
+                        let call = if next(2) == 0 {
+                            proposals::accept_call(id, number)
+                        } else {
+                            proposals::keep_call(id, number)
+                        };
+                        let answers = pair
+                            .each_mut()
+                            .map(|f| call_as(f, &call, &reader(), Some(&policy(11))));
+                        assert_eq!(answers[0], answers[1]);
+                    }
+                }
+                _ => {}
+            }
+            let offset = if next(2) == 0 {
+                0
+            } else {
+                next(memories as usize)
+            };
+            let date = 11 + round / 4;
+            let locked = next(4) == 0;
+            let [ours, old] = &mut pair;
+            let page = if locked {
+                let db = ours.db();
+                ours.conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+                db.with_connection(|conn| {
+                    let _writer = conn
+                        .transaction_with_behavior(TransactionBehavior::Immediate)
+                        .unwrap();
+                    call_as(ours, &next_call(offset), &reader(), Some(&policy(date))).unwrap()
+                })
+            } else {
+                call_as(ours, &next_call(offset), &reader(), Some(&policy(date))).unwrap()
+            };
+            assert_eq!(page, in_one_transaction(old, offset, &policy(date), locked));
+            assert_eq!(keeper_rows(ours), keeper_rows(old));
+            held_back += usize::from(page.contains("held back"));
+        }
+        let count = |sql: &str| pair[0].scalar::<i64>(sql, []);
+        closed += count("SELECT COUNT(*) FROM keeper_proposals WHERE status='superseded'");
+        listed += count("SELECT COUNT(*) FROM keeper_proposals WHERE last_listed_date IS NOT NULL");
+    }
+    assert!(
+        closed > 50 && held_back > 20 && listed > 50,
+        "{closed} {held_back} {listed}"
+    );
+}
+
+/// Runs `act` each time this thread is about to check a watched file, until
+/// the guard is dropped.
+struct WhileChecking;
+
+impl WhileChecking {
+    fn run(act: impl FnMut() + 'static) -> Self {
+        super::super::mirror::BEFORE_CHECK.set(Some(Box::new(act)));
+        Self
+    }
+}
+
+impl Drop for WhileChecking {
+    fn drop(&mut self) {
+        super::super::mirror::BEFORE_CHECK.set(None);
+    }
+}
+
+/// The store the way the module's own calls take it: a connection everybody
+/// shares, taken for one step at a time.
+struct SharedStore(std::sync::Arc<ContextDb>);
+
+impl Store for SharedStore {
+    fn with<T>(&mut self, work: impl FnOnce(&mut Connection) -> T) -> T {
+        self.0.with_connection(work)
+    }
+}
+
+/// While a page looks at the files behind its proposals, another chat can
+/// save a memory, through the shared connection as well as from another
+/// process. That changes nothing the page shows, so no file is read twice.
+#[test]
+fn others_can_write_while_a_page_checks_its_files() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::sync::Arc;
+    let (_folder, lines) = worktree(&["proof.txt"], "original");
+    let policy = Policy {
+        lines: Some(&lines),
+        ..policy(11)
+    };
+    for shared in [true, false] {
+        let f = Fixture::new();
+        let mut expected = Vec::new();
+        for id in 1..=3 {
+            f.memory(id, "swe:architecture", &format!("Memory text {id}."));
+            let number = f.proposal(id, "retire", json!({}), &[watched("proof.txt", "original")]);
+            item(&f, 10, id, number, "retire");
+            expected.push((id, number));
+        }
+        let store = Arc::new(f.db());
+        let writer = if shared {
+            Arc::clone(&store)
+        } else {
+            Arc::new(f.db())
+        };
+        writer
+            .with_connection(|conn| conn.busy_timeout(std::time::Duration::ZERO))
+            .unwrap();
+        let saved = Arc::new(AtomicI64::new(0));
+        let guard = WhileChecking::run({
+            let saved = Arc::clone(&saved);
+            move || {
+                let id = 100 + saved.fetch_add(1, Ordering::SeqCst);
+                writer
+                    .with_connection(|conn| {
+                        conn.execute(
+                            "INSERT INTO memories(id,level,owner_id,category,origin_category,content,normalized_hash,
+                               first_seen_at,created_at,updated_at,last_seen_at)
+                             VALUES (?1,'project','another-project','swe:naming','NAMING',?1,?1,1,1,1,1)",
+                            [id],
+                        )
+                    })
+                    .expect("the store is free");
+            }
+        });
+        let who = WRITER;
+        let page = read(
+            SharedStore(store),
+            PROJECT,
+            0,
+            &policy,
+            Access {
+                reader: &reader(),
+                categories: who.categories(),
+            },
+        )
+        .unwrap();
+        drop(guard);
+        assert_eq!(shown(&page), expected);
+        assert_eq!(saved.load(Ordering::SeqCst), 3, "one check per proposal");
+        assert_eq!(
+            f.scalar::<i64>(
+                "SELECT COUNT(*) FROM keeper_proposals WHERE last_listed_date='2026-12-11'",
+                []
+            ),
+            3
+        );
+    }
+}
+
+/// What happens to the proposals while their files are read shows on the
+/// page, and only what the page shows counts as shown.
+#[test]
+fn a_page_shows_the_proposals_as_they_are_after_its_files_were_checked() {
+    type Change = fn(&Connection);
+    let changes: [Change; 5] = [
+        // One is declined.
+        |conn| {
+            conn.execute_batch("UPDATE keeper_proposals SET status='declined' WHERE memory_id=2")
+                .unwrap()
+        },
+        // One is closed because its memory got another text.
+        |conn| {
+            conn.execute_batch("UPDATE memories SET content='New.', revision=revision+1 WHERE id=1")
+                .unwrap()
+        },
+        // One is no longer the keeper's to change.
+        |conn| {
+            conn.execute_batch("UPDATE memories SET safety_critical=1 WHERE id=3")
+                .unwrap()
+        },
+        // A newer one contradicts one of them.
+        |conn| {
+            conn.execute_batch(
+                "INSERT INTO keeper_proposals(project_id,memory_id,memory_revision,survivor_id,
+                     survivor_revision,verdict_kind,payload_json,evidence_json)
+                 SELECT project_id,5,1,1,1,'merge',
+                     '{\"id\":5,\"verdict\":\"merge\",\"confidence\":99,\"note\":\"New.\",\"into\":1}','{}'
+                   FROM keeper_proposals WHERE memory_id=1",
+            )
+            .unwrap()
+        },
+        // Something a page doesn't show.
+        |conn| {
+            conn.execute_batch("UPDATE memories SET retrieval_count=9 WHERE id=1")
+                .unwrap()
+        },
+    ];
+    let (_folder, lines) = worktree(&["proof.txt"], "original");
+    let policy = Policy {
+        lines: Some(&lines),
+        ..policy(11)
+    };
+    for (at, change) in changes.into_iter().enumerate() {
+        let [mut ours, mut after] = [(); 2].map(|()| {
+            let f = Fixture::new();
+            for id in 1..=5 {
+                f.memory(id, "swe:architecture", &format!("Memory text {id}."));
+            }
+            for id in 1..=4 {
+                let file = watched("proof.txt", if id == 4 { "other" } else { "original" });
+                let number = f.proposal(id, "retire", json!({}), &[file]);
+                item(&f, 10, id, number, "retire");
+            }
+            f
+        });
+        change(&after.conn);
+        let expected = in_one_transaction(&mut after, 0, &policy, false);
+
+        let other = ours.db();
+        let mut change = Some(change);
+        let guard = WhileChecking::run(move || {
+            if let Some(change) = change.take() {
+                other.with_connection(|conn| change(conn));
+            }
+        });
+        let page = call_as(&mut ours, &read_call(), &reader(), Some(&policy)).unwrap();
+        drop(guard);
+        assert_eq!(page, expected, "change {at}");
+        assert_eq!(keeper_rows(&ours), keeper_rows(&after), "change {at}");
+    }
+}
+
+/// Proposals that change every time their files are read still end in a page,
+/// and it shows them as they are.
+#[test]
+fn a_page_of_proposals_that_never_stop_changing_still_ends() {
+    let (_folder, lines) = worktree(&["proof.txt"], "original");
+    let policy = Policy {
+        lines: Some(&lines),
+        ..policy(11)
+    };
+    let mut f = Fixture::new();
+    f.memory(1, "swe:architecture", "Memory text.");
+    let number = f.proposal(1, "retire", json!({}), &[watched("proof.txt", "original")]);
+    item(&f, 10, 1, number, "retire");
+    let other = f.db();
+    other
+        .with_connection(|conn| conn.busy_timeout(std::time::Duration::ZERO))
+        .unwrap();
+    let changes = std::rc::Rc::new(std::cell::Cell::new(0));
+    let guard = WhileChecking::run({
+        let changes = changes.clone();
+        move || {
+            let changed = other.with_connection(|conn| {
+                conn.execute(
+                    "UPDATE keeper_proposals SET payload_json=json_set(payload_json,'$.note','Note '||?1)",
+                    [changes.get() + 1],
+                )
+            });
+            // The last look happens while the store waits.
+            if changed.is_ok() {
+                changes.set(changes.get() + 1);
+            }
+        }
+    });
+    let page = call_as(&mut f, &read_call(), &reader(), Some(&policy)).unwrap();
+    drop(guard);
+    assert_eq!(changes.get(), RETRIES as i64 + 1);
+    assert!(
+        page.contains(&format!("  note: Note {}\n", changes.get())),
+        "{page}"
+    );
+    assert_eq!(
+        f.scalar::<String>("SELECT last_listed_date FROM keeper_proposals", []),
+        "2026-12-11"
+    );
+}
+
+/// What a page does while the store waits depends on what it shows, not on
+/// how many proposals the project has open.
+#[test]
+fn a_pages_write_does_not_grow_with_the_open_proposals() {
+    let written = |open: i64| -> Vec<String> {
+        let mut f = Fixture::new();
+        for id in 1..=open {
+            proposed(&f, 10, id, "retire", 90, json!({}));
+        }
+        let work = crate::sql_work::SqlWork::watch(&mut f.conn);
+        assert_eq!(shown(&read_page(&mut f, 0, 11)).len(), PAGE_PROPOSALS);
+        let statements = work.take().statements;
+        let from = statements
+            .iter()
+            .position(|sql| sql.starts_with("BEGIN IMMEDIATE"))
+            .unwrap();
+        statements[from..].to_vec()
+    };
+    let few = written(PAGE_PROPOSALS as i64);
+    assert!(few.len() <= 5 + 3 * PAGE_PROPOSALS, "{}", few.len());
+    assert_eq!(few, written(216));
+}

@@ -305,6 +305,23 @@ fn keeper_access<'a>(
 }
 
 pub(crate) fn call_with_keeper(
+    mut store: impl page::Store,
+    who: &Writer,
+    input: &Value,
+    ordinal: Option<u64>,
+    reader: &crate::memory_profile::visibility::Reader,
+    keeper: Option<&proposals::Policy<'_>>,
+) -> Result<Reply, String> {
+    if lists_proposals(input) {
+        let (keeper, access) = keeper_access(who, reader, keeper, "no proposals were listed")?;
+        let offset = list::offset(input)?;
+        return page::read(store, who.project, offset, keeper, access).map(Reply::read);
+    }
+    store.with(|conn| call_on(conn, who, input, ordinal, reader, keeper))
+}
+
+/// Every call that has the store from its start to its end.
+fn call_on(
     conn: &mut Connection,
     who: &Writer,
     input: &Value,
@@ -421,11 +438,6 @@ pub(crate) fn call_with_keeper(
                 parts.join("\n\n"),
                 "",
             )))
-        }
-        "list" if lists_proposals(input) => {
-            let (keeper, access) = keeper_access(who, reader, keeper, "no proposals were listed")?;
-            let offset = list::offset(input)?;
-            page::read(conn, who.project, offset, keeper, access).map(Reply::read)
         }
         "list" => list::list(conn, who, input, reader).map(Reply::read),
         "update" | "archive" | "merge" => mutate(conn, who, action, input, reader),
