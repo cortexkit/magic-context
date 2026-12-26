@@ -576,7 +576,10 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 refused_reads: Default::default(),
                 summaries_running: Mutex::new(0),
                 stretch_queue: Arc::default(),
-                stretch_clock: schedule::Clock::new(now_ms()),
+                #[cfg(not(test))]
+                stretch_clock: schedule::Clock::new(now_ms),
+                #[cfg(test)]
+                stretch_clock: schedule::Clock::with_tokio(now_ms()),
                 stretch_live,
                 runs: Arc::default(),
                 stop_sessions: Arc::default(),

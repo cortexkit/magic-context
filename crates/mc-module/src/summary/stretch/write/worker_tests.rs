@@ -1364,11 +1364,8 @@ async fn six_hour_backoff_does_not_warm_quiet_or_restarted_sessions() {
             module.barrier(&owner).unwrap().await.unwrap();
         }
         let_go_quiet(&module, &owner).await;
-        let until = module.inner.stretch_clock.deadline(next);
-        tokio::time::advance(
-            until.saturating_duration_since(tokio::time::Instant::now()) + Duration::from_secs(1),
-        )
-        .await;
+        let left = (next - module.inner.stretch_clock.now()).max(0) as u64;
+        tokio::time::advance(Duration::from_millis(left) + Duration::from_secs(1)).await;
         assert!(matches!(
             module.inner.workers.lock().unwrap().get(&owner),
             Some(Slot::Quiet(_))

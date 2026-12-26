@@ -50,7 +50,10 @@ enum Phase {
     Requested,
     Key(oneshot::Receiver<()>),
     Permit(oneshot::Receiver<Permit>),
+    /// A short wait after a result that could not be saved.
     Timer(Instant),
+    /// The next check is made when the clock reads this stored time.
+    Until(schedule::Clock, i64),
     Running,
     /// A finished write whose save failed, tried again at the instant.
     Saving(Instant, Box<Completed>),
@@ -89,7 +92,9 @@ impl Worker {
         match self.phase {
             Phase::Parked => {}
             _ if self.quiet => self.deferred = true,
-            Phase::Idle | Phase::Blocked | Phase::Timer(_) => self.phase = Phase::Requested,
+            Phase::Idle | Phase::Blocked | Phase::Timer(_) | Phase::Until(..) => {
+                self.phase = Phase::Requested
+            }
             Phase::Running | Phase::Saving(..) | Phase::Handling => self.check_again = true,
             Phase::Requested | Phase::Key(_) | Phase::Permit(_) => {}
         }
@@ -124,12 +129,12 @@ impl Worker {
         }
     }
 
-    /// Wait until `at` for the next check, unless the session went quiet.
-    fn retry_at(&mut self, at: Instant) {
+    /// Wait for the next check in `wait`, unless the session went quiet.
+    fn retry_after(&mut self, wait: Phase) {
         if self.quiet {
             self.deferred = true;
         } else {
-            self.phase = Phase::Timer(at);
+            self.phase = wait;
         }
     }
 
@@ -178,6 +183,10 @@ impl Worker {
             },
             Phase::Timer(at) => {
                 tokio::time::sleep_until(*at).await;
+                Event::Check(None)
+            }
+            Phase::Until(clock, at) => {
+                clock.reach(*at).await;
                 Event::Check(None)
             }
             Phase::Running => match self.tasks.join_next().await {
@@ -286,7 +295,7 @@ impl Worker {
                         if self.check_again {
                             self.request();
                         } else {
-                            self.retry_at(inner.stretch_clock.deadline(at));
+                            self.retry_after(Phase::Until(inner.stretch_clock.clone(), at));
                         }
                     }
                     Err(_) => {
@@ -378,7 +387,7 @@ impl Worker {
                             %error,
                             "ck-mc: history stretch result could not be stored"
                         );
-                        self.retry_at(Instant::now() + SAVE_FAILED_RETRY);
+                        self.retry_after(Phase::Timer(Instant::now() + SAVE_FAILED_RETRY));
                         return;
                     }
                 };
@@ -434,7 +443,7 @@ impl Worker {
             Phase::Requested => "requested",
             Phase::Key(_) => "key",
             Phase::Permit(_) => "permit",
-            Phase::Timer(_) => "timer",
+            Phase::Timer(_) | Phase::Until(..) => "timer",
             Phase::Running => "running",
             Phase::Saving(..) => "saving",
             Phase::Handling => "handling",

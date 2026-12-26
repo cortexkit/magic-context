@@ -234,3 +234,34 @@ fn first_writes_only(epoch: Option<&str>) {
     )
     .unwrap());
 }
+
+/// The computer sleeps ten hours: the wall clock moves and tokio's does not.
+#[tokio::test(start_paused = true)]
+async fn the_clock_counts_the_hours_the_computer_slept() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    const START: i64 = 1_800_000_000_000;
+    const TEN_HOURS: i64 = 10 * 60 * 60_000;
+    let wall = Arc::new(AtomicI64::new(START));
+    let read = Arc::clone(&wall);
+    let clock = Clock::new(move || read.load(Ordering::SeqCst));
+    let within_a_minute = || {
+        tokio::time::timeout(
+            CLOCK_CHECK + Duration::from_secs(1),
+            clock.reach(START + TEN_HOURS),
+        )
+    };
+    assert!(within_a_minute().await.is_err());
+    wall.store(START + TEN_HOURS, Ordering::SeqCst);
+    assert_eq!(clock.now(), START + TEN_HOURS);
+    assert!(within_a_minute().await.is_ok());
+
+    // A wait under way notices it too.
+    wall.store(START, Ordering::SeqCst);
+    let slept = async {
+        tokio::time::sleep(Duration::from_secs(150)).await;
+        wall.store(START + TEN_HOURS, Ordering::SeqCst);
+    };
+    let started = tokio::time::Instant::now();
+    tokio::join!(clock.reach(START + TEN_HOURS), slept);
+    assert!(started.elapsed() <= Duration::from_secs(150) + CLOCK_CHECK);
+}

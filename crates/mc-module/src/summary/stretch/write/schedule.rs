@@ -1,8 +1,8 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use cortexkit_role_compaction::read::SessionRef;
 use rusqlite::{Connection, OpenFlags};
-use tokio::time::Instant;
 
 use crate::context_db::{ContextDb, StoredCompartment, CONTEXT_BUSY_TIMEOUT};
 use crate::count::Counter;
@@ -12,28 +12,44 @@ use crate::summary::line::effective_budget;
 use super::super::{cut_history_stretches, fingerprint, history_run, writer_input, HistoryStretch};
 use super::store::{oldest_owed, Selection};
 
-/// Anchor the in-process clock to an epoch time so timers and persisted
-/// deadlines advance together. A new process anchors to its own wall clock.
-pub(crate) struct Clock {
-    epoch_ms: i64,
-    anchor: Instant,
-}
+/// The longest [`Clock::reach`] sleeps before it reads the clock again.
+const CLOCK_CHECK: Duration = Duration::from_secs(60);
+
+/// The wall clock. Stored times and retries are in its milliseconds. A count
+/// from the module's start would not do: the clocks that measure passed time
+/// stand still while the computer sleeps, so after some nights it would be
+/// days behind.
+#[derive(Clone)]
+pub(crate) struct Clock(Arc<dyn Fn() -> i64 + Send + Sync>);
 
 impl Clock {
-    pub(crate) fn new(epoch_ms: i64) -> Self {
-        Self {
-            epoch_ms,
-            anchor: Instant::now(),
-        }
+    pub(crate) fn new(wall: impl Fn() -> i64 + Send + Sync + 'static) -> Self {
+        Self(Arc::new(wall))
+    }
+
+    /// A clock that starts at `epoch_ms` and passes as tokio's does, so a test
+    /// that moves tokio's paused clock moves stored times with it.
+    #[cfg(test)]
+    pub(crate) fn with_tokio(epoch_ms: i64) -> Self {
+        let start = tokio::time::Instant::now();
+        Self::new(move || epoch_ms.saturating_add(start.elapsed().as_millis() as i64))
     }
 
     pub(crate) fn now(&self) -> i64 {
-        self.epoch_ms
-            .saturating_add(self.anchor.elapsed().as_millis() as i64)
+        (self.0)()
     }
 
-    pub(crate) fn deadline(&self, epoch_ms: i64) -> Instant {
-        self.anchor + Duration::from_millis(epoch_ms.saturating_sub(self.epoch_ms).max(0) as u64)
+    /// Wait until the clock reads `epoch_ms`. Tokio's clock stands still while
+    /// the computer sleeps, so one sleep over the whole wait would end late by
+    /// as long as the computer slept.
+    pub(crate) async fn reach(&self, epoch_ms: i64) {
+        loop {
+            let left = epoch_ms.saturating_sub(self.now());
+            if left <= 0 {
+                return;
+            }
+            tokio::time::sleep(CLOCK_CHECK.min(Duration::from_millis(left as u64))).await;
+        }
     }
 }
 
