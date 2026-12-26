@@ -106,6 +106,7 @@ describe("OpenCode 2 ctx_expand ordinal resolution", () => {
             addImportedMarker(db, "other-marker", 22, `${IMPORTED_MC_SUMMARY} extra`);
             addImportedMarker(db, "missing-parts", 23);
             addImportedMarker(db, "missing-message", 24);
+            addImportedMarker(db, "not-the-person", 25);
             addImportedMarker(db, "after-last", 35);
             expect(await expand.execute({ start: 1, end: 3 }, ctx)).toBe(unchanged);
 
@@ -123,6 +124,10 @@ describe("OpenCode 2 ctx_expand ordinal resolution", () => {
             addLegacyUser(db, "tail-marker", "Keep the trace.");
             addLegacyUser(db, "other-marker", "This is a different checkpoint.");
             addLegacyUser(db, "missing-parts");
+            addLegacyUser(db, "not-the-person", "Said by the model.");
+            db.exec(
+                `UPDATE message SET data = '{"role":"assistant"}' WHERE id = 'not-the-person'`,
+            );
             addLegacyUser(db, "after-last", "Record the run ID.");
             addLegacyPart(db, "missing-message", "first", 1, {
                 type: "text",
@@ -199,7 +204,7 @@ describe("OpenCode 2 ctx_expand ordinal resolution", () => {
                 `${recoveredHeading(2)}\nU: Keep the raw files.`,
             );
             expect(readV2ExpandRange(reader, SESSION_ID, 3, 3, 16).recovered).toEqual([]);
-            expect(legacy.mock.calls).toEqual([[SESSION_ID, ["first", "second"]]]);
+            expect(legacy.mock.calls).toEqual([[["first", "second"]]]);
         } finally {
             legacy.mockRestore();
             reader.close();

@@ -276,6 +276,16 @@ describe("redactSecretText — diagnostic metric shapes stay visible (issue 1129
 });
 
 describe("public diagnostic credential shapes", () => {
+    test("redacts an unquoted colon credential at the end of a longer key", () => {
+        expect(redactSecretText("db_password: hunter2 PGPASSWORD: s3cr3t! x.y-secret: abc123")).toBe(
+            "db_password: <REDACTED:credential> PGPASSWORD: <REDACTED:credential> x.y-secret: <REDACTED:credential>",
+        );
+        // A longer word that goes on names something else.
+        expect(redactSecretText("password_hint: grandma secret_store: keychain")).toBe(
+            "password_hint: grandma secret_store: keychain",
+        );
+    });
+
     test("redacts unquoted colon credentials without removing scalar diagnostics", () => {
         expect(redactSecretText("password: colonSecret700 token: anotherSecret700")).toBe(
             "password: <REDACTED:credential> token: <REDACTED:credential>",

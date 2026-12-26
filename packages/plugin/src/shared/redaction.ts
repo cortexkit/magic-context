@@ -346,9 +346,11 @@ const SECRET_TEXT_PATTERNS: SecretTextPattern[] = [
             isNonSecretScalarValue(value) ? full : `${prefix}<REDACTED:api_key>`,
     },
     {
-        // Unquoted diagnostic prose also uses colon-delimited credentials.
+        // Unquoted diagnostic prose also uses colon-delimited credentials. A word
+        // that names nothing else counts at the end of a longer key, too
+        // (`db_password: ...`, `PGPASSWORD: ...`).
         pattern:
-            /\b((?:api[_-]?key|client[_-]?secret|access[_-]?token|token|secret|password|passwd|pwd)\s*:\s*)([^\s'"`,;<>]{6,})/gi,
+            /((?:\b(?:api[_-]?key|client[_-]?secret|access[_-]?token|token)|(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]{0,64}(?:secret|password|passwd|pwd))\s*:\s*)([^\s'"`,;<>]{6,})/gi,
         replacement: (full: string, prefix: string, value: string) =>
             isNonSecretScalarValue(value) ? full : `${prefix}<REDACTED:credential>`,
     },

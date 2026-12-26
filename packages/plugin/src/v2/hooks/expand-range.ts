@@ -60,10 +60,7 @@ export function readV2ExpandRange(
         const nextSeq = rows[chunk.endIndex - from + 1]?.seq ?? Infinity;
         const visible = imported.filter(({ seq }) => seq > firstSeq && seq < nextSeq);
         if (visible.length === 0) return { chunk, recovered };
-        const legacyParts = reader.expandImportedUserParts(
-            sessionID,
-            visible.map(({ id }) => id),
-        );
+        const legacyParts = reader.expandImportedUserParts(visible.map(({ id }) => id));
         let nextNumbered = 1;
         for (const { id, seq } of visible) {
             const parts = legacyParts.get(id);

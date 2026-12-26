@@ -1039,17 +1039,20 @@ export class V2StoreReader {
         return { rows: this.withParts(rows), imported };
     }
 
-    /** Look up old user parts as one batch, only when the range has imported markers. */
-    expandImportedUserParts(sessionID: string, ids: readonly string[]): Map<string, unknown[]> {
+    /**
+     * Look up the parts of the person's old messages with these ids as one batch.
+     * An imported marker keeps the id of the message it replaced.
+     */
+    expandImportedUserParts(ids: readonly string[]): Map<string, unknown[]> {
         const parts = new Map<string, unknown[]>();
         if (ids.length === 0) return parts;
         let statement: Statement;
         try {
             statement = this.prepare(`SELECT m.id, p.data FROM json_each(?) AS marker
-                CROSS JOIN message AS m ON m.id = marker.value AND m.session_id = ?
-                CROSS JOIN part AS p ON p.message_id = m.id AND +p.session_id = m.session_id
+                CROSS JOIN message AS m ON m.id = marker.value
+                CROSS JOIN part AS p ON p.message_id = m.id
                 WHERE CASE WHEN json_valid(m.data) THEN json_extract(m.data, '$.role') END = 'user'
-                  AND CASE WHEN json_valid(p.data) THEN json_extract(p.data, '$.type') END <> 'compaction'
+                  AND json_valid(p.data)
                 ORDER BY m.id, p.time_created, p.id`);
         } catch (error) {
             // Some stores no longer have the legacy tables. Missing tables don't
@@ -1058,7 +1061,7 @@ export class V2StoreReader {
                 return parts;
             throw error;
         }
-        for (const row of statement.iterate(JSON.stringify(ids), sessionID) as Iterable<{
+        for (const row of statement.iterate(JSON.stringify(ids)) as Iterable<{
             id: string;
             data: string;
         }>) {

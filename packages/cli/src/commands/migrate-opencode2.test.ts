@@ -118,6 +118,8 @@ class Store {
     }
 }
 
+/** Stands for the note that starts every migrated chat. The first summary takes it in. */
+const OPENING_NOTE = "(opening note)";
 const MARK_SUMMARY = "[Compacted by magic-context — session history is managed by the plugin]";
 
 /**
@@ -217,7 +219,8 @@ function migrate(
         .map((line) => JSON.parse(line) as PiEntry);
     const contentOf = (entry: PiEntry | undefined) => {
         const [part] = entry?.message?.content ?? [];
-        return part?.text ?? part?.thinking ?? part?.name ?? "";
+        const text = part?.text ?? part?.thinking ?? part?.name ?? "";
+        return text.startsWith("<!-- migrated from OpenCode") ? OPENING_NOTE : text;
     };
     /** The copied conversation without the note that starts every migrated chat. */
     const said = entries
@@ -281,6 +284,13 @@ describe("a chat that went on in OpenCode 2", () => {
                         error: { type: "tool.execution", message: "no such file" },
                     },
                 },
+                // Stopped while its input was still arriving.
+                {
+                    type: "tool",
+                    id: "call_3",
+                    name: "edit",
+                    state: { status: "streaming", input: '{"path":"c.t' },
+                },
                 { type: "text", text: "newest answer" },
             ],
             tokens: { input: 7, output: 3, reasoning: 1, cache: { read: 5, write: 0 } },
@@ -306,13 +316,17 @@ describe("a chat that went on in OpenCode 2", () => {
             "toolResult: a.ts\n<file omitted: shot.png>",
             "assistant: read",
             "toolResult: no such file",
+            "assistant: edit",
+            "toolResult: ",
             "assistant: newest answer",
             "user: The following shell command was executed by the user:\n\nCommand:\npwd\n\nOutput:\n/tmp/p",
             "user: added by a plugin",
         ]);
         expect(result.sourceMessageCount).toBe(9);
         const results = entries.filter((entry) => entry.message?.role === "toolResult");
-        expect(results.map((entry) => entry.message?.isError)).toEqual([false, true]);
+        expect(results.map((entry) => entry.message?.isError)).toEqual([false, true, false]);
+        const calls = entries.flatMap((entry) => entry.message?.content ?? []);
+        expect(calls.find((part) => part.name === "edit")).toMatchObject({ arguments: {} });
         expect(entries.at(-3)?.message?.usage).toMatchObject({ input: 7, cacheRead: 5 });
     });
 
@@ -328,7 +342,7 @@ describe("a chat that went on in OpenCode 2", () => {
 
         const { summaries, facts } = migrate(store, context);
         expect(summaries).toEqual([
-            ["Old", "first question", "first answer"],
+            ["Old", OPENING_NOTE, "first answer"],
             ["New", "second question", "second answer"],
         ]);
         expect(facts).toEqual(["from before", "from after"]);
@@ -348,7 +362,7 @@ describe("a chat that went on in OpenCode 2", () => {
             "assistant: second answer",
             "user: third question",
         ]);
-        expect(summaries).toEqual([["New", "second question", "second answer"]]);
+        expect(summaries).toEqual([["New", OPENING_NOTE, "second answer"]]);
         expect(result.sourceMessageCount).toBe(5);
     });
 
@@ -377,7 +391,7 @@ describe("a chat that went on in OpenCode 2", () => {
             "user: asked instead",
         ]);
         expect(summaries).toEqual([
-            ["First", "question", "question"],
+            ["First", OPENING_NOTE, "question"],
             ["Starts with the command", "marked question", "answer"],
         ]);
     });
@@ -489,7 +503,7 @@ describe("where a chat is read from", () => {
             "user: second question",
             "user: only in the fork",
         ]);
-        expect(summaries).toEqual([["Inherited", "first question", "second question"]]);
+        expect(summaries).toEqual([["Inherited", OPENING_NOTE, "second question"]]);
     });
 });
 
@@ -521,7 +535,7 @@ describe("an undo that is still open", () => {
             "user: second question",
             "assistant: second answer",
         ]);
-        expect(summaries).toEqual([["Stands", "first question", "first answer"]]);
+        expect(summaries).toEqual([["Stands", OPENING_NOTE, "first answer"]]);
         expect(facts).toEqual(["known before"]);
         expect(result.sourceMessageCount).toBe(4);
         expect(result.undoneMessageCount).toBe(2);
@@ -568,7 +582,7 @@ describe("an undo that is still open", () => {
                 context,
             );
             expect(said).toEqual(["user: question", "assistant: kept"]);
-            expect(summaries).toEqual([["Stands", "question", "question"]]);
+            expect(summaries).toEqual([["Stands", OPENING_NOTE, "question"]]);
         });
 
         it("copies everything when the message that it names is gone", () => {
