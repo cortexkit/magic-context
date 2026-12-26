@@ -689,8 +689,9 @@ impl Session {
         let mut kept = BTreeSet::new();
         let (mut kept_tags, mut over, mut missing) = (Vec::new(), Vec::new(), Vec::new());
         let mut used = 0;
+        let named = self.index.find_tags(&tags);
         for tag in tags {
-            let Some((entry, part)) = self.index.find_tag(tag) else {
+            let Some((entry, part)) = named.get(tag) else {
                 missing.push(tag);
                 continue;
             };
@@ -756,10 +757,11 @@ impl Session {
         };
         // The bounded live index no longer holds compacted tags. Ask the raw
         // transcript for missing handles before classifying them as unknown.
+        let live = self.index.find_tags(&tags);
         let missing: Vec<_> = tags
             .iter()
             .copied()
-            .filter(|tag| self.index.find_tag(*tag).is_none())
+            .filter(|tag| live.get(*tag).is_none())
             .collect();
         // Numbers the runner already refused as unknown are never asked
         // for again (compaction contract W1.3, `numbers_unknown`).
@@ -798,19 +800,12 @@ impl Session {
                 }
             }
         };
-        let find = |tag: u64| {
-            self.index.find_tag(tag).or_else(|| {
-                archived.iter().find_map(|entry| {
-                    crate::neutral::carried_parts(entry)
-                        .find(|part| part.tag == Some(tag))
-                        .map(|part| (entry, part))
-                })
-            })
-        };
+        let mut named = live;
+        named.find_in(&archived, &tags);
         let unknown: Vec<_> = tags
             .iter()
             .copied()
-            .filter(|tag| find(*tag).is_none())
+            .filter(|tag| named.get(*tag).is_none())
             .collect();
         if !unknown.is_empty() {
             return Ok(format!(
@@ -834,7 +829,7 @@ impl Session {
         let mut selected = Vec::new();
         let requested = tags.len();
         for tag in tags {
-            let (entry, part) = find(tag).expect("all tags resolved");
+            let (entry, part) = named.get(tag).expect("all tags resolved");
             match reduce::classify_stamp(
                 entry,
                 part,

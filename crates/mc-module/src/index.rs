@@ -177,6 +177,44 @@ fn refresh_counts(held: &mut Entry, new: &Entry) -> bool {
     changed
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many parts were read on this thread to find tag numbers.
+    pub(crate) static PARTS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The parts that carry the tag numbers a call named, by number.
+#[derive(Default)]
+pub(crate) struct Tagged<'a>(std::collections::HashMap<u64, (&'a Entry, &'a Part)>);
+
+impl<'a> Tagged<'a> {
+    pub(crate) fn get(&self, tag: u64) -> Option<(&'a Entry, &'a Part)> {
+        self.0.get(&tag).copied()
+    }
+
+    /// Look in `entries` for those of `tags` not found yet. The first part
+    /// that carries a number is the one it names.
+    pub(crate) fn find_in(&mut self, entries: &'a [Entry], tags: &[u64]) {
+        let mut wanted: std::collections::HashSet<u64> = tags
+            .iter()
+            .copied()
+            .filter(|tag| !self.0.contains_key(tag))
+            .collect();
+        for entry in entries {
+            for part in crate::neutral::carried_parts(entry) {
+                if wanted.is_empty() {
+                    return;
+                }
+                #[cfg(test)]
+                PARTS_READ.set(PARTS_READ.get() + 1);
+                if let Some(tag) = part.tag.filter(|tag| wanted.remove(tag)) {
+                    self.0.insert(tag, (entry, part));
+                }
+            }
+        }
+    }
+}
+
 /// What adding entries did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Extend {
@@ -618,9 +656,21 @@ impl Index {
     pub fn find_tag(&self, tag: u64) -> Option<(&Entry, &Part)> {
         self.entries.iter().find_map(|entry| {
             crate::neutral::carried_parts(entry)
-                .find(|part| part.tag == Some(tag))
+                .find(|part| {
+                    #[cfg(test)]
+                    PARTS_READ.set(PARTS_READ.get() + 1);
+                    part.tag == Some(tag)
+                })
                 .map(|part| (entry, part))
         })
+    }
+
+    /// [`Index::find_tag`] for each of `tags` in one walk over the entries:
+    /// a call can name a thousand of them.
+    pub(crate) fn find_tags(&self, tags: &[u64]) -> Tagged<'_> {
+        let mut tagged = Tagged::default();
+        tagged.find_in(&self.entries, tags);
+        tagged
     }
 
     /// The entry and part with these ids.
@@ -661,6 +711,94 @@ impl Index {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Entries `from..`, three numbered parts each. A number can stand twice,
+    /// and a part the host never renders keeps its number without naming
+    /// anything.
+    fn tagged(from: u64, count: u64) -> Vec<Entry> {
+        (from..from + count)
+            .map(|n| {
+                let parts = (0..3)
+                    .map(|slot| {
+                        let tag = if n.is_multiple_of(11) {
+                            n
+                        } else {
+                            n * 3 + slot
+                        };
+                        let mut part = crate::neutral::part(
+                            format!("m{n}:p{slot}"),
+                            (n % 7 != slot).then_some(tag),
+                            Seal::None,
+                            PartBody::Text {
+                                text: "words".into(),
+                            },
+                        );
+                        part.omitted = n % 5 == slot;
+                        part
+                    })
+                    .collect();
+                Entry::new(n, format!("m{n}"), Role::User, 0, parts)
+            })
+            .collect()
+    }
+
+    /// A call that names many numbers finds the parts that looking for one
+    /// number at a time finds, first in the index, then among the messages
+    /// read from the runner.
+    #[test]
+    fn many_tags_are_found_like_one_at_a_time() {
+        let mut index = Index::starting_at(400);
+        index.extend(tagged(400, 300));
+        let mut older = Index::default();
+        older.extend(tagged(1, 399));
+        let archived = older.entries();
+        for (from, to) in [(1, 60), (1_150, 1_250), (1_200, 1_200), (1_900, 2_400)] {
+            let tags: Vec<u64> = (from..=to).rev().collect();
+            let mut found = index.find_tags(&tags);
+            for &tag in &tags {
+                assert_eq!(found.get(tag), index.find_tag(tag), "tag {tag}");
+            }
+            found.find_in(archived, &tags);
+            for &tag in &tags {
+                assert_eq!(
+                    found.get(tag),
+                    index.find_tag(tag).or_else(|| older.find_tag(tag)),
+                    "tag {tag} with the older messages"
+                );
+            }
+        }
+    }
+
+    /// The newest thousand numbers of an index of ten thousand parts: one
+    /// look at a time read more than nine million parts.
+    #[test]
+    fn many_tags_are_found_in_one_walk() {
+        let mut index = Index::default();
+        index.extend((1..=5_000).map(|n| {
+            let parts = (0..2)
+                .map(|slot| {
+                    crate::neutral::part(
+                        format!("m{n}:p{slot}"),
+                        Some(n * 2 + slot - 1),
+                        Seal::None,
+                        PartBody::Text {
+                            text: "words".into(),
+                        },
+                    )
+                })
+                .collect();
+            Entry::new(n, format!("m{n}"), Role::User, 0, parts)
+        }));
+        let tags: Vec<u64> = (9_001..=10_000).collect();
+        PARTS_READ.set(0);
+        let found = index.find_tags(&tags);
+        assert!(tags.iter().all(|tag| found.get(*tag).is_some()));
+        assert_eq!(PARTS_READ.get(), 10_000);
+        // Nothing is read once every number is found.
+        PARTS_READ.set(0);
+        assert!(index.find_tags(&[1]).get(1).is_some());
+        assert_eq!(PARTS_READ.get(), 1);
+    }
 
     #[test]
     fn speaks_for_backfills_without_divergence_and_keeps_the_write_time_identity() {
