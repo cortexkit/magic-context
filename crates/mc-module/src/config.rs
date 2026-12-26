@@ -894,9 +894,15 @@ impl Loader {
         let entry = cache.entry(path.to_path_buf()).or_default();
         if !entry.initialized || entry.modified != modified {
             let initial = !entry.initialized;
-            entry.initialized = true;
-            entry.modified = modified;
-            match fs::read_to_string(path) {
+            let read = fs::read_to_string(path);
+            // A read that failed for any other reason than a missing file
+            // says nothing about the file, so the next caller reads again:
+            // the file's time may never change once it can be read.
+            if !matches!(&read, Err(error) if error.kind() != std::io::ErrorKind::NotFound) {
+                entry.initialized = true;
+                entry.modified = modified;
+            }
+            match read {
                 Ok(raw) => {
                     let mut parsed = jsonc::parse(&raw);
                     if !parsed.value.is_object() {

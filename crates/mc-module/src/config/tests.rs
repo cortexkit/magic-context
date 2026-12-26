@@ -534,6 +534,46 @@ fn broken_reload_keeps_last_good_tier() {
     fs::remove_dir_all(root).unwrap();
 }
 
+/// A read can fail while the file itself stays as it is. The settings apply
+/// as soon as it can be read, without waiting for an edit.
+#[test]
+fn a_failed_read_is_tried_again_though_the_files_time_stays() {
+    let root = temp_config("unreadable");
+    let user = root.join("user.jsonc");
+    // Bytes that are no text fail the read for every user, root included,
+    // which a missing permission wouldn't.
+    let unreadable = |tick: u64| {
+        fs::write(&user, [0xff, 0xfe, 0xff]).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&user)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000 + tick))
+            .unwrap();
+    };
+    let loader = Loader::with_user_path(user.clone());
+    let mut warnings = Vec::new();
+    let mut read = || {
+        loader
+            .read_with_warning(&user, &mut |warning| warnings.push(warning))
+            .map(|value| value["execute_threshold_percentage"].clone())
+    };
+
+    unreadable(1);
+    assert_eq!(read(), None);
+    assert_eq!(read(), None);
+    rewrite_config(&user, r#"{"execute_threshold_percentage":80}"#, 1);
+    assert_eq!(read(), Some(json!(80)));
+
+    // A later edit whose first read fails is not lost either.
+    unreadable(2);
+    assert_eq!(read(), Some(json!(80)));
+    rewrite_config(&user, r#"{"execute_threshold_percentage":85}"#, 2);
+    assert_eq!(read(), Some(json!(85)));
+    assert_eq!(warnings.len(), 1, "one line for one failure: {warnings:?}");
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn first_load_recovers_jsonc_values() {
     let root = temp_config("recovery");
