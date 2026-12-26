@@ -1,8 +1,9 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { lkgContentFields } from "@magic-context/core/hooks/magic-context/lkg-slot";
 import { PI_OMP_GLYPH_NOTICE, piEncodeGlyphText } from "./pi-dispatch-glyph";
 import { piDispatchHarm } from "./pi-dispatch-harm";
 import { piHarmCapturePrepared } from "./pi-dispatch-harm-text";
+import * as windows from "./pi-dispatch-harm-windows";
 
 const user = (content: string) => ({ role: "user", content });
 const modelReply = (content: string) => ({ role: "assistant", content });
@@ -412,6 +413,45 @@ test("190 kept letters beside 10 added letters are not 200 returned letters", ()
 	).toBeUndefined();
 });
 
+test("rows with unchanged letters are boundaries and don't reopen input snapshots", () => {
+	const partlyKept = sample(200);
+	const kept = partlyKept.slice(0, 190);
+	const [snapshot] = snapshots([result(partlyKept)]);
+	let reads = 0;
+	const before = [
+		{
+			id: snapshot.id,
+			get fields() {
+				reads++;
+				return snapshot.fields;
+			},
+		},
+	];
+	expect(
+		piDispatchHarm({
+			payload: anthropic([
+				user(`\n${kept.slice(0, 100)}\n${kept.slice(100)}⟦Uf0297⟧`),
+				user(partlyKept.slice(190)),
+			]),
+			returned: [user(kept)],
+			before,
+		}),
+	).toBeUndefined();
+	expect(reads).toBe(0);
+});
+
+test("removed text can still cross into the beginning of a touched long row", () => {
+	const prefix = sample(1200);
+	const newPart = sample(100, generate(65));
+	expect(
+		piDispatchHarm({
+			payload: anthropic([user(newPart), user(`${prefix} host note`)]),
+			returned: [user("formerly here"), user(prefix)],
+			before: snapshots([result(newPart + prefix.slice(0, 101))]),
+		})?.kind,
+	).toBe("removed-text");
+});
+
 test("the 40-letter minimum counts Unicode letters, not bytes or UTF-16 halves", () => {
 	const run = (count: number) => {
 		const piece = "𐐷".repeat(count);
@@ -538,7 +578,7 @@ test("a repeated 200,000-letter tool result does not stall the request check", (
 	const raw = snapshots([result(run)]);
 	const payload = anthropic([
 		user(words),
-		user(`File contents: ${run}⟦Uf0297⟧`),
+		user(`File contents: ${run}⟦Uf0297⟧\n[host note]`),
 	]);
 	const check = (kept: string) =>
 		piDispatchHarm({
@@ -557,6 +597,89 @@ test("a repeated 200,000-letter tool result does not stall the request check", (
 	});
 	if (process.env.MC_PI_HARM_BENCH)
 		console.log(`Repeated text judgement: ${elapsed.toFixed(2)} ms`);
+});
+
+/** Use varied words so the kept windows cannot collapse into a repeated run. */
+function variedWords(seed: number, count: number): string {
+	const out: string[] = [];
+	for (let index = 0; index < count; index++) {
+		seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+		out.push((seed >>> 4).toString(36));
+	}
+	return out.join(" ");
+}
+
+test("800 touched tool results materialize only windows near the host's notes", () => {
+	const row = (seed: number) => ({
+		role: "toolResult",
+		toolCallId: `call_${seed}`,
+		content: [{ type: "text", text: variedWords(seed, 600) }],
+	});
+	const rows = Array.from({ length: 800 }, (_, index) => row(index + 1));
+	const removed = Array.from({ length: 800 }, (_, index) =>
+		row(index + 50_000),
+	);
+	const texts = rows.map((row) => `${row.content[0].text}\n[host note]`);
+	const before = snapshots([...removed, ...rows]);
+	const prepared = rows.map(piHarmCapturePrepared);
+	const check = () =>
+		piDispatchHarm({
+			payload: {
+				messages: texts.map((text) => ({
+					role: "user",
+					content: [{ type: "tool_result", content: [{ type: "text", text }] }],
+				})),
+			},
+			prepared,
+			before,
+			contextWindow: 1_000_000,
+		});
+	const visit = windows.piVisitNovelWindows;
+	let novel = 0;
+	const spy = spyOn(windows, "piVisitNovelWindows").mockImplementation(
+		(kept, wire, width, sink) => {
+			visit(kept, wire, width, (...args) => {
+				novel++;
+				return sink(...args);
+			});
+		},
+	);
+	try {
+		if (process.env.MC_PI_HARM_BENCH) Bun.gc(true);
+		const rss = process.memoryUsage().rss;
+		const started = performance.now();
+		expect(check()).toBeUndefined();
+		const elapsed = performance.now() - started;
+		if (process.env.MC_PI_HARM_BENCH)
+			console.log(
+				`800 touched rows: ${elapsed.toFixed(2)} ms, ${((process.memoryUsage().rss - rss) / 1048576).toFixed(1)} MiB extra RSS, ${novel} new windows`,
+			);
+		expect(novel).toBeGreaterThan(0);
+		// A note can affect only its own letters and the preceding window starts.
+		expect(novel).toBeLessThanOrEqual(rows.length * (200 + "hostnote".length));
+		expect(elapsed).toBeLessThan(2500); // timing-ok: A generous real elapsed-time guard detects a frozen synchronous request hook; the window count above is independent of machine speed.
+		texts[400] += ` ${removed[0].content[0].text}`;
+		expect(check()?.kind).toBe("removed-text");
+	} finally {
+		spy.mockRestore();
+	}
+});
+
+test("new removed text is found at the end of one touched 1.4 MB row", () => {
+	const base = variedWords(5, 200_000);
+	const run = "0".repeat(200_000);
+	const payload = anthropic([user(`${base} ${run.slice(0, 5000)}`)]);
+	const before = snapshots([result(`old ${run} end`), user(base)]);
+	const prepared = [piHarmCapturePrepared(user(base))];
+	const started = performance.now();
+	expect(
+		piDispatchHarm({ payload, prepared, before, contextWindow: 1_000_000 })
+			?.kind,
+	).toBe("removed-text");
+	if (process.env.MC_PI_HARM_BENCH)
+		console.log(
+			`One touched row: ${(performance.now() - started).toFixed(2)} ms`,
+		);
 });
 
 test("prepared snapshots retain only the values needed after the host changes a part", () => {

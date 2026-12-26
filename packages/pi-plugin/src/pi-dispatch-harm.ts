@@ -11,6 +11,7 @@ import {
 	piHarmTexts,
 } from "./pi-dispatch-harm-text";
 import {
+	piVisitNovelWindows,
 	piVisitWindows,
 	piWindowFilter,
 	piWindowHash,
@@ -104,38 +105,26 @@ function lettersCount(text: string): number {
 	return count;
 }
 
-/** Index each new request window once, then remove the windows still kept. */
+/** Keep exact text only for request windows absent from the prepared conversation. */
 function newWindows(wire: string, kept: string): (text: string) => boolean {
 	const windows = new Set<string>();
 	const filter = piWindowFilter(wire.length);
 	const mask = filter.length - 1;
-	piVisitWindows(
-		wire,
-		STRETCH,
-		(hash, start, end) => {
-			filter[hash & mask] = 1;
-			windows.add(wire.slice(start, end));
-			return undefined;
-		},
-		true,
-	);
-	if (windows.size)
-		piVisitWindows(
-			kept,
-			STRETCH,
-			(hash, start, end) => {
-				if (filter[hash & mask]) windows.delete(kept.slice(start, end));
-				return windows.size === 0;
-			},
-			true,
-		);
+	piVisitNovelWindows(kept, wire, STRETCH, (hash, start, end, second) => {
+		filter[hash & mask] |= 1;
+		filter[second & mask] |= 2;
+		windows.add(wire.slice(start, end));
+		return undefined;
+	});
 	return (text) =>
 		windows.size > 0 &&
 		piVisitWindows(
 			text,
 			STRETCH,
-			(hash, start, end) =>
-				!!filter[hash & mask] && windows.has(text.slice(start, end)),
+			(hash, start, end, second) =>
+				!!(filter[hash & mask] & 1) &&
+				!!(filter[second & mask] & 2) &&
+				windows.has(text.slice(start, end)),
 			true,
 		);
 }
@@ -209,8 +198,6 @@ export function piDispatchHarm(options: {
 	const newTexts = wire.texts.map((text) =>
 		exact.has(text) ? "\0" : letters(text),
 	);
-	// An unchanged text is a boundary: only letters the pass did not return
-	// count toward the stretch. New text from neighbouring rows counts together.
 	const newSize = newTexts.reduce(
 		(total, text) => total + (text === "\0" ? 0 : lettersCount(text)),
 		0,
@@ -218,12 +205,36 @@ export function piDispatchHarm(options: {
 	// Do not reopen the input snapshots unless a difference could carry a piece
 	// large enough to have been removed. The usual host-only edit stops here.
 	if (newSize >= MIN_PIECE && options.before?.length) {
+		const keptTexts = prepared.texts.map(letters);
+		const keptValues = new Set(keptTexts);
+		// Unchanged letters separate new stretches, even when the host moved
+		// white space or rewrote an icon. Neighbouring new texts count together.
+		for (let index = 0; index < newTexts.length; index++) {
+			const text = newTexts[index];
+			if (keptValues.has(text)) {
+				newTexts[index] = "\0";
+				continue;
+			}
+			const prefix = keptTexts[index];
+			if (
+				prefix &&
+				prefix.length >= STRETCH * 4 &&
+				text.startsWith(prefix) &&
+				!NON_BMP.test(prefix)
+			) {
+				// A window wholly inside a kept prefix cannot be new. Keep enough
+				// letters on both edges to test any window that crosses the prefix.
+				const edge = STRETCH - 1;
+				newTexts[index] =
+					`${text.slice(0, edge)}\0${text.slice(prefix.length - edge)}`;
+			}
+		}
 		let remaining: string | undefined;
-		const kept = () => (remaining ??= prepared.texts.map(letters).join(""));
+		const kept = () => (remaining ??= keptTexts.join(""));
 		const needle = newTexts.join("");
 		const anchors = possibleRawAnchors(needle);
 		let hasNewWindow: ReturnType<typeof newWindows> | undefined;
-		if (needle.split("\0").some((text) => text.length >= MIN_PIECE)) {
+		if (needle.split("\0").some((text) => lettersCount(text) >= MIN_PIECE)) {
 			for (const snapshot of options.before) {
 				for (const text of piHarmTexts(piHarmSnapshot(snapshot.fields)).texts) {
 					if (text.length < MIN_PIECE || exact.has(text)) continue;

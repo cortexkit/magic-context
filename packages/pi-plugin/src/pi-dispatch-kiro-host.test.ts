@@ -719,11 +719,23 @@ for (const host of kiroHosts) {
 			true,
 		);
 		refuses(
-			"an old head with the same marker",
+			"an old head that keeps the marker but loses too much of the summary",
 			second,
 			{
 				messages: (messages) => [
 					user(HEAD.replace("Built the parser", "Older"), 1),
+					...messages.slice(1),
+				],
+			},
+			"comparison=content; Kiro user text",
+			true,
+		);
+		refuses(
+			"a small edit to a history head that keeps most of the summary",
+			second,
+			{
+				messages: (messages) => [
+					user(HEAD.replace("Earlier", "Recent"), 1),
 					...messages.slice(1),
 				],
 			},
