@@ -939,9 +939,11 @@ struct LoginShellEnvironment {
 // Some shells print greetings or diagnostics on stdout before (or after) the
 // command. NUL-delimited markers can't be confused with environment records.
 // Let printf interpret the escapes and use semicolons even in shells without &&.
+// printf has no folder because some systems, such as NixOS, have none in
+// /usr/bin; most shells have it built in, and tcsh finds it in PATH.
 #[cfg(unix)]
 const SHELL_ENV_COMMAND: &str =
-    r"/usr/bin/printf '\000MC_ENV_BEGIN\000'; /usr/bin/env -0; /usr/bin/printf 'MC_ENV_END\000'";
+    r"printf '\000MC_ENV_BEGIN\000'; /usr/bin/env -0; printf 'MC_ENV_END\000'";
 
 #[cfg(unix)]
 async fn read_login_shell_environment(
@@ -954,7 +956,11 @@ async fn read_login_shell_environment(
     // because shell startup after a reboot can take longer than usual.
     cache
         .get_or_try_init(|| async {
-            let shell = shell.filter(|shell| !shell.is_empty()).ok_or(())?;
+            // Without a login shell, as in many containers, the dashboard's
+            // own environment is the only one there is.
+            let Some(shell) = shell.filter(|shell| !shell.is_empty()) else {
+                return Ok(ProbeEnvironment::DashboardProcess);
+            };
             let vars = dashboard_probe_vars();
             for timeout in timeouts {
                 let mut command = login_shell_command(shell, SHELL_ENV_COMMAND, cwd);
@@ -1204,9 +1210,11 @@ async fn opencode_cli_available() -> bool {
         eprintln!("WARN: cannot check the OpenCode version: {NO_OPENCODE_PROBE_DIR}");
         return false;
     };
-    let Ok(env) = model_probe_environment(Some(&cwd)).await else {
-        return false;
-    };
+    // Asking for the version starts no service, so the dashboard's own
+    // environment will do when the login shell's can't be read.
+    let env = model_probe_environment(Some(&cwd))
+        .await
+        .unwrap_or(ProbeEnvironment::DashboardProcess);
     for bin in opencode_cli_candidates() {
         if run_bounded_command(
             opencode_probe_command(&bin, &["--version"], &cwd, &env),

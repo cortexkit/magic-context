@@ -68,6 +68,58 @@ esac
     assert_eq!(enriched.unwrap().variants["fixture/model"], ["enriched"]);
 }
 
+/// A test shell runs the command itself. This runs the shells this computer
+/// has, because each takes the command and the login option in its own way.
+#[tokio::test]
+async fn the_shells_of_this_computer_give_their_environment() {
+    let home = tempfile::tempdir().unwrap();
+    let mut process_env = crate::test_env::EnvGuard::new();
+    process_env.set("HOME", home.path());
+    process_env.set("MC_SHELL_TEST", "two words\nand a line");
+    for shell in [
+        "/bin/bash",
+        "/bin/zsh",
+        "/bin/tcsh",
+        "/bin/csh",
+        "/usr/bin/fish",
+        "/opt/homebrew/bin/fish",
+    ]
+    .map(Path::new)
+    .into_iter()
+    .filter(|shell| shell.exists())
+    {
+        let Ok(ProbeEnvironment::LoginShell(env)) = capture(shell, home.path()).await else {
+            panic!("no environment from {}", shell.display());
+        };
+        assert_eq!(
+            env.vars.get(OsStr::new("MC_SHELL_TEST")).unwrap(),
+            "two words\nand a line",
+            "{}",
+            shell.display()
+        );
+    }
+}
+
+/// A container often has no SHELL. The dashboard's environment is then the
+/// one the person started it with, so OpenCode is asked with that.
+#[tokio::test]
+async fn without_a_login_shell_opencode_is_listed_with_the_dashboards_environment() {
+    let cwd = tempfile::tempdir().unwrap();
+    let opencode = write_test_executable(
+        "opencode",
+        "#!/bin/sh\n[ \"$1\" = models ] && printf 'fixture/model\\n'\n",
+        "",
+    );
+    for shell in [None, Some(OsStr::new(""))] {
+        let env =
+            read_login_shell_environment(&OnceCell::new(), shell, Some(cwd.path()), TEST_LIMITS)
+                .await;
+        assert!(matches!(env, Ok(ProbeEnvironment::DashboardProcess)));
+        let (catalog, _) = list(cwd.path(), &opencode, &env).await.unwrap();
+        assert_eq!(catalog.models, ["fixture/model"]);
+    }
+}
+
 #[tokio::test]
 async fn login_shell_capture_works_without_and_operator() {
     let cwd = tempfile::tempdir().unwrap();
