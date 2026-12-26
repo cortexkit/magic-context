@@ -275,3 +275,50 @@ async fn a_confirmed_head_settles_the_old_numbers_of_the_memories_in_it() {
     session.settle_unconfirmed(Some(&view.applied()), &[]);
     assert_eq!(old_numbers(&session), "[[2,null]]");
 }
+
+/// Two heads are on their way and the runner confirms the first. Only the
+/// numbers in that one are settled: the model hasn't read the second yet.
+#[tokio::test]
+async fn a_head_still_on_its_way_settles_no_old_number() {
+    let dir = scratch_dir("first-head-two");
+    let (mut session, _, settings) = replied(dir.path());
+    save_memory(&session, "project");
+    session
+        .db
+        .as_ref()
+        .unwrap()
+        .with_connection(|conn| {
+            conn.execute(
+                "INSERT INTO session_moved_numbers
+                 VALUES (?1, ?2, '[[1,null],[2,null],[3,null]]', '[]')",
+                [&session.key.session, &session.key.harness],
+            )
+        })
+        .unwrap();
+    let first = session.build(&settings, None, false, None).0.unwrap();
+    session.accept(first.clone());
+    session
+        .db
+        .as_ref()
+        .unwrap()
+        .with_connection(|conn| {
+            conn.execute(
+                "INSERT INTO memories(level, owner_id, category, origin_category, content,
+                     normalized_hash, first_seen_at, created_at, updated_at, last_seen_at, status)
+                 SELECT level, owner_id, category, origin_category, 'Write plain words.',
+                     'h2', 2, 2, 2, 2, status FROM memories",
+                [],
+            )
+        })
+        .unwrap();
+    session.head_stale = true;
+    session.fold_due = true;
+    let second = session.build(&settings, None, true, None).0.unwrap();
+    assert!(m0(&second).unwrap().contains("#2: Write plain words."));
+    session.accept(second.clone());
+
+    session.settle_unconfirmed(Some(&first.applied()), &[]);
+    assert_eq!(old_numbers(&session), "[[2,null],[3,null]]");
+    session.settle_unconfirmed(Some(&second.applied()), &[]);
+    assert_eq!(old_numbers(&session), "[[3,null]]");
+}
