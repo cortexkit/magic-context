@@ -1,4 +1,5 @@
 import { describe, expect, it, test } from "bun:test";
+import { createDreamTokenBudget } from "../../features/magic-context/dreamer/token-budget";
 import {
     HiddenAgentStepLimit,
     HiddenChildHook,
@@ -171,6 +172,119 @@ it("keeps accumulated tool results on the second step and releases the session b
     expect(() => hook.apply(foreign)).toThrow("hidden_prompt_unrecognized");
     hook.releaseAttempt("mc:hidden:loop");
     expect(() => hook.apply(next)).toThrow("hidden_prompt_unrecognized");
+});
+
+describe("a file in the history of a budgeted dreamer run", () => {
+    // The bytes of a scanned PDF of 2.4 MB, as base64 (3.2 million characters).
+    let seed = 1;
+    const bytes = Uint8Array.from({ length: 2_400_000 }, () => {
+        seed = (seed * 48_271) % 2_147_483_647;
+        return seed & 255;
+    });
+    const data = Buffer.from(bytes).toString("base64");
+    const png = Buffer.alloc(300_000, 7);
+    Buffer.from("89504e470d0a1a0a0000000d49484452000003e8000001f4", "hex").copy(png);
+
+    for (const { name, content, tokens } of [
+        {
+            name: "PDF from the read tool",
+            content: [
+                {
+                    type: "tool-result",
+                    name: "read",
+                    result: {
+                        type: "content",
+                        value: [
+                            { type: "text", text: "PDF read" },
+                            {
+                                type: "file",
+                                uri: `data:application/pdf;base64,${data}`,
+                                mime: "application/pdf",
+                                name: "scan.pdf",
+                            },
+                        ],
+                    },
+                },
+            ],
+            tokens: 1200,
+        },
+        {
+            name: "PDF attachment",
+            content: [
+                {
+                    type: "media",
+                    media: {
+                        mediaType: "application/pdf",
+                        source: { type: "base64", data, mediaType: "application/pdf" },
+                    },
+                    filename: "scan.pdf",
+                },
+            ],
+            tokens: 1200,
+        },
+        {
+            name: "picture from the read tool",
+            content: [
+                {
+                    type: "tool-result",
+                    name: "read",
+                    result: {
+                        type: "content",
+                        value: [
+                            {
+                                type: "file",
+                                uri: `data:image/png;base64,${png.toString("base64")}`,
+                                mime: "image/png",
+                                name: "photo.png",
+                            },
+                        ],
+                    },
+                },
+            ],
+            // 1,000 x 500 pixels, as each other count of this picture.
+            tokens: 667,
+        },
+    ]) {
+        it(`counts a ${name} as a file, not as text`, () => {
+            const hook = new HiddenChildHook();
+            const attempt: Parameters<typeof hook.registerAttempt>[1] = {
+                childSessionId: "ses-child",
+                identity: {
+                    directory: "/tmp",
+                    agent: "dreamer",
+                    kind: "dreamer-task",
+                    system: "sys",
+                    timeoutMs: 1000,
+                    title: "verify",
+                },
+                request: { body: { parts: [{ type: "text", text: "calibrated" }] } },
+                shaped: false,
+                budget: createDreamTokenBudget(400_000),
+            };
+            hook.registerAttempt("mc:hidden:file", attempt);
+            const start = { role: "user", content: [{ type: "text", text: "mc:hidden:file" }] };
+            const step = (...history: SessionContext["messages"]) => {
+                const next = { ...draft(start), sessionID: "ses-child" };
+                next.messages = [start, ...history];
+                const from = performance.now();
+                expect(hook.apply(next)).toBe(true);
+                return performance.now() - from;
+            };
+            step();
+            const file = { role: "tool", content };
+            const times = [step(file), step(file), step(file)];
+            const [before, ...withFile] = attempt.requestTokenEstimates ?? [];
+            expect(withFile).toHaveLength(3);
+            for (const estimate of withFile) {
+                expect(estimate - before!).toBeGreaterThanOrEqual(tokens);
+                expect(estimate - before!).toBeLessThan(tokens + 200);
+            }
+            // As text, each step held the serving thread for more than a second.
+            expect(Math.min(...times)).toBeLessThan(200);
+            // The request itself keeps the file.
+            expect(file.content).toBe(content);
+        });
+    }
 });
 
 it("finalizes a mapper before its cap with its checked history and no further tools", () => {
