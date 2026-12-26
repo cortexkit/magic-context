@@ -2,6 +2,7 @@
 //! run publishes.
 
 use super::*;
+use crate::context_db::PublishFault;
 
 #[derive(Clone, Debug)]
 pub(super) struct PendingPublication {
@@ -1195,8 +1196,10 @@ impl Session {
         }
         if let Err(failed) = self.store_publication(&publication, now_ms) {
             publication.error = failed.error;
-            if failed.lasting {
-                self.give_up_unstorable(publication, now_ms);
+            if failed.fault != PublishFault::Passing {
+                if let Some(held) = self.give_up_unstorable(publication, failed.fault, now_ms) {
+                    self.hold_publication(held);
+                }
                 return None;
             }
             tracing::warn!(
@@ -1226,23 +1229,31 @@ impl Session {
                     }
                     Err(failed) => {
                         publication.error = failed.error;
-                        if failed.lasting {
-                            self.give_up_unstorable(publication, now_ms);
+                        if failed.fault != PublishFault::Passing {
+                            if let Some(held) =
+                                self.give_up_unstorable(publication, failed.fault, now_ms)
+                            {
+                                self.hold_publication(held);
+                            }
                             return None;
                         }
                     }
                 }
             }
-            tracing::warn!(
-                session = %self.key.session,
-                error = %publication.error,
-                "ck-mc: session: holding validated summaries for the next job"
-            );
-            self.pending_publication = Some(Box::new(publication));
+            self.hold_publication(publication);
             return None;
         }
         self.show_publication(client, settings, publication.result, now_ms)
             .await
+    }
+
+    fn hold_publication(&mut self, publication: PendingPublication) {
+        tracing::warn!(
+            session = %self.key.session,
+            error = %publication.error,
+            "ck-mc: session: holding validated summaries for the next job"
+        );
+        self.pending_publication = Some(Box::new(publication));
     }
 
     pub(crate) fn has_pending_publication(&self) -> bool {
@@ -1271,11 +1282,12 @@ impl Session {
         if let Err(failed) = self.store_publication(&publication, now_ms) {
             let mut publication = publication;
             publication.error = failed.error;
-            if failed.lasting {
-                self.give_up_unstorable(*publication, now_ms);
-            } else {
-                self.pending_publication = Some(publication);
-            }
+            self.pending_publication = match failed.fault {
+                PublishFault::Passing => Some(publication),
+                fault => self
+                    .give_up_unstorable(*publication, fault, now_ms)
+                    .map(Box::new),
+            };
             return None;
         }
         tracing::info!(
@@ -1335,25 +1347,38 @@ impl Session {
 
     /// Give up a summary that can never be stored. While it was held, no
     /// other summary could start; a later run reads its messages again.
-    fn give_up_unstorable(&mut self, publication: PendingPublication, now_ms: i64) {
+    ///
+    /// The summary comes back, to be held, when its numbers are taken by rows
+    /// this session can't take in. The next run would then summarize the same
+    /// messages under the same numbers, and be paid for nothing each time.
+    fn give_up_unstorable(
+        &mut self,
+        publication: PendingPublication,
+        fault: PublishFault,
+        now_ms: i64,
+    ) -> Option<PendingPublication> {
+        // When an earlier try was stored after all, the rows are there and
+        // the session doesn't know them: the next summary would then collide
+        // with them as this one did.
+        let before = self.summarized_through();
+        let stored = self.load_summaries() && self.summarized_through() > before;
+        if stored {
+            self.summary_unshown = true;
+            self.note_stretch_check();
+        } else if fault != PublishFault::Over {
+            return Some(publication);
+        }
         tracing::warn!(
             session = %self.key.session,
             error = %publication.error,
             "ck-mc: session: discarding a summary that can't be stored"
         );
-        // When an earlier try was stored after all, the rows are there and
-        // the session doesn't know them: the next summary would then collide
-        // with them as this one did.
-        let before = self.summarized_through();
-        if self.load_summaries() && self.summarized_through() > before {
-            self.summary_unshown = true;
-            self.note_stretch_check();
-        }
         self.record_summary_failure(format!(
             "discarding a summary that can't be stored: {}",
             publication.error
         ));
         self.wrapup_without_publication(now_ms, super::wrapup_retry::Cause::Failure);
+        None
     }
 
     fn record_summary_failure(&mut self, error: String) {

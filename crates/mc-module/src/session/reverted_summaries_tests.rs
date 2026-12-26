@@ -392,6 +392,38 @@ async fn a_held_summary_that_was_stored_after_all_blocks_no_later_one() {
     assert_eq!(chat.rows().len(), 5);
 }
 
+/// The numbers are unique for a chat id across harnesses, and this chat reads
+/// only its own harness's rows. A summary whose number another harness holds
+/// stays held: every further run would be paid for and fail as this one did.
+#[tokio::test(start_paused = true)]
+async fn a_summary_whose_number_another_harness_holds_stays_held() {
+    let mut chat = Chat::new();
+    chat.sql(
+        "INSERT INTO compartments (session_id, harness, sequence, start_message, end_message,
+             start_message_id, end_message_id, title, content, p1, created_at)
+         SELECT session_id, 'another-harness', 3, 7, 8, 'm7', 'm8', 'Other', 'Other', 'Other', 1
+           FROM compartments WHERE sequence = 0;",
+    );
+    chat.summarize(7, 8, 100).await;
+    assert!(chat.session.has_pending_publication());
+    for now in [200, 300] {
+        chat.session
+            .retry_summary_publication(&chat.client, now)
+            .await;
+        assert!(chat.session.has_pending_publication());
+    }
+    assert_eq!(chat.session.app.failures, 0, "no run was thrown away");
+    assert_eq!(chat.held(), [0, 1, 2]);
+
+    // Once the number is free, the summary that was paid for is stored.
+    chat.sql("DELETE FROM compartments WHERE harness = 'another-harness';");
+    chat.session
+        .retry_summary_publication(&chat.client, 400)
+        .await;
+    assert!(!chat.session.has_pending_publication());
+    assert_eq!(chat.held(), [0, 1, 2, 3]);
+}
+
 /// A first turn whose send was released, or whose publication is over, can
 /// never store its summary. It is given up at once, and a later run
 /// summarizes the messages.

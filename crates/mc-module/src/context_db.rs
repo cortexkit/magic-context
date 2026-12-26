@@ -2102,24 +2102,39 @@ struct Withdrawn {
 #[derive(Debug)]
 pub(crate) struct PublishFailed {
     pub(crate) error: String,
-    /// The same summaries can never be stored: their publication is over, or
-    /// rows with their numbers are there already, as after a commit that
-    /// took effect but reported an error.
-    pub(crate) lasting: bool,
+    pub(crate) fault: PublishFault,
+}
+
+/// What a failed store of a run's summaries says about the next try.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PublishFault {
+    /// The next try may succeed: the disk was full, or the store busy.
+    Passing,
+    /// Rows with their numbers are there already. After a commit that took
+    /// effect but reported an error they are these summaries themselves. They
+    /// can also be another chat's: the numbers are unique for a chat id
+    /// across harnesses, while a chat reads only its own harness's rows.
+    Taken,
+    /// Their publication is over, so they can never be stored.
+    Over,
 }
 
 impl From<rusqlite::Error> for PublishFailed {
     fn from(error: rusqlite::Error) -> Self {
-        let lasting = match &error {
-            rusqlite::Error::ToSqlConversionFailure(why) => why.is::<turn_one::Unpublishable>(),
-            rusqlite::Error::SqliteFailure(code, _) => {
-                code.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+        let fault = match &error {
+            rusqlite::Error::ToSqlConversionFailure(why) if why.is::<turn_one::Unpublishable>() => {
+                PublishFault::Over
             }
-            _ => false,
+            rusqlite::Error::SqliteFailure(code, _)
+                if code.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE =>
+            {
+                PublishFault::Taken
+            }
+            _ => PublishFault::Passing,
         };
         Self {
             error: error.to_string(),
-            lasting,
+            fault,
         }
     }
 }
