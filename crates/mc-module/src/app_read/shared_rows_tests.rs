@@ -99,7 +99,7 @@ fn a_summary_read_shows_its_row_in_context_db_now() {
         compartment(&mut replica, "1").unwrap()["compartment"]["title"],
         "Earlier work"
     );
-    let writer = Connection::open(&path).unwrap();
+    let writer = crate::context_db::open_connection(&path, Default::default()).unwrap();
     writer
         .execute(
             "UPDATE compartments SET title = 'Edited' WHERE sequence = 1",
@@ -162,7 +162,7 @@ fn a_summary_read_shows_its_row_in_context_db_now() {
 #[test]
 fn summaries_context_db_refused_are_read_again_on_the_next_read() {
     let (_dir, path, conn) = summary_db(1);
-    let writer = Connection::open(&path).unwrap();
+    let writer = crate::context_db::open_connection(&path, Default::default()).unwrap();
     let table: String = writer
         .query_row(
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'compartments'",

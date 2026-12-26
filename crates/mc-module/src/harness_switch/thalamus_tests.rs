@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use cortexkit_role_compaction::view::View;
 use cortexkit_role_llm_runner::wire::read_reply;
-use rusqlite::{params, Connection};
+use rusqlite::params;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -323,7 +323,7 @@ fn fixture(request: &MoveRequest) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let context = dir.path().join("context.db");
     ContextDb::create_for_tests(&context).unwrap();
-    let conn = Connection::open(context).unwrap();
+    let conn = crate::context_db::open_connection(&context, Default::default()).unwrap();
     let source = source().session_ref();
     let rows = request.messages.as_deref().unwrap();
     // Summarize the carried prefix while leaving the newest entry visible.

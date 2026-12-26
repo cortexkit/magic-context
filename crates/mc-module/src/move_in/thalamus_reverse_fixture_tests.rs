@@ -65,7 +65,7 @@ pub(super) fn fixture(request: &MoveRequest) -> tempfile::TempDir {
         (1..=22).collect::<Vec<_>>()
     );
 
-    let conn = Connection::open(&context).unwrap();
+    let conn = crate::context_db::open_connection(&context, Default::default()).unwrap();
     for (sequence, (start, end)) in (1..).zip(SUMMARIES) {
         conn.execute(
             "INSERT INTO compartments(session_id,harness,sequence,start_message,end_message,start_message_id,end_message_id,title,content,p1,created_at)

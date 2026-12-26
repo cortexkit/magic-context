@@ -1,6 +1,6 @@
 use super::{ContextDb, MoveRequest, Store};
 use cortexkit_role_compaction::read::SessionRef;
-use rusqlite::{params, Connection};
+use rusqlite::params;
 
 pub(super) const RECORDING: &[u8] =
     include_bytes!("../../testdata/thalamus-harness-move-forward-1203/move-list.json");
@@ -17,7 +17,7 @@ pub(super) fn fixture(request: &MoveRequest) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let context = dir.path().join("context.db");
     ContextDb::create_for_tests(&context).unwrap();
-    let conn = Connection::open(context).unwrap();
+    let conn = crate::context_db::open_connection(&context, Default::default()).unwrap();
     let source = source(request);
     let indexed: Vec<_> = request
         .messages

@@ -225,7 +225,7 @@ fn strict_first_write_detects_a_changed_source_without_starting_the_move() {
     let path = fixture.path("context.db");
     crate::move_batches::BEFORE_MOVE_START.with_borrow_mut(|hook| {
         *hook = Some(Box::new(move || {
-            Connection::open(path)
+            crate::context_db::open_connection(&path, Default::default())
                 .unwrap()
                 .execute("UPDATE compartments SET title='new title' WHERE id=1", [])
                 .unwrap();

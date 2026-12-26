@@ -15,7 +15,7 @@ fn seed_runner(path: &Path, chat: &SessionRef, changes: &str) {
             .save(chat, &crate::store::Durable::default())
             .unwrap();
     }
-    let conn = Connection::open(context).unwrap();
+    let conn = crate::context_db::open_connection(&context, Default::default()).unwrap();
     conn.execute("DELETE FROM compartments", []).unwrap();
     for (index, (start, end, first, last)) in exact_endpoints(chat).into_iter().enumerate() {
         conn.execute(

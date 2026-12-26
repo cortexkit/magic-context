@@ -500,7 +500,9 @@ fn legacy_owner_end_keeps_native_runner_endpoints_exact() {
     let away = name("opencode2", "away");
     ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
     Store::open(&dir.path().join("sessions.db")).unwrap();
-    let conn = Connection::open(dir.path().join("context.db")).unwrap();
+    let conn =
+        crate::context_db::open_connection(&dir.path().join("context.db"), Default::default())
+            .unwrap();
     for (sequence, start, end) in [(1, 1, 5), (2, 6, 6)] {
         conn.execute(
             "INSERT INTO compartments(session_id,harness,sequence,start_message,end_message,start_message_id,end_message_id,title,content,p1,created_at)
@@ -530,7 +532,7 @@ fn omitted_search_fixture(path: &Path, from: &SessionRef, to: &SessionRef) -> Va
         .unwrap()
         .save(from, &crate::store::Durable::default())
         .unwrap();
-    let conn = Connection::open(context).unwrap();
+    let conn = crate::context_db::open_connection(&context, Default::default()).unwrap();
     for (sequence, start, end) in [(1, FIRST_SOURCE, 12139), (2, 12140, 12170)] {
         conn.execute(
             "INSERT INTO compartments(session_id,harness,sequence,start_message,end_message,start_message_id,end_message_id,title,content,p1,created_at)

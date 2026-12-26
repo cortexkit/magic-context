@@ -354,7 +354,7 @@ impl Fixture {
         crate::context_db::ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
         crate::store::Store::open(&dir.path().join("sessions.db")).unwrap();
         if summary {
-            Connection::open(dir.path().join("context.db")).unwrap().execute_batch(
+            crate::context_db::open_connection(&dir.path().join("context.db"), Default::default()).unwrap().execute_batch(
                 "INSERT INTO compartments(session_id,harness,sequence,start_message,end_message,start_message_id,end_message_id,title,content,created_at)
                  VALUES ('oc-synthetic','opencode2',1,1,6,'oc-1','oc-6','Summary','Content',1);",
             ).unwrap();
@@ -2160,7 +2160,7 @@ async fn a_chat_is_known_by_its_saved_state() {
     let _serial = SERIAL.lock().await;
     // Summaries, but no saved state.
     let fixture = Fixture::with_summary(false);
-    Connection::open(fixture.path("context.db")).unwrap().execute_batch(
+    crate::context_db::open_connection(&fixture.path("context.db"), Default::default()).unwrap().execute_batch(
         "INSERT INTO compartments(session_id,harness,sequence,start_message,end_message,start_message_id,end_message_id,title,content,created_at)
          VALUES ('oc-synthetic','opencode2',1,1,6,'oc-1','oc-6','Summary','Content',1);",
     ).unwrap();

@@ -201,7 +201,7 @@ fn save_interrupted_wrapup(fixture: &Fixture, retry: Value) {
     use crate::app_read::summarizer::{Saved, Wrapup};
     use crate::session::wrapup::Target;
 
-    Connection::open(fixture.path("context.db"))
+    crate::context_db::open_connection(&fixture.path("context.db"), Default::default())
         .unwrap()
         .execute_batch(
             "INSERT INTO compartments(session_id,harness,sequence,start_message,end_message,start_message_id,end_message_id,title,content,created_at)

@@ -192,7 +192,7 @@ async fn a_summary_written_after_the_cold_preview_makes_the_run_stale() {
     let _serial = SERIAL.lock().await;
     let fixture = cold_chat().await;
     let version = preview(&fixture).await.unwrap().version;
-    rusqlite::Connection::open(fixture.path("context.db")).unwrap().execute_batch(
+    crate::context_db::open_connection(&fixture.path("context.db"), Default::default()).unwrap().execute_batch(
         "INSERT INTO compartments(session_id,harness,sequence,start_message,end_message,start_message_id,end_message_id,title,content,created_at)
          VALUES ('oc-synthetic','opencode2',1,1,4,'m1','m4','Summary','Content',1);",
     ).unwrap();

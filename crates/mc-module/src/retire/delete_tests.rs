@@ -431,7 +431,9 @@ fn interrupted_delete_shard(shard: usize) {
         drop(conn);
         let copy = tempfile::tempdir().unwrap();
         std::fs::copy(&seeded_path, copy.path().join("context.db")).unwrap();
-        conn = Connection::open(copy.path().join("context.db")).unwrap();
+        conn =
+            crate::context_db::open_connection(&copy.path().join("context.db"), Default::default())
+                .unwrap();
         let removed = delete_session(&mut conn, everything(HARNESS, GONE)).unwrap();
         (removed.transactions, dump(&conn))
     };
@@ -449,7 +451,9 @@ fn interrupted_delete_shard(shard: usize) {
         std::fs::copy(&seeded_path, copy.path().join("context.db")).unwrap();
         spent.copy += at.elapsed();
         let at = std::time::Instant::now();
-        let mut conn = Connection::open(copy.path().join("context.db")).unwrap();
+        let mut conn =
+            crate::context_db::open_connection(&copy.path().join("context.db"), Default::default())
+                .unwrap();
         spent.open += at.elapsed();
         let at = std::time::Instant::now();
         interrupt::after(cut);
@@ -465,7 +469,9 @@ fn interrupted_delete_shard(shard: usize) {
         spent.cut += at.elapsed();
         let at = std::time::Instant::now();
         drop(conn);
-        let mut conn = Connection::open(copy.path().join("context.db")).unwrap();
+        let mut conn =
+            crate::context_db::open_connection(&copy.path().join("context.db"), Default::default())
+                .unwrap();
         spent.open += at.elapsed();
         let at = std::time::Instant::now();
         delete_session(&mut conn, everything(HARNESS, GONE)).unwrap();
@@ -499,7 +505,9 @@ fn interrupted_delete_shard(shard: usize) {
     if cuts.end == INTERRUPTED_DELETE_CUTS + 1 {
         let copy = tempfile::tempdir().unwrap();
         std::fs::copy(&seeded_path, copy.path().join("context.db")).unwrap();
-        let mut conn = Connection::open(copy.path().join("context.db")).unwrap();
+        let mut conn =
+            crate::context_db::open_connection(&copy.path().join("context.db"), Default::default())
+                .unwrap();
         interrupt::after(cuts.end);
         let ran = delete_session(&mut conn, everything(HARNESS, GONE));
         interrupt::clear();
@@ -785,7 +793,7 @@ fn a_large_session_delete_reports_its_longest_transaction_and_another_writers_lo
             (longest, writes)
         })
     };
-    let mut conn = Connection::open(&path).unwrap();
+    let mut conn = crate::context_db::open_connection(&path, Default::default()).unwrap();
     conn.busy_timeout(std::time::Duration::from_secs(10))
         .unwrap();
     let started = std::time::Instant::now();

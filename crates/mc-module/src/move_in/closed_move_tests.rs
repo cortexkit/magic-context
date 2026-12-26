@@ -35,7 +35,7 @@ impl ClosedFixture {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("context.db");
         ContextDb::create_for_tests(&path).unwrap();
-        let mut conn = Connection::open(path).unwrap();
+        let mut conn = crate::context_db::open_connection(&path, Default::default()).unwrap();
         let tx = conn.transaction().unwrap();
         tx.execute_batch(&format!(
             "CREATE TEMP TABLE n AS WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<{total}) SELECT i FROM seq;

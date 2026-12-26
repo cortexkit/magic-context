@@ -37,10 +37,13 @@ impl Restarted {
     }
 
     fn sql(&self, file: &str, sql: &str) {
-        rusqlite::Connection::open(self.before._dir.path().join(file))
-            .unwrap()
-            .execute_batch(sql)
-            .unwrap();
+        let path = self.before._dir.path().join(file);
+        let conn = if file == "context.db" {
+            crate::context_db::open_connection(&path, Default::default())
+        } else {
+            rusqlite::Connection::open(path)
+        };
+        conn.unwrap().execute_batch(sql).unwrap();
     }
 
     fn hide_state(&self) {

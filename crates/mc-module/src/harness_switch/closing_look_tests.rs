@@ -97,13 +97,13 @@ async fn closing_1206_a_chat_moved_into_that_ran_can_be_moved_on() {
 async fn closing_1206_a_remembered_check_outlives_the_summary_it_lacked() {
     let _serial = SERIAL.lock().await;
     let fixture = Fixture::new();
-    Connection::open(fixture.path("context.db"))
+    crate::context_db::open_connection(&fixture.path("context.db"), Default::default())
         .unwrap()
         .execute("DELETE FROM compartments", [])
         .unwrap();
     let first = fixture.outcome(MOVE_CHECK, &forward("s1")).await.unwrap();
     assert_eq!(first["ok"], false, "{first}");
-    Connection::open(fixture.path("context.db"))
+    crate::context_db::open_connection(&fixture.path("context.db"), Default::default())
         .unwrap()
         .execute_batch(SUMMARY)
         .unwrap();
@@ -252,7 +252,7 @@ async fn closing_1206_a_late_source_move_answers_as_the_full_path() {
         crate::move_in::tests::interleave_after(
             "runner/state_save",
             Box::new(move || {
-                Connection::open(&context)
+                crate::context_db::open_connection(&context, Default::default())
                     .unwrap()
                     .execute_batch(
                         "INSERT INTO compartments(session_id,harness,sequence,start_message,end_message,start_message_id,end_message_id,title,content,created_at)
