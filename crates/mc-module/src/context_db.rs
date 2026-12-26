@@ -947,10 +947,11 @@ impl ContextDb {
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        if let Some(sequence) = obsolete_from {
-            Self::delete_compartments_in(&transaction, harness, session, sequence)
-                .map_err(|error| error.to_string())?;
-        }
+        let withdrawn = obsolete_from
+            .map(|sequence| Self::delete_compartments_in(&transaction, harness, session, sequence))
+            .transpose()
+            .map_err(|error| error.to_string())?
+            .unwrap_or_default();
         let mut ids = Vec::with_capacity(compartments.len());
         {
             let mut insert = transaction
@@ -1014,6 +1015,7 @@ impl ContextDb {
         };
         transaction.commit().map_err(|error| error.to_string())?;
         drop(connection);
+        self.tell_withdrawn(&withdrawn);
         if let Some((publication, committed)) = publication.zip(committed.as_ref()) {
             committed.log_facts(publication);
             crate::summary::follow::committed(
@@ -1472,19 +1474,35 @@ impl ContextDb {
     }
 
     /// Delete a session's summaries from `sequence` on, after a revert removed
-    /// messages they cover. Discard any stretches that covered those summaries.
+    /// messages they cover. Discard any stretches that covered those summaries,
+    /// and what the summaries' runs found that no memory was made from yet.
     pub fn delete_compartments_from(
         &self,
         harness: &str,
         session: &str,
         sequence: i64,
     ) -> Result<(), String> {
-        self.with_connection(|conn| -> rusqlite::Result<()> {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            Self::delete_compartments_in(&tx, harness, session, sequence)?;
-            tx.commit()
-        })
-        .map_err(|error| error.to_string())
+        let withdrawn = self
+            .with_connection(|conn| -> rusqlite::Result<Withdrawn> {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let withdrawn = Self::delete_compartments_in(&tx, harness, session, sequence)?;
+                tx.commit()?;
+                Ok(withdrawn)
+            })
+            .map_err(|error| error.to_string())?;
+        self.tell_withdrawn(&withdrawn);
+        Ok(())
+    }
+
+    fn tell_withdrawn(&self, withdrawn: &Withdrawn) {
+        for project in &withdrawn.projects {
+            if !crate::memory_levels::is_agent_staging_key(project) {
+                self.changed(crate::app_read::Change::project_memories(project));
+            }
+        }
+        if withdrawn.observations > 0 {
+            self.changed(crate::app_read::Change::global_memories());
+        }
     }
 
     fn delete_compartments_in(
@@ -1492,7 +1510,21 @@ impl ContextDb {
         harness: &str,
         session: &str,
         sequence: i64,
-    ) -> rusqlite::Result<()> {
+    ) -> rusqlite::Result<Withdrawn> {
+        let projects = turn_one::withdraw(tx, harness, session, sequence)?;
+        // An observation names no summary, but it was stored with its summary
+        // and names that summary's messages (or its whole run's, which end
+        // where the run's last summary does). One the agent left itself has a
+        // time of its own, so it stays, and so does one the review has read.
+        let observations = tx.execute(
+            "DELETE FROM memory_observations
+              WHERE session_id = ?1 AND consumed_at IS NULL
+                AND EXISTS (SELECT 1 FROM compartments c
+                             WHERE c.session_id = ?1 AND c.harness = ?2 AND c.sequence >= ?3
+                               AND c.created_at = memory_observations.created_at
+                               AND c.end_message = memory_observations.source_end_ordinal)",
+            params![session, harness, sequence],
+        )?;
         // An event without a compartment id cannot be attributed to
         // one of the summaries being removed.
         tx.execute(
@@ -1509,7 +1541,10 @@ impl ContextDb {
             "DELETE FROM history_stretches WHERE session_id = ?1 AND harness = ?2 AND last_sequence >= ?3",
             params![session, harness, sequence],
         )?;
-        Ok(())
+        Ok(Withdrawn {
+            projects,
+            observations,
+        })
     }
 
     #[cfg(not(feature = "context-db-timing"))]
@@ -1871,6 +1906,54 @@ mod tests {
         );
     }
 
+    /// A revert takes the observations its summaries' runs left for the
+    /// review, and no other: not one the review has read, one the agent left
+    /// itself, one of an earlier summary or one of another session.
+    #[test]
+    fn a_revert_withdraws_the_waiting_observations_of_its_summaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ContextDb::create_for_tests(&dir.path().join("mc.db")).unwrap();
+        db.with_connection(|conn| {
+            conn.execute_batch(
+                "INSERT INTO compartments (id, session_id, harness, sequence, start_message, end_message,
+                                           title, content, created_at) VALUES
+                     (1, 's1', 'pi', 1, 1, 10, 'a', 'kept', 100),
+                     (2, 's1', 'pi', 2, 11, 20, 'b', 'cut', 200),
+                     (3, 's1', 'pi', 3, 21, 30, 'c', 'cut', 200);
+                 INSERT INTO memory_observations (content, session_id, source_start_ordinal,
+                         source_end_ordinal, created_at, consumed_at) VALUES
+                     ('earlier', 's1', 1, 10, 100, NULL),
+                     ('reverted', 's1', 11, 20, 200, NULL),
+                     ('reverted whole run', 's1', 11, 30, 200, NULL),
+                     ('read', 's1', 11, 20, 200, 300),
+                     ('from the agent', 's1', 20, 20, 150, NULL),
+                     ('from a nightly run', 's1', NULL, NULL, 200, NULL),
+                     ('other session', 's2', 11, 20, 200, NULL);",
+            )
+        })
+        .unwrap();
+        db.delete_compartments_from("pi", "s1", 2).unwrap();
+        let left: Vec<String> = db
+            .with_connection(|conn| {
+                conn.prepare("SELECT content FROM memory_observations ORDER BY id")
+                    .unwrap()
+                    .query_map([], |row| row.get(0))
+                    .unwrap()
+                    .collect::<rusqlite::Result<_>>()
+            })
+            .unwrap();
+        assert_eq!(
+            left,
+            [
+                "earlier",
+                "read",
+                "from the agent",
+                "from a nightly run",
+                "other session"
+            ]
+        );
+    }
+
     #[test]
     fn a_fresh_store_opens_and_round_trips_summaries() {
         let dir = std::env::temp_dir().join(format!("ck-mc-context-db-{}", std::process::id()));
@@ -2006,6 +2089,16 @@ pub(crate) fn normalize_primer_question(question: &str) -> String {
         .trim_end_matches(['?', '.', '!'])
         .trim()
         .to_owned()
+}
+
+/// What a revert took back with a session's summaries before it became a
+/// memory.
+#[derive(Default)]
+struct Withdrawn {
+    /// The projects that lost candidate facts.
+    projects: Vec<String>,
+    /// How many observations about the person went.
+    observations: usize,
 }
 
 pub(crate) struct PublishedSummaries {

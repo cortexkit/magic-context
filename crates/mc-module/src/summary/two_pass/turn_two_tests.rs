@@ -1225,6 +1225,133 @@ fn untouched() -> FactLedger {
     vec![("retryable".into(), 0, None), ("retryable".into(), 0, None)]
 }
 
+/// Two summaries of the store's publication: the first states fact 1, the
+/// second fact 2, and fact 3 names no line of either.
+fn summarize_candidates(db: &ContextDb, job: &Job) {
+    db.with_connection(|conn| {
+        conn.execute_batch(&format!(
+            "INSERT INTO compartments (id, session_id, harness, sequence, start_message, end_message,
+                                       title, content, created_at) VALUES
+                 (11, 'head', 'pi', 1, 1, 10, 'a', 'kept', 1),
+                 (12, 'head', 'pi', 2, 11, 20, 'b', 'reverted', 1);
+             INSERT INTO memory_activity_ledger(project_path, publication_id, compartment_id, committed_at)
+                 VALUES ('project', '{publication}', 11, 1), ('project', '{publication}', 12, 1);
+             INSERT INTO memory_pending_facts(project_path, publication_id, fact_index, category, content)
+                 VALUES ('project', '{publication}', 2, 'NAMING', 'Tests are named after rules.');
+             UPDATE memory_pending_facts SET compartment_id = id + 10, anchor_known = 1 WHERE id < 3;
+             INSERT INTO memory_fact_blocks(id, publication_id, source_session_id, start_ordinal,
+                                            end_ordinal, role, parts_json, joined_text) VALUES
+                 (1, '{publication}', 'head', 3, 3, 'U', '[]', ''),
+                 (2, '{publication}', 'head', 13, 13, 'U', '[]', '');
+             INSERT INTO memory_fact_block_links(fact_id, block_id) VALUES (1, 1), (2, 1), (2, 2);",
+            publication = job.continuation.publication_id
+        ))
+    })
+    .unwrap();
+}
+
+#[test]
+fn a_reverted_summarys_facts_are_never_offered_to_a_second_turn() {
+    let (_dir, db, job) = store_with_candidates();
+    summarize_candidates(&db, &job);
+    let offered = |job: &Job| -> Vec<i64> {
+        turn_facts(&db, job)
+            .unwrap()
+            .iter()
+            .map(|fact| fact.id)
+            .collect()
+    };
+    assert_eq!(offered(&job), [1, 2, 3]);
+    db.delete_compartments_from("pi", "head", 2).unwrap();
+    assert_eq!(offered(&job), [1]);
+    // Neither does a later session of the project take them as backlog.
+    let mut later = job.clone();
+    later.continuation.publication_id = "a-later-publication".into();
+    assert_eq!(offered(&later), [1]);
+    let blocks: Vec<i64> = db.with_connection(|conn| {
+        conn.prepare("SELECT id FROM memory_fact_blocks")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    });
+    assert_eq!(blocks, [1], "the evidence fact 1 still cites stays");
+}
+
+#[test]
+fn a_revert_leaves_decided_facts_and_other_harnesses_alone() {
+    let (_dir, db, job) = store_with_candidates();
+    summarize_candidates(&db, &job);
+    db.delete_compartments_from("opencode", "head", 1).unwrap();
+    assert_eq!(turn_facts(&db, &job).unwrap().len(), 3);
+    db.with_connection(|conn| {
+        conn.execute(
+            "UPDATE memory_pending_facts SET state = 'applied' WHERE id = 2",
+            [],
+        )
+    })
+    .unwrap();
+    db.delete_compartments_from("pi", "head", 2).unwrap();
+    assert_eq!(
+        ledger(&db).0,
+        [("retryable".into(), 0, None), ("applied".into(), 0, None)]
+    );
+}
+
+/// The person reverts while the model decides: the reply can't write what was
+/// taken back, and the fact that stayed is offered again with none of its
+/// attempts spent.
+#[tokio::test(start_paused = true)]
+async fn a_revert_during_a_second_turn_keeps_its_reply_from_writing_the_fact() {
+    let (_dir, db, job) = store_with_candidates();
+    summarize_candidates(&db, &job);
+    let facts = turn_facts(&db, &job).unwrap();
+    let reserved = prepare(&db, &job, &Carrier::of(&job), &facts, None, None)
+        .await
+        .unwrap()
+        .unwrap();
+    db.with_connection(|conn| {
+        conn.execute(
+            "UPDATE memory_stage_attempts SET state = 'replied' WHERE stage_key = ?1",
+            [&reserved.stage],
+        )
+    })
+    .unwrap();
+    db.delete_compartments_from("pi", "head", 2).unwrap();
+    let late = applier::Reservation {
+        stage_key: reserved.stage.clone(),
+        fact_id: 2,
+        project: "project".into(),
+        attempts: 0,
+    };
+    db.with_connection(|conn| {
+        let tx = conn.transaction().unwrap();
+        assert!(matches!(
+            applier::resolve(
+                &tx,
+                "late",
+                "project",
+                2,
+                Some(&late),
+                "covered",
+                applier::Resolution::Covered,
+                "covered",
+                None,
+                None,
+            ),
+            Err(applier::Error::ReservationLost)
+        ));
+    });
+    assert!(db
+        .with_connection(|conn| consume_check_for_tests(conn, &reserved.stage))
+        .unwrap());
+    assert_eq!(
+        ledger(&db),
+        (vec![("retryable".into(), 0, None)], vec!["revoked".into()])
+    );
+}
+
 #[path = "turn_two_stop_tests.rs"]
 mod stop_tests;
 

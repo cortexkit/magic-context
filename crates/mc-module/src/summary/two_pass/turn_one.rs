@@ -794,6 +794,67 @@ pub fn commit(
     Ok(committed)
 }
 
+/// Drop the candidate facts of a session's summaries from `sequence` on, with
+/// the evidence only they cite, before a revert deletes those summaries: what
+/// the person took back must not become a memory of the project. A fact no
+/// line anchors to one summary goes when any summary of its publication does.
+/// A fact already sent to a second turn, whose reply decides what becomes of
+/// it, goes too: the reply can then write nothing for it, because applying a
+/// decision checks that the send still holds the fact. A fact already decided
+/// stays, as the memory made from it does. Returns
+/// the projects that lost candidates.
+pub(crate) fn withdraw(
+    tx: &Connection,
+    harness: &str,
+    session: &str,
+    sequence: i64,
+) -> rusqlite::Result<Vec<String>> {
+    let found: Vec<(i64, String)> = tx
+        .prepare(
+            "SELECT DISTINCT f.id, f.project_path FROM compartments c
+               JOIN memory_activity_ledger l ON l.compartment_id = c.id
+               JOIN memory_publications p ON p.publication_id = l.publication_id
+                AND p.source_session_id = c.session_id
+               JOIN memory_pending_facts f ON f.publication_id = p.publication_id
+              WHERE c.session_id = ?1 AND c.harness = ?2 AND c.sequence >= ?3
+                AND f.state IN ('retryable', 'in_flight')
+                AND (f.compartment_id IS NULL OR f.compartment_id = c.id)",
+        )?
+        .query_map(params![session, harness, sequence], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    if found.is_empty() {
+        return Ok(Vec::new());
+    }
+    let facts = json!(found.iter().map(|(id, _)| id).collect::<Vec<_>>()).to_string();
+    let blocks: Vec<i64> = tx
+        .prepare(
+            "SELECT DISTINCT block_id FROM memory_fact_block_links
+              WHERE fact_id IN (SELECT value FROM json_each(?1))",
+        )?
+        .query_map([&facts], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    tx.execute(
+        "DELETE FROM memory_fact_block_links WHERE fact_id IN (SELECT value FROM json_each(?1))",
+        [&facts],
+    )?;
+    tx.execute(
+        "DELETE FROM memory_pending_facts WHERE id IN (SELECT value FROM json_each(?1))",
+        [&facts],
+    )?;
+    tx.execute(
+        "DELETE FROM memory_fact_blocks WHERE id IN (SELECT value FROM json_each(?1))
+          AND NOT EXISTS (SELECT 1 FROM memory_fact_block_links l
+                           WHERE l.block_id = memory_fact_blocks.id)",
+        [json!(blocks).to_string()],
+    )?;
+    let mut projects: Vec<String> = found.into_iter().map(|(_, project)| project).collect();
+    projects.sort();
+    projects.dedup();
+    Ok(projects)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
