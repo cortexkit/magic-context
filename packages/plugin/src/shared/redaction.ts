@@ -13,6 +13,7 @@ const SECRET_WORDS = [
     "token",
     "secret",
     "password",
+    "passwd",
     "auth",
     "authorization",
     "bearer",
@@ -35,15 +36,12 @@ function redactionTypeForKey(key: string): string {
     return suffix || "secret";
 }
 
-// A bare number / boolean / null is never a secret — an API key, bearer token,
-// password, or credential is always a high-entropy string. So when a key-based
-// pattern (the `name=value` / `"name":"value"` forms below) matches purely on
-// the KEY containing a word like "token", but the VALUE is numeric/boolean, it's
-// a count or flag, not a secret. These must stay readable in logs:
-// `tokens.input=45000`, `hasUsageTokens=true`, `max_tokens=4096` are diagnostics,
-// not credentials. (High-entropy secret VALUES are still caught by the
-// value-shaped patterns above — bearer, JWT, AKIA, gh*_, etc. — independent of
-// the key name, so relaxing the key-based match for scalars loses no coverage.)
+// The key-based patterns (the `name=value` / `"name":"value"` forms below) match
+// any KEY that merely contains a word like "token". A numeric or boolean VALUE
+// there is a count or flag, not a secret, and must stay readable in logs:
+// `tokens.input=45000`, `hasUsageTokens=true`, `max_tokens=4096`. A number is a
+// secret only when the key names one, as in `password=48151623`; the numeric rule
+// at the start of SECRET_TEXT_PATTERNS hides those before this exemption applies.
 // Diagnostic placeholders a log writes where a measurement is missing
 // (`proxy_tokens=unavailable`). A fixed set, so a real secret that happens to
 // be a plain word is still redacted.
@@ -57,15 +55,15 @@ const NON_SECRET_PLACEHOLDERS = new Set([
     "none",
 ]);
 
+// Integer or decimal, optional sign/exponent — token counts, ports, sizes —
+// optionally followed by a duration/size unit (`tokenAccounting=0.4ms`,
+// `12s`, `3kb`, `50%`).
+const NUMERIC_VALUE_SOURCE = String.raw`[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?(?:ns|us|µs|ms|s|m|min|h|b|kb|mb|gb|kib|mib|gib|%)?`;
+const NUMERIC_VALUE = new RegExp(`^${NUMERIC_VALUE_SOURCE}$`, "i");
+
 function isNonSecretScalarValue(value: string): boolean {
     const v = value.trim();
-    if (NON_SECRET_PLACEHOLDERS.has(v)) return true;
-    // Integer or decimal, optional sign/exponent — token counts, ports, sizes —
-    // optionally followed by a duration/size unit (`tokenAccounting=0.4ms`,
-    // `12s`, `3kb`, `50%`).
-    return /^[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?(?:ns|us|µs|ms|s|m|min|h|b|kb|mb|gb|kib|mib|gib|%)?$/i.test(
-        v,
-    );
+    return NON_SECRET_PLACEHOLDERS.has(v) || NUMERIC_VALUE.test(v);
 }
 
 // Structural delimiters that end a `key=value` value in prose: `count=41555;`,
@@ -105,14 +103,41 @@ const SECRET_QUALIFIERS = new Set([
  * whatever comes before them.
  */
 const UNQUALIFIED_SECRET_SEGMENT_PATTERN =
-    /^(?:password|secret|credential|bearer|authorization)s?$/;
+    /^(?:password|passwd|secret|credential|bearer|authorization)s?$/;
 
-export function isSecretKey(key: string): boolean {
-    const segments = key
+/**
+ * Words whose number can only be the secret itself, also with a prefix written
+ * together (`PGPASSWORD`). `key` and `token` are missing because their numbers
+ * are mostly counts or IDs; they need a qualifier (`api_key`, `access_token`).
+ */
+const NUMERIC_SECRET_SEGMENT_PATTERN =
+    /(?:password|passwd|secret|credential)s?$|^(?:pwd|pin|bearer|authorization)$/;
+
+function keySegments(key: string): string[] {
+    return key
         .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
         .toLowerCase()
         .split(/[._-]+/)
         .filter(Boolean);
+}
+
+/**
+ * Whether a number under this key is a secret rather than a count. Words after
+ * the secret word make it something else (`secret_count`, `password_min_length`),
+ * except descriptors of the value itself (`secret_value`).
+ */
+function namesNumericSecret(key: string): boolean {
+    const segments = keySegments(key);
+    while (segments.length > 1 && TRAILING_DESCRIPTORS.has(segments.at(-1) ?? "")) segments.pop();
+    const last = segments.pop();
+    if (last === undefined) return false;
+    if (NUMERIC_SECRET_SEGMENT_PATTERN.test(last)) return true;
+    // The plural counts them: `session_tokens=45000`.
+    return /^(?:key|token)$/.test(last) && segments.some((word) => SECRET_QUALIFIERS.has(word));
+}
+
+export function isSecretKey(key: string): boolean {
+    const segments = keySegments(key);
     if (segments.length === 0) return false;
 
     if (segments.length === 1) {
@@ -233,6 +258,20 @@ const BEARER_PROSE = /^(?:[A-Z]?[a-z]{1,14}|[A-Z]{1,14})(?:[-_/.](?:[A-Z]?[a-z]{
 
 const SECRET_TEXT_PATTERNS: SecretTextPattern[] = [
     {
+        // A number under a key that names a secret (`password=48151623`,
+        // `"pin": 4815`). The rules below read every number as a count, so this one
+        // runs first. Quotes may be escaped, as in JSON-encoded text. The key is
+        // taken in one piece, so a long run of key characters is scanned once.
+        pattern: new RegExp(
+            String.raw`(?=[A-Za-z0-9_])(?<![A-Za-z0-9_][.-]*)(?=[A-Za-z0-9_.-]*(?:key|token|secret|password|passwd|pwd|pin|bearer|authorization|credential))(?<key>[A-Za-z0-9_][A-Za-z0-9_.-]*)(?<separator>(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?)(?<value>${NUMERIC_VALUE_SOURCE})(?=\\?["']|[\s,;&)\]}\\<>]|[.!?](?:\s|$)|$)`,
+            "gi",
+        ),
+        replacement: (full: string, key: string, separator: string) =>
+            namesNumericSecret(key)
+                ? `${key}${separator}<REDACTED:${/^\s*:/.test(separator) ? "credential" : redactionTypeForKey(key)}>`
+                : full,
+    },
+    {
         pattern: /\bsk-ant-(?:api03-)?[A-Za-z0-9_-]{32,}/g,
         replacement: "<ANTHROPIC_API_KEY_REDACTED>",
     },
@@ -296,9 +335,7 @@ const SECRET_TEXT_PATTERNS: SecretTextPattern[] = [
         pattern:
             /\b((?:[Bb]earer|BEARER)[ \t]+)(?![A-Za-z_]+=\w|[a-z]+(?:_[a-z]+)*="[^"\s,\]}])([A-Za-z0-9._~+/-]{6,}=*)/g,
         replacement: (full: string, prefix: string, value: string) =>
-            BEARER_PROSE.test(value) || isNonSecretScalarValue(value)
-                ? full
-                : `${prefix}<REDACTED:bearer>`,
+            BEARER_PROSE.test(value) ? full : `${prefix}<REDACTED:bearer>`,
     },
     {
         // API-key style headers (`x-api-key: ...`), which the `name=value`
@@ -347,7 +384,7 @@ const SECRET_TEXT_PATTERNS: SecretTextPattern[] = [
     // A numeric/boolean value matched only because the KEY contains a secret word
     // (e.g. "max_tokens": "4096") is a count, not a secret.
     ...quotedValuePatterns(
-        String.raw`(?<keyQuote>["'])(?=[^"']*(?:key|token|secret|password|auth|bearer|credential))(?<key>[^"']*)\k<keyQuote>\s*:\s*`,
+        String.raw`(?<keyQuote>["'])(?=[^"']*(?:key|token|secret|password|passwd|auth|bearer|credential))(?<key>[^"']*)\k<keyQuote>\s*:\s*`,
         (key) => redactionTypeForKey(key),
     ),
     ...quotedValuePatterns(
@@ -360,7 +397,7 @@ const SECRET_TEXT_PATTERNS: SecretTextPattern[] = [
         // inside it, so the object is left intact. Only `{"` and `{}` count as an
         // object; any other brace-led value (`password={hunter2}`) is redacted.
         pattern:
-            /(?=[A-Za-z0-9_])(?<![A-Za-z0-9_][.-]*)(?=[A-Za-z0-9_.-]*(?:key|token|secret|password|auth|bearer|credential))([A-Za-z0-9_][A-Za-z0-9_.-]*)\s*=\s*(?!\{\s*["}]|\\")([^\s'"`]+)/gi,
+            /(?=[A-Za-z0-9_])(?<![A-Za-z0-9_][.-]*)(?=[A-Za-z0-9_.-]*(?:key|token|secret|password|passwd|auth|bearer|credential))([A-Za-z0-9_][A-Za-z0-9_.-]*)\s*=\s*(?!\{\s*["}]|\\")([^\s'"`]+)/gi,
         replacement: (full: string, key: string, value: string) => {
             const delimiters = value.match(TRAILING_VALUE_DELIMITERS)?.[0] ?? "";
             const core = value.slice(0, value.length - delimiters.length);
@@ -422,11 +459,18 @@ export function hasShareabilitySensitiveText(text: string): boolean {
 }
 
 export function sanitizeConfigValue(value: unknown, keyPath: string[] = []): unknown {
-    if (value === null || typeof value === "number" || typeof value === "boolean") return value;
+    if (value === null || typeof value === "boolean") return value;
     const key = keyPath.at(-1) ?? "";
-    if (key && isSecretKey(key)) {
+    const numeric =
+        typeof value === "number" ||
+        (typeof value === "string" && NUMERIC_VALUE.test(value.trim()));
+    if (
+        key &&
+        ((typeof value !== "number" && isSecretKey(key)) || (numeric && namesNumericSecret(key)))
+    ) {
         return `<REDACTED:${redactionTypeForKey(key)}>`;
     }
+    if (typeof value === "number") return value;
     if (typeof value === "string") return sanitizeDiagnosticText(value);
     if (Array.isArray(value)) {
         return value.map((entry, index) => sanitizeConfigValue(entry, [...keyPath, String(index)]));

@@ -55,6 +55,76 @@ describe("redactSecretText — token counts and scalar diagnostics stay visible"
     });
 });
 
+describe("redactSecretText — a number under a key that names a secret", () => {
+    test("hides digits, quoted or not", () => {
+        for (const [line, expected] of [
+            ["password=48151623", "password=<REDACTED:password>"],
+            ["password: 4815", "password: <REDACTED:credential>"],
+            ['"password":"48151623"', '"password":"<REDACTED:password>"'],
+            ['"password":48151623,"n":1', '"password":<REDACTED:password>,"n":1'],
+            ["{ password: '4815' }", "{ password: '<REDACTED:credential>' }"],
+            ["passwd=4815;", "passwd=<REDACTED:passwd>;"],
+            ["passwd=hunter2", "passwd=<REDACTED:passwd>"],
+            ["PGPASSWORD=48151623", "PGPASSWORD=<REDACTED:pgpassword>"],
+            ["dbPassword=12s", "dbPassword=<REDACTED:dbpassword>"],
+            ["client_secret=-48.15", "client_secret=<REDACTED:client_secret>"],
+            ["secret_value=4815", "secret_value=<REDACTED:secret_value>"],
+            ['credential="4815"', 'credential="<REDACTED:credential>"'],
+            ["my pin=4815.", "my pin=<REDACTED:pin>."],
+            ['"card_pin": "4815"', '"card_pin": "<REDACTED:card_pin>"'],
+            ["https://a.test/?pin=4815&n=1", "https://a.test/?pin=<REDACTED:pin>&n=1"],
+            ["api_key=48151623", "api_key=<REDACTED:api_key>"],
+            ["x-api-key: 48151623", "x-api-key: <REDACTED:credential>"],
+            ["sent Bearer 48151623", "sent Bearer <REDACTED:bearer>"],
+            [
+                String.raw`{"m":"password=\"4815\" x"}`,
+                String.raw`{"m":"password=\"<REDACTED:password>\" x"}`,
+            ],
+            [String.raw`"{\"pin\":4815}"`, String.raw`"{\"pin\":<REDACTED:pin>}"`],
+        ]) {
+            const once = redactSecretText(line!);
+            expect(once).toBe(expected!);
+            expect(redactSecretText(once)).toBe(once);
+        }
+    });
+
+    test("keeps flags, missing values and counts", () => {
+        for (const line of [
+            "password=null secret=undefined credential=true passwd=false",
+            '"password":null,"pin":false',
+            "secret_count=3 password_min_length=8 pin_key_files=2 credential_checks=4",
+            "tokens=45000 session_tokens=45000 token=12 cache_key=7 key: 1234567",
+            "ping=12 mapping: 1234567 pinned=3 spin_ms=4",
+        ]) {
+            expect(redactSecretText(line)).toBe(line);
+        }
+    });
+
+    test("config dumps hide digits written as a string or as a number", () => {
+        expect(
+            sanitizeConfigValue({
+                password: 48151623,
+                passwd: "hunter2",
+                pin: "4815",
+                api_key: 4815,
+                secret_count: 3,
+                token: 5,
+                port: 8080,
+                secret: false,
+            }),
+        ).toEqual({
+            password: "<REDACTED:password>",
+            passwd: "<REDACTED:passwd>",
+            pin: "<REDACTED:pin>",
+            api_key: "<REDACTED:api_key>",
+            secret_count: 3,
+            token: 5,
+            port: 8080,
+            secret: false,
+        });
+    });
+});
+
 describe("hasShareabilitySensitiveText", () => {
     test("safe project facts are shareable", () => {
         expect(hasShareabilitySensitiveText(`pre${userInfo().username}suffix`)).toBe(false);

@@ -144,11 +144,12 @@ describe("sanitizeConfigValue — preserves benign config keys", () => {
         expect(sanitized.execute_threshold_tokens["openai/gpt-5.5"]).toBe(200000);
     });
 
-    it("preserves non-string scalars under secret-looking keys", () => {
+    it("preserves counts, flags and null, and hides a number that is the secret", () => {
         const sanitized = sanitizeConfigValue({
             execute_threshold_tokens: 200000,
             api_key: "sk-x",
             access_token: 12345,
+            input_tokens: 12345,
             has_token: true,
             refresh_token: null,
         }) as Record<string, unknown>;
@@ -156,7 +157,8 @@ describe("sanitizeConfigValue — preserves benign config keys", () => {
         expect(sanitized).toEqual({
             execute_threshold_tokens: 200000,
             api_key: "<REDACTED:api_key>",
-            access_token: 12345,
+            access_token: "<REDACTED:access_token>",
+            input_tokens: 12345,
             has_token: true,
             refresh_token: null,
         });
