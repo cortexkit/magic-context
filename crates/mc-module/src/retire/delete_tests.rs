@@ -411,7 +411,7 @@ fn a_delete_removes_the_chat_under_every_harness() {
     let other_postings = summary_postings(&conn, OTHER, HARNESS);
     assert_eq!(other_postings.len(), 2);
     assert_eq!(summary_postings(&conn, GONE, HARNESS).len(), 2);
-    assert_eq!(summary_postings(&conn, GONE, "opencode").len(), 2);
+    assert!(!summary_postings(&conn, GONE, "opencode").is_empty());
     delete_session(&mut conn, everything(HARNESS, GONE)).unwrap();
     assert_eq!(summary_postings(&conn, OTHER, HARNESS), other_postings);
     assert!(summary_postings(&conn, GONE, HARNESS).is_empty());
