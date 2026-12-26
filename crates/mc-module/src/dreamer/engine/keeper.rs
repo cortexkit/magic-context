@@ -172,11 +172,12 @@ impl Engine {
         Ok(())
     }
 
-    /// End the keeper session a panicked run of `owner` left started, as
-    /// startup ends one a stopped process left: while it stands, the project
-    /// can start no other. Called while the run still holds `owner`'s lock,
-    /// without which the session could be another process's own.
-    pub(super) fn recover_keeper_after_panic(&self, db: &ContextDb, owner: &OwnerKey) {
+    /// End the keeper session that a run of `owner` left started because it
+    /// panicked or failed, for example while the store was busy, as startup
+    /// ends one a stopped process left: while it stands, the project can start
+    /// no other. Called while the run still holds `owner`'s lock, without which
+    /// the session could be another process's own.
+    pub(super) fn free_keeper(&self, db: &ContextDb, owner: &OwnerKey) {
         if owner.level != "project" {
             return;
         }
@@ -200,7 +201,7 @@ impl Engine {
         if !matches!(recovered, Ok(Ok(()))) {
             tracing::warn!(
                 project = %owner.owner_id,
-                "ck-mc: dreamer: ending a keeper session after a panic failed; the project's keeper stays blocked until the next start"
+                "ck-mc: dreamer: ending the keeper session that a failed run left failed; the project's keeper stays blocked until the next start"
             );
         }
     }
@@ -754,11 +755,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(fixture.mirror());
     }
 
-    /// A panic in a session leaves it recorded as started, and a project has
-    /// at most one such session. It is ended with the run that panicked, so the
-    /// next run judges the memories that are left.
+    /// A run that panics, or fails before its session is finalized, leaves
+    /// that session recorded as started, and a project has at most one such
+    /// session. It is ended with its run, so the next run judges the memories
+    /// that are left.
     #[tokio::test]
-    async fn a_keeper_run_that_panicked_leaves_the_keeper_free_for_the_next_one() {
+    async fn a_keeper_run_that_panicked_or_failed_leaves_the_keeper_free_for_the_next_one() {
+        for panics in [true, false] {
+            keeper_is_free_after(panics).await;
+        }
+    }
+
+    async fn keeper_is_free_after(panics: bool) {
         let mut fixture = KeeperFixture::new(240);
         fixture.engine = Arc::new(
             Engine::new("keeper", crate::dreamer::tasks())
@@ -784,8 +792,27 @@ mod tests {
             )
             .unwrap();
         });
-        let mut ends = vec![Ends::Panics];
+        let mut ends = vec![if panics {
+            Ends::Panics
+        } else {
+            Ends::Reply("done")
+        }];
         ends.extend(std::iter::repeat_n(Ends::Reply("done"), 3));
+        if !panics {
+            // The run no longer finds the session it started under its folder.
+            fixture.db.with_connection(|conn| {
+                conn.execute_batch(
+                    "CREATE TEMP TABLE folders AS SELECT '' AS folder;
+                     CREATE TEMP TRIGGER lose_folder AFTER UPDATE OF status ON keeper_sessions
+                       WHEN NEW.status='started' BEGIN
+                       UPDATE folders SET folder=
+                         (SELECT project_folder FROM keeper_passes WHERE run_id=NEW.run_id);
+                       UPDATE keeper_passes SET project_folder='/lost' WHERE run_id=NEW.run_id;
+                     END;",
+                )
+                .unwrap();
+            });
+        }
         let mut client = Client::new(&["p/a"], &ends);
         client.plans = vec!["ra", "rb"];
         client.catalog = Ok(vec![("read", &["code.read/v1"])]);
@@ -801,12 +828,20 @@ mod tests {
             })
         };
         let (outcome, _, error, _) = fixture.run(&client).await;
-        assert_eq!(
-            (outcome.as_str(), error.as_deref()),
-            ("failed", Some("the run panicked"))
-        );
+        assert_eq!(outcome, "failed");
+        assert_eq!(error.as_deref() == Some("the run panicked"), panics);
         assert_eq!(client.sends.lock().unwrap().len(), 1);
         assert_eq!((started("%"), started("other")), (1, 1));
+        if !panics {
+            fixture.db.with_connection(|conn| {
+                conn.execute_batch(
+                    "DROP TRIGGER lose_folder;
+                     UPDATE keeper_passes SET project_folder=(SELECT folder FROM folders)
+                       WHERE project_folder='/lost';",
+                )
+                .unwrap();
+            });
+        }
 
         let (_, _, error, _) = fixture.run(&client).await;
         let _ = std::fs::remove_dir_all(fixture.mirror());

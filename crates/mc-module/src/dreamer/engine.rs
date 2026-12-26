@@ -2039,8 +2039,8 @@ impl Engine {
         run: Option<i64>,
         end: &RunEnd,
     ) -> Option<i64> {
-        if end.panicked {
-            self.recover_keeper_after_panic(db, &due.owner);
+        if end.panicked || end.outcome == "failed" {
+            self.free_keeper(db, &due.owner);
         }
         self.route_retries
             .lock()
