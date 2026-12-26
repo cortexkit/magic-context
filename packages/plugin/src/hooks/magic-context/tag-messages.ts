@@ -1168,9 +1168,11 @@ function tagMessagesWithResolver(
                         : options.unnumberedReplies;
                 if (unnumberedReplies && message === newestReply && !newestDecided) {
                     newestDecided = true;
-                    const texts = [...message.parts.keys()].filter((index) =>
-                        isTextPart(message.parts[index]),
-                    );
+                    // Another plugin's texts have no position, as in the loop around this.
+                    const texts = [...message.parts.keys()].filter((index) => {
+                        const text = message.parts[index];
+                        return isTextPart(text) && !isForeignTextPart(text);
+                    });
                     const wroteNoNumber = (index: number): boolean => {
                         if (isUnnumberedText(message.info, index)) return true;
                         const written = message.parts[index] as { id?: unknown; text: string };

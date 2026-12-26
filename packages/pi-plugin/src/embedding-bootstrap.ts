@@ -29,7 +29,16 @@ import { loadPiConfigDetailed } from "./config";
 interface RegistrationFingerprint {
 	paths: string[];
 	fingerprint: string;
+	/** When the model has to be looked up again, for one that a local engine offers. */
+	expiresAt: number;
 }
+
+/**
+ * CortexKit's engine can refuse the model that it offered, or offer another
+ * one after an update, and nothing tells us. OpenCode asks as often: with each
+ * round of its background timer.
+ */
+const ENGINE_MODEL_LIFETIME_MS = 15 * 60 * 1000;
 
 const registrationFingerprintsByDatabase = new WeakMap<
 	object,
@@ -117,6 +126,7 @@ export async function ensureProjectRegisteredFromPiDirectory(
 	if (
 		!options.preflightLocalPooling &&
 		cached &&
+		Date.now() < cached.expiresAt &&
 		configFingerprint(cached.paths) === cached.fingerprint
 	) {
 		// Config caching must not cache away resumable database maintenance.
@@ -170,7 +180,7 @@ export async function ensureProjectRegisteredFromPiDirectory(
 	} else {
 		unregisterProjectShadowEmbedding(projectIdentity);
 	}
-	// Only failed daemon discovery can recover without a configuration change.
+	// Only what the daemon answers can change without a configuration change.
 	const configuredProvider = detailed.config.embedding.provider;
 	const canDiscover =
 		Boolean(detailed.config.subc) &&
@@ -191,6 +201,9 @@ export async function ensureProjectRegisteredFromPiDirectory(
 		registrationFingerprints.set(projectIdentity, {
 			paths: fingerprintPaths,
 			fingerprint: configFingerprint(fingerprintPaths),
+			expiresAt: canDiscover
+				? Date.now() + ENGINE_MODEL_LIFETIME_MS
+				: Number.POSITIVE_INFINITY,
 		});
 	} else {
 		registrationFingerprints.delete(projectIdentity);

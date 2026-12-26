@@ -1,4 +1,4 @@
-import { describe, expect, it, spyOn } from "bun:test";
+import { describe, expect, it, setSystemTime, spyOn } from "bun:test";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import type { EmbeddingConfig } from "@magic-context/core/config/schema/magic-context";
@@ -19,6 +19,11 @@ import {
 	peekProjectEmbeddings,
 	resetEmbeddingCacheForTests,
 } from "@magic-context/core/features/magic-context/memory/embedding-cache";
+import {
+	SynapseEmbeddingError,
+	SynapseEmbeddingProvider,
+	type SynapseLaneMetadata,
+} from "@magic-context/core/features/magic-context/memory/embedding-synapse";
 import * as localPooling from "@magic-context/core/features/magic-context/memory/local-embedding-pooling";
 import { resolveProjectIdentity } from "@magic-context/core/features/magic-context/memory/project-identity";
 import {
@@ -380,6 +385,67 @@ describe("ensureProjectRegisteredFromPiDirectory", () => {
 			closeQuietly(db);
 		}
 	});
+	it("asks the engine for its model again after a quarter of an hour", async () => {
+		const db = createTestDb();
+		const directory = createTestTempDir("pi-embedding-engine-").dir;
+		const fakeHome = createTestTempDir("pi-embedding-engine-home-").dir;
+		const previous = {
+			HOME: process.env.HOME,
+			XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
+		};
+		process.env.HOME = fakeHome;
+		process.env.XDG_CONFIG_HOME = path.join(fakeHome, ".config");
+		const model = (name: string): SynapseLaneMetadata => ({
+			model: name,
+			fingerprint: `${name}-fingerprint`,
+			table_epoch: 1,
+			max_tokens: 512,
+			max_tokens_source: "catalog",
+			laneIdentity: name,
+		});
+		const discover = spyOn(SynapseEmbeddingProvider, "discover")
+			.mockResolvedValueOnce(model("first"))
+			.mockResolvedValueOnce(model("second"))
+			.mockRejectedValue(
+				new SynapseEmbeddingError("model_unavailable", "no model left"),
+			);
+		const start = Date.now();
+		try {
+			const configDir = path.join(fakeHome, ".config", "cortexkit");
+			await fs.mkdir(configDir, { recursive: true });
+			const connectionFile = path.join(fakeHome, "engine.json");
+			await fs.writeFile(connectionFile, "{}");
+			await fs.writeFile(
+				path.join(configDir, "magic-context.json"),
+				JSON.stringify({
+					embedding: { provider: "synapse", fallback_provider: "off" },
+					subc: { connection_file: connectionFile },
+				}),
+			);
+			const projectIdentity = resolveProjectIdentity(directory);
+			const modelAfter = async (minutes: number) => {
+				setSystemTime(new Date(start + minutes * 60_000));
+				await ensureProjectRegisteredFromPiDirectory(directory, db);
+				const now = getProjectEmbeddingSnapshot(projectIdentity);
+				return now?.synapseDescriptor?.lane ?? now?.provider;
+			};
+			expect(await modelAfter(0)).toBe("first");
+			expect(await modelAfter(14)).toBe("first");
+			expect(discover).toHaveBeenCalledTimes(1);
+			expect(await modelAfter(16)).toBe("second");
+			expect(await modelAfter(32)).toBe("off");
+		} finally {
+			setSystemTime();
+			discover.mockRestore();
+			_resetProjectEmbeddingRegistryForTests();
+			for (const [key, value] of Object.entries(previous)) {
+				if (value === undefined) delete process.env[key];
+				else process.env[key] = value;
+			}
+			closeQuietly(db);
+		}
+	});
+
 	it("retires a disabled shadow without removing the primary lane", async () => {
 		const db = createTestDb();
 		const directory = createTestTempDir("pi-shadow-retirement-").dir;

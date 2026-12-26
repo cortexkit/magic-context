@@ -8,6 +8,7 @@ import * as replayDocument from "../../features/magic-context/storage-replay-doc
 import { createTagger, type Tagger } from "../../features/magic-context/tagger";
 import { Database } from "../../shared/sqlite";
 import { applyPendingOperations } from "./apply-operations";
+import { collectForeignTextParts } from "./foreign-text-parts";
 import { captureLkgSlot, replayLkg } from "./lkg-replay";
 import { resetLkgSlotsForTest } from "./lkg-slot";
 import { type MessageLike, type TagMessagesResult, tagMessages } from "./tag-messages";
@@ -87,6 +88,7 @@ function pass(messages: MessageLike[]): string[] {
     tagger.initFromDb(SESSION, db);
     last = tagMessages(SESSION, served, tagger, db, {
         unnumberedReplies: openUnnumberedReplies(db, SESSION),
+        foreignTextParts: collectForeignTextParts(served),
     });
     return textsOf(served);
 }
@@ -120,6 +122,15 @@ describe("an OpenCode 1 reply that the model wrote without its number", () => {
         const mixed = await reply("msg_a1", ["§7§ First.", "Second."]);
         expect(textsOf([mixed])).toEqual(["First.", "Second."]);
         expect(pass([question, mixed])).toEqual(["§1§ question", "§2§ First.", "Second."]);
+    });
+
+    it("is the right one when another plugin put its own text in front", async () => {
+        const mixed = await reply("msg_a1", ["First.", "§7§ Second."]);
+        mixed.parts.unshift({ type: "text", text: "marker" });
+        const expected = ["§1§ question", "marker", "First.", "§3§ Second."];
+        expect(pass([question, mixed])).toEqual(expected);
+        restart();
+        expect(pass([question, mixed])).toEqual(expected);
     });
 
     it("gets its number when our clean-up changed the text", async () => {

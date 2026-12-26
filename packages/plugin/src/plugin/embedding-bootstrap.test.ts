@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import { afterEach, describe, expect, it, setSystemTime, spyOn } from "bun:test";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -129,6 +129,40 @@ describe("ensureProjectRegisteredFromOpenCodeDirectory", () => {
                 },
             });
         } finally {
+            _resetSynapseClientForTests();
+            connect.mockRestore();
+        }
+    });
+
+    it("connects to the engine again after it was down once", async () => {
+        const directory = tempDir("mc-synapse-down-project-");
+        process.env.HOME = tempDir("mc-synapse-down-home-");
+        process.env.XDG_CONFIG_HOME = tempDir("mc-synapse-down-config-");
+        process.env.XDG_DATA_HOME = tempDir("mc-synapse-down-data-");
+        const connectionFile = join(process.env.HOME, "connection.json");
+        writeFileSync(connectionFile, "{}");
+        writeUserConfig(process.env.XDG_CONFIG_HOME, {
+            embedding: { provider: "synapse", fallback_provider: "off" },
+            subc: { connection_file: connectionFile },
+        });
+        const connect = spyOn(SubcClient, "connect")
+            .mockRejectedValueOnce(new Error("connect ECONNREFUSED"))
+            .mockResolvedValue({
+                call: async () => marked.response,
+                close() {},
+            } as unknown as SubcClient);
+        try {
+            const provider = async () => {
+                await ensureProjectRegisteredFromOpenCodeDirectory(directory, openDatabase());
+                return getProjectEmbeddingSnapshot(resolveProjectIdentity(directory))?.provider;
+            };
+            expect(await provider()).toBe("off");
+            // The answer of one lookup is used for a minute.
+            setSystemTime(new Date(Date.now() + 61_000));
+            expect(await provider()).toBe("synapse");
+            expect(connect).toHaveBeenCalledTimes(2);
+        } finally {
+            setSystemTime();
             _resetSynapseClientForTests();
             connect.mockRestore();
         }

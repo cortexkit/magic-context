@@ -717,13 +717,21 @@ async function getSharedClient(
     if (sharedClientPromise && sharedClientFile === options.connectionFile)
         return sharedClientPromise;
     sharedClientFile = options.connectionFile;
-    sharedClientPromise = inRootAsyncContext(() =>
+    const connecting = inRootAsyncContext(() =>
         SubcClient.connect({ connectionFile: options.connectionFile }),
-    ).then((client) => {
-        sharedClient = client;
-        return client;
-    });
-    return sharedClientPromise;
+    ).then(
+        (client) => {
+            sharedClient = client;
+            return client;
+        },
+        (error) => {
+            // The service may only be restarting, so the next call connects again.
+            if (sharedClientPromise === connecting) sharedClientPromise = null;
+            throw error;
+        },
+    );
+    sharedClientPromise = connecting;
+    return connecting;
 }
 
 export class SynapseEmbeddingProvider implements EmbeddingProvider {
