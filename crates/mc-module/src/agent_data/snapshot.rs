@@ -17,6 +17,12 @@
 //! nothing that differs between two machines holding the same rows, and
 //! the fingerprint of a session, the SHA-256 of the body encoded from its
 //! current rows, is the same before and after a move.
+//!
+//! One line is not a row of the store but written for the snapshot: what
+//! the source's memory and note numbers mean to the chat
+//! ([`crate::moved_numbers`]). It differs from computer to computer and
+//! changes with every memory of the project, so the fingerprint and every
+//! baseline leave it out: it never makes a copy look changed.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -28,6 +34,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use super::moved::{self, Mark, Reassigned, Required, Scope, Table, MOVED};
+use crate::moved_numbers::{self, Owners};
 
 /// The snapshot format this build writes and reads.
 pub const FORMAT: &str = "mc-agent-data-session/1";
@@ -117,6 +124,12 @@ impl Rows {
     }
 }
 
+/// Whether the store gained `table` after `version`, so that a snapshot read
+/// at `version` doesn't know it.
+pub(super) fn added_after(table: &Table, version: i64) -> bool {
+    table.name == moved_numbers::TABLE && version < moved_numbers::SINCE
+}
+
 fn line(table: &str, row: &Map<String, Value>) -> Vec<u8> {
     serde_jcs::to_vec(&(table, row)).expect("a row of text, integers and nulls serializes")
 }
@@ -141,6 +154,9 @@ impl BaselineForm {
 
     fn hash_row(self, digest: &mut Sha256, table: &str, row: &Map<String, Value>) {
         use crate::legacy_projects::PROJECT_COLUMNS;
+        if table == moved_numbers::TABLE {
+            return;
+        }
         let encoded = if matches!(self, Self::ProjectNeutral)
             && PROJECT_COLUMNS
                 .iter()
@@ -296,7 +312,7 @@ pub(super) fn check_exportable(
     let tx = conn.transaction().map_err(|error| error.to_string())?;
     for session in sessions {
         refuse_sealed(&tx, session)?;
-        visit_rows(&tx, &session.harness, &session.session, |_, _| {})?;
+        visit_rows(&tx, &session.harness, &session.session, None, |_, _| {})?;
     }
     tx.finish().map_err(|error| error.to_string())?;
     Ok(())
@@ -305,12 +321,13 @@ pub(super) fn check_exportable(
 /// Read the session's moved rows and the store's schema version in one read
 /// transaction, and encode them.
 pub fn read(conn: &mut Connection, session: &SessionRef) -> Result<Encoded, String> {
-    read_checked(conn, session).map_err(|error| error.to_string())
+    read_checked(conn, session, &Owners::default()).map_err(|error| error.to_string())
 }
 
 pub(super) fn read_checked(
     conn: &mut Connection,
     session: &SessionRef,
+    owners: &Owners,
 ) -> Result<Encoded, ReadError> {
     let tx = conn.transaction().map_err(|error| error.to_string())?;
     let version = crate::context_db::live_schema_version(&tx).map_err(|error| error.to_string())?;
@@ -324,13 +341,22 @@ pub(super) fn read_checked(
         .into());
     }
     refuse_sealed(&tx, session)?;
-    let rows = checked_rows(&tx, &session.harness, &session.session)?;
+    let numbers = (version >= moved_numbers::SINCE).then_some(owners);
+    let rows = checked_rows(&tx, &session.harness, &session.session, numbers)?;
     tx.finish().map_err(|error| error.to_string())?;
     Ok(encode(session, version, &rows))
 }
 
-/// Encode rows read for `session` at schema `version`.
+/// Encode rows read for `session` at schema `version`, without the tables
+/// that version doesn't have.
 pub fn encode(session: &SessionRef, version: i64, rows: &Rows) -> Encoded {
+    let known = |table: &Table| !added_after(table, version);
+    let mut rows = rows.clone();
+    for (table, rows) in MOVED.iter().zip(&mut rows.tables) {
+        if !known(table) {
+            rows.clear();
+        }
+    }
     let body = rows.body();
     let header = Header {
         format: FORMAT.to_owned(),
@@ -347,6 +373,7 @@ pub fn encode(session: &SessionRef, version: i64, rows: &Rows) -> Encoded {
         rows: MOVED
             .iter()
             .zip(&rows.tables)
+            .filter(|(table, _)| known(table))
             .map(|(table, rows)| (table.name.to_owned(), rows.len() as u64))
             .collect(),
         dropped: rows.dropped.clone(),
@@ -383,7 +410,7 @@ pub(crate) fn fingerprint_for(
 ) -> Result<Fingerprint, String> {
     let mut digest = Sha256::new();
     let mut rows = 0;
-    visit_rows(conn, harness, session, |index, row| {
+    visit_rows(conn, harness, session, None, |index, row| {
         rows += 1;
         form.hash_row(&mut digest, MOVED[index].name, &row);
     })
@@ -662,10 +689,16 @@ pub(crate) fn natural_key(table: &Table, row: &Map<String, Value>) -> Value {
 /// it, and a row whose required reference has no target is left out and
 /// counted as a dangling reference.
 pub fn read_rows(conn: &Connection, harness: &str, session: &str) -> Result<Rows, String> {
-    checked_rows(conn, harness, session).map_err(|error| error.to_string())
+    checked_rows(conn, harness, session, Some(&Owners::default()))
+        .map_err(|error| error.to_string())
 }
 
-fn checked_rows(conn: &Connection, harness: &str, session: &str) -> Result<Rows, ReadError> {
+fn checked_rows(
+    conn: &Connection,
+    harness: &str,
+    session: &str,
+    numbers: Option<&Owners>,
+) -> Result<Rows, ReadError> {
     let mut rows = Rows {
         tables: vec![Vec::new(); MOVED.len()],
         dropped: BTreeMap::new(),
@@ -684,7 +717,7 @@ fn checked_rows(conn: &Connection, harness: &str, session: &str) -> Result<Rows,
         rows.dropped
             .insert(UNCOMMITTED_PUBLICATION.to_owned(), uncommitted as u64);
     }
-    let dangling = visit_rows(conn, harness, session, |index, row| {
+    let dangling = visit_rows(conn, harness, session, numbers, |index, row| {
         rows.tables[index].push(row)
     })?;
     if dangling > 0 {
@@ -695,10 +728,13 @@ fn checked_rows(conn: &Connection, harness: &str, session: &str) -> Result<Rows,
 
 /// Visit carried rows in wire order without retaining their payloads. An
 /// install trial needs the fingerprint of its result, not a second snapshot.
+/// `numbers` says whose memories the chat can name, for a snapshot; without
+/// it the list of numbers is left out, as from every comparison.
 fn visit_rows(
     conn: &Connection,
     harness: &str,
     session: &str,
+    numbers: Option<&Owners>,
     mut carry: impl FnMut(usize, Map<String, Value>),
 ) -> Result<u64, ReadError> {
     let mut dangling = 0;
@@ -706,6 +742,18 @@ fn visit_rows(
     // natural key the body names that row by.
     let mut keys: HashMap<&str, HashMap<Id, Value>> = HashMap::new();
     for (index, table) in MOVED.iter().enumerate() {
+        if table.name == moved_numbers::TABLE {
+            if let Some(owners) = numbers {
+                let lists = moved_numbers::carried(conn, harness, session, owners)
+                    .map_err(|error| error.to_string())?;
+                if let Some((memories, notes)) = lists {
+                    let row = [("memories", memories), ("notes", notes)]
+                        .map(|(name, list)| (name.to_owned(), Value::String(list)));
+                    carry(index, row.into_iter().collect());
+                }
+            }
+            continue;
+        }
         let columns: Vec<&moved::Column> = table
             .columns
             .iter()
@@ -893,7 +941,12 @@ pub fn decode(bytes: &[u8]) -> Result<Snapshot, String> {
         return Err("the snapshot body does not match its digest".to_owned());
     }
     let names: Vec<&str> = MOVED.iter().map(|table| table.name).collect();
-    let mut sorted = names.clone();
+    // A snapshot from before a table was carried installs with no rows of it.
+    let mut sorted: Vec<&str> = MOVED
+        .iter()
+        .filter(|table| !added_after(table, header.schema_version))
+        .map(|table| table.name)
+        .collect();
     sorted.sort_unstable();
     if !header.rows.keys().map(String::as_str).eq(sorted) {
         return Err(format!(
@@ -951,14 +1004,27 @@ pub fn decode(bytes: &[u8]) -> Result<Snapshot, String> {
         rows.tables[index].push(row);
     }
     for (table, carried) in MOVED.iter().zip(&rows.tables) {
-        if header.rows.get(table.name) != Some(&(carried.len() as u64)) {
+        let counted = header.rows.get(table.name).copied().unwrap_or_default();
+        if counted != carried.len() as u64 {
             return Err(format!(
                 "the snapshot header counts {} {} rows; the body holds {}",
-                header.rows.get(table.name).copied().unwrap_or(0),
+                counted,
                 table.name,
                 carried.len()
             ));
         }
+    }
+    let lists = rows.table(moved_numbers::TABLE);
+    if lists.len() > 1 {
+        return Err("the snapshot lists the chat's numbers twice".to_owned());
+    }
+    for list in lists {
+        moved_numbers::check_carried(
+            list["memories"].as_str(),
+            list["notes"].as_str(),
+            rows.table("notes").len(),
+        )
+        .map_err(|error| format!("the snapshot's list of numbers cannot be read: {error}"))?;
     }
     Ok(Snapshot { header, rows })
 }
@@ -1192,6 +1258,9 @@ fn check_row(
             Mark::Reassigned(Reassigned::FactState) => value
                 .as_str()
                 .is_some_and(|state| FACT_STATES.contains(&state)),
+            Mark::Reassigned(Reassigned::MemoryNumbers | Reassigned::NoteNumbers) => {
+                value.is_string()
+            }
             Mark::Reassigned(_) | Mark::Excluded(_) => false,
         };
         if !shape_ok {

@@ -46,3 +46,11 @@ current store.
   `af6cfbf7dd9a60bb1f1e8ede734bbc3e9dd1fd996585065f504df7ec63b02f5e`.
   Migration 121 adds only the names under which moved chats' message rows are
   stored on this computer; the carried tables are unchanged.
+- `context-db-121.snapshot`: the same seeded chat in a schema 121 database,
+  made from the 120 snapshot by changing the version in its header, the only
+  byte that differs. Its SHA-256 is the one `release_tests.rs` pinned while
+  the build was at version 121:
+  `73e328f25844df63ddd940f73fb4e18602c49a7b1d9789b60a7f3a3ec06d8d10`. The
+  ignored `record_context_121_snapshot` test writes the same bytes with
+  `MC_RECORD_CONTEXT_121` set to the output path. Migration 122 adds what
+  memory and note numbers mean to a chat, which this snapshot doesn't have.

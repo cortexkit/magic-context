@@ -567,9 +567,14 @@ async fn an_activate_stopped_between_its_two_refs_finishes_both_before_it_succee
                 b.entry(session).unwrap().baseline,
                 Some(a.marked_fingerprint(session))
             );
-            assert_eq!(&a.fingerprint(session).digest, body);
+            let sent = snapshot::read(&mut a.conn(), &key(session)).unwrap();
+            assert_eq!(&sent.header.body_sha256, body);
         }
-        assert_ne!(b.fingerprint("s1").digest, staged[0], "the turn changed s1");
+        assert_ne!(
+            b.fingerprint("s1"),
+            a.fingerprint("s1"),
+            "the turn changed s1"
+        );
         assert_eq!(b.op("activate", CUT, &BOTH).await.unwrap(), json!({}));
     }
 }

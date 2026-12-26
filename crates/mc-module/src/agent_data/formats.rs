@@ -7,7 +7,8 @@
 //! the file was written would make it unrestorable if only the exact
 //! version installed. So an older snapshot installs when the tables a move
 //! carries ([`super::moved::MOVED`]) had the same shape at its version as at
-//! this build's: [`SHAPES`] records that shape's digest per store version.
+//! this build's, or one this build has an upgrade step for ([`UPGRADES`]):
+//! [`SHAPES`] records that shape's digest per store version.
 //!
 //! A test computes the digest from a fresh store and fails when it differs
 //! from the newest entry. A migration that changes a carried table then has
@@ -76,7 +77,24 @@ pub const SHAPES: &[(i64, &str)] = &[
         121,
         "9379372e26279c1c05a2591182723ffc957e1daeacf1c302b18080ae86c8f43f",
     ),
+    // A chat carries what memory and note numbers mean to it.
+    (
+        122,
+        "e5f2f73e7feebdc3cfbe6071064dbda4d3a52187eefc14539a9c8921176b97b1",
+    ),
 ];
+
+/// The shape of every version before 122.
+const BEFORE_NUMBERS: &str = "9379372e26279c1c05a2591182723ffc957e1daeacf1c302b18080ae86c8f43f";
+
+/// Shapes of older snapshots and the shape this build turns each into. A
+/// snapshot from before 122 has no list of numbers: it decodes with none
+/// ([`snapshot::decode`]) and installs with none stored, so a number in the
+/// chat then means what it means on the receiver.
+const UPGRADES: &[(&str, &str)] = &[(
+    BEFORE_NUMBERS,
+    "e5f2f73e7feebdc3cfbe6071064dbda4d3a52187eefc14539a9c8921176b97b1",
+)];
 
 /// The door item format of a snapshot read at store `version`, as `prepare`
 /// names it and `incompatible_version` reports it. The published `context.db`
@@ -86,8 +104,9 @@ pub fn format(version: i64) -> String {
 }
 
 /// Whether this build installs a snapshot read at store `version`: its own
-/// version always, an older one listed with the same shape digest as this
-/// build's, and never a newer one, whatever its shape.
+/// version always, an older one listed with this build's shape digest or
+/// with one it can upgrade ([`UPGRADES`]), and never a newer one, whatever
+/// its shape.
 pub fn readable(version: i64) -> bool {
     with_shapes(|shapes| readable_in(shapes, version))
 }
@@ -109,7 +128,10 @@ fn readable_at(shapes: &[(i64, &str)], version: i64, current: i64) -> bool {
             .find(|(listed, _)| *listed == wanted)
             .map(|(_, digest)| *digest)
     };
-    matches!((digest(version), digest(current)), (Some(old), Some(now)) if old == now)
+    matches!(
+        (digest(version), digest(current)),
+        (Some(old), Some(now)) if old == now || UPGRADES.contains(&(old, now))
+    )
 }
 
 #[cfg(test)]
@@ -190,7 +212,8 @@ pub(crate) fn shape_digest(conn: &rusqlite::Connection) -> Result<String, String
 }
 
 /// The text [`shape_digest`] hashes, one line per fact, so a failing test
-/// can show what changed.
+/// can show what changed. A store from before the list of numbers is
+/// described without it.
 #[cfg(test)]
 pub(crate) fn shape_text(conn: &rusqlite::Connection) -> Result<String, String> {
     use super::moved::{self, Mark, Reassigned, Required, MOVED};
@@ -201,7 +224,11 @@ pub(crate) fn shape_text(conn: &rusqlite::Connection) -> Result<String, String> 
         normalized_sql(&moved::publications()),
         normalized_sql(moved::OWNED_PUBLICATIONS)
     );
+    let version = crate::context_db::live_schema_version(conn).map_err(error)?;
     for table in MOVED {
+        if snapshot::added_after(table, version) {
+            continue;
+        }
         text.push_str(&format!("table {}\n", table.name));
         text.push_str(&format!(
             "inventory id={:?}|key={:?}|id_names={:?}|scope={:?}|order={}\n",
@@ -275,6 +302,8 @@ pub(crate) fn shape_text(conn: &rusqlite::Connection) -> Result<String, String> 
                         Reassigned::CommitOrder => "commit_order",
                         Reassigned::FactState => "fact_state",
                         Reassigned::Reservation => "reservation",
+                        Reassigned::MemoryNumbers => "memory_numbers",
+                        Reassigned::NoteNumbers => "note_numbers",
                     }
                 ),
                 Some(Mark::Excluded(_)) => "excluded".to_owned(),

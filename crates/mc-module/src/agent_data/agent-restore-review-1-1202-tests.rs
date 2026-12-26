@@ -1564,7 +1564,7 @@ async fn audit_q5_describe_no_runner_bytes_and_live_db_version_mismatch() {
     *b.shared.ready_participants.lock().unwrap() = vec!["thalamus-harness".into()];
     let good = b.call("agent_data.describe", json!({})).await.unwrap();
     let current = formats::format(i64::from(SCHEMA_VERSION));
-    // Older archives still install: the carried table shapes are unchanged.
+    // Older archives still install: only the list of numbers was added.
     assert_eq!(
         good["formats"]["reads"],
         json!([
@@ -1576,6 +1576,7 @@ async fn audit_q5_describe_no_runner_bytes_and_live_db_version_mismatch() {
             formats::format(118),
             formats::format(119),
             formats::format(120),
+            formats::format(121),
             current
         ])
     );

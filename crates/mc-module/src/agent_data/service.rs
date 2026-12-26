@@ -114,6 +114,11 @@ pub trait Host: Send + Sync {
     /// Delete every row `sessions.db` holds for the session, in one
     /// transaction.
     fn clear_state(&self, session: &SessionRef) -> Result<(), String>;
+    /// Whose memories the session's tools can name, as far as `mc.db`
+    /// doesn't say.
+    fn memory_owners(&self, _session: &SessionRef) -> crate::moved_numbers::Owners {
+        crate::moved_numbers::Owners::default()
+    }
 
     /// An installed archive or move brought in rows a legacy key still owns.
     fn wake_legacy_projects(&self) {}

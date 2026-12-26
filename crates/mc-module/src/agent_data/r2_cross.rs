@@ -226,16 +226,24 @@ async fn r2_cross_plain_move_back_over_closed_copy() {
         .lines()
         .filter_map(|line| line.strip_prefix("R2MOVE stable "))
         .collect();
-    // Only the archive replies and journal hashes that embed their schema
-    // 121 snapshot headers differ. Keep every other line of the old witness.
-    for line in include_str!("../../testdata/harness-change-move/cross-schema-121.txt").lines() {
-        let (key, _) = line.split_once(' ').unwrap();
-        let previous = expected
-            .iter_mut()
-            .find(|old| old.split_once(' ').is_some_and(|(k, _)| k == key))
-            .unwrap();
-        *previous = line;
+    // What embeds the schema 122 snapshot, with its line of numbers, differs:
+    // the replies, the journals and the install's record. So does the table
+    // that holds the numbers. Keep every other line of the old witness.
+    // A table's line names the table before its rows' count and hash.
+    let key = |line: &str| {
+        if line.contains(".table ") {
+            line.rsplit_once(' ').unwrap().0.to_owned()
+        } else {
+            line.split_once(' ').unwrap().0.to_owned()
+        }
+    };
+    for line in include_str!("../../testdata/harness-change-move/cross-schema-122.txt").lines() {
+        match expected.iter_mut().find(|old| key(old) == key(line)) {
+            Some(previous) => *previous = line,
+            None => expected.push(line),
+        }
     }
+    expected.sort_unstable();
     assert_eq!(got, expected);
 }
 

@@ -1885,6 +1885,8 @@ mod local_move_tests;
 #[path = "operation_compat_tests.rs"]
 mod operation_compat_tests;
 
+#[path = "moved_numbers_move_tests.rs"]
+mod moved_numbers_move_tests;
 #[path = "moved_surfaces_tests.rs"]
 mod moved_surfaces_tests;
 

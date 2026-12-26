@@ -317,9 +317,12 @@ async fn prepare_one<H: Host>(
     crash::point("prepare reserved").await;
     // 4. The rows and the schema version, read in one transaction.
     let owner = session.clone();
-    let encoded = blocking(db, move |conn| Ok(snapshot::read_checked(conn, &owner)))
-        .await?
-        .map_err(snapshot_refusal)?;
+    let owners = host.memory_owners(session);
+    let encoded = blocking(db, move |conn| {
+        Ok(snapshot::read_checked(conn, &owner, &owners))
+    })
+    .await?
+    .map_err(snapshot_refusal)?;
     let version = encoded.header.schema_version;
     if version != i64::from(SCHEMA_VERSION) {
         // `prepare` may not answer incompatible_version; the move can go on

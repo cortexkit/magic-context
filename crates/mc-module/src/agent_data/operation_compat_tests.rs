@@ -138,7 +138,7 @@ async fn quiet_operation_stores_match_base() {
         let restored = completion_row(RESTORE);
         for (key, rowid) in [
             (crate::retire::rows::PLAN_EPOCH_KEY, 6),
-            (restored.as_str(), 33),
+            (restored.as_str(), 37),
         ] {
             let actual: i64 = conn
                 .query_row(

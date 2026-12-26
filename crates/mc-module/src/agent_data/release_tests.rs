@@ -283,12 +283,20 @@ async fn move_release_journal_matches_the_legacy_bytes() {
     assert_eq!(body.matches(&token).count(), 1);
     let with_legacy_baseline = body.replacen(&token, &format!("\"baseline\": \"{raw}\""), 1);
     let old = include_str!("../../testdata/agent-data-legacy-move-journal.json");
-    // Schema 121 changes the snapshot header and hence its digest, but no
-    // other current journal bytes should differ from the legacy witness.
-    let expected = old.replace("context.db/119", "context.db/121").replace(
-        "3b7990fab921039df430dfa91de863ef262e297c8323d55497526bdbe09a444f",
-        "73e328f25844df63ddd940f73fb4e18602c49a7b1d9789b60a7f3a3ec06d8d10",
-    );
+    // Schema 122 changes the snapshot header and adds the line with the
+    // chat's numbers, hence its length and both digests. No other current
+    // journal bytes should differ from the legacy witness.
+    let expected = old
+        .replace("context.db/119", "context.db/122")
+        .replace("2872", "2960")
+        .replace(
+            "3b7990fab921039df430dfa91de863ef262e297c8323d55497526bdbe09a444f",
+            "fa086a0a852baf597b47ce1fa5eee7d5440dc1ba8aed1f5578ae10fbd04f830d",
+        )
+        .replace(
+            "d5ff09f58d2f1ca5ac9d14f7d2c11823aee0706dcbf856e5022ed4c71172f015",
+            "876afc7280c92ca5ac8275127ec9713a9a49f613e25f71e43094ef66b5656671",
+        );
     assert_eq!(with_legacy_baseline, expected);
     let legacy: LegacyJournal = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(serde_json::to_vec_pretty(&legacy).unwrap(), bytes);

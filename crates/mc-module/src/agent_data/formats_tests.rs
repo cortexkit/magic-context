@@ -99,17 +99,17 @@ fn an_older_version_installs_only_with_the_current_shape() {
     assert!(!readable_in(&[(current - 1, same)], current - 1));
 }
 
-/// A store at version 114 carries a chat's tables exactly as one at 113:
-/// migration 114 adds tables of its own and changes no table a move
-/// carries. That is why [`SHAPES`] lists 114 with 113's digest, and an
-/// archive written at 113 still installs here. When a later migration
-/// changes a carried table, this test fails: then either list the new
-/// version with its new digest and write a conversion for snapshot rows of
-/// the older shape (with a recorded snapshot of that version as its test),
-/// or raise the floor, which leaves older archives unrestorable and is the
-/// product owner's decision.
+/// A store at version 113 carries a chat's tables exactly as this build's
+/// does, but for the list of numbers that 122 added after them. That is why
+/// [`SHAPES`] lists every version before 122 with 113's digest, and why the
+/// one upgrade step only has to add no list. When a later migration changes
+/// a carried table, this test fails: then either list the new version with
+/// its new digest and write a conversion for snapshot rows of the older
+/// shape (with a recorded snapshot of that version as its test), or raise
+/// the floor, which leaves older archives unrestorable and is the product
+/// owner's decision.
 #[test]
-fn store_114_carries_a_chats_tables_as_store_113_did() {
+fn store_122_carries_a_chats_tables_as_store_113_did_and_its_numbers() {
     let dir = tempfile::tempdir().unwrap();
     let at_113 = crate::context_migrations::tests_114::store_at_113(&dir.path().join("113.db"));
     assert_eq!(
@@ -117,23 +117,24 @@ fn store_114_carries_a_chats_tables_as_store_113_did() {
         113
     );
     let (_fresh_dir, fresh) = fresh_store();
-    let old = shape_digest(&at_113).unwrap();
-    let now = shape_digest(&fresh).unwrap();
-    assert_eq!(
-        old,
-        now,
-        "store 114 changed a carried table:\n113:\n{}\n114:\n{}",
-        shape_text(&at_113).unwrap(),
-        shape_text(&fresh).unwrap()
+    let old = shape_text(&at_113).unwrap();
+    let now = shape_text(&fresh).unwrap();
+    let added = now
+        .strip_prefix(&old)
+        .unwrap_or_else(|| panic!("a table that 113 carried changed:\n113:\n{old}\nnow:\n{now}"));
+    assert!(
+        added.starts_with(&format!("table {}\n", crate::moved_numbers::TABLE)),
+        "{added}"
     );
-    let listed = |version: i64| {
-        SHAPES
-            .iter()
-            .find(|(listed, _)| *listed == version)
-            .map(|(_, digest)| *digest)
-    };
-    assert_eq!(listed(113), Some(old.as_str()));
-    assert_eq!(listed(114), Some(now.as_str()));
+    assert_eq!(added.matches("\ntable ").count(), 1, "one table: {added}");
+    let digest = shape_digest(&at_113).unwrap();
+    assert!(SHAPES
+        .iter()
+        .all(|(version, listed)| (*version < crate::moved_numbers::SINCE) == (*listed == digest)));
+    assert_eq!(
+        UPGRADES,
+        [(digest.as_str(), shape_digest(&fresh).unwrap().as_str())]
+    );
 }
 
 #[test]
@@ -158,6 +159,7 @@ fn describe_formats_write_one_format_per_kind_and_read_from_the_floor() {
                 "mc-agent-data-session/1+context.db/118",
                 "mc-agent-data-session/1+context.db/119",
                 "mc-agent-data-session/1+context.db/120",
+                "mc-agent-data-session/1+context.db/121",
                 format!("mc-agent-data-session/1+context.db/{current}"),
             ],
         })

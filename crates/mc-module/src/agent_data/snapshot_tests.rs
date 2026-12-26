@@ -233,6 +233,15 @@ fn read(conn: &mut Connection) -> snapshot::Encoded {
     snapshot::read(conn, &session()).unwrap()
 }
 
+/// The digest of a snapshot's rows as a fingerprint covers them: all but the
+/// line that says what the source's numbers mean.
+fn digest(encoded: &snapshot::Encoded) -> String {
+    snapshot::decode(&encoded.bytes)
+        .unwrap()
+        .rows
+        .baseline(snapshot::BaselineForm::Raw)
+}
+
 /// Reserve the session's retryable facts under `cut`, as `prepare` does.
 fn reserve(conn: &Connection, cut: &str) {
     conn.execute(
@@ -302,6 +311,7 @@ fn a_snapshot_is_the_same_bytes_every_time_and_names_rows_by_natural_keys() {
             ("memory_pending_facts", 7),
             ("memory_fact_block_links", 5),
             ("memory_stage_attempts", 2),
+            ("session_moved_numbers", 1),
         ]
     );
 
@@ -424,7 +434,7 @@ fn the_fingerprint_reads_a_moves_reservation_as_waiting() {
     let mut conn = store(dir.path(), "context.db");
     seed(&conn);
     let before = snapshot::fingerprint(&conn, HARNESS, SESSION).unwrap();
-    assert_eq!(before.digest, read(&mut conn).header.body_sha256);
+    assert_eq!(before.digest, digest(&read(&mut conn)));
     reserve(&conn, "cut-1");
     assert_eq!(
         id(
@@ -538,11 +548,14 @@ fn an_install_writes_rows_that_encode_to_the_same_body() {
     install(&mut receiver, &encoded, "cut-1");
 
     let installed = snapshot::fingerprint(&receiver, HARNESS, SESSION).unwrap();
-    assert_eq!(installed.digest, encoded.header.body_sha256);
-    // The same body; only the header's dropped counts are the source's own.
+    assert_eq!(installed.digest, digest(&encoded));
+    // The same rows. The list of numbers is each computer's own, and so are
+    // the header's dropped counts.
     let again = snapshot::decode(&read(&mut receiver).bytes).unwrap();
     let sent = snapshot::decode(&encoded.bytes).unwrap();
-    assert_eq!(again.rows.tables, sent.rows.tables);
+    let numbers = MOVED.len() - 1;
+    assert_eq!(MOVED[numbers].name, crate::moved_numbers::TABLE);
+    assert_eq!(again.rows.tables[..numbers], sent.rows.tables[..numbers]);
     assert_eq!(again.header.rows, sent.header.rows);
     assert_eq!(again.header.project, sent.header.project);
 
@@ -705,14 +718,14 @@ fn a_move_back_replaces_the_hidden_rows_and_drops_a_decided_publication() {
     let local =
         snapshot::local(&mut original, &incoming, false, snapshot::BaselineForm::Raw).unwrap();
     assert_eq!(local.colliding, 0, "the hidden copy is the session's own");
-    assert_eq!(local.fingerprint.digest, first.header.body_sha256);
+    assert_eq!(local.fingerprint.digest, digest(&first));
     install(&mut original, &back, "cut-2");
 
     assert_eq!(
         snapshot::fingerprint(&original, HARNESS, SESSION)
             .unwrap()
             .digest,
-        back.header.body_sha256
+        digest(&back)
     );
     for table in [
         "memory_publications",
@@ -815,6 +828,12 @@ fn the_install_plan_deletes_children_first_then_inserts_parents_first() {
         "SELECT id FROM compartments WHERE session_id = 's1' AND sequence = 1",
     );
     chunk(&receiver, c1, SESSION);
+    receiver
+        .execute(
+            "INSERT INTO session_moved_numbers VALUES (?1, ?2, '[[1,null]]', '[]')",
+            [SESSION, HARNESS],
+        )
+        .unwrap();
     let incoming = snapshot::decode(&encoded.bytes).unwrap();
     let steps = install::steps(&receiver, &incoming, "cut-2", install::Mode::SameLineage).unwrap();
 
@@ -841,6 +860,8 @@ fn the_install_plan_deletes_children_first_then_inserts_parents_first() {
             .iter()
             .map(|table| format!("agent_data/insert/{}", table.name)),
     );
+    // A chat whose numbers all mean the same here keeps no list of them.
+    expected.push("agent_data/clear/session_moved_numbers".to_owned());
     assert_eq!(phases, expected);
 
     // Every delete stays inside the session's selection: one row each.

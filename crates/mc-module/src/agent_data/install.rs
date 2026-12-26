@@ -25,6 +25,7 @@ use serde_json::{json, Map, Value};
 use super::moved::{self, Install, Mark, Reassigned, Scope, SessionKey, Table, MOVED, NOT_MOVED};
 use super::snapshot::{quoted, scope_sql, stored, table_scope_sql, BaselineForm, Snapshot};
 use crate::move_batches::{self, Plan};
+use crate::moved_numbers;
 use crate::storage_name::StorageId;
 
 /// The key the install's plan and progress are saved under.
@@ -247,9 +248,12 @@ pub(super) fn prepare_recovery(
                     })
             })
     });
-    let raw_fallback = if needs_raw && !aliases.is_empty() {
+    // The body's own digest covers the list of numbers, which no comparison
+    // of a chat's rows reads.
+    let numbered = !incoming.rows.table(moved_numbers::TABLE).is_empty();
+    let raw_fallback = if needs_raw && (numbered || !aliases.is_empty()) {
         let mut rows = incoming.rows.clone();
-        let mut changed = false;
+        let mut changed = numbered;
         for row in rows.tables.iter_mut().flatten() {
             for name in crate::legacy_projects::PROJECT_COLUMNS {
                 if let Some(field) = row.get_mut(*name) {
@@ -284,7 +288,8 @@ pub fn resume(conn: &mut Connection, key: &str) -> Result<bool, String> {
 
 /// Older in-progress installs recorded the expected raw body digest in the
 /// write cursor if a recorded join changed a project id. Otherwise they
-/// expected the incoming snapshot's raw body digest.
+/// expected the incoming snapshot's raw body digest. An install whose body
+/// lists numbers records its digest without them.
 pub(super) fn done(conn: &Connection, key: &str, incoming: &str) -> Result<Option<String>, String> {
     Ok(move_batches::record(conn, key)?
         .filter(|record| record["state"] == "done")
@@ -491,7 +496,11 @@ fn plan_steps(
     }
     for (table, rows) in MOVED.iter().zip(&incoming.rows.tables) {
         for row in rows {
-            steps.push(insert(table, row, harness, session, cut, aliases));
+            if table.name == moved_numbers::TABLE {
+                steps.extend(numbers(conn, table, row, harness, session, cut, aliases)?);
+            } else {
+                steps.push(insert(table, row, harness, session, cut, aliases));
+            }
         }
     }
     Ok(steps)
@@ -583,6 +592,35 @@ fn deletes(
     Ok(())
 }
 
+/// Store what the chat's old numbers mean, without those that mean the same
+/// memory or note here. A chat with none left gets no row. A memory that
+/// arrives between this plan and its last write changes nothing: the stored
+/// pair is looked up again whenever the chat uses its number.
+fn numbers(
+    conn: &Connection,
+    table: &Table,
+    row: &Map<String, Value>,
+    harness: &str,
+    session: &str,
+    cut: &str,
+    aliases: &HashMap<String, String>,
+) -> Result<[Step; 2], String> {
+    let mut row = row.clone();
+    let memories = row["memories"].as_str().expect("a decoded list is text");
+    let left = moved_numbers::unclear_here(conn, memories).map_err(|error| error.to_string())?;
+    row.insert("memories".into(), left.into());
+    Ok([
+        insert(table, &row, harness, session, cut, aliases),
+        Step {
+            phase: format!("agent_data/clear/{}", table.name),
+            sql: moved_numbers::DELETE_EMPTY.into(),
+            args: [session, harness]
+                .map(|arg| SqlValue::Text(arg.to_owned()))
+                .into(),
+        },
+    ])
+}
+
 fn insert(
     table: &Table,
     row: &Map<String, Value>,
@@ -656,6 +694,15 @@ fn insert(
                 };
                 args.push(SqlValue::Text(state.to_owned()));
                 "?".to_owned()
+            }
+            Mark::Reassigned(Reassigned::MemoryNumbers) => {
+                args.push(stored(&row[column.name]));
+                "?".to_owned()
+            }
+            Mark::Reassigned(Reassigned::NoteNumbers) => {
+                args.push(stored(&row[column.name]));
+                args.extend([session, harness].map(|arg| SqlValue::Text(arg.to_owned())));
+                moved_numbers::INSTALL_NOTES.to_owned()
             }
             Mark::Reassigned(Reassigned::Reservation) => {
                 args.push(if waiting {

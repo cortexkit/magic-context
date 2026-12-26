@@ -209,11 +209,25 @@ pub enum Reassigned {
     /// A fact's reservation. Not carried: the install sets the cut's key on
     /// waiting facts and leaves every other fact unreserved.
     Reservation,
+    /// What each memory number means to the chat. The source writes it anew
+    /// for every move, from its memories and the chat's stored list, and the
+    /// install leaves out the numbers that mean the same memory on the
+    /// receiver ([`crate::moved_numbers`]).
+    MemoryNumbers,
+    /// The same for note numbers. The body names a note by its position
+    /// among the snapshot's notes, the install by the number it gets.
+    NoteNumbers,
 }
 
 impl Reassigned {
     fn carried(self) -> bool {
-        matches!(self, Reassigned::CommitOrder | Reassigned::FactState)
+        matches!(
+            self,
+            Reassigned::CommitOrder
+                | Reassigned::FactState
+                | Reassigned::MemoryNumbers
+                | Reassigned::NoteNumbers
+        )
     }
 }
 
@@ -546,6 +560,23 @@ pub const MOVED: &[Table] = &[
             value("started_at"),
         ],
     },
+    // Last, so the notes it names are installed before it. Not part of what
+    // decides whether a copy changed since a move: a new memory of the
+    // project changes the list, and a chat forgets pairs by reading.
+    Table {
+        name: crate::moved_numbers::TABLE,
+        id: None,
+        key: &[],
+        id_names: &[],
+        scope: Scope::Session(""),
+        order_by: "rowid",
+        columns: &[
+            SESSION_ID,
+            HARNESS,
+            reassigned("memories", Reassigned::MemoryNumbers),
+            reassigned("notes", Reassigned::NoteNumbers),
+        ],
+    },
 ];
 
 /// The moved table named `name`.
@@ -755,12 +786,12 @@ pub const NOT_MOVED: &[NotMoved] = &[
     },
     NotMoved {
         name: "memory_applied_rows",
-        reason: "the project memory the session's head was served, rebuilt on the receiver",
+        reason: "the project memory the session's head was served; the runner keeps showing that head until the receiver draws one of its own",
         install: Install::DeletedOnOtherLineage(HarnessAndId, "rows describe the discarded served head"),
     },
     NotMoved {
         name: "memory_applied_snapshots",
-        reason: "the project memory the session's head was served, rebuilt on the receiver",
+        reason: "the project memory the session's head was served; the runner keeps showing that head until the receiver draws one of its own",
         install: Install::DeletedOnOtherLineage(HarnessAndId, "snapshot describes the discarded served head"),
     },
     NotMoved {

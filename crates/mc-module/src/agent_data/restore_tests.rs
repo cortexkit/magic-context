@@ -785,11 +785,21 @@ fn record_context_120_snapshot() {
     record_context_snapshot(output, 120);
 }
 
+#[test]
+#[ignore = "records the schema 121 archive fixture when MC_RECORD_CONTEXT_121 is set"]
+fn record_context_121_snapshot() {
+    let output = std::env::var_os("MC_RECORD_CONTEXT_121").expect("snapshot output path");
+    record_context_snapshot(output, 121);
+}
+
 fn record_context_snapshot(output: std::ffi::OsString, version: i64) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("context.db");
     drop(crate::context_db::ContextDb::create_for_tests(&path).unwrap());
-    crate::context_db::rollback_context_121(&path).unwrap();
+    crate::context_db::rollback_context_122(&path).unwrap();
+    if version < 121 {
+        crate::context_db::rollback_context_121(&path).unwrap();
+    }
     if version < 120 {
         crate::context_db::rollback_context_120(&path).unwrap();
     }

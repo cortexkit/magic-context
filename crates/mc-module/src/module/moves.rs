@@ -433,6 +433,24 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> crate::agent_data::Host f
         }
     }
 
+    fn memory_owners(&self, session: &SessionRef) -> crate::moved_numbers::Owners {
+        use crate::moved_numbers::{Owners, Workspace};
+        let context = self
+            .inner
+            .store
+            .as_ref()
+            .and_then(|store| store.memory_context(session));
+        match context {
+            Some(context) if context.project_id.is_some() => Owners {
+                project: context.project_id,
+                workspace: Workspace::Known(context.workspace_id),
+            },
+            // Only a running Setup knows the workspace of a chat without a
+            // project, and nothing is known of a chat without a context.
+            _ => Owners::default(),
+        }
+    }
+
     fn wake_legacy_projects(&self) {
         self.inner.legacy_wake.installed_legacy_rows();
     }
