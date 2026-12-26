@@ -5,15 +5,16 @@ use super::*;
 use std::path::Path;
 
 impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
-    /// One upkeep round: workspace embedding, then each project with a Setup
+    /// One upkeep round: the workspace and agent memories, then each project with a Setup
     /// or notice in the last hour. Returns only the project reports.
     pub async fn run_upkeep(&self) -> Vec<(String, crate::upkeep::Report)> {
         let Some(db) = self.inner.db.clone() else {
             return Vec::new();
         };
-        // Workspace facts can outlive every session in their source project.
-        // Use only the user's settings; a project overlay can tune its own
-        // embedding requests, but must not apply to other projects' facts.
+        // Workspace facts can outlive every session in their source project,
+        // and a workspace head's own memories have none. Use only the user's
+        // settings; a project overlay can tune its own embedding requests,
+        // but must not apply to other projects' facts.
         let user = self.inner.config.resolve(None, "", 0);
         let workspace_embedded = crate::upkeep::run_workspace(&db, &user).await;
         if workspace_embedded > 0 {

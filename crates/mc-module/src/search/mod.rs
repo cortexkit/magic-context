@@ -772,7 +772,9 @@ pub(crate) fn wants_meaning(input: &Value, scope: &OwnedScope) -> bool {
                     || (scope.memory_enabled && request.active("primer"))
                     || (scope.git_commits_enabled && request.active("git_commit"))))
                 || (scope.memory_enabled
-                    && (scope.project.is_some() || scope.workspace.is_some())
+                    && (scope.project.is_some()
+                        || scope.workspace.is_some()
+                        || scope.agent.is_some())
                     && request.active("memory")))
     })
 }
@@ -1578,6 +1580,34 @@ mod tests {
         assert!(
             date_range(&serde_json::json!({"from": "2026-10-02", "to": "2026-10-01"})).is_err()
         );
+    }
+
+    /// A chat that owns only its agent's memories is told when the search
+    /// couldn't use their meaning.
+    #[test]
+    fn a_failed_embedding_matters_to_a_chat_with_only_its_agents_memories() {
+        let seen = BTreeMap::new();
+        let wants = |agent, memory_enabled| {
+            let scope = OwnedScope::of(&Scope {
+                harness: "mock",
+                session: "s",
+                project: None,
+                workspace: None,
+                agent,
+                memory_reader: Default::default(),
+                cutoff: 0,
+                visible_messages: None,
+                seen: &seen,
+                memory_enabled,
+                git_commits_enabled: false,
+                git_repository: None,
+                semantic: None,
+            });
+            wants_meaning(&serde_json::json!({"query": "routing shipments"}), &scope)
+        };
+        assert!(wants(Some("agent_1"), true));
+        assert!(!wants(Some("agent_1"), false));
+        assert!(!wants(None, true));
     }
 
     #[test]

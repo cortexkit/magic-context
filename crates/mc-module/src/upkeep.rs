@@ -5,8 +5,9 @@
 //! - a bounded drain of the project's active memories that have no vector for
 //!   the configured embedding model, so `ctx_search` and the memory hint find
 //!   them by meaning;
-//! - the same drain for workspace memories using the user's model, even when
-//!   none of their source projects are active;
+//! - the same drain for workspace memories, and for the memories a workspace
+//!   head keeps as its own, using the user's model, even when none of the
+//!   workspace's projects are active;
 //! - when `memory.git_commit_indexing.enabled`, a sweep of new commits on the
 //!   project's HEAD into `git_commits` (the `ctx_search` commit source), then
 //!   their vectors.
@@ -238,8 +239,10 @@ fn missing_root(project: &str, root: &Path) -> bool {
     missing
 }
 
-/// Workspace upkeep takes settings without a project overlay, so the user's
-/// provider is the only one that receives workspace facts.
+/// Embed what no project owns: workspace memories, and the memories a
+/// workspace head keeps as its own (the agent level). It takes settings
+/// without a project overlay, so the user's provider is the only one that
+/// receives them, as it is the one a chat without a project searches with.
 pub(crate) async fn run_workspace(db: &ContextDb, user: &crate::pass::Settings) -> usize {
     let Some(provider) = user.embedding.as_ref().filter(|_| user.memory_enabled) else {
         return 0;
@@ -250,8 +253,8 @@ pub(crate) async fn run_workspace(db: &ContextDb, user: &crate::pass::Settings) 
     embed_memories(db, None, provider).await
 }
 
-/// Embed missing vectors for this model: either project-owned memories or
-/// workspace facts, never both in one request.
+/// Embed missing vectors for this model: either one project's memories or
+/// the workspace and agent ones, never both in one request.
 async fn embed_memories(db: &ContextDb, project: Option<&str>, provider: &Provider) -> usize {
     let model_id = provider.model_id();
     let page_size = match provider {
@@ -272,7 +275,7 @@ async fn embed_memories(db: &ContextDb, project: Option<&str>, provider: &Provid
 const MISSING_MEMORIES: &str = "FROM memories m
     LEFT JOIN memory_embeddings me ON m.id = me.memory_id AND me.model_id = ?1
     WHERE ((m.level = 'project' AND m.owner_id = ?2)
-           OR (?2 IS NULL AND m.level = 'workspace'))
+           OR (?2 IS NULL AND m.level IN ('workspace', 'agent')))
         AND m.status IN ('active', 'permanent') AND me.memory_id IS NULL";
 
 type MemoryRow = (i64, String, String);
@@ -289,7 +292,7 @@ where
     F: Future<Output = Option<Vec<Option<Vec<f32>>>>>,
 {
     let deadline = now() + MEMORY_DRAIN_DEADLINE;
-    let scope = project.unwrap_or("workspace memories");
+    let scope = project.unwrap_or("workspace and agent memories");
     let select = format!(
         "SELECT m.id, m.content, m.normalized_hash {MISSING_MEMORIES}
          AND m.id > ?3 ORDER BY m.id LIMIT ?4"
@@ -362,7 +365,7 @@ pub(crate) fn save_memory_vectors(
             "INSERT INTO memory_embeddings (memory_id, embedding, model_id) \
              SELECT ?1, ?2, ?3 FROM memories WHERE id = ?1 AND normalized_hash = ?4
                AND ((level = 'project' AND owner_id = ?5)
-                 OR (?5 IS NULL AND level = 'workspace' AND status IN ('active', 'permanent'))) \
+                 OR (?5 IS NULL AND level IN ('workspace', 'agent') AND status IN ('active', 'permanent'))) \
              ON CONFLICT(memory_id, model_id) DO UPDATE SET embedding = excluded.embedding",
         )?;
         for ((id, _, hash), vector) in rows.iter().zip(vectors) {
@@ -1154,6 +1157,90 @@ mod tests {
             })
             .unwrap();
         assert_eq!(embedded, fact);
+    }
+
+    /// A workspace head's chat has no project, so the memories it saves for
+    /// itself are its own. They get vectors from the person's provider, and
+    /// the same chat finds them by meaning. Turning embedding or memory off
+    /// holds for them too, and a sensitive one is embedded as a sensitive
+    /// workspace memory is: who may see it is decided when it is read.
+    #[tokio::test]
+    async fn a_workspace_heads_own_memories_are_found_by_meaning() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = database(dir.path());
+        let (url, requests, _) = endpoint().await;
+        let add = |level: &str, owner: &str, content: &str, sensitive: bool| {
+            let id = add_memory(&db, owner, content, "active");
+            db.with_connection(|conn| {
+                conn.execute(
+                    "UPDATE memories SET level = ?2, sensitive = ?3 WHERE id = ?1",
+                    params![id, level, sensitive],
+                )
+                .unwrap()
+            });
+            id
+        };
+        let own = add(
+            "agent",
+            "agent_1",
+            "Deliveries use the narrow bridge.",
+            false,
+        );
+        let own_sensitive = add("agent", "agent_1", "The code for the gate.", true);
+        let shared_sensitive = add("workspace", "team", "The code for the desk.", true);
+        let project = add("project", PROJECT, "The project uses desk B.", false);
+        let provider = Provider::for_test(&url, "mock-embed");
+        for off in [
+            crate::pass::Settings {
+                embedding: None,
+                ..Default::default()
+            },
+            crate::pass::Settings {
+                embedding: Some(provider.clone()),
+                memory_enabled: false,
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(run_workspace(&db, &off).await, 0);
+        }
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+        let user = crate::pass::Settings {
+            embedding: Some(provider.clone()),
+            ..Default::default()
+        };
+        assert_eq!(run_workspace(&db, &user).await, 3);
+        let model = provider.model_id();
+        db.with_connection(|conn| {
+            let embedded: Vec<i64> = conn
+                .prepare("SELECT memory_id FROM memory_embeddings ORDER BY memory_id")
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert_eq!(embedded, [own, own_sensitive, shared_sensitive]);
+            assert!(!embedded.contains(&project));
+            let (hits, _) = crate::search::sources::search_memories(
+                conn,
+                crate::search::sources::MemoryOwners {
+                    project: None,
+                    workspace: None,
+                    agent: Some("agent_1"),
+                    reader: &Default::default(),
+                },
+                "routing shipments",
+                10,
+                &Default::default(),
+                None,
+                Some(crate::search::sources::Semantic {
+                    vector: &[1.0, 0.0],
+                    model_id: &model,
+                    chunk_model_id: "",
+                }),
+                None,
+            );
+            assert!(hits.iter().any(|hit| hit.id == own), "{hits:?}");
+        });
     }
 
     #[tokio::test]
