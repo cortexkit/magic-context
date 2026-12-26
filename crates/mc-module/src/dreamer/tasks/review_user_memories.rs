@@ -550,12 +550,16 @@ fn expired(conn: &Connection, now: i64) -> rusqlite::Result<HashSet<i64>> {
 /// it shows stays within `budget` tokens, the unsorted lines in id order and
 /// then the observations oldest first. The first of those that doesn't fit
 /// ends the message, so nothing older is passed over; the first one always
-/// goes in, however long, so every run moves the queue on.
+/// goes in, however long, so every run moves the queue on. The oldest
+/// `threshold` observations go in whatever the rest takes up: the model may
+/// make a new memory only from that many observations it was shown, so
+/// without them a person with a long list of memories could never get another.
 pub(crate) fn fit(
     memories: &[Memory],
     candidates: &[Candidate],
     counter: Counter,
     budget: u64,
+    threshold: usize,
 ) -> (Vec<Memory>, Vec<Candidate>) {
     let mut used: u64 = memories
         .iter()
@@ -582,13 +586,12 @@ pub(crate) fn fit(
         unsorted.insert(memory.id);
     }
     let mut shown_candidates = Vec::new();
-    if !full {
-        for candidate in candidates {
-            if !room(&candidate.content) {
-                break;
-            }
-            shown_candidates.push(candidate.clone());
+    for candidate in candidates {
+        full = full || !room(&candidate.content);
+        if full && shown_candidates.len() >= threshold {
+            break;
         }
+        shown_candidates.push(candidate.clone());
     }
     let shown_memories = memories
         .iter()
@@ -683,6 +686,7 @@ impl ReviewUserMemories {
             &candidates,
             Counter::for_model(None),
             MESSAGE_TOKENS,
+            threshold,
         );
         let profile = context.profile;
         let tags: HashMap<String, String> = profile.body["categories"]

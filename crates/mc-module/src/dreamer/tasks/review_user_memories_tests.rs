@@ -767,7 +767,7 @@ fn a_message_holds_the_unsorted_lines_then_the_oldest_observations_within_its_bu
     };
     // Everything fits a large budget.
     assert_eq!(
-        ids(fit(&memories, &candidates, counter, MESSAGE_TOKENS)),
+        ids(fit(&memories, &candidates, counter, MESSAGE_TOKENS, 0)),
         (vec![1, 2, 3], vec![10, 11, 12])
     );
     // Room for the filed line, both unsorted lines and the oldest
@@ -777,24 +777,34 @@ fn a_message_holds_the_unsorted_lines_then_the_oldest_observations_within_its_bu
         + cost(&unsorted[1].content)
         + cost(&candidates[0].content);
     assert_eq!(
-        ids(fit(&memories, &candidates, counter, budget)),
+        ids(fit(&memories, &candidates, counter, budget, 0)),
         (vec![1, 2, 3], vec![10])
     );
     // Unsorted lines come before any observation.
     let budget = cost(&filed.content) + cost(&unsorted[0].content);
     assert_eq!(
-        ids(fit(&memories, &candidates, counter, budget)),
+        ids(fit(&memories, &candidates, counter, budget, 0)),
         (vec![1, 2], vec![])
     );
     // Filed lines are always shown, and the first waiting item goes in even
     // when nothing else fits.
     assert_eq!(
-        ids(fit(&memories, &candidates, counter, 1)),
+        ids(fit(&memories, &candidates, counter, 1, 0)),
         (vec![1, 2], vec![])
     );
     assert_eq!(
-        ids(fit(&memories[..1], &candidates, counter, 1)),
+        ids(fit(&memories[..1], &candidates, counter, 1, 0)),
         (vec![1], vec![10])
+    );
+    // As many observations as a new memory must rest on go in however much
+    // the memories take up, and no more than those.
+    assert_eq!(
+        ids(fit(&memories[..1], &candidates, counter, 1, 2)),
+        (vec![1], vec![10, 11])
+    );
+    assert_eq!(
+        ids(fit(&memories, &candidates, counter, 1, 3)),
+        (vec![1, 2], vec![10, 11, 12])
     );
 
     // A run reads with the module's budget: forty observations of about
@@ -1860,4 +1870,18 @@ fn applying_queues_one_outbox_row_per_memory_and_observation_it_changes() {
         changed.iter().any(|row| row.starts_with("observation:")),
         "{changed:?}"
     );
+}
+
+/// A person whose filed memories alone fill a message still gets the
+/// observations a new memory must rest on in front of the model.
+#[test]
+fn a_long_list_of_filed_memories_still_shows_enough_observations_to_promote() {
+    let store = fixture();
+    store.execute("UPDATE memories SET category = 'base:working-style' WHERE id = 2");
+    let long = vec!["word"; MESSAGE_TOKENS as usize].join(" ");
+    store.execute(&format!(
+        "UPDATE memories SET content = '{long}' WHERE id = 2"
+    ));
+    let batch = store.batch();
+    assert_eq!(batch.candidates, [101, 102, 103]);
 }
