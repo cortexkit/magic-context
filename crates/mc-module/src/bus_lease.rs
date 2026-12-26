@@ -11,6 +11,11 @@ use super::{
 
 const FIRST_ISSUE_PAUSE: Duration = Duration::from_secs(5);
 const MAX_ISSUE_PAUSE: Duration = Duration::from_secs(60);
+/// The longest pause while ck-bus itself isn't ready and this module never
+/// had a key. After a restart of the computer that lasts until the person
+/// opens the vault, however long, and then the module should be back at once.
+/// Nothing is issued by such an attempt, and it stays on this computer.
+const STARTUP_PAUSE: Duration = Duration::from_secs(10);
 const UNKNOWN_GRACE: Duration = Duration::from_secs(120);
 
 #[derive(Default)]
@@ -357,7 +362,14 @@ impl LeaseOwner {
                 // Route setup and the issue RPC are one startup attempt. A
                 // failed or cancelled route setup still spaces the next one.
                 let booked = self.reserve_issue()?;
-                (provider.await?, Some(booked))
+                let route = match provider.await {
+                    Ok(route) => route,
+                    Err(error) => {
+                        self.bus_is_starting();
+                        return Err(error);
+                    }
+                };
+                (route, Some(booked))
             }
         };
         let mut issued = false;
@@ -656,6 +668,13 @@ impl LeaseOwner {
         Ok(())
     }
 
+    /// Keep the pauses short until ck-bus answers for the first time.
+    fn bus_is_starting(&mut self) {
+        if self.lease.is_none() {
+            self.issue_pause = self.issue_pause.min(STARTUP_PAUSE);
+        }
+    }
+
     fn reserve_issue(&mut self) -> Result<Instant, String> {
         self.check_issue_pause()?;
         let now = Instant::now();
@@ -704,8 +723,12 @@ impl LeaseOwner {
                 ))
             }
             Err(error) => {
-                if refusal_class(&error) == Some(RefusalClass::Terminal) {
-                    self.defer_terminal(&error, CredentialCall::Issue);
+                match refusal_class(&error) {
+                    Some(RefusalClass::Terminal) => {
+                        self.defer_terminal(&error, CredentialCall::Issue);
+                    }
+                    Some(RefusalClass::Retry | RefusalClass::Transport) => self.bus_is_starting(),
+                    Some(RefusalClass::Fresh) | None => {}
                 }
                 Err(error.code().into())
             }

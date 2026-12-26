@@ -70,6 +70,11 @@ pub const RETRY_FIRST: Duration = Duration::from_secs(5);
 /// so five minutes is soon enough, and each ask is one call to ck-bus.
 pub const RETRY_MAX: Duration = Duration::from_secs(300);
 
+/// The wait while this computer's own bus isn't there, as after a restart
+/// until the person opens the vault. Asking then sends nothing: the bus
+/// connection spaces its own attempts.
+pub const RETRY_WITHOUT_BUS: Duration = Duration::from_secs(10);
+
 /// The first wait after a failed round, and the longest.
 pub const ROUND_RETRY_FIRST: Duration = Duration::from_secs(2);
 pub const ROUND_RETRY_MAX: Duration = Duration::from_secs(60);
@@ -135,11 +140,13 @@ impl Refusal {
 
 /// How long to wait before asking for the hub again, after `attempt`
 /// asks in a row were refused (0 for the first): 5 s, doubling to 5 min.
+/// Without this computer's own bus the hub isn't asked at all.
 /// A refused grant waits the longest from the start: only a change to
 /// ck-bus lifts it.
 pub(crate) fn retry_after(refusal: &Refusal, attempt: u32) -> Duration {
     match refusal {
         Refusal::NotGranted => RETRY_MAX,
+        Refusal::NoBox(_) => RETRY_WITHOUT_BUS,
         _ => RETRY_FIRST
             .saturating_mul(1 << attempt.min(16))
             .min(RETRY_MAX),
@@ -635,7 +642,9 @@ impl Live {
             self.observe(&mut recorder, refusal.sharing_state());
             report.refused(&refusal);
             let pause = retry_after(&refusal, attempt);
-            attempt = attempt.saturating_add(1);
+            if !matches!(refusal, Refusal::NoBox(_)) {
+                attempt = attempt.saturating_add(1);
+            }
             if unless_stopped(&mut stop, tokio::time::sleep(pause))
                 .await
                 .is_none()

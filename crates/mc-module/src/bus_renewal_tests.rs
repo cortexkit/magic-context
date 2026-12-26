@@ -2023,6 +2023,80 @@ async fn issue_retry_pause_caps_at_sixty_seconds_and_resets_after_success() {
     assert_eq!(attempts, [0, 5, 15, 35, 75, 135, 195, 195, 200]);
 }
 
+/// The seconds after the start at which `owner` asks for a key, called once a
+/// second for `seconds`.
+async fn issue_attempts(
+    owner: &mut LeaseOwner,
+    provider: &Arc<LocalCredential>,
+    seconds: u64,
+) -> Vec<u64> {
+    let start = tokio::time::Instant::now();
+    let before = provider.calls().len();
+    for _ in 0..=seconds {
+        assert!(open_owner(owner, provider, ready).await.is_err());
+        tokio::time::advance(Duration::from_secs(1)).await;
+    }
+    let script = provider.script.lock().unwrap();
+    script.calls[before..]
+        .iter()
+        .map(|(_, at)| (*at - start).as_secs())
+        .collect()
+}
+
+/// After a restart ck-bus isn't ready until the person opens the vault.
+#[tokio::test(start_paused = true)]
+async fn a_bus_that_is_not_ready_yet_is_asked_every_ten_seconds() {
+    for error in [
+        answer("ckbus_not_ready"),
+        CredentialError::Transport("no route".into()),
+    ] {
+        let provider = credentials();
+        let issues = std::iter::repeat_n(error, 20);
+        provider.script.lock().unwrap().issues.extend(issues);
+        let mut owner = LeaseOwner::default();
+        assert_eq!(
+            issue_attempts(&mut owner, &provider, 60).await,
+            [0, 5, 15, 25, 35, 45, 55]
+        );
+    }
+
+    let mut owner = LeaseOwner::default();
+    let start = tokio::time::Instant::now();
+    let attempts = std::cell::RefCell::new(Vec::new());
+    for _ in 0..=60 {
+        let refused_route = async {
+            attempts.borrow_mut().push(start.elapsed().as_secs());
+            Err::<Arc<dyn CredentialProvider>, _>("no route".into())
+        };
+        let opened = owner.open(refused_route, ready, || SocketStatus::Down(None));
+        assert!(opened.await.is_err());
+        tokio::time::advance(Duration::from_secs(1)).await;
+    }
+    assert_eq!(attempts.into_inner(), [0, 5, 15, 25, 35, 45, 55]);
+}
+
+/// A bus that gave this module a key before and fails now has a fault that
+/// frequent asking doesn't end.
+#[tokio::test(start_paused = true)]
+async fn a_new_key_from_a_bus_that_worked_is_asked_for_up_to_a_minute_apart() {
+    let provider = credentials();
+    let mut owner = LeaseOwner::default();
+    let lease = open_owner(&mut owner, &provider, ready).await.unwrap();
+    lease.record_nats_refusal();
+    {
+        let mut script = provider.script.lock().unwrap();
+        script
+            .renewals
+            .push_back(answer("ckbus_generation_not_live"));
+        script
+            .issues
+            .extend(std::iter::repeat_n(answer("ckbus_not_ready"), 20));
+    }
+    let attempts = issue_attempts(&mut owner, &provider, 140).await;
+    // The renewal that ends the old key, then the attempts for a new one.
+    assert_eq!(attempts, [0, 0, 5, 15, 35, 75, 135]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn unknown_refusals_wait_two_minutes_between_fresh_issues() {
     let log = crate::test_log::capture();

@@ -285,6 +285,8 @@ struct Fake {
     /// When each ask came, and how many messages the stream held then.
     asked: Mutex<Vec<(Instant, usize)>>,
     links: Mutex<Vec<Arc<LinkState>>>,
+    /// How many more asks for the box id find no local bus.
+    without_bus: AtomicUsize,
 }
 
 impl Fake {
@@ -294,6 +296,7 @@ impl Fake {
             refusals: Mutex::new(refusals.into()),
             asked: Mutex::default(),
             links: Mutex::default(),
+            without_bus: AtomicUsize::new(0),
         })
     }
 
@@ -315,6 +318,11 @@ impl Fake {
 #[async_trait]
 impl Connect for Fake {
     async fn box_id(&self) -> Result<String, String> {
+        let left = self.without_bus.load(Ordering::SeqCst);
+        if left > 0 {
+            self.without_bus.store(left - 1, Ordering::SeqCst);
+            return Err("no bus".into());
+        }
         Ok(box_of(1))
     }
 
@@ -497,15 +505,37 @@ fn the_hub_is_asked_again_after_five_seconds_doubling_to_five_minutes() {
     for refusal in [
         Refusal::Unavailable(HubUnavailableReason::Unreachable),
         Refusal::Failed("timed out".into()),
-        Refusal::NoBox("no bus".into()),
     ] {
         assert_eq!(seconds(&refusal), [5, 10, 20, 40, 80, 160, 300, 300]);
     }
     assert_eq!(seconds(&Refusal::NotGranted), [300; 8]);
+    assert_eq!(seconds(&Refusal::NoBox("no bus".into())), [10; 8]);
     assert_eq!(
         (1..8).map(|n| round_retry(n).as_secs()).collect::<Vec<_>>(),
         [2, 4, 8, 16, 32, 60, 60]
     );
+}
+
+/// After a restart the vault can stay closed for hours. The hub is asked
+/// within ten seconds of the bus being there, and then as after any start.
+#[tokio::test(start_paused = true)]
+async fn a_long_wait_for_the_local_bus_does_not_make_the_waits_for_the_hub_longer() {
+    let server = Server::new();
+    let fake = Fake::new(&server, vec![Refusal::Failed("timed out".into()); 2]);
+    fake.without_bus.store(100, Ordering::SeqCst);
+    let (db, _dir) = store();
+    let begun = Instant::now();
+    let task = start(&fake, &db, &Arc::new(Notify::new()));
+    until(|| fake.asks() == 3).await;
+    assert_eq!(
+        fake.asked.lock().unwrap()[0].0 - begun,
+        Duration::from_secs(1_000)
+    );
+    assert_eq!(
+        fake.gaps(),
+        [Duration::from_secs(5), Duration::from_secs(10)]
+    );
+    task.stop().await;
 }
 
 #[tokio::test(start_paused = true)]
