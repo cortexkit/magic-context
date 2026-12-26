@@ -104,3 +104,46 @@ async fn an_older_history_entry_leaves_the_safety_flag_and_keeps_its_floor() {
         }
     }
 }
+
+/// Undoing an edit of both text and category passes through no state in
+/// which the memory repeats another one.
+#[tokio::test]
+async fn an_edit_of_text_and_category_is_undone_beside_a_memory_with_the_old_text() {
+    let owner = Owner::new();
+    let conn = owner.conn();
+    let text = "Views are immutable.";
+    let id = memory(&conn, "project", PROJECT, ARCHITECTURE, text);
+    let other = memory(
+        &conn,
+        "project",
+        PROJECT,
+        ("swe:constraints", "CONSTRAINTS"),
+        text,
+    );
+    let args = json!({"id": id, "content": "Views never change.", "category": "swe:constraints"});
+    let (_, edited) = owner
+        .apply("project_memory_edit", project(), args, "edit")
+        .await;
+    assert_eq!(edited["outcome"], "applied");
+    let (_, undone) = owner
+        .apply(
+            "project_memory_undo",
+            project(),
+            json!({"id": id, "revision": 2}),
+            "undo",
+        )
+        .await;
+    assert_eq!(undone["outcome"], "applied");
+    for (id, category, revision) in [(id, "swe:architecture", 3), (other, "swe:constraints", 1)] {
+        assert_eq!(
+            row(&conn, id).unwrap(),
+            (
+                text.into(),
+                category.into(),
+                Some(50),
+                "active".into(),
+                revision
+            )
+        );
+    }
+}

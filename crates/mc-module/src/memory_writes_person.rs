@@ -669,7 +669,11 @@ fn restore_row(
     let content = to["content"].as_str().unwrap_or(&memory.content);
     let hash = normalized_hash(content);
     if content != memory.content {
-        update_content(tx, memory.id, content, &hash)?;
+        // The old text goes back together with its category: another live
+        // memory may hold the old text in the category this one has now,
+        // and live rows are unique per category and text on every write.
+        let category = to["categoryId"].as_str().zip(to["category"].as_str());
+        update_text_and_category(tx, memory.id, content, &hash, category)?;
     } else if let Some(from) = to["revision"].as_i64() {
         // Evidence is kept per revision: restoring a text brings back the
         // evidence recorded for it, now at the new revision.
