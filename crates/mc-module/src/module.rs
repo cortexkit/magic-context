@@ -2019,6 +2019,9 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     session = None;
                     continue;
                 }
+                if let Some(session) = &mut session {
+                    session.finish_revert();
+                }
                 if may_unblock_stretch {
                     stretches.ordinary_changed();
                 }

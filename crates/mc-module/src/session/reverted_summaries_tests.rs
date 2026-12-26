@@ -1,5 +1,6 @@
 //! A revert takes summaries away. When `mc.db` can't delete their rows then,
-//! the next summary, which takes the first of their numbers, has to.
+//! each later job tries again. The next summary takes the first of their
+//! numbers, so storing it deletes them at the latest.
 
 use super::*;
 
@@ -60,10 +61,12 @@ impl Chat {
             .unwrap();
     }
 
-    /// Revert the messages from `ordinal` on while no summary can be deleted.
+    /// A job reverts the messages from `ordinal` on while no summary can be
+    /// deleted.
     fn revert_undeleted(&mut self, ordinal: u64) {
         self.sql(REFUSE);
         self.session.invalidate_transcript_from(ordinal);
+        self.session.finish_revert();
         self.sql(ALLOW);
     }
 
@@ -258,4 +261,63 @@ async fn a_damaged_summary_between_whole_ones_is_left_in_the_store() {
         chat.rows(),
         rows(&[(0, "Old"), (1, "Old"), (2, "Old"), (3, "New")])
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_next_job_deletes_what_the_revert_could_not() {
+    let mut chat = Chat::new();
+    chat.revert_undeleted(4);
+    chat.session.app_projection.summaries_dirty = false;
+    chat.session.finish_revert();
+    assert_eq!(chat.rows(), rows(&[(0, "Old")]));
+    assert!(chat.session.durable().reverted_summaries.is_none());
+    assert!(
+        chat.session.app_projection.summaries_dirty,
+        "the apps are told to look again"
+    );
+    // A new summary with a reverted one's number is not deleted in its place.
+    chat.summarize(3, 4, 100).await;
+    chat.session.finish_revert();
+    assert_eq!(chat.rows(), rows(&[(0, "Old"), (1, "New")]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_store_that_cannot_be_written_is_asked_once_a_job() {
+    let mut chat = Chat::new();
+    chat.sql(REFUSE);
+    let ((), log) = crate::test_log::logged(|| {
+        chat.session.invalidate_transcript_from(5);
+        chat.session.invalidate_transcript_from(3);
+        chat.session.finish_revert();
+    });
+    let tries = |log: &str| log.matches("deleting reverted summaries failed").count();
+    assert_eq!(tries(&log), 1, "{log}");
+    let ((), log) = crate::test_log::logged(|| chat.session.finish_revert());
+    assert_eq!(tries(&log), 1, "the next job tries again: {log}");
+    chat.sql(ALLOW);
+    chat.session.finish_revert();
+    assert_eq!(chat.rows(), rows(&[(0, "Old")]), "both reverts");
+}
+
+/// A process can end after it stored the summary that replaced a reverted
+/// one, and before it saved that. The next one learns it from the summaries.
+#[tokio::test(start_paused = true)]
+async fn nothing_is_deleted_before_the_summaries_are_read() {
+    let mut chat = Chat::new();
+    chat.revert_undeleted(4);
+    let saved = chat.saved();
+    chat.summarize(3, 4, 100).await;
+
+    chat.sql("ALTER TABLE compartments RENAME TO hidden");
+    let (mut session, _, _, _, _) = fixture();
+    session.db = Some(Arc::clone(&chat.db));
+    assert!(!session.load_summaries());
+    session.restore(serde_json::from_str(&saved).unwrap());
+    chat.session = session;
+    chat.sql("ALTER TABLE hidden RENAME TO compartments");
+    chat.session.finish_revert();
+    assert_eq!(chat.rows(), rows(&[(0, "Old"), (1, "New")]));
+    assert!(chat.session.summaries_ready());
+    chat.session.finish_revert();
+    assert_eq!(chat.rows(), rows(&[(0, "Old"), (1, "New")]));
 }

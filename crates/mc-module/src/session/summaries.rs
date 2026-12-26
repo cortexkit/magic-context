@@ -7,8 +7,9 @@ use crate::{context_db::ReadableSummaries, store::StoreFault};
 use cortexkit_role_compaction::read::Entry;
 
 /// Summaries a revert took from a chat while `mc.db` could not delete their
-/// rows: those from `sequence` on. The next summary takes that number again,
-/// so they go in the transaction that stores it.
+/// rows: those from `sequence` on. Each worker job tries again. The next
+/// summary takes that number, so the transaction that stores it deletes them
+/// at the latest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RevertedSummaries {
     sequence: i64,
@@ -337,19 +338,11 @@ impl Session {
                 .latest
                 .as_ref()
                 .is_some_and(|view| view.edits.iter().any(|edit| head::is_head(&edit.op)));
-        if let Some(db) = &self.db {
-            let deleted =
-                db.delete_compartments_from(&self.key.harness, &self.key.session, sequence);
+        if self.db.is_some() {
             // An earlier revert's rows come after these, so this delete
             // covers them, or has to wait together with them.
-            self.reverted_summaries = deleted.is_err().then_some(reverted);
-            if let Err(error) = deleted {
-                tracing::warn!(
-                    session = %self.key.session,
-                    %error,
-                    "ck-mc: session: deleting reverted summaries failed; they go when the next summary is stored"
-                );
-            }
+            self.reverted_summaries = Some(reverted);
+            self.delete_reverted_summaries();
         }
         self.summaries.truncate(first);
         self.app_projection.summaries_dirty = true;
@@ -366,6 +359,40 @@ impl Session {
             self.baseline = None;
         }
         self.head_stale |= shown;
+    }
+
+    /// The end of a worker job: try once more to delete the rows a revert
+    /// could not. Until they are gone, whatever reads `mc.db` by itself (the
+    /// apps, search, the super-summaries, a move) still shows them, and the
+    /// next summary, which would delete them, can be far off.
+    pub(crate) fn finish_revert(&mut self) {
+        self.delete_reverted_summaries();
+        self.revert_delete_failed = false;
+    }
+
+    fn delete_reverted_summaries(&mut self) {
+        let (Some(db), Some(reverted)) = (&self.db, self.reverted_summaries) else {
+            return;
+        };
+        // Until the summaries are read, the row with this number may be a newer
+        // one ([`Session::leave_out_reverted`]).
+        if self.revert_delete_failed || self.summaries_unread {
+            return;
+        }
+        match db.delete_compartments_from(&self.key.harness, &self.key.session, reverted.sequence) {
+            Ok(()) => {
+                self.reverted_summaries = None;
+                self.app_projection.summaries_dirty = true;
+            }
+            Err(error) => {
+                self.revert_delete_failed = true;
+                tracing::warn!(
+                    session = %self.key.session,
+                    %error,
+                    "ck-mc: session: deleting reverted summaries failed; the session's next job tries again"
+                );
+            }
+        }
     }
 
     /// A runner-reported revert (`TranscriptChanged`). The notice may be

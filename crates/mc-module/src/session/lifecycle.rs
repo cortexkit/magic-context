@@ -109,6 +109,7 @@ impl Session {
             summaries_unread: false,
             damaged_summaries_from: None,
             reverted_summaries: None,
+            revert_delete_failed: false,
             head_summaries: None,
             baseline: None,
             next_baseline: None,

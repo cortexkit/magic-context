@@ -278,6 +278,9 @@ pub struct Session {
     damaged_summaries_from: Option<i64>,
     /// Reverted summaries whose rows are still in `mc.db`.
     reverted_summaries: Option<RevertedSummaries>,
+    /// Deleting them failed in the worker job that runs now, which does not
+    /// try again.
+    revert_delete_failed: bool,
     /// What newer summaries add to the history head, kept from the last view
     /// build until the summaries or the baseline's summary items change.
     head_summaries: Option<HeadSummaries>,

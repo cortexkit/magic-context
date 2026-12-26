@@ -94,6 +94,11 @@ impl Restarted {
     }
 
     fn send_notice(&self, seq: u64, tokens: u64) -> NoticeAnswer {
+        let notice = self.notice_request(seq, tokens);
+        self.module.notice(self.key(), notice).unwrap()
+    }
+
+    fn notice_request(&self, seq: u64, tokens: u64) -> NoticeRequest {
         let mut conditions = self.before.conditions.clone();
         conditions.statement_seq = Some(seq + 1);
         conditions.last_prompt_tokens = Some(tokens);
@@ -106,7 +111,7 @@ impl Restarted {
             .unwrap()
             .last()
             .map(cursor);
-        self.module.notice(self.key(), notice).unwrap()
+        notice
     }
 
     /// How many jobs wait in memory for the stores.
@@ -673,4 +678,44 @@ async fn a_chat_that_only_calls_tools_searches_without_a_readable_state() {
         matches!(&reduce, Err(ModuleError::Tool(why)) if why.contains("try again shortly")),
         "{reduce:?}"
     );
+}
+
+/// Whatever reads `mc.db` by itself, such as the apps and search, shows a
+/// reverted summary until its row is gone. The next summary may be far off.
+#[tokio::test(start_paused = true)]
+async fn the_next_job_deletes_a_reverted_summary_that_could_not_be_deleted() {
+    let r = Restarted::new(|_| {}).await;
+    r.add_summary();
+    r.setup().await;
+    let stored = || -> i64 {
+        rusqlite::Connection::open(r.before._dir.path().join("context.db"))
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM compartments WHERE session_id = 's1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    r.sql(
+        "context.db",
+        "CREATE TRIGGER refuse BEFORE DELETE ON compartments
+             BEGIN SELECT RAISE(ABORT, 'the disk is full'); END;",
+    );
+    // The message the summary ends on is another one now.
+    *r.module.inner.client.entries.lock().unwrap() = vec![text(1, "a"), text(2, "x")];
+    let mut revert = r.notice_request(1, 10_000);
+    revert.newest = Some(cursor(&text(2, "x")));
+    revert
+        .events
+        .push(cortexkit_role_compaction::notice::Event::TranscriptChanged { from_ordinal: 2 });
+    r.module.notice(r.key(), revert).unwrap();
+    r.module.idle_foreground(r.key()).await.unwrap();
+    assert_eq!(stored(), 1, "the delete failed");
+    assert!(r.saved().reverted_summaries.is_some());
+
+    r.sql("context.db", "DROP TRIGGER refuse");
+    r.notice(2, 10_000).await;
+    assert_eq!(stored(), 0);
+    assert!(r.saved().reverted_summaries.is_none());
 }
