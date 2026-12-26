@@ -502,16 +502,20 @@ async fn a_status_right_after_the_last_page_ends_the_job_and_keeps_its_rows() {
     // Derived: a job that ends with more pages than were read.
     let mut longer = after_last.clone();
     longer["result"]["page_count"] = json!(4);
-    for (end, expected) in [
-        (
-            after_last,
-            Some((0..3).map(|index| Some(vector_of(index))).collect()),
-        ),
-        (longer, None),
+    // Derived: a job that ends without a page.
+    let mut empty = after_last.clone();
+    empty["result"]["page_count"] = json!(0);
+    empty["result"]["pages_available"] = json!(0);
+    let rows = (0..3).map(|index| Some(vector_of(index))).collect();
+    for (pages, end, expected) in [
+        (3, after_last, Some(rows)),
+        (3, longer, None),
+        (0, empty, None),
     ] {
-        let script = vec![later_page(0), later_page(1), later_page(2), respond(end)];
+        let mut script: Vec<_> = (0..pages).map(later_page).collect();
+        script.push(respond(end));
         let (fake, link) = scripted_on(&fingerprint, job, script);
         assert_eq!(linked(&link).embed_documents(&texts()).await, expected);
-        assert_eq!(fake.params("embed.result").last(), Some(&asked(job, 3)));
+        assert_eq!(fake.params("embed.result").last(), Some(&asked(job, pages)));
     }
 }
