@@ -794,11 +794,14 @@ pub(crate) fn forms_on_line(
     // of the budget. Each is charged its title on its own. The order is the
     // line's scores; within equal ones the floor's (which only differ there
     // for summaries of different stored scores), so the summaries the floor
-    // accepts come first.
+    // accepts come first, and only they need sorting: a long session hides
+    // thousands of others, and a search comes here at every stretch.
     let mut hidden: Vec<usize> = (0..count)
-        .filter(|&index| forms[index] == NOT_SHOWN)
+        .filter(|&index| forms[index] == NOT_SHOWN && floor[index] >= FLOOR_SCORE)
         .collect();
     hidden.sort_by(|&a, &b| {
+        #[cfg(test)]
+        reference::COMPARED.set(reference::COMPARED.get() + 1);
         line[b]
             .total_cmp(&line[a])
             .then(floor[b].total_cmp(&floor[a]))
@@ -806,9 +809,6 @@ pub(crate) fn forms_on_line(
     });
     let mut room = FLOOR_SHARE * budget;
     for index in hidden {
-        if floor[index] < FLOOR_SCORE {
-            break;
-        }
         let cost = costs.piece(index, TITLE) as f64;
         if cost > room {
             break;

@@ -94,6 +94,135 @@ fn plan_reference(
     }
 }
 
+thread_local! {
+    /// How often a sort of hidden summaries compared two on this thread.
+    pub(super) static COMPARED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The reference [`forms_on_line`]: it sorts every hidden summary to find
+/// the few the floor brings back.
+fn forms_on_line_reference(
+    scores: Scores,
+    stretch: f64,
+    budget: f64,
+    costs: &mut impl Costs,
+) -> Vec<u8> {
+    let Scores { line, floor } = scores;
+    let count = line.len();
+    let mut forms: Vec<u8> = (0..count)
+        .map(|index| {
+            let age = (count - 1 - index) as f64;
+            form_under_line(line[index], line_height(age, stretch))
+        })
+        .collect();
+    let mut hidden: Vec<usize> = (0..count)
+        .filter(|&index| forms[index] == NOT_SHOWN)
+        .collect();
+    hidden.sort_by(|&a, &b| {
+        COMPARED.set(COMPARED.get() + 1);
+        line[b]
+            .total_cmp(&line[a])
+            .then(floor[b].total_cmp(&floor[a]))
+            .then(b.cmp(&a))
+    });
+    let mut room = FLOOR_SHARE * budget;
+    for index in hidden {
+        if floor[index] < FLOOR_SCORE {
+            break;
+        }
+        let cost = costs.piece(index, TITLE) as f64;
+        if cost > room {
+            break;
+        }
+        room -= cost;
+        forms[index] = TITLE;
+    }
+    forms
+}
+
+/// Sorting only the hidden summaries the floor accepts brings back the same
+/// titles as sorting all of them, on scores of every kind: spread, tied at
+/// the top, all alike, and too few to be ranked against each other
+/// ([`REFERENCE_MIN_SCORED`]).
+#[test]
+fn the_floor_brings_back_the_same_titles_without_sorting_every_hidden_summary() {
+    let mut brought_back = 0;
+    for (count, seed) in [(1, 1), (40, 2), (60, 3), (900, 4), (900, 5), (4_800, 6)] {
+        for kind in 0..4 {
+            let mut rows = entries(count, seed);
+            for (index, row) in rows.iter_mut().enumerate() {
+                match kind {
+                    0 => {}
+                    1 => row.score = (mix(seed + index as u64) % 100 + 1) as f64,
+                    2 => row.score = [85.0, 95.0][usize::from(index.is_multiple_of(40))],
+                    _ => row.score = 70.0,
+                }
+            }
+            for reference_scale in [true, false] {
+                let line = line_scores(&rows, reference_scale);
+                let floor = floor_scores(&rows, reference_scale);
+                let scores = Scores {
+                    line: &line,
+                    floor: &floor,
+                };
+                for stretch in [STRETCH_MIN, 0.01, 0.1, 0.4, 1.0, 3.0, 12.0] {
+                    for budget in [100.0, 3_000.0, 90_000.0] {
+                        let mut costs = Trial {
+                            salt: seed,
+                            joint: 0.0,
+                            cheap: false,
+                        };
+                        let forms = forms_on_line(scores, stretch, budget, &mut costs);
+                        brought_back += forms.iter().filter(|&&form| form == TITLE).count();
+                        assert_eq!(
+                            forms,
+                            forms_on_line_reference(scores, stretch, budget, &mut costs),
+                            "{count} rows of kind {kind}, scale {reference_scale}, stretch {stretch}, budget {budget}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    assert!(brought_back > 1_000);
+}
+
+/// One plan over 4,800 summaries tries about forty stretches. Sorting every
+/// hidden summary at each took more than a million comparisons; the floor
+/// accepts about one summary in a hundred.
+#[test]
+fn a_plan_of_a_long_session_sorts_only_what_the_floor_accepts() {
+    let rows: Vec<Summary> = entries(4_800, 6)
+        .into_iter()
+        .enumerate()
+        .map(|(index, row)| Summary {
+            score: (mix(6 + index as u64) % 100 + 1) as f64,
+            ..row
+        })
+        .collect();
+    let mut costs = Trial {
+        salt: 6,
+        joint: 1.0,
+        cheap: false,
+    };
+    COMPARED.set(0);
+    plan(&rows, 60_000.0, &mut costs, Options::default());
+    let compared = COMPARED.get();
+    let (line, floor) = (line_scores(&rows, true), floor_scores(&rows, true));
+    let scores = Scores {
+        line: &line,
+        floor: &floor,
+    };
+    COMPARED.set(0);
+    forms_on_line_reference(scores, 0.1, 60_000.0, &mut costs);
+    let once = COMPARED.get();
+    println!("a plan compares {compared} times; sorting all hidden summaries once, {once}");
+    assert!(
+        compared < once,
+        "{compared} comparisons, {once} for one full sort"
+    );
+}
+
 /// Costs that differ per summary, form, line and heading, with a joint that
 /// can be a fraction. In `cheap` costs, a title costs 10 and any other form
 /// 1,000. Summary 3,000, when there is one, is far larger than any budget in
