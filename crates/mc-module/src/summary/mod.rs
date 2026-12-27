@@ -16,8 +16,12 @@ pub mod head;
 pub mod index;
 pub(crate) mod line;
 pub(crate) mod no_model;
+pub(crate) mod placement;
+
 #[cfg(test)]
 mod persistent_reasoning_corpus;
+#[cfg(test)]
+pub(crate) mod placement_tests;
 pub mod prompt;
 pub mod prompts;
 pub mod render;

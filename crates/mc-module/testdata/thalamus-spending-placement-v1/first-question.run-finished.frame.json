@@ -1,0 +1,25 @@
+{
+  "awaits": {
+    "party": "nobody",
+    "since_ms": 1000000
+  },
+  "cursor": {
+    "session": "00e01c18b76c0892",
+    "sub_index": 0,
+    "wal_seq": 5
+  },
+  "event": {
+    "awaits": {
+      "party": "nobody",
+      "since_ms": 1000000
+    },
+    "reason": "error",
+    "run_id": "run_3e23cafd5945de8e60b80dbb",
+    "type": "run_finished"
+  },
+  "kind": "control",
+  "run_id": "run_3e23cafd5945de8e60b80dbb",
+  "runner_event": "run_ended",
+  "seq": 9,
+  "state": "error"
+}

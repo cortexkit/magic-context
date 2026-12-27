@@ -102,7 +102,8 @@ impl Session {
         };
         let now = crate::summary::account_wait::now_ms();
         let wait = self.summarizer_wait();
-        let waiting = wait.is_some_and(|(party, until)| party == Party::Person || now < until);
+        let waiting = self.placement_hold_until(now).is_some()
+            || wait.is_some_and(|(party, until)| party == Party::Person || now < until);
         let backoff = wrapup_retry::paused(
             self.drain.in_failure_backoff(self.clock()),
             self.wrapup_retry.as_ref(),
@@ -158,9 +159,9 @@ impl Session {
             ]);
             // A person's request asks at once whether a spending limit still
             // holds, so it has nothing to wait for.
-            if let Some((Party::Account, until)) =
-                wait.filter(|_| self.spend_limit_hold().is_none())
-            {
+            if let Some((Party::Account, until)) = wait.filter(|_| {
+                self.spend_limit_hold().is_none() && self.placement_hold_until(now).is_none()
+            }) {
                 preview
                     .facts
                     .as_mut()
@@ -224,6 +225,20 @@ impl Session {
         }
     }
 
+    /// The person starting a summary by hand is the next run with a new
+    /// spending approval: it need not wait out the ten-minute hold. Ends that
+    /// hold so the wrap-up's first run starts at once and checks the current cost.
+    fn end_placement_hold_wait(&mut self) {
+        self.drain.placement_hold_until_ms = None;
+        if self
+            .account_wait
+            .as_ref()
+            .is_some_and(|waiting| waiting.refusal.is_placement_changed())
+        {
+            self.account_wait = None;
+        }
+    }
+
     /// Accept a wrap-up that keeps the newest `keep` messages: the person's
     /// command and the harness switch's `wrapup.start` both come here. Sets
     /// the target and its retry budget, the `summarizer` status, records
@@ -281,6 +296,9 @@ impl Session {
         )));
         self.no_progress = None;
         if let Some(answer) = answer {
+            // Clear the hold before saving the command answer so a restart
+            // cannot defer a manual run that was already accepted.
+            self.end_placement_hold_wait();
             Arc::make_mut(&mut self.command_answers).push(answer);
         }
         // Save the target and answer before the worker can start any child.
@@ -557,6 +575,7 @@ impl Session {
         let failure_at_ms = (saved.paused && self.drain.in_failure_backoff(self.clock()))
             .then_some(self.drain.failure_at);
         let spend_limit = self.spend_limit_hold();
+        let placement_hold = self.placement_hold_until(crate::summary::account_wait::now_ms());
         Projection {
             saved,
             failure_at_ms,
@@ -566,10 +585,14 @@ impl Session {
             running: self.summarizing || self.has_pending_publication(),
             // Runs may be tried again before the limit starts anew; the apps
             // show how long the limit itself holds.
-            wait: self
-                .summarizer_wait()
-                .map(|(party, until)| (party, spend_limit.map_or(until, |hold| hold.ends_ms))),
+            wait: if placement_hold.is_some() {
+                None
+            } else {
+                self.summarizer_wait()
+                    .map(|(party, until)| (party, spend_limit.map_or(until, |hold| hold.ends_ms)))
+            },
             spend_limit,
+            placement_hold_until_ms: placement_hold,
             retry: self.wrapup_retry.clone(),
             timer_live: self.wrapup_timer_ready,
         }
@@ -594,6 +617,9 @@ impl Session {
         // until it ends, so its wait is left out here instead.
         if self.following_restart.is_some() {
             return None;
+        }
+        if let Some(until) = self.placement_hold_until(crate::summary::account_wait::now_ms()) {
+            return Some((Party::Account, until));
         }
         self.account_wait
             .as_ref()

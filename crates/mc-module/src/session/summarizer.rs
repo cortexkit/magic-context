@@ -874,16 +874,26 @@ impl Session {
     }
 
     pub(super) fn account_wait_admits_at(&mut self, usage: f64, now: i64) -> Option<AccountAdmit> {
+        let placement_hold = self.placement_hold_until(now);
         let newest =
             crate::neutral::last_request_entry(self.index.entries()).map(|entry| entry.mid.clone());
         let session = &self.key.session;
         let Some(waiting) = &mut self.account_wait else {
-            return Some(AccountAdmit::NoWait);
+            // A placement hold is saved with the session, so it still holds
+            // after a restart before `account_wait` (in memory only) is set.
+            return if placement_hold.is_some() {
+                None
+            } else {
+                Some(AccountAdmit::NoWait)
+            };
         };
-        if !waiting.holds(now) {
+        if !waiting.holds(now) && placement_hold.is_none() {
             return Some(AccountAdmit::AfterWait);
         }
+        // Inside the ten-minute placement hold no automatic summary starts,
+        // not even at emergency usage: only a person's own request starts sooner.
         if usage >= 95.0
+            && placement_hold.is_none()
             && newest.is_some()
             && waiting.emergency_at != newest
             && waiting.refusal.code != crate::summary::account_wait::ROUTING_NOT_READY
@@ -905,8 +915,16 @@ impl Session {
         None
     }
 
+    /// The ten-minute floor left by a changed spending approval, if it still holds.
+    pub(super) fn placement_hold_until(&self, now: i64) -> Option<i64> {
+        self.drain
+            .placement_hold_until_ms
+            .filter(|until| now < *until)
+    }
+
     /// A run [`Session::account_wait_admits`] let through has started.
     pub(super) fn note_account_run(&mut self, admitted: AccountAdmit, usage: f64) {
+        self.drain.placement_hold_until_ms = None;
         let session = &self.key.session;
         match admitted {
             AccountAdmit::NoWait => {}
@@ -954,6 +972,9 @@ impl Session {
         if wait.at_ms < self.last_served_ms {
             return;
         }
+        if wait.is_placement_changed() {
+            self.drain.placement_hold_until_ms = Some(wait.until_ms);
+        }
         let emergency_at = emergency_at.or_else(|| {
             self.account_wait
                 .take()
@@ -995,9 +1016,12 @@ impl Session {
 
     /// The session's summaries wait for an account right now.
     pub(super) fn summaries_wait_for_account(&self) -> bool {
-        self.account_wait
-            .as_ref()
-            .is_some_and(|waiting| waiting.holds(crate::summary::account_wait::now_ms()))
+        let now = crate::summary::account_wait::now_ms();
+        self.placement_hold_until(now).is_some()
+            || self
+                .account_wait
+                .as_ref()
+                .is_some_and(|waiting| waiting.holds(now))
     }
 
     fn restore_floor_lift(&mut self, lift: Option<SpentLift>) {
@@ -1086,6 +1110,7 @@ impl Session {
                 // an earlier send met is over, and an older one that arrives
                 // late is stale.
                 self.account_wait = None;
+                self.drain.placement_hold_until_ms = None;
                 self.last_served_ms = crate::summary::account_wait::now_ms();
                 summarized
             }
@@ -1636,3 +1661,7 @@ mod refused_memory_tests;
 #[cfg(test)]
 #[path = "restart_follow_tests.rs"]
 pub(super) mod restart_follow_tests;
+
+#[cfg(test)]
+#[path = "placement_tests.rs"]
+mod placement_tests;

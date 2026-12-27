@@ -124,6 +124,10 @@ pub(crate) struct Projection {
     pub(crate) wait: Option<(Party, i64)>,
     /// The spending limit behind an account `wait`, which then ends with it.
     pub(crate) spend_limit: Option<SpendHold>,
+    /// The ten-minute hold after a summary's earlier spending approval no
+    /// longer covered it. While in the future the row is `paused` with the
+    /// placement cause and this time as `until_ms`.
+    pub(crate) placement_hold_until_ms: Option<i64>,
     pub(crate) retry: Option<Retry>,
     pub(crate) timer_live: bool,
 }
@@ -141,6 +145,10 @@ impl Projection {
             .filter(|(party, until)| !self.running && (*party == Party::Person || now < *until))
     }
 
+    fn placement_hold(&self, now: i64) -> Option<i64> {
+        self.placement_hold_until_ms.filter(|until| now < *until)
+    }
+
     fn deadline(&self, now: i64) -> Option<i64> {
         let wait = self.wait(now);
         wait
@@ -154,6 +162,7 @@ impl Projection {
                     .then(|| self.retry_time(now))
                     .flatten(),
             )
+            .chain(self.placement_hold(now))
             .chain(self.wrapup(now).and_then(Wrapup::expires_ms))
             .min()
     }
@@ -164,11 +173,12 @@ impl Projection {
     }
 
     fn paused(&self, now: i64) -> bool {
-        crate::session::wrapup_retry::paused(
-            self.saved.paused || self.saved.legacy_pause.is_some(),
-            self.retry.as_ref(),
-            now,
-        )
+        self.placement_hold(now).is_some()
+            || crate::session::wrapup_retry::paused(
+                self.saved.paused || self.saved.legacy_pause.is_some(),
+                self.retry.as_ref(),
+                now,
+            )
     }
 
     pub(crate) fn is_idle(&self, now: i64) -> bool {
@@ -178,6 +188,17 @@ impl Projection {
     fn watch_row(&self, now: i64) -> Value {
         let mut row = if self.running {
             json!({"state":"running"})
+        } else if let Some(until_ms) = self.placement_hold(now) {
+            // A changed spending approval is neither a person's limit nor a
+            // lack of capacity: show the pause and the sentence in plain words.
+            json!({
+                "state": "paused",
+                "until_ms": until_ms,
+                "cause": {
+                    "code": crate::summary::placement::CODE,
+                    "message": crate::summary::placement::SUMMARY_MESSAGE,
+                },
+            })
         } else if let Some((party, until)) = self.wait(now) {
             let mut row = match party {
                 Party::Account if self.spend_limit.is_some() => {
@@ -434,11 +455,14 @@ fn load(conn: &Connection, key: &SessionRef) -> rusqlite::Result<Projection> {
     struct Checkpoint {
         saved: Option<Saved>,
         retry: Option<Retry>,
+        #[serde(default)]
+        placement_hold: Option<i64>,
     }
     let text: Option<String> = conn
         .query_row(
             "SELECT json_object('saved', json_extract(state, '$.summarizer_status'),
-                                'retry', json_extract(state, '$.wrapup_retry')) FROM sessions
+                                'retry', json_extract(state, '$.wrapup_retry'),
+                                'placement_hold', json_extract(state, '$.drain.placement_hold_until_ms')) FROM sessions
           WHERE runner=?1 AND harness=?2 AND session=?3",
             params![key.runner, key.harness, key.session],
             |row| row.get(0),
@@ -460,6 +484,7 @@ fn load(conn: &Connection, key: &SessionRef) -> rusqlite::Result<Projection> {
                 .and_then(Retry::waiting)
                 .filter(|(party, _)| *party == Party::Person),
             retry: state.retry,
+            placement_hold_until_ms: state.placement_hold,
             ..Default::default()
         })
     })
@@ -528,6 +553,7 @@ impl Replica {
         // The saved stop disarms retries, not the wait the replica is showing.
         if let Some(kept) = prior.filter(|kept| !kept.active) {
             projection.spend_limit = kept.projection.spend_limit;
+            projection.placement_hold_until_ms = kept.projection.placement_hold_until_ms;
             projection.wait = kept
                 .projection
                 .wait(now)

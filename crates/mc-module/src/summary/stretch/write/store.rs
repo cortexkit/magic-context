@@ -167,6 +167,12 @@ pub(crate) fn save(
                 "UPDATE history_stretches SET attempts = 0, next_attempt_at = NULL WHERE rowid = ?1",
                 [rowid],
             )?,
+            WriteOutcome::PlacementHold { until_ms } => tx.execute(
+                "UPDATE history_stretches SET next_attempt_at = :until WHERE rowid = :rowid",
+                named_params! {
+                    ":rowid": rowid, ":until": until_ms,
+                },
+            )?,
             outcome => {
                 let failed = outcome.charge_attempt();
                 // Use the stored attempt count, not the count at send time: an

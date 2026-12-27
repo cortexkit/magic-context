@@ -9,7 +9,8 @@
 //! At most four distinct routes can refuse before the work parks.
 //! Routing's own refusal parks the work until its reset; the runner's time
 //! is only a last resort when the bounded re-select cannot find a usable
-//! route or a routing reset. `account_selection_final` remains a failure.
+//! route or a routing reset. `account_selection_final` remains a failure,
+//! except when its cause is `spending_placement_changed` (see `placement.rs`).
 //!
 //! Capacity holds (`concurrency_full`) still wait, including through a
 //! runner's pause, and person-owned waits still use the default duration.
@@ -154,6 +155,9 @@ pub(crate) enum Cause {
     NoRoute,
     InitialRouteUnavailable,
     RetryFloor,
+    /// The runner refused to spend under the request's earlier spending
+    /// approval; a new request after a pause checks the current cost.
+    PlacementChanged,
 }
 
 impl Cause {
@@ -221,7 +225,7 @@ fn awaits_person(run: &RunResult) -> bool {
 impl AccountWait {
     pub(crate) fn party(&self) -> Party {
         match self.cause {
-            Cause::AccountLimit | Cause::SpendLimit => Party::Account,
+            Cause::AccountLimit | Cause::SpendLimit | Cause::PlacementChanged => Party::Account,
             Cause::SignIn => Party::Person,
             Cause::RunnerCapacity
             | Cause::RoutingNotReady
@@ -229,6 +233,12 @@ impl AccountWait {
             | Cause::InitialRouteUnavailable
             | Cause::RetryFloor => Party::Capacity,
         }
+    }
+
+    /// The refusal came from an earlier spending approval no longer covering
+    /// the request, not from an account limit or a model failure.
+    pub(crate) fn is_placement_changed(&self) -> bool {
+        self.cause == Cause::PlacementChanged
     }
 
     /// The spending limit that holds the work back, when that is the cause.

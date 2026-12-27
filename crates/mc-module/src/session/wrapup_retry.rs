@@ -389,10 +389,11 @@ impl Session {
         if !self.take_retry(deadline, now) || self.summarizing || self.has_pending_publication() {
             return None;
         }
-        if self
-            .account_wait
-            .as_ref()
-            .is_some_and(|wait| wait.holds(now))
+        if self.placement_hold_until(now).is_some()
+            || self
+                .account_wait
+                .as_ref()
+                .is_some_and(|wait| wait.holds(now))
         {
             self.restore_wrapup_retry_schedule(now);
             return None;

@@ -1,0 +1,36 @@
+{
+  "name": "spending-placement-changed.session-data.reply",
+  "request": {
+    "method": "session_data.read",
+    "params": {
+      "section": "summarizer",
+      "session": {
+        "harness": "opencode2",
+        "runner": "thalamus-harness",
+        "session": "s"
+      }
+    }
+  },
+  "response": {
+    "result": {
+      "as_of_ms": 1800000000000,
+      "op": "session_data.read",
+      "row": {
+        "summarizer": {
+          "cause": {
+            "code": "spending_placement_changed",
+            "message": "The earlier spending approval no longer covers this summary. The next one asks for the current cost."
+          },
+          "state": "paused",
+          "unsummarized_messages": 36,
+          "unsummarized_tokens": 41200,
+          "until_ms": 1800000600000
+        }
+      },
+      "schema": 1,
+      "section": "summarizer",
+      "state": "ready",
+      "version": "mca1:22716c5ad2dd3c7c14354df1bf4b415c541954f74c2423cc04acf7668f164571"
+    }
+  }
+}

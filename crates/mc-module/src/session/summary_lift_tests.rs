@@ -512,6 +512,119 @@ async fn a_published_summary_keeps_the_lift_spent() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_next_published_summary_takes_up_facts_from_a_second_turn_placement_hold() {
+    use crate::summary::account_wait::TEST_NOW_MS;
+    use crate::summary::placement::{CODE, HOLD_MS, SUMMARY_MESSAGE};
+    use crate::summary::placement_tests::{completed_text_result, run_result, PlacementRunner};
+
+    const NOW: i64 = 1_800_000_000_000;
+    const FACT: &str = "Releases need two reviewers.";
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(
+        crate::context_db::ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap(),
+    );
+    let (mut session, client, mut settings) = head(ready_history());
+    let root = dir.path().to_string_lossy().into_owned();
+    session.workdir = Some(root.clone());
+    session.project = Some(Project {
+        id: "approval-replay".into(),
+        root,
+    });
+    settings.memory_enabled = true;
+    session.db = Some(db.clone());
+    let context = crate::memory_profile::desk_tests::project_reply("@cortexkit/domain-software");
+    session.set_memory_context(crate::memory_profile::resolve(
+        &crate::memory_context::ContextAnswer::Answer(
+            serde_json::from_value(context["result"].clone()).unwrap(),
+        ),
+        &crate::memory_context::ContextAnswer::NotAnswering,
+        &[],
+    ));
+    *client.entries.lock().unwrap() = session.index.entries().to_vec();
+    let runner = PlacementRunner::new().with_entries(session.index.entries().to_vec());
+    let xml = format!("<output><compartments>\
+        <compartment start=\"1\" end=\"4\" title=\"Review process\" episode_type=\"conversation\" importance=\"50\">\
+        <p1>The project established a release review process.</p1><p2>Release review process.</p2><p3>Release review.</p3><p4>Reviews</p4></compartment>\
+        </compartments><facts><PROJECT_RULES>\n* [at_compartment=1 messages=1] {FACT}\n</PROJECT_RULES></facts>\
+        <meta><messages_processed>1-4</messages_processed><unprocessed_from>5</unprocessed_from></meta></output>");
+    runner.results.lock().unwrap().extend([
+        Ok(completed_text_result(
+            mc_mock_runner::child::turn_one_reply(&xml),
+        )),
+        Ok(run_result("resumed")),
+    ]);
+
+    TEST_NOW_MS
+        .scope(NOW, async {
+            let first = session.begin_summary(&settings, 1, 5, false, true);
+            let answered = run::run(&runner, Some(&db), &first).await;
+            assert!(
+                matches!(&answered, Ok(Some(summary)) if summary.continuation.is_some()),
+                "{answered:?}"
+            );
+            let continuation = session
+                .summary_finished(&client, &settings, answered, NOW)
+                .await
+                .expect("first turn published");
+            let job = session.turn_two_job(&settings, continuation).unwrap();
+            let turn_two::Outcome::AccountWait(wait) = turn_two::run(&runner, &db, &job).await
+            else {
+                panic!("the second turn must hold the chat");
+            };
+            session.account_refused(wait);
+            let row = session.summarizer_projection().row(NOW);
+            assert_eq!(
+                row["summarizer"]["cause"],
+                json!({"code": CODE, "message": SUMMARY_MESSAGE})
+            );
+            assert_eq!(runner.sends.lock().unwrap().len(), 2);
+        })
+        .await;
+
+    TEST_NOW_MS
+        .scope(NOW + HOLD_MS - 1, async {
+            assert!(session.summary_due_after(&settings, true).is_none());
+        })
+        .await;
+
+    TEST_NOW_MS
+        .scope(NOW + HOLD_MS, async {
+            let next = session
+                .summary_due_after(&settings, true)
+                .expect("ordinary next summary");
+            let answered = run::run(&runner, Some(&db), &next).await;
+            assert!(
+                matches!(&answered, Ok(Some(summary)) if summary.continuation.is_some()),
+                "{answered:?}"
+            );
+            let continuation = session
+                .summary_finished(&client, &settings, answered, NOW + HOLD_MS)
+                .await
+                .expect("next turn one published");
+            let job = session.turn_two_job(&settings, continuation).unwrap();
+            runner
+                .results
+                .lock()
+                .unwrap()
+                .push_back(Ok(completed_text_result("invalid response")));
+            let _ = turn_two::run(&runner, &db, &job).await;
+            let sends = runner.sends.lock().unwrap();
+            assert_eq!(sends.len(), 4, "each first turn has one second turn");
+            for (before, after) in [&sends[0..2], &sends[2..4]]
+                .into_iter()
+                .map(|pair| (&pair[0], &pair[1]))
+            {
+                assert_eq!(before.0.session, after.0.session);
+                let facts = mc_mock_runner::child::facts_of(after.1.prompt.as_deref().unwrap());
+                assert!(facts.iter().any(|(_, text)| text == FACT), "{facts:?}");
+            }
+            assert_ne!(sends[1].1.send_id, sends[3].1.send_id);
+            assert_ne!(sends[1].1.route_decision_id, sends[3].1.route_decision_id);
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn catalog_withdrawn_chat_summary_waits_without_spending_an_attempt() {
     use crate::summary::run::{
         catalog_withdrawn_tests::refusal,

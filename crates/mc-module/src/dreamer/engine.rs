@@ -3017,19 +3017,39 @@ impl Engine {
                     pre_admission_no_model,
                 }) => {
                     end.pre_admission_route_wait = pre_admission_no_model;
-                    if wait.code == ROUTING_NOT_READY && self.routing_refusal_limit_reached(due) {
+                    let placement_hold = wait.is_placement_changed();
+                    if placement_hold {
+                        end.outcome = "waiting".into();
+                        end.failure_class = None;
+                    } else if wait.code == ROUTING_NOT_READY
+                        && self.routing_refusal_limit_reached(due)
+                    {
                         end.outcome = "failed".into();
                         end.failure_class = Some("model".into());
                     } else {
                         end.outcome = "waiting".into();
                     }
-                    end.error = Some(match wait.person_ending.as_deref() {
-                        Some(message) if !message.is_empty() => format!("{}: {message}", wait.code),
-                        _ => wait.code.clone(),
+                    end.error = Some(if placement_hold {
+                        crate::summary::placement::task_error_text()
+                    } else {
+                        match wait.person_ending.as_deref() {
+                            Some(message) if !message.is_empty() => {
+                                format!("{}: {message}", wait.code)
+                            }
+                            _ => wait.code.clone(),
+                        }
                     });
                     let (input, output) = record_usage(end, usage.as_deref());
+                    let wait_until = if placement_hold {
+                        crate::summary::placement::next_schedule_wait_ms(
+                            &due.schedule,
+                            wait.until_ms,
+                        )
+                    } else {
+                        wait.until_ms
+                    };
                     end.batches.push(json!({
-                        "wait_until": wait.until_ms, "code": wait.code,
+                        "wait_until": wait_until, "code": wait.code,
                         "input_tokens": input, "output_tokens": output,
                         "resumed_run": resumed_run,
                     }));

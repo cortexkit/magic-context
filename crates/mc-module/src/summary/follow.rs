@@ -78,6 +78,7 @@ use cortexkit_role_routing::report::Outcome;
 use serde_json::Value;
 
 use super::account_wait::SendKind;
+use super::placement;
 use super::prompts::SummaryPrompts;
 use super::run::{
     self, Asked, CallError, Failure, ObservedSend, Request, RunWait, Summarized, SummaryError,
@@ -570,6 +571,7 @@ async fn run_state<C: RunnerClient>(
     )
     .await;
     match status {
+        Ok(Ok(status)) if placement::in_status(&status) => Err(placement::CODE),
         Ok(Ok(status)) if status.state == "unknown" => Err("run_unknown"),
         Ok(Ok(status)) => Ok(status.state.to_string()),
         Ok(Err(error)) => match unknown(&error) {
@@ -581,6 +583,7 @@ async fn run_state<C: RunnerClient>(
             )
             .await
             {
+                Ok(Ok(result)) if placement::in_result(&result) => Err(placement::CODE),
                 Ok(Ok(result)) => Ok(result.state.to_string()),
                 Ok(Err(error)) => Err(unknown(&error).unwrap_or("unread")),
                 Err(_) => Err("unread"),
@@ -764,6 +767,21 @@ pub(super) async fn run<C: RunnerClient + Router>(
     };
     let state = match state {
         Some(Ok(state)) => Some(state),
+        Some(Err(reason)) if reason == placement::CODE => {
+            // The followed run ended on a changed spending approval: leave the
+            // session the hold it would get had it seen the refusal itself,
+            // instead of giving up to an immediate new run on the same pass.
+            if supersede(
+                db,
+                session,
+                stage,
+                placement::CODE,
+                Ending::Follow(&record.run_id),
+            ) {
+                return Err(placement::summary_error(SendKind::TurnOne));
+            }
+            return Err(stopped_before_read(session, stage));
+        }
         Some(Err(reason)) => {
             if given_up(reason) {
                 return Ok(None);
@@ -888,6 +906,21 @@ pub(super) async fn run<C: RunnerClient + Router>(
                     &usage,
                 )
                 .await;
+                return Err(error);
+            }
+            after.stopped(client).await;
+            return Err(error.interrupted_by_stop());
+        }
+        Err(CallError::Summary(error)) if placement::is_summary_error(&error) => {
+            if supersede(
+                db,
+                session,
+                stage,
+                placement::CODE,
+                Ending::Follow(&record.run_id),
+            ) {
+                // Nothing is reported to routing: the placement refusal says
+                // nothing against this route, and no retry starts here.
                 return Err(error);
             }
             after.stopped(client).await;

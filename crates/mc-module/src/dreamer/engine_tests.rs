@@ -2515,3 +2515,161 @@ async fn a_run_that_panicked_leaves_its_project_free_for_the_next_one() {
         .await;
     assert_eq!(runs(&db)[1].1.as_deref(), Some("applied"));
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_spending_placement_change_ends_the_night_as_a_wait_with_sentence_and_next_slot() {
+    use crate::summary::placement;
+    use crate::summary::placement_tests::{run_result as broca_result, PlacementRunner};
+
+    let cases: Vec<(&str, PlacementRunner)> = vec![
+        ("broca direct", PlacementRunner::direct()),
+        ("broca queued", PlacementRunner::queued("placement")),
+        (
+            "broca placement",
+            PlacementRunner::ended(broca_result("placement")),
+        ),
+        (
+            "broca resumed",
+            PlacementRunner::ended(broca_result("resumed")),
+        ),
+        (
+            "thalamus first-question",
+            PlacementRunner::thalamus_delivery("first-question"),
+        ),
+        (
+            "thalamus after-a-pause",
+            PlacementRunner::thalamus_delivery("after-a-pause"),
+        ),
+    ];
+    let text = placement::task_error_text();
+
+    for (name, runner) in cases {
+        let (_dir, db) = store();
+        let engine = engine(1);
+        let client = Arc::new(runner);
+        engine.see_project(&db, PROJECT, FOLDER, profile(), &Settings::default(), 1);
+        make_due(&db);
+        db.with_connection(|conn| conn.execute("UPDATE dream_schedules SET failures = 2", []))
+            .unwrap();
+        DispatchFence::tick(&engine, &db, &client, &Settings::default(), now_ms())
+            .settled(&engine)
+            .await;
+
+        let (outcome, error, failure_class, batches): (String, String, Option<String>, String) = db
+            .with_connection(|conn| {
+                conn.query_row(
+                    "SELECT outcome, error, failure_class, batches_json FROM dream_task_runs",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+            })
+            .unwrap();
+        assert_eq!(outcome, "waiting", "{name}");
+        assert_eq!(error, text, "{name}");
+        assert_eq!(failure_class, None, "{name}");
+        let batches: serde_json::Value = serde_json::from_str(&batches).unwrap();
+        assert_eq!(batches[0]["code"], placement::CODE, "{name}");
+        let batch_wait = batches[0]["wait_until"].as_i64().unwrap();
+
+        let (last_status, last_error, due, failures): (
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+            i64,
+        ) = db
+            .with_connection(|conn| {
+                conn.query_row(
+                    "SELECT last_status, last_error, next_due_at, failures FROM dream_schedules",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+            })
+            .unwrap();
+        let (_, _, _, due2) = schedule(&db);
+        assert_eq!(due, due2);
+        assert_eq!(last_status.as_deref(), Some("waiting"), "{name}");
+        assert_eq!(last_error.as_deref(), Some(text.as_str()), "{name}");
+        let after = now_ms();
+        let slot = cron::next_due(default_schedule("classify-memories"), after).unwrap();
+        assert_eq!(
+            due,
+            Some(slot),
+            "{name}: next scheduled slot, not an early retry"
+        );
+        assert_eq!(batch_wait, slot, "{name}: batch wait is the next slot");
+        assert_eq!(
+            failures, 2,
+            "{name}: failure count neither incremented nor reset"
+        );
+        assert_eq!(client.select_count(), 1, "{name}: no other model selected");
+        assert!(client.cancels.lock().unwrap().is_empty(), "{name}");
+        assert!(
+            client.reports.lock().unwrap().iter().all(|report| {
+                report.outcome == cortexkit_role_routing::report::Outcome::Cancelled
+            }),
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_spending_placement_wait_for_a_nightly_task_runs_at_its_next_scheduled_slot() {
+    use crate::summary::placement_tests::{run_result as broca_result, PlacementRunner};
+
+    // Both a daily slot far away and a per-minute slot under ten minutes away
+    // run at their next scheduled slot, never sooner and never later.
+    for schedule_expr in ["0 5 * * *", "* * * * *"] {
+        let (_dir, db) = store();
+        let engine = engine(1);
+        let client = Arc::new(PlacementRunner::new());
+        client.results.lock().unwrap().extend([
+            Ok(broca_result("placement")),
+            Ok(crate::summary::placement_tests::completed_text_result(
+                r#"{"decisions":[]}"#,
+            )),
+        ]);
+        engine.see_project(&db, PROJECT, FOLDER, profile(), &Settings::default(), 1);
+        make_due(&db);
+        db.with_connection(|conn| {
+            conn.execute(
+                "UPDATE dream_schedules SET schedule = ?1, failures = 3",
+                rusqlite::params![schedule_expr],
+            )
+        })
+        .unwrap();
+        DispatchFence::tick(&engine, &db, &client, &Settings::default(), now_ms())
+            .settled(&engine)
+            .await;
+        let (_, _, _, due) = schedule(&db);
+        let now = now_ms();
+        let expected_slot = cron::next_due(schedule_expr, now).unwrap();
+        assert_eq!(due, Some(expected_slot), "schedule {schedule_expr}");
+        assert_ne!(
+            due,
+            Some(now + 10 * 60_000),
+            "not the ten-minute summary floor"
+        );
+        assert_eq!(client.sends.lock().unwrap().len(), 1);
+
+        // Asking again before the next slot sends nothing.
+        DispatchFence::tick(&engine, &db, &client, &Settings::default(), now_ms())
+            .settled(&engine)
+            .await;
+        assert_eq!(
+            client.sends.lock().unwrap().len(),
+            1,
+            "not before next slot"
+        );
+
+        // At the next slot a fresh request with a new id goes out.
+        DispatchFence::tick(&engine, &db, &client, &Settings::default(), expected_slot)
+            .settled(&engine)
+            .await;
+        let sends = client.sends.lock().unwrap();
+        assert_eq!(sends.len(), 2, "next scheduled run sends ({schedule_expr})");
+        assert_ne!(
+            sends[0].1.send_id, sends[1].1.send_id,
+            "fresh send id at next slot"
+        );
+    }
+}

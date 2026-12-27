@@ -1,0 +1,52 @@
+{
+  "first_ordinal": 1,
+  "head": {
+    "session": "00e01c18b76c0892",
+    "sub_index": 0,
+    "wal_seq": 5
+  },
+  "history_version": 0,
+  "incarnation": "inc_eb69551fbe154462affc5960113f8d81",
+  "input": {
+    "attachments": "unknown"
+  },
+  "last_ordinal": 1,
+  "last_run_error": {
+    "cause": "spending_placement_changed",
+    "class": "permanent",
+    "provider_code": "account_selection_final"
+  },
+  "last_run_state": {
+    "awaits": {
+      "party": "nobody",
+      "since_ms": 1000000
+    },
+    "run_id": "run_3e23cafd5945de8e60b80dbb",
+    "state": "error"
+  },
+  "model": {
+    "model": "opus",
+    "provider": "anthropic"
+  },
+  "retention_policy": {
+    "archive_after_days": 0,
+    "backup": false,
+    "keep": "forever",
+    "request_dumps": false
+  },
+  "retention_state": {
+    "source": "runner"
+  },
+  "sender": {
+    "interrupt": true,
+    "modes": [
+      "tool_result",
+      "turn_system_cleared",
+      "steer",
+      "idle_start"
+    ],
+    "owner": true
+  },
+  "service_tier": "standard",
+  "updated_at": 1000000
+}

@@ -56,6 +56,8 @@ Magic Context starts with CortexKit and needs no setup. It looks after every cha
 
 The Alfonso app offers the last two as **Flush context** and **Summarize history** in the list that opens when you type `/`. What `/ctx-status` says is always in view in the chat's Context pane.
 
+If a model runner refuses a summary because the spending approval it started with no longer covers it (for example after a key or price change), Magic Context stops that summary instead of trying another model or repeating it under the old approval. The chat's summary state shows why and holds automatic summaries for ten minutes; after that, the next occasion starts a new request checked at today's cost. Running `/ctx-wrapup` yourself during those ten minutes starts that new request right away. A nightly task that meets the same refusal stops its run and continues at its next scheduled run.
+
 **What agents do with it.** Agents get these tools and use them without being asked:
 
 | Tool | What the agent uses it for |

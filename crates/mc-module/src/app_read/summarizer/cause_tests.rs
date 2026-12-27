@@ -56,6 +56,101 @@ fn cause(projection: &Projection) -> Option<Value> {
     projection.row(NOW)["summarizer"].get("cause").cloned()
 }
 
+fn placement() -> Projection {
+    Projection {
+        saved: Saved {
+            unsummarized_messages: Some(36),
+            unsummarized_tokens: Some(41_200),
+            ..Default::default()
+        },
+        placement_hold_until_ms: Some(NOW + 10 * 60_000),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn placement_hold_is_a_pause_with_its_own_cause_until_its_ten_minutes_end() {
+    let expected = Some(json!({
+        "code": "spending_placement_changed",
+        "message": "The earlier spending approval no longer covers this summary. The next one asks for the current cost."
+    }));
+    let hold = placement();
+    let row = hold.row(NOW)["summarizer"].clone();
+    assert_eq!(row["state"], "paused");
+    assert_eq!(row["until_ms"], NOW + 10 * 60_000);
+    assert_eq!(row.get("cause"), expected.as_ref());
+    assert!(row.get("on").is_none(), "no `on` on a paused row: {row}");
+
+    // Even if a wait is also present, this reason is a pause, never a capacity wait.
+    let with_wait = Projection {
+        wait: Some((Party::Capacity, NOW + 20 * 60_000)),
+        ..hold.clone()
+    };
+    assert_eq!(with_wait.row(NOW)["summarizer"]["state"], "paused");
+    assert_eq!(
+        with_wait.row(NOW)["summarizer"].get("cause"),
+        expected.as_ref()
+    );
+    assert!(with_wait.row(NOW)["summarizer"].get("on").is_none());
+
+    assert_eq!(
+        hold.row(NOW + 10 * 60_000 - 1)["summarizer"].get("cause"),
+        expected.as_ref()
+    );
+    let after = hold.row(NOW + 10 * 60_000);
+    assert_eq!(after["summarizer"]["state"], "idle");
+    assert!(after["summarizer"].get("cause").is_none());
+
+    let running = Projection {
+        running: true,
+        ..hold
+    };
+    assert_eq!(running.row(NOW)["summarizer"]["state"], "running");
+    assert!(running.row(NOW)["summarizer"].get("cause").is_none());
+}
+
+#[test]
+fn placement_hold_is_read_from_the_store_by_a_cold_read() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("sessions.db");
+    let store = crate::store::Store::open(&path).unwrap();
+    let hold = placement();
+    let durable = crate::store::Durable {
+        summarizer_status: Some(hold.saved.clone()),
+        drain: crate::summary::drain::Drain {
+            placement_hold_until_ms: Some(NOW + 10 * 60_000),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    store.save(&key(), &durable).unwrap();
+    let conn = Connection::open(&path).unwrap();
+    let cold = load(&conn, &key()).unwrap();
+    assert_eq!(
+        cold.row(NOW)["summarizer"],
+        placement().row(NOW)["summarizer"]
+    );
+    assert!(cold.row(NOW + 10 * 60_000)["summarizer"]
+        .get("cause")
+        .is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_placement_hold_notifies_watch_when_it_appears_changes_or_ends() {
+    TEST_NOW_MS
+        .scope(NOW, async {
+            let mut without = placement();
+            without.placement_hold_until_ms = None;
+            one_update(without.clone(), placement()).await;
+            one_update(placement(), without).await;
+
+            let mut other = placement();
+            other.placement_hold_until_ms = Some(NOW + 5 * 60_000);
+            one_update(placement(), other).await;
+        })
+        .await;
+}
+
 #[test]
 fn only_a_pause_or_routings_own_wait_has_the_cause() {
     let named = Some(json!({"code": "no_model", "message": SENTENCE}));
@@ -201,6 +296,7 @@ async fn samples_of_the_cause() {
                 ("paused", paused()),
                 ("waiting", waiting()),
                 ("cleared", cleared),
+                ("spending-placement-changed", placement()),
             ] {
                 let mut replica = replica(None);
                 replica.update_summarizer(&key(), projection);

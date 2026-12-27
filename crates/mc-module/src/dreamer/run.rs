@@ -725,6 +725,9 @@ async fn run_inner<C: RunnerClient + Router>(
                     | SummaryError::PaidThenWait { wait, .. },
                 )) => {
                     report(Outcome::Cancelled, &reports).await;
+                    if wait.is_placement_changed() {
+                        return Err(TaskError::account_wait(wait, total.map(Box::new)));
+                    }
                     let wait = match spend_limit {
                         Some(limit) => limit.or_sooner(Some(wait)),
                         None => wait,
@@ -993,7 +996,7 @@ async fn run_inner<C: RunnerClient + Router>(
         }
         let task = task.expect("a scheduled task");
         let mut retry = 0;
-        let outcome = loop {
+        let outcome = 'attempt: loop {
             let child = Child {
                 session: SessionRef::new(
                     answer.runner.module.clone(),
@@ -1240,6 +1243,11 @@ async fn run_inner<C: RunnerClient + Router>(
                                         report(Outcome::Cancelled, &reports).await;
                                         return Err(TaskError::PackChanged(batch_usage(usage)));
                                     }
+                                    Err(SummaryError::NeverRan(wait))
+                                        if wait.is_placement_changed() =>
+                                    {
+                                        break 'attempt Err(AttemptError::Wait(wait));
+                                    }
                                     // The original answer is still usable. Don't reroute the
                                     // whole batch or charge another attempt after a failed send.
                                     Err(_) => break,
@@ -1334,6 +1342,11 @@ async fn run_inner<C: RunnerClient + Router>(
             Err(AttemptError::Wait(wait)) => {
                 report(Outcome::Cancelled, &reports).await;
                 total = batch_usage(usage);
+                // A spend limit on an earlier model does not permit a new
+                // attempt after the current request's approval was refused.
+                if wait.is_placement_changed() {
+                    return Err(TaskError::account_wait(wait, total.map(Box::new)));
+                }
                 if wait.spend_limit().is_some() {
                     only_request_failures = false;
                     spend_limit = Some(wait.or_sooner(spend_limit));

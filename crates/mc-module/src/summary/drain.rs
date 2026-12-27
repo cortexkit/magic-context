@@ -47,6 +47,13 @@ pub struct Drain {
     pub latch_since: i64,
     /// When a run last failed.
     pub failure_at: i64,
+    /// While this time is in the future, a summary whose earlier spending
+    /// approval no longer covered it holds new automatic runs back. Saved
+    /// with the session so a restart inside those ten minutes cannot start
+    /// another run on its own; left out while unset so other sessions' saved
+    /// bytes do not change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement_hold_until_ms: Option<i64>,
 }
 
 /// What a pass knows when it asks the quota.

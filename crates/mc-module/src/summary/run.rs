@@ -30,6 +30,7 @@ use super::account_wait::{
     UNTRUSTED_LIST_WAIT,
 };
 use super::no_model::NoModel;
+use super::placement;
 use super::two_pass::turn_one;
 use super::{chunk, fit};
 
@@ -355,7 +356,9 @@ impl RunAccounting {
         // Routing may return a real failure instead of a fallback's wait.
         // Do not install that wait on the chat when routing didn't return it.
         match error {
-            SummaryError::AccountWait(wait) | SummaryError::NeverRan(wait) => {
+            SummaryError::AccountWait(wait) | SummaryError::NeverRan(wait)
+                if !wait.is_placement_changed() =>
+            {
                 SummaryError::PaidThenWait {
                     error: "the summarizer reached a wait after using the model".into(),
                     wait,
@@ -603,6 +606,9 @@ async fn run_inner<C: RunnerClient + Router>(
                 continue;
             }
             Err(Failure::AccountWait(wait)) => (wait, None),
+            Err(Failure::NeverRan(wait)) if wait.is_placement_changed() => {
+                return Err(SummaryError::NeverRan(wait));
+            }
             Err(Failure::NeverRan(wait)) if wait.code == CATALOG_WITHDRAWN => {
                 return Err(match paid_failure {
                     Some(error) => SummaryError::PaidThenWait { error, wait },
@@ -1892,6 +1898,11 @@ pub(super) async fn attempt_first_turn<C: RunnerClient>(
                 tokio::time::sleep(delay).await;
                 retry += 1;
             }
+            Err(CallError::Summary(SummaryError::NeverRan(wait)))
+                if wait.is_placement_changed() =>
+            {
+                return Err(Failure::NeverRan(wait));
+            }
             // The child names the run to the runner's owner, who can match it
             // against the runner's own records.
             Err(CallError::Summary(
@@ -2323,6 +2334,9 @@ enum QueuedExit {
     /// The runner permanently refused a retry, for the reason held here, and
     /// its send status didn't say what became of the first send.
     Refused(String),
+    /// A retry met `spending_placement_changed`: withdraw a queued earlier
+    /// send and stop rather than repeating under the old approval.
+    PlacementRefused(String),
 }
 
 /// A checked input's authority can change while the runner's capabilities
@@ -2530,7 +2544,10 @@ async fn send_and_wait_inner<C: RunnerClient>(
                 }
                 return Err(SummaryError::PackChanged.into());
             }
-            Ok(Err(error)) if pending && permanent_send_refusal(&error) => {
+            Ok(Err(error))
+                if pending
+                    && (permanent_send_refusal(&error) || placement::is_send_refusal(&error)) =>
+            {
                 // The retry was refused, but that says nothing about the
                 // earlier send, which the runner may hold or have started. Do
                 // not retry its body or change IDs.
@@ -2539,6 +2556,7 @@ async fn send_and_wait_inner<C: RunnerClient>(
                         record_lab_refusal(observed, &error);
                     }
                 }
+                let placement_refused = placement::is_send_refusal(&error);
                 let error =
                     match resolve_permanent_refusal(client, child, &request.send_id, error, how)
                         .await
@@ -2547,16 +2565,21 @@ async fn send_and_wait_inner<C: RunnerClient>(
                         // A submission left queued could still run after another
                         // child was asked for the same work, so withdraw it.
                         Err(SummaryError::Uncertain(reason)) if submission.is_some() => {
-                            break Err(QueuedExit::Refused(reason));
+                            break Err(if placement_refused {
+                                QueuedExit::PlacementRefused(reason)
+                            } else {
+                                QueuedExit::Refused(reason)
+                            });
                         }
                         Err(error) => error,
                     };
                 if let Some(observed) = reported.as_deref_mut() {
                     observed.queued_request = None;
-                    observed.never_delivered |= matches!(
-                        error,
-                        SummaryError::Failed(_) | SummaryError::AccountWait(_)
-                    );
+                    observed.never_delivered |= placement::is_summary_error(&error)
+                        || matches!(
+                            error,
+                            SummaryError::Failed(_) | SummaryError::AccountWait(_)
+                        );
                 }
                 return Err(error.into());
             }
@@ -2753,7 +2776,10 @@ async fn send_and_wait_inner<C: RunnerClient>(
                 &request,
                 &mut wait,
                 replayed,
-                matches!(exit, QueuedExit::Refused(_)),
+                matches!(
+                    exit,
+                    QueuedExit::Refused(_) | QueuedExit::PlacementRefused(_)
+                ),
             )
             .await;
             if let Some(observed) = reported.as_deref_mut() {
@@ -2764,6 +2790,16 @@ async fn send_and_wait_inner<C: RunnerClient>(
                 Err(error) => {
                     observe_withdrawal(reported.as_deref_mut(), &error);
                     return Err(match (exit, error) {
+                        (QueuedExit::PlacementRefused(_), error)
+                            if matches!(error.bookkeeping(), SummaryError::NeverRan(_)) =>
+                        {
+                            let hold = placement::summary_error(how.send);
+                            if error.is_stopped() {
+                                hold.interrupted_by_stop()
+                            } else {
+                                hold
+                            }
+                        }
                         (QueuedExit::PackChanged, error)
                             if matches!(error.bookkeeping(), SummaryError::NeverRan(_)) =>
                         {
@@ -2777,11 +2813,12 @@ async fn send_and_wait_inner<C: RunnerClient>(
                         {
                             SummaryError::Failed(format!("{reason}; the queued send was withdrawn"))
                         }
-                        (QueuedExit::Refused(reason), SummaryError::Uncertain(_)) => {
-                            SummaryError::Uncertain(format!(
-                                "{reason}; the queued send's withdrawal was not confirmed"
-                            ))
-                        }
+                        (
+                            QueuedExit::Refused(reason) | QueuedExit::PlacementRefused(reason),
+                            SummaryError::Uncertain(_),
+                        ) => SummaryError::Uncertain(format!(
+                            "{reason}; the queued send's withdrawal was not confirmed"
+                        )),
                         (_, error) => error,
                     }
                     .into());
@@ -2876,6 +2913,11 @@ pub(super) async fn follow_named_run<C: RunnerClient>(
             Some(serde_json::to_value(&result).expect("run status serializes"));
     }
     if result.state != states::COMPLETED {
+        if placement::in_result(&result) {
+            // A finished send may have been delivered without a model step.
+            // Refund the attempt without rewriting its delivery observation.
+            return Err(placement::summary_error(send).into());
+        }
         if let Some(observed) = reported.as_deref_mut() {
             // Runner and provider error messages/codes can quote the prompt.
             // Persist only recognized classes, never fields from the response.
@@ -3304,6 +3346,9 @@ async fn resolve_permanent_refusal<C: RunnerClient>(
             let status = reply.reason.as_deref().unwrap_or(&reply.state);
             let reason = format!("{reason}; send status: {status}");
             if reply.state == send_states::NOT_DELIVERED {
+                if placement::is_send_refusal(&error) {
+                    return Err(placement::summary_error(how.send));
+                }
                 // A spending limit is a permanent refusal of this send, but
                 // not a failure of its work.
                 let wait = AccountWait::of_refusal(
@@ -3632,6 +3677,9 @@ const RUNNER_TRANSIENT: &str = "the runner refused it as transient: ";
 /// one, a short wait when the runner was restarting and the send never left,
 /// or a refusal that the runner may accept after a short delay.
 fn send_refused(error: &crate::client::ClientError, send: SendKind) -> SummaryError {
+    if placement::is_send_refusal(error) {
+        return placement::summary_error(send);
+    }
     // The daemon refused the route because the runner module is reloading or
     // not up yet, and proved nothing was sent. That says nothing about the
     // model or the words, so probe again after the transient backoff instead
@@ -3893,6 +3941,20 @@ async fn stop_waiting<C: RunnerClient>(
     }
     .ok()
     .and_then(Result::ok);
+    if let Some(status) = status
+        .as_ref()
+        .filter(|status| placement::in_status(status))
+    {
+        // Status already names the terminal error; do not cancel the run or
+        // turn a missing result into a model failure.
+        if let Some(reading) = reading {
+            reading.completed(Outcome::Finished);
+        }
+        let mut result = RunResult::new(run_id, states::ERROR);
+        result.error.clone_from(&status.error);
+        result.usage.clone_from(&status.usage);
+        return Ok(result);
+    }
     let stop_deadline = reading.and_then(Reading::deadline);
     let resume = status
         .as_ref()
@@ -3918,17 +3980,17 @@ async fn stop_waiting<C: RunnerClient>(
         if let Some(reading) = reading {
             reading.completed(Outcome::Finished);
         }
-        return match tokio::time::timeout(
+        let result = tokio::time::timeout(
             CLEANUP_GRACE,
             client.child_result(child, RunResultRequest::new(run_id)),
         )
-        .await
-        {
-            Ok(Ok(result)) if !still_running(&result.state) && result.state != "unknown" => {
-                Ok(result)
+        .await;
+        if let Ok(Ok(result)) = result {
+            if !still_running(&result.state) && result.state != "unknown" {
+                return Ok(result);
             }
-            _ => Err(SummaryError::Failed(TIMED_OUT.into())),
-        };
+        }
+        return Err(SummaryError::Failed(TIMED_OUT.into()));
     }
     if let Some(status) = status {
         // Without a caller- or person-owned wait, keep the run result's

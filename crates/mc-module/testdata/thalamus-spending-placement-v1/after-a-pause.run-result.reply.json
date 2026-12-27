@@ -1,0 +1,20 @@
+{
+  "awaits": {
+    "party": "nobody",
+    "since_ms": 1000000
+  },
+  "error": {
+    "cause": "spending_placement_changed",
+    "class": "permanent",
+    "message": "the spending limit was checked for another sign-in or a lower cost than this request has now; start the work again to check it anew",
+    "provider_code": "account_selection_final",
+    "routing_code": "account_unservable"
+  },
+  "run_id": "run_3e23cafd5945de8e60b80dbb",
+  "state": "error",
+  "usage": {
+    "by_model": [],
+    "steps": 0,
+    "unreported_steps": 0
+  }
+}

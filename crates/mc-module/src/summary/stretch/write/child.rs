@@ -10,6 +10,7 @@ use crate::routing::{self, Router};
 use crate::search::background::HistorianWriter;
 use crate::summary::account_wait::{Reselect, SendKind};
 use crate::summary::fit::{routed_window, ContinuationWindow};
+use crate::summary::placement;
 use crate::summary::prompts::StretchPrompts;
 use crate::summary::run::{
     attempt_first_turn, send_reply, settle_route, CallError, Failure, FirstTurn, Model,
@@ -50,6 +51,11 @@ pub(crate) enum WriteOutcome {
     /// Pace the next write as after a deadline, without recording a failure.
     Stopped {
         attempted: bool,
+    },
+    /// The earlier spending approval no longer covered the request. Charge
+    /// no attempt and start the next write no sooner than `until_ms`.
+    PlacementHold {
+        until_ms: i64,
     },
 }
 
@@ -221,14 +227,20 @@ async fn write<C: RunnerClient + Router>(
         let (raw, child) = match initial {
             Ok(reply) => reply,
             Err(failure) => {
-                settle_route(
-                    client,
-                    &answer.decision_id,
-                    deadline,
-                    failure.routing_outcome(!usage.is_empty()),
-                    &usage,
-                )
-                .await;
+                let placement_hold = placement::failure_wait(&failure).map(|wait| wait.until_ms);
+                let route_outcome = if placement_hold.is_some() {
+                    Outcome::Cancelled
+                } else {
+                    failure.routing_outcome(!usage.is_empty())
+                };
+                settle_route(client, &answer.decision_id, deadline, route_outcome, &usage).await;
+                if let Some(until_ms) = placement_hold {
+                    if let Some(record) = telemetry {
+                        record.stretch_ended(false, placement::CODE);
+                    }
+                    log_failure(job, &route, placement::CODE, [None; 4]);
+                    return WriteOutcome::PlacementHold { until_ms };
+                }
                 if let Failure::Stopped(error) = &failure {
                     if !matches!(
                         error.as_ref(),
@@ -283,6 +295,7 @@ async fn write<C: RunnerClient + Router>(
             }
         };
         let mut catalog_hold = false;
+        let mut placement_hold = None;
         let (forms, over) = match reply::parse(
             &raw,
             job.stretch.first_message,
@@ -323,6 +336,14 @@ async fn write<C: RunnerClient + Router>(
                     .as_ref()
                     .and_then(|result| result.as_ref().ok())
                     .map(String::as_str);
+                placement_hold = rewritten
+                    .as_ref()
+                    .and_then(|result| result.as_ref().err())
+                    .and_then(|error| match error {
+                        CallError::Summary(error) => placement::error_wait(error),
+                        _ => None,
+                    })
+                    .map(|wait| wait.until_ms);
                 catalog_hold = matches!(&rewritten, Some(Err(CallError::Summary(error))) if error.catalog_hold());
                 let forms = initial.finish(text).map_err(|_| {
                     if matches!(rewritten, Some(Err(ref error)) if error.is_stopped()) {
@@ -334,7 +355,9 @@ async fn write<C: RunnerClient + Router>(
                 (forms, over)
             }
         };
-        let reported = if forms.is_ok() {
+        let reported = if placement_hold.is_some() {
+            Outcome::Cancelled
+        } else if forms.is_ok() {
             Outcome::Completed
         } else if matches!(&forms, Err(Ending::Stopped)) {
             Outcome::Cancelled
@@ -342,6 +365,13 @@ async fn write<C: RunnerClient + Router>(
             Outcome::Failed
         };
         settle_route(client, &answer.decision_id, deadline, reported, &usage).await;
+        if let Some(until_ms) = placement_hold {
+            if let Some(record) = telemetry {
+                record.stretch_ended(false, placement::CODE);
+            }
+            log_failure(job, &route, placement::CODE, [None; 4]);
+            return WriteOutcome::PlacementHold { until_ms };
+        }
         match forms {
             Ok(forms) => {
                 if let Some(record) = telemetry {

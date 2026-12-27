@@ -3218,3 +3218,96 @@ async fn final_transcript_failure_gives_up_without_a_second_transcript_read() {
     assert_eq!(states_of(&db), ["superseded"]);
     assert_eq!(*runner.transcript_reads.lock().unwrap(), 1);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_followed_run_refused_for_its_spending_placement_stops_and_books_the_hold() {
+    use crate::summary::placement_tests::{
+        run_result as broca_result, run_status as broca_status, thalamus_run_result,
+        thalamus_run_status,
+    };
+
+    for source in [
+        "broca placement",
+        "broca resumed",
+        "thalamus first-question",
+        "thalamus after-a-pause",
+    ] {
+        // Through `run.status` on first read after the restart.
+        {
+            let (_dir, db) = store();
+            let runner = Runner::new(End::Completed);
+            let job = job();
+            send_and_stop(&runner, &db, &job).await;
+            let status = match source {
+                "broca placement" => broca_status("placement"),
+                "broca resumed" => broca_status("resumed"),
+                "thalamus first-question" => thalamus_run_status("first-question"),
+                _ => thalamus_run_status("after-a-pause"),
+            };
+            *runner.status_sample.lock().unwrap() = Some(status);
+            let request = following(&db, &job).expect("the record is followed");
+            let error = run::run(&runner, Some(&db), &request)
+                .await
+                .expect_err("a placement refusal is never a fresh summary");
+            assert!(
+                matches!(&error, SummaryError::NeverRan(wait) if wait.is_placement_changed()),
+                "{source} run.status: {error:?}"
+            );
+            assert_eq!(runner.sends(), 1, "{source}: sends nothing again");
+            assert_eq!(
+                *runner.selects.lock().unwrap(),
+                1,
+                "{source}: picks no route"
+            );
+            assert!(
+                runner.reports().is_empty(),
+                "{source}: reports nothing against route"
+            );
+            assert_eq!(
+                states_of(&db),
+                ["superseded"],
+                "{source}: old record closed"
+            );
+        }
+
+        // Through `run.result` once the run is followed, after status says active.
+        {
+            let (_dir, db) = store();
+            let runner = Runner::new(End::Completed);
+            let job = job();
+            send_and_stop(&runner, &db, &job).await;
+            let mut result = match source {
+                "broca placement" => broca_result("placement"),
+                "broca resumed" => broca_result("resumed"),
+                "thalamus first-question" => thalamus_run_result("first-question"),
+                _ => thalamus_run_result("after-a-pause"),
+            };
+            result.run_id = RUN.into();
+            *runner.catalog_result.lock().unwrap() = Some(result);
+            *runner.status_state.lock().unwrap() = Some(states::ACTIVE);
+            let request = following(&db, &job).expect("the record is followed");
+            let error = run::run(&runner, Some(&db), &request)
+                .await
+                .expect_err("a placement refusal is never a fresh summary");
+            assert!(
+                matches!(&error, SummaryError::NeverRan(wait) if wait.is_placement_changed()),
+                "{source} run.result: {error:?}"
+            );
+            assert_eq!(runner.sends(), 1, "{source}: sends nothing again");
+            assert_eq!(
+                *runner.selects.lock().unwrap(),
+                1,
+                "{source}: picks no route"
+            );
+            assert!(
+                runner.reports().is_empty(),
+                "{source}: reports nothing against route"
+            );
+            assert_eq!(
+                states_of(&db),
+                ["superseded"],
+                "{source}: old record closed"
+            );
+        }
+    }
+}
