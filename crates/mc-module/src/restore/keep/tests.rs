@@ -586,8 +586,14 @@ async fn keeps_every_other_fonso_and_all_when_run_did_not_answer_running() {
     no_ids["plan"]["modules"][0]["lost_here"][0] = json!({
         "what":"fonsos", "count":201, "ids_sha256":"a".repeat(64)
     });
+    let mut other_run = response("running");
+    other_run["run"] = json!("rr_other");
+    let mut other_step = response("running");
+    other_step["step"]["phase"] = json!("place");
     for (lost, alder_kept) in [
         (ask(response("running")).await, false),
+        (ask(other_run).await, true),
+        (ask(other_step).await, true),
         (ask(response("stopped")).await, true),
         (ask(no_ids).await, true),
         (
