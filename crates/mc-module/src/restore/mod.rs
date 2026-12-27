@@ -6,14 +6,18 @@ mod keeper;
 mod notices;
 mod read_only;
 mod routes;
+mod stand_in;
 mod startup;
 mod wrapups;
 
 pub use here::cli;
 pub(crate) use notices::held_before;
 pub(crate) use routes::HereRoutes;
-pub use startup::open;
+pub use stand_in::StandIn;
+#[cfg(feature = "managed-settings")]
+pub use startup::installed_task_kinds;
 pub(crate) use startup::STORE_UNREADABLE;
+pub use startup::{open, pending, Pending};
 pub(crate) use wrapups::{stop as stop_saved_wrapups, REASON as WRAPUP_STOP_REASON};
 
 #[cfg(test)]

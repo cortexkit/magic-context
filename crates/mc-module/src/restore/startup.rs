@@ -13,16 +13,21 @@ use super::{dreams, read_only};
 pub(crate) const STORE_UNREADABLE: &str = "store_unreadable";
 type Stores = (context_db::ContextDb, store::Store);
 
-/// Open both stores under the serving lock. Nothing may register or start
-/// background work until the restore, if any, has been acknowledged.
-pub fn open(context: &Path, module: &str) -> Result<Stores, String> {
-    open_at(
-        context,
-        || storage_paths::store_path(context),
-        module,
-        crate::summary::account_wait::now_ms,
-        |_| (),
-    )
+/// A checked handoff. Reading it does not open either store.
+pub struct Pending(Restored);
+
+impl Pending {
+    /// Open upgraded stores and finish the handoff after registration.
+    pub fn finish(self, context: &Path, stopping: impl Fn() -> bool) -> Result<Stores, String> {
+        finish_at(
+            self.0,
+            context,
+            || storage_paths::store_path(context),
+            crate::summary::account_wait::now_ms,
+            |_| (),
+            stopping,
+        )
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -33,6 +38,7 @@ pub(super) enum Boundary {
     SessionsTakenOver,
 }
 
+#[cfg(test)]
 pub(super) fn open_at(
     context: &Path,
     sessions: impl FnOnce() -> Result<PathBuf, String>,
@@ -40,6 +46,40 @@ pub(super) fn open_at(
     now: impl FnOnce() -> i64,
     reached: impl Fn(Boundary),
 ) -> Result<Stores, String> {
+    match pending(context, module)? {
+        Some(Pending(restored)) => finish_at(restored, context, sessions, now, reached, || false),
+        None => open_at_paths(context, &sessions()?),
+    }
+}
+
+/// The ordinary open, under the serving lock and after checking for a restore.
+pub fn open(context: &Path) -> Result<Stores, String> {
+    open_at_paths(context, &storage_paths::store_path(context)?)
+}
+
+#[cfg(feature = "managed-settings")]
+pub fn installed_task_kinds(context: &Path) -> std::collections::BTreeSet<String> {
+    let mut kinds = crate::memory_profile::bundled_task_kinds();
+    // The handoff puts a checkpointed database in place. Immutable access
+    // cannot create SQLite sidecars before the module has registered.
+    if let Some(recorded) = crate::sqlite_checkpoint::immutable(context)
+        .ok()
+        .as_ref()
+        .and_then(crate::memory_profile::recorded_task_kinds)
+    {
+        kinds.extend(recorded);
+    }
+    kinds
+}
+
+fn open_at_paths(context: &Path, sessions: &Path) -> Result<Stores, String> {
+    Ok((
+        context_store_startup::open(context)?,
+        store::Store::open(sessions)?,
+    ))
+}
+
+pub fn pending(context: &Path, module: &str) -> Result<Option<Pending>, String> {
     let folder = context
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -63,13 +103,7 @@ pub(super) fn open_at(
     }
     let restored = match Restored::take(folder) {
         Ok(Some(document)) => document,
-        Ok(None) => {
-            let sessions = sessions()?;
-            return Ok((
-                context_store_startup::open(context)?,
-                store::Store::open(&sessions)?,
-            ));
-        }
+        Ok(None) => return Ok(None),
         Err(error) => {
             return Err(refusal(
                 error.code(),
@@ -104,7 +138,31 @@ pub(super) fn open_at(
         ));
     }
 
+    Ok(Some(Pending(restored)))
+}
+
+#[derive(Debug)]
+struct Stopped;
+
+impl std::fmt::Display for Stopped {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("ck-mc: stopped while bringing back a backup; the next start can continue")
+    }
+}
+
+impl std::error::Error for Stopped {}
+
+fn finish_at(
+    restored: Restored,
+    context: &Path,
+    sessions: impl FnOnce() -> Result<PathBuf, String>,
+    now: impl FnOnce() -> i64,
+    reached: impl Fn(Boundary),
+    stopping: impl Fn() -> bool,
+) -> Result<Stores, String> {
+    let check_stop = || if stopping() { Err(Stopped) } else { Ok(()) };
     let work = || -> Result<Stores, Box<dyn std::error::Error + Send + Sync>> {
+        check_stop()?;
         let sessions_path = sessions()?;
         if storage_paths::same_store_file(context, &sessions_path)? {
             return Err("the context and session stores resolve to the same file".into());
@@ -132,11 +190,13 @@ pub(super) fn open_at(
             let _ = restored.write_progress(u64::from(version), None, What::RECORDS);
         })?;
         reached(Boundary::ContextOpened);
+        check_stop()?;
         let store = store::Store::open(&sessions_path)?;
         if sessions_version < store::SCHEMA_VERSION {
             let _ = restored.write_progress(u64::from(store::SCHEMA_VERSION), None, What::CHATS);
         }
         reached(Boundary::StoresOpened);
+        check_stop()?;
 
         let now = now();
         let key = match &restored.handoff.restore_run {
@@ -147,15 +207,23 @@ pub(super) fn open_at(
             let _ = restored.write_progress(1, Some(2), What::RECORDS);
         }
         reached(Boundary::ContextTakenOver);
+        check_stop()?;
         let stopped = store.stop_restored_wrapups(now)?;
         if stopped > 0 {
             let _ = restored.write_progress(2, Some(2), What::CHATS);
         }
         reached(Boundary::SessionsTakenOver);
+        check_stop()?;
         restored.done()?;
         Ok((db, store))
     };
-    work().map_err(|error| refusal(STORE_UNREADABLE, &error, restored.refuse(STORE_UNREADABLE)))
+    work().map_err(|error| {
+        if error.is::<Stopped>() {
+            error.to_string()
+        } else {
+            refusal(STORE_UNREADABLE, &error, restored.refuse(STORE_UNREADABLE))
+        }
+    })
 }
 
 fn refusal(

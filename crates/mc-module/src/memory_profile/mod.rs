@@ -58,6 +58,8 @@ pub(crate) use resolve::{
 pub use resolve::{MemoryContext, ProfilePin};
 pub(crate) use schema::is_category_tag;
 pub(crate) use stretch_prompts::{stretch_prompts, STRETCH_PROMPT_EPOCH};
+#[cfg(feature = "managed-settings")]
+pub(crate) use task_kinds::recorded as recorded_task_kinds;
 pub(crate) use task_kinds::RECORD_KEY as TASK_KINDS_RECORD_KEY;
 pub use task_kinds::{bundled_task_kinds, installed_task_kinds};
 

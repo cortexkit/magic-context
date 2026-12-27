@@ -803,27 +803,64 @@ async fn serve(
             }
             error
         })?;
-    let (db, store) =
-        mc_module::restore::open(&context_path, &module_id).map_err(CliPathRefusal)?;
-    // The settings schema names the nightly tasks of the installed memory
-    // packs, as last recorded. The daemon takes the schema once per
-    // connection, so a pack change needs a restart to show in Settings.
-    #[cfg(feature = "managed-settings")]
-    if !mc_module::config::install_task_kinds(mc_module::memory_profile::installed_task_kinds(&db))
-    {
-        tracing::warn!("ck-mc: the settings schema was built before the installed task kinds were read; it lists the bundled packs' tasks");
-    }
-    // With managed settings, a 0.49-shaped user file is converted once,
-    // before ck-mc connects to the daemon or reads its settings, unless the
-    // 0.49 plugin reads it too. It runs after the installed task kinds are
-    // named: it removes the settings of any other nightly task, so the file
-    // fits the schema ck-mc declares.
-    #[cfg(feature = "managed-settings")]
-    let settings = Loader::from_environment().start_managed(&data_dir(&context_path));
+    let pending = mc_module::restore::pending(&context_path, &module_id).map_err(CliPathRefusal)?;
+    let ((db, store), settings, agent_data, early) = if let Some(pending) = pending {
+        #[cfg(feature = "managed-settings")]
+        let settings = managed_settings(
+            &context_path,
+            mc_module::restore::installed_task_kinds(&context_path),
+        );
+        #[cfg(not(feature = "managed-settings"))]
+        let settings = None;
+        #[cfg(feature = "managed-settings")]
+        let stand_in = mc_module::restore::StandIn::declaring(settings.config_declaration());
+        #[cfg(not(feature = "managed-settings"))]
+        let stand_in = mc_module::restore::StandIn::default();
+        let agent_data = mc_module::agent_data::switch_from_environment();
+        let (handle, serve) = subc_client_rs::serve_with_handle(
+            &connection_file,
+            manifest_for(&module_id, agent_data).ready(false),
+            stand_in.clone(),
+        )
+        .await?;
+        // The reader must run while the stores are being brought back, not
+        // after set_ready: it receives health checks and the readiness ACK.
+        let serve = tokio::spawn(serve);
+        let stop = stand_in.clone();
+        let connection = handle.clone();
+        let context = context_path.clone();
+        let stores = tokio::task::spawn_blocking(move || {
+            pending.finish(&context, || stop.stopping() || connection.is_closed())
+        })
+        .await?
+        .map_err(CliPathRefusal)?;
+        #[cfg(feature = "managed-settings")]
+        let settings = Some(settings);
+        (
+            stores,
+            settings,
+            agent_data,
+            Some((stand_in, handle, serve)),
+        )
+    } else {
+        let stores = mc_module::restore::open(&context_path).map_err(CliPathRefusal)?;
+        #[cfg(feature = "managed-settings")]
+        let settings = Some(managed_settings(
+            &context_path,
+            mc_module::memory_profile::installed_task_kinds(&stores.0),
+        ));
+        #[cfg(not(feature = "managed-settings"))]
+        let settings = None;
+        (
+            stores,
+            settings,
+            mc_module::agent_data::switch_from_environment(),
+            None,
+        )
+    };
     // Moves are enforced in every build: the journal is read before any
     // session is served, so a session a move holds is refused from the
     // first request on. Serving new moves is a separate switch.
-    let agent_data = mc_module::agent_data::switch_from_environment();
     let child_scopes = Arc::new(
         ChildScopes::open(module_id.clone(), &context_path)
             .map_err(|error| CliPathRefusal(error.to_string()))?,
@@ -840,8 +877,7 @@ async fn serve(
         client.shared_consumer(),
     )));
     let spend = mc_module::spend::Reporter::default();
-    #[cfg(not(feature = "managed-settings"))]
-    let settings = Loader::from_environment();
+    let settings = settings.unwrap_or_else(Loader::from_environment);
     // Settle the write guard for chats being deleted, return facts held by
     // interrupted second turns to the backlog, read the move journal,
     // sweep ended cuts and hold closed chats. Restart tests use the same
@@ -880,14 +916,24 @@ async fn serve(
     // Register before any background work starts. Under a daemon that hands
     // ck-mc a registration channel, every outbound connection is bound with a
     // claim minted on this registration, so a connection opened before it
-    // exists is refused. The daemon's requests wait unread until `serve` is
-    // awaited below, after the background work is started.
-    let (handle, serve) = subc_client_rs::serve_with_handle(
-        &connection_file,
-        manifest_for(&module_id, agent_data),
-        Handler::new(module.clone()).with_bus(Arc::clone(&bus)),
-    )
-    .await?;
+    // exists is refused. On ordinary startup requests wait unread until
+    // background work starts; on restore the daemon has not admitted binds.
+    let handler = Handler::new(module.clone()).with_bus(Arc::clone(&bus));
+    let (handle, serve, bringing_back) = match early {
+        Some((stand_in, handle, serve)) => {
+            stand_in.install(handler);
+            (handle, None, Some(serve))
+        }
+        None => {
+            let (handle, serve) = subc_client_rs::serve_with_handle(
+                &connection_file,
+                manifest_for(&module_id, agent_data),
+                handler,
+            )
+            .await?;
+            (handle, Some(serve), None)
+        }
+    };
     #[cfg(feature = "managed-settings")]
     if let Some(loader) = module.config().loader() {
         loader.link_fit_project_settings(handle.clone());
@@ -895,7 +941,7 @@ async fn serve(
     // Without managed settings the daemon has no schema of ck-mc to renew.
     let restarts = cfg!(feature = "managed-settings").then(|| handle.clone());
     // ck-mc's child scopes are published through its serving connection.
-    child_scopes.install(handle);
+    child_scopes.install(handle.clone());
     // Registered, so the connection the vault reads go over can be bound.
     vault.start();
     replica_consumer.start_spend_reports(spend, context_path);
@@ -924,7 +970,18 @@ async fn serve(
     // Entorhinal's agent-identity marker.
     let retire_watch = module.spawn_retire(Arc::clone(&bus));
     let project_removal = module.spawn_project_removal(Arc::clone(&bus));
-    let result = serve.await;
+    let result: Result<(), Box<dyn Error + Send + Sync>> = async {
+        if let Some(bringing_back) = bringing_back {
+            handle.set_ready(true).await?;
+            bringing_back.await??;
+        } else {
+            serve
+                .expect("ordinary registration returned its serving future")
+                .await?;
+        }
+        Ok(())
+    }
+    .await;
     wrapups.abort();
     let _ = wrapups.await;
     routing_changes.abort();
@@ -945,6 +1002,19 @@ async fn serve(
     });
     result?;
     Ok(())
+}
+
+#[cfg(feature = "managed-settings")]
+fn managed_settings(
+    context: &std::path::Path,
+    kinds: std::collections::BTreeSet<String>,
+) -> Loader {
+    // The daemon takes the schema once per connection. Name the installed
+    // packs' tasks before conversion: it removes settings for other tasks.
+    if !mc_module::config::install_task_kinds(kinds) {
+        tracing::warn!("ck-mc: the settings schema was built before the installed task kinds were read; it lists the bundled packs' tasks");
+    }
+    Loader::from_environment().start_managed(&data_dir(context))
 }
 
 fn move_in() -> CliResult {
@@ -1357,7 +1427,7 @@ mod tests {
         let serve_call = concat!("serve", "(dreamer");
         assert_eq!(source.matches(serve_call).count(), 1);
         assert!(body("run_module").contains(serve_call));
-        // serve takes the lock before it opens either store.
+        // Both startup paths must check the handoff under the serving lock.
         let serve = body("serve");
         let lock = serve
             .find("serving_lock::acquire")
@@ -1365,10 +1435,9 @@ mod tests {
         let open = serve
             .find("restore::open(")
             .expect("serve opens both stores");
-        assert!(
-            lock < open,
-            "the restore-aware store open precedes the serving lock"
-        );
+        let pending = serve.find("restore::pending(").unwrap();
+        let finish = serve.find("pending.finish(").unwrap();
+        assert!(lock < pending && pending < open && pending < finish);
         for direct_open in ["context_store_startup::open(", "Store::open("] {
             assert!(
                 !serve.contains(direct_open),
@@ -1381,6 +1450,42 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn pending_restore_registers_not_ready_before_open_and_ordinary_start_does_not() {
+        let source = include_str!("main.rs").replace("\r\n", "\n");
+        let serve = source.split_once("async fn serve(").unwrap().1;
+        let serve = serve.split_once("\n}\n").unwrap().0;
+        let ordered = |steps: &[&str]| {
+            let mut rest = serve;
+            for step in steps {
+                rest = rest
+                    .split_once(step)
+                    .unwrap_or_else(|| panic!("missing or out of order: {step}"))
+                    .1;
+            }
+        };
+        ordered(&[
+            "restore::pending(",
+            "if let Some(pending) = pending",
+            "subc_client_rs::serve_with_handle(",
+            ".ready(false)",
+            "tokio::spawn(serve)",
+            "spawn_blocking(",
+            "pending.finish(",
+            "} else {",
+            "restore::open(",
+            "start::start(",
+            "match early",
+            "stand_in.install(handler)",
+            "None => {",
+            "subc_client_rs::serve_with_handle(",
+            "module.spawn_upkeep()",
+            "handle.set_ready(true)",
+        ]);
+        assert_eq!(serve.matches(".ready(false)").count(), 1);
+        assert_eq!(serve.matches(".set_ready(true)").count(), 1);
     }
 
     /// A store with a chat being deleted whose fence lost a trigger, while
