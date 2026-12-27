@@ -44,5 +44,5 @@
   - A project that you removed stays removed on a computer that joins later.
   - Old prompts and answers of summaries are overwritten in the file when they're no longer needed.
 - **Notes:** a note can be edited while its chat is being moved, and nothing is lost.
-- **Nightly tasks that read your code** were refused together with Code Tools 0.75, each night. They run again, with Code Tools 0.75, too.
+- **Nightly tasks that read your code** were refused together with Agent Foundational Toolkit 0.75, each night. They run again, with that version, too.
 - **Import from Magic Context 0.49:** after a project's import you see the same number of memories and notes that you chose. Until now archived ones were counted, too.

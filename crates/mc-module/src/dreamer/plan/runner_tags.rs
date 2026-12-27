@@ -1,6 +1,6 @@
 //! A child's plan lists the capability tags of each tool as its provider gave
 //! them to Magic Context. The runner fetches the same tools on its own route
-//! and refuses the plan (`plan_stale`) when it gets other tags. Code Tools
+//! and refuses the plan (`plan_stale`) when it gets other tags. AFT
 //! 0.75 answers by who asks: it adds `output.read/v1` for a runner and leaves
 //! it out for every other module, so each code-reading task was refused.
 //!

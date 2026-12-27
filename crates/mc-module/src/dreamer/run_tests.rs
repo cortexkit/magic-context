@@ -1543,7 +1543,7 @@ async fn a_code_reading_task_gets_the_reader_tools_through_a_plan() {
     assert!(request.cache.is_none());
 }
 
-/// Code Tools 0.75 gave the runner a tag that it hadn't given Magic Context.
+/// AFT 0.75 gave the runner a tag that it hadn't given Magic Context.
 /// The refused send wrote nothing: it goes out again with that tag, once.
 #[tokio::test(start_paused = true)]
 async fn a_plan_with_other_tool_tags_goes_out_again_with_the_runners() {
