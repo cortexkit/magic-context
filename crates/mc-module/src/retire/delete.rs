@@ -333,7 +333,7 @@ fn delete_overwriting(
     let staging = super::move_records::remove_staging(conn, session, harnesses)?;
     removed.rows += staging.rows;
     removed.orphan_move_batches = staging.orphan_batches;
-    {
+    let unclaimed = {
         // Save which facts, items and shared observations are the chat's
         // before any of them goes, so their copies can be found after (see
         // `super::scrub`).
@@ -349,8 +349,10 @@ fn delete_overwriting(
             super::scrub::save(conn, session, &material)
                 .map_err(|error| format!("saving the chat's fact ids: {error}"))?;
         }
-    }
-    hand_back_facts(conn, session)
+        super::scrub::unclaimed(conn, session, &material)
+            .map_err(|error| format!("finding saved replies with the chat's text: {error}"))?
+    };
+    hand_back_facts(conn, session, &unclaimed)
         .map_err(|error| format!("handing back facts the chat's second turns hold: {error}"))?;
     if let Purpose::Retire(agent) = purpose {
         delete_agent_memory(conn, agent, &mut removed)?;
@@ -658,13 +660,16 @@ fn delete_overwriting(
 /// works on finds its facts gone and applies nothing.
 ///
 /// A reply an earlier module process saved and nobody has taken up is also
-/// given up when it is another chat's and holds one of this chat's facts. It
-/// can't be used once that fact is gone; closed here, its copies of the chat's
-/// text are cleared with those of the other closed stages.
-fn hand_back_facts(conn: &mut Connection, session: &str) -> rusqlite::Result<()> {
+/// given up when it is the chat's own, or another chat's that carried this
+/// chat's text (`unclaimed`, from [`super::scrub::unclaimed`]). Closed here,
+/// its copies of the text are cleared with those of the other closed stages.
+fn hand_back_facts(
+    conn: &mut Connection,
+    session: &str,
+    unclaimed: &[String],
+) -> rusqlite::Result<()> {
     use crate::summary::two_pass::turn_two;
-    const OF_CHAT: &str = "s.session_id = ?1 OR f.publication_id IN
-        (SELECT publication_id FROM memory_publications WHERE source_session_id = ?1)";
+    const OF_CHAT: &str = "s.session_id = ?1";
     // Read from the few held facts to their stages: the stages of a chat have
     // no index, and their rows hold whole prompts and replies.
     const HELD_BY_CHAT: &str = "SELECT f.id FROM memory_pending_facts f
@@ -678,11 +683,15 @@ fn hand_back_facts(conn: &mut Connection, session: &str) -> rusqlite::Result<()>
     // Nearly every delete finds none, and then takes no write lock for it.
     // None can appear later: a chat being deleted starts no second turn, and
     // only an earlier module process leaves unclaimed replies.
-    if !held && turn_two::unclaimed_stages(conn, OF_CHAT, &[&session])?.is_empty() {
+    if !held
+        && unclaimed.is_empty()
+        && turn_two::unclaimed_stages(conn, OF_CHAT, &[&session])?.is_empty()
+    {
         return Ok(());
     }
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let given_up = turn_two::give_up_unclaimed(&tx, OF_CHAT, &[&session])?;
+    let carried = turn_two::give_up_saved(&tx, unclaimed)?;
     tx.execute(
         &format!(
             "UPDATE memory_pending_facts
@@ -693,6 +702,7 @@ fn hand_back_facts(conn: &mut Connection, session: &str) -> rusqlite::Result<()>
     )?;
     tx.commit()?;
     given_up.log();
+    carried.log();
     Ok(())
 }
 

@@ -2936,8 +2936,35 @@ pub(crate) fn give_up_unclaimed(
     which: &str,
     params: &[&dyn rusqlite::ToSql],
 ) -> rusqlite::Result<GivenUp> {
+    let stages = unclaimed_stages(tx, which, params)?;
+    give_up(tx, stages)
+}
+
+/// [`give_up_unclaimed`] for stages named by key. One that was taken up or
+/// closed since it was found is left alone.
+pub(crate) fn give_up_saved(tx: &Transaction<'_>, stages: &[String]) -> rusqlite::Result<GivenUp> {
+    let mut find = tx.prepare(&format!(
+        "SELECT s.stage_key, s.session_id, s.project_path FROM memory_stage_attempts s
+          WHERE s.stage_key = ?1 AND {}",
+        unclaimed_reply("s")
+    ))?;
+    let mut found = Vec::new();
+    for stage in stages {
+        found.extend(
+            find.query_row([stage], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .optional()?,
+        );
+    }
+    give_up(tx, found)
+}
+
+/// Close the saved replies, each by its stage, chat and project.
+fn give_up(
+    tx: &Transaction<'_>,
+    stages: Vec<(String, String, String)>,
+) -> rusqlite::Result<GivenUp> {
     let mut given_up = Vec::new();
-    for (stage, session, project) in unclaimed_stages(tx, which, params)? {
+    for (stage, session, project) in stages {
         if let Some(facts) = close_stage(
             tx,
             &stage,

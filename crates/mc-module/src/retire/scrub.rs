@@ -227,16 +227,70 @@ pub(crate) fn closed(
     if material.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
+    let stages = carriers(
+        conn,
+        "s.rowid",
+        &format!("s.state NOT IN {OPEN}"),
+        session,
+        material,
+    )?;
+    let checks = if material.facts.is_empty() {
+        Vec::new()
+    } else {
+        let facts = serde_json::to_string(&material.facts).expect("ids are JSON");
+        conn.prepare(
+            "SELECT rowid FROM memory_check_attempts
+              WHERE state <> 'in_flight' AND session_id <> ?1
+                AND json_valid(decision_key)
+                AND json_extract(decision_key, '$[1]') IN (SELECT value FROM json_each(?2))",
+        )?
+        .query_map(params![session, facts], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?
+    };
+    Ok((stages, checks))
+}
+
+/// The replies an earlier module process saved for other sessions, which
+/// nobody has taken up and which carried one of the material's facts or
+/// items. A reply can carry a session's excerpt and hold none of its facts,
+/// or carry a fact that was settled long ago.
+pub(crate) fn unclaimed(
+    conn: &Connection,
+    session: &str,
+    material: &Material,
+) -> rusqlite::Result<Vec<String>> {
+    if material.is_empty() {
+        return Ok(Vec::new());
+    }
+    carriers(
+        conn,
+        "s.stage_key",
+        &crate::summary::two_pass::turn_two::unclaimed_reply("s"),
+        session,
+        material,
+    )
+}
+
+/// `column` of the second-turn stages `s` of other sessions that `which`
+/// selects, that still have their text, and that carried one of the
+/// material's facts or items.
+fn carriers<T: rusqlite::types::FromSql>(
+    conn: &Connection,
+    column: &str,
+    which: &str,
+    session: &str,
+    material: &Material,
+) -> rusqlite::Result<Vec<T>> {
     // Only stages of the projects the material belongs to can carry it.
     // Each candidate's lists are read as small values; its prompt is never
     // copied out.
     let projects = serde_json::to_string(&material.projects).expect("projects are JSON");
     let mut stages = Vec::new();
     let mut statement = conn.prepare(&format!(
-        "SELECT rowid, json_extract(request_json, '$.factAttempts'), json_extract(request_json, '$.items'),
+        "SELECT {column}, json_extract(request_json, '$.factAttempts'), json_extract(request_json, '$.items'),
                 json_extract(request_json, '$.itemsHeldForAccount')
-           FROM memory_stage_attempts
-          WHERE stage = 'turn_two' AND state NOT IN {OPEN}
+           FROM memory_stage_attempts s
+          WHERE stage = 'turn_two' AND {which}
             AND session_id <> ?1
             AND project_path IN (SELECT value FROM json_each(?2))
             AND json_valid(request_json)
@@ -256,20 +310,7 @@ pub(crate) fn closed(
             stages.push(row.get(0)?);
         }
     }
-    let checks = if material.facts.is_empty() {
-        Vec::new()
-    } else {
-        let facts = serde_json::to_string(&material.facts).expect("ids are JSON");
-        conn.prepare(
-            "SELECT rowid FROM memory_check_attempts
-              WHERE state <> 'in_flight' AND session_id <> ?1
-                AND json_valid(decision_key)
-                AND json_extract(decision_key, '$[1]') IN (SELECT value FROM json_each(?2))",
-        )?
-        .query_map(params![session, facts], |row| row.get(0))?
-        .collect::<rusqlite::Result<_>>()?
-    };
-    Ok((stages, checks))
+    Ok(stages)
 }
 
 /// The fact ids and classification item ids a stage's request carried.

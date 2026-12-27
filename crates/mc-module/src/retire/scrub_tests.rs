@@ -410,6 +410,33 @@ fn a_delete_hands_back_the_facts_its_open_second_turns_held() {
     }
 }
 
+/// Another chat's saved reply can carry the deleted chat's text and hold none
+/// of its facts: an excerpt to classify, or a fact that was settled long ago.
+#[test]
+fn a_delete_gives_up_a_saved_reply_that_only_carried_the_chats_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = seeded(dir.path());
+    let (gone_fact, gone_item) = (fact(&conn, GONE), item(&conn, GONE));
+    let (other_fact, other_item) = (fact(&conn, OTHER), item(&conn, OTHER));
+    stage(&conn, "excerpt", "replied", &[], &[gone_item, other_item]);
+    stage(&conn, "settled", "replied", &[gone_fact, other_fact], &[]);
+    stage(&conn, "unrelated", "replied", &[other_fact], &[other_item]);
+    conn.execute(
+        "UPDATE memory_stage_attempts SET carrier = 'ck-mc:runner'",
+        [],
+    )
+    .unwrap();
+
+    delete_session(&mut conn, everything(HARNESS, GONE)).unwrap();
+
+    for (key, kept) in [("excerpt", false), ("settled", false), ("unrelated", true)] {
+        let (request, reply) = stage_row(&conn, key);
+        assert_eq!(request["prompt"] != Value::Null, kept, "{key}");
+        assert_eq!(reply["text"] != Value::Null, kept, "{key}");
+        assert_eq!(raw(&conn, key).ends_with("replied"), kept, "{key}");
+    }
+}
+
 /// A stage of another session that holds a fact of the retired session and
 /// one of its own, open when the delete runs: the delete completes, and when
 /// the stage's reply is checked before being consumed it is revoked without

@@ -691,6 +691,10 @@ fn run_module(started: tokio::time::Instant) -> Result<(), Box<dyn Error + Send 
     // Stop maintenance while the runtime that owns its lease watches and
     // transport is still alive. Unfinished runs are recovered on startup.
     drop(dreamer);
+    // A walk through the whole store (the word index of old summaries, say)
+    // can go on for minutes. It commits its place with every step, so the
+    // next start goes on from there, and this stop needn't wait for its end.
+    module.shutdown_timeout(std::time::Duration::from_secs(2));
     result
 }
 
