@@ -514,9 +514,11 @@ fn memory_items(text: &str, counter: Counter) -> Option<Vec<Value>> {
     }
     // A project without memories shows only the line that names the categories.
     let known_empty = || {
-        text.lines().skip(1).all(|line| {
-            line.starts_with("</") || line.starts_with(crate::memory_categories::GUIDE_START)
-        })
+        let mut lines = text.lines().skip(1);
+        lines
+            .next()
+            .is_some_and(|line| line.starts_with(crate::memory_categories::GUIDE_START))
+            && lines.all(|line| line.starts_with("</"))
     };
     (!items.is_empty() || known_empty()).then_some(items)
 }

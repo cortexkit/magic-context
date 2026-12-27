@@ -1861,6 +1861,7 @@ const TEMPLATE_DATA = [
 "ck-mc: harness switch: wrapup.start could not save the wrap-up target",
 "ck-mc: session: reading its move fence failed; no move floor is known",
 "ck-mc: session: summaries wait because the runner held back a request",
+"ck-mc: the service refused the restore plan; keeping all local Fonsos",
 "ck-mc: the user file was not converted to the managed settings' shape",
 "flushed drops under a signed-thinking hold: stripping signed thinking",
 "latest-turn thinking recovery: cleared a rejection that names no turn",
