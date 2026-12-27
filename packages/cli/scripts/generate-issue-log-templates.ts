@@ -374,7 +374,10 @@ export function generateIssueLogTemplates(root = ROOT): string {
     }
 
     // Rust messages can be forwarded into the same host logs by the module adapters.
-    for (const path of files(join(root, "crates/mc-module/src"), ".rs")) {
+    const rustPaths = ["mc-base", "mc-db", "mc-module"].flatMap((name) =>
+        files(join(root, "crates", name, "src"), ".rs"),
+    );
+    for (const path of rustPaths) {
         const source = readFileSync(path, "utf8");
         for (const message of rustMessages(source)) {
             sourceFiles.add(relative(root, path));

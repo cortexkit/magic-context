@@ -243,12 +243,8 @@ fn chat_import_rows_are_written_only_by_the_engine_and_retirement() {
             assert_eq!(covered, line.columns);
         }
     }
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    crate::embedded_text_tests::rust_sources(&root, &mut files);
     let write_verb = regex::Regex::new(r"(?i)\b(insert|update|delete|replace)\b").unwrap();
-    for file in files {
-        let name = crate::embedded_text_tests::relative_name(&root, &file);
+    for (name, file) in crate::embedded_text_tests::shipped_rust_sources() {
         let text = crate::embedded_text_tests::source_text(&file);
         for table in chat_tables {
             // A new writer has to share the same destination key and be

@@ -3,7 +3,7 @@ use std::os::unix::fs::{symlink, PermissionsExt};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use cortexkit_doctor::{CheckOutput, FixClass, LogSource, Manifest, ModuleId};
-use cortexkit_log_manifest::{generate, ManifestMetadata};
+use cortexkit_log_manifest::ManifestMetadata;
 use rusqlite::Connection;
 
 use crate::agent_data::journal;
@@ -651,7 +651,7 @@ fn doctor_manifest_is_current() {
         "https://github.com/cortexkit/magic-context",
         vec![LogSource::new("logs/magic-context.*.log").unwrap()],
     );
-    let (manifest, _) = generate(env!("CARGO_MANIFEST_DIR"), &metadata).unwrap();
+    let (manifest, _) = crate::log_manifest_tests::generate_module_manifest(&metadata);
     // To regenerate: run this test with MC_DOCTOR_MANIFEST_OUT=<path>, then
     // copy that file over crates/mc-module/doctor-manifest.json. The variable
     // only adds the file; the check below still fails while the tracked

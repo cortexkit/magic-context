@@ -33,7 +33,7 @@ DATA_FOLDERS = {"fixtures", "__fixtures__", "testdata"}
 # Generated files are not checked. Each entry names what writes it; an entry
 # ending in "/" covers every file under that folder.
 GENERATED: dict[str, str] = {
-    "crates/mc-module/src/content_language.rs": (
+    "crates/mc-base/src/content_language.rs": (
         "Written by gen-content-language-directive.ts in the 0.49 module "
         "(crates/mc-module/gen/gen-content-language-directive.ts at tag v0.49.163)."
     ),

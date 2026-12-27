@@ -461,7 +461,6 @@ fn shared_context_openers_preserve_their_errors_before_installing_the_guard() {
 #[test]
 fn shared_raw_context_fixtures_use_the_guarded_opener() {
     use crate::embedded_text_tests::source_text;
-    use std::path::Path;
 
     // Product opens go through the connection builders exercised above.
     // Fixture accessors returning a context connection use the guarded
@@ -503,8 +502,7 @@ fn shared_raw_context_fixtures_use_the_guarded_opener() {
     }");
     assert_eq!(nested, (2, vec!["unguarded".to_owned()]));
 
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut pending = vec![root];
+    let mut pending = crate::embedded_text_tests::shipped_source_roots().to_vec();
     let mut checked = 0;
     while let Some(dir) = pending.pop() {
         for entry in std::fs::read_dir(dir).unwrap() {

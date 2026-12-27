@@ -20,10 +20,8 @@
 //! Threads that dependencies start inside the process never pass through
 //! the module's code, so no scan of it can cover them.
 
-use std::path::Path;
-
 use crate::category_names_tests::test_only_files;
-use crate::embedded_text_tests::{production_source, rust_sources};
+use crate::embedded_text_tests::{production_source, shipped_rust_sources, shipped_source_roots};
 use crate::thread_protection::{calls_on_this_thread, runtime_thread_start};
 
 /// What the scan found in one source: the sites it checked, and each
@@ -168,19 +166,18 @@ fn main_protects_first(source: &str) -> bool {
 
 #[test]
 fn every_runtime_and_std_thread_in_the_modules_code_protects_its_threads() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let src = root.join("src");
-    let mut files = Vec::new();
-    rust_sources(&src, &mut files);
-    files.sort();
+    let files = shipped_rust_sources();
     assert!(files.len() > 100, "the scan found the module's sources");
-    let test_only = test_only_files(&src);
+    let test_only: std::collections::BTreeSet<_> = shipped_source_roots()
+        .iter()
+        .flat_map(|src| test_only_files(src))
+        .collect();
     let (mut runtimes, mut threads, mut unprotected) = (0, 0, Vec::new());
-    for file in files {
+    for (name, file) in files {
         if test_only.contains(&file) {
             continue;
         }
-        let relative = file.strip_prefix(root).unwrap().display().to_string();
+        let relative = format!("src/{name}");
         let source = production_source(&std::fs::read_to_string(&file).unwrap());
         let found = scan(&source);
         runtimes += found.runtimes;

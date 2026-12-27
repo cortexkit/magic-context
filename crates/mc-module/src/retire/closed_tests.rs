@@ -8,27 +8,28 @@ use super::fixture_tests::{store, PROJECT};
 use crate::retire::rows;
 use crate::retire::scrub::{evidence_rows, scrub_history, scrub_journal, Material};
 
-/// Every non-test source file of this crate, with its path below `src`
+/// Every non-test source file of the module, with its path below `src`
 /// (components joined with `/`) and its text with LF line ends.
 fn sources() -> Vec<(String, String)> {
-    let root = std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/src"));
     let mut found = Vec::new();
-    let mut stack = vec![root.clone()];
-    while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                stack.push(path);
-                continue;
+    for root in crate::embedded_text_tests::shipped_source_roots() {
+        let mut stack = vec![root.clone()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                if !name.ends_with(".rs") || name.ends_with("_tests.rs") || name == "tests.rs" {
+                    continue;
+                }
+                found.push((
+                    crate::embedded_text_tests::relative_name(&root, &path),
+                    crate::embedded_text_tests::source_text(&path),
+                ));
             }
-            let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            if !name.ends_with(".rs") || name.ends_with("_tests.rs") || name == "tests.rs" {
-                continue;
-            }
-            found.push((
-                crate::embedded_text_tests::relative_name(&root, &path),
-                crate::embedded_text_tests::source_text(&path),
-            ));
         }
     }
     found
@@ -49,8 +50,7 @@ fn no_query_spells_its_own_list_of_closed_states() {
             if !listing.is_match(line) || line.contains("'left_stored'") {
                 continue;
             }
-            if (path == "context_migrations_114.rs"
-                && line.contains("pub(crate) const CLOSED_STATES"))
+            if (path == "context_migrations_114.rs" && line.contains("const CLOSED_STATES"))
                 || (path == "retire/rows.rs"
                     && line.contains("pub(crate) const UNFINISHED_DELETE_STATES"))
             {

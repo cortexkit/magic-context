@@ -10,7 +10,7 @@ from pathlib import Path
 
 from rust_source import tokens
 
-AREAS = ("base", "db", "ports", "rest")
+AREAS = ("ports", "rest")
 ROOT = Path(__file__).resolve().parents[1] / "crates" / "mc-module"
 PAIRS = {"(": ")", "[": "]", "{": "}"}
 
@@ -212,18 +212,7 @@ def check(crate):
             raise ValueError(f"{manifest}: manifest keys must be written literally")
         return match.end()
 
-    issues, open_links = [], {}
-    open_start = key_end(r'"open"\s*:\s*\[')
-    entries = re.compile(r'(?<!\\)"from"\s*:').finditer(text, open_start)
-    for entry in layers["open"]:
-        link = (entry["from"], entry["to"])
-        match = next(entries, None)
-        if match is None:
-            raise ValueError(f"{manifest}: manifest keys must be written literally")
-        site = line(match.start())
-        if link in open_links or not entry["reason"].strip():
-            issues.append(f"{site}: duplicate or unexplained open link: {' -> '.join(link)}")
-        open_links[link] = site
+    issues = []
     area_start = key_end(r'"modules"\s*:\s*\{')
     for name in sorted(areas.keys() - names):
         key = re.search(re.escape(json.dumps(name, ensure_ascii=False)) + r"\s*:", text[area_start:])
@@ -237,21 +226,18 @@ def check(crate):
     if issues:
         return issues
 
-    ranks = {module: AREAS.index(area) for module, area in areas.items()}
     found = set()
     for name, marker, production, path in declarations:
         if not production or areas[name] == "rest":
             continue
         body = module_body(source, name, marker, path, source.path.parent, source.path.parent)
         for target, site in module_references(body):
-            if target not in ranks or ranks[name] >= ranks[target]:
+            if areas.get(target) != "rest":
                 continue
             link = name, target
-            if link not in open_links and link not in found:
+            if link not in found:
                 issues.append(f"{site}: upward link {name} -> {target} ({areas[name]} -> {areas[target]})")
             found.add(link)
-    for link in sorted(open_links.keys() - found):
-        issues.append(f"{open_links[link]}: stale upward link {' -> '.join(link)}; remove the entry")
     return issues
 
 

@@ -1,5 +1,4 @@
 use std::collections::BTreeSet;
-use std::path::Path;
 
 use rusqlite::Connection;
 
@@ -203,13 +202,9 @@ fn only_known_files_name_the_tables_that_keep_a_storage_name() {
           |"tags""#,
     )
     .unwrap();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    crate::embedded_text_tests::rust_sources(&root, &mut files);
     let mut unlisted = Vec::new();
     let mut seen = BTreeSet::new();
-    for file in files {
-        let name = crate::embedded_text_tests::relative_name(&root, &file);
+    for (name, file) in crate::embedded_text_tests::shipped_rust_sources() {
         if crate::base_joined_tests::sqlite_checkpoint_tests::fixture_source(&name) {
             continue;
         }

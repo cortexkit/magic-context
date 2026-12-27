@@ -13,6 +13,7 @@ check file-sizes-self-test python3 -B scripts/check-file-sizes.py --self-test
 check file-sizes python3 -B scripts/check-file-sizes.py
 check module-layers-self-test python3 -B scripts/check-module-layers-test.py
 check module-layers python3 -B scripts/check-module-layers.py
+check ck-mc-test-support python3 -B scripts/check-ck-mc-test-support.py
 check test-timing python3 scripts/check-test-timing.py
 check test-timing-tests python3 scripts/check-test-timing.test.py -v
 check cargo-pins-self-test python3 scripts/cargo-lock-pins.py --self-test

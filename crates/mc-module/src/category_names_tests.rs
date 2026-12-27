@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::embedded_text_tests::{production_source, rust_sources};
+use crate::embedded_text_tests::{production_source, shipped_rust_sources, shipped_source_roots};
 
 /// The coding profile's five tags and the seven older names its memories
 /// were filed under before them.
@@ -207,7 +207,10 @@ fn declared_modules(file: &Path, source: &str) -> Vec<(PathBuf, bool)> {
     let mut modules = Vec::new();
     let (mut test, mut path) = (false, None);
     for line in source.lines().map(str::trim) {
-        if line.starts_with("#[cfg(test)]") || line.starts_with("#[cfg(all(test,") {
+        if line.starts_with("#[cfg(test)]")
+            || line.starts_with("#[cfg(all(test,")
+            || line.starts_with("#[cfg(any(test, feature = \"test-support\"))]")
+        {
             test = true;
         } else if let Some(rest) = line.strip_prefix("#[path = \"") {
             path = rest.split_once('"').map(|(path, _)| here.join(path));
@@ -325,18 +328,19 @@ pub(crate) fn test_only_files(src: &Path) -> BTreeSet<PathBuf> {
 #[test]
 fn no_category_name_is_written_in_the_modules_code() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut files = Vec::new();
-    rust_sources(&root.join("src"), &mut files);
-    files.sort();
+    let files = shipped_rust_sources();
     assert!(files.len() > 100, "the scan found the module's sources");
-    let test_only = test_only_files(&root.join("src"));
+    let test_only: BTreeSet<_> = shipped_source_roots()
+        .iter()
+        .flat_map(|src| test_only_files(src))
+        .collect();
     assert!(
         test_only.contains(&root.join("src/memory_legacy.rs")),
         "the scan knows the modules compiled for tests only"
     );
     let mut found = Vec::new();
-    for file in files {
-        let relative = file.strip_prefix(root).unwrap();
+    for (name, file) in files {
+        let relative = Path::new("src").join(name);
         if relative == Path::new(STORE_UPGRADE) || test_only.contains(&file) {
             continue;
         }
@@ -371,9 +375,15 @@ fn the_ids_are_the_coding_packs_and_each_exception_is_still_needed() {
     let mut ids = IDS.to_vec();
     ids.sort_unstable();
     assert_eq!(bundled, ids);
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     for (path, name, _) in EXCEPTIONS {
-        let source = production_source(&fs::read_to_string(root.join(path)).unwrap());
+        let relative = Path::new(path).strip_prefix("src").unwrap();
+        let paths: Vec<_> = shipped_source_roots()
+            .iter()
+            .map(|root| root.join(relative))
+            .filter(|candidate| candidate.is_file())
+            .collect();
+        assert_eq!(paths.len(), 1, "{path} must name one source file");
+        let source = production_source(&fs::read_to_string(&paths[0]).unwrap());
         assert!(
             string_literals(&source)
                 .iter()

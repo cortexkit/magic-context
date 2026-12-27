@@ -12,6 +12,11 @@ import { ISSUE_LOG_SOURCE_FILES, ISSUE_LOG_TEMPLATES } from "./issue-log-templat
 import { IssuePrivacy } from "./issue-privacy";
 import { parseLogLine } from "./log-lines";
 
+function createRustSourceRoots(root: string) {
+    for (const name of ["mc-base", "mc-db", "mc-module"])
+        mkdirSync(join(root, "crates", name, "src"), { recursive: true });
+}
+
 test("every shipped logging call is represented by the regenerated template module", () => {
     expect(generateIssueLogTemplates()).toBe(
         readFileSync(new URL(`../../../../${OUTPUT}`, import.meta.url), "utf8"),
@@ -21,6 +26,9 @@ test("every shipped logging call is represented by the regenerated template modu
         "packages/plugin/src/v2/",
         "packages/plugin/src/hooks/",
         "packages/pi-plugin/src/",
+        "crates/mc-base/src/",
+        "crates/mc-db/src/",
+        "crates/mc-module/src/",
     ]) {
         expect(ISSUE_LOG_SOURCE_FILES.some((path) => path.startsWith(directory))).toBe(true);
     }
@@ -35,10 +43,10 @@ test("blank lines above a copied log call leave generated output byte-identical"
     const shifted = source.replace("        log(", "\n\n        log(");
     expect(shifted).not.toBe(source);
     try {
+        createRustSourceRoots(root);
         for (const directory of [
             "packages/plugin/src/shared",
             "packages/pi-plugin/src",
-            "crates/mc-module/src",
         ])
             mkdirSync(join(root, directory), { recursive: true });
         writeFileSync(join(root, path), source);
@@ -65,6 +73,7 @@ test("call and file traversal order leave generated templates unchanged", () => 
     const secondCalls = ['log("same \u00e9e\u0301");', 'log("same e\u0301\u00e9");'];
     const rustCalls = ['tracing::info!("Rust first");', 'tracing::warn!("Rust second");'];
     try {
+        createRustSourceRoots(root);
         put(first, firstCalls);
         put(second, secondCalls);
         put(rust, rustCalls);
@@ -88,6 +97,7 @@ test("extraction follows aliases, forwarding wrappers, concatenations and Rust f
         writeFileSync(join(root, path), text);
     };
     try {
+        createRustSourceRoots(root);
         put(
             "packages/plugin/src/logger.ts",
             "export function log(message: string) {}\nexport function sessionLog(sessionId: string, message: string) {}\n",
@@ -108,7 +118,7 @@ test("extraction follows aliases, forwarding wrappers, concatenations and Rust f
             "function log(message: string) {}\nlog(`Pi pass: ${count} messages`);",
         );
         put(
-            "crates/mc-module/src/example.rs",
+            "crates/mc-db/src/example.rs",
             'tracing::warn!(session = %session_id, reason = "private", "Rust failed: {error}");',
         );
         const generated = generateIssueLogTemplates(root);
@@ -118,7 +128,7 @@ test("extraction follows aliases, forwarding wrappers, concatenations and Rust f
             ISSUE_LOG_SOURCE_FILES: typeof ISSUE_LOG_SOURCE_FILES;
         };
         expect(decoded.ISSUE_LOG_SOURCE_FILES).toEqual([
-            "crates/mc-module/src/example.rs",
+            "crates/mc-db/src/example.rs",
             "packages/pi-plugin/src/example.ts",
             "packages/plugin/src/example.ts",
         ]);

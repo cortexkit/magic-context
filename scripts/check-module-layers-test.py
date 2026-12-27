@@ -12,7 +12,7 @@ GUARD = Path(__file__).with_name("check-module-layers.py")
 
 
 class LayersTest(unittest.TestCase):
-    def run_guard(self, files=None, modules=None, links=()):
+    def run_guard(self, files=None, modules=None):
         tree = {
             "lib.rs": "pub mod low;\nmod top;\n",
             "low.rs": "fn read() {}\n",
@@ -20,7 +20,7 @@ class LayersTest(unittest.TestCase):
         }
         tree.update(files or {})
         if modules is None:
-            modules = {"low": "base", "top": "rest"}
+            modules = {"low": "ports", "top": "rest"}
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             for name, source in tree.items():
@@ -28,7 +28,7 @@ class LayersTest(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(source, encoding="utf-8")
             (root / "layers.json").write_text(
-                json.dumps({"modules": modules, "open": links}, indent=2), encoding="utf-8"
+                json.dumps({"modules": modules}, indent=2), encoding="utf-8"
             )
             return subprocess.run(
                 [sys.executable, "-B", str(GUARD), "--crate", str(root)],
@@ -43,7 +43,7 @@ class LayersTest(unittest.TestCase):
     def test_upward_link_names_the_source_and_line(self):
         self.assert_rejects(
             self.run_guard({"low.rs": "\nfn read() { crate::top::value(); }"}),
-            "low.rs:2: upward link low -> top (base -> rest)",
+            "low.rs:2: upward link low -> top (ports -> rest)",
         )
 
     def test_grouped_and_nested_paths_cannot_hide_a_link(self):
@@ -52,14 +52,12 @@ class LayersTest(unittest.TestCase):
             "detail.rs": "use crate::{self as root, low,\n {top::{Value, self}}};",
         }), "detail.rs:2: upward link low -> top")
 
-    def test_live_exception_passes_and_stale_exception_fails(self):
-        entries = [{"from": "low", "to": "top", "reason": "Fixture dependency"}]
-        good = self.run_guard({"low.rs": "use crate::top;"}, links=entries)
-        self.assertEqual(good.returncode, 0, good.stderr)
-        self.assert_rejects(self.run_guard(links=entries), "layers.json:8: stale upward link low -> top")
+    def test_moved_modules_are_re_exports_and_not_inventory_entries(self):
+        result = self.run_guard({"lib.rs": "pub use mc_db::context_db;\npub mod low;\nmod top;"})
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_inventory_must_match_root_declarations(self):
-        self.assert_rejects(self.run_guard(modules={"top": "rest", "old": "base"}),
+        self.assert_rejects(self.run_guard(modules={"top": "rest", "old": "ports"}),
                             "lib.rs:1: module low has no area",
                             "layers.json:4: area assigned to removed module old")
 
@@ -91,7 +89,7 @@ class LayersTest(unittest.TestCase):
             "low/nested.rs": "#![cfg(test)] use crate::top;",
             "fixture_tests.rs": "use crate::top;",
             "root_tests.rs": "use crate::top;",
-        }, modules={"low": "base", "top": "rest", "root_tests": "base"})
+        }, modules={"low": "ports", "top": "rest", "root_tests": "ports"})
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_feature_and_platform_code_still_counts(self):

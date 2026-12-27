@@ -154,6 +154,7 @@ pub(crate) fn production_source(source: &str) -> String {
                 }
             }
         } else if trimmed == "#[cfg(test)]"
+            || trimmed == "#[cfg(any(test, feature = \"test-support\"))]"
             || trimmed.starts_with("#[cfg(all(test,")
             || trimmed == "#[test]"
             || trimmed.starts_with("#[tokio::test")
@@ -210,6 +211,32 @@ pub(crate) fn rust_sources(dir: &Path, files: &mut Vec<PathBuf>) {
     }
 }
 
+pub(crate) fn shipped_source_roots() -> [PathBuf; 3] {
+    let module = Path::new(env!("CARGO_MANIFEST_DIR"));
+    [
+        module.join("src"),
+        module.join("../mc-base/src"),
+        module.join("../mc-db/src"),
+    ]
+}
+
+/// Keep the paths of moved sources relative to their crate's `src`, as the
+/// source guards' lists of known callers describe their role, not their crate.
+pub(crate) fn shipped_rust_sources() -> Vec<(String, PathBuf)> {
+    let mut sources = Vec::new();
+    for root in shipped_source_roots() {
+        let mut files = Vec::new();
+        rust_sources(&root, &mut files);
+        sources.extend(
+            files
+                .into_iter()
+                .map(|file| (relative_name(&root, &file), file)),
+        );
+    }
+    sources.sort();
+    sources
+}
+
 #[test]
 fn product_text_includes_are_in_the_registry() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -220,15 +247,13 @@ fn product_text_includes_are_in_the_registry() {
         Regex::new(r#"\binclude_(?:str|bytes)\s*!\s*[({\[]\s*(?:"([^"]+)"|r"([^"]+)"|())"#)
             .unwrap();
     let frame_include =
-        Regex::new(r#"^concat!\(\s*"../../frames/",\s*\$name,\s*"\.md"\s*\)"#).unwrap();
+        Regex::new(r#"^concat!\(\s*"../../../mc-module/frames/",\s*\$name,\s*"\.md"\s*\)"#)
+            .unwrap();
     let frame = Regex::new(r#"\bframe\s*!\s*\(\s*"([^"]+)"\s*\)"#).unwrap();
-    let mut files = Vec::new();
-    rust_sources(&root.join("src"), &mut files);
-    files.sort();
     let mut missing = Vec::new();
-    for file in files {
+    for (name, file) in shipped_rust_sources() {
         let source = production_source(&fs::read_to_string(&file).unwrap());
-        let is_frame_table = file == root.join("src/memory_profile/frames.rs");
+        let is_frame_table = name == "memory_profile/frames.rs";
         let mut check = |path: PathBuf| {
             if !registered.remove(&path) {
                 missing.push(format!("{} includes {}", file.display(), path.display()));

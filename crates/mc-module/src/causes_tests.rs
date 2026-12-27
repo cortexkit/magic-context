@@ -82,7 +82,9 @@ fn causes_are_only_built_in_their_ledger() {
         }
     }
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    scan(&root.join("src"));
+    for src in crate::embedded_text_tests::shipped_source_roots() {
+        scan(&src);
+    }
     scan(&root.join("tests"));
 }
 

@@ -1,4 +1,11 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+fn source_directories() -> Vec<(PathBuf, PathBuf)> {
+    crate::embedded_text_tests::shipped_source_roots()
+        .into_iter()
+        .map(|root| (root.clone(), root))
+        .collect()
+}
 
 use crate::context_db::ContextDb;
 use crate::sqlite_checkpoint::assert_readback;
@@ -167,7 +174,7 @@ pub(crate) fn production_strings(source: &str) -> Vec<String> {
 fn scanners() -> (regex::Regex, regex::Regex) {
     use regex::Regex;
     let text = Regex::new(r####"(?s)r###".*?"###|r##".*?"##|r#".*?"#|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])'|//[^\n]*|/\*.*?\*/"####).unwrap();
-    let test_items = Regex::new(r"(?m)^\s*#\[cfg\(test\)\]\s*(?:#\[[^\]\n]+\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:mod|fn|impl)\b[^;{]*[;{]").unwrap();
+    let test_items = Regex::new(r#"(?m)^\s*#\[cfg\((?:test|any\(test, feature = "test-support"\))\)\]\s*(?:#\[[^\]\n]+\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:mod|fn|impl)\b[^;{]*[;{]"#).unwrap();
     (text, test_items)
 }
 
@@ -241,13 +248,13 @@ fn rehearsal_support_files_are_imported_only_by_the_test_module() {
         }
     }
     assert!(!support.is_empty(), "no rehearsal support file was found");
-    let mut directories = vec![root.clone()];
-    while let Some(dir) = directories.pop() {
+    let mut directories = source_directories();
+    while let Some((source_root, dir)) = directories.pop() {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
-            let relative = crate::embedded_text_tests::relative_name(&root, &path);
+            let relative = crate::embedded_text_tests::relative_name(&source_root, &path);
             if path.is_dir() {
-                directories.push(path);
+                directories.push((source_root.clone(), path));
             } else if path.extension().is_some_and(|ext| ext == "rs")
                 && path != importer
                 && !rehearsal_support(&relative)
@@ -274,15 +281,14 @@ fn checkpoint_policy_is_the_only_raw_writable_open_for_existing_stores() {
     let alias =
         Regex::new(r"\bConnection\s+as\s+(\w+)|\btype\s+(\w+)\s*=\s*(?:rusqlite::)?Connection\s*;")
             .unwrap();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut directories = vec![root.clone()];
+    let mut directories = source_directories();
     let mut actual = Vec::new();
-    while let Some(dir) = directories.pop() {
+    while let Some((root, dir)) = directories.pop() {
         for entry in std::fs::read_dir(dir).unwrap() {
             let entry = entry.unwrap();
             let path = entry.path();
             if entry.file_type().unwrap().is_dir() {
-                directories.push(path);
+                directories.push((root.clone(), path));
             } else if path.extension().is_some_and(|ext| ext == "rs") {
                 let relative = path
                     .strip_prefix(&root)

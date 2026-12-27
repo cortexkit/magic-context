@@ -302,7 +302,12 @@ mod tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut files = Vec::new();
         let module = root.join("../mc-module");
-        let mut folders = vec![root.join("src"), module.join("src"), module.join("tests")];
+        let mut folders = vec![
+            root.join("src"),
+            root.join("../mc-db/src"),
+            module.join("src"),
+            module.join("tests"),
+        ];
         while let Some(folder) = folders.pop() {
             for entry in std::fs::read_dir(&folder).unwrap() {
                 let path = entry.unwrap().path();

@@ -1,7 +1,6 @@
 //! Quotes of a deleted chat in the history of kept memories, and what a
 //! retire leaves of the memories around them.
 
-use std::path::Path;
 use std::sync::{Arc, LazyLock};
 
 use cortexkit_role_compaction::read::SessionRef;
@@ -241,14 +240,10 @@ fn a_schema_qualified_insert_of_new_clause_evidence_is_not_a_copy() {
 /// quotes from it.
 #[test]
 fn no_writer_creates_clause_evidence_except_by_copying_it() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    crate::embedded_text_tests::rust_sources(&root, &mut files);
     let mut found = Vec::new();
     let mut copies = 0;
-    for file in files {
+    for (name, file) in crate::embedded_text_tests::shipped_rust_sources() {
         let text = crate::embedded_text_tests::source_text(&file);
-        let name = crate::embedded_text_tests::relative_name(&root, &file);
         for (copied, statement) in clause_evidence_writes(&name, &text) {
             if copied {
                 copies += 1;

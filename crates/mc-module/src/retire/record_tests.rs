@@ -5,8 +5,6 @@
 //! into a retired one's here. Project removal deletes a delegated stamp
 //! only along with its chat, after checking the preset and ownership.
 
-use std::path::Path;
-
 use cortexkit_role_compaction::read::SessionRef;
 
 use crate::context_db::ContextDb;
@@ -43,9 +41,6 @@ fn only_the_scoped_chat_erase_statement_can_mutate_an_existing_stamp() {
     const ERASE: &str =
         "DELETE FROM session_agent WHERE session = ?1 AND runner = ?2 AND harness = ?3
                         AND agent_id = ?4 AND role = ?5";
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    crate::embedded_text_tests::rust_sources(&root, &mut files);
     let writes = regex::Regex::new(
         r"(?is)\b(UPDATE(\s+OR\s+\w+)?|DELETE\s+FROM|REPLACE\s+INTO|INSERT\s+OR\s+REPLACE\s+INTO|(BEFORE|AFTER|INSTEAD\s+OF)\s+(INSERT|DELETE|UPDATE(\s+OF\s+[\w\s,]+)?)\s+ON|ALTER\s+TABLE|DROP\s+TABLE(\s+IF\s+EXISTS)?)\s+session_agent\b",
     )
@@ -57,9 +52,8 @@ fn only_the_scoped_chat_erase_statement_can_mutate_an_existing_stamp() {
     let mut found = Vec::new();
     let mut added = 0;
     let mut erased = 0;
-    for file in files {
+    for (name, file) in crate::embedded_text_tests::shipped_rust_sources() {
         let text = crate::embedded_text_tests::source_text(&file);
-        let name = crate::embedded_text_tests::relative_name(&root, &file);
         for hit in writes.find_iter(&text) {
             let statement = text[hit.start()..].split('"').next().unwrap();
             if name == "retire/rows.rs" && statement.split_whitespace().eq(ERASE.split_whitespace())

@@ -636,7 +636,7 @@ async fn the_memory_sink_rejects_a_yes_for_another_run_or_target() {
 
 #[test]
 fn only_the_check_can_create_an_approval_and_only_the_sinks_can_delete() {
-    use crate::embedded_text_tests::{production_source, relative_name, rust_sources, source_text};
+    use crate::embedded_text_tests::{production_source, shipped_rust_sources, source_text};
     let approval = include_str!("user_commands/delete_approval/confirmed.rs");
     let constructor = regex::Regex::new(r"\bNoteApproval\s*\{").unwrap();
     let memory_constructor = regex::Regex::new(r"\bapproved_by_operator_confirm\b").unwrap();
@@ -660,7 +660,7 @@ fn only_the_check_can_create_an_approval_and_only_the_sinks_can_delete() {
     );
     assert_eq!(memory_constructor.find_iter(affirmative_arm).count(), 1);
 
-    let writer = include_str!("memory_writes_person.rs");
+    let writer = include_str!("../../mc-db/src/memory_writes_person.rs");
     let purge_calls = regex::Regex::new(r"\bpurge\s*\(").unwrap();
     assert_eq!(
         purge_calls.find_iter(writer).count(),
@@ -668,16 +668,12 @@ fn only_the_check_can_create_an_approval_and_only_the_sinks_can_delete() {
         "only the replica tombstone and approved owner deletion may purge a memory"
     );
     assert_eq!(writer.matches("DELETE FROM memories").count(), 1);
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    rust_sources(&root, &mut files);
     let mut tombstone_sites = Vec::new();
     let mut approval_sites = Vec::new();
     let mut memory_approval_sites = Vec::new();
-    for path in files {
+    for (name, path) in shipped_rust_sources() {
         let text = source_text(&path);
         let source = production_source(&text);
-        let name = relative_name(&root, &path);
         if source.contains("purge_replica_tombstone") {
             tombstone_sites.push(name.clone());
         }

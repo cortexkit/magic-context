@@ -40,29 +40,30 @@ def allow_list():
     allow("Placement must recognize, move, and test the previous development filename.",
           f"{OLD}.db", ("scripts/place-ck-mc.sh", 1), ("scripts/restart-window.sh", 1),
           ("scripts/place-ck-mc.test.py", 8))
-    module("Startup refuses the previous filename and gives the exact recovery steps.",
-           f"{OLD}.db", ("src/storage_paths.rs", 6), ("tests/startup.rs", 2))
+    allow("Startup refuses the previous filename and gives the exact recovery steps.",
+          f"{OLD}.db", ("crates/mc-base/src/storage_paths.rs", 6), (MODULE + "tests/startup.rs", 2))
+    for suffix in ("move", "batch", "renumber", "rekey", "runner_move"):
+        allow("Persisted move and progress keys must still be readable after an upgrade.",
+              f"{OLD}_{suffix}:", ("crates/mc-db/src/metadata_keys.rs", 1))
     module("The content-addressed text reference is persisted in session state.",
            f'"{OLD}_text"', ("src/store_text.rs", 4))
     module("These storage goldens include the same persisted reference.",
            f'\\"{OLD}_text\\"', ("testdata/head-bytes-df3a14aa.json", 3),
            ("testdata/head-bytes-before-line.json", 3))
     module("The 0.49 plugin and CLI read the persisted session move marker.",
-           f"{OLD}_move:", ("src/move_in.rs", 1), ("src/rekey/rekey_tests.rs", 1),
+           f"{OLD}_move:", ("src/rekey/rekey_tests.rs", 1),
            ("tests/broca_move_tests.rs", 4), ("tests/scenarios.rs", 2),
            ("tests/support/lifecycle_scenarios.rs", 2))
     module("Offline moves and agent installs resume from these persisted batch rows.",
-           f"{OLD}_batch:", ("src/move_batches.rs", 1), ("src/move_in/lock_tests.rs", 1),
+           f"{OLD}_batch:", ("src/move_in/lock_tests.rs", 1),
            ("src/move_in/writer_tests.rs", 1), ("src/agent_data/crash_tests.rs", 1),
            ("src/agent_data/install_lock_tests.rs", 1))
     module("Offline moves use the persisted renumber record to resume without renumbering twice.",
-           f"{OLD}_renumber:", ("src/move_renumber.rs", 1), ("src/move_renumber/tests.rs", 1),
+           f"{OLD}_renumber:", ("src/move_renumber/tests.rs", 1),
            ("src/move_in/writer_tests.rs", 1), ("tests/move_in_left_out.rs", 1),
            ("tests/support/lifecycle_scenarios.rs", 1))
     module("An interrupted offline rekey uses its persisted progress record.",
-           f"{OLD}_rekey:", ("src/move_in.rs", 1), ("src/move_in/writer_tests.rs", 1))
-    module("An interrupted runner move resumes from its persisted progress record.",
-           f"{OLD}_runner_move:", ("src/move_in/runner.rs", 1))
+           f"{OLD}_rekey:", ("src/move_in/writer_tests.rs", 1))
     module("These SQL assertions look for the persisted move records by their common prefix.",
            f"key LIKE '{OLD}_%", ("tests/move_in_opencode.rs", 1), ("tests/move_in_pi.rs", 1))
     module("The local agent-data undo image keeps its existing field and format.",

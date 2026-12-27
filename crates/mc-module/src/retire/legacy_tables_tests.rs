@@ -128,9 +128,8 @@ async fn a_retire_deletes_on_a_store_with_the_historic_tables_and_on_one_without
 /// test until the fence covers its table.
 #[test]
 fn no_rust_code_writes_the_historic_tables_that_hold_chat_text() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut writers = Vec::new();
-    let mut stack = vec![root.clone()];
+    let mut stack = crate::embedded_text_tests::shipped_source_roots().to_vec();
     while let Some(dir) = stack.pop() {
         for entry in std::fs::read_dir(&dir).unwrap() {
             let path = entry.unwrap().path();
@@ -158,10 +157,7 @@ fn no_rust_code_writes_the_historic_tables_that_hold_chat_text() {
                         || text.contains(&format!("{verb}{table}VALUES"))
                         || text.contains(&format!("{verb}{table}SELECT"))
                     {
-                        writers.push(format!(
-                            "{}: {verb} {table}",
-                            crate::embedded_text_tests::relative_name(&root, &path)
-                        ));
+                        writers.push(format!("{}: {verb} {table}", path.display()));
                     }
                 }
             }
