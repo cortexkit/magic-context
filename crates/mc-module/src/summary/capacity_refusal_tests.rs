@@ -283,3 +283,55 @@ async fn terminal_continuation_result_reselects_then_uses_the_caller_floor() {
     assert_eq!(*client.cancelled.lock().unwrap(), 0);
     assert_absolute_floor(&refusal, CAPTURE_CALLER_NEXT_MS);
 }
+
+/// Model Runner gave two of these refusals another code. The summary answers
+/// both codes the same: it waits, and nothing is counted as a failure.
+#[tokio::test(start_paused = true)]
+async fn a_renamed_account_refusal_is_the_same_wait() {
+    let read = |set: &str, case: &str, method: &str| {
+        let path = format!(
+            "{}/testdata/broca-account-refusals-v1/{set}/{case}.{method}.json",
+            env!("CARGO_MANIFEST_DIR"),
+        );
+        std::fs::read(&path).expect(&path)
+    };
+    for case in ["silent", "timeout", "busy"] {
+        for queued in [false, true] {
+            let mut seen = Vec::new();
+            for set in ["old", "new"] {
+                let client = without_alternate_route(if queued {
+                    let status: RunStatus = read_reply(&read(set, case, "run.status")).unwrap();
+                    Runner::ended(
+                        RunResult::new("r1", states::ERROR).with_error(status.error.unwrap()),
+                    )
+                } else {
+                    let client = Runner::ended(RunResult::new("r1", states::ACTIVE));
+                    client.send_answers.lock().unwrap().push_back(Err(
+                        crate::transport::send_refusal_from_wire_for_test(&read(
+                            set,
+                            case,
+                            "session.send",
+                        )),
+                    ));
+                    client
+                });
+                let error = run(&client, None, &account_wait_send_tests::job())
+                    .await
+                    .expect_err("the summary did not finish");
+                let refusal = wait(error);
+                println!(
+                    "REPLAY {case} queued={queued} {set}: {} {} ms, selects {}, sends {}, {:?}",
+                    refusal.code,
+                    refusal.until_ms - refusal.at_ms,
+                    client.selects.lock().unwrap(),
+                    client.sends.lock().unwrap(),
+                    client.reports.lock().unwrap(),
+                );
+                assert_eq!(*client.reports.lock().unwrap(), [Outcome::Cancelled]);
+                assert_eq!(*client.sends.lock().unwrap(), 1);
+                seen.push(refusal.until_ms - refusal.at_ms);
+            }
+            assert_eq!(seen[0], seen[1], "{case} queued={queued}");
+        }
+    }
+}

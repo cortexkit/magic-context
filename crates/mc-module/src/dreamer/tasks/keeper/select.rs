@@ -184,7 +184,7 @@ fn read_candidates(conn: &Connection, night: &Night<'_>) -> Result<Vec<Candidate
 }
 
 fn ranked(db: &ContextDb, night: &Night<'_>) -> Result<Vec<i64>, String> {
-    let candidates = db.with_connection(|conn| read_candidates(conn, night))?;
+    let candidates = db.with_search_reader(|conn, _| read_candidates(conn, night))?;
     let date = night.date.to_string();
     // Hash files outside the store lock so the nightly check does not delay
     // other database users while it reads the worktrees.

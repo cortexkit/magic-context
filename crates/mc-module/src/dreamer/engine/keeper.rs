@@ -861,6 +861,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(fixture.mirror());
     }
 
+    /// The reads that show a session its memories take long in a large store.
+    /// They must not hold the connection that every chat waits for.
+    #[tokio::test]
+    async fn a_keepers_long_reads_leave_the_shared_connection_free() {
+        use std::sync::mpsc::channel;
+        const WAIT: Duration = Duration::from_secs(60);
+
+        let fixture = KeeperFixture::new(240);
+        let mut client = Client::new(&["p/a"], &[]);
+        client.plans = vec!["ra"];
+        client.catalog = Ok(vec![("read", &["code.read/v1"])]);
+        client
+            .send_errors
+            .get_mut()
+            .unwrap()
+            .push_back(crate::summary::placement_tests::direct_refusal());
+        let mut pause = fixture.db.pause_next_search_read();
+        let db = fixture.db.clone();
+        let other = std::thread::spawn(move || {
+            for read in ["the night's choice", "the chats", "the session's memories"] {
+                pause.reached.recv_timeout(WAIT).expect(read);
+                let (done, answered) = channel();
+                let shared = db.clone();
+                std::thread::spawn(move || {
+                    shared.with_connection(|_| ());
+                    let _ = done.send(());
+                });
+                answered.recv_timeout(WAIT).expect(read);
+                let next = db.pause_next_search_read();
+                pause.release.send(()).unwrap();
+                pause = next;
+            }
+        });
+        let _ = fixture.run(&Arc::new(client)).await;
+        other.join().expect("a read held the shared connection");
+        let _ = std::fs::remove_dir_all(fixture.mirror());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_keeper_whose_spending_approval_changed_waits_for_its_next_night() {
         let fixture = KeeperFixture::new(240);

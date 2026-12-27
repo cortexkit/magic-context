@@ -557,6 +557,14 @@ impl Session {
         })
     }
 
+    /// A long read of a project's memories and chats, in one read transaction
+    /// on a connection of its own. Every chat waits for the shared one.
+    fn read<T>(&self, read: impl FnOnce(&Connection) -> Result<T, String>) -> Result<T, String> {
+        self.db
+            .with_keeper_search_reader_until(self.deadline.into_std(), |conn, _| read(conn))
+            .ok_or("no read connection was free before the keeper session's deadline")?
+    }
+
     pub(crate) async fn prepare<C: RunnerClient>(
         &self,
         client: &C,
@@ -578,7 +586,7 @@ impl Session {
             .await?;
         }
         let handoff = tools::reader_handoff(client, child, reader, self.deadline).await?;
-        let history = self.db.with_connection(|conn| match &self.bench {
+        let history = self.read(|conn| match &self.bench {
             Some(bench) => bench.history(conn, &self.pass.project),
             None => History::for_keeper(conn, &self.pass.project),
         })?;
@@ -605,16 +613,15 @@ impl Session {
                 shown,
                 missing,
                 ..
-            } = self.db.with_connection(|conn| {
+            } = self.read(|snapshot| {
                 // Read blocks and the revisions they show from the same
                 // snapshot, including the neighbours that can be survivors.
-                let snapshot = conn.unchecked_transaction().map_err(display)?;
                 // A planned row can turn protected, inactive or proposed while
                 // its cohort waits; production drops it here before it is
                 // shown. Bench cohorts are fixed and read a frozen store.
                 if !started && !self.is_bench() {
                     let eligible = super::select::eligible_ids(
-                        &snapshot,
+                        snapshot,
                         &self.pass.project,
                         crate::memory_writes::now_ms(),
                         &ids,
@@ -624,7 +631,7 @@ impl Session {
                     ids.retain(|id| eligible.contains(id));
                 }
                 blocks(
-                    &snapshot,
+                    snapshot,
                     &self.pass.project,
                     &self.options,
                     self.bench.as_deref(),
