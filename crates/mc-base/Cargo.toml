@@ -32,7 +32,7 @@ subc-protocol = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
-tracing-subscriber = { version = "0.3", optional = true }
+tracing-subscriber = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 nix = { workspace = true, features = ["time"] }
@@ -47,4 +47,4 @@ windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem", "Win32
 filetime = { workspace = true }
 futures-util = { workspace = true, features = ["async-await"] }
 tokio = { workspace = true, features = ["process", "test-util"] }
-tracing-subscriber = "0.3"
+tracing-subscriber = { workspace = true }
