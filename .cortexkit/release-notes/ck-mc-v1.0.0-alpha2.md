@@ -18,6 +18,7 @@
 - **A spending limit holds back only what it covers.** Summaries and nightly tasks that hit a limit use another model that you allow, or wait until the limit has room. They no longer ask you in the night.
 - **Exact reasons instead of one English sentence.** When something in the Context pane, in Memories or in a search isn't there, the module now says why. The apps show it in your language from their next version on.
 - **Search and clean-up are faster in long chats and large projects,** and the module writes much less to the disk.
+- **The nightly review no longer holds up chats.** While it read a large project, answers of other chats could wait for seconds.
 - **After a restart or a crash more goes on by itself:** a wrap-up that waited, a summary whose answer was already there, a nightly task that was cut off, and one faulty chat no longer stops the others.
 
 ## Fixed
