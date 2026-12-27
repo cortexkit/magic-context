@@ -319,8 +319,13 @@ impl Fixture {
     /// Finish the search and app checkpoint work before measuring a quiet
     /// period, so neither can delay freeing or reset its timer.
     async fn drain_quiet_work(&self) {
-        self.module.search_idle(self.key()).await.unwrap();
-        self.module.flush_app_snapshots().await;
+        // Indexing and saving run on real threads. While the runtime only
+        // waits for one, the paused clock would jump to the quiet deadline.
+        crate::embedding::circuit_tests::without_auto_advance("quiet work", async {
+            self.module.search_idle(self.key()).await.unwrap();
+            self.module.flush_app_snapshots().await;
+        })
+        .await;
     }
 
     async fn drain_quiet_prerequisites(&self) {
