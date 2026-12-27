@@ -76,22 +76,6 @@ async fn retries_without_an_answer_for_sixty_seconds_but_does_not_retry_a_stoppe
 fn truncated_fonso_row_logs_the_counts_and_keeps_unnamed_fonsos() {
     use cortexkit_restore::plan::{LostHere, Plan, PlanModule};
     use cortexkit_restore::run::restore_document_sha256;
-    use std::{
-        io,
-        sync::{Arc, Mutex},
-    };
-
-    struct Writer(Arc<Mutex<Vec<u8>>>);
-    impl io::Write for Writer {
-        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-            self.0.lock().unwrap().extend(data);
-            Ok(data.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
 
     let mut plan = Plan::default();
     plan.backup.commit_hash = "a".repeat(64);
@@ -110,19 +94,10 @@ fn truncated_fonso_row_logs_the_counts_and_keeps_unnamed_fonsos() {
         "op": "restore.run", "state": "running", "run": "rr_fixture", "plan": plan,
         "plan_sha256": digest, "step": {"module": crate::MODULE_ID, "phase": "start"}
     });
-    let log = Arc::new(Mutex::new(Vec::new()));
-    let writer = Arc::clone(&log);
-    let subscriber = tracing_subscriber::fmt()
-        .without_time()
-        .with_ansi(false)
-        .with_writer(move || Writer(Arc::clone(&writer)))
-        .finish();
-    let lost = tracing::subscriber::with_default(subscriber, || {
-        lost_fonsos(response, "rr_fixture", crate::MODULE_ID)
-    });
+    let (lost, log) =
+        crate::test_log::logged(|| lost_fonsos(response, "rr_fixture", crate::MODULE_ID));
     assert_eq!(lost.len(), 200);
     assert!(!lost.contains("fon_240"));
-    let log = String::from_utf8(std::mem::take(&mut *log.lock().unwrap())).unwrap();
     assert!(
         log.contains("lists more lost Fonsos than it names"),
         "{log}"

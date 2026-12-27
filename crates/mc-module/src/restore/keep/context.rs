@@ -10,6 +10,9 @@ use super::plan::{self, Chat, Plan};
 use super::records::{self, NumbersReceipt};
 use super::{sharing, Progress, Result};
 
+pub(super) const IMPORT_RECORDS: &str = "mc_import_records";
+pub(super) const IMPORT_REPLIES: &str = "mc_import_replies";
+
 pub(super) fn project_notes(
     conn: &mut Connection,
     key: &str,
@@ -159,14 +162,14 @@ pub(super) fn chat(
     }
     // A completed import remains complete, but an interrupted import has
     // runner-side work this store cannot safely resume from a restore.
-    let columns = snapshot::columns_of(conn, "mc_import_records")?;
+    let columns = snapshot::columns_of(conn, IMPORT_RECORDS)?;
     conn.prepare_cached(&format!(
         "INSERT INTO main.mc_import_records ({columns})
          SELECT {columns} FROM import_source.mc_import_records
             WHERE destination_harness = ?1 AND destination_session = ?2 AND state = 'done'",
     ))?
     .execute(args)?;
-    let columns = snapshot::columns_of(conn, "mc_import_replies")?;
+    let columns = snapshot::columns_of(conn, IMPORT_REPLIES)?;
     conn.prepare_cached(&format!(
         "INSERT INTO main.mc_import_replies ({columns})
          SELECT {columns} FROM import_source.mc_import_replies p
