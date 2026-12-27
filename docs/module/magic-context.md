@@ -113,7 +113,9 @@ Some features depend on the chat, not the platform:
 
 A CortexKit backup brings back the Magic Context memories, notes, and chat history it saved, along with the links to your projects. A chat stays quiet until you write in it again. A wrap-up that was waiting is stopped; start it again if you still want it. Missed nightly tasks wait for their next normal time, and notices from the backup don't go out before then. A deletion you already approved can still finish.
 
-If a chat, memory, or note is also in the backup, it comes back as it was in the backup. Anything you added to it here since then stays only in the undo folder. Work made only on this computer is kept when it can be read and copied. Work that can’t be read or copied is left in the undo folder, which is kept for 30 days.
+If one of your agents (a Fonso) moved here from the computer that made the backup and a chat it owns here is also in the backup, bring the backup back on a computer without that Fonso.
+
+Otherwise, if a chat, memory, or note is also in the backup, it comes back as it was in the backup. Anything you added to it here since then stays only in the undo folder. Work made only on this computer is kept when it can be read and copied. Work that can’t be read or copied is left in the undo folder, which is kept for 30 days.
 
 If the restore says an update is needed, update Magic Context and try the restore again. The installed version can't read that backup yet.
 

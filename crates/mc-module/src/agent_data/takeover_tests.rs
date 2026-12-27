@@ -61,6 +61,66 @@ impl Machine {
     fn backup_baseline(&self, session: &str) -> Option<String> {
         restored_baseline::read(&self.conn(), HARNESS, session).unwrap()
     }
+
+    async fn confirm_restored_view(&self, session: &str) {
+        use cortexkit_role_compaction::{
+            notice::{Conditions, NoticeRequest},
+            part::{Part, PartBody},
+            read::{Cursor, Entry, Role},
+            view::AppliedView,
+        };
+
+        let session = key(session);
+        let state = self
+            .module
+            .inner
+            .store
+            .as_ref()
+            .unwrap()
+            .load(&session)
+            .unwrap();
+        let view = &state
+            .unconfirmed
+            .last()
+            .expect("Setup offered a valid view")
+            .view;
+        let entry = self
+            .shared
+            .transcript
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .unwrap_or_else(|| {
+                Entry::new(
+                    1,
+                    "m1",
+                    Role::User,
+                    1,
+                    vec![Part::new(
+                        "p",
+                        PartBody::Text {
+                            text: "Continue the chat".into(),
+                        },
+                    )],
+                )
+            });
+        let conditions = Conditions::new(
+            ModelRef::new("test", "model"),
+            100_000,
+            1000,
+            ProviderRules::new(SignedParts::None, EditCost::Suffix),
+        );
+        let mut confirm = NoticeRequest::new(1, conditions).with_newest(Cursor::new(
+            entry.ordinal,
+            entry.mid.clone(),
+            entry.digest.clone(),
+        ));
+        confirm.entries.push(entry);
+        confirm.applied_view = Some(AppliedView::new(view.version, view.checksum.clone()));
+        self.module.notice(&session, confirm).unwrap();
+        self.module.idle(&session).await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -153,6 +213,9 @@ async fn untouched_restored_chats_are_at_cut_but_new_rows_are_advanced() {
         assert_eq!(b.backup_baseline(session), None);
         assert_eq!(b.gate(session), Ok(()));
     }
+    assert!(b.backup_baseline("s2").is_some());
+    crate::retire::delete::erase_chat(&mut b.conn(), "s2", HARNESS.to_owned(), None).unwrap();
+    assert_eq!(b.backup_baseline("s2"), None);
 }
 
 #[tokio::test]
@@ -229,6 +292,7 @@ async fn restoring_a_frozen_source_unreserves_its_facts_and_allows_use_and_a_new
     );
     a.setup("s1").unwrap();
     a.assert_setup_read("s1").await;
+    a.confirm_restored_view("s1").await;
     a.op("prepare", BACK, &["s1"]).await.unwrap();
 }
 
@@ -312,7 +376,7 @@ async fn interrupted_install(at: &str, missing: bool) {
             .map(|ordinal| {
                 Entry::new(
                     ordinal,
-                    &format!("m{ordinal}"),
+                    format!("m{ordinal}"),
                     Role::User,
                     ordinal,
                     vec![Part::new(
@@ -333,6 +397,7 @@ async fn interrupted_install(at: &str, missing: bool) {
                 > 0
         );
         assert!(b.fingerprint("s1").rows > 0);
+        b.confirm_restored_view("s1").await;
         b.send_out(BACK, &["s1"]).await;
         return;
     }
