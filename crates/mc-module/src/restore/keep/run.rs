@@ -37,9 +37,6 @@ pub async fn ask<E: std::fmt::Display, F: Future<Output = Result<Value, E>>>(
 }
 
 fn lost_fonsos(reply: Value, run: &str, module: &str) -> BTreeSet<String> {
-    if reply["state"] != "running" || reply["run"] != run || reply["op"] != "restore.run" {
-        return BTreeSet::new();
-    }
     // The shared restore crate cannot decode a plan with a deletion row
     // without IDs. Check for that case so we can log why all Fonsos stay.
     if reply["plan"]["modules"]
@@ -61,8 +58,13 @@ fn lost_fonsos(reply: Value, run: &str, module: &str) -> BTreeSet<String> {
             return BTreeSet::new();
         }
     };
-    let Ok((plan, step)) = reply.verify_step_for(run, module) else {
-        return BTreeSet::new();
+    // This also checks that the answer is about our run, and that it is running.
+    let (plan, step) = match reply.verify_step_for(run, module) {
+        Ok(verified) => verified,
+        Err(error) => {
+            tracing::warn!(%error, "ck-mc: the restore plan could not be read; keeping all local Fonsos");
+            return BTreeSet::new();
+        }
     };
     if step.phase != Phase::Start {
         return BTreeSet::new();

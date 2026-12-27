@@ -406,6 +406,14 @@ fn kept_memories_and_notes_take_backup_duplicates_and_remap_other_rows() {
 fn kept_chat_retains_its_owner_storage_name_and_import_bookkeeping() {
     let f = Fixture::new();
     seed(&f);
+    // What a cut import had begun at the runner can't be gone on with here.
+    db(&f.undo)
+        .execute(
+            "INSERT INTO mc_import_records(source_harness,source_session,destination_harness,destination_session,state)
+             VALUES ('pi','import-cut','pi','chat-local','in_progress')",
+            [],
+        )
+        .unwrap();
     let (context, _) = f.finish();
     context.with_connection(|db| {
         let agent: String = db.query_row("SELECT agent_id FROM session_agent WHERE session='chat-local'", [], |r| r.get(0)).unwrap();
@@ -414,6 +422,8 @@ fn kept_chat_retains_its_owner_storage_name_and_import_bookkeeping() {
         assert_eq!(storage, ("opencode2".into(), "chat-before-switch".into()));
         let import: String = db.query_row("SELECT state FROM mc_import_records WHERE source_session='import-original'", [], |r| r.get(0)).unwrap();
         assert_eq!(import, "done");
+        let imports: i64 = db.query_row("SELECT count(*) FROM mc_import_records", [], |r| r.get(0)).unwrap();
+        assert_eq!(imports, 1);
         let origin: String = db.query_row("SELECT m.content FROM mc_import_origins o JOIN memories m ON m.id=CAST(o.destination_key AS INTEGER) WHERE o.source_key='old:memory'", [], |r| r.get(0)).unwrap();
         assert_eq!(origin, "Old local memory");
     });
