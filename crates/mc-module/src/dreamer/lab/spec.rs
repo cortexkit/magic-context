@@ -76,8 +76,7 @@ fn service_tier<'de, D: Deserializer<'de>>(
     })
 }
 
-/// The runner's plan needs a number, so this is one no session reaches.
-pub(crate) const UNCAPPED_STEPS: u64 = 100_000;
+pub(crate) use crate::routing::UNCAPPED_STEPS;
 
 fn no_step_limit() -> u64 {
     UNCAPPED_STEPS

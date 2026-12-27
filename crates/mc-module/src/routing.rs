@@ -30,6 +30,9 @@ pub const SUMMARY_CONSUMER: &str = "magic-context.summary";
 /// around it and the reply.
 pub const SUMMARY_CONTEXT_WINDOW: u64 = 64_000;
 
+/// The runner's plan needs a number, so this is one no session reaches.
+pub(crate) const UNCAPPED_STEPS: u64 = 100_000;
+
 /// The routing consumers ck-mc owns, for its manifest's
 /// `role_declarations["routing/v1"]` slot: summaries run tool-free on the
 /// session's own runner, at [`SUMMARY_IQ`]; each dreamer task kind has a
@@ -198,7 +201,7 @@ pub const DREAM_DEMANDS: &[DreamDemand] = &[
         iq: 60,
         context_window: 200_000,
         reads_code: true,
-        max_steps: crate::dreamer::lab::UNCAPPED_STEPS,
+        max_steps: UNCAPPED_STEPS,
     },
     DreamDemand {
         kind: "refresh-primers",
