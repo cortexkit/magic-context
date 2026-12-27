@@ -1,0 +1,1 @@
+{"code":"spend_limit_reached","message":"A spending limit stopped this request.","detail":{"limit":{"limit_nanos":200000000,"period":"day","reason":"totals_unsynced","resets_at_ms":1900000300000,"scope":"overall","spent_nanos":200000000}}}

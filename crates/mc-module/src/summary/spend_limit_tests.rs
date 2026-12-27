@@ -424,6 +424,54 @@ async fn recorded_refusals_at_the_limit_hold_the_summary() {
     }
 }
 
+/// The same for Model Runner (`testdata/broca-refused-spend-limit-v1`): the
+/// send refused at once, given back from the queue, and the run ended after
+/// a paid step. Unreadable totals are over long before the limit's reset.
+#[tokio::test(start_paused = true)]
+async fn model_runners_recorded_refusals_at_the_limit_hold_the_summary() {
+    fn recorded(name: &str) -> Value {
+        let path = format!(
+            "{}/testdata/broca-refused-spend-limit-v1/{name}.json",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let body = std::fs::read(&path).unwrap_or_else(|error| panic!("{path}: {error}"));
+        serde_json::from_slice(&body).unwrap()
+    }
+    let result = |name: &str| -> RunResult { serde_json::from_value(recorded(name)).unwrap() };
+    for (set, until, ends) in [
+        ("limit", NOW + HOUR, 1_900_000_300_000),
+        ("unsynced", NOW + 5 * MINUTE, NOW + 5 * MINUTE),
+    ] {
+        let refusal = recorded(&format!("{set}.session.send.refusal"));
+        let mut refused = ClientError::refused(refusal["code"].as_str().unwrap(), "refused");
+        refused.detail = Some(refusal["detail"].clone());
+        let given_back: SendReply =
+            serde_json::from_value(recorded(&format!("{set}.queued.session.send_status"))).unwrap();
+        let mut started = result(&format!("{set}.started.run.result"));
+        started.run_id = "r1".into();
+        for (case, send, ended) in [
+            ("refused", Some(Err(refused)), None),
+            (
+                "queued",
+                Some(Ok(given_back)),
+                Some(result(&format!("{set}.queued.run.result"))),
+            ),
+            ("started", None, Some(started)),
+        ] {
+            let client = runner(ended.unwrap_or_else(|| ended_at(NOW + 2 * HOUR)));
+            client.send_answers.lock().unwrap().extend(send);
+            let result = TEST_NOW_MS
+                .scope(NOW, run(&client, None, &account_wait_send_tests::job()))
+                .await;
+            let Err(SummaryError::AccountWait(wait)) = result else {
+                panic!("{set} {case}: no wait: {result:?}");
+            };
+            assert_eq!(wait.until_ms, until, "{set} {case}");
+            assert_eq!(wait.spend_limit().unwrap().ends_ms, ends, "{set} {case}");
+        }
+    }
+}
+
 /// The receipt alone says that a limit was reached. Which one stays unknown
 /// when the run's error can't be read, or is about something else.
 #[tokio::test(start_paused = true)]
