@@ -482,3 +482,37 @@ fn rows_that_got_the_ids_of_deleted_ones_are_cleared_too() {
         assert_eq!(texts(&db, key).0, json!({"items": [1]}), "{key}");
     }
 }
+
+/// A restored chat may be opened between the walk's look at a page and its
+/// write. The walk then starts again instead of saving a position behind rows
+/// that it must look at once more.
+#[test]
+fn a_position_taken_back_during_the_scan_is_not_moved_on() {
+    thread_local! {
+        static OPENING: std::cell::RefCell<Option<Connection>> = const { std::cell::RefCell::new(None) };
+    }
+    let (dir, db) = store();
+    db.with_connection(|conn| many(conn, 3, OLD, "read"));
+    let path = dir.path().join("mc.db");
+    let open = || crate::sqlite_checkpoint::open_context(&path, Default::default()).unwrap();
+    let (mut conn, opening) = (open(), open());
+    let before = NOW - DAY_MS;
+    let mut step = || batch(&mut conn, &WALKS[0], "[]", before, Duration::MAX).unwrap();
+    assert!(step().done);
+    db.with_connection(|conn| many(conn, 1, OLD, "later"));
+
+    // The walk has read its page when it finds the store locked.
+    opening.execute_batch("BEGIN IMMEDIATE").unwrap();
+    revisit_restored_chats(&opening).unwrap();
+    OPENING.set(Some(opening));
+    conn.busy_handler(Some(|_| {
+        let opening = OPENING.take().expect("the store is locked once");
+        opening.execute_batch("COMMIT").is_ok()
+    }))
+    .unwrap();
+    let mut step = || batch(&mut conn, &WALKS[0], "[]", before, Duration::MAX).unwrap();
+    let interrupted = step();
+    assert!(OPENING.take().is_none(), "the scan came before the write");
+    assert_eq!((interrupted.read, interrupted.done), (0, false));
+    assert_eq!(step().read, 4, "it starts at the first row again");
+}

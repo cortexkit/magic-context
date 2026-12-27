@@ -296,6 +296,34 @@ fn a_foreign_backup_refuses_overlapping_local_fonsos_without_touching_either_cop
     assert_eq!(bytes(&paths), before);
 }
 
+/// The chats of a backup in an older format are compared once it is upgraded.
+#[test]
+fn an_older_backup_with_a_local_fonso_is_refused_after_its_upgrade() {
+    let f = Fixture::new();
+    seed(&f);
+    fs::remove_file(f.backup.join("mc.db")).unwrap();
+    let mut old = db(&f.backup);
+    old.execute_batch(&crate::context_db::FRESH_SCHEMA.replace(":applied_at", "0"))
+        .unwrap();
+    crate::context_migrations::upgrade_through(
+        &mut old,
+        i64::from(crate::context_db::PLUGIN_SCHEMA_VERSION),
+        106,
+    )
+    .unwrap();
+    summary(&old, "chat-local", 2);
+    drop(old);
+    let undo = fs::read(f.undo.join("mc.db")).unwrap();
+    let refused = f.open(&BTreeSet::new(), |boundary| {
+        assert!(matches!(
+            boundary,
+            Boundary::ContextOpened | Boundary::StoresOpened
+        ));
+    });
+    assert!(refused.err().unwrap().contains("fonso_not_made_here"));
+    assert_eq!(fs::read(f.undo.join("mc.db")).unwrap(), undo);
+}
+
 #[test]
 fn overlapping_backups_allow_each_exception_without_replacing_the_backup() {
     for exception in ["this_computer", "released", "erased", "lost", "unowned"] {
