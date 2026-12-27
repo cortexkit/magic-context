@@ -57,6 +57,108 @@ async fn a_restored_joined_store_sends_its_pending_changes_as_the_new_computer()
     assert!(outbox(&restored).is_empty());
 }
 
+#[tokio::test]
+async fn keeping_memories_preserves_pending_changes_without_resharing_or_sending_backup_text() {
+    use cortexkit_restore::folder::{Handoff, Restored};
+    let hub = InMemoryHub::new();
+    let old = Computer::new(&hub, 1);
+    let peer = Computer::new(&hub, 2);
+    memory(&old, "pj-a", "Older backup text.");
+    old.sync().await;
+    peer.sync().await;
+    let backup = old.copy();
+    let only_shared = memory(&old, "pj-a", "Already shared and kept here.");
+    let only_pending = memory(&old, "pj-a", "Original text of the kept edit.");
+    old.sync().await;
+    peer.sync().await;
+    let shared_id = old.value::<String>(&format!(
+        "SELECT global_id FROM memories WHERE id={only_shared}"
+    ));
+    let edited_id = old.value::<String>(&format!(
+        "SELECT global_id FROM memories WHERE id={only_pending}"
+    ));
+    old.execute(&format!(
+        "UPDATE memories SET content='Pending edit kept here.' WHERE id={only_pending}"
+    ));
+    old.execute(
+        "UPDATE memories SET content='Losing pending edit.' WHERE content='Older backup text.'",
+    );
+    memory(&old, "pj-a", "Unshared memory kept here.");
+    peer.execute("UPDATE memories SET content='Newer text from the other computer.' WHERE content='Older backup text.'");
+    peer.sync().await;
+    let undo = old.copy();
+    let context = backup.path().join("mc.db");
+    let sessions = backup.path().join("sessions.db");
+    drop(crate::store::Store::open(&sessions).unwrap());
+    let handoff = Handoff::new(crate::MODULE_ID, vec![]).with_undo(undo.path().to_str().unwrap());
+    Restored::write(backup.path(), &handoff, 1).unwrap();
+    drop(crate::restore::open_at_test(&context, sessions, 2).unwrap());
+    let restored = Computer::open(&hub, 3, backup);
+    let sent_before = hub.messages().len();
+    assert_eq!(outbox(&restored).len(), 2);
+    restored.sync().await;
+    peer.follow_all().await;
+    assert_eq!(hub.messages().len() - sent_before, 2);
+    let expected = [
+        "Already shared and kept here.",
+        "Newer text from the other computer.",
+        "Pending edit kept here.",
+        "Unshared memory kept here.",
+    ];
+    assert_eq!(contents(&restored), expected);
+    assert_eq!(contents(&peer), expected);
+    for store in [&restored, &peer] {
+        assert_eq!(
+            store.value::<String>(
+                "SELECT global_id FROM memories WHERE content='Already shared and kept here.'"
+            ),
+            shared_id
+        );
+        assert_eq!(
+            store.value::<String>(
+                "SELECT global_id FROM memories WHERE content='Pending edit kept here.'"
+            ),
+            edited_id
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_kept_shared_memory_edit_waits_for_the_restored_stores_first_join() {
+    use cortexkit_restore::folder::{Handoff, Restored};
+    let hub = InMemoryHub::new();
+    let old = Computer::new(&hub, 1);
+    let peer = Computer::new(&hub, 2);
+    memory(&old, "pj-a", "The first shared version.");
+    old.sync().await;
+    peer.sync().await;
+    old.execute("UPDATE memories SET content='The version still waiting to go out.'");
+    let undo = old.copy();
+    let backup = tempfile::tempdir().unwrap();
+    let context = backup.path().join("mc.db");
+    let sessions = backup.path().join("sessions.db");
+    drop(crate::context_db::ContextDb::create_for_tests(&context).unwrap());
+    drop(crate::store::Store::open(&sessions).unwrap());
+    let handoff = Handoff::new(crate::MODULE_ID, vec![]).with_undo(undo.path().to_str().unwrap());
+    Restored::write(backup.path(), &handoff, 1).unwrap();
+    drop(crate::restore::open_at_test(&context, sessions, 2).unwrap());
+    let restored = Computer::open(&hub, 3, backup);
+    assert_eq!(
+        restored.value::<i64>("SELECT joined_at IS NULL FROM replica_state"),
+        1
+    );
+    assert_eq!(outbox(&restored).len(), 1);
+    let before = hub.messages().len();
+    restored.sync().await;
+    peer.follow_all().await;
+    assert_eq!(hub.messages().len(), before + 1);
+    assert_eq!(
+        contents(&restored),
+        ["The version still waiting to go out."]
+    );
+    assert_eq!(contents(&peer), ["The version still waiting to go out."]);
+}
+
 fn contents(computer: &Computer) -> Vec<String> {
     computer.texts("SELECT content FROM memories ORDER BY content")
 }

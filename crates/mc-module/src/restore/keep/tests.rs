@@ -1,0 +1,766 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use cortexkit_restore::folder::{Handoff, Restored, RestoredStatus};
+use cortexkit_role_compaction::read::SessionRef;
+use rusqlite::{params, types::Value, Connection};
+use serde_json::json;
+
+use crate::context_db::ContextDb;
+use crate::store::{Durable, Store};
+use crate::summary::head::Baseline;
+
+use super::super::startup::{open_at_with_lost, Boundary};
+use super::Boundary as Kept;
+
+const NOW: i64 = 1234567;
+const HARNESS: &str = "pi";
+const PROJECT: &str = "pj-restore";
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    backup: PathBuf,
+    undo: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let undo = dir.path().join("undo");
+        let backup = dir.path().join("backup");
+        for folder in [&backup, &undo] {
+            fs::create_dir(folder).unwrap();
+            drop(ContextDb::create_for_tests(&folder.join("mc.db")).unwrap());
+            drop(Store::open(&folder.join("sessions.db")).unwrap());
+        }
+        let f = Self {
+            _dir: dir,
+            backup,
+            undo,
+        };
+        Restored::write(
+            &f.backup,
+            &Handoff::new(crate::MODULE_ID, vec![])
+                .with_restore_run("rr_keep_fixture")
+                .with_undo(f.undo.to_str().unwrap()),
+            NOW as u64,
+        )
+        .unwrap();
+        f
+    }
+
+    fn open(
+        &self,
+        lost: &BTreeSet<String>,
+        reached: impl Fn(Boundary),
+    ) -> Result<(ContextDb, Store), String> {
+        open_at_with_lost(
+            &self.backup.join("mc.db"),
+            || Ok(self.backup.join("sessions.db")),
+            crate::MODULE_ID,
+            || NOW,
+            reached,
+            lost,
+        )
+    }
+
+    fn finish(&self) -> (ContextDb, Store) {
+        self.open(&BTreeSet::new(), |_| ()).unwrap()
+    }
+}
+
+fn db(folder: &Path) -> Connection {
+    crate::sqlite_checkpoint::open_context(&folder.join("mc.db"), Default::default()).unwrap()
+}
+
+fn memory(conn: &Connection, id: i64, scope: (&str, &str), text: &str, updated: i64) {
+    conn.execute(
+        "INSERT INTO memories(id, level, owner_id, category, origin_category, content, normalized_hash,
+             importance, first_seen_at, created_at, updated_at, last_seen_at)
+         VALUES (?1, ?2, ?3, 'swe:architecture', 'ARCHITECTURE', ?4, ?5, 65, 1, 2, ?6, 3)",
+        params![id, scope.0, scope.1, text, crate::memory_writes::normalized_hash(text), updated],
+    ).unwrap();
+}
+
+fn summary(conn: &Connection, chat: &str, sequence: i64) {
+    conn.execute(
+        "INSERT INTO compartments(session_id, sequence, start_message, end_message, start_message_id, end_message_id,
+             title, content, p1, importance, created_at, harness)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'Summary', 'The old chat summary.', 'p1', 60, 100, ?7)",
+        params![chat, sequence, sequence * 10, sequence * 10 + 9, format!("a{sequence}"), format!("b{sequence}"), HARNESS],
+    ).unwrap();
+}
+
+fn state() -> Durable {
+    Durable {
+        version: 74,
+        newest_applied: 73,
+        cut: Some(11),
+        reminder_counter: 97,
+        numbers_unknown_tags: BTreeSet::from([9, 15]),
+        queued: BTreeSet::from([("message-1".into(), "part-2".into())]),
+        baseline: Some(Arc::new(Baseline {
+            m0: "Applied long baseline. ".repeat(300).into(),
+            through_sequence: 1,
+            ..Default::default()
+        })),
+        ..Default::default()
+    }
+}
+
+fn seed(f: &Fixture) {
+    let old = db(&f.undo);
+    let backup = db(&f.backup);
+    memory(&old, 1, ("project", PROJECT), "Old local memory", 30);
+    memory(&old, 2, ("project", PROJECT), "Common memory", 40);
+    memory(&old, 3, ("workspace", "ws-restore"), "Workspace memory", 50);
+    memory(
+        &backup,
+        1,
+        ("project", PROJECT),
+        "Unrelated backup memory",
+        60,
+    );
+    memory(&backup, 7, ("project", PROJECT), "Common memory", 70);
+    old.execute_batch(
+        "UPDATE memories SET overrides_memory_id = 2, overrides_revision = 1, merged_from = '[2,3]' WHERE id = 1;
+         INSERT INTO memory_successor_links(source_id, successor_id, decision_key) VALUES (2,1,'restore-test');
+         INSERT INTO notes (type,status,content,harness,session_id,project_path,created_at,updated_at) VALUES
+          ('session','active','A chat note','pi','chat-local','pj-restore',4,5),
+          ('smart','active','Common project note','pi',NULL,'pj-restore',4,5),
+          ('smart','active','Local project note','pi',NULL,'pj-restore',7,8);
+         INSERT INTO primers (project_path, question, answer, created_at, updated_at)
+            VALUES ('pj-restore','What happened?','This happened.',8,9);
+         INSERT INTO chat_storage_names VALUES ('chat-local','pi','chat-before-switch','opencode2');
+         INSERT INTO session_agent VALUES ('runner','pi','chat-local','fon_alder','head',1);
+         INSERT INTO session_projects(session_id,harness,project_path,updated_at) VALUES ('chat-local','pi','pj-restore',1);
+         INSERT INTO mc_import_records(source_harness,source_session,destination_harness,destination_session,state,completed_at_ms)
+            VALUES ('pi','import-original','pi','chat-local','done',10);
+         INSERT INTO mc_import_origins VALUES ('pj-restore','memories','old:memory','1','import-test');",
+    ).unwrap();
+    backup.execute_batch(
+        "INSERT INTO notes (type, status, content, harness, project_path, created_at, updated_at)
+         VALUES ('smart','active','Common project note','pi','pj-restore',4,25);",
+    ).unwrap();
+    let store = Store::open(&f.undo.join("sessions.db")).unwrap();
+    for chat in ["chat-local", "quick"] {
+        summary(&old, chat, 1);
+        store
+            .save(&SessionRef::new("runner", HARNESS, chat), &state())
+            .unwrap();
+    }
+    store.with_connection_for_restore(|db| {
+        db.execute(
+            "INSERT INTO view_decisions VALUES ('runner','pi','chat-local',73,1,'{}')",
+            [],
+        )
+        .unwrap();
+    });
+}
+
+fn table(conn: &Connection, name: &str) -> Vec<Vec<Value>> {
+    let mut statement = conn.prepare(&format!("SELECT * FROM {name}")).unwrap();
+    let columns = statement.column_count();
+    let mut rows = statement
+        .query_map([], |row| {
+            (0..columns).map(|i| row.get::<_, Value>(i)).collect()
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    rows.sort_by_cached_key(|row| format!("{row:?}"));
+    rows
+}
+
+fn kept_tables(f: &Fixture) -> BTreeMap<String, Vec<Vec<Value>>> {
+    let context = db(&f.backup);
+    let sessions = Connection::open(f.backup.join("sessions.db")).unwrap();
+    let mut result = BTreeMap::new();
+    for name in [
+        "compartments",
+        "notes",
+        "primers",
+        "memories",
+        "memory_successor_links",
+        "memory_conflict_links",
+        "replica_ids",
+        "replica_outbox",
+        "session_moved_numbers",
+        "session_agent",
+        "session_projects",
+        "chat_storage_names",
+        "mc_import_records",
+        "mc_import_origins",
+        "mc_import_replies",
+        "context_store_meta",
+    ] {
+        result.insert(name.to_owned(), table(&context, name));
+    }
+    let mut tables = crate::store::session_tables(&sessions).unwrap();
+    tables.push("state_texts".into());
+    for name in tables {
+        result.insert(name.clone(), table(&sessions, &name));
+    }
+    result
+}
+
+#[test]
+fn kept_chat_retains_the_applied_head_summaries_notes_and_drop_state() {
+    let f = Fixture::new();
+    seed(&f);
+    let key = SessionRef::new("runner", HARNESS, "chat-local");
+    let (context, store) = f.finish();
+    let restored = store
+        .load(&key)
+        .expect("the runner can load its saved state");
+    assert_eq!(
+        serde_json::to_value(restored).unwrap(),
+        serde_json::to_value(state()).unwrap()
+    );
+    context.with_connection(|db| {
+        let summary: String = db
+            .query_row(
+                "SELECT content FROM compartments WHERE session_id = 'chat-local'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(summary, "The old chat summary.");
+        let note: String = db
+            .query_row(
+                "SELECT content FROM notes WHERE session_id = 'chat-local'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(note, "A chat note");
+    });
+    store.with_connection_for_restore(|db| {
+        assert_eq!(
+            table(db, "state_texts").len(),
+            1,
+            "both chats refer to the applied long text"
+        );
+        assert_eq!(
+            table(db, "view_decisions"),
+            [vec![
+                Value::Text("runner".into()),
+                Value::Text(HARNESS.into()),
+                Value::Text("chat-local".into()),
+                73.into(),
+                1.into(),
+                Value::Text("{}".into()),
+            ]]
+        );
+    });
+}
+
+#[test]
+fn quick_chat_without_context_is_kept_but_a_chat_in_either_backup_store_wins() {
+    let f = Fixture::new();
+    let old = Store::open(&f.undo.join("sessions.db")).unwrap();
+    let backup = Store::open(&f.backup.join("sessions.db")).unwrap();
+    let quick = SessionRef::new("runner", HARNESS, "session-only");
+    let has_context = SessionRef::new("runner", HARNESS, "exists-in-mc-db");
+    let has_session = SessionRef::new("runner", HARNESS, "exists-in-sessions-db");
+    for key in [&quick, &has_context, &has_session] {
+        old.save(key, &state()).unwrap();
+    }
+    backup.save(&has_session, &Durable::default()).unwrap();
+    summary(&db(&f.backup), &has_context.session, 1);
+    summary(&db(&f.undo), &has_session.session, 1);
+    drop((old, backup));
+    let (context, store) = f.finish();
+    assert_eq!(store.load(&quick).unwrap().newest_applied, 73);
+    assert!(store.load(&has_context).is_none());
+    assert_eq!(store.load(&has_session).unwrap().newest_applied, 0);
+    context.with_connection(|db| {
+        assert!(!db
+            .prepare("SELECT 1 FROM compartments WHERE session_id=?1")
+            .unwrap()
+            .exists([&has_session.session])
+            .unwrap());
+    });
+}
+
+#[test]
+fn carried_waiting_wrapup_is_stopped_without_changing_the_applied_view() {
+    let f = Fixture::new();
+    let old = Store::open(&f.undo.join("sessions.db")).unwrap();
+    let key = SessionRef::new("runner", HARNESS, "waits");
+    let mut before = state();
+    before.wrapup_target = Some(crate::session::wrapup::Target {
+        until: 11,
+        last_mid: "message-11".into(),
+        switch: false,
+    });
+    before.wrapup_retry = Some(Default::default());
+    old.save(&key, &before).unwrap();
+    drop(old);
+    let (_, store) = f.finish();
+    let after = store.load(&key).unwrap();
+    assert!(after.wrapup_target.is_none());
+    assert!(after.wrapup_retry.is_none());
+    assert_eq!(after.baseline, before.baseline);
+    assert_eq!(after.newest_applied, before.newest_applied);
+}
+
+#[test]
+fn kept_second_turn_facts_wait_without_a_move_reservation_or_an_old_send() {
+    let f = Fixture::new();
+    let source = db(&f.undo);
+    source.execute_batch(
+        "INSERT INTO memory_publications(publication_id,project_path,source_session_id,commit_order,committed_at)
+            VALUES ('local-pub','pj-restore','facts-only',1,20);
+         INSERT INTO memory_stage_attempts(stage_key,project_path,publication_id,run_attempt,stage,
+              session_id,harness,child_session_id,carrier,state,request_json,started_at)
+            VALUES ('first-turn','pj-restore','local-pub',1,'turn_one','facts-only','pi','child','runner','published','{}',1);
+         INSERT INTO memory_pending_facts(project_path,publication_id,fact_index,category,content,
+              anchor_known,state,fact_attempts,reserved_stage_key,mapping_json)
+            VALUES ('pj-restore','local-pub',0,'Decisions','Old in-flight fact',1,'in_flight',1,'old-second-turn','{}'),
+                   ('pj-restore','local-pub',1,'Decisions','Old waiting fact',1,'retryable',0,NULL,'{}');",
+    ).unwrap();
+    drop(source);
+    let (context, _) = f.finish();
+    let facts = context.with_connection(|db| {
+        let mut query = db
+            .prepare(
+                "SELECT state, reserved_stage_key FROM memory_pending_facts ORDER BY fact_index",
+            )
+            .unwrap();
+        query
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    });
+    assert_eq!(
+        facts,
+        [("retryable".into(), None), ("retryable".into(), None)]
+    );
+}
+
+#[test]
+fn kept_chat_cannot_change_a_memory_that_inherited_its_old_number() {
+    let f = Fixture::new();
+    seed(&f);
+    let (context, _) = f.finish();
+    context.with_connection(|db| {
+        crate::memory_profile::visibility::install_sql(db).unwrap();
+        let writer = crate::memory_writes::Writer {
+            harness: HARNESS,
+            session: "chat-local",
+            project: PROJECT,
+            authority: None,
+            line: None,
+        };
+        let answer = crate::memory_tool::run(
+            db,
+            &writer,
+            &json!({"action":"update","ids":[1],"content":"Wrong row"}),
+        );
+        assert!(
+            answer.is_err(),
+            "the two meanings must not be silently conflated: {answer:?}"
+        );
+        let content: String = db
+            .query_row("SELECT content FROM memories WHERE id=1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(content, "Unrelated backup memory");
+    });
+}
+
+#[test]
+fn kept_memories_and_notes_take_backup_duplicates_and_remap_other_rows() {
+    let f = Fixture::new();
+    seed(&f);
+    let (context, _) = f.finish();
+    context.with_connection(|db| {
+        let local: (i64, String, String, String, i64, i64, i64, i64, i64) = db.query_row(
+            "SELECT id,level,owner_id,category,importance,first_seen_at,created_at,updated_at,overrides_memory_id
+             FROM memories WHERE content='Old local memory'", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?)),
+        ).unwrap();
+        assert!(local.0 > 7);
+        assert_eq!((local.1.as_str(), local.2.as_str(), local.3.as_str(), local.4, local.5, local.6, local.7, local.8),
+            ("project", PROJECT, "swe:architecture", 65, 1, 2, 30, 7));
+        assert_eq!(table(db, "memory_successor_links"), [vec![7.into(), local.0.into(), Value::Text("restore-test".into())]]);
+        let duplicate = |table, text| db.query_row(&format!("SELECT count(*), max(updated_at) FROM {table} WHERE content=?1"), [text], |r| Ok((r.get::<_, i64>(0)?,r.get::<_, i64>(1)?))).unwrap();
+        assert_eq!(duplicate("memories", "Common memory"), (1, 70));
+        assert_eq!(duplicate("notes", "Common project note"), (1, 25));
+        assert_eq!(duplicate("notes", "Local project note"), (1, 8));
+        assert_eq!(table(db, "primers").len(), 1);
+    });
+}
+
+#[test]
+fn kept_chat_retains_its_owner_storage_name_and_import_bookkeeping() {
+    let f = Fixture::new();
+    seed(&f);
+    let (context, _) = f.finish();
+    context.with_connection(|db| {
+        let agent: String = db.query_row("SELECT agent_id FROM session_agent WHERE session='chat-local'", [], |r| r.get(0)).unwrap();
+        assert_eq!(agent, "fon_alder");
+        let storage: (String, String) = db.query_row("SELECT storage_harness,storage_session_id FROM chat_storage_names WHERE session_id='chat-local'", [], |r| Ok((r.get(0)?,r.get(1)?))).unwrap();
+        assert_eq!(storage, ("opencode2".into(), "chat-before-switch".into()));
+        let import: String = db.query_row("SELECT state FROM mc_import_records WHERE source_session='import-original'", [], |r| r.get(0)).unwrap();
+        assert_eq!(import, "done");
+        let origin: String = db.query_row("SELECT m.content FROM mc_import_origins o JOIN memories m ON m.id=CAST(o.destination_key AS INTEGER) WHERE o.source_key='old:memory'", [], |r| r.get(0)).unwrap();
+        assert_eq!(origin, "Old local memory");
+    });
+}
+
+#[test]
+fn approved_undo_deletions_omit_closed_chats_and_claimed_rows_without_replaying_work() {
+    let f = Fixture::new();
+    seed(&f);
+    name_test_agents(&f);
+    db(&f.undo).execute_batch(
+        r#"INSERT INTO retire_chats(session,agent_id,state,state_at) VALUES ('chat-local','fon_alder','deleting',1);
+           INSERT INTO project_removal_groups(removal_id,computer,group_id,scope,state,next_item,work_json) VALUES
+             ('removal','old','memories_local','this_computer','deleting',1,'[{"kind":"memories","id":3},{"kind":"memories","id":1}]'),
+             ('removal','old','notes','this_computer','deleting',0,'[{"kind":"notes","id":3}]');"#,
+    ).unwrap();
+    let (context, store) = f.finish();
+    assert!(store
+        .load(&SessionRef::new("runner", HARNESS, "chat-local"))
+        .is_none());
+    assert!(store
+        .load(&SessionRef::new("runner", HARNESS, "elm-chat"))
+        .is_some());
+    context.with_connection(|db| {
+        let absent = |sql| !db.prepare(sql).unwrap().exists([]).unwrap();
+        assert!(absent(
+            "SELECT 1 FROM memories WHERE content IN ('Old local memory','Alder''s memory')"
+        ));
+        assert!(!absent(
+            "SELECT 1 FROM memories WHERE content='Workspace memory'"
+        ));
+        assert!(absent(
+            "SELECT 1 FROM notes WHERE content='Local project note'"
+        ));
+        assert!(absent("SELECT 1 FROM retire_chats"));
+        assert!(absent("SELECT 1 FROM project_removal_groups"));
+    });
+}
+
+#[test]
+fn approved_backup_deletions_prevent_undo_from_bringing_back_the_closed_chat() {
+    let f = Fixture::new();
+    seed(&f);
+    db(&f.backup)
+        .execute(
+            "INSERT INTO project_removal_chats VALUES ('finished','backup','chat-local','done')",
+            [],
+        )
+        .unwrap();
+    let (context, store) = f.finish();
+    assert!(store
+        .load(&SessionRef::new("runner", HARNESS, "chat-local"))
+        .is_none());
+    assert!(store
+        .load(&SessionRef::new("runner", HARNESS, "quick"))
+        .is_some());
+    context.with_connection(|db| {
+        assert!(!db
+            .prepare("SELECT 1 FROM compartments WHERE session_id='chat-local'")
+            .unwrap()
+            .exists([])
+            .unwrap());
+        assert_eq!(
+            table(db, "project_removal_chats"),
+            [vec![
+                Value::Text("finished".into()),
+                Value::Text("backup".into()),
+                Value::Text("chat-local".into()),
+                Value::Text("done".into())
+            ]]
+        );
+    });
+}
+
+#[test]
+fn kept_rows_match_exactly_after_a_cut_between_each_pair_of_commits() {
+    let original = Fixture::new();
+    seed(&original);
+    drop(original.finish());
+    let expected = kept_tables(&original);
+    for boundary in [
+        Kept::List,
+        Kept::Memories,
+        Kept::ProjectNotes,
+        Kept::ContextChat(0),
+        Kept::SessionChat(0),
+        Kept::ContextChat(1),
+        Kept::SessionChat(1),
+        Kept::Done,
+    ] {
+        let f = Fixture::new();
+        seed(&f);
+        let cut = std::panic::catch_unwind(|| {
+            let _ = f.open(&BTreeSet::new(), |reached| {
+                if reached == Boundary::Kept(boundary) {
+                    std::panic::panic_any(boundary);
+                }
+            });
+        })
+        .unwrap_err();
+        assert_eq!(cut.downcast_ref::<Kept>(), Some(&boundary));
+        assert!(matches!(
+            Restored::status(&f.backup).unwrap(),
+            RestoredStatus::Pending { progress: Some(_) }
+        ));
+        drop(f.finish());
+        let actual = kept_tables(&f);
+        assert_eq!(
+            actual.keys().collect::<Vec<_>>(),
+            expected.keys().collect::<Vec<_>>()
+        );
+        for (name, rows) in &expected {
+            assert_eq!(&actual[name], rows, "table {name}, cut at {boundary:?}");
+        }
+    }
+}
+
+fn name_test_agents(f: &Fixture) {
+    let old = db(&f.undo);
+    memory(&old, 4, ("agent", "fon_alder"), "Alder's memory", 30);
+    memory(&old, 5, ("agent", "fon_elm"), "Elm's memory", 30);
+    old.execute(
+        "INSERT INTO session_agent VALUES ('runner','pi','elm-chat','fon_elm','head',1)",
+        [],
+    )
+    .unwrap();
+    Store::open(&f.undo.join("sessions.db"))
+        .unwrap()
+        .save(&SessionRef::new("runner", HARNESS, "elm-chat"), &state())
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn keeps_every_other_fonso_and_all_when_run_did_not_answer_running() {
+    use cortexkit_restore::plan::{LostHere, Plan, PlanModule};
+    use cortexkit_restore::run::restore_document_sha256;
+    use cortexkit_restore::What;
+    let mut plan = Plan::default();
+    plan.backup.commit_hash = "a".repeat(64);
+    plan.modules.push(PlanModule {
+        module: "entorhinal".into(),
+        lost_here: vec![LostHere::from_all(What::FONSOS, vec!["fon_alder".into()], None).unwrap()],
+        ..Default::default()
+    });
+    let digest = restore_document_sha256(&plan.canonical_bytes().unwrap());
+    let response = |state| {
+        json!({
+            "op": "restore.run", "state": state, "run": "rr_fixture", "plan": plan,
+            "plan_sha256": digest, "step": {"module": crate::MODULE_ID, "phase": "start"}
+        })
+    };
+    let ask = |answer| {
+        super::run::ask(Some("rr_fixture"), crate::MODULE_ID, |run, limit| {
+            assert_eq!(run, "rr_fixture");
+            assert_eq!(limit, std::time::Duration::from_secs(10));
+            std::future::ready(Ok::<_, &'static str>(answer))
+        })
+    };
+    let mut no_ids = response("running");
+    no_ids["plan"]["modules"][0]["lost_here"][0] = json!({
+        "what":"fonsos", "count":201, "ids_sha256":"a".repeat(64)
+    });
+    for (lost, alder_kept) in [
+        (ask(response("running")).await, false),
+        (ask(response("stopped")).await, true),
+        (ask(no_ids).await, true),
+        (
+            super::run::ask(Some("rr_fixture"), crate::MODULE_ID, |_, _| {
+                std::future::pending::<Result<serde_json::Value, &'static str>>()
+            })
+            .await,
+            true,
+        ),
+        (
+            super::run::ask(Some("rr_unknown"), crate::MODULE_ID, |_, _| {
+                std::future::ready(Err::<serde_json::Value, _>("run_unknown"))
+            })
+            .await,
+            true,
+        ),
+    ] {
+        let f = Fixture::new();
+        seed(&f);
+        name_test_agents(&f);
+        let (context, store) = f.open(&lost, |_| ()).unwrap();
+        assert_eq!(
+            store
+                .load(&SessionRef::new("runner", HARNESS, "chat-local"))
+                .is_some(),
+            alder_kept
+        );
+        for chat in ["elm-chat", "quick"] {
+            assert!(store
+                .load(&SessionRef::new("runner", HARNESS, chat))
+                .is_some());
+        }
+        context.with_connection(|db| {
+            let agent = |id| {
+                db.prepare("SELECT 1 FROM memories WHERE level='agent' AND owner_id=?1")
+                    .unwrap()
+                    .exists([id])
+                    .unwrap()
+            };
+            assert_eq!(agent("fon_alder"), alder_kept);
+            assert!(agent("fon_elm"));
+        });
+    }
+}
+
+fn files(folder: &Path) -> BTreeMap<String, Vec<u8>> {
+    fs::read_dir(folder)
+        .unwrap()
+        .map(|file| {
+            let path = file.unwrap().path();
+            (
+                path.file_name().unwrap().to_string_lossy().into_owned(),
+                fs::read(&path).unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn undo_bytes_do_not_change_for_an_old_context_and_committed_session_wal() {
+    let f = Fixture::new();
+    let old_path = f.undo.join("mc.db");
+    fs::remove_file(&old_path).unwrap();
+    let mut old = db(&f.undo);
+    old.execute_batch(&crate::context_db::FRESH_SCHEMA.replace(":applied_at", "0"))
+        .unwrap();
+    crate::context_migrations::upgrade_through(
+        &mut old,
+        i64::from(crate::context_db::PLUGIN_SCHEMA_VERSION),
+        106,
+    )
+    .unwrap();
+    memory(&old, 1, ("project", PROJECT), "Old-schema memory", 30);
+    drop(old);
+    let store = Store::open(&f.undo.join("sessions.db")).unwrap();
+    store
+        .with_connection_for_restore(|db| {
+            db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0")
+        })
+        .unwrap();
+    let key = SessionRef::new("runner", HARNESS, "wal-chat");
+    store.save(&key, &state()).unwrap();
+    let before = files(&f.undo);
+    assert!(before.contains_key("sessions.db-wal"));
+    let (context, restored) = f.finish();
+    assert_eq!(files(&f.undo), before);
+    assert!(restored.load(&key).is_some());
+    context.with_connection(|conn| {
+        assert!(conn
+            .prepare("SELECT 1 FROM memories WHERE content='Old-schema memory'")
+            .unwrap()
+            .exists([])
+            .unwrap())
+    });
+}
+
+#[test]
+fn unreadable_undo_store_is_skipped_but_its_other_store_is_kept() {
+    let f = Fixture::new();
+    seed(&f);
+    fs::write(f.undo.join("mc.db"), b"not SQLite").unwrap();
+    let before = files(&f.undo);
+    let (_, store) = f.finish();
+    assert!(store
+        .load(&SessionRef::new("runner", HARNESS, "chat-local"))
+        .is_some());
+    assert_eq!(files(&f.undo), before);
+}
+
+#[test]
+fn a_keep_write_failure_refuses_and_the_next_start_opens_nothing() {
+    let f = Fixture::new();
+    seed(&f);
+    db(&f.backup)
+        .execute_batch(
+            "CREATE TRIGGER deny_carried_summary BEFORE INSERT ON compartments
+         BEGIN SELECT RAISE(ABORT, 'cannot write carried summary'); END;",
+        )
+        .unwrap();
+    let error = f.open(&BTreeSet::new(), |_| ()).err().unwrap();
+    assert!(error.contains("cannot write carried summary"), "{error}");
+    assert_eq!(
+        Restored::status(&f.backup).unwrap(),
+        RestoredStatus::Refused {
+            code: "kept_not_written".into()
+        }
+    );
+    db(&f.backup)
+        .execute("DROP TRIGGER deny_carried_summary", [])
+        .unwrap();
+    let before = files(&f.backup);
+    let error = f
+        .open(&BTreeSet::new(), |_| {
+            panic!("a refusal must not open either store")
+        })
+        .err()
+        .unwrap();
+    assert!(error.contains("kept_not_written"));
+    assert_eq!(files(&f.backup), before);
+}
+
+#[test]
+#[ignore = "measures the cost of a seeded restore on the build host"]
+fn measure_keeping_1000_chats_20_summaries_and_5000_memories() {
+    let f = Fixture::new();
+    let mut old = db(&f.undo);
+    let tx = old.transaction().unwrap();
+    for id in 1..=5_000 {
+        memory(
+            &tx,
+            id,
+            ("project", &format!("pj-{}", id % 100)),
+            &format!("Memory {id}"),
+            30,
+        );
+    }
+    let store = Store::open(&f.undo.join("sessions.db")).unwrap();
+    for id in 0..1_000 {
+        let session = format!("chat-{id}");
+        for sequence in 1..=20 {
+            summary(&tx, &session, sequence);
+        }
+        tx.execute("INSERT INTO session_projects(session_id,harness,project_path,updated_at) VALUES (?1,?2,?3,1)", params![session,HARNESS,format!("pj-{}",id % 100)]).unwrap();
+        store
+            .save(&SessionRef::new("runner", HARNESS, session), &state())
+            .unwrap();
+    }
+    tx.commit().unwrap();
+    drop((old, store));
+    let started = std::time::Instant::now();
+    let (db, sessions) = f.finish();
+    eprintln!(
+        "Keeping 1,000 chats with 20 summaries each, and 5,000 memories in 100 projects: {:?}",
+        started.elapsed()
+    );
+    db.with_connection(|db| {
+        for (table, expected) in [("compartments", 20_000), ("memories", 5_000)] {
+            assert_eq!(
+                db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                expected
+            );
+        }
+    });
+    assert_eq!(
+        sessions.with_connection_for_restore(|db| db
+            .query_row("SELECT count(*) FROM sessions", [], |r| r.get::<_, i64>(0))
+            .unwrap()),
+        1_000
+    );
+}

@@ -2,6 +2,7 @@
 
 mod dreams;
 mod here;
+mod keep;
 mod keeper;
 mod notices;
 mod read_only;
@@ -11,6 +12,8 @@ mod startup;
 mod wrapups;
 
 pub use here::cli;
+pub use keep::run::{ask, unavailable as restore_run_not_in_sdk};
+pub(crate) use keep::KEPT_NOT_WRITTEN;
 pub(crate) use notices::held_before;
 pub(crate) use routes::HereRoutes;
 pub use stand_in::StandIn;

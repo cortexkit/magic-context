@@ -47,4 +47,5 @@ function_unknown = This version of { -context-and-memory-manager } can’t do th
 
 # Not a read: a backup was put back, but the module couldn't open its files. CortexKit then puts the files from before back.
 store_unreadable = { -context-and-memory-manager } couldn’t read its part of the backup, so what was here before stays.
+kept_not_written = { -context-and-memory-manager } couldn’t bring back the backup and keep the work you made here. Your previous data is kept.
     .help = Try an older backup.

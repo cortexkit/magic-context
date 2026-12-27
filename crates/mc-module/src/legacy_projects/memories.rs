@@ -688,6 +688,20 @@ impl ImportMemoryTable {
                     .map(Row)
             })
     }
+
+    /// The caller has checked that the memory isn't already present. Keep
+    /// its global id; the caller sets links once their targets have local ids.
+    pub(crate) fn restore(&self, conn: &Connection, source_id: i64) -> rusqlite::Result<i64> {
+        let row = self.source(conn, source_id)?;
+        let overrides = [
+            ("superseded_by_memory_id", Value::Null),
+            ("overrides_memory_id", Value::Null),
+            ("overrides_revision", Value::Null),
+            ("merged_from", Value::Null),
+        ];
+        insert_copy(conn, &self.0, &row, &overrides)
+            .map(|id| id.parse().expect("a memory copy has an integer id"))
+    }
 }
 
 /// Copy `sources`, memories of `from`, to `to` as new rows, with the rows

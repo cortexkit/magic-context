@@ -499,7 +499,7 @@ fn plan_steps(
         &incoming.rows,
         harness,
         session,
-        cut,
+        Some(cut),
         aliases,
     )?);
     Ok(steps)
@@ -510,13 +510,14 @@ fn insert_steps(
     rows: &Rows,
     harness: &str,
     session: &str,
-    cut: &str,
+    cut: Option<&str>,
     aliases: &HashMap<String, String>,
 ) -> Result<Vec<Step>, String> {
     let mut steps = Vec::new();
     for (table, rows) in MOVED.iter().zip(&rows.tables) {
         for row in rows {
             if table.name == moved_numbers::TABLE {
+                let cut = cut.expect("the move snapshot carries its number meanings");
                 steps.extend(numbers(conn, table, row, harness, session, cut, aliases)?);
             } else {
                 steps.push(insert(table, row, harness, session, cut, aliases));
@@ -524,6 +525,22 @@ fn insert_steps(
         }
     }
     Ok(steps)
+}
+
+/// Within the caller's transaction, add a chat that neither backup store
+/// had. No remote sender is waiting for these rows, so no move is recorded.
+pub(crate) fn restore_rows(
+    conn: &Connection,
+    rows: &Rows,
+    harness: &str,
+    session: &str,
+) -> Result<(), String> {
+    for step in insert_steps(conn, rows, harness, session, None, &HashMap::new())? {
+        conn.prepare_cached(&step.sql)
+            .and_then(|mut statement| statement.execute(params_from_iter(step.args)))
+            .map_err(|error| format!("{}: {error}", step.phase))?;
+    }
+    Ok(())
 }
 
 pub(super) fn session_args<'a>(
@@ -630,7 +647,7 @@ fn numbers(
     let left = moved_numbers::unclear_here(conn, memories).map_err(|error| error.to_string())?;
     row.insert("memories".into(), left.into());
     Ok([
-        insert(table, &row, harness, session, cut, aliases),
+        insert(table, &row, harness, session, Some(cut), aliases),
         Step {
             phase: format!("agent_data/clear/{}", table.name),
             sql: moved_numbers::DELETE_EMPTY.into(),
@@ -646,7 +663,7 @@ fn insert(
     row: &Map<String, Value>,
     harness: &str,
     session: &str,
-    cut: &str,
+    cut: Option<&str>,
     aliases: &HashMap<String, String>,
 ) -> Step {
     let state = table
@@ -707,7 +724,7 @@ fn insert(
                 "(SELECT COALESCE(MAX(commit_order), 0) + 1 FROM memory_publications)".to_owned()
             }
             Mark::Reassigned(Reassigned::FactState) => {
-                let state = if waiting {
+                let state = if waiting && cut.is_some() {
                     "in_flight"
                 } else {
                     state.expect("a decoded fact has a state")
@@ -725,11 +742,9 @@ fn insert(
                 moved_numbers::INSTALL_NOTES.to_owned()
             }
             Mark::Reassigned(Reassigned::Reservation) => {
-                args.push(if waiting {
+                args.push(cut.filter(|_| waiting).map_or(SqlValue::Null, |cut| {
                     SqlValue::Text(moved::reservation(cut))
-                } else {
-                    SqlValue::Null
-                });
+                }));
                 "?".to_owned()
             }
         };

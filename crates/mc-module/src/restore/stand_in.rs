@@ -172,3 +172,27 @@ impl ModuleHandler for StandIn {
             .await;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pending_backup_answers_health_and_refuses_a_bind() {
+        use subc_client_rs::{BindIdentity, RouteTarget};
+
+        let stand_in = StandIn::default();
+        assert_eq!(
+            stand_in.health().await.detail.as_deref(),
+            Some("bringing back a backup")
+        );
+        let bind = RouteBindRequest::new(
+            RouteHandle::detached(7, 1),
+            RouteTarget::ToolProvider {
+                module_id: crate::MODULE_ID.into(),
+            },
+            BindIdentity::new("test-runner", "test-chat"),
+        );
+        assert!(format!("{:?}", stand_in.on_bind(&bind).await).contains("restore_in_progress"));
+    }
+}

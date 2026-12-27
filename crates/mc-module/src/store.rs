@@ -794,6 +794,17 @@ fn open_sessions_file(path: &Path) -> rusqlite::Result<Connection> {
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self, String> {
+        Self::open_with_maintenance(path, true)
+    }
+
+    pub(crate) fn open_for_restore(path: &Path) -> Result<Self, String> {
+        // A retry can open a destination that already holds kept chats, and
+        // an old store may be opened in its private migration copy. Preserve
+        // the runner's decisions in both; ordinary starts still prune them.
+        Self::open_with_maintenance(path, false)
+    }
+
+    fn open_with_maintenance(path: &Path, prune: bool) -> Result<Self, String> {
         let lease = lock_store(path, false)?;
         let connection = open_sessions_file(path)
             .map_err(|error| format!("store {}: {error}", path.display()))?;
@@ -890,8 +901,10 @@ impl Store {
         if version < 8 {
             crate::app_read::persistence::migrate_compact_rows(&connection)?;
         }
-        prune_view_decisions(&connection, crate::app_read::now_ms())
-            .map_err(|error| format!("store {}: {error}", path.display()))?;
+        if prune {
+            prune_view_decisions(&connection, crate::app_read::now_ms())
+                .map_err(|error| format!("store {}: {error}", path.display()))?;
+        }
         connection
             .execute_batch(OWNER_ANSWERS_SCHEMA)
             .map_err(|error| error.to_string())?;
@@ -1316,6 +1329,13 @@ impl Store {
 
     pub(crate) fn stop_restored_wrapups(&self, now: i64) -> rusqlite::Result<usize> {
         crate::restore::stop_saved_wrapups(&mut self.lock(), now)
+    }
+
+    pub(crate) fn with_connection_for_restore<T>(
+        &self,
+        work: impl FnOnce(&mut Connection) -> T,
+    ) -> T {
+        work(&mut self.lock())
     }
 
     pub fn save(&self, key: &SessionRef, state: &Durable) -> Result<(), String> {

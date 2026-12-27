@@ -19,6 +19,7 @@ macro_rules! without_values {
             $(Definition::new(stringify!($code), $group, $about),)*
             PROJECT_WITHOUT_CHATS,
             RESTORED_STORE_UNREADABLE,
+            RESTORED_KEPT_NOT_WRITTEN,
         ]);
 
         $(pub(crate) fn $code() -> Entry {
@@ -52,6 +53,12 @@ const RESTORED_STORE_UNREADABLE: Definition = Definition::new(
     crate::restore::STORE_UNREADABLE,
     "disk",
     "The restored stores could not be opened or taken over. The restore did not start using them.",
+);
+
+const RESTORED_KEPT_NOT_WRITTEN: Definition = Definition::new(
+    crate::restore::KEPT_NOT_WRITTEN,
+    "disk",
+    "The backup couldn’t be restored without losing work you made on this computer. Your previous data is kept.",
 );
 
 pub(crate) fn project_without_chats(project: Option<&str>) -> Entry {

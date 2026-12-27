@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -8,7 +9,7 @@ use cortexkit_restore::What;
 
 use crate::{context_db, context_store_startup, storage_paths, store};
 
-use super::{dreams, read_only};
+use super::{dreams, keep, read_only};
 
 pub(crate) const STORE_UNREADABLE: &str = "store_unreadable";
 type Stores = (context_db::ContextDb, store::Store);
@@ -17,8 +18,18 @@ type Stores = (context_db::ContextDb, store::Store);
 pub struct Pending(Restored);
 
 impl Pending {
+    pub fn run(&self) -> Option<&str> {
+        self.0.handoff.undo.as_ref()?;
+        self.0.handoff.restore_run.as_deref()
+    }
+
     /// Open upgraded stores and finish the handoff after registration.
-    pub fn finish(self, context: &Path, stopping: impl Fn() -> bool) -> Result<Stores, String> {
+    pub fn finish(
+        self,
+        context: &Path,
+        lost: BTreeSet<String>,
+        stopping: impl Fn() -> bool,
+    ) -> Result<Stores, String> {
         finish_at(
             self.0,
             context,
@@ -26,6 +37,7 @@ impl Pending {
             crate::summary::account_wait::now_ms,
             |_| (),
             stopping,
+            &lost,
         )
     }
 }
@@ -36,6 +48,7 @@ pub(super) enum Boundary {
     StoresOpened,
     ContextTakenOver,
     SessionsTakenOver,
+    Kept(keep::Boundary),
 }
 
 #[cfg(test)]
@@ -46,8 +59,22 @@ pub(super) fn open_at(
     now: impl FnOnce() -> i64,
     reached: impl Fn(Boundary),
 ) -> Result<Stores, String> {
+    open_at_with_lost(context, sessions, module, now, reached, &BTreeSet::new())
+}
+
+#[cfg(test)]
+pub(super) fn open_at_with_lost(
+    context: &Path,
+    sessions: impl FnOnce() -> Result<PathBuf, String>,
+    module: &str,
+    now: impl FnOnce() -> i64,
+    reached: impl Fn(Boundary),
+    lost: &BTreeSet<String>,
+) -> Result<Stores, String> {
     match pending(context, module)? {
-        Some(Pending(restored)) => finish_at(restored, context, sessions, now, reached, || false),
+        Some(Pending(restored)) => {
+            finish_at(restored, context, sessions, now, reached, || false, lost)
+        }
         None => open_at_paths(context, &sessions()?),
     }
 }
@@ -142,7 +169,7 @@ pub fn pending(context: &Path, module: &str) -> Result<Option<Pending>, String> 
 }
 
 #[derive(Debug)]
-struct Stopped;
+pub(super) struct Stopped;
 
 impl std::fmt::Display for Stopped {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -159,13 +186,31 @@ fn finish_at(
     now: impl FnOnce() -> i64,
     reached: impl Fn(Boundary),
     stopping: impl Fn() -> bool,
+    lost: &BTreeSet<String>,
 ) -> Result<Stores, String> {
     let check_stop = || if stopping() { Err(Stopped) } else { Ok(()) };
+    let mut code = STORE_UNREADABLE;
+    let progress = keep::Progress::new(&restored);
     let work = || -> Result<Stores, Box<dyn std::error::Error + Send + Sync>> {
         check_stop()?;
         let sessions_path = sessions()?;
         if storage_paths::same_store_file(context, &sessions_path)? {
             return Err("the context and session stores resolve to the same file".into());
+        }
+        if let Some(undo) = restored.handoff.undo.as_deref().map(Path::new) {
+            code = keep::KEPT_NOT_WRITTEN;
+            if !undo.is_absolute() {
+                return Err("the previous stores are not in an absolute undo folder".into());
+            }
+            for name in [storage_paths::CONTEXT_DB, storage_paths::SESSION_DB] {
+                let old = undo.join(name);
+                if storage_paths::same_store_file(&old, context)?
+                    || storage_paths::same_store_file(&old, &sessions_path)?
+                {
+                    return Err("the previous stores in undo overlap the restored stores".into());
+                }
+            }
+            code = STORE_UNREADABLE;
         }
         let Some(context_version) = read_only::read(context, context_db::live_schema_version)?
         else {
@@ -187,13 +232,13 @@ fn finish_at(
         let db = context_store_startup::open_reporting(context, &|version| {
             // Progress is advisory; the durable commits and the final reply
             // still decide the outcome if this write cannot be made.
-            let _ = restored.write_progress(u64::from(version), None, What::RECORDS);
+            progress.worked(u64::from(version), None, What::RECORDS);
         })?;
         reached(Boundary::ContextOpened);
         check_stop()?;
-        let store = store::Store::open(&sessions_path)?;
+        let store = store::Store::open_for_restore(&sessions_path)?;
         if sessions_version < store::SCHEMA_VERSION {
-            let _ = restored.write_progress(u64::from(store::SCHEMA_VERSION), None, What::CHATS);
+            progress.worked(u64::from(store::SCHEMA_VERSION), None, What::CHATS);
         }
         reached(Boundary::StoresOpened);
         check_stop()?;
@@ -204,16 +249,35 @@ fn finish_at(
             None => format!("restore:document:{}", restored.handoff.document_sha256()?),
         };
         if dreams::take_over(&db, &key, now)? {
-            let _ = restored.write_progress(1, Some(2), What::RECORDS);
+            progress.worked(1, Some(2), What::RECORDS);
         }
         reached(Boundary::ContextTakenOver);
         check_stop()?;
         let stopped = store.stop_restored_wrapups(now)?;
         if stopped > 0 {
-            let _ = restored.write_progress(2, Some(2), What::CHATS);
+            progress.worked(2, Some(2), What::CHATS);
         }
         reached(Boundary::SessionsTakenOver);
         check_stop()?;
+        if restored.handoff.undo.is_some() {
+            code = keep::KEPT_NOT_WRITTEN;
+        }
+        keep::carry(
+            &db,
+            &store,
+            keep::Carry {
+                progress: &progress,
+                scratch: context
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .unwrap_or(Path::new(".")),
+                key: &key,
+                now,
+                lost,
+                check_stop,
+                reached: |boundary| reached(Boundary::Kept(boundary)),
+            },
+        )?;
         restored.done()?;
         Ok((db, store))
     };
@@ -221,7 +285,7 @@ fn finish_at(
         if error.is::<Stopped>() {
             error.to_string()
         } else {
-            refusal(STORE_UNREADABLE, &error, restored.refuse(STORE_UNREADABLE))
+            refusal(code, &error, restored.refuse(code))
         }
     })
 }

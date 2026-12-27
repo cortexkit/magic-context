@@ -8,10 +8,10 @@
 //! tools ask here before they act on a number.
 //!
 //! The chat's row in [`TABLE`] holds two JSON lists of pairs:
-//! - `memories`, `[number, global id]`: the memory's id on every computer
-//!   that shares it, or null for one that was never shared. The global id is
-//!   looked up at each use, so a memory that arrives after the chat works
-//!   from then on.
+//! - `memories`, `[number, meaning]`: the memory's global id, null for a
+//!   memory the move could not name, or `local:<row number>` for a memory a
+//!   restore found here. A global id is looked up at each use, so a memory
+//!   that arrives after the chat works from then on.
 //! - `notes`, `[number, note id here]`: null for a note the move left behind.
 //!
 //! One number can have several pairs, one per computer the chat came from. A
@@ -20,7 +20,7 @@
 //! one it means. A chat with no pair left has no row, like one that never
 //! moved, and costs one lookup per call.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -58,6 +58,32 @@ pub enum Workspace {
 pub(crate) struct Numbers {
     memories: Vec<(i64, Option<String>)>,
     notes: Vec<(i64, Option<i64>)>,
+}
+
+// Store ids are lowercase hexadecimal; a shared memory's id starts with
+// its store id. The colon separates this local-only meaning from that space.
+const LOCAL: &str = "local:";
+
+enum MemoryName<'a> {
+    Global(&'a str),
+    Local(i64),
+    Unknown,
+}
+
+impl<'a> From<Option<&'a str>> for MemoryName<'a> {
+    fn from(value: Option<&'a str>) -> Self {
+        match value {
+            None => Self::Unknown,
+            Some(id) => match id.strip_prefix(LOCAL).and_then(|id| id.parse().ok()) {
+                Some(id) => Self::Local(id),
+                None => Self::Global(id),
+            },
+        }
+    }
+}
+
+fn restored_name(id: i64, global: Option<String>) -> String {
+    global.unwrap_or_else(|| format!("{LOCAL}{id}"))
 }
 
 fn malformed(error: serde_json::Error) -> rusqlite::Error {
@@ -213,7 +239,18 @@ pub(crate) fn carried(
     let old = load(conn, harness, session)?.unwrap_or_default();
 
     let store = joined_store(conn)?;
-    let mut memories: BTreeSet<(i64, Option<String>)> = old.memories.into_iter().collect();
+    let mut memories = BTreeSet::new();
+    for (number, name) in old.memories {
+        let name = match MemoryName::from(name.as_deref()) {
+            MemoryName::Local(id) => conn
+                .prepare_cached("SELECT global_id FROM memories WHERE id = ?1")?
+                .query_row([id], |row| row.get::<_, Option<String>>(0))
+                .optional()?
+                .flatten(),
+            _ => name,
+        };
+        memories.insert((number, name));
+    }
     let mut live = conn.prepare(
         "SELECT id, global_id FROM memories
           WHERE (level = 'project' AND owner_id IN (SELECT value FROM json_each(?1)))
@@ -325,6 +362,12 @@ fn memory_here(
     number: i64,
     global: &str,
 ) -> rusqlite::Result<Option<i64>> {
+    if let MemoryName::Local(id) = MemoryName::from(Some(global)) {
+        return conn
+            .prepare_cached("SELECT id FROM memories WHERE id = ?1")?
+            .query_row([id], |row| row.get(0))
+            .optional();
+    }
     let row = conn
         .prepare_cached("SELECT id FROM memories WHERE global_id = ?1")?
         .query_row([global], |row| row.get(0))
@@ -338,6 +381,102 @@ fn memory_here(
     conn.prepare_cached("SELECT id FROM memories WHERE id = ?1 AND global_id IS NULL")?
         .query_row([number], |row| row.get(0))
         .optional()
+}
+
+/// Keep meanings for the same runner, whose already-applied view still has
+/// the old numbers. Use local identity only for a row this restore kept.
+pub(crate) fn restore(
+    conn: &Connection,
+    source: &Connection,
+    harness: &str,
+    session: &str,
+    memories: &BTreeMap<i64, i64>,
+    project_notes: &BTreeMap<i64, i64>,
+    projects: &BTreeSet<String>,
+) -> rusqlite::Result<()> {
+    let old = load(source, harness, session)?.unwrap_or_default();
+    let store = joined_store(source)?;
+    let mut names = BTreeSet::new();
+    let mut global = conn.prepare_cached("SELECT global_id FROM memories WHERE id = ?1")?;
+    let mut name = |id| -> rusqlite::Result<Option<String>> {
+        memories
+            .get(&id)
+            .map(|local| {
+                let global = global.query_row([local], |row| row.get::<_, Option<String>>(0))?;
+                Ok(restored_name(*local, global))
+            })
+            .transpose()
+    };
+    for (number, meaning) in old.memories {
+        let id = match MemoryName::from(meaning.as_deref()) {
+            MemoryName::Local(id) => Some(id),
+            MemoryName::Global(global) => memory_here(source, store.as_deref(), number, global)?,
+            MemoryName::Unknown => None,
+        };
+        let meaning = match id {
+            Some(id) => name(id)?,
+            None => meaning,
+        };
+        names.insert((number, meaning));
+    }
+    let mut projects_on_disk = source.prepare_cached(
+        "SELECT project_path FROM session_projects WHERE session_id = ?1 AND harness = ?2",
+    )?;
+    let projects = projects_on_disk
+        .query_map([session, harness], |row| row.get::<_, String>(0))?
+        .chain(projects.iter().map(|project| Ok(project.to_owned())))
+        .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+    let projects = json(&projects);
+    let mut visible = source.prepare_cached(
+        "SELECT id FROM memories
+          WHERE (level = 'project' AND owner_id IN (SELECT value FROM json_each(?3)))
+             OR level = 'workspace'
+             OR (level = 'agent' AND owner_id IN (SELECT agent_id FROM session_agent WHERE session = ?1 AND harness = ?2))
+             OR (level = 'global' AND owner_id = 'self')",
+    )?;
+    for id in visible.query_map(params![session, harness, projects], |row| row.get(0))? {
+        let id: i64 = id?;
+        if memories.get(&id) != Some(&id) {
+            names.insert((id, name(id)?));
+        }
+    }
+    let notes_of = |conn: &Connection| {
+        conn.prepare_cached("SELECT id FROM notes WHERE type = 'session' AND session_id = ?1 AND harness = ?2 ORDER BY rowid")?
+            .query_map([session, harness], |row| row.get::<_, i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()
+    };
+    let session_notes: BTreeMap<_, _> =
+        notes_of(source)?.into_iter().zip(notes_of(conn)?).collect();
+    let mut notes: BTreeSet<_> = old
+        .notes
+        .into_iter()
+        .map(|(number, was)| {
+            let here = was
+                .and_then(|id| session_notes.get(&id).or_else(|| project_notes.get(&id)))
+                .copied();
+            (number, here)
+        })
+        .collect();
+    notes.extend(
+        session_notes
+            .into_iter()
+            .filter(|(old, here)| old != here)
+            .map(|(old, here)| (old, Some(here))),
+    );
+    let mut smart = source.prepare_cached("SELECT id FROM notes WHERE type = 'smart' AND project_path IN (SELECT value FROM json_each(?1))")?;
+    for id in smart.query_map([projects], |row| row.get::<_, i64>(0))? {
+        let id = id?;
+        let here = project_notes.get(&id).copied();
+        if here != Some(id) {
+            notes.insert((id, here));
+        }
+    }
+    if !names.is_empty() || !notes.is_empty() {
+        conn.execute(
+            "INSERT INTO session_moved_numbers (session_id, harness, memories, notes) VALUES (?1, ?2, ?3, ?4)",
+            params![session, harness, json(&names), json(&notes)],
+        )?;
+    }
+    Ok(())
 }
 
 /// One old meaning of a number.

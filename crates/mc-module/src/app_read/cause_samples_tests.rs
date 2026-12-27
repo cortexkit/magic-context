@@ -347,8 +347,14 @@ async fn app_read_cause_samples_preserve_legacy_app_read_refusals() {
         .iter()
         .filter(|definition| !definition.retired)
         .map(|definition| definition.code.as_str())
-        // The first start after a restore says this to CortexKit, not to an app.
-        .filter(|code| *code != crate::restore::STORE_UNREADABLE)
+        // The first start after a restore reports these to CortexKit through
+        // restored-refused.json, not through an app-read response.
+        .filter(|code| {
+            !matches!(
+                *code,
+                crate::restore::STORE_UNREADABLE | crate::restore::KEPT_NOT_WRITTEN
+            )
+        })
         .collect::<HashSet<_>>();
     assert_eq!(
         seen, active,

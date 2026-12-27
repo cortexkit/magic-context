@@ -312,7 +312,14 @@ pub(super) fn check_exportable(
     let tx = conn.transaction().map_err(|error| error.to_string())?;
     for session in sessions {
         refuse_sealed(&tx, session)?;
-        visit_rows(&tx, &session.harness, &session.session, None, |_, _| {})?;
+        visit_rows(
+            &tx,
+            &session.harness,
+            &session.session,
+            None,
+            false,
+            |_, _| {},
+        )?;
     }
     tx.finish().map_err(|error| error.to_string())?;
     Ok(())
@@ -410,7 +417,7 @@ pub(crate) fn fingerprint_for(
 ) -> Result<Fingerprint, String> {
     let mut digest = Sha256::new();
     let mut rows = 0;
-    visit_rows(conn, harness, session, None, |index, row| {
+    visit_rows(conn, harness, session, None, false, |index, row| {
         rows += 1;
         form.hash_row(&mut digest, MOVED[index].name, &row);
     })
@@ -717,11 +724,35 @@ fn checked_rows(
         rows.dropped
             .insert(UNCOMMITTED_PUBLICATION.to_owned(), uncommitted as u64);
     }
-    let dangling = visit_rows(conn, harness, session, numbers, |index, row| {
+    let dangling = visit_rows(conn, harness, session, numbers, false, |index, row| {
         rows.tables[index].push(row)
     })?;
     if dangling > 0 {
         rows.dropped.insert(DANGLING_REFERENCE.to_owned(), dangling);
+    }
+    Ok(rows)
+}
+
+/// A restore keeps the same runner, so it needs neither the exported wire
+/// envelope nor its destination-specific admission checks. It computes the
+/// chat's number meanings from the memories and project notes it kept.
+pub(crate) fn read_for_restore(
+    conn: &Connection,
+    harness: &str,
+    session: &str,
+) -> Result<Rows, String> {
+    let mut rows = Rows {
+        tables: vec![Vec::new(); MOVED.len()],
+        dropped: BTreeMap::new(),
+    };
+    let dangling = visit_rows(conn, harness, session, None, true, |index, row| {
+        rows.tables[index].push(row);
+    })
+    .map_err(|error| error.to_string())?;
+    if dangling > 0 {
+        return Err(format!(
+            "{dangling} rows of {harness}/{session} refer to missing chat data"
+        ));
     }
     Ok(rows)
 }
@@ -735,6 +766,7 @@ fn visit_rows(
     harness: &str,
     session: &str,
     numbers: Option<&Owners>,
+    restoring: bool,
     mut carry: impl FnMut(usize, Map<String, Value>),
 ) -> Result<u64, ReadError> {
     let mut dangling = 0;
@@ -761,11 +793,24 @@ fn visit_rows(
             .collect();
         let mut select: Vec<String> = vec![quoted(table.id.unwrap_or("rowid"))];
         select.extend(columns.iter().map(|column| quoted(column.name)));
+        let scope = table_scope_sql(table);
+        let scope =
+            if restoring && matches!(table.scope, Scope::Publication(_) | Scope::PublicationFact) {
+                // In-flight second turns cannot finish across the old process's
+                // exit. Keep them waiting for a future second turn instead
+                // of tying them to the interrupted send.
+                scope.replace(
+                    &moved::waiting("w"),
+                    "w.state IN ('retryable', 'in_flight')",
+                )
+            } else {
+                scope
+            };
         let sql = format!(
             "SELECT {} FROM {} WHERE {} ORDER BY {}",
             select.join(", "),
             quoted(table.name),
-            table_scope_sql(table),
+            scope,
             table.order_by
         );
         let mut statement = conn.prepare(&sql).map_err(|error| error.to_string())?;
@@ -839,7 +884,9 @@ fn visit_rows(
                 let SqlValue::Text(stored) = value else {
                     return Err(format!("{}.{name} is not text", table.name).into());
                 };
-                let logical = if moved::is_waiting(&stored, reservation.as_deref()) {
+                let logical = if moved::is_waiting(&stored, reservation.as_deref())
+                    || (restoring && stored == "in_flight")
+                {
                     "retryable".to_owned()
                 } else {
                     stored

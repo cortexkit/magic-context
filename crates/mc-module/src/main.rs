@@ -817,20 +817,24 @@ async fn serve(
         #[cfg(not(feature = "managed-settings"))]
         let stand_in = mc_module::restore::StandIn::default();
         let agent_data = mc_module::agent_data::switch_from_environment();
-        let (handle, serve) = subc_client_rs::serve_with_handle(
-            &connection_file,
-            manifest_for(&module_id, agent_data).ready(false),
-            stand_in.clone(),
-        )
-        .await?;
+        let mut manifest = manifest_for(&module_id, agent_data);
+        manifest.ready = Some(false);
+        let (handle, serve) =
+            subc_client_rs::serve_with_handle(&connection_file, manifest, stand_in.clone()).await?;
         // The reader must run while the stores are being brought back, not
         // after set_ready: it receives health checks and the readiness ACK.
         let serve = tokio::spawn(serve);
+        let lost = mc_module::restore::ask(
+            pending.run(),
+            &module_id,
+            mc_module::restore::restore_run_not_in_sdk,
+        )
+        .await;
         let stop = stand_in.clone();
         let connection = handle.clone();
         let context = context_path.clone();
         let stores = tokio::task::spawn_blocking(move || {
-            pending.finish(&context, || stop.stopping() || connection.is_closed())
+            pending.finish(&context, lost, || stop.stopping() || connection.is_closed())
         })
         .await?
         .map_err(CliPathRefusal)?;
@@ -1469,8 +1473,8 @@ mod tests {
         ordered(&[
             "restore::pending(",
             "if let Some(pending) = pending",
+            "manifest.ready = Some(false)",
             "subc_client_rs::serve_with_handle(",
-            ".ready(false)",
             "tokio::spawn(serve)",
             "spawn_blocking(",
             "pending.finish(",
@@ -1484,7 +1488,7 @@ mod tests {
             "module.spawn_upkeep()",
             "handle.set_ready(true)",
         ]);
-        assert_eq!(serve.matches(".ready(false)").count(), 1);
+        assert_eq!(serve.matches(".ready = Some(false)").count(), 1);
         assert_eq!(serve.matches(".set_ready(true)").count(), 1);
     }
 

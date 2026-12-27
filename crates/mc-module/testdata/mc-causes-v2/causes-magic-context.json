@@ -48,6 +48,11 @@
       "about": "The app requested part of a previously confirmed context view after a replacement was offered. The app reloads the context."
     },
     {
+      "code": "kept_not_written",
+      "group": "disk",
+      "about": "The backup couldn’t be restored without losing work you made on this computer. Your previous data is kept."
+    },
+    {
       "code": "memories_unreadable",
       "group": "disk",
       "about": "The requested memories or their information could not be read. Try opening the same view again later."

@@ -22,6 +22,52 @@ const WRITER: Writer<'static> = Writer {
 const PORT: &str = "The API listens on port 8080.";
 const PUSH: &str = "Ask before every push.";
 
+#[test]
+fn restored_local_meaning_reads_with_the_old_pair_parser_and_exports_only_global_ids() {
+    let chat = Chat::new();
+    chat.memory(8, None, PORT);
+    chat.old(json!([[1, restored_name(8, None)]]), json!([]));
+    chat.db.with_connection(|db| {
+        let pairs: String = db
+            .query_row("SELECT memories FROM session_moved_numbers", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        // The previous reader used this exact type and queried global_id for
+        // every string. A local meaning came back absent, not a parse error.
+        let parsed: Vec<(i64, Option<String>)> = serde_json::from_str(&pairs).unwrap();
+        assert_eq!(parsed, [(1, Some("local:8".into()))]);
+        assert!(!db
+            .prepare("SELECT 1 FROM memories WHERE global_id = ?1")
+            .unwrap()
+            .exists([&parsed[0].1])
+            .unwrap());
+        let store_id = crate::replica::store_id(db).unwrap();
+        assert_eq!(store_id.len(), 32);
+        assert!(store_id.bytes().all(|b| b.is_ascii_hexdigit()));
+        let formed = wire::global_id(&store_id, "memory", 8);
+        assert!(!formed.starts_with(LOCAL));
+        let (before, _) = carried(db, HARNESS, SESSION, &Owners::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(before, "[[1,null]]");
+        db.execute("UPDATE memories SET global_id = ?1 WHERE id = 8", [&formed])
+            .unwrap();
+        let (after, _) = carried(db, HARNESS, SESSION, &Owners::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&after).unwrap(),
+            json!([[1, formed]])
+        );
+        db.execute("DELETE FROM memories WHERE id = 8", []).unwrap();
+        assert_eq!(
+            memory_meanings(db, &load(db, HARNESS, SESSION).unwrap().unwrap(), 1).unwrap(),
+            BTreeSet::from([Meaning::Absent])
+        );
+    });
+}
+
 struct Chat {
     _dir: tempfile::TempDir,
     db: ContextDb,

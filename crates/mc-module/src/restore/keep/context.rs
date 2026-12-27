@@ -1,0 +1,132 @@
+use std::collections::BTreeSet;
+
+use rusqlite::{params, Connection, OptionalExtension};
+
+use crate::agent_data::{install, snapshot};
+use crate::moved_numbers;
+
+use super::memories::Numbers;
+use super::plan::{self, Chat, Plan};
+use super::{sharing, Progress, Result};
+
+pub(super) fn project_notes(
+    conn: &mut Connection,
+    key: &str,
+    plan: &Plan,
+    progress: &Progress<'_>,
+) -> Result<Numbers> {
+    let key = format!("{key}:notes");
+    if let Some(notes) = plan::read(conn, &key)? {
+        return Ok(notes);
+    }
+    let tx = conn.transaction()?;
+    let notes = project_rows(&tx, "notes", &plan.notes,
+        "d.project_path IS s.project_path AND d.content = s.content AND d.created_at = s.created_at AND d.type = 'smart'", progress)?;
+    if !plan.primers.is_empty() {
+        tx.execute("INSERT INTO replica_applying (applying) VALUES (1)", [])?;
+        project_rows(&tx, "primers", &plan.primers,
+            "d.global_id = s.global_id OR (d.project_path IS s.project_path AND d.question IS s.question AND d.answer IS s.answer AND d.created_at = s.created_at)", progress)?;
+        tx.execute("DELETE FROM replica_applying", [])?;
+    }
+    plan::write(&tx, &key, &notes)?;
+    tx.commit()?;
+    Ok(notes)
+}
+
+fn project_rows(
+    conn: &Connection,
+    table: &str,
+    ids: &[i64],
+    equal: &str,
+    progress: &Progress<'_>,
+) -> Result<Numbers> {
+    let mut numbers = Numbers::new();
+    if ids.is_empty() {
+        return Ok(numbers);
+    }
+    let columns = conn
+        .prepare_cached("SELECT name FROM pragma_table_info(?1) WHERE name <> 'id' ORDER BY cid")?
+        .query_map([table], |row| row.get::<_, String>(0))?
+        .map(|column| column.map(|column| snapshot::quoted(&column)))
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .join(", ");
+    let mut existing = conn.prepare_cached(&format!(
+        "SELECT d.id FROM main.{table} d JOIN import_source.{table} s ON ({equal})
+         WHERE s.id = ?1 ORDER BY d.id LIMIT 1",
+    ))?;
+    let mut insert = conn.prepare_cached(&format!(
+        "INSERT INTO main.{table} ({columns}) SELECT {columns} FROM import_source.{table}
+         WHERE id = ?1 RETURNING id",
+    ))?;
+    for (index, &old) in ids.iter().enumerate() {
+        let id = match existing.query_row([old], |row| row.get(0)).optional()? {
+            Some(id) => id,
+            None => {
+                let id = insert.query_row([old], |row| row.get(0))?;
+                if table == "primers" {
+                    sharing::primer(conn, id)?;
+                }
+                id
+            }
+        };
+        numbers.insert(old, id);
+        origins(conn, table, old, id)?;
+        progress.worked(
+            index as u64 + 1,
+            Some(ids.len() as u64),
+            cortexkit_restore::What::NOTES,
+        );
+    }
+    Ok(numbers)
+}
+
+pub(super) fn origins(conn: &Connection, table: &str, old: i64, here: i64) -> rusqlite::Result<()> {
+    conn.prepare_cached(
+        "INSERT INTO main.mc_import_origins (namespace, source_table, source_key, destination_key, import_id)
+         SELECT namespace, source_table, source_key, CAST(?3 AS TEXT), import_id
+         FROM import_source.mc_import_origins WHERE destination_key = CAST(?2 AS TEXT)
+           AND (source_table = ?1 OR (?1 = 'memories' AND source_table = 'user_memories'))
+         ON CONFLICT(namespace, source_table, source_key) DO NOTHING",
+    )?.execute(params![table, old, here])?;
+    Ok(())
+}
+
+pub(super) fn chat(
+    conn: &Connection,
+    source: &Connection,
+    chat: &Chat,
+    numbers: &Numbers,
+    notes: &Numbers,
+    projects: &BTreeSet<String>,
+) -> Result<()> {
+    let rows = snapshot::read_for_restore(source, &chat.harness, &chat.session)?;
+    install::restore_rows(conn, &rows, &chat.harness, &chat.session)?;
+    let args = [&chat.harness, &chat.session];
+    conn.prepare_cached("INSERT INTO main.session_agent SELECT * FROM import_source.session_agent WHERE harness = ?1 AND session = ?2")?.execute(args)?;
+    conn.prepare_cached("INSERT INTO main.chat_storage_names SELECT * FROM import_source.chat_storage_names WHERE harness = ?1 AND session_id = ?2")?.execute(args)?;
+    // A completed import remains complete, but an interrupted import has
+    // runner-side work this store cannot safely resume from a restore.
+    conn.prepare_cached(
+        "INSERT INTO main.mc_import_records SELECT * FROM import_source.mc_import_records
+            WHERE destination_harness = ?1 AND destination_session = ?2 AND state = 'done'
+            ON CONFLICT(source_harness, source_session) DO NOTHING",
+    )?
+    .execute(args)?;
+    conn.prepare_cached(
+        "INSERT INTO main.mc_import_replies SELECT p.* FROM import_source.mc_import_replies p
+         JOIN main.mc_import_records r ON p.import_id = r.import_id AND p.key_scope = r.source_harness
+            AND p.key_session = r.source_session
+         WHERE p.op = 'import.run' AND r.destination_harness = ?1 AND r.destination_session = ?2 AND r.state = 'done'
+         ON CONFLICT(op, import_id, key_scope, key_session) DO NOTHING",
+    )?.execute(args)?;
+    moved_numbers::restore(
+        conn,
+        source,
+        &chat.harness,
+        &chat.session,
+        numbers,
+        notes,
+        projects,
+    )?;
+    Ok(())
+}
