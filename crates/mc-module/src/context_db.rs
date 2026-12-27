@@ -571,19 +571,6 @@ pub(crate) fn live_schema_version(connection: &Connection) -> rusqlite::Result<i
 }
 
 pub(crate) fn read_version(path: &Path) -> io::Result<i64> {
-    #[cfg(unix)]
-    let path = &{
-        // SQLite's NOFOLLOW rejects directory aliases too, including macOS's
-        // /var. Resolve only the directory so NOFOLLOW still checks the file.
-        let name = path
-            .file_name()
-            .ok_or_else(|| io::Error::other("store path has no file name"))?;
-        let parent = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        parent.canonicalize()?.join(name)
-    };
     let wal = sidecar(path, "-wal");
     // A plain read-only connection can create an otherwise absent WAL. Read
     // the main file alone when there is no WAL, but let SQLite read under WAL

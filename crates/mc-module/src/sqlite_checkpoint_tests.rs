@@ -76,6 +76,34 @@ fn cjk_function_is_installed_on_every_context_open_path() {
     check(&crate::harness_switch::rehearsal_tests::fts::open("context", &path).unwrap());
 }
 
+#[cfg(unix)]
+#[test]
+fn readers_open_a_store_in_a_linked_folder_but_no_link_in_its_place() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (folder, linked) = (dir.path().join("folder"), dir.path().join("linked"));
+    std::fs::create_dir(&folder).unwrap();
+    symlink(&folder, &linked).unwrap();
+    drop(ContextDb::create(&folder.join("mc.db")).unwrap());
+    symlink(folder.join("mc.db"), folder.join("link.db")).unwrap();
+
+    for open in [super::immutable, super::read_only] {
+        let conn = open(&linked.join("mc.db")).unwrap();
+        let tables: i64 = conn
+            .query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))
+            .unwrap();
+        assert!(tables > 0);
+        for path in [folder.join("link.db"), linked.join("link.db")] {
+            assert_eq!(
+                open(&path).unwrap_err().sqlite_error_code(),
+                Some(rusqlite::ErrorCode::CannotOpen)
+            );
+        }
+        assert!(open(&dir.path().join("missing/mc.db")).is_err());
+    }
+}
+
 fn closing(bytes: &[u8], open: usize, left: u8, right: u8) -> usize {
     let mut depth = 1;
     open + 1
@@ -280,6 +308,11 @@ fn checkpoint_policy_is_the_only_raw_writable_open_for_existing_stores() {
                 }
                 let source = crate::embedded_text_tests::source_text(&path);
                 let code = production_source(&source, &text, &test_items);
+                assert!(
+                    relative == "sqlite_checkpoint.rs" || !code.contains("OPEN_NOFOLLOW"),
+                    "{relative}: this flag refuses linked folders, too; \
+                     sqlite_checkpoint's readers resolve them first"
+                );
                 let aliases: Vec<_> = alias
                     .captures_iter(&code)
                     .map(|name| name.get(1).or_else(|| name.get(2)).unwrap().as_str())
