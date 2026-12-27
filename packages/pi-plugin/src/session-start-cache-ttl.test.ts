@@ -394,7 +394,13 @@ async function whileSessionStoreIsBusy(
 	try {
 		db.exec("PRAGMA busy_timeout=1");
 		writer.exec("BEGIN IMMEDIATE");
-		await run(writer);
+		try {
+			await run(writer);
+		} finally {
+			// Closing alone may leave the lock until the connection's statements
+			// are collected, and then every later write in this process fails.
+			if (writer.inTransaction) writer.exec("ROLLBACK");
+		}
 	} finally {
 		writer.close();
 		db.exec(`PRAGMA busy_timeout=${timeout}`);
