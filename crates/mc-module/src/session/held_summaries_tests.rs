@@ -296,6 +296,39 @@ fn a_restore_keeps_one_copy_of_the_head_text() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A search leaves out the summaries that the model already sees. A view that
+/// waits for its confirmation hasn't changed what it sees.
+#[test]
+fn a_search_goes_by_the_head_that_is_applied() {
+    let dir = scratch("held-summaries-search");
+    let (mut session, settings) = head(&dir);
+    let seen = |session: &Session| {
+        let empty = std::collections::BTreeMap::new();
+        let scope = session.search_scope(&settings, &empty);
+        let items = scope.visible_summaries.expect("a head");
+        items
+            .iter()
+            .map(|item| item.compartment_id.clone())
+            .collect::<Vec<_>>()
+    };
+    build(&mut session, &settings).expect("the first render");
+    let first = seen(&session);
+    assert_eq!(first.len(), 3);
+
+    publish(&mut session, 4, "Newer work on the reader.");
+    let (view, _) = session.build(&settings, None, false, None);
+    let view = view.expect("m[1] shows summary 4");
+    session.accept(view.clone());
+    assert_eq!(seen(&session), first, "the model doesn't see summary 4 yet");
+    session.settle_unconfirmed(
+        Some(&AppliedView::new(view.version, view.checksum.clone())),
+        &[],
+    );
+    assert_eq!(seen(&session).len(), 4);
+    drop(session);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// How long a fold takes to read the text of 3,700 summaries back from
 /// `context.db`, about as many as the largest head measured holds, with
 /// tiers of the measured average sizes, and to find the days of their

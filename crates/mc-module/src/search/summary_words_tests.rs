@@ -165,6 +165,90 @@ fn summary_words_use_current_chat_scope_cutoff_dates_and_rendered_tier() {
     assert!(reply.hits.is_empty() && reply.pool.is_empty());
 }
 
+/// Two summaries match by their words, the first one better. Messages match
+/// only in the second one's range.
+fn two_summaries(messages: &[i64]) -> Connection {
+    let conn = ContextDb::fresh_in_memory();
+    conn.execute_batch(
+        "INSERT INTO compartments(id,session_id,harness,sequence,start_message,end_message,title,content,p1,created_at) VALUES
+          (41,'main','mock',7,1,9,'Hawthorn','','Hawthorn hawthorn hawthorn.',0),
+          (42,'main','mock',8,10,19,'Garden','','A long note about beds, paths and water, with one hawthorn in it.',0);",
+    )
+    .unwrap();
+    for &ordinal in messages {
+        message(&conn, ordinal, "Raw hawthorn line.");
+    }
+    conn
+}
+
+fn found(conn: &Connection) -> Vec<String> {
+    let seen = BTreeMap::new();
+    let input = json!({"query":"hawthorn", "sources":["message"]});
+    prepare(conn, &mut Default::default(), &scope(&seen), &input, None)
+        .unwrap()
+        .hits
+        .iter()
+        .map(rerank::key)
+        .collect()
+}
+
+#[test]
+fn history_is_ranked_by_words_and_messages_together() {
+    assert_eq!(
+        found(&two_summaries(&[])),
+        ["compartment:41", "compartment:42"]
+    );
+    // The best message hit lifts the second summary over the first, although
+    // the first one's own words score higher.
+    assert_eq!(
+        found(&two_summaries(&[12])),
+        ["compartment:42", "compartment:41"]
+    );
+}
+
+/// However many messages of one summary match, they lift it once: a long
+/// stretch would otherwise win by its length.
+#[test]
+fn many_messages_of_one_summary_lift_it_once() {
+    let conn = two_summaries(&[3, 11, 12, 13, 14, 15]);
+    let seen = BTreeMap::new();
+    let name = crate::storage_name::storage_of(&conn, "mock", "main").unwrap();
+    let words = search(&conn, &scope(&seen), name.as_ref(), "hawthorn", None, 25);
+    let messages = [3, 11, 12, 13, 14, 15]
+        .into_iter()
+        .enumerate()
+        .map(|(rank, number)| super::super::MessageHit {
+            number,
+            message_id: format!("m{number}"),
+            role: "user".into(),
+            content: "Raw hawthorn line.".into(),
+            score: 1.0 - rank as f64 / 10.0,
+        })
+        .collect();
+    let ranked = super::super::fuse_history(messages, &words, Vec::new(), 10);
+    assert_eq!(
+        ranked.iter().map(rerank::key).collect::<Vec<_>>(),
+        ["compartment:41", "compartment:42"]
+    );
+}
+
+/// The hint that Magic Context adds by itself comes from the messages and the
+/// meaning, as before. A word in a summary alone would add one too often.
+#[test]
+fn the_automatic_hint_does_not_read_the_words_of_summaries() {
+    let conn = two_summaries(&[]);
+    let seen = BTreeMap::new();
+    let hits = super::super::auto_hits_until(
+        &conn,
+        &mut Default::default(),
+        &scope(&seen),
+        "hawthorn",
+        &|| false,
+    )
+    .unwrap();
+    assert!(hits.is_empty(), "{} hits", hits.len());
+}
+
 #[test]
 fn summary_query_drives_from_fts_to_compartment_primary_key() {
     let conn = ContextDb::fresh_in_memory();

@@ -56,6 +56,16 @@ fn migration_123_uses_bounded_restartable_backfill_and_live_triggers() {
         );
         conn.execute_batch("DELETE FROM compartments WHERE id=2")
             .unwrap();
+        // One vector of a stretch's messages and the one of its summary.
+        for window in [1, crate::chunk_embedding::SUMMARY_WINDOW] {
+            conn.execute(
+                "INSERT INTO compartment_chunk_embeddings(compartment_id, session_id, project_path, harness,
+                     window_index, start_ordinal, end_ordinal, chunk_hash, model_id, dims, vector, created_at)
+                 VALUES (4,'old','p','opencode',?1,4,4,'h','m',1,x'0000803f',0)",
+                [window as i64],
+            )
+            .unwrap();
+        }
         assert_eq!(matches(conn, "changedterm"), 0);
         assert_eq!(
             conn.query_row(
@@ -77,6 +87,16 @@ fn migration_123_uses_bounded_restartable_backfill_and_live_triggers() {
             .get::<_, i64>(0))
             .unwrap(),
         409
+    );
+    // Version 122 would take the summary's vector for one of the messages'.
+    assert_eq!(
+        old.query_row(
+            "SELECT json_group_array(window_index) FROM compartment_chunk_embeddings",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "[1]"
     );
     assert_eq!(
         old.query_row(
