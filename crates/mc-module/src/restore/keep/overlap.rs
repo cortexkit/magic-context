@@ -1,8 +1,34 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use super::{deleted, plan, sessions, source, Progress, Result, SessionEntry};
+use super::{deleted, plan, sessions, source, ContextDb, Progress, Result, SessionEntry, Store};
 use crate::restore::read_only;
+
+/// The moves away from here that still count after another computer's backup
+/// came back. A chat that this backup holds went to that computer, and with
+/// it lost, the copy from the backup is the one to go on with. Chats carried
+/// over from here are never among `releases`, so a replay gives the same answer.
+pub(in crate::restore) fn closed_after(
+    db: &ContextDb,
+    store: &Store,
+    releases: Vec<SessionEntry>,
+) -> Result<Vec<SessionEntry>> {
+    if releases.is_empty() {
+        return Ok(releases);
+    }
+    let mut backup = BTreeSet::new();
+    db.with_connection(|conn| plan::context_chats(conn, &mut backup))?;
+    store.with_connection_for_restore(|conn| sessions::collect(conn, &mut backup))?;
+    Ok(releases
+        .into_iter()
+        .filter(|one| {
+            !backup.contains(&plan::Chat {
+                harness: one.harness.clone(),
+                session: one.session.clone(),
+            })
+        })
+        .collect())
+}
 
 pub(in crate::restore) fn owned_overlap(
     (context, sessions_path): (&Path, &Path),

@@ -8,7 +8,7 @@ mod overlap;
 mod plan;
 mod records;
 pub(super) use baseline::{record_baselines, settle_backup_moves};
-pub(super) use overlap::owned_overlap;
+pub(super) use overlap::{closed_after, owned_overlap};
 pub(crate) use records::Notice;
 pub(super) mod run;
 mod sessions;

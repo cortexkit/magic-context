@@ -240,6 +240,10 @@ fn moved_away_chats_are_not_copied_and_backed_up_names_are_closed_before_service
     };
     let bytes = serde_json::to_vec(&json!({"format": "mc-agent-data-journal/1", "sessions": [released("chat-local"), released("moved-in-backup")]})).unwrap();
     fs::write(&old_journal, &bytes).unwrap();
+    // This computer's own backup, from before both chats moved away.
+    let mut handoff = Handoff::new(crate::MODULE_ID, vec![]).with_undo(f.undo.to_str().unwrap());
+    handoff.this_computer = true;
+    Restored::write(&f.backup, &handoff, NOW as u64).unwrap();
     let (context, store) = f.finish();
     assert!(store
         .load(&SessionRef::new("runner", HARNESS, "chat-local"))
@@ -360,14 +364,15 @@ fn overlapping_backups_allow_each_exception_without_replacing_the_backup() {
                 &f.backup.join("mc.db"),
             ));
             let contents = journal.contents().unwrap();
-            assert_eq!(
-                contents
-                    .session("runner", HARNESS, "chat-local")
-                    .unwrap()
-                    .baseline
-                    .as_deref(),
-                Some("recorded-by-the-release")
-            );
+            // It had gone to the lost computer, so the backup's copy is open.
+            assert_eq!(contents.session("runner", HARNESS, "chat-local"), None);
+            context.with_connection(|db| {
+                assert!(
+                    crate::agent_data::restored_baseline::read(db, HARNESS, "chat-local")
+                        .unwrap()
+                        .is_some()
+                )
+            });
         }
     }
 }

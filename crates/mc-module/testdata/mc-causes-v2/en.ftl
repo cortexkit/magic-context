@@ -45,9 +45,14 @@ chat_being_deleted = This chat is being deleted.
 function_unknown = This version of { -context-and-memory-manager } can’t do that yet.
     .help = Update { -context-and-memory-manager }.
 
-# Not a read: a backup was put back, but the module couldn't open its files. CortexKit then puts the files from before back.
+# Not a read: while a backup was put back, this part couldn't open its files from the backup. CortexKit then puts the files from before back.
 store_unreadable = { -context-and-memory-manager } couldn’t read its part of the backup, so what was here before stays.
-kept_not_written = { -context-and-memory-manager } couldn’t bring back the backup and keep the work you made here. Your previous data is kept.
-    .help = Try an older backup.
-fonso_not_made_here = A Fonso on this computer came from the computer in the backup, so the backup can't be brought back here.
-    .help = Bring the backup back on a computer without this Fonso.
+    .help = Try another backup.
+# Not a read: the backup itself was fine, but the memories, notes and chats made on this computer since couldn't be added to it.
+# CortexKit then puts the files from before back.
+kept_not_written = { -context-and-memory-manager } couldn’t add what you made on this computer to the backup, so what was here before stays.
+    .help = Try again. If this continues, let { -cortexkit } check itself.
+    .command = ck doctor
+# Not a read: the backup is another computer's, and one of the Fonsos on this computer had moved here from it.
+fonso_not_made_here = A Fonso on this computer came from the computer of the backup, so that backup can’t be brought back here.
+    .help = Bring it back on a computer without this Fonso.

@@ -65,7 +65,7 @@ const RESTORED_KEPT_NOT_WRITTEN: Definition = Definition::new(
 const RESTORED_FONSO_NOT_MADE_HERE: Definition = Definition::new(
     crate::restore::FONSO_NOT_MADE_HERE,
     "disk",
-    "A Fonso on this computer came from the computer in the backup, so the backup can't be brought back here.",
+    "A Fonso on this computer came from the computer of the backup, so that backup can’t be brought back here.",
 );
 
 pub(crate) fn project_without_chats(project: Option<&str>) -> Entry {

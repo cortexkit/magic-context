@@ -1,7 +1,7 @@
 //! A backup's rows are replaceable until they change here. Unlike an exported
 //! or installed baseline, this is a property of the rows, not of a move.
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 pub(crate) const PREFIX: &str = "restored_baseline:";
 const END: &str = "restored_baseline;";
@@ -52,8 +52,14 @@ pub(crate) fn remove_chat(conn: &Connection, session: &str) -> rusqlite::Result<
     remove_range(conn, &format!("{stem}:"), &format!("{stem};"))
 }
 
+/// The chat is in use here, so its rows no longer count as the backup's.
 pub(crate) fn used(conn: &mut Connection, harness: &str, session: &str) -> rusqlite::Result<()> {
-    let tx = conn.transaction()?;
+    // Every Setup asks this, and a DELETE takes the store's write lock even
+    // when it finds nothing.
+    if read(conn, harness, session)?.is_none() {
+        return Ok(());
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if remove(&tx, harness, session)? != 0 {
         crate::summary::two_pass::stored_text::revisit_restored_chats(&tx)?;
     }
@@ -65,4 +71,29 @@ fn remove_range(conn: &Connection, start: &str, end: &str) -> rusqlite::Result<u
         "DELETE FROM context_store_meta WHERE key >= ?1 AND key < ?2",
         [start, end],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_chat_without_a_backup_baseline_starts_while_another_program_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mc.db");
+        drop(crate::context_db::ContextDb::create_for_tests(&path).unwrap());
+        let open = || crate::sqlite_checkpoint::open_context(&path, Default::default()).unwrap();
+        let (mut here, other) = (open(), open());
+        here.busy_timeout(std::time::Duration::ZERO).unwrap();
+        write(&here, "pi", "restored", "digest").unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        used(&mut here, "pi", "ordinary").unwrap();
+        assert!(
+            used(&mut here, "pi", "restored").is_err(),
+            "this one writes"
+        );
+        other.execute_batch("COMMIT").unwrap();
+        used(&mut here, "pi", "restored").unwrap();
+        assert_eq!(read(&here, "pi", "restored").unwrap(), None);
+    }
 }

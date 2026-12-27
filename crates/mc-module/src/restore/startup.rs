@@ -294,6 +294,11 @@ fn finish_at(
             code = FONSO_NOT_MADE_HERE;
             return Err(local_fonso.into());
         }
+        let releases = if restored.handoff.this_computer {
+            releases
+        } else {
+            keep::closed_after(&db, &store, releases)?
+        };
         check_stop()?;
         let now = now();
         if dreams::take_over(&db, &key, now)? {
