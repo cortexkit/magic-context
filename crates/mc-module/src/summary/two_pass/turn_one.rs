@@ -890,6 +890,10 @@ pub(crate) fn withdraw(
 }
 
 #[cfg(test)]
+#[path = "turn_one_fixture.rs"]
+pub(crate) mod fixture;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::summary::validate::FactSourceRange;

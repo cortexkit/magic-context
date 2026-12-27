@@ -356,6 +356,27 @@ async fn start_load<C: RunnerClient + Send + Sync + 'static>(
     }
 }
 
+/// The memory packs a chat worked with when its context was last read. A
+/// summary may start before the chat's next Setup, for example one that a
+/// restart interrupted, and has to use the texts of the chat's own packs.
+pub(super) fn load_saved<C: RunnerClient + Send + Sync + 'static>(
+    inner: &Inner<C>,
+    agent: Option<&str>,
+    session: &mut Session,
+) {
+    let saved = inner
+        .store
+        .as_ref()
+        .and_then(|store| store.memory_context(session.key()));
+    if let Some(mut context) = saved {
+        project::attach_loaded(&mut context, &inner.packs);
+        // Legacy rows without an incomplete marker count as answered.
+        // Their stored shape does not say which agent the route named.
+        session.note_memory_context_agent(agent);
+        session.set_memory_context(context);
+    }
+}
+
 /// A Setup always asks for the folder now. A tool asks only when the
 /// outcome was provisional (or has not been read), at most once a minute.
 pub(super) async fn ensure<C: RunnerClient + Send + Sync + 'static>(
@@ -366,19 +387,9 @@ pub(super) async fn ensure<C: RunnerClient + Send + Sync + 'static>(
     worker: &tokio::sync::mpsc::WeakUnboundedSender<Job>,
 ) {
     let at_setup = setup.is_some();
-    let first = !session.has_memory_context();
-    if first {
-        if let Some(mut context) = inner
-            .store
-            .as_ref()
-            .and_then(|store| store.memory_context(&route.session))
-        {
-            project::attach_loaded(&mut context, &inner.packs);
-            // Legacy rows without an incomplete marker count as answered.
-            // Their stored shape does not say which agent the route named.
-            session.note_memory_context_agent(route.agent_id.as_deref());
-            session.set_memory_context(context);
-        }
+    let first = session.memory_context_unread();
+    if !session.has_memory_context() {
+        load_saved(inner, route.agent_id.as_deref(), session);
     }
     let first_read = first
         && !inner

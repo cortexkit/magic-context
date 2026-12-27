@@ -122,6 +122,7 @@ impl Away {
     fn remember(&self, saved: Known) {
         let mut state = self.state.lock().expect("spending limits");
         let heard = state.heard.clone();
+        let before = saved.clone();
         state.known.without_limit.extend(
             saved
                 .without_limit
@@ -129,6 +130,9 @@ impl Away {
                 .filter(|kind| !heard.contains(kind.as_str())),
         );
         state.known.tracker = state.known.tracker.or(saved.tracker);
+        if state.known != before {
+            self.changed.notify_one();
+        }
     }
 
     pub(super) async fn keep(&self, db: PathBuf) {

@@ -3,8 +3,8 @@ use crate::summary::account_wait::{Party, SpendHold};
 
 const DELAYS_MINUTES: [i64; 6] = [1, 5, 15, 30, 60, 60];
 const BUDGET_MS: i64 = 24 * 60 * 60_000;
-/// How often in a row a try that a restart cut off is made again without
-/// counting. More would let a summary that ends the program run without end.
+/// How often in a row a run that a restart cut off is repeated at once. After
+/// that the usual delays apply, in case the summary itself ends the program.
 const CUT_OFF_REPEATS: u8 = 2;
 
 /// Saved with the current target. The target's JSON stays unchanged because
@@ -27,12 +27,15 @@ pub struct Retry {
     /// state without it keeps its bytes; an older build ignores the member.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     spend_limit: Option<SpendHold>,
-    /// A try has started and nothing says yet how it ended. When a new
-    /// process finds this, a restart cut it off. This member and the next
-    /// one are left out while they say nothing, as `spend_limit` is.
+    /// A run has started and nothing says yet how it ended. When a new
+    /// process finds this, a restart cut the run off. This member and the
+    /// next one are left out while they say nothing, as `spend_limit` is.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     under_way: bool,
-    /// How many tries in a row a restart cut off.
+    /// The run under way was started by this process.
+    #[serde(skip)]
+    started_here: bool,
+    /// How many runs in a row a restart cut off.
     #[serde(default, skip_serializing_if = "none")]
     cut_off: u8,
 }
@@ -166,6 +169,8 @@ impl Retry {
     }
 
     pub(super) fn started(&mut self, ordinary: bool) {
+        self.under_way = true;
+        self.started_here = true;
         self.next = None;
         self.set_wait(None, None);
         if ordinary {
@@ -190,13 +195,16 @@ impl Retry {
         self.cut_off = 0;
     }
 
-    /// Give back the try that a restart cut off, and make it again now.
+    /// Let the run that a restart cut off be made again now. It keeps its
+    /// place among the tries, because the model may have worked on it.
     fn repeat_cut_off(&mut self, now: i64) -> bool {
-        if !std::mem::take(&mut self.under_way) || self.cut_off >= CUT_OFF_REPEATS {
+        if self.started_here || !std::mem::take(&mut self.under_way) {
+            return false;
+        }
+        if self.cut_off >= CUT_OFF_REPEATS || self.spent() {
             return false;
         }
         self.cut_off += 1;
-        self.tries = self.tries.saturating_sub(1);
         self.next = Some(Deadline {
             at_ms: now,
             cause: Cause::Restored,
@@ -313,10 +321,10 @@ impl Session {
         } else if retry.next.is_none() {
             if publication {
                 retry.arm(now, retry.publication_checks, Cause::Publication, None);
-            } else if !self.wrapup_charged_retry && retry.repeat_cut_off(now) {
+            } else if retry.repeat_cut_off(now) {
                 tracing::info!(
                     session = %self.key.session,
-                    "ck-mc: a restart cut off a try of the wrap-up; it is made again now"
+                    "ck-mc: a restart cut off a run of the wrap-up; it is made again now"
                 );
             } else if !retry.spent() {
                 retry.set_wait(wait, spend_limit);
@@ -456,7 +464,6 @@ impl Session {
             .then(|| self.wrapup_summary_due_at(settings, Some(now)))
             .flatten()?;
         self.wrapup_charged_retry = true;
-        self.wrapup_retry.as_mut().expect("armed retry").under_way = true;
         tracing::info!(
             try_number,
             cause = deadline.cause.name(),

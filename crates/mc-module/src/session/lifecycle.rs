@@ -161,6 +161,7 @@ impl Session {
             memory_context_agent: None,
             fleet_placement: Default::default(),
             last_memory_context_read: None,
+            memory_context_saved_only: false,
             app_memory_packs: None,
             setup_pack_state: None,
             workspace_write_pending: false,
@@ -220,6 +221,17 @@ impl Session {
     /// Whether the session's memory context is known yet.
     pub fn has_memory_context(&self) -> bool {
         self.memory_context.is_some()
+    }
+
+    /// Whether this process still has to read the chat's memory context.
+    pub(crate) fn memory_context_unread(&mut self) -> bool {
+        std::mem::take(&mut self.memory_context_saved_only) || self.memory_context.is_none()
+    }
+
+    /// The context came from this module's store alone. The next call that
+    /// needs a current one still reads it.
+    pub(crate) fn memory_context_not_read_yet(&mut self) {
+        self.memory_context_saved_only = true;
     }
 
     pub(crate) fn memory_context_needs_resolve(&self) -> bool {

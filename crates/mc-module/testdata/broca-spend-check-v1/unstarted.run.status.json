@@ -1,0 +1,19 @@
+{
+  "awaits": {
+    "party": "caller",
+    "since_ms": 1797940860000
+  },
+  "error": {
+    "class": "transient",
+    "message": "Spending limits cannot be checked right now.",
+    "provider_code": "spend_check_unavailable"
+  },
+  "retries_used": 0,
+  "state": "error",
+  "undelivered_steers": [],
+  "usage": {
+    "by_model": [],
+    "steps": 0,
+    "unreported_steps": 0
+  }
+}

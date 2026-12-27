@@ -1314,13 +1314,20 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             restored_from = Some(durable.clone());
                         }
                         recent_restore_pending = matches!(&job, Job::Recent { .. });
-                        session = Some(Session::restore_cold(
+                        let agent = durable
+                            .setup_scope
+                            .as_ref()
+                            .and_then(|scope| scope.agent_id.clone());
+                        let mut cold = Session::restore_cold(
                             &held_key,
                             durable,
                             summaries,
                             inner.db.clone(),
                             inner.store.clone(),
-                        ));
+                        );
+                        project_packs::load_saved(&inner, agent.as_deref(), &mut cold);
+                        cold.memory_context_not_read_yet();
+                        session = Some(cold);
                     }
                 }
                 let settings: Settings = match (&job, &session) {
@@ -1592,8 +1599,14 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                 if let Some(work) =
                                     inner.stop_sessions.register_wrapup_retry(&held_key)
                                 {
-                                    if let Some(request) = session.pending_wrapup_summary(settings)
-                                    {
+                                    // The run that the restart left in flight
+                                    // may still end with an answer. No Setup
+                                    // comes for a quiet chat, so it is taken
+                                    // up here.
+                                    let request = session
+                                        .restart_follow(settings, &inner.stop_sessions)
+                                        .or_else(|| session.pending_wrapup_summary(settings));
+                                    if let Some(request) = request {
                                         start_registered_summary(
                                             &inner,
                                             own.clone(),

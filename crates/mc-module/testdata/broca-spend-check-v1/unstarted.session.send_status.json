@@ -1,0 +1,6 @@
+{
+  "reason": "spend_check_unavailable",
+  "run_id": "run-spend_check",
+  "state": "not_delivered",
+  "submission_id": "sub-run-spend_check"
+}

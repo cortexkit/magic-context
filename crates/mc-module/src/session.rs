@@ -447,6 +447,8 @@ pub struct Session {
     memory_context_agent: Option<String>,
     pub(crate) fleet_placement: crate::memory_context::FleetPlacement,
     last_memory_context_read: Option<tokio::time::Instant>,
+    /// The memory context is the one saved before this process started.
+    memory_context_saved_only: bool,
     /// The small pack report published in the app snapshot, not a second
     /// copy of the session's memory context.
     app_memory_packs: Option<Value>,

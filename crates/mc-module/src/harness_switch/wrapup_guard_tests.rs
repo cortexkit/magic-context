@@ -245,6 +245,49 @@ async fn startup_resumes_an_interrupted_wrapup_without_a_notice() {
     assert_eq!(fixture.lists.selects.load(Ordering::SeqCst), 1);
 }
 
+/// After a restart no Setup comes for a quiet chat. The run that was in
+/// flight may still end with an answer in the runner, so the module reads it
+/// first, and compares it with the texts of the chat's own memory pack. Here
+/// the runner no longer knows the run, so the wrap-up is sent again at once,
+/// although three tries before it failed.
+#[tokio::test]
+async fn startup_follows_the_run_of_a_quiet_chat_before_it_sends_again() {
+    use crate::summary::two_pass::turn_one::fixture::{keep_dispatched, visits};
+
+    let _serial = SERIAL.lock().await;
+    let mut fixture = cold_chat_with(transcript(316), setup_request()).await;
+    let expires = crate::summary::account_wait::now_ms() + 3_600_000;
+    save_interrupted_wrapup(
+        &fixture,
+        json!({"tries": 3, "next": null, "stopped": false, "expires_ms": expires, "under_way": true}),
+    );
+    let store = crate::store::Store::open(&fixture.path("sessions.db")).unwrap();
+    let mut saved = store.load(&source()).unwrap();
+    saved.setup_scope.get_or_insert_default().project = Some(crate::route::Project {
+        id: "pj-quiet".into(),
+        root: fixture.dir.path().display().to_string(),
+    });
+    store.save(&source(), &saved).unwrap();
+    let context =
+        store.keep_memory_context(&source(), crate::memory_profile::desk_tests::context());
+    let db = crate::context_db::ContextDb::open(&fixture.path("context.db")).unwrap();
+    keep_dispatched(
+        &db,
+        "pj-quiet",
+        &source(),
+        Some(&context),
+        (182, 316),
+        true,
+        None,
+    );
+
+    fixture.restart();
+    fixture.module.resume_saved_wrapups().await;
+    assert_eq!(visits(&db), Some(1));
+    wait_for_selects(&fixture, 1).await;
+    fixture.module.idle(&source()).await.unwrap();
+}
+
 #[tokio::test]
 async fn startup_does_not_resume_a_stopped_waiting_or_moving_wrapup() {
     use crate::agent_data::journal::{Moving, MovingState};
