@@ -1,0 +1,1 @@
+{"result":{"error":{"class":"transient","message":"the routing module gave no account decision for this send within the 1500 ms admission budget; nothing was written, retry the send","provider_code":"routing_unavailable"},"retries_used":0,"state":"error","undelivered_steers":[],"usage":{"by_model":[],"steps":0,"unreported_steps":0}}}

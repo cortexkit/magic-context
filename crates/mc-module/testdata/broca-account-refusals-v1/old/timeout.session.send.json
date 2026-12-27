@@ -1,0 +1,1 @@
+{"code":"routing_unavailable","detail":{"budget_ms":1500,"class":"transient","reason":"no_decision_within_budget"},"message":"the routing module gave no account decision for this send within the 1500 ms admission budget; nothing was written, retry the send"}

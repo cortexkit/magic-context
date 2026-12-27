@@ -1,0 +1,1 @@
+{"code":"concurrency_full","detail":{"class":"transient","resets_at_ms":1005000,"retry_after_s":5,"retry_after_secs":5.0,"routing_code":"no_route","routing_detail":{"reason":"concurrency_full","reset_at_ms":1005000}},"message":"the routing module refused to choose a provider account for this send (no_route); retry after 5 s"}

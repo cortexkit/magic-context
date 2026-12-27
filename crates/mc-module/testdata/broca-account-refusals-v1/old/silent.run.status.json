@@ -1,0 +1,1 @@
+{"result":{"error":{"class":"transient","message":"the routing module could not be reached for this send's account decision; nothing was written, retry the send","provider_code":"routing_unavailable"},"retries_used":0,"state":"error","undelivered_steers":[],"usage":{"by_model":[],"steps":0,"unreported_steps":0}}}
