@@ -94,13 +94,24 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 continue;
             };
             gate.check_any_runner(harness, id).map_err(|gated| {
-                // A chat being deleted is answered as one this module does
-                // not hold.
+                // Keep the existing not-found refusal. Add the deletion cause
+                // only once deletion has begun, not while deciding what to keep.
                 if gated.retired {
-                    return crate::app_read::error(
+                    let refusal = crate::app_read::error(
                         "session_not_found",
                         "No session matches the reference.",
                     );
+                    let deleting = gated
+                        .detail
+                        .as_ref()
+                        .and_then(|detail| detail.get("retired"))
+                        .and_then(Value::as_str)
+                        == Some("deleting");
+                    return if deleting {
+                        crate::causes::attach(refusal, crate::causes::chat_being_deleted())
+                    } else {
+                        refusal
+                    };
                 }
                 let mut refusal = gated.refusal();
                 // The gate's detail is an object today. If that ever changes,

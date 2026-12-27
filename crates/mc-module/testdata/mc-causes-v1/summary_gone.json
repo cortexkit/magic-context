@@ -1,0 +1,27 @@
+{
+  "request": {
+    "method": "context.compartment",
+    "params": {
+      "compartment_id": "99999",
+      "session": {
+        "harness": "opencode2",
+        "runner": "thalamus-harness",
+        "session": "s"
+      }
+    }
+  },
+  "response": {
+    "error": {
+      "code": "compartment_not_found",
+      "detail": {
+        "causes": [
+          {
+            "code": "summary_gone",
+            "group": "not_found"
+          }
+        ]
+      },
+      "message": "No compartment matches the id."
+    }
+  }
+}

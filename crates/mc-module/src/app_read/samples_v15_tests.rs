@@ -41,7 +41,7 @@ fn sample(name: &str, method: &str, params: &Value, response: Result<Value, Refu
             result["as_of_ms"] = json!(AS_OF_MS);
             json!({"result": result})
         }
-        Err(refusal) => json!({"error": refusal}),
+        Err(refusal) => json!({"error": super::tests::without_read_causes(json!(refusal))}),
     };
     let value = json!({"name": name, "request": {"method": method, "params": params}, "response": response});
     format!("{}\n", serde_json::to_string_pretty(&value).unwrap()).into_bytes()

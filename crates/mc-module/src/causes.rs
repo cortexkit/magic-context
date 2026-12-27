@@ -1,0 +1,86 @@
+//! The facts ck-mc sends beside app read refusals.
+
+use cortexkit_causes::{
+    Cause, CauseList, Causes, StaticCauseDefinition as Definition, StaticCauseList,
+    StaticValueSpec, Value,
+};
+use cortexkit_role_compaction::wire::Refusal;
+
+/// A cause with the code and values chosen by one of the constructors below.
+pub(crate) struct Entry(Cause);
+
+fn entry(definition: Definition) -> Entry {
+    Entry(Cause::new(definition.code, definition.group))
+}
+
+macro_rules! without_values {
+    ($($code:ident, $group:literal, $about:literal;)*) => {
+        const LIST: StaticCauseList = StaticCauseList::new(crate::MODULE_ID, &[
+            $(Definition::new(stringify!($code), $group, $about),)*
+            PROJECT_WITHOUT_CHATS,
+        ]);
+
+        $(pub(crate) fn $code() -> Entry {
+            entry(Definition::new(stringify!($code), $group, $about))
+        })*
+    };
+}
+
+without_values! {
+    answer_too_large, "limit", "An answer or its first row exceeds what the app can receive. There is nothing to retry with the same request.";
+    chat_being_deleted, "not_found", "The chat is being deleted from this computer and is no longer served here.";
+    chat_not_started, "wait", "The chat has not prepared its transcript for reading. Let the chat run once after startup.";
+    chat_not_unique, "defect", "The read found conflicting records for the same chat id and cannot safely pick one. There is nothing the person needs to do.";
+    chat_ready_with_next_message, "wait", "The chat is known but the app's read-only copy is not ready. Send a message in that chat to make it available.";
+    chat_unknown, "not_found", "The module does not know the requested chat. Choose another chat.";
+    chats_unreadable, "disk", "Stored information for the chat could not be read. Try opening the same view again later.";
+    function_unknown, "update", "The requested function is not part of this version of the module. Check for an update.";
+    head_changed_meanwhile, "wait", "The app requested part of a previously confirmed context view after a replacement was offered. The app reloads the context.";
+    memories_unreadable, "disk", "The requested memories or their information could not be read. Try opening the same view again later.";
+    memory_gone, "not_found", "The requested memory is no longer available to the app. Return to the memory list.";
+    search_unreadable, "disk", "The chat's message search could not read its data. Try searching again later.";
+    summary_gone, "not_found", "The requested summary could not be found among this chat's summaries. Return to the chat.";
+}
+
+const PROJECT_WITHOUT_CHATS: Definition = Definition::new(
+    "project_without_chats", "not_found",
+    "The module has not set up a chat for this project. If needed, run a chat in this project once.",
+).with_values(&[StaticValueSpec::thing("project", "project").optional()]);
+
+pub(crate) fn project_without_chats(project: Option<&str>) -> Entry {
+    let Entry(mut cause) = entry(PROJECT_WITHOUT_CHATS);
+    // A caller can supply any text here. Only a project id belongs in the
+    // value: the app can supply its own name for that id.
+    if let Some(id) = project.filter(|id| {
+        id.strip_prefix("pj-").is_some_and(|hex| {
+            hex.len() == 16
+                && hex
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+    }) {
+        cause = cause.with_value("project", Value::thing(id));
+    }
+    Entry(cause)
+}
+
+pub fn published_list() -> CauseList {
+    LIST.to_list()
+}
+
+pub(crate) fn attach(mut refusal: Refusal, Entry(cause): Entry) -> Refusal {
+    // Do not discard an older wire detail, even if it has no slot for causes.
+    if refusal
+        .detail
+        .as_ref()
+        .is_none_or(serde_json::Value::is_object)
+    {
+        let causes = Causes::new(vec![cause]).expect("one cause always fits the list");
+        refusal.detail = Some(causes.add_to_detail(refusal.detail.take()));
+    }
+    refusal
+}
+
+#[cfg(test)]
+#[path = "causes_tests.rs"]
+mod tests;

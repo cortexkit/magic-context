@@ -725,6 +725,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "cortexkit-causes"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fad8161bf51f387a7fce5ee114755f0ef5fd9ab664e7e042b93be8ba1e43fc3c"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "cortexkit-claustrum-client"
 version = "0.22.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2090,6 +2100,7 @@ dependencies = [
  "cortexkit-bus-naming",
  "cortexkit-bus-nats",
  "cortexkit-bus-trait",
+ "cortexkit-causes",
  "cortexkit-claustrum-client",
  "cortexkit-compaction-view",
  "cortexkit-doctor",

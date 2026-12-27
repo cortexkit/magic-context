@@ -3,7 +3,7 @@
 //! the work a session does for each step of its runner.
 #[cfg(test)]
 use super::Snapshot;
-use super::{error, invalid, Refusal, REPLY_BUDGET};
+use super::{causes, error, invalid, refuse, Refusal, REPLY_BUDGET};
 use crate::count::Counter;
 use crate::summary::head::{Baseline, Form, M0_ID, M1_EMPTY, M1_ID};
 use cortexkit_role_compaction::view::{EditOp, InsertedImage, View};
@@ -260,7 +260,11 @@ fn split(text: &str, delta: bool) -> Result<Vec<(&'static str, &str)>, Refusal> 
 }
 
 fn unavailable() -> Refusal {
-    error("store_unavailable", "The session head could not be read.")
+    refuse(
+        "store_unavailable",
+        "The session head could not be read.",
+        causes::chats_unreadable(),
+    )
 }
 
 fn message(slot: &Slot, head: &Head, counter: Counter) -> Result<Value, Refusal> {

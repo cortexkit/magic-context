@@ -26,7 +26,7 @@ impl Replica {
         let conn = self
             .context()?
             .unchecked_transaction()
-            .map_err(pages::store_error)?;
+            .map_err(pages::memory_store_error)?;
         let mut projects: BTreeMap<String, Held> = BTreeMap::new();
         let memories: Vec<(String, String, i64, i64)> = conn
             .prepare(
@@ -40,7 +40,7 @@ impl Replica {
                     })?
                     .collect()
             })
-            .map_err(pages::store_error)?;
+            .map_err(pages::memory_store_error)?;
         for (project, status, count, changed) in memories {
             let of_status: fn(&mut Held) -> &mut i64 = match status.as_str() {
                 "active" => |held| &mut held.active,

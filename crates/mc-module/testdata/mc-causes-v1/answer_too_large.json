@@ -1,0 +1,23 @@
+{
+  "request": {
+    "method": "memories.page",
+    "params": {
+      "level": "project",
+      "owner": "pj-empty"
+    }
+  },
+  "response": {
+    "error": {
+      "code": "reply_too_large",
+      "detail": {
+        "causes": [
+          {
+            "code": "answer_too_large",
+            "group": "limit"
+          }
+        ]
+      },
+      "message": "One row of this read exceeds the frame budget."
+    }
+  }
+}

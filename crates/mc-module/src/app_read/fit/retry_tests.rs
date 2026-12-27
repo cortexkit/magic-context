@@ -190,7 +190,7 @@ async fn fit_refuses_a_store_error_during_the_newest_context_scan() {
         .unwrap();
     assert_eq!(
         fit_when_ready(&reader, request).await.unwrap_err(),
-        pages::store_unavailable()
+        unreadable_memory_store()
     );
 }
 

@@ -1,0 +1,26 @@
+{
+  "request": {
+    "method": "context.head",
+    "params": {
+      "session": {
+        "harness": "mock",
+        "runner": "app-alias",
+        "session": "old-chat"
+      }
+    }
+  },
+  "response": {
+    "error": {
+      "code": "session_not_found",
+      "detail": {
+        "causes": [
+          {
+            "code": "chat_being_deleted",
+            "group": "not_found"
+          }
+        ]
+      },
+      "message": "No session matches the reference."
+    }
+  }
+}

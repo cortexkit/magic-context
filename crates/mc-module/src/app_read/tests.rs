@@ -1792,6 +1792,17 @@ pub(super) fn check_tagged_samples(
     );
 }
 
+/// The legacy sample directories predate the optional structured causes.
+/// Keep their original refusal fields without freezing out the new entries.
+pub(super) fn without_read_causes(mut error: Value) -> Value {
+    if let Some(detail) = error.get_mut("detail").and_then(Value::as_object_mut) {
+        if detail.remove("causes").is_some() && detail.is_empty() {
+            error.as_object_mut().unwrap().remove("detail");
+        }
+    }
+    error
+}
+
 /// Compare `samples` with the files of `root` and their checksums, or write
 /// them there when `MC_REGENERATE_APP_READ_SAMPLES` is set.
 pub(super) fn check_samples(root: &std::path::Path, samples: BTreeMap<String, Vec<u8>>) {

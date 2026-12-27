@@ -251,7 +251,7 @@ impl Replica {
             .apps
             .projects
             .get(project)
-            .ok_or_else(pages::project_unknown)?
+            .ok_or_else(|| pages::project_unknown(project))?
             .sessions
             .iter()
             .filter(|key| harness.is_none_or(|harness| key.harness == harness))
@@ -428,7 +428,7 @@ impl Replica {
     pub(super) fn notes_page(&mut self, p: &Map<String, Value>) -> Result<Value, Refusal> {
         let project = string(p, "project")?;
         if !self.knows_or_holds(project)? {
-            return Err(pages::project_unknown());
+            return Err(pages::project_unknown(project));
         }
         let session = p
             .get("session")

@@ -128,6 +128,17 @@ fn every_command_level_prints_its_own_help() {
 }
 
 #[test]
+fn causes_prints_the_exact_published_list_without_configuration_or_files() {
+    let output = invoke(Command::Root, &["--causes"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert_eq!(
+        output.stdout,
+        mc_module::causes::published_list().to_json().as_bytes()
+    );
+}
+
+#[test]
 fn every_local_level_names_an_unknown_option_and_points_to_help() {
     let assert_refusal = |id: Command, option: &str, code, message: &str| {
         let output = invoke(id, &[option]);

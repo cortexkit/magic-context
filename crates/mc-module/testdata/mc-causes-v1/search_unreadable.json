@@ -1,0 +1,29 @@
+{
+  "request": {
+    "method": "context.search",
+    "params": {
+      "query": "hello",
+      "scope": {
+        "session": {
+          "harness": "opencode2",
+          "runner": "thalamus-harness",
+          "session": "s"
+        }
+      }
+    }
+  },
+  "response": {
+    "error": {
+      "code": "store_unavailable",
+      "detail": {
+        "causes": [
+          {
+            "code": "search_unreadable",
+            "group": "disk"
+          }
+        ]
+      },
+      "message": "The message search index could not be read."
+    }
+  }
+}

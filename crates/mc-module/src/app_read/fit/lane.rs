@@ -444,9 +444,12 @@ impl Shared {
     }
 
     fn store(&self) -> Result<&Path, Refusal> {
-        let path = self.path.as_deref().ok_or_else(pages::store_unavailable)?;
+        let path = self
+            .path
+            .as_deref()
+            .ok_or_else(pages::memory_store_unavailable)?;
         if self.file.is_none() || self.file != FileIdentity::read(path) {
-            return Err(pages::store_unavailable());
+            return Err(pages::memory_store_unavailable());
         }
         Ok(path)
     }
@@ -483,8 +486,8 @@ impl Shared {
             if !wanted() {
                 return Ok(None);
             }
-            let rows =
-                StoredRows::read(self.store()?, &shape, now as i64).map_err(pages::store_error)?;
+            let rows = StoredRows::read(self.store()?, &shape, now as i64)
+                .map_err(pages::memory_store_error)?;
             #[cfg(test)]
             self.probe.rows_read();
             if !wanted() {

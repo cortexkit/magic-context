@@ -190,7 +190,10 @@ fn assert_store_unavailable(result: Result<Value, Refusal>) -> Refusal {
     let refusal = result.expect_err("a failed store read must refuse");
     assert_eq!(refusal.code, "store_unavailable", "{refusal:?}");
     assert_eq!(refusal.message, STORE_SENTENCE);
-    assert_eq!(refusal.detail, None);
+    assert_eq!(
+        refusal.detail,
+        Some(json!({"causes":[{"code":"search_unreadable","group":"disk"}]}))
+    );
     refusal
 }
 
@@ -349,11 +352,9 @@ fn search_refusals_keep_request_and_session_contract() {
     assert_eq!(old_offset.detail, None);
 
     params["cursor"] = json!(format!("mca2:0000:{payload}"));
-    assert_eq!(
-        fixture.read(&params).unwrap_err().code,
-        "cursor_invalid",
-        "stale search identity"
-    );
+    let stale = fixture.read(&params).unwrap_err();
+    assert_eq!(stale.code, "cursor_invalid", "stale search identity");
+    assert_eq!(stale.detail, None);
 
     params["cursor"] = json!(50);
     let bad_type = fixture.read(&params).unwrap_err();
@@ -363,7 +364,10 @@ fn search_refusals_keep_request_and_session_contract() {
     let unknown = fixture.read(&missing_session_request()).unwrap_err();
     assert_eq!(unknown.code, "session_not_found");
     assert_eq!(unknown.message, "No session matches the reference.");
-    assert_eq!(unknown.detail, None);
+    assert_eq!(
+        unknown.detail,
+        Some(json!({"causes":[{"code":"chat_unknown","group":"not_found"}]}))
+    );
 
     let mut no_runner = hits_request();
     no_runner["scope"]["session"] = json!({"harness":HARNESS, "session":"s-hits"});
@@ -464,7 +468,7 @@ fn direct_response(outcome: Result<Value, Refusal>) -> Value {
             let bytes = reply_bytes("context.search", result).unwrap();
             serde_json::from_slice(&bytes).unwrap()
         }
-        Err(refusal) => json!({"error": refusal}),
+        Err(refusal) => json!({"error": super::tests::without_read_causes(json!(refusal))}),
     }
 }
 
@@ -504,7 +508,7 @@ async fn phone_response(
         }
         subc_protocol::FrameType::Error => {
             let error: Value = serde_json::from_slice(&frame.body).unwrap();
-            json!({"error": error})
+            json!({"error": super::tests::without_read_causes(error)})
         }
         other => panic!("unexpected phone reply frame {other:?}"),
     }
@@ -581,7 +585,7 @@ async fn samples_v42() {
             .replica_with_context(false)
             .read("context.search", &hits_params),
     );
-    let store_unavailable_resp = json!({"error": store_unavailable_refusal});
+    let store_unavailable_resp = direct_response(Err(store_unavailable_refusal));
 
     let mut query_invalid_params = hits_request();
     query_invalid_params["query"] = json!("");

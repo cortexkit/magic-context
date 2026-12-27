@@ -1,0 +1,29 @@
+{
+  "request": {
+    "method": "context.states",
+    "params": {
+      "message_ids": [
+        "m1"
+      ],
+      "session": {
+        "harness": "opencode2",
+        "runner": "thalamus-harness",
+        "session": "missing"
+      }
+    }
+  },
+  "response": {
+    "error": {
+      "code": "session_not_found",
+      "detail": {
+        "causes": [
+          {
+            "code": "chat_unknown",
+            "group": "not_found"
+          }
+        ]
+      },
+      "message": "No session matches the reference."
+    }
+  }
+}

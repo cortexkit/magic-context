@@ -1,0 +1,29 @@
+{
+  "request": {
+    "method": "context.head_section",
+    "params": {
+      "section": 0,
+      "session": {
+        "harness": "opencode2",
+        "runner": "thalamus-harness",
+        "session": "s"
+      },
+      "slot": "baseline",
+      "view": 7
+    }
+  },
+  "response": {
+    "error": {
+      "code": "head_changed",
+      "detail": {
+        "causes": [
+          {
+            "code": "head_changed_meanwhile",
+            "group": "wait"
+          }
+        ]
+      },
+      "message": "The session head changed. Read context.head again."
+    }
+  }
+}

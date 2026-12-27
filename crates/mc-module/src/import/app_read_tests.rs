@@ -157,7 +157,10 @@ async fn assert_served_from_store(module: &Module<SubcRunnerClient>, session: &V
         assert_eq!(refusal.code, "store_unavailable", "{method}");
         assert_eq!(
             refusal.detail,
-            Some(json!({"reason": "waits_for_next_message"})),
+            Some(json!({
+                "reason": "waits_for_next_message",
+                "causes": [{"code":"chat_ready_with_next_message", "group":"wait"}]
+            })),
             "{method} needs the first Setup, which the next message starts"
         );
     }

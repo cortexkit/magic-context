@@ -35,11 +35,24 @@ pub(super) fn store_error(error: rusqlite::Error) -> Refusal {
     store_unavailable()
 }
 
-pub(super) fn project_unknown() -> Refusal {
-    error(
+pub(super) fn memory_store_unavailable() -> Refusal {
+    causes::attach(store_unavailable(), causes::memories_unreadable())
+}
+
+pub(super) fn memory_store_error(error: rusqlite::Error) -> Refusal {
+    causes::attach(store_error(error), causes::memories_unreadable())
+}
+
+pub(super) fn project_unknown(project: &str) -> Refusal {
+    let refusal = error(
         "project_unknown",
         "No session of this project has been set up with Magic Context.",
-    )
+    );
+    // Agent staging areas are not projects, even when named by a caller.
+    if crate::memory_levels::is_agent_staging_key(project) {
+        return refusal;
+    }
+    causes::attach(refusal, causes::project_without_chats(Some(project)))
 }
 
 /// The caller's `limit`: 1 to `max`, `max` when absent.
@@ -205,9 +218,10 @@ impl Page {
         let size = row.to_string().len() + 1;
         if self.bytes + size > REPLY_BUDGET - ENVELOPE_ROOM {
             if self.rows.is_empty() {
-                return Err(error(
+                return Err(refuse(
                     "reply_too_large",
                     "One row of this read exceeds the frame budget.",
+                    causes::answer_too_large(),
                 ));
             }
             self.more = true;
@@ -248,7 +262,7 @@ pub(super) fn owner(
         "project" => {
             let owner = owner.ok_or_else(|| invalid("owner"))?;
             if !known(owner)? {
-                return Err(project_unknown());
+                return Err(project_unknown(owner));
             }
             Ok(("project".into(), owner.into()))
         }

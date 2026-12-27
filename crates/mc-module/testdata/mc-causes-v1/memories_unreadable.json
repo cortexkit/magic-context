@@ -1,0 +1,20 @@
+{
+  "request": {
+    "method": "projects.list",
+    "params": {}
+  },
+  "response": {
+    "error": {
+      "code": "store_unavailable",
+      "detail": {
+        "causes": [
+          {
+            "code": "memories_unreadable",
+            "group": "disk"
+          }
+        ]
+      },
+      "message": "The memory store could not be read."
+    }
+  }
+}

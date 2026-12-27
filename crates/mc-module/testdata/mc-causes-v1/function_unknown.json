@@ -1,0 +1,20 @@
+{
+  "request": {
+    "method": "context.not_a_method",
+    "params": {}
+  },
+  "response": {
+    "error": {
+      "code": "app_op_unavailable",
+      "detail": {
+        "causes": [
+          {
+            "code": "function_unknown",
+            "group": "update"
+          }
+        ]
+      },
+      "message": "This app operation is not available."
+    }
+  }
+}

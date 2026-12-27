@@ -1,0 +1,22 @@
+{
+  "request": {
+    "method": "memories.get",
+    "params": {
+      "id": 99999
+    }
+  },
+  "response": {
+    "error": {
+      "code": "memory_not_found",
+      "detail": {
+        "causes": [
+          {
+            "code": "memory_gone",
+            "group": "not_found"
+          }
+        ]
+      },
+      "message": "No memory matches the id."
+    }
+  }
+}

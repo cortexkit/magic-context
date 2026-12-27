@@ -307,6 +307,7 @@ commands! {
     Version => Spec::probe("--version", "Print the binary version and build commit."),
     PrintFences => Spec::probe("--print-fences", "Print the supported mc.db and sessions.db schema versions."),
     PrintToolPins => Spec::probe("--print-tool-pins", "Print supported tool schema pins."),
+    Causes => Spec::probe("--causes", "Print the published list of causes for apps."),
     Manifest => Spec::probe("--manifest", "Print the daemon registration manifest as JSON, without the launch-bound nonce source."),
 }
 

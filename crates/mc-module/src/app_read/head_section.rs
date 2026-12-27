@@ -73,10 +73,25 @@ pub(crate) fn read_section(
         .or(state.confirmed.as_ref())
         .filter(|head| head.version == request.view)
         .ok_or_else(|| {
-            error(
+            let refusal = error(
                 "head_changed",
                 "The session head changed. Read context.head again.",
-            )
+            );
+            // Only a retained confirmed version proves that the requested
+            // view existed. An arbitrary version gets the old refusal alone.
+            if state
+                .confirmed
+                .as_ref()
+                .is_some_and(|head| head.version == request.view)
+                && state
+                    .offered
+                    .as_ref()
+                    .is_some_and(|head| head.version > request.view)
+            {
+                causes::attach(refusal, causes::head_changed_meanwhile())
+            } else {
+                refusal
+            }
         })?;
     let slot = head
         .slots

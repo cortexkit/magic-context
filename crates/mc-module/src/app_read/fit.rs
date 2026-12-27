@@ -151,7 +151,7 @@ impl Replica {
         let p = Self::read_params(METHOD, params)?;
         let project = string(p, "project")?;
         if !self.apps.knows(project) {
-            return Err(pages::project_unknown());
+            return Err(pages::project_unknown(project));
         }
         let session = p
             .get("session")
@@ -274,7 +274,7 @@ impl Capture {
             store
                 .map(|conn| self.context(conn))
                 .transpose()
-                .map_err(pages::store_error)?
+                .map_err(pages::memory_store_error)?
                 .flatten()
         } else {
             None
@@ -333,16 +333,17 @@ impl Replica {
                 chosen_at_ms: state.chosen_at_ms(),
             });
         }
-        let conn = self.store.as_ref().ok_or_else(pages::store_unavailable)?;
+        let unavailable = || causes::attach(pages::store_unavailable(), causes::chats_unreadable());
+        let conn = self.store.as_ref().ok_or_else(unavailable)?;
         let saved: Option<(Option<String>, Option<i64>)> = conn.query_row(
             "SELECT json_extract(state,'$.compaction[1]'), json_extract(state,'$.baseline.chosen_at_ms')
                FROM sessions WHERE runner=?1 AND harness=?2 AND session=?3",
             params![key.runner, key.harness, key.session],
             |row| Ok((row.get(0)?, row.get(1)?)),
-        ).optional().map_err(pages::store_error)?;
+        ).optional().map_err(|error| causes::attach(pages::store_error(error), causes::chats_unreadable()))?;
         let (conditions, chosen_at_ms) = saved.unwrap_or_default();
         let conditions: Option<cortexkit_role_compaction::notice::Conditions> = conditions
-            .map(|text| serde_json::from_str(&text).map_err(|_| pages::store_unavailable()))
+            .map(|text| serde_json::from_str(&text).map_err(|_| unavailable()))
             .transpose()?;
         let model: Option<Arc<str>> = conditions.as_ref().map(|conditions| {
             format!("{}/{}", conditions.model.provider, conditions.model.model).into()

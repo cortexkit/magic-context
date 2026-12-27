@@ -623,7 +623,7 @@ fn reads_of_a_chat_that_waits_for_its_next_message_are_recorded() {
         let sample = json!({
             "name": name,
             "request": {"method": method, "params": params},
-            "response": {"error": refusal},
+            "response": {"error": super::tests::without_read_causes(json!(refusal))},
         });
         let text = format!("{}\n", serde_json::to_string_pretty(&sample).unwrap());
         samples.insert(format!("{name}.json"), text.into_bytes());

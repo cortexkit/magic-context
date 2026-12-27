@@ -448,7 +448,7 @@ fn insert_sample(
 ) {
     let response = match result {
         Ok(result) => json!({"result":result}),
-        Err(error) => json!({"error":error}),
+        Err(error) => json!({"error":super::super::tests::without_read_causes(json!(error))}),
     };
     let sample =
         json!({"name":name,"request":{"method":method,"params":params},"response":response});

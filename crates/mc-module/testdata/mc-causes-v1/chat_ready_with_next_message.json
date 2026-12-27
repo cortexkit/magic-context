@@ -1,0 +1,28 @@
+{
+  "request": {
+    "method": "session_data.read",
+    "params": {
+      "section": "meta",
+      "session": {
+        "harness": "opencode2",
+        "runner": "thalamus-harness",
+        "session": "s"
+      }
+    }
+  },
+  "response": {
+    "error": {
+      "code": "store_unavailable",
+      "detail": {
+        "causes": [
+          {
+            "code": "chat_ready_with_next_message",
+            "group": "wait"
+          }
+        ],
+        "reason": "waits_for_next_message"
+      },
+      "message": "The session is ready with its next message."
+    }
+  }
+}

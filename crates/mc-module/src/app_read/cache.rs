@@ -134,7 +134,7 @@ impl Replica {
                     resume.recv().unwrap();
                 }
                 let snapshot = persistence::load_session(conn, key, Some(&self.packs))
-                    .map_err(|_| not_ready())?;
+                    .map_err(|_| causes::attach(not_ready(), causes::chats_unreadable()))?;
                 #[cfg(test)]
                 {
                     self.cache.loads += 1;

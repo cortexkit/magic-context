@@ -24,7 +24,7 @@ pub(crate) fn read(db: Option<&ContextDb>, known: bool, params: &Value) -> Resul
     let p = object(params, &["project"])?;
     let project = string(p, "project")?;
     if !known {
-        return Err(pages::project_unknown());
+        return Err(pages::project_unknown(project));
     }
     let db = db.ok_or_else(pages::store_unavailable)?;
     let proposal =

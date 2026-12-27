@@ -31,7 +31,7 @@ fn sample(name: &str, params: &Value, response: Result<Value, Refusal>) -> Vec<u
             result["as_of_ms"] = json!(AS_OF_MS);
             json!({"result": result})
         }
-        Err(refusal) => json!({"error": refusal}),
+        Err(refusal) => json!({"error": super::tests::without_read_causes(json!(refusal))}),
     };
     let value = json!({
         "name": name,

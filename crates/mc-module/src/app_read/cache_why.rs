@@ -37,9 +37,10 @@ pub(super) fn views(
     let since = now_ms.saturating_sub(VIEW_DECISION_RETENTION_MS);
     let current = |record: &Value| record["at_ms"].as_u64().is_some_and(|at| at >= since);
     let unreadable = |_| {
-        error(
+        refuse(
             "store_unavailable",
             "The session's view decisions could not be read.",
+            causes::chats_unreadable(),
         )
     };
     let mut decisions = Vec::new();

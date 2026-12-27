@@ -128,12 +128,13 @@ impl Replica {
         if foreign(&answer) {
             return Err(head::not_ready());
         }
-        let unavailable = || {
+        let unread = || {
             error(
                 "store_unavailable",
                 "The stored session head could not be read.",
             )
         };
+        let unavailable = || causes::attach(unread(), causes::chats_unreadable());
         let conn = self.store.as_ref().ok_or_else(unavailable)?;
         let tx = conn.unchecked_transaction().map_err(|_| unavailable())?;
         let text: String = tx
@@ -142,7 +143,10 @@ impl Replica {
                 params![key.runner, key.harness, key.session],
                 |row| row.get(0),
             )
-            .map_err(|_| unavailable())?;
+            .map_err(|error| match error {
+                rusqlite::Error::QueryReturnedNoRows => unread(),
+                _ => unavailable(),
+            })?;
         let mut value: Value = serde_json::from_str(&text).map_err(|_| unavailable())?;
         crate::store_text::transform(&mut value, &tx, false).map_err(|_| unavailable())?;
         let durable: crate::store::Durable =

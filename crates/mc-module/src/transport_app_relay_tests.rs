@@ -162,6 +162,19 @@ async fn assert_unknown_method(handler: &Handler, caller: &AppCaller, method: &s
         panic!("{method} was admitted for {caller:?}");
     };
     assert_eq!(error.code, "unknown_method", "{method}: {error:?}");
+    if method == "unlisted.read" {
+        let detail = error.detail.as_ref().unwrap();
+        assert_eq!(
+            detail,
+            &json!({"causes":[{"code":"function_unknown", "group":"update"}]})
+        );
+        let parsed = cortexkit_causes::Causes::from_detail(detail).unwrap();
+        crate::causes::published_list()
+            .allows(parsed.first())
+            .unwrap();
+    } else {
+        assert!(error.detail.is_none(), "{method}: {error:?}");
+    }
     if caller.management {
         assert_eq!(
             error.message,

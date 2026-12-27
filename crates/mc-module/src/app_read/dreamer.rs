@@ -310,7 +310,7 @@ impl Replica {
     fn dreamer_project<'a>(&self, p: &'a Map<String, Value>) -> Result<&'a str, Refusal> {
         let project = string(p, "project")?;
         if !self.apps.knows(project) {
-            return Err(pages::project_unknown());
+            return Err(pages::project_unknown(project));
         }
         Ok(project)
     }

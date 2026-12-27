@@ -477,6 +477,11 @@ fn run_cli(mut args: &[OsString], started: tokio::time::Instant) -> CliResult {
                 println!("{line}");
             }
         }
+        Command::Causes => {
+            use std::io::Write;
+            std::io::stdout()
+                .write_all(mc_module::causes::published_list().to_json().as_bytes())?;
+        }
         Command::Manifest => {
             let manifest = offline_manifest_for(
                 &module_id_from_environment(),
@@ -1302,6 +1307,7 @@ mod tests {
             "--version",
             "--print-fences",
             "--print-tool-pins",
+            "--causes",
             "--manifest",
             "rekey-runner",
             "move-in",

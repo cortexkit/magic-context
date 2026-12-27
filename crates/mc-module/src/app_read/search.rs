@@ -8,9 +8,10 @@ const PAGE_SIZE: usize = 50;
 /// A store read that fails now can succeed on a retry, so it is never
 /// `app_op_unavailable` (which tells apps this program has no search).
 fn store_unavailable() -> Refusal {
-    error(
+    refuse(
         "store_unavailable",
         "The message search index could not be read.",
+        causes::search_unreadable(),
     )
 }
 
@@ -53,9 +54,10 @@ impl Replica {
             .chain(self.cache.checkpoints.iter())
             .any(|other| other.session == key.session && other != &key)
         {
-            return Err(error(
+            return Err(refuse(
                 "session_ambiguous",
                 "The message index has an ambiguous session id.",
+                causes::chat_not_unique(),
             ));
         }
         let conn = self.context.as_ref().ok_or_else(store_unavailable)?;

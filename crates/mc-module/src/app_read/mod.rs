@@ -15,6 +15,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
 
+use crate::causes;
 use crate::storage_name::{rows_through, storage_of, StorageName};
 
 mod cache;
@@ -52,9 +53,10 @@ const LONG_ACTIVATION: std::time::Duration = std::time::Duration::from_millis(10
 pub(crate) fn reply_bytes(method: &str, value: Value) -> Result<Vec<u8>, Refusal> {
     let bytes = result_bytes(value);
     if bytes.len() > REPLY_BUDGET {
-        return Err(error(
+        return Err(refuse(
             "reply_too_large",
             &format!("App reply for {method} exceeds the frame budget."),
+            causes::answer_too_large(),
         ));
     }
     Ok(bytes)
@@ -1263,9 +1265,10 @@ impl Replica {
     fn stored_summaries(&self, key: &SessionRef) -> Result<Snapshot, Refusal> {
         let compartments = match &self.context {
             Some(conn) => summaries::read_index(conn, key).map_err(|_| {
-                error(
+                refuse(
                     "store_unavailable",
                     "The session's summaries could not be read.",
+                    causes::chats_unreadable(),
                 )
             })?,
             None => Vec::new(),
@@ -1415,20 +1418,23 @@ impl Replica {
             .into_iter();
         let Some(actual) = candidates.next() else {
             if self.load_failed {
-                return Err(error(
+                return Err(refuse(
                     "store_unavailable",
                     "The session store could not be read.",
+                    causes::chats_unreadable(),
                 ));
             }
-            return Err(error(
+            return Err(refuse(
                 "session_not_found",
                 "No session matches the reference.",
+                causes::chat_unknown(),
             ));
         };
         if candidates.next().is_some() {
-            return Err(error(
+            return Err(refuse(
                 "session_ambiguous",
                 "More than one conversation matches the session.",
+                causes::chat_not_unique(),
             ));
         }
         if actual.runner != key.runner {
@@ -1447,10 +1453,17 @@ impl Replica {
         // projection. The runner identity is still known; missing read state
         // is temporary, not a lasting session_not_found refusal.
         self.snapshots.get(key).ok_or_else(|| {
-            error(
+            let refusal = error(
                 "store_unavailable",
                 "The session read projection is not ready.",
-            )
+            );
+            if self.store.is_some() {
+                causes::attach(refusal, causes::chat_ready_with_next_message())
+            } else if self.load_failed {
+                causes::attach(refusal, causes::chats_unreadable())
+            } else {
+                refusal
+            }
         })
     }
 
@@ -1484,7 +1497,7 @@ impl Replica {
             "dreamer.runs" => &["project", "task", "cursor", "limit"],
             "sessions.page" => &["project", "harness", "preset", "cursor", "limit"],
             "notes.page" => &["project", "session", "type", "status", "cursor", "limit"],
-            _ => return Err(unavailable()),
+            _ => return Err(function_unknown()),
         };
         object(params, allowed)
     }
@@ -1562,11 +1575,18 @@ impl Replica {
             Err(refusal)
                 if refusal.code == "store_unavailable" && unsaved && self.known.contains(&key) =>
             {
-                return Err(Refusal::new(
+                let waiting = Refusal::new(
                     "store_unavailable",
                     "The session is ready with its next message.",
                     Some(json!({"reason": "waits_for_next_message"})),
-                ))
+                );
+                return Err(if self.store.is_some() {
+                    causes::attach(waiting, causes::chat_ready_with_next_message())
+                } else if self.load_failed {
+                    causes::attach(waiting, causes::chats_unreadable())
+                } else {
+                    waiting
+                });
             }
             result => result?,
         };
@@ -1622,12 +1642,13 @@ impl Replica {
                         &breakdown
                     }
                     "token_breakdown" => {
-                        return Err(error(
+                        return Err(refuse(
                             "store_unavailable",
                             "The session transcript is not ready.",
+                            causes::chat_not_started(),
                         ))
                     }
-                    _ => return Err(unavailable()),
+                    _ => return Err(function_unknown()),
                 };
                 let mut result = conditional(p, row)?;
                 result["section"] = json!(section);
@@ -1641,9 +1662,10 @@ impl Replica {
                 // With no projection yet, every message the summaries don't
                 // cover reads as not indexed, which is what the reads know.
                 if !snapshot.ready && !stored_only {
-                    return Err(error(
+                    return Err(refuse(
                         "store_unavailable",
                         "The session transcript is not ready.",
+                        causes::chat_not_started(),
                     ));
                 }
                 let (ordinals, messages): (Vec<u64>, Vec<Value>) = ids.iter().map(|mid| {
@@ -1676,25 +1698,33 @@ impl Replica {
             }
             "context.compartment" => {
                 let id = string(p, "compartment_id")?;
-                let not_found = || error("compartment_not_found", "No compartment matches the id.");
+                let missing = || error("compartment_not_found", "No compartment matches the id.");
+                let not_found = || causes::attach(missing(), causes::summary_gone());
                 let summary = snapshot
                     .compartments
                     .iter()
                     .find(|c| c.id() == id)
-                    .ok_or_else(not_found)?;
+                    .ok_or_else(|| {
+                        if self.context.is_none() || self.summaries_unread.borrow().contains(&key) {
+                            causes::attach(missing(), causes::chats_unreadable())
+                        } else {
+                            not_found()
+                        }
+                    })?;
                 // The body is read from `mc.db` for this read only.
                 let body = self
                     .context
                     .as_ref()
-                    .map(|conn| summaries::read_body(conn, &key, summary.sequence))
-                    .transpose()
-                    .map_err(|_| {
-                        error(
-                            "store_unavailable",
-                            "The session's summaries could not be read.",
-                        )
+                    .ok_or_else(|| causes::attach(missing(), causes::chats_unreadable()))
+                    .and_then(|conn| {
+                        summaries::read_body(conn, &key, summary.sequence).map_err(|_| {
+                            refuse(
+                                "store_unavailable",
+                                "The session's summaries could not be read.",
+                                causes::chats_unreadable(),
+                            )
+                        })
                     })?
-                    .flatten()
                     .ok_or_else(not_found)?;
                 let at_ms = if stored_only {
                     let mut alone = [summary.clone()];
@@ -1827,6 +1857,9 @@ fn envelope(method: &str, fields: &mut Value) {
 pub(crate) fn error(code: &str, message: &str) -> Refusal {
     Refusal::new(code, message, None)
 }
+pub(crate) fn refuse(code: &str, message: &str, cause: causes::Entry) -> Refusal {
+    causes::attach(error(code, message), cause)
+}
 pub(crate) fn invalid(field: &str) -> Refusal {
     Refusal::new(
         "invalid_params",
@@ -1836,6 +1869,9 @@ pub(crate) fn invalid(field: &str) -> Refusal {
 }
 fn unavailable() -> Refusal {
     error("app_op_unavailable", "This app operation is not available.")
+}
+fn function_unknown() -> Refusal {
+    causes::attach(unavailable(), causes::function_unknown())
 }
 pub(crate) fn object<'a>(
     value: &'a Value,
@@ -1880,6 +1916,8 @@ pub(crate) fn strings(value: Option<&Value>, limit: usize) -> Result<Vec<String>
     Ok(result)
 }
 
+#[cfg(test)]
+mod cause_samples_tests;
 #[cfg(test)]
 mod search_tests;
 #[cfg(test)]

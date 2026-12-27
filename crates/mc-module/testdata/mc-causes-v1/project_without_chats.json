@@ -1,0 +1,28 @@
+{
+  "request": {
+    "method": "memories.page",
+    "params": {
+      "level": "project",
+      "owner": "pj-0000000000000000"
+    }
+  },
+  "response": {
+    "error": {
+      "code": "project_unknown",
+      "detail": {
+        "causes": [
+          {
+            "code": "project_without_chats",
+            "group": "not_found",
+            "values": {
+              "project": {
+                "id": "pj-0000000000000000"
+              }
+            }
+          }
+        ]
+      },
+      "message": "No session of this project has been set up with Magic Context."
+    }
+  }
+}

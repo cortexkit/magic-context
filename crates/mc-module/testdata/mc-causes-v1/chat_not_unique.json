@@ -1,0 +1,29 @@
+{
+  "request": {
+    "method": "context.states",
+    "params": {
+      "message_ids": [
+        "m1"
+      ],
+      "session": {
+        "harness": "opencode2",
+        "runner": "thalamus-harness",
+        "session": "s"
+      }
+    }
+  },
+  "response": {
+    "error": {
+      "code": "session_ambiguous",
+      "detail": {
+        "causes": [
+          {
+            "code": "chat_not_unique",
+            "group": "defect"
+          }
+        ]
+      },
+      "message": "More than one conversation matches the session."
+    }
+  }
+}

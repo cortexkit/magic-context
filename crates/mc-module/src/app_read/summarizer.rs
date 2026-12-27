@@ -473,9 +473,10 @@ impl Replica {
             .map(|conn| load(conn, key))
             .transpose()
             .map_err(|_| {
-                error(
+                refuse(
                     "store_unavailable",
                     "The session read projection is not ready.",
+                    causes::chats_unreadable(),
                 )
             })?;
         Ok(projection.unwrap_or_default())

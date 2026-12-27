@@ -762,7 +762,11 @@ async fn fit_refuses_an_unknown_project() {
         fit_when_ready(&reader, unknown_project())
             .await
             .unwrap_err(),
-        pages::project_unknown()
+        Refusal::new(
+            "project_unknown",
+            "No session of this project has been set up with Magic Context.",
+            Some(json!({"causes":[{"code":"project_without_chats", "group":"not_found"}]}))
+        )
     );
 }
 
@@ -818,8 +822,20 @@ async fn fit_refuses_worker_reader_and_unknown_sessions() {
         fit_when_ready(&reader, json!({"project":PROJECT,"session":unknown}))
             .await
             .unwrap_err(),
-        error("session_not_found", "No session matches the reference.")
+        Refusal::new(
+            "session_not_found",
+            "No session matches the reference.",
+            Some(json!({"causes":[{"code":"chat_unknown", "group":"not_found"}]}))
+        )
     );
+}
+
+fn unreadable_memory_store() -> Refusal {
+    Refusal::new(
+        "store_unavailable",
+        "The memory store could not be read.",
+        Some(json!({"causes":[{"code":"memories_unreadable", "group":"disk"}]})),
+    )
 }
 
 // Windows refuses to rename a store file that a connection holds open, so a
@@ -835,12 +851,12 @@ async fn fit_refuses_a_replaced_store_even_with_a_kept_rank() {
     std::fs::rename(dir.join("context.db"), dir.join("old.db")).unwrap();
     assert_eq!(
         fit_when_ready(&reader, params.clone()).await.unwrap_err(),
-        pages::store_unavailable()
+        unreadable_memory_store()
     );
     std::fs::copy(dir.join("old.db"), dir.join("context.db")).unwrap();
     assert_eq!(
         fit_when_ready(&reader, params).await.unwrap_err(),
-        pages::store_unavailable()
+        unreadable_memory_store()
     );
 }
 
@@ -907,7 +923,7 @@ async fn samples_v35() {
         let name = format!("memories-fit-{name}");
         let response = match response {
             Ok(result) => json!({"result":result}),
-            Err(error) => json!({"error":error}),
+            Err(error) => json!({"error":super::tests::without_read_causes(json!(error))}),
         };
         let sample = json!({"name":name,"request":{"method":fit::METHOD,"params":params},"response":response});
         let bytes = format!("{}\n", serde_json::to_string_pretty(&sample).unwrap()).into_bytes();

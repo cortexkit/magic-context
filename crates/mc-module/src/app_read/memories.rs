@@ -243,7 +243,9 @@ fn search_predicate(words: &[&str], indexed: bool, sql: &mut String, binds: &mut
 
 impl Replica {
     pub(super) fn context(&self) -> Result<&Connection, Refusal> {
-        self.context.as_ref().ok_or_else(pages::store_unavailable)
+        self.context
+            .as_ref()
+            .ok_or_else(pages::memory_store_unavailable)
     }
 
     fn memory_owner(&self, p: &Map<String, Value>) -> Result<(String, String), Refusal> {
@@ -259,7 +261,8 @@ impl Replica {
         if self.apps.knows(project) {
             return Ok(true);
         }
-        crate::memory_levels::holds_project(self.context()?, project).map_err(pages::store_error)
+        crate::memory_levels::holds_project(self.context()?, project)
+            .map_err(pages::memory_store_error)
     }
 
     /// `memories.stats {level, owner?}`: counts over the whole owner.
@@ -268,7 +271,7 @@ impl Replica {
         let conn = self
             .context()?
             .unchecked_transaction()
-            .map_err(pages::store_error)?;
+            .map_err(pages::memory_store_error)?;
         let counts: Vec<(String, String, i64)> = conn
             .prepare(
                 "SELECT category, COALESCE(status, 'active'), COUNT(*) FROM memories
@@ -281,7 +284,7 @@ impl Replica {
                     })?
                     .collect()
             })
-            .map_err(pages::store_error)?;
+            .map_err(pages::memory_store_error)?;
         let mut by_category = Map::new();
         let mut total = 0;
         for (category, status, count) in counts {
@@ -375,7 +378,7 @@ impl Replica {
         let conn = self
             .context()?
             .unchecked_transaction()
-            .map_err(pages::store_error)?;
+            .map_err(pages::memory_store_error)?;
         let mut binds: Vec<Sql> = Vec::new();
         let embedded = match &model {
             Some(model) => {
@@ -404,7 +407,7 @@ impl Replica {
             // Longer words are more likely to rule out a row before another
             // content fold is needed. Keep typed order among equal lengths.
             words.sort_by_cached_key(|word| Reverse(word.chars().count()));
-            register_search_fold(&conn).map_err(pages::store_error)?;
+            register_search_fold(&conn).map_err(pages::memory_store_error)?;
             sql.push_str(" AND ");
             search_predicate(&words, level != "global", &mut sql, &mut binds);
         }
@@ -445,13 +448,13 @@ impl Replica {
                     })?
                     .collect()
             })
-            .map_err(pages::store_error)?;
-        let dates =
-            memory_dates::read(&conn, rows.iter().map(|row| row.id)).map_err(pages::store_error)?;
-        conn.commit().map_err(pages::store_error)?;
+            .map_err(pages::memory_store_error)?;
+        let dates = memory_dates::read(&conn, rows.iter().map(|row| row.id))
+            .map_err(pages::memory_store_error)?;
+        conn.commit().map_err(pages::memory_store_error)?;
         let mut page = Page::new(limit);
         for memory in rows {
-            let (row, key) = memory.encode(&dates).map_err(pages::store_error)?;
+            let (row, key) = memory.encode(&dates).map_err(pages::memory_store_error)?;
             if !page.push(row, key)? {
                 break;
             }
@@ -468,7 +471,7 @@ impl Replica {
         let conn = self
             .context()?
             .unchecked_transaction()
-            .map_err(pages::store_error)?;
+            .map_err(pages::memory_store_error)?;
         let found = conn
             .query_row(
                 &format!("SELECT {COLUMNS} FROM memories m WHERE m.id = ?1"),
@@ -481,12 +484,17 @@ impl Replica {
                 },
             )
             .optional()
-            .map_err(pages::store_error)?;
+            .map_err(pages::memory_store_error)?;
         let Some((row, merged, superseded)) = found else {
-            return Err(error("memory_not_found", "No memory matches the id."));
+            return Err(refuse(
+                "memory_not_found",
+                "No memory matches the id.",
+                causes::memory_gone(),
+            ));
         };
-        let dates = memory_dates::read(&conn, [id].into_iter()).map_err(pages::store_error)?;
-        let (mut memory, _) = row.encode(&dates).map_err(pages::store_error)?;
+        let dates =
+            memory_dates::read(&conn, [id].into_iter()).map_err(pages::memory_store_error)?;
+        let (mut memory, _) = row.encode(&dates).map_err(pages::memory_store_error)?;
         if memory["level"] == "project" {
             let owner = memory["owner"].as_str().unwrap_or_default().to_owned();
             if let Some(model) = self.apps.embedding_model(&owner) {
@@ -495,8 +503,7 @@ impl Replica {
                         "SELECT EXISTS(SELECT 1 FROM memory_embeddings WHERE memory_id = ?1 AND model_id = ?2)",
                         params![id, model],
                         |row| row.get(0),
-                    )
-                    .map_err(pages::store_error)?;
+                    ).map_err(pages::memory_store_error)?;
                 memory["embedded"] = json!(embedded);
             }
         }
@@ -509,7 +516,7 @@ impl Replica {
             .collect::<Vec<_>>());
         pages::put(&mut memory, "superseded_by", superseded.map(Value::from));
         memory["history"] = Value::Array(self.history(&conn, id)?);
-        conn.commit().map_err(pages::store_error)?;
+        conn.commit().map_err(pages::memory_store_error)?;
         Ok(json!({"memory": memory}))
     }
 
@@ -551,7 +558,7 @@ impl Replica {
                     })?
                     .collect()
             })
-            .map_err(pages::store_error)?;
+            .map_err(pages::memory_store_error)?;
         let snapshot = |json: &Option<String>| -> Option<Value> {
             json.as_deref()
                 .and_then(|json| serde_json::from_str::<Value>(json).ok())
@@ -631,7 +638,7 @@ impl Replica {
                     })?
                     .collect()
             })
-            .map_err(pages::store_error)?;
+            .map_err(pages::memory_store_error)?;
         let mut page = Page::new(limit);
         for (id, content, category, session, project, created_at) in rows {
             let mut row =
@@ -651,13 +658,13 @@ impl Replica {
     pub(super) fn facts_page(&self, p: &Map<String, Value>) -> Result<Value, Refusal> {
         let project = string(p, "project")?;
         if crate::memory_levels::is_agent_staging_key(project) {
-            return Err(pages::project_unknown());
+            return Err(pages::project_unknown(project));
         }
         let sessions = &self
             .apps
             .projects
             .get(project)
-            .ok_or_else(pages::project_unknown)?
+            .ok_or_else(|| pages::project_unknown(project))?
             .sessions;
         let session = p
             .get("session")
@@ -721,7 +728,7 @@ impl Replica {
             }
         };
         let conn = self.context()?;
-        let mut statement = conn.prepare(&query).map_err(pages::store_error)?;
+        let mut statement = conn.prepare(&query).map_err(pages::memory_store_error)?;
         let rows = statement
             .query_map(rusqlite::params_from_iter(binds), |row| {
                 Ok((
@@ -735,10 +742,10 @@ impl Replica {
                     row.get::<_, Option<String>>(7)?,
                 ))
             })
-            .map_err(pages::store_error)?;
+            .map_err(pages::memory_store_error)?;
         for result in rows {
             let (id, content, category, state, attempts, reason, source, harness) =
-                result.map_err(pages::store_error)?;
+                result.map_err(pages::memory_store_error)?;
             let mut row = json!({"id": id, "content": content, "category": category, "state": state, "attempts": attempts});
             pages::put(&mut row, "reason", reason.map(Value::from));
             if let Some(key) = harness
@@ -788,7 +795,7 @@ fn writer(
                 |row| row.get(0),
             )
             .optional()
-            .map_err(pages::store_error)?;
+            .map_err(pages::memory_store_error)?;
         let mut fields = vec![("writer", json!("dreamer")), ("run_id", json!(run))];
         fields.extend(task.map(|task| ("task", json!(task))));
         return Ok(fields);

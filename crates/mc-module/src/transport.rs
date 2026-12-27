@@ -3461,7 +3461,16 @@ impl Handler {
                 } else {
                     format!("{method} isn't served for this app caller.")
                 };
-                return Err(Refusal::new("unknown_method", message, None));
+                let refusal = Refusal::new("unknown_method", message, None);
+                // A function that exists but isn't admitted for this caller
+                // won't become available just by updating the module.
+                let known = management_app_methods().any(|candidate| candidate == method)
+                    || method == crate::app_read::docs::METHOD;
+                return Err(if known {
+                    refusal
+                } else {
+                    crate::causes::attach(refusal, crate::causes::function_unknown())
+                });
             }
             let params = envelope.get("params").cloned().unwrap_or(Value::Null);
             if method == "context.watch" {
