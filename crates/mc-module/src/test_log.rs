@@ -199,13 +199,20 @@ pub(crate) async fn logged_async<F: Future>(body: F) -> (F::Output, String) {
     (result, text)
 }
 
-/// `log` with the elapsed milliseconds in Setup's completion line blanked:
-/// two runs of the same work log the same lines but not the same time.
+/// `log` with the elapsed milliseconds in Setup's completion line blanked, and
+/// without the lines about slow view builds, which only a busy machine writes:
+/// two runs of the same work log the same, but don't take the same time.
 pub(crate) fn without_timings(log: &str) -> String {
-    static TIMING: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    TIMING
-        .get_or_init(|| regex::Regex::new(r"(setup done session=\S+ elapsed_ms=)\d+").unwrap())
-        .replace_all(log, "${1}_")
+    static TIMING: std::sync::OnceLock<[regex::Regex; 2]> = std::sync::OnceLock::new();
+    let [slow, setup] = TIMING.get_or_init(|| {
+        [
+            r"(?m)^.*ck-mc slow view build.*\n?",
+            r"(setup done session=\S+ elapsed_ms=)\d+",
+        ]
+        .map(|pattern| regex::Regex::new(pattern).unwrap())
+    });
+    setup
+        .replace_all(&slow.replace_all(log, ""), "${1}_")
         .into_owned()
 }
 
@@ -219,6 +226,15 @@ mod tests {
 
     fn reached_elsewhere_first() {
         tracing::event!(Level::INFO, "test_log: a line another thread reached first");
+    }
+
+    #[test]
+    fn a_log_without_timings_keeps_all_other_lines() {
+        let log = " INFO a: one\n INFO b: ck-mc slow view build op=\"notice\" elapsed_ms=509\n INFO c: setup done session=s1 elapsed_ms=12 rows=3\n";
+        assert_eq!(
+            without_timings(log),
+            " INFO a: one\n INFO c: setup done session=s1 elapsed_ms=_ rows=3\n"
+        );
     }
 
     /// The case per-thread subscribers got wrong: another thread, which
