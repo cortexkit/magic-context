@@ -261,14 +261,11 @@ fn an_update_may_repeat_a_memorys_own_older_tag_but_not_move_it_to_an_unknown_on
 /// names exactly what a write may use.
 #[test]
 fn the_heads_line_names_every_category_that_a_write_takes() {
-    let mut profiles: Vec<Categories> = crate::memory_profile::installed()
-        .iter()
-        .map(Categories::of_profile)
-        .collect();
-    assert!(profiles.len() >= 2);
-    profiles.push(Categories::of_context(
-        &crate::memory_profile::desk_tests::context(),
-    ));
+    let profiles = [
+        Categories::bundled().clone(),
+        Categories::of_profile(&crate::memory_profile::bundled_swe().unwrap()),
+        Categories::of_context(&crate::memory_profile::desk_tests::context()),
+    ];
     for categories in &profiles {
         let line = categories.guide().unwrap();
         let (facts, about_person) = line
