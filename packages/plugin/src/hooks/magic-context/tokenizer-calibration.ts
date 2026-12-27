@@ -71,6 +71,8 @@ export function resolveModelCalibration(
     modelId: string | undefined,
 ): ModelCalibration {
     if (!providerId || !modelId) return NEUTRAL;
+    const fullName = claudeAgentModel(providerId.toLowerCase(), modelId.toLowerCase());
+    if (fullName) return resolveModelCalibration(providerId, fullName);
     const key = `${providerId}/${modelId}`.toLowerCase();
     let best: CalibrationEntry | null = null;
     for (const entry of CALIBRATION_TABLE) {
@@ -142,6 +144,27 @@ function parseModelLineage(modelId: string): ModelLineage | null {
         version,
         variant: tokens.slice(end).join("-"),
     };
+}
+
+/** The newest Claude generation in the table. */
+const NEWEST_CLAUDE = Math.max(
+    ...CALIBRATION_TABLE.map((entry) => {
+        const [provider, model] = entry.prefix.split("/");
+        const lineage = provider === "anthropic" && model ? parseModelLineage(model) : null;
+        return lineage?.family.startsWith("claude-") ? (lineage.version[0] ?? 0) : 0;
+    }),
+);
+
+/**
+ * OpenCode 2's `claude-agent` provider passes on the names of Claude Code's own
+ * list. Beside full names it has short ones without a version, such as `opus`,
+ * `sonnet[1m]` or `default`. Each stands for a model of the current generation,
+ * and a name that names no family is counted as Opus.
+ */
+function claudeAgentModel(provider: string, model: string): string | null {
+    if (provider !== "claude-agent" || model.startsWith("claude-")) return null;
+    const family = /^(?:opus|sonnet|haiku|fable)/.exec(model)?.[0] ?? "opus";
+    return `claude-${family}-${NEWEST_CLAUDE}`;
 }
 
 function canonicalProvider(model: string): string {

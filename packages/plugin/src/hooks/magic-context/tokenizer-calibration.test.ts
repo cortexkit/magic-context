@@ -19,6 +19,34 @@ describe("resolveModelCalibration", () => {
         expect(resolveModelCalibration("y", undefined)).toEqual(NEUTRAL);
     });
 
+    it("counts the short names of OpenCode 2's claude-agent as current Claude models", () => {
+        const ratios = (provider: string, model: string) => {
+            const { systemRatio, toolsRatio, proseRatio } = resolveModelCalibration(
+                provider,
+                model,
+            );
+            return { systemRatio, toolsRatio, proseRatio };
+        };
+        for (const [short, full] of [
+            ["opus", "claude-opus-5-6"],
+            ["Sonnet", "claude-sonnet-5-6"],
+            ["sonnet[1m]", "claude-sonnet-5-6"],
+            ["haiku", "claude-haiku-5-5"],
+            ["fable", "claude-fable-5-2"],
+            ["default", "claude-opus-5-6"],
+            ["opusplan", "claude-opus-5-6"],
+        ] as const) {
+            expect(ratios("claude-agent", short)).toEqual(ratios("anthropic", full));
+            expect(ratios("claude-agent", short).toolsRatio).toBeGreaterThan(1.5);
+        }
+        // A full name keeps its own version, and other providers' short names stay unknown.
+        expect(ratios("claude-agent", "claude-haiku-4-5")).toEqual(
+            ratios("anthropic", "claude-haiku-4-5"),
+        );
+        expect(resolveModelCalibration("claude-agent", "opus").matchedByModelId).toBe(true);
+        expect(resolveModelCalibration("other-relay", "opus")).toEqual(NEUTRAL);
+    });
+
     it("matches Anthropic Opus 4.7 outlier ratios", () => {
         const calib = resolveModelCalibration("anthropic", "claude-opus-4-7");
         expect(calib.systemRatio).toBeCloseTo(1.51, 2);
