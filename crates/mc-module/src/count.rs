@@ -5,7 +5,6 @@ use std::hash::Hash;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::calibration::{local_budget, DecisionCalibration};
-use crate::summary::line::{text_hash, Counted};
 use cortexkit_tokens::Family;
 
 #[derive(Clone, Copy, Debug)]
@@ -74,6 +73,22 @@ impl Counter {
 thread_local! {
     /// How many bytes of text [`Counter::count`] was given on this thread.
     pub(crate) static BYTES_COUNTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// A piece's token count and a hash of the text it was counted on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Counted {
+    pub tokens: u64,
+    pub text: u64,
+}
+
+/// The hash a count is kept with. Counts live only in memory, so the
+/// standard library's hasher, fixed within a build, is enough.
+pub(crate) fn text_hash(text: &str) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = std::hash::DefaultHasher::new();
+    hasher.write(text.as_bytes());
+    hasher.finish()
 }
 
 /// The counts of texts a history fold prices again every time, by what each

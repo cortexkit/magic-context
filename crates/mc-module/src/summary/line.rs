@@ -941,21 +941,7 @@ pub(crate) struct PieceCounts {
     pub line: Option<Counted>,
 }
 
-/// A piece's token count and a hash of the text it was counted on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Counted {
-    pub tokens: u64,
-    pub text: u64,
-}
-
-/// The hash a count is kept with. Counts live only in memory, so the
-/// standard library's hasher, fixed within a build, is enough.
-pub(crate) fn text_hash(text: &str) -> u64 {
-    use std::hash::Hasher;
-    let mut hasher = std::hash::DefaultHasher::new();
-    hasher.write(text.as_bytes());
-    hasher.finish()
-}
+pub(crate) use crate::count::{text_hash, Counted};
 
 /// The costs of a session's pieces with its own token counter. Each piece is
 /// counted once, into `known`: the search looks at the same pieces at many
