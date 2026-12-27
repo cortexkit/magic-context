@@ -4846,6 +4846,7 @@ async function setupContext(
                 anchorTimesOnly,
                 instructionRows,
                 cutOffNotes,
+                !compactionOff,
             );
             const checkpointCovered = () => {
                 if (upgradeCheckpointSequence === undefined) return true;

@@ -377,6 +377,8 @@ export function adaptPayload(
     instructionRows: ReadonlyMap<string, SupersessionRow> = new Map(),
     /** What `takeCutOffNotes` took off the restored messages, by message id. */
     cutOffNotes: ReadonlyMap<string, NonNullable<V2Message["cutOff"]>> = new Map(),
+    /** False with compaction off: replies then go back exactly as they are stored. */
+    stripCopiedTags = true,
 ) {
     const existingHeads = new Map(
         draft.messages.filter((m) => HEAD_IDS.some((id) => m.id === id)).map((m) => [m.id, m]),
@@ -517,6 +519,7 @@ export function adaptPayload(
             // Assistant text only: reasoning, tool calls and tool results keep their
             // bytes (signed thinking must replay exactly as the provider sent it).
             if (
+                stripCopiedTags &&
                 message.role === "assistant" &&
                 part.type === "text" &&
                 typeof part.text === "string"

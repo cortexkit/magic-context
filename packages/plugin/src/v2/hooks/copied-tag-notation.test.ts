@@ -7,6 +7,7 @@ import { createTagger, type Tagger } from "../../features/magic-context/tagger";
 import { tagMessages } from "../../hooks/magic-context/tag-messages";
 import type { Database as DatabaseType } from "../../shared/sqlite";
 import { Database } from "../../shared/sqlite";
+import { oc2ContextFixture } from "./__tests__/oc2-context.fixture";
 import { stripCopiedTagNotation } from "./copied-tag-notation";
 import { adaptPayload } from "./payload";
 import type { SessionContext, V2Message } from "./types";
@@ -109,6 +110,29 @@ describe("stripCopiedTagNotation", () => {
         expect(stripCopiedTagNotation("see §40827§ here")).toBe("see  here");
         expect(stripCopiedTagNotation("§169§ §169§ §169§")).toBe("");
     });
+});
+
+const reference = "See §5 and § 433 of the spec, and §12§.";
+
+describe("a reply with section references", () => {
+    for (const enabled of [false, true]) {
+        it(`${enabled ? "loses copied tags" : "comes back as written"} with compaction ${enabled ? "on" : "off"}`, async () => {
+            const f = await oc2ContextFixture(enabled ? 77411 : 77410, {
+                configOverrides: { compaction: { enabled } },
+            });
+            try {
+                f.respondStored({ content: [{ type: "text", text: reference }] });
+                for (let pass = 0; pass < 2; pass++) {
+                    f.user("And now?", 1000);
+                    const { bytes } = await f.pass();
+                    expect(bytes.includes(reference)).toBe(!enabled);
+                    expect(bytes.includes("of the spec, and")).toBe(true);
+                }
+            } finally {
+                await f.cleanup();
+            }
+        }, 60000);
+    }
 });
 
 describe("OpenCode 2 request copy of assistant text with copied tags", () => {

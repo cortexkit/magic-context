@@ -570,6 +570,24 @@ describe("magic-context hook", () => {
         expect(typeof hook["tool.execute.after"]).toBe("function");
     });
 
+    it("cleans tags from a finished reply only while compaction is on", async () => {
+        process.env.XDG_DATA_HOME = makeTempDir("hook-reply-tags-");
+        for (const [enabled, saved] of [
+            [true, "See  of the spec."],
+            [false, "See §5 of the spec."],
+        ] as const) {
+            const deps = createMockDeps();
+            deps.config.compaction = { enabled };
+            const hook = requireHook(createMagicContextHook(deps));
+            const output = { text: "See §5 of the spec." };
+            await hook["experimental.text.complete"]!(
+                { sessionID: "ses-reply", messageID: "a-1", partID: "p-1" },
+                output,
+            );
+            expect(output.text).toBe(saved);
+        }
+    });
+
     it("intercepts a Desktop slashless status command before an LLM completion", async () => {
         process.env.XDG_DATA_HOME = makeTempDir("hook-stripped-status-");
         const promptMocks = createPromptMocks();

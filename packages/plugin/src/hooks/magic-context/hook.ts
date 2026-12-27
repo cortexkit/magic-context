@@ -1162,9 +1162,13 @@ export function createMagicContextHook(deps: MagicContextDeps) {
     const hooks = {
         "experimental.chat.messages.transform": transform,
         "experimental.chat.system.transform": systemPromptHashHandler,
-        "experimental.text.complete": createTextCompleteHandler(
-            (sessionID) => liveModelBySession.get(sessionID)?.providerID,
-        ),
+        // With compaction off nothing writes tags, so a `§5` in a reply is the
+        // model's own section reference and has to stay.
+        "experimental.text.complete": compactionOff
+            ? async () => undefined
+            : createTextCompleteHandler(
+                  (sessionID) => liveModelBySession.get(sessionID)?.providerID,
+              ),
         "chat.message": createChatMessageHook({
             db,
             liveModelBySession,
