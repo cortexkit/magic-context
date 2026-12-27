@@ -734,6 +734,36 @@ fn unreadable_undo_context_blocks_session_carry_without_ownership() {
     assert_eq!(files(&f.undo), before);
 }
 
+/// A computer that broke down leaves damaged files with their logs beside
+/// them. That must not keep the backup from coming back.
+#[test]
+fn damaged_undo_stores_with_a_log_beside_them_do_not_stop_the_restore() {
+    for damaged in ["mc.db", "sessions.db"] {
+        let f = Fixture::new();
+        seed(&f);
+        fs::write(f.undo.join(damaged), vec![b'x'; 8192]).unwrap();
+        fs::write(f.undo.join(format!("{damaged}-wal")), b"half a log").unwrap();
+        let before = files(&f.undo);
+        let (context, store) = f.finish();
+        let kept: i64 = context.with_connection(|db| {
+            db.query_row(
+                "SELECT count(*) FROM compartments WHERE session_id = 'chat-local'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        });
+        assert_eq!(kept, i64::from(damaged == "sessions.db"), "{damaged}");
+        assert!(
+            store
+                .load(&SessionRef::new("runner", HARNESS, "chat-local"))
+                .is_none(),
+            "{damaged}"
+        );
+        assert_eq!(files(&f.undo), before, "{damaged}");
+    }
+}
+
 #[test]
 fn missing_undo_folder_refuses_before_opening_either_store() {
     let f = Fixture::new();

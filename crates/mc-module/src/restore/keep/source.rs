@@ -138,6 +138,15 @@ fn unreadable(path: &Path, error: impl std::fmt::Display) -> Option<Old> {
     None
 }
 
+fn damaged(error: &rusqlite::Error) -> bool {
+    use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase, Unknown};
+    // `Unknown` is SQLite's general error, such as a missing table.
+    matches!(
+        error.sqlite_error_code(),
+        Some(DatabaseCorrupt | NotADatabase | Unknown)
+    )
+}
+
 pub(super) fn old(
     path: PathBuf,
     kind: Kind,
@@ -226,6 +235,10 @@ pub(super) fn old(
                         format!("unsupported store version {version}"),
                     ))
                 }
+                // A damaged file is skipped like any other unreadable store.
+                // A failed read or a full disk says nothing about the file,
+                // so the restore stops and can be tried again.
+                Err(error) if damaged(&error) => return Ok(unreadable(&path, error)),
                 Err(error) => return Err(error.into()),
             }
             drop(conn);
