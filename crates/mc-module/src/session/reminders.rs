@@ -78,7 +78,9 @@ impl ReminderSend {
     }
 }
 
-/// Only a send whose delivery needs a tool result is withdrawn when a run ends.
+/// A send that only lands in a running turn. It is withdrawn when the turn
+/// ends: until the next one it would wait for nothing, and a runner refuses to
+/// move a chat with a waiting send, for as long as the send may live.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct RideOnly {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -87,13 +89,8 @@ struct RideOnly {
 
 impl RideOnly {
     fn for_modes(modes: &[Mode]) -> Option<Self> {
-        // Clearing system notes also require a tool-result boundary. Ordinary
-        // system notes and steers can land without one.
-        (!modes.is_empty()
-            && modes
-                .iter()
-                .all(|mode| matches!(mode, Mode::ToolResult | Mode::TurnSystemCleared)))
-        .then(Self::default)
+        // Only this mode starts a turn by itself.
+        (!modes.is_empty() && !modes.contains(&Mode::IdleStart)).then(Self::default)
     }
 
     fn record_reply(record: &mut Option<Self>, reply: &SendReply) {
@@ -632,7 +629,12 @@ impl Session {
             .delivery_order()
             .ok()
             .flatten()
-            .and_then(|order| RideOnly::for_modes(&order.modes));
+            .and_then(|order| RideOnly::for_modes(&order.modes))
+            // Only workers, readers and quick sessions are asked to keep
+            // something, and none of them moves to another computer. In
+            // turns without a tool call the request would never arrive if
+            // each turn's end took it back.
+            .filter(|_| kind != Kind::Keep);
         let previous = self.reminder_records.slot(kind).replace(ReminderSend {
             send_id,
             expires_at_ms,

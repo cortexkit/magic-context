@@ -159,10 +159,10 @@ fn session_on(kind: Kind, status: bool) -> (Session, Client, Settings, Clock) {
 }
 
 #[tokio::test]
-async fn cleared_system_reminders_with_only_a_tool_result_fallback_are_ride_only() {
+async fn reminders_that_need_a_running_turn_are_taken_back_but_a_keep_request_is_not() {
     for (kind, tractable) in [
         (Kind::Ordinary, true),
-        (Kind::Ceiling, false),
+        (Kind::Ceiling, true),
         (Kind::Keep, false),
     ] {
         let (mut session, client, settings, _clock) = session_on(kind, true);

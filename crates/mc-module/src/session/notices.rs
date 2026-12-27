@@ -93,6 +93,12 @@ impl Session {
         if !self.index_ready {
             return summary;
         }
+        if self.turn_is_over() {
+            // A reminder sent now would land in the next turn at the earliest,
+            // and that turn gets its own.
+            self.retract_idle_sends(client).await;
+            return summary;
+        }
         let rebuilt = self.latest.as_ref().map(|view| view.version) != version;
         let cut_moved = self.cut_ordinal() > cut;
         self.remind(client, settings, rebuilt, cut_moved).await;

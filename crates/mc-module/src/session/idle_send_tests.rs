@@ -124,26 +124,60 @@ async fn run_end_retracts_a_pending_clock_note_and_the_next_run_gets_one() {
 }
 
 #[tokio::test]
-async fn run_end_leaves_already_delivered_and_non_ride_only_clock_notes_alone() {
-    for (modes, delivered, status_reads) in [
-        (vec![Mode::ToolResult], true, 1),
-        (vec![Mode::TurnSystem, Mode::ToolResult], false, 0),
-    ] {
-        let f = Fixture::new("head", false).await;
-        {
-            let mut notes = f.client().notes.lock().unwrap();
-            notes.modes = Some(modes);
-            notes.delivered = delivered;
-        }
-        tool_turn(&f, 1).await;
-        let before = saved(&f).clock_note;
-        end(&f).await;
-        assert!(before.last_sent_ms.is_some());
-        assert_eq!(saved(&f).clock_note, before);
-        let notes = f.client().notes.lock().unwrap();
-        assert_eq!(notes.checked.len(), status_reads);
-        assert!(notes.retracted.is_empty());
+async fn run_end_leaves_a_delivered_clock_note_alone() {
+    let f = Fixture::new("head", false).await;
+    {
+        let mut notes = f.client().notes.lock().unwrap();
+        notes.modes = Some(vec![Mode::ToolResult]);
+        notes.delivered = true;
     }
+    tool_turn(&f, 1).await;
+    let before = saved(&f).clock_note;
+    end(&f).await;
+    assert!(before.last_sent_ms.is_some());
+    assert_eq!(saved(&f).clock_note, before);
+    let notes = f.client().notes.lock().unwrap();
+    assert_eq!(notes.checked.len(), 1);
+    assert!(notes.retracted.is_empty());
+}
+
+/// On Claude Code a note may land as a turn's system text, too. That also needs
+/// a running turn, so it is taken back like the others.
+#[tokio::test]
+async fn run_end_retracts_a_clock_note_that_may_land_as_system_text() {
+    let f = Fixture::new("head", false).await;
+    f.client().notes.lock().unwrap().modes = Some(vec![Mode::TurnSystem, Mode::ToolResult]);
+    tool_turn(&f, 1).await;
+    end(&f).await;
+    assert_eq!(f.client().notes.lock().unwrap().retracted.len(), 1);
+    assert_eq!(saved(&f).clock_note.last_sent_ms, None);
+}
+
+/// The event about a run's end comes over the bus. It can come before the note
+/// is sent, or never. The turn's last message says the same.
+#[tokio::test]
+async fn the_final_answer_takes_a_waiting_clock_note_back() {
+    let f = Fixture::new("head", false).await;
+    f.client().notes.lock().unwrap().modes = Some(vec![Mode::ToolResult]);
+    end(&f).await;
+    tool_turn(&f, 1).await;
+    assert!(f.client().notes.lock().unwrap().retracted.is_empty());
+    let answer = Entry::new(
+        6,
+        "m6",
+        Role::Assistant,
+        6,
+        vec![Part::new(
+            "p",
+            PartBody::Text {
+                text: "Done.".into(),
+            },
+        )
+        .with_tag(6)],
+    );
+    f.notice(2, Some(answer), Some(10_000)).await;
+    assert_eq!(f.client().notes.lock().unwrap().retracted.len(), 1);
+    assert_eq!(saved(&f).clock_note.last_sent_ms, None);
 }
 
 #[tokio::test]

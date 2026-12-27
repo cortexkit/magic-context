@@ -44,21 +44,26 @@ impl Session {
     }
 
     /// Whether the newest message is the model's own, with a tool call whose
-    /// result the next request sends for the first time. A turn-scoped system
-    /// message the runner delivered after it doesn't count as newer.
+    /// result the next request sends for the first time.
     fn on_tool_turn(&self) -> bool {
-        self.index
-            .entries()
-            .iter()
-            .rev()
-            .find(|entry| {
-                entry.role != cortexkit_role_compaction::read::Role::System
-                    && !crate::neutral::is_absent_from_request(entry)
-            })
-            .is_some_and(|entry| {
-                entry.role == cortexkit_role_compaction::read::Role::Assistant
-                    && crate::neutral::carried_parts(entry)
-                        .any(|part| matches!(part.body, PartBody::Tool(_)))
-            })
+        self.newest_reply_calls_tool() == Some(true)
+    }
+
+    /// Whether the newest message is an answer that calls no tool. The turn is
+    /// over then, also while the runner's event about its end is on the way.
+    pub(super) fn turn_is_over(&self) -> bool {
+        self.newest_reply_calls_tool() == Some(false)
+    }
+
+    /// `None` when the newest message isn't the model's own. A turn-scoped
+    /// system message the runner delivered after it doesn't count as newer.
+    fn newest_reply_calls_tool(&self) -> Option<bool> {
+        let newest = self.index.entries().iter().rev().find(|entry| {
+            entry.role != cortexkit_role_compaction::read::Role::System
+                && !crate::neutral::is_absent_from_request(entry)
+        })?;
+        (newest.role == cortexkit_role_compaction::read::Role::Assistant).then(|| {
+            crate::neutral::carried_parts(newest).any(|part| matches!(part.body, PartBody::Tool(_)))
+        })
     }
 }
