@@ -1,3 +1,5 @@
+import { knownTextFacts } from "./known-texts";
+
 export type TextProofHash = Pick<typeof Bun.hash, "xxHash3" | "wyhash">;
 
 export const textProofHash: TextProofHash | null =
@@ -26,8 +28,20 @@ export class TextProof {
  * read UTF-8, where different lone surrogates become the same character.
  */
 export function retainText(text: string, hash: TextProofHash | null): string | TextProof {
-    if (!hash || text.length <= LITERAL_TEXT_UNITS || !isWellFormed?.call(text)) return text;
-    return new TextProof(text.length, hash.xxHash3(text), hash.wyhash(text));
+    if (!hash || text.length <= LITERAL_TEXT_UNITS) return text;
+    return textProof(text, hash) ?? text;
+}
+
+/** Null for a text with lone surrogates. */
+function textProof(text: string, hash: TextProofHash): TextProof | null {
+    // Only the process hash can share its proofs. A test can supply a different hash.
+    const facts = hash === textProofHash ? knownTextFacts(text) : undefined;
+    if (facts?.proof !== undefined) return facts.proof;
+    const proof = isWellFormed?.call(text)
+        ? new TextProof(text.length, hash.xxHash3(text), hash.wyhash(text))
+        : null;
+    if (facts) facts.proof = proof;
+    return proof;
 }
 
 export function matchesTextProof(
@@ -35,11 +49,7 @@ export function matchesTextProof(
     text: string,
     hash: TextProofHash | null,
 ): boolean {
-    return (
-        proof.length === text.length &&
-        hash !== null &&
-        isWellFormed?.call(text) === true &&
-        proof.first === hash.xxHash3(text) &&
-        proof.second === hash.wyhash(text)
-    );
+    if (proof.length !== text.length || hash === null) return false;
+    const current = textProof(text, hash);
+    return current !== null && proof.first === current.first && proof.second === current.second;
 }

@@ -1,3 +1,4 @@
+import { knownTextJsonCopy } from "../../hooks/magic-context/known-texts";
 import type { V2Message } from "../hooks/types";
 import { hostMediaFromEncoded } from "./host-media";
 
@@ -24,7 +25,8 @@ export function encodeNative(messages: readonly V2Message[]): V2Message[] {
                     "Native media cannot be decoded losslessly before admission",
                 );
         }
-    const encoded = JSON.parse(JSON.stringify(messages)) as V2Message[];
+    const encoded =
+        knownTextJsonCopy(messages) ?? (JSON.parse(JSON.stringify(messages)) as V2Message[]);
     const freeze = (value: unknown): void => {
         if (!value || typeof value !== "object") return;
         for (const item of Object.values(value)) freeze(item);

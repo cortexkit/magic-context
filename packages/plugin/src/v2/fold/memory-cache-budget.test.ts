@@ -45,7 +45,6 @@ const row = (text: string): Omit<NativeRowRecord, "revision"> => ({
     type: "user",
     seq: 1,
     data: text,
-    digest: "digest",
 });
 
 test("session-count LRU eviction preserves bytes and adds exactly one cold restore", async () => {

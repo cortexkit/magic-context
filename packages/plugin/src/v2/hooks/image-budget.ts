@@ -2,6 +2,11 @@ import {
     estimateMessageTokens,
     estimatePartImageTokens,
 } from "../../hooks/magic-context/final-wire-token-estimate";
+import {
+    type InlineImageCheck,
+    type KnownTextFacts,
+    knownTextFacts,
+} from "../../hooks/magic-context/known-texts";
 import { estimateTokens } from "../../hooks/magic-context/read-session-formatting";
 import { isRecord } from "../../shared/record-type-guard";
 import { compareReleaseNumbers } from "../../shared/semver";
@@ -170,6 +175,26 @@ const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
 const XAI_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp"]);
 type ImageUpdate = { note: string } | { mime: string } | undefined;
 
+function checkInlineImage(inline: string): InlineImageCheck {
+    const clean = /\s/.test(inline) ? inline.replace(/\s+/g, "") : inline;
+    if (
+        !clean.length ||
+        clean.length % 4 === 1 ||
+        !BASE64.test(clean) ||
+        (clean.endsWith("=") && clean.length % 4 !== 0)
+    )
+        return { valid: false, detected: undefined };
+    const sample = /\s/.test(inline.slice(0, 96))
+        ? inline.slice(0, 256).replace(/\s+/g, "")
+        : inline;
+    const length = Math.min(sample.length, 64);
+    const detected =
+        length >= 4
+            ? sniffImageInput(Buffer.from(sample.slice(0, length - (length % 4)), "base64"))
+            : undefined;
+    return { valid: true, detected };
+}
+
 // mime.ts:33–56 strips whitespace for validation, then sniffs only a prefix.
 // The original base64 length (including any whitespace) is the budget size.
 function imageUpdate(
@@ -177,6 +202,8 @@ function imageUpdate(
     mime: string,
     name: unknown,
     inline?: string | Uint8Array,
+    /** The data URI that `inline` is the data of. */
+    dataUri?: string,
 ): ImageUpdate {
     const declared = mime.split(";", 1)[0].trim().toLowerCase();
     const label = typeof name === "string" && name ? `"${name}"` : "image";
@@ -185,22 +212,12 @@ function imageUpdate(
     });
     let detected: string | undefined;
     if (typeof inline === "string") {
-        const clean = /\s/.test(inline) ? inline.replace(/\s+/g, "") : inline;
-        if (
-            !clean.length ||
-            clean.length % 4 === 1 ||
-            !BASE64.test(clean) ||
-            (clean.endsWith("=") && clean.length % 4 !== 0)
-        )
-            return reject("the image data is empty or not valid base64");
-        const sample = /\s/.test(inline.slice(0, 96))
-            ? inline.slice(0, 256).replace(/\s+/g, "")
-            : inline;
-        const length = Math.min(sample.length, 64);
-        if (length >= 4)
-            detected = sniffImageInput(
-                Buffer.from(sample.slice(0, length - (length % 4)), "base64"),
-            );
+        const field: keyof KnownTextFacts = dataUri === undefined ? "base64Image" : "dataUriImage";
+        const facts = knownTextFacts(dataUri ?? inline);
+        const check = facts?.[field] ?? checkInlineImage(inline);
+        if (facts) facts[field] = check;
+        if (!check.valid) return reject("the image data is empty or not valid base64");
+        detected = check.detected;
     } else if (inline !== undefined) {
         if (!inline.byteLength) return reject("the image data is empty or not valid base64");
         detected = sniffImageInput(inline.subarray(0, 64));
@@ -247,18 +264,21 @@ function validateImages(messages: V2Message[], model: ImageBudgetModel): V2Messa
             const items = toolContent(part);
             if (!items) return part;
             const value = mapChanged(items, (item) => {
-                if (item.type !== "file" || !isImageMime(item.mime) || typeof item.uri !== "string")
-                    return item;
-                const data = /^data:[^,]*;base64,/i.test(item.uri)
-                    ? item.uri.slice(item.uri.indexOf(",") + 1)
+                if (item.type !== "file" || !isImageMime(item.mime)) return item;
+                // One read: the check of a text must be kept only for that same text.
+                const uri: unknown = item.uri;
+                if (typeof uri !== "string") return item;
+                const data = /^data:[^,]*;base64,/i.test(uri)
+                    ? uri.slice(uri.indexOf(",") + 1)
                     : undefined;
-                const update = imageUpdate(model, item.mime, item.name, data);
+                const dataUri = data === undefined ? undefined : uri;
+                const update = imageUpdate(model, item.mime, item.name, data, dataUri);
                 if (!update) return item;
                 if ("note" in update) return { type: "text", text: update.note };
                 return {
                     ...item,
                     mime: update.mime,
-                    uri: data === undefined ? item.uri : `data:${update.mime};base64,${data}`,
+                    uri: data === undefined ? uri : `data:${update.mime};base64,${data}`,
                 };
             });
             return value === items ? part : { ...part, result: { type: "content", value } };

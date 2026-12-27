@@ -7,6 +7,7 @@ import {
     markCoveredInstructionRow,
     markHostInstructionRow,
 } from "./host-served-rows";
+import { knownTextJsonPieces } from "./known-texts";
 import { claimLkgRequestIdentity, noteCapturedLkgRequest } from "./lkg-measured-request";
 import {
     captureSlot,
@@ -493,7 +494,7 @@ export function buildLkgPrefix(
     canCountFromArray &&= canCountWithoutToJSON(prefix);
     let jsonPrefix: string;
     try {
-        jsonPrefix = JSON.stringify(prefix);
+        jsonPrefix = knownTextJsonPieces(prefix)?.join("") ?? JSON.stringify(prefix);
         if (typeof jsonPrefix !== "string") return null;
     } catch {
         return null;

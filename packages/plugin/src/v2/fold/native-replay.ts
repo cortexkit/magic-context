@@ -5,6 +5,7 @@ import {
     HOST_ORIGIN_NOTE_REPLAY_PREFIX,
     instructionRowSource,
 } from "../../hooks/magic-context/host-served-rows";
+import { knownTextJsonPieces } from "../../hooks/magic-context/known-texts";
 import { loadPersistedLkgSlot } from "../../hooks/magic-context/lkg-persist";
 import { getSlot } from "../../hooks/magic-context/lkg-slot";
 import { HEAD_IDS } from "../hooks/payload";
@@ -1656,8 +1657,13 @@ export class NativeFoldReplay {
         row: Pick<StoreRow, "id" | "seq" | "type">,
         messages: readonly V2Message[],
     ): Omit<NativeRowRecord, "revision"> {
-        const data = JSON.stringify(encodeNative(messages));
-        return { id: row.id, type: row.type, seq: row.seq, data, digest: foldDigest(data) };
+        const encoded = encodeNative(messages);
+        // Added with `+`, the pieces share a picture's text with the request. A copy is
+        // made only when a replay reads the row.
+        const data =
+            knownTextJsonPieces(encoded)?.reduce((text, piece) => text + piece) ??
+            JSON.stringify(encoded);
+        return { id: row.id, type: row.type, seq: row.seq, data };
     }
     private records(
         sessionID: string,

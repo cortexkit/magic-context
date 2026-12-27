@@ -7,7 +7,8 @@ export interface FoldRecord {
     data: string;
     digest: string;
 }
-export interface NativeRowRecord extends FoldRecord {
+/** Process memory only: no digest, because no reader compares one. */
+export interface NativeRowRecord extends Omit<FoldRecord, "digest"> {
     id: string;
     type: string;
     seq: number;
@@ -101,12 +102,7 @@ export class NativeFoldCache {
         const tail = this.tails.get(sessionID);
         if (tail) bytes += 128 + stringBytes(tail.data) + stringBytes(tail.digest);
         for (const row of this.nativeRows.get(sessionID)?.values() ?? [])
-            bytes +=
-                256 +
-                stringBytes(row.id) +
-                stringBytes(row.type) +
-                stringBytes(row.data) +
-                stringBytes(row.digest);
+            bytes += 256 + stringBytes(row.id) + stringBytes(row.type) + stringBytes(row.data);
         for (const row of this.admissions.get(sessionID)?.values() ?? [])
             bytes +=
                 256 +

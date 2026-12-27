@@ -4010,6 +4010,7 @@ const SOURCE_FILE_DATA = [
 "18:.ts",
 "16:st-checkpoint-ride.ts",
 "14:inject-compartments.ts",
+"14:known-texts.ts",
 "14:latest-assistant-turn.ts",
 "1b:thinking-recovery.ts",
 "15:kg-measured-request.ts",
