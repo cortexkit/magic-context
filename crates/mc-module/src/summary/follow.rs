@@ -288,6 +288,8 @@ pub(crate) fn inherited(
         )
     });
     if !matches {
+        // The chat's pack can still be on its way after a start.
+        relist(db, chat, stage);
         return None;
     }
     let claim = Working::claim(db, &record.send.stage_key)?;

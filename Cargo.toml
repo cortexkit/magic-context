@@ -52,7 +52,7 @@ cortexkit-role-compaction = "=0.5.7"
 # same library, so both sides render a view the same way.
 cortexkit-compaction-view = "=0.7.1"
 # session.send and run.result, which the compaction contract reuses.
-cortexkit-role-llm-runner = "=0.10.83"
+cortexkit-role-llm-runner = "=0.10.94"
 cortexkit-role-tool-provider = "=0.15.45"
 cortexkit-role-step-transform-provider = "=0.5.1"
 

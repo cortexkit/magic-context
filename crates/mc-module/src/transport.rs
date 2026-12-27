@@ -57,6 +57,8 @@ mod codemode;
 mod project_removal;
 #[path = "transport_session_tool.rs"]
 mod session_tool;
+#[path = "transport_spend.rs"]
+mod spend;
 
 /// A `harness_move.list_page` reply as it travels on the chat's
 /// `compaction-runner` route: the page itself, bare. The compaction
@@ -538,7 +540,7 @@ impl SharedConsumer {
         Self {
             connection_file,
             spend: CallOptions::default()
-                .with_consumer_capability(crate::spend::LIMITS_KNOWN)
+                .with_consumer_capability(cortexkit_role_budget::LIMITS_KNOWN_CONSUMER)
                 .expect("a valid capability"),
             cell: Arc::new(OnceCell::new()),
             runtime: Default::default(),
@@ -614,76 +616,6 @@ impl SharedConsumer {
             .map_err(|error| format!("connect interrupted: {error}"))?
             .map_err(|error| format!("connect: {error:?}"))?;
         Ok(self.cell.get().expect("connected consumer"))
-    }
-}
-
-#[async_trait]
-impl crate::spend::Route for SharedConsumer {
-    async fn push(&self, body: Vec<u8>) -> crate::spend::Delivery {
-        use crate::spend::Delivery;
-        match self.spend_call(body, crate::spend::PUSH_TIMEOUT).await {
-            Ok(bytes) => Delivery::reply(&bytes),
-            Err(error)
-                if error
-                    .established_refusal()
-                    .is_some_and(|body| body.code == "malformed") =>
-            {
-                Delivery::Dropped("malformed")
-            }
-            Err(_) => Delivery::Retry,
-        }
-    }
-}
-
-#[async_trait]
-impl crate::spend::BudgetRoute for SharedConsumer {
-    async fn call(
-        &self,
-        body: Vec<u8>,
-        timeout: Duration,
-    ) -> Result<Vec<u8>, crate::spend::RouteFailure> {
-        use crate::spend::RouteFailure;
-        self.spend_call(body, timeout).await.map_err(|error| {
-            // Only the daemon's route-open refusal proves there is no tracker.
-            // Installed but down is `target_unavailable` or `module_warming`.
-            if matches!(error.not_sent_cause(), Some(subc_client_rs::NotSentCause::RouteOpenRefused { code })
-                if code == subc_protocol::error_codes::UNKNOWN_MODULE)
-                && error.never_forwarded() == Some(true)
-            {
-                RouteFailure::NotInstalled
-            } else if let Some(what) = error
-                .established_refusal()
-                .and_then(|body| crate::spend::too_old(&body.code, body.detail.as_ref()))
-            {
-                RouteFailure::TooOld(what)
-            } else {
-                RouteFailure::Unavailable
-            }
-        })
-    }
-
-    async fn tracker(&self) -> Option<crate::spend::Tracker> {
-        let provider = self
-            .get()
-            .await
-            .ok()?
-            .find_provider(crate::spend::PROVIDES_LIMITS_KNOWN)
-            .await;
-        tracker_of(provider.ok()?)
-    }
-}
-
-/// Whether a tracker that says when no limit applies is installed, also while
-/// it doesn't run. None when the service can't say.
-fn tracker_of(provider: subc_client_rs::CapabilityProvider) -> Option<crate::spend::Tracker> {
-    use subc_client_rs::CapabilityProvider;
-
-    match provider {
-        CapabilityProvider::Running(_) | CapabilityProvider::Away(_) => {
-            Some(crate::spend::Tracker::Installed)
-        }
-        CapabilityProvider::NotOffered => Some(crate::spend::Tracker::Missing),
-        _ => None,
     }
 }
 
@@ -2274,39 +2206,6 @@ fn core_attempt(
             CoreRefusal::unavailable(format!("{method} answer is not JSON: {error}"))
         }),
     )
-}
-
-#[cfg(test)]
-mod spending_tracker_tests {
-    use super::*;
-    use crate::spend::Tracker;
-    use subc_client_rs::CapabilityProvider;
-
-    /// Every route to the tracker says that we understand its word about
-    /// limits; without that the tracker leaves the word out.
-    #[test]
-    fn calls_to_the_tracker_name_the_word_they_understand() {
-        let consumer = SharedConsumer::to("unused".into());
-        assert_eq!(consumer.spend.consumer_capabilities(), ["limits-known/v1"]);
-    }
-
-    #[test]
-    fn a_tracker_that_does_not_run_is_still_installed() {
-        for (provider, tracker) in [
-            (
-                CapabilityProvider::Running("astrocyte".into()),
-                Some(Tracker::Installed),
-            ),
-            (
-                CapabilityProvider::Away(Vec::new()),
-                Some(Tracker::Installed),
-            ),
-            (CapabilityProvider::NotOffered, Some(Tracker::Missing)),
-            (CapabilityProvider::Unknown, None),
-        ] {
-            assert_eq!(tracker_of(provider.clone()), tracker, "{provider:?}");
-        }
-    }
 }
 
 #[cfg(test)]

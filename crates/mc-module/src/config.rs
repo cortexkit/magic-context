@@ -1133,16 +1133,13 @@ fn resolve_layers(
         {
             settings.auto_promote = promote;
         }
-        // The upper bound only catches typing mistakes: the head limits the
-        // memory and profile total to the history budget's share of the
-        // window (`summary::head::bounded_memory_budgets`).
-        if let Some(budget) = whole_in_range(
-            tier,
-            "/memory/injection_budget_tokens",
-            500,
-            MAX_MEMORY_BUDGET_TOKENS,
-        ) {
-            settings.memory_budget_tokens = budget;
+        // The head limits the memory and profile total to the history budget's
+        // share of the window (`summary::head::bounded_memory_budgets`). A
+        // number above the schema's bound was valid before there was one, and
+        // counts as the bound.
+        if let Some(budget) = whole_in_range(tier, "/memory/injection_budget_tokens", 500, u64::MAX)
+        {
+            settings.memory_budget_tokens = budget.min(MAX_MEMORY_BUDGET_TOKENS);
         }
         // A project may turn the mural on or off, as in the plugin: it only
         // changes how the project's own memories are shown.

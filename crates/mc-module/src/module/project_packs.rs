@@ -377,6 +377,25 @@ pub(super) fn load_saved<C: RunnerClient + Send + Sync + 'static>(
     }
 }
 
+/// Whether the text of the chat's memory pack is here, loading it if it isn't.
+/// A chat that a start brought back by itself has only the pack's name.
+pub(super) async fn bring_text<C: RunnerClient + Send + Sync + 'static>(
+    inner: &Inner<C>,
+    session: &mut Session,
+    worker: &tokio::sync::mpsc::WeakUnboundedSender<Job>,
+) -> bool {
+    let missing = |session: &Session| {
+        session
+            .current_memory_context()
+            .is_some_and(crate::memory_profile::chosen_pack_missing)
+    };
+    if missing(session) {
+        let (route, features) = (session.saved_route(), session.features());
+        ensure(inner, &route, session, Some(features), worker).await;
+    }
+    !missing(session)
+}
+
 /// A Setup always asks for the folder now. A tool asks only when the
 /// outcome was provisional (or has not been read), at most once a minute.
 pub(super) async fn ensure<C: RunnerClient + Send + Sync + 'static>(

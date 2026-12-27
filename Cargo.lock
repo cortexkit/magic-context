@@ -947,9 +947,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-budget"
-version = "0.1.13"
+version = "0.1.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a782ba46b87258d34008a3b828adaf9757c668e78b16fba377da3670334d6af3"
+checksum = "51133265d0a7af5364ecc75cc079b8e8ac7463b5c633fa4ed9e39bd69ccd7073"
 dependencies = [
  "serde",
  "serde_json",
@@ -961,7 +961,7 @@ version = "0.5.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0976cbbb294e2de8b35dc75b558a8aa7715561b00970485c382de963164f8d3b"
 dependencies = [
- "cortexkit-role-llm-runner 0.10.83",
+ "cortexkit-role-llm-runner 0.10.94",
  "serde",
  "serde_jcs",
  "serde_json",
@@ -994,9 +994,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-llm-runner"
-version = "0.10.83"
+version = "0.10.94"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a489d72a8c617bdd82faa77685da019e9544cf51c72de497d79e650011b4c80b"
+checksum = "652b4ae229e86b63b441f4173f952eedb67ec55813dce5e68bba726320132c9b"
 dependencies = [
  "base64 0.22.1",
  "cortexkit-rich-ui-syntax 0.4.1",
@@ -1024,9 +1024,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-routing"
-version = "0.10.12"
+version = "0.10.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "826e4708d3884bb98aa005eeb638aa2d22beb4fdb81336c84985510f6c47da25"
+checksum = "78f4788652ad64531e38cd84fdc16ad540b72a68b0d55e083e548cd0c3fd9ab1"
 dependencies = [
  "cortexkit-role-budget",
  "cortexkit-role-media",
@@ -2088,7 +2088,7 @@ version = "0.1.0"
 dependencies = [
  "cortexkit-compaction-view",
  "cortexkit-role-compaction",
- "cortexkit-role-llm-runner 0.10.83",
+ "cortexkit-role-llm-runner 0.10.94",
  "cortexkit-role-routing",
  "cortexkit-role-step-transform-provider",
  "cortexkit-role-tool-provider",
@@ -2129,7 +2129,7 @@ dependencies = [
  "cortexkit-role-agent-data",
  "cortexkit-role-budget",
  "cortexkit-role-compaction",
- "cortexkit-role-llm-runner 0.10.83",
+ "cortexkit-role-llm-runner 0.10.94",
  "cortexkit-role-routing",
  "cortexkit-role-step-transform-provider",
  "cortexkit-role-tool-provider",

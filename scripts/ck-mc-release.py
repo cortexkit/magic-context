@@ -43,9 +43,10 @@ MODULE_PAGE = "module-magic-context.md"
 CAUSE_LIST = "causes-magic-context.json"
 CAUSE_LIST_CHECKSUM = f"{CAUSE_LIST}.sha256"
 MODULE_PAGE_CHECKSUM = f"{MODULE_PAGE}.sha256"
-# The first core that installs a module's macOS app and recognises the program in
-# it as CortexKit's own. The manifest has one value for all systems.
-REQUIRES_CORE = "0.25.37"
+# The first public core that reads `x-ck-guards` in a settings schema; an older one
+# refuses the whole declaration for that word. The manifest has one value for all
+# systems.
+REQUIRES_CORE = "0.25.47"
 GLIBC_FLOOR = (2, 28)
 ROOT = Path(__file__).resolve().parents[1]
 RELEASE_WORKFLOW = ".github/workflows/ck-mc-release.yml"

@@ -25,7 +25,6 @@ mod budget;
 mod catalog;
 #[cfg(test)]
 pub(crate) mod tests;
-pub(crate) use away::{Tracker, LIMITS_KNOWN, PROVIDES_LIMITS_KNOWN};
 pub(crate) use budget::{too_old, Blocked, Limit, Retrieval, Route as BudgetRoute, RouteFailure};
 pub(crate) use catalog::{
     ReadFailure as CatalogReadFailure, Route as CatalogRoute, MODULE as CATALOG_MODULE,

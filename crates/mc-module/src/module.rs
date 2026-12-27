@@ -1589,23 +1589,28 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         let mut resumed = crate::session::wrapup_retry::Resumed::Settled;
                         if let Some(session) = &mut session {
                             let gate = inner.journal.gate();
+                            let now = crate::summary::account_wait::now_ms();
                             if !session.bring_up_pending_wrapup(inner.client.as_ref()).await {
-                                resumed = session
-                                    .wrapup_left_waiting(crate::summary::account_wait::now_ms());
-                            } else if session.wrapup_retry_deadline().is_none()
-                                && gate.check(&held_key).is_ok()
+                                resumed = session.wrapup_left_waiting(now);
+                            } else if gate.check(&held_key).is_ok()
                                 && !gate.switch_runs(&held_key.harness, &held_key.session)
                             {
-                                if let Some(work) =
+                                // Only the chat's own memory pack tells which
+                                // run is this chat's, and writes its summary.
+                                // After a start its text isn't loaded yet.
+                                if !project_packs::bring_text(&inner, session, &own).await {
+                                    resumed = session.wrapup_without_pack(now);
+                                } else if let Some(work) =
                                     inner.stop_sessions.register_wrapup_retry(&held_key)
                                 {
                                     // The run that the restart left in flight
-                                    // may still end with an answer. No Setup
-                                    // comes for a quiet chat, so it is taken
-                                    // up here.
+                                    // may still end with an answer, also when
+                                    // the state saved last says that the next
+                                    // try is due later. No Setup comes for a
+                                    // quiet chat, so it is taken up here.
                                     let request = session
                                         .restart_follow(settings, &inner.stop_sessions)
-                                        .or_else(|| session.pending_wrapup_summary(settings));
+                                        .or_else(|| session.resumed_wrapup_summary(settings, now));
                                     if let Some(request) = request {
                                         start_registered_summary(
                                             &inner,

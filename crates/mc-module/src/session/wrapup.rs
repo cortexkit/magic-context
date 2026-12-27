@@ -307,7 +307,6 @@ impl Session {
             return Err(outcome_unknown());
         }
         self.wrapup_timer_ready = true;
-        self.wrapup_charged_retry = false;
         Ok(total)
     }
 

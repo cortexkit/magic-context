@@ -605,7 +605,6 @@ impl Session {
             wait.retried = true;
         }
         self.wrapup_attempt = false;
-        self.wrapup_charged_retry = false;
         if let Some(retry) = &mut self.wrapup_retry {
             retry.started(false);
         }
@@ -617,10 +616,17 @@ impl Session {
     /// history" attempt, a publication from it counts as that wrap-up's
     /// run, and a stop of it keeps the wrap-up's timer off.
     fn followed_run_started(&mut self, start: FollowStart) {
+        let charged = self
+            .wrapup_retry
+            .as_ref()
+            .is_some_and(wrapup_retry::Retry::charged);
         self.summary_started();
         if start.wrapup {
             if self.wrapup_target.is_some() {
                 self.wrapup_attempt = true;
+                if let Some(retry) = self.wrapup_retry.as_mut().filter(|_| charged) {
+                    retry.charge();
+                }
             } else {
                 tracing::info!(
                     session = %self.key.session,

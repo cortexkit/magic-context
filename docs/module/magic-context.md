@@ -58,7 +58,7 @@ The Alfonso app offers the last two as **Flush context** and **Summarize history
 
 If a model runner refuses a summary because the spending approval it started with no longer covers it (for example after a key or price change), Magic Context stops that summary instead of trying another model or repeating it under the old approval. The chat's summary state shows why and holds automatic summaries for ten minutes; after that, the next occasion starts a new request checked at today's cost. Running `/ctx-wrapup` yourself during those ten minutes starts that new request right away. A nightly task that meets the same refusal stops its run and continues at its next scheduled run.
 
-**Spending limits.** A limit that you set in Spending Tracker also holds while Spending Tracker is away, for example during an update. Summaries and nightly tasks then wait and go on by themselves. A search by meaning that costs money finds by words only, and says so. Without a limit, or without Spending Tracker, nothing waits.
+**Spending limits.** A limit that you set in Spending Tracker also holds while Spending Tracker is away, for example during an update. Summaries and nightly tasks then wait. A nightly task goes on by itself, a summary with the next message in its chat. A search by meaning that costs money finds by words only, and says so. Without a limit, or without Spending Tracker, nothing waits.
 
 **What agents do with it.** Agents get these tools and use them without being asked:
 

@@ -6,12 +6,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cortexkit_role_budget::{
-    self as wire, CardPolicy, Kind, ReplyDecodeError, Scope, SpendLimit, Verdict,
+    self as wire, CardPolicy, CatalogAnswer, Kind, ReplyDecodeError, Scope, SpendLimit, Verdict,
 };
 use serde_json::Value;
 use tokio::time::Instant;
 
-use super::away::{says_no_limit, Away, Rule, Tracker};
+use super::away::{Away, Rule};
 use super::{catalog::Catalog, Report, PUSH_TIMEOUT, RETRY_FIRST, RETRY_MAX};
 
 const VERDICT_TIMEOUT: Duration = Duration::from_millis(300);
@@ -123,7 +123,7 @@ pub(crate) trait Route: Send + Sync + 'static {
 
     /// Whether a tracker that says if limits exist is installed; `None` when
     /// the service can't say it now.
-    async fn tracker(&self) -> Option<Tracker>;
+    async fn tracker(&self) -> Option<CatalogAnswer>;
 }
 
 pub(crate) enum RouteFailure {
@@ -397,12 +397,8 @@ impl Budget {
         let answer = match result {
             Ok(Ok(bytes)) => {
                 let decoded = decode(&bytes).inspect(|verdict| log_verdict(&request_id, verdict));
-                // Only a permission can say that no limit applies; every other
-                // verdict shows one.
-                if decoded.is_ok() || withheld(&bytes) {
-                    let no_limit =
-                        matches!(decoded, Ok(Verdict::Allow { .. })) && says_no_limit(&bytes);
-                    self.away.heard(question.kind, number, no_limit);
+                if let Ok((verdict, limits)) = wire::decode_verdict_reply_with_limits(&bytes) {
+                    self.away.heard(question.kind, number, &verdict, limits);
                 }
                 match decoded {
                     Ok(Verdict::Allow { hold_id, .. }) => {

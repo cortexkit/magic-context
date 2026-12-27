@@ -30,7 +30,6 @@ impl Session {
             wrapup_target: None,
             wrapup_retry: None,
             wrapup_timer_ready: false,
-            wrapup_charged_retry: false,
             summarizer_status: None,
             wrapup_attempt: false,
             app: Default::default(),

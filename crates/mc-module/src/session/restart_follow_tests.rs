@@ -86,6 +86,80 @@ async fn a_session_set_up_after_a_restart_follows_its_first_turn_as_its_summary_
         .is_none());
 }
 
+/// After a start the text of the chat's own pack can come late. Until then
+/// nobody can tell whose run it is, and it stays on the list.
+#[test]
+fn a_run_is_still_followed_once_the_chats_pack_has_come() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut session, settings) = session(dir.path());
+    keep_dispatched(&session);
+    let own = session.memory_context.clone().unwrap();
+    let stops = crate::stop_session::Sessions::default();
+    // Without its pack's text a chat works with the built-in one.
+    use crate::memory_context::ContextAnswer::NotAnswering;
+    session.set_memory_context(crate::memory_profile::resolve(
+        &NotAnswering,
+        &NotAnswering,
+        &[],
+    ));
+    assert!(session.restart_follow(&settings, &stops).is_none());
+    session.set_memory_context(own);
+    assert!(session.restart_follow(&settings, &stops).is_some());
+}
+
+/// The runner can prove after the restart that no model worked on the run.
+/// Its try isn't lost then, not even the last one.
+#[tokio::test(start_paused = true)]
+async fn a_followed_run_that_never_ran_gives_its_try_back() {
+    let (sent, followed) = end_sent_and_followed(Started::ByTimer, || {
+        Err(run::SummaryError::NeverRan(wait_until(NOW + 60_000)))
+    })
+    .await;
+    assert_eq!(tries(&sent), 0, "{sent}");
+    assert_eq!(tries(&followed), 0, "{followed}");
+    // A run that no timer started took no try.
+    let (sent, followed) = end_sent_and_followed(Started::Ordinary, || {
+        Err(run::SummaryError::NeverRan(wait_until(NOW + 60_000)))
+    })
+    .await;
+    assert_eq!(tries(&sent), tries(&followed), "{followed}");
+}
+
+/// A start makes a saved wrap-up's next run only when no timer decides it.
+/// Used tries, a time that is set and a run that was cut off stay the timer's.
+#[tokio::test(start_paused = true)]
+async fn a_start_leaves_counted_tries_to_the_timer() {
+    crate::summary::account_wait::TEST_NOW_MS
+        .scope(NOW, async {
+            for (retry, runs) in [
+                (serde_json::json!({"tries": 0}), true),
+                (serde_json::json!({"tries": 2}), true),
+                (serde_json::json!({"tries": 6}), false),
+                (serde_json::json!({"tries": 1, "under_way": true}), false),
+                (
+                    serde_json::json!({"tries": 1, "next": {"at_ms": NOW + 1, "cause": "failure"}}),
+                    false,
+                ),
+                (serde_json::json!({"tries": 0, "expires_ms": NOW}), false),
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let (mut chat, settings) = session(dir.path());
+                with_wrapup(&mut chat);
+                let mut saved = serde_json::json!({
+                    "next": null, "stopped": false, "expires_ms": NOW + 3_600_000,
+                });
+                saved
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(retry.as_object().unwrap().clone());
+                chat.wrapup_retry = serde_json::from_value(saved).unwrap();
+                let request = chat.resumed_wrapup_summary(&settings, NOW);
+                assert_eq!(request.is_some(), runs, "{retry}");
+            }
+        })
+        .await;
+}
+
 #[tokio::test]
 async fn a_session_already_summarizing_starts_no_follow() {
     let dir = tempfile::tempdir().unwrap();
@@ -605,7 +679,6 @@ async fn six_charged_timer_runs_with_a_restart_among_them_allow_no_seventh() {
                         // the send record at Setup.
                         chat.summarizing = false;
                         chat.wrapup_attempt = false;
-                        chat.wrapup_charged_retry = false;
                         chat.reservation = None;
                         chat.run_start = None;
                         keep_dispatched_as(&chat, request.trigger == Some("wrapup"), None);
@@ -663,7 +736,6 @@ async fn a_try_that_a_restart_cut_off_is_made_again_at_once_but_not_for_ever() {
                         .unwrap();
                 chat.summarizing = false;
                 chat.wrapup_attempt = false;
-                chat.wrapup_charged_retry = false;
                 chat.reservation = None;
                 chat.run_start = None;
                 chat.restore_wrapup_retry_schedule(now);
@@ -756,7 +828,7 @@ fn changed_fields(before: &Session, after: &Session) -> Vec<&'static str> {
     compare!(
         by_value: [
             build_move_hold, command_answers, wrapup_target, wrapup_retry, wrapup_timer_ready,
-            wrapup_charged_retry, summarizer_status, wrapup_attempt, app,
+            summarizer_status, wrapup_attempt, app,
             app_decisions, app_decisions_revision, app_decisions_unsaved, app_cause, key,
             features, preset, reminder_counter, reminder_records, reminder_status_log,
             undeliverable_reminders, render_failed, conditions, limits,
@@ -1463,7 +1535,6 @@ fn final_sent_snapshot(session: &Session) -> serde_json::Value {
         "run_start": run_start,
         "reservation": format!("{:?}", session.reservation),
         "wrapup_attempt": session.wrapup_attempt,
-        "wrapup_charged_retry": session.wrapup_charged_retry,
         "routing_not_ready_streak": session.routing_not_ready_streak,
         "last_served_ms": session.last_served_ms,
         "summarizer_wait": session.summarizer_wait(),

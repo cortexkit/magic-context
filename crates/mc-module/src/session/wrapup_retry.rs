@@ -35,6 +35,10 @@ pub struct Retry {
     /// The run under way was started by this process.
     #[serde(skip)]
     started_here: bool,
+    /// The run under way took a place among the tries. It gives the place back
+    /// when it turns out that no model worked on it, also after a restart.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    charged: bool,
     /// How many runs in a row a restart cut off.
     #[serde(default, skip_serializing_if = "none")]
     cut_off: u8,
@@ -168,9 +172,19 @@ impl Retry {
             .map(|next| next.at_ms)
     }
 
+    /// Whether the run under way took a place among the tries.
+    pub(super) fn charged(&self) -> bool {
+        self.under_way && self.charged
+    }
+
+    pub(super) fn charge(&mut self) {
+        self.charged = true;
+    }
+
     pub(super) fn started(&mut self, ordinary: bool) {
         self.under_way = true;
         self.started_here = true;
+        self.charged = false;
         self.next = None;
         self.set_wait(None, None);
         if ordinary {
@@ -192,6 +206,7 @@ impl Retry {
 
     fn ended(&mut self) {
         self.under_way = false;
+        self.charged = false;
         self.cut_off = 0;
     }
 
@@ -211,6 +226,16 @@ impl Retry {
             delay_ends_ms: Some(now),
         });
         true
+    }
+
+    /// Whether the timer decides when the next run starts, if any does: after
+    /// a run that a restart cut off, with a time set, or once the tries or the
+    /// time of the wrap-up are used up.
+    fn timed(&self, now: i64) -> bool {
+        self.under_way
+            || self.next.is_some()
+            || self.spent()
+            || self.expires_ms.is_some_and(|expires| now >= expires)
     }
 
     fn spent(&self) -> bool {
@@ -300,6 +325,29 @@ impl Session {
         }
     }
 
+    /// The text of the chat's memory pack isn't there yet: come back for it as
+    /// long as the wrap-up may still go on. Until then the timer rests, too.
+    pub(crate) fn wrapup_without_pack(&mut self, now: i64) -> Resumed {
+        self.wrapup_timer_ready = false;
+        match &self.wrapup_retry {
+            Some(retry) if retry.open(now) => Resumed::Unreadable,
+            _ => Resumed::Settled,
+        }
+    }
+
+    /// The next run of a wrap-up that a start brings back, unless that is the
+    /// timer's ([`Self::restore_wrapup_retry_schedule`]), which counts tries.
+    pub(crate) fn resumed_wrapup_summary(
+        &mut self,
+        settings: &Settings,
+        now: i64,
+    ) -> Option<run::Request> {
+        if self.wrapup_retry.as_ref().is_some_and(|it| it.timed(now)) {
+            return None;
+        }
+        self.pending_wrapup_summary(settings)
+    }
+
     pub(crate) fn stop_wrapup_retry(&mut self) {
         if self.wrapup_target.is_some() {
             self.wrapup_retry.get_or_insert_default().stop();
@@ -349,7 +397,7 @@ impl Session {
         let Some(retry) = &mut self.wrapup_retry else {
             return;
         };
-        let charged = std::mem::take(&mut self.wrapup_charged_retry);
+        let charged = retry.charged;
         retry.ended();
         if retry.stopped {
             return;
@@ -359,7 +407,7 @@ impl Session {
             // Only the result of this firing can prove that no model ran.
             // An account hold that postponed it is not evidence of that.
             if charged {
-                retry.tries -= 1;
+                retry.tries = retry.tries.saturating_sub(1);
                 retry.waits = retry.waits.saturating_add(1);
             }
         } else {
@@ -465,7 +513,9 @@ impl Session {
             .command_managed()
             .then(|| self.wrapup_summary_due_at(settings, Some(now)))
             .flatten()?;
-        self.wrapup_charged_retry = true;
+        if let Some(retry) = &mut self.wrapup_retry {
+            retry.charge();
+        }
         tracing::info!(
             try_number,
             cause = deadline.cause.name(),

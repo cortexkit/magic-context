@@ -374,6 +374,43 @@ async fn a_quiet_chat_brought_back_still_reads_the_record_before_saving() {
     assert_eq!(fixture.reads().0, before + 1);
 }
 
+/// The store keeps a pack's name, not its text. A chat that a start brings
+/// back gets the text before anything is decided with it, or is left for later.
+#[tokio::test(start_paused = true)]
+async fn a_quiet_chat_brought_back_gets_the_text_of_its_pack_first() {
+    let pack = legal_project(|_| {});
+    let fixture = Fixture::new(Reply::NoPin);
+    fixture.record(record(&pack.pack, true));
+    fixture.serve(pack.clone());
+    let key = &fixture.route.session;
+    let module = fixture.start();
+    fixture.setup(&module).await;
+    module.idle(key).await.unwrap();
+    drop(module);
+
+    for served in [false, true] {
+        if served {
+            fixture.serve(pack.clone());
+        } else {
+            fixture.stop_serving();
+        }
+        let restarted = fixture.start();
+        let inner = &restarted.inner;
+        let store = inner.store.clone();
+        let saved = store.as_ref().unwrap().peek_state(key).unwrap().unwrap();
+        let mut chat = Session::restore_cold(key, saved, None, inner.db.clone(), store);
+        super::project_packs::load_saved(inner, fixture.route.agent_id.as_deref(), &mut chat);
+        chat.memory_context_not_read_yet();
+        let missing = |chat: &Session| {
+            crate::memory_profile::chosen_pack_missing(chat.current_memory_context().unwrap())
+        };
+        assert!(missing(&chat));
+        let (worker, _jobs) = tokio::sync::mpsc::unbounded_channel();
+        let brought = super::project_packs::bring_text(inner, &mut chat, &worker.downgrade()).await;
+        assert_eq!((brought, missing(&chat)), (served, !served));
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn probe_one_stale_folder_does_not_stop_a_project_from_following() {
     let fixture = Fixture::new(Reply::NoPin);

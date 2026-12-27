@@ -1,5 +1,5 @@
 use super::*;
-use cortexkit_role_budget as contract;
+use cortexkit_role_budget::{self as contract, CatalogAnswer};
 
 pub(crate) const ALLOW: &str = r#"{"result":{"decision":"allow","hold_id":"example-hold","hold_expires_at_ms":1767342600000}}"#;
 pub(crate) const REFUSE: &str = r#"{"result":{"decision":"refuse","limit":{"scope":"project","period":"day","limit_nanos":1000,"spent_nanos":1000,"resets_at_ms":1767398400000}}}"#;
@@ -17,7 +17,7 @@ pub(crate) enum Answer {
 struct Tracker {
     seen: mpsc::UnboundedSender<Value>,
     answers: Mutex<VecDeque<Answer>>,
-    installed: Option<crate::spend::Tracker>,
+    installed: Option<CatalogAnswer>,
 }
 
 #[async_trait::async_trait]
@@ -42,7 +42,7 @@ impl budget::Route for Tracker {
         }
     }
 
-    async fn tracker(&self) -> Option<crate::spend::Tracker> {
+    async fn tracker(&self) -> Option<CatalogAnswer> {
         self.installed
     }
 }
@@ -52,13 +52,17 @@ pub(crate) fn tracker(
     reporter: &Reporter,
     answers: impl IntoIterator<Item = Answer>,
 ) -> mpsc::UnboundedReceiver<Value> {
-    tracker_that(reporter, Some(crate::spend::Tracker::Missing), answers)
+    tracker_that(
+        reporter,
+        Some(CatalogAnswer::CompleteWithoutProvider),
+        answers,
+    )
 }
 
 /// `installed` is what the service says about a tracker that knows the word.
 pub(crate) fn tracker_that(
     reporter: &Reporter,
-    installed: Option<crate::spend::Tracker>,
+    installed: Option<CatalogAnswer>,
     answers: impl IntoIterator<Item = Answer>,
 ) -> mpsc::UnboundedReceiver<Value> {
     let (seen, requests) = mpsc::unbounded_channel();
@@ -529,7 +533,7 @@ const SET: &str = r#"{"result":{"decision":"allow","limits":"set"}}"#;
 #[tokio::test]
 async fn while_the_tracker_is_away_its_last_word_decides() {
     use crate::embedding::SearchFailure;
-    use crate::spend::{Limit, Tracker::Installed};
+    use crate::spend::Limit;
     for (name, last, goes_ahead) in [
         ("no limit", Some(FREE), true),
         ("a limit that doesn't stop this call", Some(SET), false),
@@ -540,7 +544,7 @@ async fn while_the_tracker_is_away_its_last_word_decides() {
             let endpoint = Endpoint::hanging().await;
             let reporter = Reporter::default();
             let answers = last.map(Answer::Reply).into_iter().chain([silence]);
-            let _budget = tracker_that(&reporter, Some(Installed), answers);
+            let _budget = tracker_that(&reporter, Some(CatalogAnswer::LimitsKnown), answers);
             let (embedding, _) = configured(&endpoint, &reporter, true).await;
             let ask = async || {
                 endpoint.respond(200, EMBED, false);
@@ -565,29 +569,13 @@ async fn while_the_tracker_is_away_its_last_word_decides() {
     }
 }
 
-/// A refusal in a word that we can't read shows a limit, too.
-#[tokio::test]
-async fn an_unreadable_refusal_ends_the_word_that_no_limit_applies() {
-    let endpoint = Endpoint::hanging().await;
-    let reporter = Reporter::default();
-    let later = r#"{"result":{"decision":"a later word"}}"#;
-    let answers = [Answer::Reply(FREE), Answer::Reply(later), Answer::Down];
-    let _budget = tracker_that(&reporter, Some(crate::spend::Tracker::Installed), answers);
-    let (embedding, _) = configured(&endpoint, &reporter, true).await;
-    for goes_ahead in [true, false, false] {
-        endpoint.respond(200, EMBED, false);
-        let answer = embedding.search_query_outcome("query").await.0;
-        assert_eq!(answer.is_ok(), goes_ahead, "{answer:?}");
-    }
-}
-
 #[tokio::test]
 async fn background_embedding_goes_on_where_no_limit_exists_and_waits_elsewhere() {
     for (last, goes_ahead) in [(FREE, true), (SET, false)] {
         let endpoint = Endpoint::hanging().await;
         let reporter = Reporter::default();
         let answers = [Answer::Reply(last), Answer::Down];
-        let _budget = tracker_that(&reporter, Some(crate::spend::Tracker::Installed), answers);
+        let _budget = tracker_that(&reporter, Some(CatalogAnswer::LimitsKnown), answers);
         let (embedding, _) = configured(&endpoint, &reporter, true).await;
         endpoint.respond(200, EMBED, false);
         let texts = ["memory".to_owned()];

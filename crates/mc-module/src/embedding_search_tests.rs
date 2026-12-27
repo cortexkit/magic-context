@@ -28,7 +28,7 @@ async fn a_spending_limit_returns_only_full_text_with_one_notice_that_names_the_
     ] {
         let endpoint = Endpoint::hanging().await;
         let reporter = crate::spend::Reporter::default();
-        let installed = Some(crate::spend::Tracker::Installed);
+        let installed = Some(cortexkit_role_budget::CatalogAnswer::LimitsKnown);
         let mut verdicts = tracker_that(&reporter, installed, [answer]);
         let (embedding, rerank) = crate::spend::tests::configured(&endpoint, &reporter, true).await;
         let (mut session, client, _, _, mut settings) = fixture();

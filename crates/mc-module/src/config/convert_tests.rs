@@ -145,6 +145,11 @@ fn each_reshape_converts_as_the_design_table_says() {
     for (file, converted) in [
         (json!({"clock_note": false}), json!({"clock_note": "off"})),
         (json!({"clock_note": "30m"}), json!({"clock_note": "30m"})),
+        // Valid before the setting had a maximum.
+        (
+            json!({"memory": {"injection_budget_tokens": 2000000}}),
+            json!({"memory": {"injection_budget_tokens": 1000000}}),
+        ),
         (
             json!({"clock_note": " 045m "}),
             json!({"clock_note": "45m"}),

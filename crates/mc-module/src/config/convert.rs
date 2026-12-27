@@ -394,8 +394,11 @@ impl Converter {
     fn memory(&mut self, at: &str, value: &Value) {
         self.object(at, value, &mut |this, key, at, value| match key {
             "enabled" | "auto_promote" => this.leaf(at, value, boolean),
-            "injection_budget_tokens" => this.leaf(at, value, |v| {
-                integer(v, 500, Some(super::MAX_MEMORY_BUDGET_TOKENS))
+            "injection_budget_tokens" => this.leaf(at, value, |v| match super::integer(v) {
+                Some(n) if n > super::MAX_MEMORY_BUDGET_TOKENS => {
+                    Replace(json!(super::MAX_MEMORY_BUDGET_TOKENS), None)
+                }
+                _ => integer(v, 500, None),
             }),
             "auto_search" => this.object(at, value, &mut |this, key, at, value| match key {
                 "enabled" => this.leaf(at, value, boolean),

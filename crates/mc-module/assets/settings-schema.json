@@ -22,7 +22,6 @@
           "maximum": 90,
           "title": "Model execute threshold",
           "description": "The execute threshold for the models this key names, 20 to 90 percent.",
-          "x-ck-guards": false,
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user",
@@ -57,7 +56,6 @@
           "maximum": 2000000,
           "title": "Model execute threshold in tokens",
           "description": "The execute threshold in tokens, 5,000 to 2,000,000.",
-          "x-ck-guards": false,
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user",
@@ -450,7 +448,6 @@
           "title": "Enable memory mural",
           "description": "The history head carries an image of the project memories its memory budget left out, on models that read images.",
           "x-ck-level": "advanced",
-          "x-ck-guards": false,
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user",

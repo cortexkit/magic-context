@@ -690,8 +690,9 @@ fn a_project_only_raises_the_percentage_threshold() {
 #[test]
 fn out_of_range_values_are_dropped_not_clamped() {
     // The plugin's loader drops these leaves and keeps the default. The
-    // injection budget has no maximum any more (the head limits it to the
-    // history budget's share of the window), so only its minimum drops it.
+    // injection budget had no maximum before (the head limits it to the
+    // history budget's share of the window), so only its minimum drops it and
+    // a larger number counts as the maximum.
     let settings = resolve_for_test(
         json!({"history_budget_percentage": 0.9, "memory": {"injection_budget_tokens": 499,
             "auto_search": {"score_threshold": 0.99, "min_prompt_chars": 1}}}),
@@ -699,6 +700,13 @@ fn out_of_range_values_are_dropped_not_clamped() {
         OPUS,
         1_000,
     );
+    let huge = resolve_for_test(
+        json!({"memory": {"injection_budget_tokens": 2_000_000}}),
+        json!({}),
+        OPUS,
+        1_000,
+    );
+    assert_eq!(huge.memory_budget_tokens, 1_000_000);
     let defaults = Settings::default();
     assert_eq!(
         settings.history_budget_percentage,

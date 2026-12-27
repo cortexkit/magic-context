@@ -113,7 +113,9 @@ async fn a_repeat_on_a_chat_brought_up_already_reads_nothing() {
 }
 
 async fn wait_for_selects(fixture: &Fixture, count: usize) {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    // Only so that a missing summary ends the test: the other tests that run
+    // beside it can take the processor for seconds.
+    tokio::time::timeout(Duration::from_secs(60), async {
         while fixture.lists.selects.load(Ordering::SeqCst) < count {
             tokio::task::yield_now().await;
         }
@@ -255,38 +257,51 @@ async fn startup_follows_the_run_of_a_quiet_chat_before_it_sends_again() {
     use crate::summary::two_pass::turn_one::fixture::{keep_dispatched, visits};
 
     let _serial = SERIAL.lock().await;
-    let mut fixture = cold_chat_with(transcript(316), setup_request()).await;
-    let expires = crate::summary::account_wait::now_ms() + 3_600_000;
-    save_interrupted_wrapup(
-        &fixture,
-        json!({"tries": 3, "next": null, "stopped": false, "expires_ms": expires, "under_way": true}),
-    );
-    let store = crate::store::Store::open(&fixture.path("sessions.db")).unwrap();
-    let mut saved = store.load(&source()).unwrap();
-    saved.setup_scope.get_or_insert_default().project = Some(crate::route::Project {
-        id: "pj-quiet".into(),
-        root: fixture.dir.path().display().to_string(),
-    });
-    store.save(&source(), &saved).unwrap();
-    // Another pack than the one a chat without a saved context counts as.
-    let context = crate::memory_profile::desk_tests::context();
-    assert!(store.write_project_context(&source(), &context));
-    let db = crate::context_db::ContextDb::open(&fixture.path("context.db")).unwrap();
-    keep_dispatched(
-        &db,
-        "pj-quiet",
-        &source(),
-        Some(&context),
-        (182, 316),
-        true,
-        None,
-    );
+    let now = crate::summary::account_wait::now_ms();
+    for (next, sent_again) in [
+        (json!(null), true),
+        // The state that said "under way" could not be saved before the
+        // restart, so the older one still names a time. It decides about the
+        // next run, not about the one in flight.
+        (json!({"at_ms": now + 1_800_000, "cause": "failure"}), false),
+    ] {
+        let mut fixture = cold_chat_with(transcript(316), setup_request()).await;
+        save_interrupted_wrapup(
+            &fixture,
+            json!({"tries": 3, "next": next, "stopped": false,
+                   "expires_ms": now + 3_600_000, "under_way": sent_again}),
+        );
+        let store = crate::store::Store::open(&fixture.path("sessions.db")).unwrap();
+        let mut saved = store.load(&source()).unwrap();
+        saved.setup_scope.get_or_insert_default().project = Some(crate::route::Project {
+            id: "pj-quiet".into(),
+            root: fixture.dir.path().display().to_string(),
+        });
+        store.save(&source(), &saved).unwrap();
+        // Another pack than the one a chat without a saved context counts as.
+        let context = crate::memory_profile::desk_tests::context();
+        assert!(store.write_project_context(&source(), &context));
+        let db = crate::context_db::ContextDb::open(&fixture.path("context.db")).unwrap();
+        keep_dispatched(
+            &db,
+            "pj-quiet",
+            &source(),
+            Some(&context),
+            (182, 316),
+            true,
+            None,
+        );
 
-    fixture.restart();
-    fixture.module.resume_saved_wrapups().await;
-    assert_eq!(visits(&db), Some(1));
-    wait_for_selects(&fixture, 1).await;
-    fixture.module.idle(&source()).await.unwrap();
+        fixture.restart();
+        fixture.module.resume_saved_wrapups().await;
+        assert_eq!(visits(&db), Some(1));
+        if sent_again {
+            wait_for_selects(&fixture, 1).await;
+        }
+        fixture.module.idle(&source()).await.unwrap();
+        let selects = fixture.lists.selects.load(Ordering::SeqCst);
+        assert_eq!(selects > 0, sent_again);
+    }
 }
 
 #[tokio::test]

@@ -52,6 +52,10 @@ fn only_settings_that_guard_something_ask_who_is_there() {
         .collect();
     guarding.sort();
     let mut expected = vec![
+        // When a summary is made, and whether memories get short forms.
+        "/execute_threshold_percentage/*",
+        "/execute_threshold_tokens/*",
+        "/mural/enabled",
         "/protected_tools/*",
         "/memory/enabled",
         "/memory/auto_promote",
