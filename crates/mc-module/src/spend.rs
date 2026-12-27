@@ -20,10 +20,12 @@ pub(crate) const PUSH_TIMEOUT: Duration = Duration::from_secs(5);
 const RETRY_FIRST: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(60);
 
+mod away;
 mod budget;
 mod catalog;
 #[cfg(test)]
 pub(crate) mod tests;
+pub(crate) use away::{Tracker, LIMITS_KNOWN, PROVIDES_LIMITS_KNOWN};
 pub(crate) use budget::{too_old, Blocked, Limit, Retrieval, Route as BudgetRoute, RouteFailure};
 pub(crate) use catalog::{
     ReadFailure as CatalogReadFailure, Route as CatalogRoute, MODULE as CATALOG_MODULE,
@@ -115,6 +117,13 @@ impl Reporter {
             self.0.budget.set(budget::Budget::new(route)).is_ok(),
             "budget route already bound"
         );
+    }
+
+    /// Keep over a restart whether spending limits exist.
+    pub(crate) async fn keep_limits(self, db: std::path::PathBuf) {
+        if let Some(budget) = self.0.budget.get() {
+            budget.away.keep(db).await;
+        }
     }
 
     pub(crate) async fn refresh_catalog(self, route: impl CatalogRoute, db: std::path::PathBuf) {

@@ -1252,37 +1252,39 @@ async fn a_waiting_fallback_preserves_the_failed_dreamer_route() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn catalog_withdrawn_nightly_fallback_waits_after_a_paid_failure() {
-    let mut client = Client::new(
-        &["p/a", "p/b", "p/c"],
-        &[Ends::Spent("bad first reply", 8_000)],
-    );
-    client.send_error_at = 2;
-    client
-        .send_errors
-        .lock()
-        .unwrap()
-        .push_back(crate::summary::run::catalog_withdrawn_tests::refusal(0));
-    let error = run(&client, &job(), &Task { fits: true })
-        .await
-        .unwrap_err();
-    let TaskError::AccountWait {
-        wait,
-        usage: Some(usage),
-        pre_admission_no_model: false,
-    } = error
-    else {
-        panic!("expected a nightly wait carrying the first route's usage, got {error:?}");
-    };
-    assert_eq!(wait.code, "catalog_withdrawn");
-    assert_eq!(wait.until_ms - wait.at_ms, 60_000);
-    assert_eq!(usage.prompt_tokens, Some(8_000));
-    assert_eq!(client.children(), ["mc-dream:17:0.0", "mc-dream:17:1.0"]);
-    assert_eq!(client.selects.lock().unwrap().len(), 2);
-    assert_eq!(
-        *client.reports.lock().unwrap(),
-        ["decision-a failed", "decision-b cancelled"]
-    );
+async fn a_hold_of_all_models_makes_a_nightly_fallback_wait_after_a_paid_failure() {
+    for refusal in [
+        crate::summary::run::catalog_withdrawn_tests::refusal(0),
+        ClientError::refused(cortexkit_role_budget::SPEND_CHECK_UNAVAILABLE, "away"),
+    ] {
+        let code = refusal.code.clone().unwrap();
+        let mut client = Client::new(
+            &["p/a", "p/b", "p/c"],
+            &[Ends::Spent("bad first reply", 8_000)],
+        );
+        client.send_error_at = 2;
+        client.send_errors.lock().unwrap().push_back(refusal);
+        let error = run(&client, &job(), &Task { fits: true })
+            .await
+            .unwrap_err();
+        let TaskError::AccountWait {
+            wait,
+            usage: Some(usage),
+            pre_admission_no_model: false,
+        } = error
+        else {
+            panic!("expected a nightly wait carrying the first route's usage, got {error:?}");
+        };
+        assert_eq!(wait.code, code);
+        assert_eq!(wait.until_ms - wait.at_ms, 60_000);
+        assert_eq!(usage.prompt_tokens, Some(8_000));
+        assert_eq!(client.children(), ["mc-dream:17:0.0", "mc-dream:17:1.0"]);
+        assert_eq!(client.selects.lock().unwrap().len(), 2);
+        assert_eq!(
+            *client.reports.lock().unwrap(),
+            ["decision-a failed", "decision-b cancelled"]
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]

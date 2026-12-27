@@ -17,6 +17,7 @@ pub(crate) enum Answer {
 struct Tracker {
     seen: mpsc::UnboundedSender<Value>,
     answers: Mutex<VecDeque<Answer>>,
+    installed: Option<crate::spend::Tracker>,
 }
 
 #[async_trait::async_trait]
@@ -40,16 +41,31 @@ impl budget::Route for Tracker {
             Answer::Hang => std::future::pending().await,
         }
     }
+
+    async fn tracker(&self) -> Option<crate::spend::Tracker> {
+        self.installed
+    }
 }
 
+/// A tracker from before it said whether limits exist.
 pub(crate) fn tracker(
     reporter: &Reporter,
+    answers: impl IntoIterator<Item = Answer>,
+) -> mpsc::UnboundedReceiver<Value> {
+    tracker_that(reporter, Some(crate::spend::Tracker::Missing), answers)
+}
+
+/// `installed` is what the service says about a tracker that knows the word.
+pub(crate) fn tracker_that(
+    reporter: &Reporter,
+    installed: Option<crate::spend::Tracker>,
     answers: impl IntoIterator<Item = Answer>,
 ) -> mpsc::UnboundedReceiver<Value> {
     let (seen, requests) = mpsc::unbounded_channel();
     reporter.bind_budget(Tracker {
         seen,
         answers: Mutex::new(answers.into_iter().collect()),
+        installed,
     });
     requests
 }
@@ -503,4 +519,68 @@ async fn refused_background_drain_stops_and_backs_off_without_repeated_logs() {
         1
     );
     assert_eq!(endpoint.connections.load(Ordering::SeqCst), 0);
+}
+
+const FREE: &str = r#"{"result":{"decision":"allow","limits":"none"}}"#;
+const SET: &str = r#"{"result":{"decision":"allow","limits":"set"}}"#;
+
+/// The person's limit holds while the tracker restarts, and without one
+/// nobody notices the restart.
+#[tokio::test]
+async fn while_the_tracker_is_away_its_last_word_decides() {
+    use crate::embedding::SearchFailure;
+    use crate::spend::{Limit, Tracker::Installed};
+    for (name, last, goes_ahead) in [
+        ("no limit", Some(FREE), true),
+        ("a limit that doesn't stop this call", Some(SET), false),
+        ("a word from before it said more", Some(ALLOW), false),
+        ("no word yet", None, false),
+    ] {
+        for silence in [Answer::Down, Answer::Hang, Answer::Absent] {
+            let endpoint = Endpoint::hanging().await;
+            let reporter = Reporter::default();
+            let answers = last.map(Answer::Reply).into_iter().chain([silence]);
+            let _budget = tracker_that(&reporter, Some(Installed), answers);
+            let (embedding, _) = configured(&endpoint, &reporter, true).await;
+            let ask = async || {
+                endpoint.respond(200, EMBED, false);
+                embedding.search_query_outcome("query").await.0
+            };
+            if last.is_some() {
+                assert!(ask().await.is_ok(), "{name}");
+            }
+            let capture = crate::test_log::capture();
+            let answer = ask().await;
+            if goes_ahead {
+                assert!(answer.is_ok(), "{name}: {answer:?}");
+            } else {
+                assert_eq!(
+                    answer,
+                    Err(SearchFailure::Budget(Limit::Unchecked)),
+                    "{name}"
+                );
+                assert_eq!(capture.count("go ahead"), 0, "{name}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn background_embedding_goes_on_where_no_limit_exists_and_waits_elsewhere() {
+    for (last, goes_ahead) in [(FREE, true), (SET, false)] {
+        let endpoint = Endpoint::hanging().await;
+        let reporter = Reporter::default();
+        let answers = [Answer::Reply(last), Answer::Down];
+        let _budget = tracker_that(&reporter, Some(crate::spend::Tracker::Installed), answers);
+        let (embedding, _) = configured(&endpoint, &reporter, true).await;
+        endpoint.respond(200, EMBED, false);
+        let texts = ["memory".to_owned()];
+        assert!(embedding.embed_documents(&texts).await.is_some());
+        endpoint.respond(200, EMBED, false);
+        assert_eq!(
+            embedding.embed_documents(&texts).await.is_some(),
+            goes_ahead,
+            "{last}"
+        );
+    }
 }

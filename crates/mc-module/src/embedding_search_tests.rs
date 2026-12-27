@@ -9,22 +9,27 @@ const PROJECT_NOTICE: &str =
 #[tokio::test]
 async fn a_spending_limit_returns_only_full_text_with_one_notice_that_names_the_limit() {
     use crate::spend::tests::verdicts::{
-        tracker, Answer, REFUSE, REFUSE_CREDENTIAL, REFUSE_OVERALL,
+        tracker_that, Answer, REFUSE, REFUSE_CREDENTIAL, REFUSE_OVERALL,
     };
-    for (refusal, notice) in [
-        (REFUSE, PROJECT_NOTICE),
+    for (answer, notice) in [
+        (Answer::Reply(REFUSE), PROJECT_NOTICE),
         (
-            REFUSE_OVERALL,
+            Answer::Reply(REFUSE_OVERALL),
             "Matched by words only: meaning search was skipped because of the spending limit for all projects.",
         ),
         (
-            REFUSE_CREDENTIAL,
+            Answer::Reply(REFUSE_CREDENTIAL),
             "Matched by words only: meaning search was skipped because of a spending limit.",
+        ),
+        (
+            Answer::Down,
+            "Matched by words only: meaning search was skipped because the spending limits can't be checked at the moment.",
         ),
     ] {
         let endpoint = Endpoint::hanging().await;
         let reporter = crate::spend::Reporter::default();
-        let mut verdicts = tracker(&reporter, [Answer::Reply(refusal)]);
+        let installed = Some(crate::spend::Tracker::Installed);
+        let mut verdicts = tracker_that(&reporter, installed, [answer]);
         let (embedding, rerank) = crate::spend::tests::configured(&endpoint, &reporter, true).await;
         let (mut session, client, _, _, mut settings) = fixture();
         let _dir = budget_search_store(&mut session, &embedding);

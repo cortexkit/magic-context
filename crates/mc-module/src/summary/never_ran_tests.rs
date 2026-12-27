@@ -809,38 +809,64 @@ async fn audit_fallback_never_ran_cannot_erase_a_paid_failure() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn catalog_withdrawn_summary_fallback_keeps_the_paid_failure_and_wait() {
-    let mut bad = RunResult::new("run", states::ERROR).with_error(RunError::new(
-        "provider",
-        "first model failed",
-        "provider_error",
+async fn a_hold_of_all_models_keeps_the_paid_failure_of_a_summary_and_waits() {
+    for refusal in [
+        super::catalog_withdrawn_tests::refusal(0),
+        ClientError::refused(cortexkit_role_budget::SPEND_CHECK_UNAVAILABLE, "away"),
+    ] {
+        let code = refusal.code.clone().unwrap();
+        let mut bad = RunResult::new("run", states::ERROR).with_error(RunError::new(
+            "provider",
+            "first model failed",
+            "provider_error",
+        ));
+        let mut usage = cortexkit_role_llm_runner::run::RunUsage::new();
+        usage.steps = 1;
+        usage.input_tokens = Some(640);
+        bad.usage = Some(usage);
+        let mut client = Client::new(vec![active()], vec![bad]);
+        client.refuse_second = Some(refusal);
+        let error = run(&client, None, &account_wait_send_tests::job())
+            .await
+            .unwrap_err();
+        let SummaryError::PaidThenWait { error, wait } = error else {
+            panic!("expected a paid failure and a wait, got {error:?}");
+        };
+        assert!(error.contains("first model failed"));
+        assert_eq!(wait.code, code);
+        assert_eq!(wait.until_ms - wait.at_ms, 60_000);
+        assert_eq!(
+            *client.reports.lock().unwrap(),
+            [Outcome::Failed, Outcome::Cancelled]
+        );
+        let reports = client.report_bodies.lock().unwrap();
+        assert_eq!(reports[0]["usage"]["input_tokens"], 640);
+        assert!(reports[1]["usage"].is_null());
+        let sent = client.sends.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert_ne!(sent[0].1.route_decision_id, sent[1].1.route_decision_id);
+        assert_eq!(client.selections.lock().unwrap().len(), 2);
+    }
+}
+
+/// The words are in the child's chat, but no model saw them.
+#[tokio::test(start_paused = true)]
+async fn a_summary_whose_limits_nobody_could_check_asks_no_second_model() {
+    let ended = RunResult::new("run", states::ERROR).with_error(RunError::new(
+        "transient",
+        "spending limits can't be checked at the moment",
+        cortexkit_role_budget::SPEND_CHECK_UNAVAILABLE,
     ));
-    let mut usage = cortexkit_role_llm_runner::run::RunUsage::new();
-    usage.steps = 1;
-    usage.input_tokens = Some(640);
-    bad.usage = Some(usage);
-    let mut client = Client::new(vec![active()], vec![bad]);
-    client.refuse_second = Some(super::catalog_withdrawn_tests::refusal(0));
+    let client = Client::new(vec![active()], vec![ended]);
     let error = run(&client, None, &account_wait_send_tests::job())
         .await
         .unwrap_err();
-    let SummaryError::PaidThenWait { error, wait } = error else {
-        panic!("expected a paid failure and a withdrawal wait, got {error:?}");
+    let SummaryError::AccountWait(wait) = &error else {
+        panic!("expected a wait, got {error:?}");
     };
-    assert!(error.contains("first model failed"));
-    assert_eq!(wait.code, "catalog_withdrawn");
     assert_eq!(wait.until_ms - wait.at_ms, 60_000);
-    assert_eq!(
-        *client.reports.lock().unwrap(),
-        [Outcome::Failed, Outcome::Cancelled]
-    );
-    let reports = client.report_bodies.lock().unwrap();
-    assert_eq!(reports[0]["usage"]["input_tokens"], 640);
-    assert!(reports[1]["usage"].is_null());
-    let sent = client.sends.lock().unwrap();
-    assert_eq!(sent.len(), 2);
-    assert_ne!(sent[0].1.route_decision_id, sent[1].1.route_decision_id);
-    assert_eq!(client.selections.lock().unwrap().len(), 2);
+    assert_eq!(client.selections.lock().unwrap().len(), 1);
+    assert_eq!(client.sends.lock().unwrap().len(), 1);
 }
 
 #[tokio::test(start_paused = true)]
