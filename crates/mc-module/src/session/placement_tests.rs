@@ -460,6 +460,18 @@ async fn wrapup_start_matches_a_spend_limit_wait_and_waits_out_the_hold() {
             assert!(session
                 .wrapup_retry_deadline()
                 .is_some_and(|d| d.at_ms >= NOW + HOLD_MS));
+
+            // A retry that was due before the pause began waits, too.
+            let mut saved = serde_json::to_value(&session.wrapup_retry).unwrap();
+            saved["next"]["at_ms"] = json!(NOW + 1);
+            session.wrapup_retry = serde_json::from_value(saved.clone()).unwrap();
+            let early = session.wrapup_retry_deadline().unwrap();
+            assert!(session
+                .fire_wrapup_retry(&settings, early, NOW + 1)
+                .is_none());
+            let after = serde_json::to_value(&session.wrapup_retry).unwrap();
+            assert_eq!(after["tries"], saved["tries"]);
+            assert!(after["next"]["at_ms"].as_i64() >= Some(NOW + HOLD_MS));
         })
         .await;
 }
