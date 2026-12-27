@@ -1,0 +1,39 @@
+{
+  "first_ordinal": 1,
+  "history_version": 1,
+  "incarnation": "7a38bbb4288975126de614ad6df541ca",
+  "last_ordinal": 2,
+  "last_run_state": {
+    "awaits": {
+      "deadline_ms": 1797940830000,
+      "party": "runner",
+      "reason": "spending_unsettled",
+      "since_ms": 1797940800000
+    },
+    "reason": "spending_unsettled",
+    "run_id": "example-run",
+    "state": "paused"
+  },
+  "model": {
+    "model": "m",
+    "provider": "stub"
+  },
+  "updated_at": 1798386561714,
+  "usage": {
+    "by_model": [
+      {
+        "input_tokens": 100,
+        "model": "m",
+        "output_tokens": 20,
+        "provider": "stub",
+        "steps": 1,
+        "unreported_steps": 0
+      }
+    ],
+    "input_tokens": 100,
+    "output_tokens": 20,
+    "since": "example-run",
+    "steps": 1,
+    "unreported_steps": 0
+  }
+}

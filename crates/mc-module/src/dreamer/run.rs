@@ -231,6 +231,9 @@ impl std::fmt::Display for TaskError {
                 None if Hold::of(&wait.code) == Some(Hold::SpendCheck) => {
                     write!(f, "the spending limits can't be checked: {}", wait.code)
                 }
+                None if Hold::of(&wait.code) == Some(Hold::Unsettled) => {
+                    write!(f, "earlier spending isn't added up yet: {}", wait.code)
+                }
                 None if wait.spend_limit().is_some() => {
                     write!(f, "held back by a spending limit: {}", wait.code)
                 }

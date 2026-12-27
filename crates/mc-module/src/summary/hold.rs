@@ -1,7 +1,7 @@
 //! What stops every model alike for a while, so that no other one is asked
 //! and no failure is counted.
 
-use cortexkit_role_budget::SPEND_CHECK_UNAVAILABLE;
+use cortexkit_role_budget::{SPENDING_UNSETTLED, SPEND_CHECK_UNAVAILABLE};
 use cortexkit_role_llm_runner::run::{states, RunError, RunResult};
 
 use super::account_wait::{AccountWait, SendKind, UNTRUSTED_LIST_WAIT};
@@ -19,6 +19,9 @@ pub(crate) enum Hold {
     /// The person set a spending limit, and for a minute nobody could check
     /// it, because the Spending Tracker is away.
     SpendCheck,
+    /// The person set a spending limit, and for half a minute the Spending
+    /// Tracker had not added up what was spent before.
+    Unsettled,
 }
 
 impl Hold {
@@ -26,6 +29,7 @@ impl Hold {
         match code {
             CATALOG_WITHDRAWN => Some(Self::Catalog),
             SPEND_CHECK_UNAVAILABLE => Some(Self::SpendCheck),
+            SPENDING_UNSETTLED => Some(Self::Unsettled),
             _ => None,
         }
     }
@@ -34,6 +38,7 @@ impl Hold {
         match self {
             Self::Catalog => CATALOG_WITHDRAWN,
             Self::SpendCheck => SPEND_CHECK_UNAVAILABLE,
+            Self::Unsettled => SPENDING_UNSETTLED,
         }
     }
 
@@ -45,7 +50,8 @@ impl Hold {
             (Self::Catalog, Some(MODEL_LIST_REFRESH_FAILED | MODEL_LIST_REPLACED)) => {
                 backoff(MAX_RETRIES - 1)
             }
-            // A runner has asked the tracker for a minute before it gives up.
+            // A runner has asked the tracker for up to a minute before it
+            // gives up.
             _ => UNTRUSTED_LIST_WAIT,
         };
         runner_wait(self.code(), send, delay)
@@ -58,6 +64,7 @@ impl Hold {
             Self::SpendCheck => {
                 "the spending limits could not be checked before the run could continue"
             }
+            Self::Unsettled => "earlier spending was not added up before the run could continue",
         }
     }
 

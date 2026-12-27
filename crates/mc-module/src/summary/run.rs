@@ -2975,7 +2975,7 @@ pub(super) async fn follow_named_run<C: RunnerClient>(
             // A runner that asks only after the words are in the chat gives them
             // the ordinary receipt. Without a model step nothing failed or was
             // paid, but the same words must not go into that chat again.
-            if hold == Hold::SpendCheck && run_usage.is_none() {
+            if hold != Hold::Catalog && run_usage.is_none() {
                 return Err(SummaryError::AccountWait(wait).into());
             }
             return Err(SummaryError::PaidThenWait {
