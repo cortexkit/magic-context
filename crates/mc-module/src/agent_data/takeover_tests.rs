@@ -302,6 +302,11 @@ async fn take_over_a_claim_without_applied_batches_unclaims_the_untouched_chat()
 }
 
 #[tokio::test]
+async fn take_over_a_ready_install_without_applied_batches_unclaims_the_untouched_chat() {
+    interrupted_install("commit stage/ready", false).await;
+}
+
+#[tokio::test]
 async fn take_over_a_partial_install_replays_its_batches_and_clears_the_old_view() {
     interrupted_install("commit agent_data/insert/compartments", false).await;
 }
@@ -401,7 +406,7 @@ async fn interrupted_install(at: &str, missing: bool) {
         b.send_out(BACK, &["s1"]).await;
         return;
     }
-    let had_started = at != "activate claimed";
+    let had_started = at.starts_with("commit agent_data/");
     let expected = if had_started {
         a.marked_fingerprint("s1")
     } else {

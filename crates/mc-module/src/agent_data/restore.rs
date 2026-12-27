@@ -7,7 +7,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::{move_batches, retire::rows, store::Store};
 
-use super::{busy::MOVE_RESERVATION, install, journal, moved, outgoing, source};
+use super::{busy::MOVE_RESERVATION, install, journal, moved, source};
 
 pub(crate) fn settle(
     conn: &mut Connection,
@@ -72,13 +72,8 @@ pub(crate) fn settle(
         check_stop()?;
         source::release_reservation(conn, &key)?;
     }
-    // The local journal will keep only releases. A restored source freeze
-    // must not keep an outgoing hold after its facts were handed back.
-    let contents = journal::Contents {
-        sessions: releases.to_vec(),
-        ..Default::default()
-    };
-    outgoing::reconcile(conn, &contents)?;
+    // The outgoing holds follow the journal, which keeps only releases: the
+    // start that comes next takes the others away (`outgoing::reconcile`).
     Ok(omitted)
 }
 
