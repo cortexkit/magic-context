@@ -32,6 +32,12 @@ pub fn protect_current_thread() -> io::Result<()> {
     subc_os::protect_current_thread()
 }
 
+/// The stack of each thread of ck-mc's multi-thread runtimes; the default is
+/// 2 MiB. A summary's work is a deep chain of futures, and a thread that
+/// overflows its stack ends the whole process at once, with nothing in the
+/// log. Only the pages that a thread has used take memory.
+pub const RUNTIME_THREAD_STACK: usize = 8 * 1024 * 1024;
+
 /// The hook every Tokio runtime ck-mc builds registers with
 /// `on_thread_start`, so each worker and blocking-pool thread protects itself
 /// before it runs a task. Tokio swallows a panic raised in this hook, so a

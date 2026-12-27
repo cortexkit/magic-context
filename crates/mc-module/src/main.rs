@@ -683,6 +683,7 @@ fn run_logged(run: impl FnOnce() -> CliResult) -> CliResult {
 
 fn run_module(started: tokio::time::Instant) -> Result<(), Box<dyn Error + Send + Sync>> {
     let module = tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(mc_module::thread_protection::RUNTIME_THREAD_STACK)
         .on_thread_start(mc_module::thread_protection::runtime_thread_start)
         .enable_all()
         .build()?;

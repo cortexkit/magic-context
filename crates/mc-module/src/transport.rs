@@ -744,7 +744,21 @@ impl SubcRunnerClient {
         self.child_call_guarded(child, method, params, None).await
     }
 
+    /// The call itself lies on the heap. A summary or a nightly send makes a
+    /// dozen of them, some while it answers for another, and each caller's
+    /// future would otherwise hold room for all of its calls: a run of nested
+    /// callers then took more of its thread's stack than there is.
     async fn child_call_guarded<P: Serialize, A: DeserializeOwned>(
+        &self,
+        child: &Child,
+        method: &str,
+        params: &P,
+        check: Option<crate::client::DispatchCheck>,
+    ) -> Result<A, ClientError> {
+        Box::pin(self.child_call_unboxed(child, method, params, check)).await
+    }
+
+    async fn child_call_unboxed<P: Serialize, A: DeserializeOwned>(
         &self,
         child: &Child,
         method: &str,

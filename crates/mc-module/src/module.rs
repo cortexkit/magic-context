@@ -2725,12 +2725,12 @@ fn start_registered_summary<C: RunnerClient + Router + Send + Sync + 'static>(
                 request.trigger,
             )
         });
-        let run = run::run_tracked(
+        let run = Box::pin(run::run_tracked(
             inner.client.as_ref(),
             inner.db.as_deref(),
             &request,
             telemetry,
-        );
+        ));
         let tracked = async {
             match registered {
                 Some(work) => work.run(run).await,

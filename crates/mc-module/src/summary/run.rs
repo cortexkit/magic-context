@@ -552,7 +552,7 @@ async fn run_inner<C: RunnerClient + Router>(
             keep_child: job.keep_subagents,
             attribution,
         };
-        let outcome = summarize_on(
+        let outcome = Box::pin(summarize_on(
             client,
             job,
             &entries,
@@ -560,7 +560,7 @@ async fn run_inner<C: RunnerClient + Router>(
             records.as_ref(),
             &mut usage,
             telemetry,
-        )
+        ))
         .await;
         let reported = outcome
             .as_ref()
@@ -1733,7 +1733,7 @@ async fn attempt<C: RunnerClient>(
         label,
         how: call.first_model(),
     };
-    attempt_first_turn(
+    Box::pin(attempt_first_turn(
         client,
         &first,
         prompt,
@@ -1741,7 +1741,7 @@ async fn attempt<C: RunnerClient>(
         telemetry.map(|record| (record, super::telemetry::Pass::One)),
         None,
         dispatch,
-    )
+    ))
     .await
 }
 
@@ -1968,9 +1968,9 @@ pub(super) async fn send_reply<C: RunnerClient>(
     observed: Option<&mut ObservedSend>,
     dispatch: Option<&turn_one::Dispatch<'_>>,
 ) -> Result<String, CallError> {
-    let reply = send_and_wait_inner(
+    let reply = Box::pin(send_and_wait_inner(
         client, child, send_id, prompt, how, usage, observed, dispatch, None,
-    )
+    ))
     .await?
     .completed()?;
     if reply.length_capped {
@@ -2339,6 +2339,11 @@ enum QueuedExit {
     PlacementRefused(String),
 }
 
+/// The wait for a whole run is a large future, so it goes to the heap here,
+/// as do the others of this file that are boxed: a summary passes through ten
+/// functions on its way to the send, and each would take the size of all that
+/// follows on its thread's stack.
+///
 /// A checked input's authority can change while the runner's capabilities
 /// are being read. Admit the input only after those reads finish.
 #[allow(clippy::too_many_arguments)]
@@ -2352,9 +2357,9 @@ pub(crate) async fn send_and_wait_guarded<C: RunnerClient>(
     observed: Option<&mut ObservedSend>,
     fence: Option<SendFence<'_>>,
 ) -> Result<Ended, SummaryError> {
-    send_and_wait_inner(
+    Box::pin(send_and_wait_inner(
         client, child, send_id, prompt, how, usage, observed, None, fence,
-    )
+    ))
     .await
     .map_err(|error| error.into_summary(how.send))
 }

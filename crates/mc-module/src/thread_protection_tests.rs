@@ -9,6 +9,8 @@
 //!   registers `thread_protection::runtime_thread_start` with
 //!   `on_thread_start` before its `.build()`; `Runtime::new()` and
 //!   `#[tokio::main]` cannot register the hook and are refused;
+//! - a multi-thread runtime also sets the stack of its threads
+//!   (`thread_protection::RUNTIME_THREAD_STACK`);
 //! - a standard-library thread (`thread::spawn`, `thread::Builder::new()`
 //!   and its `.spawn`, and any `.spawn` given a closure, as scoped threads
 //!   are) runs a closure whose first statement calls `thread_protection`;
@@ -92,6 +94,12 @@ fn scan(source: &str) -> Scan {
             if !hooked {
                 found.unprotected.push(format!(
                     "{}: runtime built without on_thread_start(thread_protection::runtime_thread_start)",
+                    line_of(source, at)
+                ));
+            }
+            if builder == "new_multi_thread()" && !chain.contains(".thread_stack_size(") {
+                found.unprotected.push(format!(
+                    "{}: runtime built without thread_stack_size(thread_protection::RUNTIME_THREAD_STACK)",
                     line_of(source, at)
                 ));
             }
@@ -206,8 +214,14 @@ fn the_scan_finds_each_unprotected_runtime_and_thread() {
     let source = r#"
 fn hooked() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(crate::thread_protection::RUNTIME_THREAD_STACK)
         .on_thread_start(crate::thread_protection::runtime_thread_start)
         .enable_all()
+        .build();
+}
+fn small() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .on_thread_start(crate::thread_protection::runtime_thread_start)
         .build();
 }
 fn bare() {
@@ -242,15 +256,16 @@ fn exposed() {
 }
 "#;
     let found = scan(source);
-    assert_eq!((found.runtimes, found.threads), (3, 5), "{found:?}");
+    assert_eq!((found.runtimes, found.threads), (4, 5), "{found:?}");
     assert_eq!(
         found.unprotected,
         [
-            "9: runtime built without on_thread_start(thread_protection::runtime_thread_start)",
-            "12: Runtime::new() cannot register the thread protection hook; use a Builder",
-            "27: std thread whose first statement does not call thread_protection",
-            "31: std thread whose first statement does not call thread_protection",
+            "10: runtime built without thread_stack_size(thread_protection::RUNTIME_THREAD_STACK)",
+            "15: runtime built without on_thread_start(thread_protection::runtime_thread_start)",
+            "18: Runtime::new() cannot register the thread protection hook; use a Builder",
             "33: std thread whose first statement does not call thread_protection",
+            "37: std thread whose first statement does not call thread_protection",
+            "39: std thread whose first statement does not call thread_protection",
         ],
     );
     assert!(main_protects_first(
