@@ -2,27 +2,19 @@ use std::{fmt, fs, io, path::Path};
 
 pub(super) const PREFIX: &str = ".mc-restore-";
 
-pub(in crate::restore) fn sweep(folder: &Path, undo: Option<&Path>) -> io::Result<()> {
+/// Remove what an interrupted copy left in `folder`, the stores' own.
+pub(in crate::restore) fn sweep(folder: &Path) -> io::Result<()> {
     match fs::symlink_metadata(folder) {
         Ok(meta) if meta.is_dir() => (),
         Ok(_) => return Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     }
-    let folder = folder.canonicalize()?;
-    let undo = undo.and_then(|path| path.canonicalize().ok());
     for entry in fs::read_dir(folder)? {
         let entry = entry?;
         if entry.file_name().to_string_lossy().starts_with(PREFIX) && entry.file_type()?.is_dir() {
-            let path = entry.path();
-            if undo
-                .as_ref()
-                .is_some_and(|undo| undo.starts_with(&path) || path.starts_with(undo))
-            {
-                continue;
-            }
             // remove_dir_all does not follow symlinks inside the directory.
-            fs::remove_dir_all(path)?;
+            fs::remove_dir_all(entry.path())?;
         }
     }
     Ok(())
@@ -70,6 +62,20 @@ pub(in crate::restore) fn opening<T>(result: Result<T, String>) -> super::Result
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// What a test says is free on the disk.
+    pub(super) static FREE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+fn free(folder: &Path) -> io::Result<u64> {
+    #[cfg(test)]
+    if let Some(bytes) = FREE.get() {
+        return Ok(bytes);
+    }
+    available(folder)
+}
+
 #[cfg(unix)]
 fn available(folder: &Path) -> io::Result<u64> {
     let stats = nix::sys::statvfs::statvfs(folder)?;
@@ -102,7 +108,7 @@ fn available(folder: &Path) -> io::Result<u64> {
 }
 
 pub(super) fn check(folder: &Path, needs_bytes: u64) -> super::Result<()> {
-    let free_bytes = available(folder)?;
+    let free_bytes = free(folder)?;
     if needs_bytes > free_bytes {
         return Err(Shortfall {
             needs_bytes,
@@ -120,7 +126,7 @@ pub(super) fn during_copy<T>(
 ) -> super::Result<T> {
     copy().map_err(|error| {
         if is_full(error.as_ref()) {
-            if let Ok(free_bytes) = available(folder) {
+            if let Ok(free_bytes) = free(folder) {
                 return Shortfall {
                     needs_bytes,
                     free_bytes,

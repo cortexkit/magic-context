@@ -130,11 +130,7 @@ pub fn pending(context: &Path, module: &str) -> Result<Option<Pending>, String> 
     }
     let restored = match Restored::take(folder) {
         Ok(document) => {
-            let undo = document
-                .as_ref()
-                .and_then(|document| document.handoff.undo.as_deref())
-                .map(Path::new);
-            if let Err(error) = keep::space::sweep(folder, undo) {
+            if let Err(error) = keep::space::sweep(folder) {
                 tracing::warn!(%error, "ck-mc: could not clear earlier restore scratch directories");
             }
             let Some(document) = document else {

@@ -145,6 +145,42 @@ fn a_dangling_fact_link_and_a_fractional_chat_value_leave_only_those_chats_out()
     });
 }
 
+/// The rows around a chat or a memory are copied by a statement that reads
+/// none of their values, so a value of the wrong kind would arrive here.
+#[test]
+fn a_wrong_value_beside_a_chat_or_a_memory_leaves_only_that_one_out() {
+    let f = Fixture::new();
+    seed(&f);
+    let old = db(&f.undo);
+    memory(&old, 41, ("project", PROJECT), "History can't be read", 3);
+    memory(&old, 42, ("project", PROJECT), "History can be read", 4);
+    old.execute_batch(
+        "INSERT INTO memory_history (memory_id, revision, previous_text, applied_at, reason, evidence_json, source_ids_json, decision_key)
+           VALUES (41,1,'before',3.5,'edit','[]','[]','edit-41'), (42,1,'before',3,'edit','[]','[]','edit-42');
+         UPDATE session_agent SET first_seen_at = 1.5 WHERE session = 'chat-local';",
+    )
+    .unwrap();
+    drop(old);
+    let (context, store) = f.finish();
+    let kept = |session| {
+        store
+            .load(&SessionRef::new("runner", HARNESS, session))
+            .is_some()
+    };
+    assert!(!kept("chat-local") && kept("quick"));
+    context.with_connection(|db| {
+        let memory = |text: &str| exists(db, "SELECT 1 FROM memories WHERE content = ?1", [text]);
+        assert!(!memory("History can't be read") && memory("History can be read"));
+        assert!(!exists(
+            db,
+            "SELECT 1 FROM memory_history WHERE decision_key = 'edit-41'",
+            []
+        ));
+        let left_out = super::super::Notice::read(db).unwrap().unwrap();
+        assert_eq!((left_out.chats, left_out.memories), (1, 1));
+    });
+}
+
 #[test]
 fn a_renamed_chat_keeps_its_rows_but_not_the_publication_the_backup_already_has() {
     let f = Fixture::new();
@@ -462,9 +498,13 @@ async fn skipped_local_records_appear_as_one_durable_diagnostics_finding() {
     drop(old);
     drop(f.finish());
     let (mut context, _) = f.finish();
-    context.diagnostics = Arc::new(crate::diagnostics_findings::Events::at_test_time(NOW + 1));
-    for _ in 0..2 {
-        let result = crate::diagnostics_findings::handle(Some(&context), &json!({})).await;
+    // A report over the last minute, two minutes later, says nothing of it.
+    let (day, minute) = (json!({}), json!({"params": {"window_ms": 60_000}}));
+    for (after, params, found) in [(1, &day, 1), (120_000, &day, 1), (120_000, &minute, 0)] {
+        context.diagnostics = Arc::new(crate::diagnostics_findings::Events::at_test_time(
+            NOW + after,
+        ));
+        let result = crate::diagnostics_findings::handle(Some(&context), params).await;
         let subc_client_rs::HandlerOutcome::Response(bytes) = result else {
             panic!("expected a diagnostics reply");
         };
@@ -475,7 +515,10 @@ async fn skipped_local_records_appear_as_one_durable_diagnostics_finding() {
             .iter()
             .filter(|finding| finding["check"] == "restore_records_left_in_undo")
             .collect();
-        assert_eq!(findings.len(), 1);
+        assert_eq!(findings.len(), found, "{after} {params}");
+        if found == 0 {
+            continue;
+        }
         assert_eq!(findings[0]["count"], 3);
         let summary = findings[0]["summary"].as_str().unwrap();
         assert!(

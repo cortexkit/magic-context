@@ -551,6 +551,11 @@ fn name_test_agents(f: &Fixture) {
     let old = db(&f.undo);
     memory(&old, 4, ("agent", "fon_alder"), "Alder's memory", 30);
     memory(&old, 5, ("agent", "fon_elm"), "Elm's memory", 30);
+    old.execute_batch(
+        "INSERT INTO memory_observations (content, session_id, agent_id, created_at)
+           VALUES ('seen by fon_alder', 'chat-local', 'fon_alder', 5), ('seen by fon_elm', 'elm-chat', 'fon_elm', 5);",
+    )
+    .unwrap();
     old.execute(
         "INSERT INTO session_agent VALUES ('runner','pi','elm-chat','fon_elm','head',1)",
         [],
@@ -642,6 +647,15 @@ async fn keeps_every_other_fonso_and_all_when_run_did_not_answer_running() {
             };
             assert_eq!(agent("fon_alder"), alder_kept);
             assert!(agent("fon_elm"));
+            let seen: String = db
+                .query_row(
+                    "SELECT group_concat(content) FROM (SELECT content FROM memory_observations ORDER BY content)",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(seen.contains("fon_alder"), alder_kept, "{seen}");
+            assert!(seen.contains("fon_elm"), "{seen}");
         });
     }
 }
@@ -732,6 +746,31 @@ fn unreadable_undo_context_blocks_session_carry_without_ownership() {
         .load(&SessionRef::new("runner", HARNESS, "chat-local"))
         .is_none());
     assert_eq!(files(&f.undo), before);
+}
+
+/// Only a store in an older format is copied as a whole. When the disk has no
+/// room for that, `ck` puts the old files back and names the reason.
+#[test]
+fn a_restore_without_room_for_an_older_store_is_refused_before_it_copies() {
+    let f = Fixture::new();
+    seed(&f);
+    Connection::open(f.undo.join("sessions.db"))
+        .unwrap()
+        .pragma_update(None, "user_version", crate::store::SCHEMA_VERSION - 1)
+        .unwrap();
+    let before = files(&f.undo);
+    super::space::FREE.set(Some(1_000));
+    let error = f.open(&BTreeSet::new(), |_| ()).err();
+    super::space::FREE.set(None);
+    let error = error.expect("there is no room for a copy");
+    assert!(error.contains("no_room"), "{error}");
+    let refused = fs::read_to_string(f.backup.join("restored-refused.json")).unwrap();
+    assert_eq!(refused, r#"{"code":"no_room"}"#);
+    assert_eq!(files(&f.undo), before);
+    assert!(fs::read_dir(&f.backup).unwrap().all(|entry| {
+        let name = entry.unwrap().file_name();
+        !name.to_string_lossy().starts_with(super::space::PREFIX)
+    }));
 }
 
 /// A computer that broke down leaves damaged files with their logs beside
@@ -956,6 +995,35 @@ fn only_damage_in_what_is_copied_leaves_an_undo_store_out() {
             "{table}"
         );
     }
+}
+
+#[test]
+fn damaged_chats_are_reported_and_only_their_saved_state_stays_out() {
+    let f = Fixture::new();
+    seed(&f);
+    let (context, sessions) = (f.undo.join("mc.db"), f.undo.join("sessions.db"));
+    let unreadable = || {
+        super::super::here::rows(Ok(&context), Ok(&sessions))
+            .iter()
+            .filter(|row| row.what.as_str() == cortexkit_restore::What::UNREADABLE)
+            .count()
+    };
+    assert_eq!(unreadable(), 0);
+    damage(&sessions, "sessions");
+    assert_eq!(unreadable(), 1);
+    let (context, store) = f.finish();
+    assert!(store
+        .load(&SessionRef::new("runner", HARNESS, "chat-local"))
+        .is_none());
+    let summaries: i64 = context.with_connection(|db| {
+        db.query_row(
+            "SELECT count(*) FROM compartments WHERE session_id = 'chat-local'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    });
+    assert_eq!(summaries, 1);
 }
 
 /// An upgrade adds a column at the end, and a new store has it where its
