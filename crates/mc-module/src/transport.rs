@@ -530,6 +530,25 @@ pub struct SharedConsumer {
 }
 
 impl SharedConsumer {
+    /// Opens nothing yet: see [`Self::get`].
+    pub fn to(connection_file: PathBuf) -> Self {
+        Self {
+            connection_file,
+            cell: Arc::new(OnceCell::new()),
+            runtime: Default::default(),
+        }
+    }
+
+    /// What the service knows about a run of `ck restore`. A service that is
+    /// too old for it answers with an error.
+    pub async fn restore_run(&self, run: String, limit: Duration) -> Result<Value, String> {
+        let consumer = self.get().await?;
+        consumer
+            .restore_run(&run, limit)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
     #[doc(hidden)]
     pub fn start_spend_reports(&self, reporter: crate::spend::Reporter, db: PathBuf) {
         reporter.bind_budget(self.clone());
@@ -678,12 +697,13 @@ impl RunnerConsumer<'_> {
 
 impl SubcRunnerClient {
     pub fn new(connection_file: PathBuf, child_scopes: Arc<ChildScopes>) -> Self {
+        Self::over(SharedConsumer::to(connection_file), child_scopes)
+    }
+
+    /// A client on a connection that another part of ck-mc may have made already.
+    pub fn over(consumer: SharedConsumer, child_scopes: Arc<ChildScopes>) -> Self {
         Self {
-            consumer: SharedConsumer {
-                connection_file,
-                cell: Arc::new(OnceCell::new()),
-                runtime: Default::default(),
-            },
+            consumer,
             child_scopes,
             runner_capabilities: Default::default(),
             routing_capabilities: Default::default(),

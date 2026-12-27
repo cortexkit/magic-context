@@ -803,6 +803,7 @@ async fn serve(
             }
             error
         })?;
+    let consumer = mc_module::transport::SharedConsumer::to(connection_file.clone());
     let pending = mc_module::restore::pending(&context_path, &module_id).map_err(CliPathRefusal)?;
     let ((db, store), settings, agent_data, early) = if let Some(pending) = pending {
         #[cfg(feature = "managed-settings")]
@@ -824,11 +825,9 @@ async fn serve(
         // The reader must run while the stores are being brought back, not
         // after set_ready: it receives health checks and the readiness ACK.
         let serve = tokio::spawn(serve);
-        let lost = mc_module::restore::ask(
-            pending.run(),
-            &module_id,
-            mc_module::restore::restore_run_not_in_sdk,
-        )
+        let lost = mc_module::restore::ask(pending.run(), &module_id, |run, limit| {
+            consumer.clone().restore_run(run, limit)
+        })
         .await;
         let stop = stand_in.clone();
         let connection = handle.clone();
@@ -869,8 +868,7 @@ async fn serve(
         ChildScopes::open(module_id.clone(), &context_path)
             .map_err(|error| CliPathRefusal(error.to_string()))?,
     );
-    let client = SubcRunnerClient::new(connection_file.clone(), Arc::clone(&child_scopes))
-        .on_current_runtime();
+    let client = SubcRunnerClient::over(consumer, Arc::clone(&child_scopes)).on_current_runtime();
     let run_end_waits = client.run_end_waits();
     // The replica task reaches ck-bus and the vault over the same
     // connection to the daemon.

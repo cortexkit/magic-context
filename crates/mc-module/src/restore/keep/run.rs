@@ -6,10 +6,6 @@ use cortexkit_restore::run::{Phase, RestoreRunReply};
 use cortexkit_restore::What;
 use serde_json::Value;
 
-pub async fn unavailable(_run: String, _limit: Duration) -> Result<Value, &'static str> {
-    Err("the module SDK cannot ask restore.run yet")
-}
-
 /// Ask after module registration with CortexKit, when an outbound connection
 /// can be opened. Without a verified plan, keep all Fonsos.
 pub async fn ask<E: std::fmt::Display, F: Future<Output = Result<Value, E>>>(

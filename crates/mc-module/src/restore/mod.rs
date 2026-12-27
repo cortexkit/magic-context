@@ -12,7 +12,7 @@ mod startup;
 mod wrapups;
 
 pub use here::cli;
-pub use keep::run::{ask, unavailable as restore_run_not_in_sdk};
+pub use keep::run::ask;
 pub(crate) use keep::KEPT_NOT_WRITTEN;
 pub(crate) use notices::held_before;
 pub(crate) use routes::HereRoutes;

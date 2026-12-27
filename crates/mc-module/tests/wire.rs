@@ -54,6 +54,8 @@ mod delete_approval_wire;
 mod harness_switch_wire;
 #[path = "support/restart_follow_wire.rs"]
 mod restart_follow_wire;
+#[path = "support/restore_wire.rs"]
+mod restore_wire;
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 

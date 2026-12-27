@@ -135,7 +135,7 @@ pub fn pending(context: &Path, module: &str) -> Result<Option<Pending>, String> 
             return Err(refusal(
                 error.code(),
                 &error,
-                refuse_unparsed(folder, error.code()),
+                Restored::refuse_in(folder, error.code()),
             ));
         }
     };
@@ -300,14 +300,4 @@ fn refusal(
         Ok(()) => message,
         Err(error) => format!("{message}; could not write the refusal: {error}"),
     }
-}
-
-fn refuse_unparsed(folder: &Path, code: &str) -> io::Result<()> {
-    // Restored::refuse needs a parsed document. Report the parse failure
-    // without replacing the unreadable document or publishing a partial file.
-    let mut file = tempfile::NamedTempFile::new_in(folder)?;
-    serde_json::to_writer(file.as_file_mut(), &serde_json::json!({"code": code}))?;
-    file.as_file().sync_all()?;
-    file.persist(folder.join(REFUSED_NAME))?;
-    Ok(())
 }
