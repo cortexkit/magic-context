@@ -1,6 +1,5 @@
 //! The serving lock's lifetime and contention between real processes.
 
-#[cfg(test)]
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
@@ -15,8 +14,13 @@ const READY_ENV: &str = "MC_SERVING_LOCK_TEST_READY_ADDR";
 #[tokio::test]
 #[ignore = "child process of the serving lock tests"]
 async fn serving_lock_holder_child() {
+    hold_in_child().await;
+}
+
+/// A test in another crate can run its own lock holder using its own executable.
+pub async fn hold_in_child() -> bool {
     let Some(db) = std::env::var_os(LOCK_ENV) else {
-        return;
+        return false;
     };
     let _lock = super::acquire(std::path::Path::new(&db), Duration::ZERO)
         .await
@@ -24,6 +28,7 @@ async fn serving_lock_holder_child() {
     let mut parent = TcpStream::connect(std::env::var(READY_ENV).unwrap()).unwrap();
     parent.write_all(&[1]).unwrap();
     let _ = parent.read_exact(&mut [0]);
+    true
 }
 
 pub struct Holder(Child);
@@ -43,13 +48,16 @@ impl Drop for Holder {
 
 /// Start a real lock holder and wait for its acquisition. Keep the returned
 /// connection open until the contender has tried the lock.
-pub async fn start_holder(db: &std::path::Path) -> (Holder, TcpStream) {
+pub async fn start_holder(db: &std::path::Path, child_test: Option<&str>) -> (Holder, TcpStream) {
     let ready = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let child = Command::new(std::env::current_exe().unwrap())
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    if child_test.is_none() {
+        command.arg("--ignored");
+    }
+    let child = command
         .args([
             "--exact",
-            "serving_lock::tests::serving_lock_holder_child",
-            "--ignored",
+            child_test.unwrap_or("serving_lock::tests::serving_lock_holder_child"),
             "--nocapture",
             "--test-threads=1",
         ])
@@ -76,7 +84,7 @@ pub async fn start_holder(db: &std::path::Path) -> (Holder, TcpStream) {
 async fn a_second_serving_process_on_the_same_stores_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("context.db");
-    let (child, _connection) = start_holder(&db).await;
+    let (child, _connection) = start_holder(&db, None).await;
     let pid = child.pid();
     tokio::time::pause();
     let started = tokio::time::Instant::now();
@@ -111,7 +119,7 @@ async fn a_second_serving_process_on_the_same_stores_is_refused() {
 async fn a_new_process_serves_once_the_old_one_exits_within_the_bound() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("context.db");
-    let (mut child, connection) = start_holder(&db).await;
+    let (mut child, connection) = start_holder(&db, None).await;
     tokio::time::pause();
     let acquisition = super::acquire(&db, super::WAIT_BOUND);
     tokio::pin!(acquisition);
@@ -139,7 +147,7 @@ async fn a_new_process_serves_once_the_old_one_exits_within_the_bound() {
 async fn a_killed_holder_leaves_no_stale_lock() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("context.db");
-    let (mut child, _connection) = start_holder(&db).await;
+    let (mut child, _connection) = start_holder(&db, None).await;
     child.0.kill().unwrap();
     assert!(!child.0.wait().unwrap().success());
     let lock = super::acquire(&db, Duration::ZERO).await;

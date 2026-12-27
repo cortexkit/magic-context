@@ -397,6 +397,11 @@ async fn review5_defect_2_second_read_started_one_second_after_first_does_not_de
 #[tokio::test]
 async fn review5_defect_3_serving_lock_blocks_second_process_when_first_started_on_dangling_symlink(
 ) {
+    use crate::serving_lock::tests::{hold_in_child, start_holder};
+
+    if hold_in_child().await {
+        return;
+    }
     let real_dir = tempfile::tempdir().unwrap();
     let link_dir = tempfile::tempdir().unwrap();
     let real_db = real_dir.path().join("context.db");
@@ -407,7 +412,13 @@ async fn review5_defect_3_serving_lock_blocks_second_process_when_first_started_
     let first_lock_path = crate::serving_lock::path(&link_db).unwrap();
 
     // The child acquires via `link_db` while it is still dangling.
-    let (child, _connection) = crate::serving_lock::tests::start_holder(&link_db).await;
+    let (_, test) = concat!(
+        module_path!(),
+        "::review5_defect_3_serving_lock_blocks_second_process_when_first_started_on_dangling_symlink"
+    )
+    .split_once("::")
+    .unwrap();
+    let (child, _connection) = start_holder(&link_db, Some(test)).await;
     tokio::time::pause();
     let second_lock = tokio::time::timeout(
         Duration::from_secs(5),

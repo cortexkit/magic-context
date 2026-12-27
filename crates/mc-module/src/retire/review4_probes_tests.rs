@@ -42,6 +42,11 @@ const RUNNER: &str = "thalamus-harness";
 #[cfg(unix)]
 #[tokio::test]
 async fn review4_serving_lock_blocks_second_process_through_symlinked_context_db() {
+    use crate::serving_lock::tests::{hold_in_child, start_holder};
+
+    if hold_in_child().await {
+        return;
+    }
     let real_dir = tempfile::tempdir().unwrap();
     let link_dir = tempfile::tempdir().unwrap();
     let real_db = real_dir.path().join("context.db");
@@ -49,7 +54,13 @@ async fn review4_serving_lock_blocks_second_process_through_symlinked_context_db
     let link_db = link_dir.path().join("context.db");
     std::os::unix::fs::symlink(&real_db, &link_db).unwrap();
 
-    let (child, _connection) = crate::serving_lock::tests::start_holder(&real_db).await;
+    let (_, test) = concat!(
+        module_path!(),
+        "::review4_serving_lock_blocks_second_process_through_symlinked_context_db"
+    )
+    .split_once("::")
+    .unwrap();
+    let (child, _connection) = start_holder(&real_db, Some(test)).await;
     // The child has the OS lock. Only the contender's retry timer uses
     // virtual time; the socket keeps the child holding until the assertion.
     tokio::time::pause();

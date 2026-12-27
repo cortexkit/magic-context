@@ -96,15 +96,17 @@ async fn an_issuer_only_the_computer_knows_is_accepted_and_an_unknown_one_is_not
     });
 
     let folder = tempfile::tempdir().unwrap();
+    let (_, test) = concat!(
+        module_path!(),
+        "::an_issuer_only_the_computer_knows_is_accepted_and_an_unknown_one_is_not"
+    )
+    .split_once("::")
+    .unwrap();
     for (list, answered) in [(known, true), (unknown, false)] {
         let file = folder.path().join("list.pem");
         std::fs::write(&file, list).unwrap();
         let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "tls::tests::an_issuer_only_the_computer_knows_is_accepted_and_an_unknown_one_is_not",
-                "--nocapture",
-            ])
+            .args(["--exact", test, "--nocapture"])
             .env(ENDPOINT, &endpoint)
             .env("SSL_CERT_FILE", &file)
             .env_remove("SSL_CERT_DIR")
@@ -168,12 +170,14 @@ async fn remote_endpoints_take_the_computers_proxy_and_local_ones_do_not() {
     for name in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"] {
         child.env_remove(name).env_remove(name.to_lowercase());
     }
+    let (_, test) = concat!(
+        module_path!(),
+        "::remote_endpoints_take_the_computers_proxy_and_local_ones_do_not"
+    )
+    .split_once("::")
+    .unwrap();
     let child = child
-        .args([
-            "--exact",
-            "tls::tests::remote_endpoints_take_the_computers_proxy_and_local_ones_do_not",
-            "--nocapture",
-        ])
+        .args(["--exact", test, "--nocapture"])
         .env(LOCAL, &local)
         .env("ALL_PROXY", &proxy)
         .output()
