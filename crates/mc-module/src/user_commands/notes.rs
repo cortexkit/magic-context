@@ -164,7 +164,7 @@ pub(super) fn delete(
     gate: Option<&crate::agent_data::Gate>,
     project: &str,
     notes: &[Note],
-    approval: super::delete_approval::Approval<'_>,
+    approval: super::delete_approval::NoteApproval<'_>,
     request_id: &str,
 ) -> Result<RunReply, Refused> {
     if !approval.matches_notes(request_id, project, notes) {

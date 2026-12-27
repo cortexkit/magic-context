@@ -250,7 +250,7 @@ impl Mover {
         };
         // The keys are read first and the git calls made without holding the
         // store, which sessions share.
-        let with_rows = match db.legacy_project_keys() {
+        let with_rows = match legacy_project_keys(db) {
             Ok(keys) => keys,
             Err(error) => {
                 tracing::warn!(
@@ -336,7 +336,7 @@ impl Mover {
             };
             report.pools.insert(key.clone(), outcome);
         }
-        report.left = match db.legacy_project_keys() {
+        report.left = match legacy_project_keys(db) {
             Ok(keys) => !keys.is_empty(),
             Err(_) => true,
         };
@@ -413,22 +413,20 @@ fn described(done: &BTreeMap<String, pool::Rows>) -> String {
         .join("; ")
 }
 
-impl crate::context_db::ContextDb {
-    /// Find the 0.49 project keys (`git:<root commit>`, `dir:<path hash>`)
-    /// that still own rows waiting to move to Entorhinal's `pj-` ids
-    /// ([`crate::legacy_projects`]). One read transaction on a connection of
-    /// its own, so the scan neither holds the shared writer nor takes a
-    /// search reader.
-    pub(crate) fn legacy_project_keys(
-        &self,
-    ) -> rusqlite::Result<std::collections::BTreeSet<String>> {
-        let mut conn = crate::sqlite_checkpoint::open_context(
-            &self.path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        let tx = conn.transaction()?;
-        crate::legacy_projects::keys_with_rows(&tx)
-    }
+/// Find the 0.49 project keys (`git:<root commit>`, `dir:<path hash>`)
+/// that still own rows waiting to move to Entorhinal's `pj-` ids
+/// ([`crate::legacy_projects`]). One read transaction on a connection of
+/// its own, so the scan neither holds the shared writer nor takes a
+/// search reader.
+pub(crate) fn legacy_project_keys(
+    db: &ContextDb,
+) -> rusqlite::Result<std::collections::BTreeSet<String>> {
+    let mut conn = crate::sqlite_checkpoint::open_context(
+        &db.path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    let tx = conn.transaction()?;
+    crate::legacy_projects::keys_with_rows(&tx)
 }
 
 fn now_ms() -> i64 {
@@ -458,7 +456,7 @@ pub(crate) async fn round<C: RunnerClient>(
     mover: &mut Mover,
 ) -> Round {
     let reader = Arc::clone(db);
-    match tokio::task::spawn_blocking(move || reader.legacy_project_keys()).await {
+    match tokio::task::spawn_blocking(move || legacy_project_keys(&reader)).await {
         Ok(Ok(keys)) if keys.is_empty() => return Round::Finished,
         Ok(Ok(_)) => {}
         _ => return Round::Retry,

@@ -433,7 +433,9 @@ fn measures_first_cut_and_fingerprint_check_in_release() {
     let start = Instant::now();
     cut_history_stretches(&db, "mock", "measure", 1).unwrap();
     let first_cut = start.elapsed();
-    let cut_count = db.history_stretches("mock", "measure").unwrap().len();
+    let cut_count = crate::summary::stretch::history_stretches(&db, "mock", "measure")
+        .unwrap()
+        .len();
     assert!(cut_count > 0);
     eprintln!("first cut (4,000 summaries): {first_cut:?}, {cut_count} closed stretches");
 

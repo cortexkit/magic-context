@@ -485,13 +485,39 @@ pub(crate) fn purge_replica_tombstone(tx: &Transaction, id: i64) -> rusqlite::Re
     purge(tx, id)
 }
 
+/// A yes may be used only for the memory owner, rows, and request id it named.
+pub(crate) struct Approval<'a> {
+    owner: &'a OwnerRef,
+    request_id: &'a str,
+    rows: &'a [DeleteTarget],
+}
+
+impl<'a> Approval<'a> {
+    /// Call only after `operator.confirm` approves the delete for the owner's level.
+    pub(crate) fn approved_by_operator_confirm(
+        owner: &'a OwnerRef,
+        request_id: &'a str,
+        rows: &'a [DeleteTarget],
+    ) -> Self {
+        Self {
+            owner,
+            request_id,
+            rows,
+        }
+    }
+
+    fn matches_memories(&self, request_id: &str, owner: &OwnerRef, rows: &[DeleteTarget]) -> bool {
+        self.owner == owner && self.request_id == request_id && self.rows == rows
+    }
+}
+
 /// Delete every target for good. The journal keeps one entry naming the ids,
 /// with no text, so the delete itself stays on record.
 pub(crate) fn delete(
     conn: &mut Connection,
     owner: &OwnerRef,
     targets: &[DeleteTarget],
-    approval: crate::user_commands::delete_approval::Approval<'_>,
+    approval: Approval<'_>,
     request_id: &str,
 ) -> Result<(), PersonError> {
     if !approval.matches_memories(request_id, owner, targets) {

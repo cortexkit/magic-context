@@ -1133,7 +1133,9 @@ async fn legacy_mover_rekeys_both_open_and_closed_chats_and_settles() {
         ),
         2
     );
-    assert!(db.legacy_project_keys().unwrap().is_empty());
+    assert!(crate::legacy_projects::legacy_project_keys(db)
+        .unwrap()
+        .is_empty());
     restore_file(&a.shared, ARCHIVED, RESTORE, "s1");
     assert_eq!(a.diverged(RESTORE, &["s1"]).await.unwrap(), ["at_cut"]);
 }
@@ -1158,7 +1160,7 @@ async fn r2_unreadable_journal_join_marker_and_recovery() {
         Some(new)
     );
     assert_eq!(std::fs::read(&journal).unwrap(), b"not a journal");
-    assert!(db.legacy_project_keys().is_ok());
+    assert!(crate::legacy_projects::legacy_project_keys(db).is_ok());
     assert_eq!(a.gate("s1"), Ok(()));
     let startup = Journal::load(journal);
     assert_eq!(

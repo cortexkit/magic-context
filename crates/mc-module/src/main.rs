@@ -887,7 +887,10 @@ async fn serve(
     // sweep ended cuts and hold closed chats. Restart tests use the same
     // order; any startup error stops the module before it serves.
     let module = mc_module::start::start(db, &context_path, agent_data, |db, journal| {
-        if let Err(error) = db.mark_stretch_rewrites(mc_module::summary::account_wait::now_ms()) {
+        if let Err(error) = mc_module::summary::mark_stretch_rewrites(
+            &db,
+            mc_module::summary::account_wait::now_ms(),
+        ) {
             tracing::error!(
                 %error,
                 "ck-mc: existing history texts were not marked for rewriting; module continues, rewriting is off until the next start"
@@ -1509,10 +1512,7 @@ mod tests {
             )
             .unwrap();
         // The first settle restores the fence.
-        ContextDb::open(&path)
-            .unwrap()
-            .settle_retire_fence()
-            .unwrap();
+        mc_module::settle_retire_fence(&ContextDb::open(&path).unwrap()).unwrap();
         blocker
             .execute_batch("DROP TRIGGER retire_fence_tags; BEGIN IMMEDIATE;")
             .unwrap();

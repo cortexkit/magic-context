@@ -1073,7 +1073,8 @@ fn runner_move_keeps_a_paid_stretch_with_a_missing_interior_ordinal() {
 
     let db = ContextDb::open(&fixture.path("context.db")).unwrap();
     let summaries = db.compartments("claude-code", "cc-synthetic").unwrap();
-    let stretches = db.history_stretches("claude-code", "cc-synthetic").unwrap();
+    let stretches =
+        crate::summary::stretch::history_stretches(&db, "claude-code", "cc-synthetic").unwrap();
     let [stretch] = stretches.as_slice() else {
         panic!("expected one moved stretch");
     };
@@ -1095,14 +1096,19 @@ fn runner_move_keeps_valid_paid_stretches_and_discards_the_stale_suffix() {
     assert_paid_stretch(&fixture);
     let db = ContextDb::open(&fixture.path("context.db")).unwrap();
     assert_eq!(
-        db.history_stretches("claude-code", "cc-synthetic")
+        crate::summary::stretch::history_stretches(&db, "claude-code", "cc-synthetic")
             .unwrap()
             .len(),
         1
     );
-    assert!(!db
-        .guard_history_stretch_fingerprints("claude-code", "cc-synthetic")
-        .unwrap());
+    assert!(
+        !crate::summary::stretch::guard_history_stretch_fingerprints(
+            &db,
+            "claude-code",
+            "cc-synthetic"
+        )
+        .unwrap()
+    );
     db.with_connection(|conn| {
         // A later summary closes a new stretch. The writer should start at
         // the surviving anchor, not reuse the discarded text.
@@ -1112,7 +1118,8 @@ fn runner_move_keeps_valid_paid_stretches_and_discards_the_stale_suffix() {
             VALUES ('cc-synthetic','claude-code',3,7,7,'next','next','New summary','New work','New work',10);")
     }).unwrap();
     crate::summary::stretch::cut_history_stretches(&db, "claude-code", "cc-synthetic", 11).unwrap();
-    let stretches = db.history_stretches("claude-code", "cc-synthetic").unwrap();
+    let stretches =
+        crate::summary::stretch::history_stretches(&db, "claude-code", "cc-synthetic").unwrap();
     assert_eq!(stretches.len(), 2);
     assert_eq!(
         (stretches[1].first_message, stretches[1].last_message),
@@ -1126,7 +1133,8 @@ fn assert_paid_stretch(fixture: &Fixture) {
     use crate::summary::stretch::print::{render_fold, Run};
     let db = ContextDb::open(&fixture.path("context.db")).unwrap();
     let summaries = db.compartments("claude-code", "cc-synthetic").unwrap();
-    let stretches = db.history_stretches("claude-code", "cc-synthetic").unwrap();
+    let stretches =
+        crate::summary::stretch::history_stretches(&db, "claude-code", "cc-synthetic").unwrap();
     let stretch = &stretches[0];
     assert_eq!((stretch.first_message, stretch.last_message), (1, 3));
     assert!(

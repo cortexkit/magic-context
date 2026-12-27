@@ -275,7 +275,11 @@ fn offline_cut_export_import_and_calibrated_folds() {
     let table = fs::read_to_string(out.join("table.md")).unwrap();
     assert!(table.contains(MODEL));
     let db = ContextDb::open(&fixture.store.join("mc.db")).unwrap();
-    assert!(db.history_stretches(HARNESS, SESSION).unwrap().is_empty());
+    assert!(
+        crate::summary::stretch::history_stretches(&db, HARNESS, SESSION)
+            .unwrap()
+            .is_empty()
+    );
     let rows = db.compartments(HARNESS, SESSION).unwrap();
     let stretches: Vec<_> = (1..=4)
         .map(|i| HistoryStretch {
@@ -361,7 +365,7 @@ fn texts_file_replaces_copied_texts_only_when_given() {
     let fixture = Fixture::new();
     let db = pressured_fixture_db(&fixture);
     cut_history_stretches(&db, HARNESS, SESSION, 1).unwrap();
-    for stretch in db.history_stretches(HARNESS, SESSION).unwrap() {
+    for stretch in crate::summary::stretch::history_stretches(&db, HARNESS, SESSION).unwrap() {
         assert!(write::store::commit(
             &db,
             HARNESS,

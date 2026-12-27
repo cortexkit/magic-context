@@ -218,7 +218,9 @@ async fn r3_legacy_migration_then_join_keeps_at_cut_and_reports_where_a_restore_
     legacy_projects::move_legacy_project_for_test(db, &old, P1);
     let history = History(join(1, P1, P2));
     joins::apply(db, &history.0).unwrap();
-    assert!(db.legacy_project_keys().unwrap().is_empty());
+    assert!(crate::legacy_projects::legacy_project_keys(db)
+        .unwrap()
+        .is_empty());
     *a.shared.registry.lock().unwrap() = Some(json!({"result": {
         "workspaces": [], "generation": 1, "incarnation": "registry-1",
         "projects": [{"projectId": P1, "name": "fixture", "implicit": false,

@@ -1,5 +1,6 @@
 use super::*;
 use crate::app_read::head as read;
+use crate::summary::stretch::{guard_history_stretch_fingerprints, history_stretches};
 
 fn sql(session: &Session, statements: &str) {
     session
@@ -149,8 +150,8 @@ fn app_read_head_replays_its_attribution_after_text_writes_and_fingerprint_delet
     let db = session.db.as_ref().unwrap();
     let harness = &session.key.harness;
     let id = &session.key.session;
-    assert!(db.guard_history_stretch_fingerprints(harness, id).unwrap());
-    assert!(db.history_stretches(harness, id).unwrap().is_empty());
+    assert!(guard_history_stretch_fingerprints(db, harness, id).unwrap());
+    assert!(history_stretches(db, harness, id).unwrap().is_empty());
     assert_eq!(read_head(&mut session), old);
 }
 

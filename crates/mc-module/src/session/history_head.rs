@@ -401,7 +401,9 @@ impl Session {
                     let _timing = crate::build_timing::stage("head.stretches");
                     std::borrow::Cow::Owned(
                         self.summary_store()
-                            .map(|(db, harness, session)| db.history_stretches(harness, session))
+                            .map(|(db, harness, session)| {
+                                crate::summary::stretch::history_stretches(db, harness, session)
+                            })
                             .transpose()?
                             .unwrap_or_default(),
                     )

@@ -1,26 +1,22 @@
-use super::{refusal, wire, Check, Command, DeleteTarget, Note, OwnerRef, RunReply, Targets};
+use super::{refusal, wire, Check, Command, Note, RunReply, Targets};
+use crate::memory_writes::person;
 use std::time::Duration;
 
-/// A yes may be used only to delete the memories or notes named by that run.
-/// The private fields keep construction inside the module that checks the reply.
-pub(crate) struct Approval<'a> {
-    command: Command,
-    request_id: &'a str,
-    targets: Targets<'a>,
+pub(in crate::user_commands) enum Approval<'a> {
+    Memories(person::Approval<'a>),
+    Notes(NoteApproval<'a>),
 }
 
-impl Approval<'_> {
-    pub(crate) fn matches_memories(
-        &self,
-        request_id: &str,
-        owner: &OwnerRef,
-        rows: &[DeleteTarget],
-    ) -> bool {
-        Some(self.command) == Command::for_memory_level(&owner.level)
-            && self.request_id == request_id
-            && self.targets == Targets::Memories(owner, rows)
-    }
+/// A yes may be used only to delete the notes named by that request.
+/// The private fields keep construction inside the module that checks the reply.
+pub(in crate::user_commands) struct NoteApproval<'a> {
+    command: Command,
+    request_id: &'a str,
+    project: &'a str,
+    rows: &'a [Note],
+}
 
+impl NoteApproval<'_> {
     pub(in crate::user_commands) fn matches_notes(
         &self,
         request_id: &str,
@@ -29,7 +25,8 @@ impl Approval<'_> {
     ) -> bool {
         self.command == Command::Note
             && self.request_id == request_id
-            && self.targets == Targets::Notes(project, rows)
+            && self.project == project
+            && self.rows == rows
     }
 }
 
@@ -51,11 +48,22 @@ pub(in crate::user_commands) async fn ask<'a>(
         answer = check.request(summary, command.id()) => answer,
     };
     match answer {
-        Ok(()) => Ok(Approval {
-            command,
-            request_id,
-            targets,
-        }),
+        Ok(()) => match targets {
+            Targets::Memories(owner, rows)
+                if Some(command) == Command::for_memory_level(&owner.level) =>
+            {
+                Ok(Approval::Memories(
+                    person::Approval::approved_by_operator_confirm(owner, request_id, rows),
+                ))
+            }
+            Targets::Memories(..) => Err(RunReply::new("preview_stale")),
+            Targets::Notes(project, rows) => Ok(Approval::Notes(NoteApproval {
+                command,
+                request_id,
+                project,
+                rows,
+            })),
+        },
         Err(error) => Err(RunReply::new(refusal(error))),
     }
 }

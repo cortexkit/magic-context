@@ -81,9 +81,8 @@ fn an_unknown_window_writes_the_run_the_renderer_prints() {
     };
     let checked = check(&db, &owner, &plan, 1).unwrap();
     let counter = Counter::for_model(Some(&plan.model));
-    let stretches = db
-        .history_stretches(&owner.harness, &owner.session)
-        .unwrap();
+    let stretches =
+        crate::summary::stretch::history_stretches(&db, &owner.harness, &owner.session).unwrap();
     let index = Summaries::default();
     let printed = Run::new(
         &stretches,
@@ -109,8 +108,7 @@ fn a_stretch_whose_summaries_changed_has_no_current_input() {
     let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
     let owner = SessionRef::new("runner", "harness", "changed");
     seed(&db, &owner, 3, 2);
-    let stretch = db
-        .history_stretches(&owner.harness, &owner.session)
+    let stretch = crate::summary::stretch::history_stretches(&db, &owner.harness, &owner.session)
         .unwrap()
         .remove(0);
     let mut summaries = stored(&db, &owner);
@@ -127,7 +125,7 @@ fn a_marked_stretch_waits_until_its_history_run_includes_it() {
     let owner = SessionRef::new("runner", "harness", "marked");
     seed(&db, &owner, 40, 10);
     cut_history_stretches(&db, &owner.harness, &owner.session, 1).unwrap();
-    assert_eq!(db.mark_stretch_rewrites(0).unwrap(), 0);
+    assert_eq!(crate::summary::mark_stretch_rewrites(&db, 0).unwrap(), 0);
     db.with_connection(|conn| {
         conn.execute(
             "UPDATE history_stretches SET p1='Old text', p4='Old line', next_attempt_at=1",
@@ -190,17 +188,15 @@ fn first_writes_only(epoch: Option<&str>) {
         }
     });
     if epoch.is_some() {
-        assert_eq!(db.mark_stretch_rewrites(2).unwrap(), 0);
+        assert_eq!(crate::summary::mark_stretch_rewrites(&db, 2).unwrap(), 0);
     }
     let plan = Plan {
         model: "test/model".into(),
         budget: 0,
         summaries: Summaries::default(),
     };
-    let rows = || {
-        db.history_stretches(&owner.harness, &owner.session)
-            .unwrap()
-    };
+    let rows =
+        || crate::summary::stretch::history_stretches(&db, &owner.harness, &owner.session).unwrap();
     let before = rows();
     assert!(
         matches!(check(&db, &owner, &plan, 2).unwrap(), Checked::Empty),

@@ -28,9 +28,10 @@ pub(super) fn run(args: &Args, paths: &Paths, out: &Directory) -> Result<Option<
     let db = ContextDb::open(&scratch.path().join(CONTEXT_DB))?;
     let counter = Counter::for_model(Some(&args.model));
     let now = crate::summary::run::now_ms();
-    db.guard_history_stretch_fingerprints(&args.harness, &args.session)?;
+    crate::summary::stretch::guard_history_stretch_fingerprints(&db, &args.harness, &args.session)?;
     cut_history_stretches(&db, &args.harness, &args.session, now)?;
-    let mut stretches = db.history_stretches(&args.harness, &args.session)?;
+    let mut stretches =
+        crate::summary::stretch::history_stretches(&db, &args.harness, &args.session)?;
     let mut rows = db.compartments(&args.harness, &args.session)?;
     if args.export_inputs {
         export(out, &stretches, &rows)?;
@@ -42,7 +43,7 @@ pub(super) fn run(args: &Args, paths: &Paths, out: &Directory) -> Result<Option<
         cleared = Some(stretches.iter().filter(|row| row.has_text()).count());
         clear_texts_for_replay(&db, args)?;
         reports = import(&db, args, &stretches, file, now)?;
-        stretches = db.history_stretches(&args.harness, &args.session)?;
+        stretches = crate::summary::stretch::history_stretches(&db, &args.harness, &args.session)?;
     }
     write_json(
         out,

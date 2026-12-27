@@ -160,6 +160,7 @@ pub mod replica;
 pub mod restore;
 /// Deleting a retired agent's chat data.
 pub(crate) mod retire;
+pub use retire::fence::settle_retire_fence;
 mod role_leases;
 pub mod route;
 pub mod routing;

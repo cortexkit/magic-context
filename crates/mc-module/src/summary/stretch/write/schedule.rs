@@ -75,9 +75,9 @@ pub(crate) fn check(
     now: i64,
 ) -> Result<Checked, String> {
     let (harness, session) = (&owner.harness, &owner.session);
-    db.guard_history_stretch_fingerprints(harness, session)?;
+    crate::summary::stretch::guard_history_stretch_fingerprints(db, harness, session)?;
     cut_history_stretches(db, harness, session, now)?;
-    let stretches = db.history_stretches(harness, session)?;
+    let stretches = crate::summary::stretch::history_stretches(db, harness, session)?;
     if stretches.is_empty() {
         return Ok(Checked::Empty);
     }

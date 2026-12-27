@@ -638,9 +638,11 @@ async fn the_memory_sink_rejects_a_yes_for_another_run_or_target() {
 fn only_the_check_can_create_an_approval_and_only_the_sinks_can_delete() {
     use crate::embedded_text_tests::{production_source, relative_name, rust_sources, source_text};
     let approval = include_str!("user_commands/delete_approval/confirmed.rs");
-    let constructor = regex::Regex::new(r"\bApproval\s*\{").unwrap();
+    let constructor = regex::Regex::new(r"\bNoteApproval\s*\{").unwrap();
+    let memory_constructor = regex::Regex::new(r"\bapproved_by_operator_confirm\b").unwrap();
     let self_constructor = regex::Regex::new(r"\bSelf\s*\{").unwrap();
-    let affirmative_arm = regex::Regex::new(r"Ok\(\(\)\)\s*=>\s*Ok\(Approval\s*\{").unwrap();
+    let affirmative_arm = approval.split_once("Ok(()) => match targets {").unwrap().1;
+    let affirmative_arm = affirmative_arm.split_once("Err(error) =>").unwrap().0;
     assert_eq!(
         self_constructor.find_iter(approval).count(),
         0,
@@ -652,10 +654,11 @@ fn only_the_check_can_create_an_approval_and_only_the_sinks_can_delete() {
         "approval constructed outside the check's success arm"
     );
     assert_eq!(
-        affirmative_arm.find_iter(approval).count(),
+        constructor.find_iter(affirmative_arm).count(),
         1,
         "approval must be created only on yes"
     );
+    assert_eq!(memory_constructor.find_iter(affirmative_arm).count(), 1);
 
     let writer = include_str!("memory_writes_person.rs");
     let purge_calls = regex::Regex::new(r"\bpurge\s*\(").unwrap();
@@ -670,6 +673,7 @@ fn only_the_check_can_create_an_approval_and_only_the_sinks_can_delete() {
     rust_sources(&root, &mut files);
     let mut tombstone_sites = Vec::new();
     let mut approval_sites = Vec::new();
+    let mut memory_approval_sites = Vec::new();
     for path in files {
         let text = source_text(&path);
         let source = production_source(&text);
@@ -679,6 +683,9 @@ fn only_the_check_can_create_an_approval_and_only_the_sinks_can_delete() {
         }
         if constructor.is_match(&source) {
             approval_sites.push(name.clone());
+        }
+        for _ in memory_constructor.find_iter(&source) {
+            memory_approval_sites.push(name.clone());
         }
         if name.starts_with("user_commands/") {
             assert!(
@@ -701,6 +708,15 @@ fn only_the_check_can_create_an_approval_and_only_the_sinks_can_delete() {
         approval_sites,
         ["user_commands/delete_approval/confirmed.rs"],
         "only the check may construct an approval"
+    );
+    memory_approval_sites.sort();
+    assert_eq!(
+        memory_approval_sites,
+        [
+            "memory_writes_person.rs",
+            "user_commands/delete_approval/confirmed.rs"
+        ],
+        "only the check may call the memory approval constructor"
     );
 }
 

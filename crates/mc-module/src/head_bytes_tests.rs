@@ -691,12 +691,9 @@ fn a_full_fold_stops_before_the_first_stretch_with_changed_input() {
         .summary_items
         .iter()
         .any(|item| item.compartment_id == "2"));
-    let stored = session
-        .db
-        .as_ref()
-        .unwrap()
-        .history_stretches("mock", "s1")
-        .unwrap();
+    let stored =
+        crate::summary::stretch::history_stretches(session.db.as_ref().unwrap(), "mock", "s1")
+            .unwrap();
     assert_eq!(stored.len(), 3, "the fold must not delete stretch rows");
 }
 

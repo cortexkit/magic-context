@@ -163,12 +163,12 @@ pub(crate) fn chat_closed_since(
     })
 }
 
-impl crate::context_db::ContextDb {
-    /// At module start, before anything writes: drop the retire's fence
-    /// when no delete is unfinished, or make it complete when one is
-    /// ([`crate::context_migrations::retire_114::settle`]). Only the
-    /// serving process calls this, once, before it serves.
-    pub fn settle_retire_fence(&self) -> rusqlite::Result<crate::context_db::RetireFence> {
-        self.with_connection(crate::context_migrations::retire_114::settle)
-    }
+/// At module start, before anything writes: drop the retire's fence
+/// when no delete is unfinished, or make it complete when one is
+/// ([`crate::context_migrations::retire_114::settle`]). Only the
+/// serving process calls this, once, before it serves.
+pub fn settle_retire_fence(
+    db: &crate::context_db::ContextDb,
+) -> rusqlite::Result<crate::context_db::RetireFence> {
+    db.with_connection(crate::context_migrations::retire_114::settle)
 }

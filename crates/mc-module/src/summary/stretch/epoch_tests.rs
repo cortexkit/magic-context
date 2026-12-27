@@ -49,8 +49,8 @@ fn stored_epoch(db: &ContextDb) -> Option<String> {
 }
 
 fn stretches(db: &ContextDb) -> Vec<super::super::HistoryStretch> {
-    let mut rows = db.history_stretches("h", "first").unwrap();
-    rows.extend(db.history_stretches("other", "second").unwrap());
+    let mut rows = crate::summary::stretch::history_stretches(db, "h", "first").unwrap();
+    rows.extend(crate::summary::stretch::history_stretches(db, "other", "second").unwrap());
     rows
 }
 
@@ -67,13 +67,16 @@ fn a_new_epoch_marks_only_texts_once_across_starts_and_logs_the_count() {
             expected[index].next_attempt_at = Some(NOW);
         }
         let log = crate::test_log::capture();
-        assert_eq!(db.mark_stretch_rewrites(NOW).unwrap(), 2);
+        assert_eq!(crate::summary::mark_stretch_rewrites(&db, NOW).unwrap(), 2);
         assert_eq!(stretches(&db), expected);
         assert_eq!(stored_epoch(&db).as_deref(), Some("2"));
         drop(db);
 
         let reopened = ContextDb::open(&path).unwrap();
-        assert_eq!(reopened.mark_stretch_rewrites(NOW + 1).unwrap(), 0);
+        assert_eq!(
+            crate::summary::mark_stretch_rewrites(&reopened, NOW + 1).unwrap(),
+            0
+        );
         assert_eq!(stretches(&reopened), expected);
         let line = "ck-mc: marked history stretches for prompt rewrite";
         assert_eq!(log.count(line), 1, "{}", log.text());
@@ -100,7 +103,7 @@ fn equal_and_higher_epochs_do_not_mark_any_text_twice() {
         let dir = tempfile::tempdir().unwrap();
         let db = seed(&dir.path().join("context.db"), Some(epoch));
         let before = stretches(&db);
-        assert_eq!(db.mark_stretch_rewrites(NOW).unwrap(), 0);
+        assert_eq!(crate::summary::mark_stretch_rewrites(&db, NOW).unwrap(), 0);
         assert_eq!(stretches(&db), before);
         assert_eq!(stored_epoch(&db).as_deref(), Some(epoch));
     }
@@ -116,8 +119,11 @@ fn a_non_numeric_epoch_is_warned_about_once_per_start_and_left_alone() {
     let before = stretches(&db);
     for db in [db, ContextDb::open(&path).unwrap()] {
         let log = crate::test_log::capture();
-        assert_eq!(db.mark_stretch_rewrites(NOW).unwrap(), 0);
-        assert_eq!(db.mark_stretch_rewrites(NOW + 1).unwrap(), 0);
+        assert_eq!(crate::summary::mark_stretch_rewrites(&db, NOW).unwrap(), 0);
+        assert_eq!(
+            crate::summary::mark_stretch_rewrites(&db, NOW + 1).unwrap(),
+            0
+        );
         assert_eq!(stretches(&db), before);
         assert_eq!(stored_epoch(&db).as_deref(), Some(invalid.as_str()));
         let warning = "ck-mc: invalid history stretch prompt epoch";
@@ -148,7 +154,7 @@ fn the_startup_mark_uses_two_seconds_then_restores_the_normal_busy_wait() {
         )
         .unwrap();
     });
-    assert_eq!(db.mark_stretch_rewrites(NOW).unwrap(), 2);
+    assert_eq!(crate::summary::mark_stretch_rewrites(&db, NOW).unwrap(), 2);
     assert_eq!(busy_wait(&db), 250);
 }
 
@@ -194,7 +200,7 @@ fn failure_writing_the_epoch_rolls_back_all_rewrite_marks() {
         .unwrap();
     });
     let log = crate::test_log::capture();
-    let error = db.mark_stretch_rewrites(NOW).unwrap_err();
+    let error = crate::summary::mark_stretch_rewrites(&db, NOW).unwrap_err();
     assert!(error.to_string().contains("epoch write refused"), "{error}");
     assert_eq!(busy_wait(&db), 250);
     assert!(!db.stretch_rewrites_allowed());
@@ -202,12 +208,18 @@ fn failure_writing_the_epoch_rolls_back_all_rewrite_marks() {
     assert_eq!(stored_epoch(&db).as_deref(), Some("1"));
     assert_eq!(log.count("marked history stretches"), 0);
     db.with_connection(|conn| conn.execute_batch("DROP TRIGGER refuse_epoch").unwrap());
-    assert_eq!(db.mark_stretch_rewrites(NOW + 1).unwrap(), 0);
+    assert_eq!(
+        crate::summary::mark_stretch_rewrites(&db, NOW + 1).unwrap(),
+        0
+    );
     assert!(
         !db.stretch_rewrites_allowed(),
         "the same handle cannot change its startup policy"
     );
     let reopened = ContextDb::open(&db.path).unwrap();
-    assert_eq!(reopened.mark_stretch_rewrites(NOW + 2).unwrap(), 2);
+    assert_eq!(
+        crate::summary::mark_stretch_rewrites(&reopened, NOW + 2).unwrap(),
+        2
+    );
     assert!(reopened.stretch_rewrites_allowed());
 }

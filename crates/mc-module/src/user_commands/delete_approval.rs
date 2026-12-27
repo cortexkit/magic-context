@@ -5,8 +5,7 @@ use crate::memory_writes::person::{DeleteTarget, OwnerRef};
 use subc_client_rs::{OperatorConfirmError, RequestClass, RequestCtx, RequestPools};
 
 mod confirmed;
-pub(super) use confirmed::ask;
-pub(crate) use confirmed::Approval;
+pub(super) use confirmed::{ask, Approval, NoteApproval};
 pub(super) use wire::outcomes::{APPROVAL_BUSY, APPROVAL_UNAVAILABLE};
 
 const DELETE_SLOTS: usize = 9;
@@ -187,13 +186,16 @@ pub(crate) async fn approve_memories_for_test<'a>(
     owner: &'a OwnerRef,
     rows: &'a [DeleteTarget],
     request_id: &'a str,
-) -> Approval<'a> {
-    ask(
+) -> crate::memory_writes::person::Approval<'a> {
+    let Approval::Memories(approval) = ask(
         Check::Fake(&|_, _| Box::pin(async { Ok(()) })),
         Command::for_memory_level(&owner.level).unwrap(),
         request_id,
         Targets::Memories(owner, rows),
     )
     .await
-    .unwrap()
+    .unwrap() else {
+        panic!("the check approved a different target kind");
+    };
+    approval
 }

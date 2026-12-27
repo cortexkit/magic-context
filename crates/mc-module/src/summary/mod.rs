@@ -32,6 +32,7 @@ mod reply_object;
 pub mod run;
 pub(crate) mod stretch;
 pub use stretch::lab as history_lab;
+pub use stretch::mark_stretch_rewrites;
 pub(crate) mod telemetry;
 pub mod trigger;
 pub mod two_pass;

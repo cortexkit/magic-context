@@ -604,13 +604,12 @@ impl Fixture {
 }
 
 fn rows(module: &Module<MockRunner>, owner: &SessionRef) -> Vec<HistoryStretch> {
-    module
-        .inner
-        .db
-        .as_ref()
-        .unwrap()
-        .history_stretches(&owner.harness, &owner.session)
-        .unwrap()
+    crate::summary::stretch::history_stretches(
+        module.inner.db.as_ref().unwrap(),
+        &owner.harness,
+        &owner.session,
+    )
+    .unwrap()
 }
 
 #[tokio::test]
@@ -1594,8 +1593,7 @@ async fn a_marked_text_does_not_wake_a_quiet_session_and_writes_on_activity() {
             .unwrap();
     });
     assert_eq!(
-        db.mark_stretch_rewrites(module.inner.stretch_clock.now())
-            .unwrap(),
+        crate::summary::mark_stretch_rewrites(db, module.inner.stretch_clock.now()).unwrap(),
         1
     );
     tokio::time::sleep(Duration::from_secs(3600)).await;
@@ -1680,8 +1678,7 @@ async fn a_rewrite_landing_on_an_identical_recut_is_recorded_as_a_first_write() 
     )
     .unwrap());
     assert_eq!(
-        db.mark_stretch_rewrites(module.inner.stretch_clock.now())
-            .unwrap(),
+        crate::summary::mark_stretch_rewrites(db, module.inner.stretch_clock.now()).unwrap(),
         1
     );
     let log = crate::test_log::capture();
@@ -1729,8 +1726,7 @@ async fn giving_up_after_a_failed_rewrite_still_counts_as_a_saved_rewrite() {
     .unwrap());
     let old = rows(&module, &owner).remove(0);
     assert_eq!(
-        db.mark_stretch_rewrites(module.inner.stretch_clock.now())
-            .unwrap(),
+        crate::summary::mark_stretch_rewrites(db, module.inner.stretch_clock.now()).unwrap(),
         1
     );
     db.with_connection(|conn| {

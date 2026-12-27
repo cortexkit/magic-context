@@ -30,7 +30,7 @@ pub(super) fn cut_with(
     now_ms: i64,
     mut count: impl FnMut(&str) -> u64,
 ) -> Result<(), String> {
-    let (mut previous, tail) = db.history_cut_tail(harness, session)?;
+    let (mut previous, tail) = super::store::history_cut_tail(db, harness, session)?;
     let mut text = String::new();
     let mut candidate = None::<Cut>;
     for row in &tail {
@@ -44,7 +44,8 @@ pub(super) fn cut_with(
             if cut.input_tokens > target || joined_tokens > target {
                 text.truncate(end);
                 cut.anchor.input_fingerprint = fingerprint(&text);
-                if !db.insert_history_cut(
+                if !super::store::insert_history_cut(
+                    db,
                     harness,
                     session,
                     previous.as_ref(),

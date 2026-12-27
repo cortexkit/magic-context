@@ -19,7 +19,7 @@ fn seed(db: &ContextDb, fingerprint: &str) -> HistoryStretch {
 }
 
 fn row(db: &ContextDb) -> HistoryStretch {
-    db.history_stretches("harness", "session")
+    crate::summary::stretch::history_stretches(db, "harness", "session")
         .unwrap()
         .remove(0)
 }
@@ -209,7 +209,7 @@ fn a_rewrite_gives_up_on_the_sixth_charged_failure_without_erasing_text() {
     let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
     seed(&db, "input");
     seed_marked(&db, "input");
-    assert_eq!(db.mark_stretch_rewrites(10).unwrap(), 1);
+    assert_eq!(crate::summary::mark_stretch_rewrites(&db, 10).unwrap(), 1);
     let mut expected = row(&db);
     let log = crate::test_log::capture();
     let message = "ck-mc: history stretch rewrite gave up; keeping the old text";
@@ -339,7 +339,7 @@ fn seed_marked(db: &ContextDb, input: &str) -> HistoryStretch {
 fn a_rewrite_replaces_text_and_retry_state_and_refuses_a_second_result() {
     let dir = tempfile::tempdir().unwrap();
     let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
-    assert_eq!(db.mark_stretch_rewrites(0).unwrap(), 0);
+    assert_eq!(crate::summary::mark_stretch_rewrites(&db, 0).unwrap(), 0);
     seed(&db, "input");
     let before = seed_marked(&db, "input");
     assert!(commit(&db, "harness", "session", &before, &written(), 10).unwrap());
@@ -366,7 +366,7 @@ fn a_rewrite_replaces_text_and_retry_state_and_refuses_a_second_result() {
 fn failed_and_undelivered_rewrites_keep_the_old_bytes_and_back_off() {
     let dir = tempfile::tempdir().unwrap();
     let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
-    assert_eq!(db.mark_stretch_rewrites(0).unwrap(), 0);
+    assert_eq!(crate::summary::mark_stretch_rewrites(&db, 0).unwrap(), 0);
     seed(&db, "input");
     let mut expected = seed_marked(&db, "input");
     assert!(commit(
@@ -405,7 +405,7 @@ fn failed_and_undelivered_rewrites_keep_the_old_bytes_and_back_off() {
 fn a_marked_recut_does_not_take_a_rewrite_for_different_input() {
     let dir = tempfile::tempdir().unwrap();
     let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
-    assert_eq!(db.mark_stretch_rewrites(0).unwrap(), 0);
+    assert_eq!(crate::summary::mark_stretch_rewrites(&db, 0).unwrap(), 0);
     seed(&db, "input-A");
     let sent = seed_marked(&db, "input-A");
     seed_after_delete(&db, "input-B");

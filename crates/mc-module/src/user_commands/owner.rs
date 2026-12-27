@@ -117,16 +117,20 @@ impl Deletion<'_> {
     }
 
     fn apply(&self, approval: Approval<'_>, request_id: &str) -> Result<RunReply, Refused> {
-        match self {
-            Self::Memories { db, owner, rows } => {
+        match (self, approval) {
+            (Self::Memories { db, owner, rows }, Approval::Memories(approval)) => {
                 super::memories::apply_delete(db, owner, rows, approval, request_id)
             }
-            Self::Notes {
-                db,
-                gate,
-                project,
-                rows,
-            } => super::notes::delete(db, *gate, project, rows, approval, request_id),
+            (
+                Self::Notes {
+                    db,
+                    gate,
+                    project,
+                    rows,
+                },
+                Approval::Notes(approval),
+            ) => super::notes::delete(db, *gate, project, rows, approval, request_id),
+            _ => Err(Refused::Reply(RunReply::new("preview_stale"))),
         }
     }
 }

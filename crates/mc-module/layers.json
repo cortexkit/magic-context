@@ -137,11 +137,5 @@
     "workspace_members": "ports",
     "write_lock_timing": "base"
   },
-  "open": [
-    {
-      "from": "memory_writes",
-      "to": "user_commands",
-      "reason": "A permanent delete checks the operator approval issued by the command handler. Moving it would also move the note approval and its transport contracts; accepting an unchecked callback would lose the approval type's construction boundary."
-    }
-  ]
+  "open": []
 }

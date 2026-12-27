@@ -1870,7 +1870,7 @@ async fn retire_rehearse_on_store_copies() {
     let opened = Instant::now();
     let db = crate::context_db::ContextDb::open(&context).unwrap_or_else(|error| panic!("{error}"));
     let upgrade = opened.elapsed();
-    let settled = db.settle_retire_fence().unwrap();
+    let settled = crate::settle_retire_fence(&db).unwrap();
     drop(db);
     let store = Arc::new(Store::open(&sessions).unwrap_or_else(|error| panic!("{error}")));
     let after = versions(&context, &sessions);
@@ -2481,10 +2481,8 @@ async fn retire_rehearse_on_store_copies() {
 
     // 4. Settle the fence as the next start would.
     let step = Instant::now();
-    let fence = crate::context_db::ContextDb::open(&context)
-        .unwrap()
-        .settle_retire_fence()
-        .unwrap();
+    let fence =
+        crate::settle_retire_fence(&crate::context_db::ContextDb::open(&context).unwrap()).unwrap();
     let settle_wall = step.elapsed();
     let settled_cost = {
         let mut conn = host.conn.lock().unwrap();

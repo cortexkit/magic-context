@@ -500,7 +500,7 @@ pub(super) fn apply_delete(
     db: &ContextDb,
     owner: &OwnerRef,
     targets: &[DeleteTarget],
-    approval: super::delete_approval::Approval<'_>,
+    approval: person::Approval<'_>,
     request_id: &str,
 ) -> Result<RunReply, Refused> {
     let command = format!("{}_memory_delete", owner.level);

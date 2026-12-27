@@ -873,7 +873,7 @@ async fn super_summary_replays_stop_charge_no_attempt_and_hold_next_write() {
                 )
                 .unwrap();
             });
-            let sent = db.history_stretches("h", "s").unwrap().remove(0);
+            let sent = crate::summary::stretch::history_stretches(&db, "h", "s").unwrap().remove(0);
             let owner = SessionRef::new("runner", "h", "s");
             let request = stretch_child::Request {
                 owner: &owner,
@@ -918,7 +918,7 @@ async fn super_summary_replays_stop_charge_no_attempt_and_hold_next_write() {
             };
             client.assert_only_cancelled_reports();
 
-            let later = db.history_stretches("h", "s").unwrap().remove(0);
+            let later = crate::summary::stretch::history_stretches(&db, "h", "s").unwrap().remove(0);
             let request = stretch_child::Request { stretch: &later, ..request };
             client.results.lock().unwrap().push_back(Ok(completed_text_result(
                 "=== P1 ===\n Later summary \n=== P2 ===\n second \n=== P3 ===\n third \n=== P4 ===\n title \n",

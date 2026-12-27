@@ -52,7 +52,9 @@ fn stale_discard_does_not_delete_a_recut_row() {
     let (_temp, db) = store();
     append(&db, &[row(1, "Original input"), row(2, "Closer")]);
     cut(&db, 1, 2);
-    let stale = db.history_stretches(HARNESS, SESSION).unwrap().remove(0);
+    let stale = crate::summary::stretch::history_stretches(&db, HARNESS, SESSION)
+        .unwrap()
+        .remove(0);
     db.with_connection(|conn| {
         conn.execute_batch("UPDATE compartments SET p2 = 'New input' WHERE sequence = 1;")
             .unwrap();
@@ -63,13 +65,14 @@ fn stale_discard_does_not_delete_a_recut_row() {
     // before it can acquire its write transaction to discard it.
     db.with_connection(|conn| conn.execute_batch("DELETE FROM history_stretches").unwrap());
     cut(&db, 1, 3);
-    let recut = db.history_stretches(HARNESS, SESSION).unwrap();
+    let recut = crate::summary::stretch::history_stretches(&db, HARNESS, SESSION).unwrap();
     assert_eq!(recut[0].stretch_index, stale.stretch_index);
     assert_ne!(recut[0].input_fingerprint, stale.input_fingerprint);
-    assert!(!db
-        .discard_stale_history_stretches(HARNESS, SESSION, &stale)
-        .unwrap());
-    assert_eq!(db.history_stretches(HARNESS, SESSION).unwrap(), recut);
+    assert!(!super::store::discard_stale_history_stretches(&db, HARNESS, SESSION, &stale).unwrap());
+    assert_eq!(
+        crate::summary::stretch::history_stretches(&db, HARNESS, SESSION).unwrap(),
+        recut
+    );
 }
 
 #[test]
@@ -81,16 +84,19 @@ fn stale_discard_rechecks_input_repaired_before_the_delete() {
         conn.execute_batch("UPDATE compartments SET p2 = 'Changed input' WHERE sequence = 1;")
             .unwrap();
     });
-    let stale = db.history_stretches(HARNESS, SESSION).unwrap().remove(0);
+    let stale = crate::summary::stretch::history_stretches(&db, HARNESS, SESSION)
+        .unwrap()
+        .remove(0);
     assert!(!stale.matches_input(&db.compartments(HARNESS, SESSION).unwrap()));
     db.with_connection(|conn| {
         conn.execute_batch("UPDATE compartments SET p2 = 'Original input' WHERE sequence = 1;")
             .unwrap();
     });
-    assert!(!db
-        .discard_stale_history_stretches(HARNESS, SESSION, &stale)
-        .unwrap());
-    assert_eq!(db.history_stretches(HARNESS, SESSION).unwrap(), [stale]);
+    assert!(!super::store::discard_stale_history_stretches(&db, HARNESS, SESSION, &stale).unwrap());
+    assert_eq!(
+        crate::summary::stretch::history_stretches(&db, HARNESS, SESSION).unwrap(),
+        [stale]
+    );
 }
 
 #[test]
@@ -105,7 +111,7 @@ fn joined_writer_input_decides_borders_and_saved_counts() {
     assert!(joined_tokens > sum);
     append(&db, &[row(1, "alpha"), row(2, "beta"), row(3, "gamma")]);
     cut(&db, sum as u64, 2);
-    let saved = db.history_stretches(HARNESS, SESSION).unwrap();
+    let saved = crate::summary::stretch::history_stretches(&db, HARNESS, SESSION).unwrap();
     assert_eq!(saved.len(), 2);
     for (i, expected) in [first, second].into_iter().enumerate() {
         let n = i as i64 + 1;
@@ -162,7 +168,7 @@ fn a_later_move_carries_detached_history_and_the_stretch_over_mapped_rows() {
         input.matches("## ").count() as u64
     })
     .unwrap();
-    let stretches = db.history_stretches("oh-my-pi", SESSION).unwrap();
+    let stretches = crate::summary::stretch::history_stretches(&db, "oh-my-pi", SESSION).unwrap();
     assert_eq!(stretches.len(), 1);
     let cut = &stretches[0];
     assert_eq!(
@@ -187,7 +193,10 @@ fn a_later_move_carries_detached_history_and_the_stretch_over_mapped_rows() {
     assert!(report.details.is_empty(), "{:?}", report.details);
     move_in(db, &state, &Settings::default().into(), &request).unwrap();
     let db = ContextDb::open(&temp.path().join("context.db")).unwrap();
-    assert_eq!(db.history_stretches("pi", "moved").unwrap(), stretches);
+    assert_eq!(
+        crate::summary::stretch::history_stretches(&db, "pi", "moved").unwrap(),
+        stretches
+    );
     let moved = db.compartments("pi", "moved").unwrap();
     assert_eq!(moved.len(), 19);
     assert!(moved[..16]
@@ -221,7 +230,7 @@ fn a_border_between_summaries_of_the_same_messages_keeps_both() {
         // Two summaries fit in a stretch, a third doesn't.
         let target = mc_tokenizer::estimate_tokens(&input(0..2)) as u64;
         cut(&db, target, 2);
-        let saved = db.history_stretches(HARNESS, SESSION).unwrap();
+        let saved = crate::summary::stretch::history_stretches(&db, HARNESS, SESSION).unwrap();
         let ranges: Vec<_> = saved
             .iter()
             .map(|s| {
@@ -250,10 +259,14 @@ fn exact_candidate_and_oversized_summary_close_only_with_lookahead() {
     let target = mc_tokenizer::estimate_tokens("## 10-19 · importance 75 · Title\nalpha") as u64;
     append(&db, &[row(1, "alpha")]);
     cut(&db, target, 2);
-    assert!(db.history_stretches(HARNESS, SESSION).unwrap().is_empty());
+    assert!(
+        crate::summary::stretch::history_stretches(&db, HARNESS, SESSION)
+            .unwrap()
+            .is_empty()
+    );
     append(&db, &[row(2, &"oversized ".repeat(300))]);
     cut(&db, target, 3);
-    let saved = db.history_stretches(HARNESS, SESSION).unwrap();
+    let saved = crate::summary::stretch::history_stretches(&db, HARNESS, SESSION).unwrap();
     assert_eq!(saved.len(), 1);
     assert_eq!(saved[0].input_tokens, target);
     assert_eq!(saved[0].created_at, 3);
@@ -261,12 +274,15 @@ fn exact_candidate_and_oversized_summary_close_only_with_lookahead() {
         conn.execute("UPDATE history_stretches SET p4 = 'kept', attempts = 7", [])
             .unwrap();
     });
-    let saved = db.history_stretches(HARNESS, SESSION).unwrap();
+    let saved = crate::summary::stretch::history_stretches(&db, HARNESS, SESSION).unwrap();
     cut(&db, target, 4);
-    assert_eq!(db.history_stretches(HARNESS, SESSION).unwrap(), saved);
+    assert_eq!(
+        crate::summary::stretch::history_stretches(&db, HARNESS, SESSION).unwrap(),
+        saved
+    );
     append(&db, &[row(3, "tail")]);
     cut(&db, target, 5);
-    let extended = db.history_stretches(HARNESS, SESSION).unwrap();
+    let extended = crate::summary::stretch::history_stretches(&db, HARNESS, SESSION).unwrap();
     assert_eq!(&extended[..1], &saved);
     assert_eq!(extended.len(), 2);
     assert_eq!(
@@ -289,10 +305,14 @@ fn the_bundled_target_does_not_close_on_an_empty_summary() {
     };
     append(&db, &[large, empty]);
     cut_history_stretches(&db, HARNESS, SESSION, 2).unwrap();
-    assert!(db.history_stretches(HARNESS, SESSION).unwrap().is_empty());
+    assert!(
+        crate::summary::stretch::history_stretches(&db, HARNESS, SESSION)
+            .unwrap()
+            .is_empty()
+    );
     append(&db, &[row(3, "closer")]);
     cut_history_stretches(&db, HARNESS, SESSION, 3).unwrap();
-    let saved = db.history_stretches(HARNESS, SESSION).unwrap();
+    let saved = crate::summary::stretch::history_stretches(&db, HARNESS, SESSION).unwrap();
     assert_eq!(saved.len(), 1);
     assert_eq!(
         (
@@ -348,7 +368,7 @@ fn lighter_input_uses_legacy_renderer_and_skips_no_content() {
     assert_eq!(writer_input(&rows[..4]), expected);
     let target = mc_tokenizer::estimate_tokens(&expected) as u64;
     cut(&db, target, 2);
-    let saved = db.history_stretches(HARNESS, SESSION).unwrap();
+    let saved = crate::summary::stretch::history_stretches(&db, HARNESS, SESSION).unwrap();
     assert_eq!(saved.len(), 1);
     assert_eq!(
         (
@@ -440,7 +460,9 @@ fn changed_member_and_deleted_or_smaller_closer_stop_stale_cut() {
         })
         .unwrap();
         assert!(
-            db.history_stretches(HARNESS, SESSION).unwrap().is_empty(),
+            crate::summary::stretch::history_stretches(&db, HARNESS, SESSION)
+                .unwrap()
+                .is_empty(),
             "{change}"
         );
         match change {
@@ -453,7 +475,7 @@ fn changed_member_and_deleted_or_smaller_closer_stop_stale_cut() {
             _ => {}
         }
         cut_with(&db, HARNESS, SESSION, 120, 3, |input| input.len() as u64).unwrap();
-        let stretches = db.history_stretches(HARNESS, SESSION).unwrap();
+        let stretches = crate::summary::stretch::history_stretches(&db, HARNESS, SESSION).unwrap();
         assert_eq!(stretches.len(), 1, "{change}");
         let members = if change == "smaller" { 2 } else { 1 };
         let rows = db.compartments(HARNESS, SESSION).unwrap();
@@ -480,7 +502,7 @@ fn cut_stops_if_another_cutter_advanced_the_stored_border() {
         input.len() as u64
     })
     .unwrap();
-    let saved = db.history_stretches(HARNESS, SESSION).unwrap();
+    let saved = crate::summary::stretch::history_stretches(&db, HARNESS, SESSION).unwrap();
     assert_eq!(saved.len(), 1);
     assert_eq!(
         (
@@ -498,11 +520,12 @@ fn fingerprint_guard_deletes_only_the_mismatching_suffix_and_recut_works() {
     append(&db, &(1..=5).map(|i| row(i, "body")).collect::<Vec<_>>());
     let target = 16;
     cut(&db, target, 2);
-    let old = db.history_stretches(HARNESS, SESSION).unwrap();
+    let old = crate::summary::stretch::history_stretches(&db, HARNESS, SESSION).unwrap();
     assert_eq!(old.len(), 4);
-    assert!(!db
-        .guard_history_stretch_fingerprints(HARNESS, SESSION)
-        .unwrap());
+    assert!(
+        !crate::summary::stretch::guard_history_stretch_fingerprints(&db, HARNESS, SESSION)
+            .unwrap()
+    );
     db.with_connection(|conn| {
         conn.execute(
             "UPDATE compartments SET p2 = 'revised' WHERE sequence = 2",
@@ -516,10 +539,13 @@ fn fingerprint_guard_deletes_only_the_mismatching_suffix_and_recut_works() {
         )
         .unwrap();
     });
-    assert!(db
-        .guard_history_stretch_fingerprints(HARNESS, SESSION)
-        .is_err());
-    assert_eq!(db.history_stretches(HARNESS, SESSION).unwrap(), old);
+    assert!(
+        crate::summary::stretch::guard_history_stretch_fingerprints(&db, HARNESS, SESSION).is_err()
+    );
+    assert_eq!(
+        crate::summary::stretch::history_stretches(&db, HARNESS, SESSION).unwrap(),
+        old
+    );
     db.with_connection(|conn| {
         conn.execute(
             "UPDATE compartments SET title = 'Title' WHERE sequence = 4",
@@ -527,18 +553,22 @@ fn fingerprint_guard_deletes_only_the_mismatching_suffix_and_recut_works() {
         )
         .unwrap();
     });
-    assert!(db
-        .guard_history_stretch_fingerprints(HARNESS, SESSION)
-        .unwrap());
-    assert_eq!(db.history_stretches(HARNESS, SESSION).unwrap(), &old[..1]);
+    assert!(
+        crate::summary::stretch::guard_history_stretch_fingerprints(&db, HARNESS, SESSION).unwrap()
+    );
+    assert_eq!(
+        crate::summary::stretch::history_stretches(&db, HARNESS, SESSION).unwrap(),
+        &old[..1]
+    );
     cut(&db, target, 3);
-    let new = db.history_stretches(HARNESS, SESSION).unwrap();
+    let new = crate::summary::stretch::history_stretches(&db, HARNESS, SESSION).unwrap();
     assert_eq!(new.len(), 4);
     assert_eq!(new[0], old[0]);
     assert_ne!(new[1].input_fingerprint, old[1].input_fingerprint);
     assert_eq!(new[2].input_fingerprint, old[2].input_fingerprint);
     assert_eq!(new[2].created_at, 3);
-    assert!(!db
-        .guard_history_stretch_fingerprints(HARNESS, SESSION)
-        .unwrap());
+    assert!(
+        !crate::summary::stretch::guard_history_stretch_fingerprints(&db, HARNESS, SESSION)
+            .unwrap()
+    );
 }

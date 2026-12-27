@@ -266,7 +266,7 @@ fn marking_keeps_the_fold_byte_identical_and_writes_wait_for_a_later_fold() {
     let db = session.db.clone().unwrap();
     let owner = session.key.clone();
     let row = || {
-        db.history_stretches(&owner.harness, &owner.session)
+        crate::summary::stretch::history_stretches(&db, &owner.harness, &owner.session)
             .unwrap()
             .remove(0)
     };
@@ -292,7 +292,7 @@ fn marking_keeps_the_fold_byte_identical_and_writes_wait_for_a_later_fold() {
     assert!(baseline.m0.contains("Old"));
     assert_eq!(baseline.printed_stretches.len(), 1);
 
-    assert_eq!(db.mark_stretch_rewrites(3).unwrap(), 1);
+    assert_eq!(crate::summary::mark_stretch_rewrites(&db, 3).unwrap(), 1);
     assert!(row().has_text());
     // No prior printing latch: the marked row must satisfy the all-texts rule.
     session.baseline = None;

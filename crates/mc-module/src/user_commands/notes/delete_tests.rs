@@ -1,5 +1,5 @@
 use super::*;
-use crate::user_commands::delete_approval::{ask, Check, Command, Targets};
+use crate::user_commands::delete_approval::{ask, Approval, Check, Command, Targets};
 
 #[tokio::test]
 async fn the_note_sink_rejects_a_yes_for_another_run_project_or_target() {
@@ -24,14 +24,16 @@ async fn the_note_sink_rejects_a_yes_for_another_run_project_or_target() {
         ("different-project", &notes[..1], "approved-run"),
         ("project", &notes[1..], "approved-run"),
     ] {
-        let approval = ask(
+        let Approval::Notes(approval) = ask(
             Check::Fake(&|_, _| Box::pin(async { Ok(()) })),
             Command::Note,
             "approved-run",
             Targets::Notes(approved_project, &notes[..1]),
         )
         .await
-        .unwrap();
+        .unwrap() else {
+            panic!("the check approved a different target kind");
+        };
         assert!(
             matches!(
                 delete(&db, None, "project", actual_notes, approval, actual_id),

@@ -991,7 +991,7 @@ async fn review5_defect_8_real_earlier_shape_of_schema_114_is_refused_by_name() 
     // 2. If it opened, does Retire::check() log the unknown table names?
     let log = crate::test_log::capture();
     if let Ok(db) = opened_db {
-        let _ = db.settle_retire_fence();
+        let _ = crate::settle_retire_fence(&db);
         drop(db);
         let conn = Connection::open(&db_path).unwrap();
         let host = Arc::new(TestHost::new(conn, dir.path()));
