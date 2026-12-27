@@ -231,6 +231,10 @@ if present "$other_store"; then
     store_path=$rename_from
     ((no_restart == 0)) || die "--no-restart cannot rename $rename_from to $target_store: the old process would keep running with the store open under the old name"
 fi
+# A store can be many gigabytes. macOS clones a file on the same volume at once
+# and without using space; elsewhere this is an ordinary copy.
+copy_store() { cp -c "$1" "$2" 2>/dev/null || cp "$1" "$2"; }
+
 read_version() (
     local path=$1 sql=$2 force_copy=${3:-0} value
     local scratch="" finished=0
@@ -246,7 +250,7 @@ read_version() (
         fi
         rm -rf "$scratch" || { cleanup_status=$?; [ "$status" -ne 0 ] || status=$cleanup_status; }
         exit "$status"' EXIT
-        cp "$path" "$scratch/store.db" && cp "$path-wal" "$scratch/store.db-wal" ||
+        copy_store "$path" "$scratch/store.db" && copy_store "$path-wal" "$scratch/store.db-wal" ||
             die "cannot copy $path and its WAL for a read-only schema probe"
         path=$scratch/store.db
     fi
