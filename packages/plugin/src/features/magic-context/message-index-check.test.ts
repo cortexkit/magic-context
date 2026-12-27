@@ -513,20 +513,26 @@ describe("the one-time comparison of stored texts", () => {
         const large = "word ".repeat(12_000).trim();
         const messages = Array.from({ length: 12 }, (_, i) => message(i + 1, `${large} ${i}`));
         indexMessagesAfterOrdinal(db, OTHER, messages, 0);
+        // A step also ends after 25 ms. Only the size counts here.
+        const clock = spyOn(performance, "now").mockReturnValue(0);
         const positions: string[] = [];
-        for (let state = "more"; state === "more"; ) {
-            state = sweepSearchTexts(db, OTHER, {
-                readMessage: () => {
-                    throw new Error("nothing differs, so nothing may be read");
-                },
-            }).state;
-            positions.push(
-                (
-                    db
-                        .prepare("SELECT value FROM schema_migrations_meta WHERE key = ?")
-                        .get(messageIndexSweptKey(OTHER)) as { value: string }
-                ).value,
-            );
+        try {
+            for (let state = "more"; state === "more"; ) {
+                state = sweepSearchTexts(db, OTHER, {
+                    readMessage: () => {
+                        throw new Error("nothing differs, so nothing may be read");
+                    },
+                }).state;
+                positions.push(
+                    (
+                        db
+                            .prepare("SELECT value FROM schema_migrations_meta WHERE key = ?")
+                            .get(messageIndexSweptKey(OTHER)) as { value: string }
+                    ).value,
+                );
+            }
+        } finally {
+            clock.mockRestore();
         }
         // Five messages of 60 kB pass the limit of 256 KiB.
         expect(positions).toEqual(["5", "10", "done"]);
