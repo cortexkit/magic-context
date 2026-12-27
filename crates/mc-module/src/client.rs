@@ -511,8 +511,8 @@ pub trait RunnerClient: Send + Sync + 'static {
     /// ([`crate::dreamer::lease`]): on this module's own route to
     /// Entorhinal's management surface. Without Entorhinal no watch opens,
     /// so no dreamer run starts, which is the default here.
-    fn role_leases(&self) -> std::sync::Arc<dyn crate::dreamer::lease::RoleLeases> {
-        std::sync::Arc::new(crate::dreamer::lease::NoEntorhinal)
+    fn role_leases(&self) -> std::sync::Arc<dyn crate::role_leases::RoleLeases> {
+        std::sync::Arc::new(crate::role_leases::NoEntorhinal)
     }
     /// The ids of the modules that would answer a route for `capability`
     /// now: in the daemon's catalog with the claim, ready, and verified by

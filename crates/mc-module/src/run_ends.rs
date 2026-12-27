@@ -146,6 +146,16 @@ pub(crate) enum Woke {
     Again,
 }
 
+/// The session's handle on the door: the llm-runner `sessionRef` of the
+/// runner, harness and session Entorhinal's binding names.
+pub fn session_ref(session: &SessionRef) -> String {
+    cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
+        runner: &session.runner,
+        harness: &session.harness,
+        session: &session.session,
+    })
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -187,7 +197,7 @@ impl RunEnds {
     }
 
     fn register(&self, child: &SessionRef, wake: Wake) -> Registration<'_> {
-        let session_ref = crate::agent_data::source::session_ref(child);
+        let session_ref = session_ref(child);
         let id = self.next_wait.fetch_add(1, Ordering::Relaxed);
         lock(&self.waits)
             .entry(session_ref.clone())

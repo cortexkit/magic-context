@@ -94,15 +94,7 @@ fn snapshot_name(session_ref: &str) -> String {
     format!("{session_ref}.snapshot")
 }
 
-/// The session's handle on the door: the llm-runner `sessionRef` of the
-/// runner, harness and session Entorhinal's binding names.
-pub fn session_ref(session: &SessionRef) -> String {
-    cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
-        runner: &session.runner,
-        harness: &session.harness,
-        session: &session.session,
-    })
-}
+pub use crate::run_ends::session_ref;
 
 /// `prepare {refs, cutId}`.
 pub(crate) async fn prepare<H: Host>(host: &H, cut: &str, refs: &Refs) -> Result<Done, ErrorBody> {
