@@ -347,18 +347,31 @@ fn probe_pack_change_serves_identical_view_bytes_until_a_fold() {
         step(&mut control, &settings),
         step(&mut changed, &settings),
     ));
+    // Where `m[1]` was written again anyway, it names the new pack's
+    // categories, and nothing else differs.
+    let named = in_json(&(names(&changed) + "\n"));
+    let edits =
+        |view: &str| serde_json::from_str::<serde_json::Value>(view).unwrap()["edits"].take();
+    let mut named_in = Vec::new();
     for (name, a, b) in &steps {
         println!(
             "probe step {name}: control view {} bytes, changed view {} bytes",
             a.as_ref().map_or(0, String::len),
             b.as_ref().map_or(0, String::len)
         );
-        assert_eq!(
-            mask(a.clone(), control_dir.path()),
-            mask(b.clone(), changed_dir.path()),
-            "{name}: a pack change altered the served view before a fold"
-        );
+        let a = mask(a.clone(), control_dir.path());
+        let b = mask(b.clone(), changed_dir.path());
+        if let Some(b) = b.as_ref().filter(|b| b.contains(&named)) {
+            named_in.push(*name);
+            assert_eq!(edits(&a.unwrap()), edits(&b.replace(&named, "")), "{name}");
+        } else {
+            assert_eq!(
+                a, b,
+                "{name}: a pack change altered the served view before a fold"
+            );
+        }
     }
+    assert!(!named_in.is_empty() && !named_in.contains(&"nothing new"));
     assert!(
         steps.iter().any(|(_, a, _)| a.is_some()),
         "at least one step served a view"
@@ -378,6 +391,129 @@ fn probe_pack_change_serves_identical_view_bytes_until_a_fold() {
         mask(fold.1, changed_dir.path()),
         "a fold renders the new pack's groups"
     );
+}
+
+/// The line that names the categories of `session`'s memory profile.
+fn names(session: &Session) -> String {
+    session.memory_categories().guide().unwrap()
+}
+
+fn in_json(text: &str) -> String {
+    let text = serde_json::to_string(text).unwrap();
+    text[1..text.len() - 1].to_owned()
+}
+
+/// The text of `m[0]` and of `m[1]` in a served view.
+fn head_texts(view: &str) -> [String; 2] {
+    let view: serde_json::Value = serde_json::from_str(view).unwrap();
+    [head::M0_ID, head::M1_ID].map(|id| {
+        view["edits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|edit| edit["message"]["id"] == id)
+            .and_then(|edit| edit["message"]["texts"][0].as_str())
+            .unwrap()
+            .to_owned()
+    })
+}
+
+/// The categories come from the chat's own memory profile. A write under any
+/// other name is refused, so the head names them, also when the project has
+/// no memory yet that would show one.
+#[test]
+fn the_head_names_the_categories_of_the_chats_own_profile() {
+    let desk = crate::memory_profile::desk_tests::context();
+    for (context, own, foreign) in [
+        (
+            coding_context(),
+            "PROJECT_RULES (a project rule), ",
+            "PEOPLE",
+        ),
+        (desk, "PEOPLE", "PROJECT_RULES"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut session, settings) = super::head_bytes_tests::head(dir.path());
+        super::head_bytes_tests::execute(&session, "DELETE FROM memories;");
+        session.set_memory_context(context);
+        let [m0, m1] = head_texts(&step(&mut session, &settings).unwrap());
+        let block = format!("<project-memory>\n{}\n</project-memory>", names(&session));
+        assert!(m0.contains(&block), "{m0}");
+        assert!(block.contains(own) && !block.contains(foreign), "{block}");
+        assert!(!m1.contains("ctx_memory"), "{m1}");
+    }
+}
+
+#[test]
+fn a_head_names_a_changed_profiles_categories_once_and_moves_them_at_the_fold() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut session, settings) = super::head_bytes_tests::head(dir.path());
+    session.set_memory_context(coding_context());
+    let old = names(&session);
+    let [first, _] = head_texts(&step(&mut session, &settings).unwrap());
+    assert!(first.contains(&old), "{first}");
+
+    session.set_memory_context(crate::memory_profile::desk_tests::context());
+    let new = names(&session);
+    assert_ne!(old, new);
+    session.head_stale = true;
+    let [m0, m1] = head_texts(&step(&mut session, &settings).unwrap());
+    assert_eq!(m0, first);
+    assert!(m1.contains(&format!("<memory-updates>\n{new}\n")), "{m1}");
+
+    // Later changes leave its bytes where they are.
+    insert(
+        &session,
+        4,
+        "test.desk:people",
+        "PEOPLE",
+        "Mara runs the shop.",
+    );
+    session.head_stale = true;
+    let [_, later] = head_texts(&step(&mut session, &settings).unwrap());
+    assert!(
+        later.contains(&format!("<memory-updates>\n{new}\n")),
+        "{later}"
+    );
+    assert_eq!(later.matches(&new).count(), 1, "{later}");
+    assert!(later.contains("Mara runs the shop."), "{later}");
+
+    session.fold_due = true;
+    let [m0, m1] = head_texts(&step(&mut session, &settings).unwrap());
+    assert!(m0.contains(&new) && !m0.contains(&old), "{m0}");
+    assert!(!m1.contains(&new), "{m1}");
+}
+
+/// A head from before it named the categories says them in `m[1]`, so a long
+/// chat doesn't have to wait for its next fold.
+#[test]
+fn an_older_head_names_the_categories_in_its_next_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut session, settings) = super::head_bytes_tests::head(dir.path());
+    let [first, _] = head_texts(&step(&mut session, &settings).unwrap());
+    assert!(!first.contains("Categories for"), "{first}");
+    session.set_memory_context(coding_context());
+    session.head_stale = true;
+    let [m0, m1] = head_texts(&step(&mut session, &settings).unwrap());
+    assert_eq!(m0, first);
+    assert!(m1.contains(&names(&session)), "{m1}");
+}
+
+#[test]
+fn a_chat_that_may_not_write_memories_is_told_no_categories() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut session, settings) = super::head_bytes_tests::head(dir.path());
+    let mut context = coding_context();
+    context.profile.state = "blocked".into();
+    session.set_memory_context(context);
+    let view = step(&mut session, &settings).unwrap();
+    assert!(!view.contains("Categories for"), "{view}");
+
+    // A worker has no `ctx_memory`.
+    session.set_memory_context(coding_context());
+    assert!(session.guide_at(&settings).is_some());
+    session.features = crate::preset::features("worker").unwrap();
+    assert!(session.guide_at(&settings).is_none());
 }
 
 /// Two chats of one project follow the same pack change. A pack-notice round

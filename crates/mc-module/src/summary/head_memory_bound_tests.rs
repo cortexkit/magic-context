@@ -71,6 +71,7 @@ fn inputs(rows: &[Row], window: u64, memory_budget: u64) -> Inputs<'_> {
         rows,
         classes: &NO_CLASSES,
         categories: crate::memory_categories::Categories::bundled(),
+        guide_at: None,
         now_ms: 0,
         gone: &[],
         history_budget_tokens: history_budget(window),

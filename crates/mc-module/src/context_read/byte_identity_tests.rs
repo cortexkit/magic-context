@@ -62,6 +62,7 @@ fn original(
                 rows: &[],
                 classes: &HashMap::new(),
                 categories: crate::memory_categories::Categories::bundled(),
+                guide_at: None,
                 now_ms: 0,
                 gone: &[],
                 history_budget_tokens: history_budget,

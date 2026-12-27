@@ -1007,7 +1007,7 @@ const TOOL_VERSIONS: &[(&str, ToolVersion)] = &[
     ("ctx_reduce", ToolVersion::new(1, 0, 0)),
     ("ctx_expand", ToolVersion::new(1, 0, 0)),
     ("ctx_note", ToolVersion::new(1, 0, 0)),
-    ("ctx_memory", ToolVersion::new(1, 0, 0)),
+    ("ctx_memory", ToolVersion::new(1, 1, 0)),
     ("ctx_search", ToolVersion::new(1, 0, 0)),
     ("ctx_keep", ToolVersion::new(1, 0, 0)),
 ];

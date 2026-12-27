@@ -1124,6 +1124,7 @@ fn frozen_legacy_sources_keep_the_original_text_revision() {
     .unwrap();
     for (surface, name) in [
         ("full", "ctx_memory"),
+        ("light", "ctx_memory"),
         ("full", "ctx_search"),
         ("light", "ctx_search"),
     ] {

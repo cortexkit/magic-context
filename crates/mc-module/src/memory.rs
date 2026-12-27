@@ -45,21 +45,25 @@ pub fn render_block(memories: &[StoredMemory], wrapper: &str, categories: &Categ
             .collect(),
         wrapper,
         categories,
+        None,
     )
 }
 
 /// Rendered lines, each with its category tag and memory id, grouped by tag
-/// inside `<wrapper>` in the order of `categories`, or nothing.
+/// inside `<wrapper>` in the order of `categories`, or nothing. `guide`, a
+/// line about the categories themselves, comes first, also alone.
 pub(crate) fn render_lines(
     mut lines: Vec<(String, i64, String)>,
     wrapper: &str,
     categories: &Categories,
+    guide: Option<String>,
 ) -> String {
-    if lines.is_empty() {
+    if lines.is_empty() && guide.is_none() {
         return String::new();
     }
     lines.sort_by(|left, right| tag_order(categories, (&left.0, left.1), (&right.0, right.1)));
     let mut out = vec![format!("<{wrapper}>")];
+    out.extend(guide);
     let mut open: Option<&str> = None;
     for (tag, _, line) in &lines {
         if open != Some(tag.as_str()) {

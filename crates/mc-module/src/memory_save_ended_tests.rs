@@ -162,7 +162,7 @@ pub(crate) fn shown(conn: &Connection, project: &str, query: &str) -> String {
     let rows = crate::head_memories::read_rows(conn, Some(project), None, now_ms()).unwrap();
     let ids = rows.iter().map(|row| row.id).collect();
     let categories = crate::memory_categories::Categories::bundled();
-    let block = crate::head_memories::render(&rows, &ids, categories).project;
+    let block = crate::head_memories::render(&rows, &ids, categories, None).project;
     let owners = crate::search::sources::MemoryOwners {
         project: Some(project),
         workspace: None,

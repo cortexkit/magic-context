@@ -55,7 +55,7 @@ fn a_fold_renders_each_level_in_its_own_block() {
         row(6, "project", "NAMING", "not shown"),
     ];
     let shown: HashSet<i64> = [1, 2, 3, 4, 5].into();
-    let blocks = render(&rows, &shown, Categories::bundled());
+    let blocks = render(&rows, &shown, Categories::bundled(), None);
     // Profile lines in the order they were learned, not by id.
     assert_eq!(
         blocks.user_profile,
@@ -69,7 +69,7 @@ fn a_fold_renders_each_level_in_its_own_block() {
         blocks.project,
         "<project-memory>\n<PROJECT_RULES>\n#4: never push while CI is red\n</PROJECT_RULES>\n<NAMING>\n#3: snake case\n</NAMING>\n</project-memory>"
     );
-    let none = render(&rows, &HashSet::new(), Categories::bundled());
+    let none = render(&rows, &HashSet::new(), Categories::bundled(), None);
     assert!(none.user_profile.is_empty() && none.workspace.is_empty() && none.project.is_empty());
 }
 
@@ -115,7 +115,7 @@ fn a_replicated_condition_is_rendered_and_priced_without_the_keeper() {
     let before = load();
     let shown = HashSet::from([id]);
     let categories = Categories::bundled();
-    let ordinary = render(&before, &shown, categories).project;
+    let ordinary = render(&before, &shown, categories, None).project;
     assert!(ordinary.contains(&format!("#{id}: Use the branch alias\n</NAMING>")));
 
     let condition = "The version is <2>; ".repeat(10);
@@ -131,7 +131,7 @@ fn a_replicated_condition_is_rendered_and_priced_without_the_keeper() {
     .unwrap();
     let with = load();
     assert_eq!(with[0].content, before[0].content);
-    let rendered = render(&with, &shown, categories).project;
+    let rendered = render(&with, &shown, categories, None).project;
     let expected = format!(
         "#{id}: Use the branch alias\nuntil: {}",
         condition.replace('<', "&lt;").replace('>', "&gt;")
@@ -279,6 +279,7 @@ fn head_inputs(rows: &[Row]) -> crate::summary::head::Inputs<'_> {
         rows,
         classes: &NO_CLASSES,
         categories: crate::memory_categories::Categories::bundled(),
+        guide_at: None,
         now_ms: 0,
         gone: &[],
         history_budget_tokens: 60_000,

@@ -1048,8 +1048,8 @@ async fn assert_project_pack_ignored(case: &str) {
         ),
         (
             "5183b2a86929f632ed59c3b259f30090daadfdfe4e7858d57875efdbbcdbeb50".to_owned(),
-            "02c8142f0d9dc00222482ae4d3ee76861760adf5ad41da77b87a7363c30486f7".to_owned(),
-            "98910e14435e6b090b29615687c6d42b7cb0ad2e4dbea0587df58978afcb2c30".to_owned(),
+            "ad9429237aead0cebf2899724c2ccffcf366e32ff296b38ec6eaa56a4d3a5085".to_owned(),
+            "9cafe45f8efe7e4c47dd5e639a4faf62db8a68d09a87899ffbab92c5be719d79".to_owned(),
         ),
         "Stored context hash, then the combined Setup, view, catalog and historian prompt hash (legacy, then live) for bundled SWE 1.3.2 when there is no project pack"
     );

@@ -448,6 +448,7 @@ fn memories_the_head_shows_in_full_are_suppressed_at_either_level() {
             rows: &rows,
             classes: &classes,
             categories: crate::memory_categories::Categories::bundled(),
+            guide_at: None,
             now_ms: 100,
             gone: &[],
             history_budget_tokens: 60_000,

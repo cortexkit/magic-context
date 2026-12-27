@@ -1,6 +1,6 @@
 {
-  "generation": "c01822b5b88e4badf1f2b470e48ade3672229bb76aab17ef359e4dedc4a518fe",
-  "catalog_digest": "c01822b5b88e4badf1f2b470e48ade3672229bb76aab17ef359e4dedc4a518fe",
+  "generation": "4e1d69065633ebb06606fbf22775da9281ea086c9dfd6c0d5b6cddddc745ad69",
+  "catalog_digest": "4e1d69065633ebb06606fbf22775da9281ea086c9dfd6c0d5b6cddddc745ad69",
   "capability_guides": {
     "magic-context:notes/v1": {
       "title": "Session notes",
@@ -98,7 +98,7 @@
       "capabilities": [
         "magic-context:memory.write/v1"
       ],
-      "description": "Durable facts about this project, shared with every agent working on it and kept for the months this work lasts.\n\nYour active memories are already in <project-memory> as `#id: fact` lines. Write one when you learn something that must not have to be found again — a project rule, an architectural fact, a hard-won constraint, a config value, a naming convention — and especially when it cost you turns to find. One standalone fact per memory, phrased to make sense on its own. A pending intention with its evidence (\"do X later, here is what we know\") is ctx_note, not memory.\n\nActions:\n- write: new memory (content + category).\n- update: rewrite one memory whose fact changed (ids: [one], content; category: the current one to keep, a new one to recategorize).\n- archive: retire wrong or obsolete memories (ids: [one or more], optional reason).\n- merge: collapse duplicates into one (ids: [two or more distinct ids of memories in the same category], content).\n- get: fetch by id (ids: 1–20), readable in every status.\nThe call form that works on every host sends action, content, category and ids every time: argument-dropping providers only emit required fields. For get and archive pass content=\"\" and any valid category; for write pass ids=[].\nExamples: category=\"CONFIG_VALUES\", content=\"The staging API listens on port 8443\" · category=\"CONSTRAINTS\", content=\"The mail provider rejects attachments over 10 MB, so large files go out as links\"",
+      "description": "Durable facts about this project, shared with every agent working on it and kept for the months this work lasts.\n\nYour active memories are already in <project-memory> as `#id: fact` lines. Write one when you learn something that must not have to be found again, and especially when it cost you turns to find. One standalone fact per memory, phrased to make sense on its own. A pending intention with its evidence (\"do X later, here is what we know\") is ctx_note, not memory.\n\nEach project has its own categories: the line \"Categories for `ctx_memory`\" at the top of your memories names them, and a newer such line in <memory-updates> replaces it. Any other name is refused.\n\nActions:\n- write: new memory (content + category).\n- update: rewrite one memory whose fact changed (ids: [one], content; category: the current one to keep, a new one to recategorize).\n- archive: retire wrong or obsolete memories (ids: [one or more], optional reason).\n- merge: collapse duplicates into one (ids: [two or more distinct ids of memories in the same category], content).\n- get: fetch by id (ids: 1–20), readable in every status.\nThe call form that works on every host sends action, content, category and ids every time: argument-dropping providers only emit required fields. For get and archive pass content=\"\" and category=\"\"; for write pass ids=[].\nGood content: \"The staging API listens on port 8443\" · \"The mail provider rejects attachments over 10 MB, so large files go out as links\"",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -123,7 +123,7 @@
           },
           "category": {
             "type": "string",
-            "description": "Send on every call — the fact's kind for write; on update/merge, the memory's current category to keep it. Pass an empty string for archive, get, restore, accept and keep. For list, a category to show, or an empty string for all."
+            "description": "Send on every call. For write, one of your project's categories, spelled as the line \"Categories for `ctx_memory`\" at the top of your memories names them; on update/merge, the memory's current category to keep it. Pass an empty string for archive, get, restore, accept and keep. For list, a category to show, or an empty string for all."
           },
           "ids": {
             "type": "array",

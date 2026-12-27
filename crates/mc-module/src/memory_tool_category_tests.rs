@@ -256,3 +256,40 @@ fn an_update_may_repeat_a_memorys_own_older_tag_but_not_move_it_to_an_unknown_on
         fact
     );
 }
+
+/// The head's line is all that an agent knows about the categories, so it
+/// names exactly what a write may use.
+#[test]
+fn the_heads_line_names_every_category_that_a_write_takes() {
+    let mut profiles: Vec<Categories> = crate::memory_profile::installed()
+        .iter()
+        .map(Categories::of_profile)
+        .collect();
+    assert!(profiles.len() >= 2);
+    profiles.push(Categories::of_context(
+        &crate::memory_profile::desk_tests::context(),
+    ));
+    for categories in &profiles {
+        let line = categories.guide().unwrap();
+        let (facts, about_person) = line
+            .split_once("ith level \"global\"")
+            .unwrap_or((&line, ""));
+        for category in categories.all() {
+            let named = |text: &str| {
+                text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .any(|word| word == category.tag)
+            };
+            let tag = &category.tag;
+            assert_eq!(
+                named(facts),
+                known_category(categories, tag, Level::Project),
+                "{line}"
+            );
+            assert_eq!(
+                named(facts) || named(about_person),
+                known_category(categories, tag, Level::Global),
+                "{line}"
+            );
+        }
+    }
+}

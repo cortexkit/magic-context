@@ -331,6 +331,28 @@ const MODULE_ONLY_PARAMETERS: Partial<Record<ToolId, readonly string[]>> = {
 	ctx_note: ["content"],
 };
 
+/**
+ * Tools whose description differs on purpose. The plugin's `ctx_memory` has a
+ * fixed list of categories; the module's come from the chat's memory profile,
+ * and the prompt names them.
+ */
+const MODULE_ONLY_DESCRIPTIONS: readonly string[] = ["ctx_memory"];
+
+/** Tool descriptions by surface, without the module-only ones. */
+function withoutModuleOnlyDescriptions(bySurface: Json): Json {
+	const surfaces = bySurface as Record<string, Record<string, Json>>;
+	return Object.fromEntries(
+		Object.entries(surfaces).map(([surface, tools]) => [
+			surface,
+			Object.fromEntries(
+				Object.entries(tools).filter(
+					([tool]) => !MODULE_ONLY_DESCRIPTIONS.includes(tool),
+				),
+			),
+		]),
+	) as Json;
+}
+
 /** Parameter descriptions by surface and tool, without the module-only ones. */
 function withoutModuleOnlyParameters(bySurface: Json): Json {
 	const surfaces = bySurface as Record<
@@ -394,7 +416,7 @@ function checkDefinitionMatchesPlugin(): void {
 						light: DEFINITION.descriptions.light,
 					}
 				: DEFINITION[key];
-		// ctx_keep is module-only; the five shared tools still match the plugin exactly.
+		// ctx_keep is module-only; the shared tools match the plugin, apart from the lists above.
 		const shared = Object.fromEntries(
 			(["full", "light"] as const).map((surface) => {
 				const names = Object.keys(declared[surface]);
@@ -420,7 +442,7 @@ function checkDefinitionMatchesPlugin(): void {
 		const compared = (value: Json): Json =>
 			key === "parameter_descriptions"
 				? withoutModuleOnlyParameters(value)
-				: value;
+				: withoutModuleOnlyDescriptions(value);
 		if (
 			jcs(compared(shared as unknown as Json)) !==
 			jcs(compared(plugin[key] as unknown as Json))

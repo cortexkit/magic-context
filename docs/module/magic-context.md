@@ -145,7 +145,7 @@ A newer version upgrades the stores when it starts. An older one refuses a store
 **What needs your approval.**
 
 - *Settings.* Settings saved for Magic Context are used only once approved. Until then it runs on defaults and says so in its health.
-- *Memory packs.* A project's memory pack decides its memory categories and which maintenance tasks it can have. It is used only when it is trusted. `ck doctor` reports a refused pack; until it is trusted or replaced, no memories are saved for that project and no nightly tasks run. Two packs come with Magic Context: one for software projects and one for everything else.
+- *Memory packs.* A project's memory pack decides its memory categories and which maintenance tasks it can have. It is used only when it is trusted. `ck doctor` reports a refused pack; until it is trusted or replaced, no memories are saved for that project and no nightly tasks run. A chat's memories start with a line that names the categories of its pack. Two packs come with Magic Context: one for software projects and one for everything else.
 - *Apps.* On your computer, only the Alfonso app can read from Magic Context: the CortexKit service checks who asks, and other programs are refused. Your phone reads through its paired connection.
 - *Deleting for good.* Before memories or notes are deleted for good, CortexKit asks you to confirm.
 

@@ -1,6 +1,7 @@
 //! The history head (`m[0]`/`m[1]`) and the mural it carries.
 
 use super::*;
+use crate::memory_render::Level;
 use crate::summary::stretch::print::Run;
 use cortexkit_role_compaction::read::Role;
 
@@ -363,6 +364,7 @@ impl Session {
             rows: &rows,
             classes: &classes,
             categories: &categories,
+            guide_at: self.guide_at(settings),
             now_ms: now,
             gone: &[],
             history_budget_tokens,
@@ -772,6 +774,22 @@ impl Session {
         match &self.memory_categories {
             Some(categories) => categories.clone(),
             None => crate::memory_categories::Categories::bundled().clone(),
+        }
+    }
+
+    /// The memory block that names the categories a write may use. Only the
+    /// session's own profile says which those are, so nothing is named while
+    /// it isn't known.
+    pub(super) fn guide_at(&self, settings: &Settings) -> Option<Level> {
+        self.memory_context
+            .as_ref()
+            .filter(|_| self.features.summarizer)?;
+        if !self.memory_admissions(settings) {
+            None
+        } else if self.memory_project().is_some() {
+            Some(Level::Project)
+        } else {
+            self.workspace_head().map(|_| Level::Agent)
         }
     }
 

@@ -1738,6 +1738,7 @@ fn the_shipped_parameters_are_the_selection_the_heads_fold_shows() {
             rows: &rows,
             classes: &classes,
             categories: crate::memory_categories::Categories::bundled(),
+            guide_at: None,
             now_ms: now,
             gone: &[],
             history_budget_tokens: 0,

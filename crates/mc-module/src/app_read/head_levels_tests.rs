@@ -235,3 +235,21 @@ fn v14_heads_keep_every_range_and_only_gain_the_levels() {
     assert_eq!(gained["head.json"], 5);
     assert_eq!(gained["head-utf8.json"], 1);
 }
+
+/// The line about the categories belongs to no memory.
+#[test]
+fn the_line_that_names_the_categories_is_no_memory() {
+    let counter = Counter::for_model(None);
+    let line = "Categories for `ctx_memory`: NAMING (a naming convention).";
+    let only = format!("<project-memory>\n{line}\n</project-memory>");
+    assert_eq!(memory_items(&only, counter), None);
+    let text =
+        format!("<project-memory>\n{line}\n<NAMING>\n#3: snake case\n</NAMING>\n</project-memory>");
+    let items = memory_items(&text, counter).unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(
+        (&items[0]["id"], &items[0]["category"]),
+        (&json!(3), &json!("NAMING"))
+    );
+    assert_eq!(items[0]["start"], text.find("#3").unwrap());
+}

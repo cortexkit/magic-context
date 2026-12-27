@@ -26,6 +26,7 @@ use super::stretch::print::{self, Run};
 use crate::context_db::StoredCompartment;
 use crate::head_memories::{self, Row};
 use crate::memory;
+use crate::memory_render::Level;
 
 pub(crate) const M0_ID: &str = "magic-context:m0";
 pub(crate) const M1_ID: &str = "magic-context:m1";
@@ -48,6 +49,9 @@ pub struct Inputs<'a> {
     /// The categories of the session's memory profile, which order the
     /// groups of its memory blocks.
     pub categories: &'a crate::memory_categories::Categories,
+    /// The memory block that names those categories: the one the session's
+    /// own writes go to. `None` for a session that can't write memories.
+    pub guide_at: Option<Level>,
     /// When `m[0]` is rendered: drifting memories lose weight with the time
     /// since they were last met again.
     pub now_ms: i64,
@@ -67,6 +71,10 @@ pub struct Inputs<'a> {
 }
 
 impl Inputs<'_> {
+    fn guide(&self) -> Option<String> {
+        self.guide_at.and_then(|_| self.categories.guide())
+    }
+
     /// The memory and profile budgets the head chooses memories with:
     /// [`bounded_memory_budgets`] of what the person set.
     pub fn memory_budgets(&self) -> (u64, u64) {
@@ -206,6 +214,14 @@ pub struct Baseline {
     /// summaries without dates until the summaries it shows change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub newer_days: Option<NewerDays>,
+    /// The line about the memory categories that the head shows last. `None`
+    /// on baselines from before the head named them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub categories: Option<String>,
+    /// `m[1]` shows that line, because the memory profile changed since the
+    /// fold or `m[0]` has none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub categories_in_m1: bool,
 }
 
 /// [`Baseline::newer_days`].
@@ -554,7 +570,7 @@ pub(crate) fn fold_with_run(
         let _timing = crate::build_timing::stage("head.history");
         print::render_fold(inputs.summaries, inputs.counter, counts, run)
     };
-    let blocks = head_memories::render(inputs.rows, shown, inputs.categories);
+    let blocks = head_memories::render(inputs.rows, shown, inputs.categories, inputs.guide_at);
     let mut sections = Vec::new();
     if !inputs.docs.is_empty() {
         sections.push(inputs.docs.to_owned());
@@ -621,6 +637,8 @@ pub(crate) fn fold_with_run(
         memory_format: MEMORY_FORMAT,
         // `m[1]` shows no summary yet; the ones it shows later are dated.
         newer_days: Some(BTreeMap::new()),
+        categories: inputs.guide(),
+        categories_in_m1: false,
     }
 }
 
@@ -710,14 +728,17 @@ fn line_tokens(lines: &[String], counter: crate::count::Counter) -> u64 {
         .sum()
 }
 
-fn updates_block(lines: &[String]) -> String {
-    if lines.is_empty() {
+fn updates_block(guide: Option<&str>, lines: &[String]) -> String {
+    let header = (!lines.is_empty()).then_some(MEMORY_UPDATES_HEADER);
+    let parts: Vec<&str> = guide
+        .into_iter()
+        .chain(header)
+        .chain(lines.iter().map(String::as_str))
+        .collect();
+    if parts.is_empty() {
         return String::new();
     }
-    format!(
-        "<memory-updates>\n{MEMORY_UPDATES_HEADER}\n{}\n</memory-updates>",
-        lines.join("\n")
-    )
+    format!("<memory-updates>\n{}\n</memory-updates>", parts.join("\n"))
 }
 
 /// One change to what the head shows of a memory.
@@ -1153,7 +1174,13 @@ pub(crate) fn delta_with_visibility(
         .iter()
         .flat_map(|entry| entry.lines.clone())
         .collect();
-    let updates = updates_block(&lines);
+    let guide = inputs.guide();
+    if guide.is_some() && guide != next.categories {
+        next.categories = guide;
+        next.categories_in_m1 = true;
+    }
+    let guide = next.categories.as_deref().filter(|_| next.categories_in_m1);
+    let updates = updates_block(guide, &lines);
     if !updates.is_empty() {
         blocks.insert(0, updates);
     }
@@ -1345,6 +1372,7 @@ mod tests {
             rows,
             classes: &NO_CLASSES,
             categories: crate::memory_categories::Categories::bundled(),
+            guide_at: None,
             now_ms: 0,
             gone: &[],
             history_budget_tokens: 60_000,

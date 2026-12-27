@@ -504,7 +504,8 @@ pub(crate) fn choose(
 /// 0.49 profile listed them), the workspace's memories and the project's,
 /// each grouped by category in the order of the session's `categories`. A workspace memory's line names no project:
 /// it holds for every project in the workspace, whichever one it was
-/// learned in.
+/// learned in. The block of the level `guide_at` starts with the names of the
+/// categories, also when it has no memory yet.
 pub struct Blocks {
     pub user_profile: String,
     pub workspace: String,
@@ -512,7 +513,12 @@ pub struct Blocks {
     pub agent: String,
 }
 
-pub fn render(rows: &[Row], shown: &HashSet<i64>, categories: &Categories) -> Blocks {
+pub fn render(
+    rows: &[Row],
+    shown: &HashSet<i64>,
+    categories: &Categories,
+    guide_at: Option<Level>,
+) -> Blocks {
     let at = |level: Level| -> Vec<&Row> {
         let mut rows: Vec<&Row> = rows
             .iter()
@@ -529,7 +535,10 @@ pub fn render(rows: &[Row], shown: &HashSet<i64>, categories: &Categories) -> Bl
             .into_iter()
             .map(|row| (row.tag.clone(), row.id, row.line(level)))
             .collect();
-        memory::render_lines(lines, wrapper(level), categories)
+        let guide = (guide_at == Some(level))
+            .then(|| categories.guide())
+            .flatten();
+        memory::render_lines(lines, wrapper(level), categories, guide)
     };
     Blocks {
         user_profile: memory::profile_block(profile, wrapper(Level::Global)),

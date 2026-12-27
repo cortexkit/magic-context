@@ -1017,6 +1017,7 @@ fn a_rewritten_row_is_counted_again_not_from_the_old_texts_count() {
             rows: &[],
             classes: &classes,
             categories: crate::memory_categories::Categories::bundled(),
+            guide_at: None,
             now_ms: 0,
             gone: &[],
             history_budget_tokens: 128,

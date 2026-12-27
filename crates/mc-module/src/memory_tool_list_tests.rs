@@ -242,6 +242,7 @@ fn a_list_includes_memories_the_prompt_already_shows() {
             rows: &rows,
             classes: &classes,
             categories: crate::memory_categories::Categories::bundled(),
+            guide_at: None,
             now_ms: crate::memory_writes::now_ms(),
             gone: &[],
             history_budget_tokens: 60_000,

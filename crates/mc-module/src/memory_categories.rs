@@ -32,6 +32,8 @@ pub struct Category {
     pub tag: String,
     /// The profile's id for it, which a memory row stores.
     pub id: String,
+    /// What belongs in it, in a few words for the agent.
+    pub hint: Option<String>,
     pub stream: Stream,
     /// Position among the profile's categories wherever they are listed.
     pub order: i64,
@@ -91,6 +93,7 @@ impl Categories {
                 Some(Category {
                     tag: category["tag"].as_str()?.to_owned(),
                     id: id.to_owned(),
+                    hint: category["guidance_hint"].as_str().map(str::to_owned),
                     stream: match category["stream"].as_str()? {
                         "fact" => Stream::Fact,
                         _ => Stream::User,
@@ -187,6 +190,47 @@ impl Categories {
     #[cfg(test)]
     pub(crate) fn same_view(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// The line that tells the agent which categories a write may name. They
+    /// are the profile's, so no tool text can list them. `None` when the
+    /// session may not write memories.
+    pub(crate) fn guide(&self) -> Option<String> {
+        if self.refused().is_some() {
+            return None;
+        }
+        let one_line = |text: &str| {
+            crate::memory::escape_content(&text.split_whitespace().collect::<Vec<_>>().join(" "))
+        };
+        let facts: Vec<String> = self
+            .facts()
+            .map(|category| match category.hint.as_deref().map(one_line) {
+                Some(hint) if !hint.is_empty() => format!("{} ({hint})", one_line(&category.tag)),
+                _ => one_line(&category.tag),
+            })
+            .collect();
+        // Only a write about the person may name these.
+        let about_person: Vec<String> = self
+            .all()
+            .filter(|category| category.stream == Stream::User)
+            .map(|category| one_line(&category.tag))
+            .collect();
+        let mut parts = Vec::new();
+        if !facts.is_empty() {
+            parts.push(format!(
+                "Categories for `ctx_memory`: {}.",
+                facts.join(", ")
+            ));
+        }
+        if !about_person.is_empty() {
+            let more = if parts.is_empty() {
+                "Categories for `ctx_memory` with level \"global\""
+            } else {
+                "With level \"global\" also"
+            };
+            parts.push(format!("{more}: {}.", about_person.join(", ")));
+        }
+        (!parts.is_empty()).then(|| parts.join(" "))
     }
 
     /// Every category, in the profile's order.

@@ -210,6 +210,7 @@ fn utf8_state() -> ReadState {
             rows: &memories,
             classes: &std::collections::HashMap::new(),
             categories: crate::memory_categories::Categories::bundled(),
+            guide_at: None,
             now_ms: 0,
             gone: &[],
             history_budget_tokens: 10000,

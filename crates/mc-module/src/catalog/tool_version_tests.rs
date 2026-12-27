@@ -14,8 +14,8 @@ const RECORDED: &[(&str, ToolVersion, &str)] = &[
     ),
     (
         "ctx_memory",
-        ToolVersion::new(1, 0, 0),
-        "0b0418ef506ab815603296a729f4d3ec29c6d11fbffcb982c722b3c64bd04954",
+        ToolVersion::new(1, 1, 0),
+        "d00e7ff8ff0eb9fd610430e2f6ca2872c44536860e96803efd9dfc656f9e46b4",
     ),
     (
         "ctx_note",
