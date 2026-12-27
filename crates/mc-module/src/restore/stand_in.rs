@@ -179,7 +179,7 @@ mod tests {
 
     #[tokio::test]
     async fn pending_backup_answers_health_and_refuses_a_bind() {
-        use subc_client_rs::{BindIdentity, RouteTarget};
+        use subc_protocol::{BindIdentity, RouteTarget};
 
         let stand_in = StandIn::default();
         assert_eq!(

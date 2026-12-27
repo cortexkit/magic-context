@@ -32,5 +32,6 @@ pub(super) fn claimed_rows(conn: &Connection, kind: &str) -> rusqlite::Result<BT
           WHERE g.state = 'deleting' AND CAST(item.key AS INTEGER) >= g.next_item
             AND json_extract(item.value, '$.kind') = ?1 AND json_type(item.value, '$.id') = 'integer'",
     )?;
-    statement.query_map([kind], |row| row.get(0))?.collect()
+    let rows = statement.query_map([kind], |row| row.get(0))?;
+    rows.collect()
 }

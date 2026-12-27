@@ -144,6 +144,12 @@ fn seed(f: &Fixture) {
         "INSERT INTO notes (type, status, content, harness, project_path, created_at, updated_at)
          VALUES ('smart','active','Common project note','pi','pj-restore',4,25);",
     ).unwrap();
+    // The trigger uses the wall clock, but independently seeded stores
+    // represent the same starting rows in the restart comparison.
+    for db in [&old, &backup] {
+        db.execute("UPDATE replica_outbox SET created_at = ?1", [NOW])
+            .unwrap();
+    }
     let store = Store::open(&f.undo.join("sessions.db")).unwrap();
     for chat in ["chat-local", "quick"] {
         summary(&old, chat, 1);
