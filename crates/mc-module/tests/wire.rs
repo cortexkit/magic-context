@@ -138,7 +138,7 @@ async fn assert_unstamped_app_read_refused(
     let error = call_app_read(
         consumer,
         target,
-        "mc-wire-unstamped-app",
+        "alfonso-desktop",
         session,
         "meta",
         START_TIMEOUT,

@@ -96,7 +96,8 @@ fn manifest_requests_operator_app_stamp_in_both_modes() {
 
 /// The service that serves the reads refuses at the bind. The management
 /// surface also counts what is here before a restore, for any local program,
-/// so there every other request gets the same refusal.
+/// so there every other request gets the same refusal. Only a program that
+/// calls itself the Alfonso app is refused at the bind there, too.
 #[tokio::test]
 async fn an_unstamped_direct_bind_is_refused_on_both_surfaces() {
     let handler = handler(None);
@@ -110,6 +111,13 @@ async fn an_unstamped_direct_bind_is_refused_on_both_surfaces() {
     );
 
     request.target = management;
+    request.identity.harness = "alfonso-desktop".into();
+    assert_eq!(
+        format!("{:?}", handler.on_bind(&request).await),
+        format!("{:?}", BindDecision::reject(REFUSAL_CODE, REFUSAL_MESSAGE)),
+    );
+
+    request.identity.harness = "some-program".into();
     handler.on_bind(&request).await;
     assert!(handler.app_bound.lock().unwrap().is_empty());
     for method in [

@@ -295,6 +295,31 @@ fn chat_import_rows_are_written_only_by_the_engine_and_retirement() {
                     assert!(text.contains("SELECT {select} FROM {table} r WHERE {condition}"));
                     1
                 }
+                ("restore/keep/plan.rs", "mc_import_records") => {
+                    // It only collects the names of the chats that a restore
+                    // may keep.
+                    assert!(text.contains(
+                        "SELECT destination_harness, destination_session FROM mc_import_records WHERE state = 'done'"
+                    ));
+                    1
+                }
+                ("restore/keep/context.rs", _) => {
+                    // A restore copies the finished imports of the chats it
+                    // keeps, from the store it takes over into its own copy
+                    // before the module serves. A chat that was deleted
+                    // since brings none along.
+                    assert!(text.contains(
+                        "WHERE destination_harness = ?1 AND destination_session = ?2 AND state = 'done'"
+                    ));
+                    assert!(text.contains(
+                        "AND r.destination_harness = ?1 AND r.destination_session = ?2)"
+                    ));
+                    if table == "mc_import_records" {
+                        4
+                    } else {
+                        3
+                    }
+                }
                 ("context_migrations.rs", "mc_import_records") => {
                     // Offline schema-115 rollback: with the module stopped it
                     // reads the four import tables to decide whether rollback

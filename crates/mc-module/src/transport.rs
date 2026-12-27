@@ -4432,7 +4432,10 @@ impl ModuleHandler for Handler {
             }
             // An ordinary local program needs only the restore inventory,
             // not an app attestation or any of the app's read privileges.
-            if restore_here {
+            // The Alfonso app never asks for it and is refused below, where
+            // the route is opened: a client keeps an open route, so an app
+            // whose mark comes a moment later would be refused on it for good.
+            if restore_here && request.identity.harness != "alfonso-desktop" {
                 if let Err(refusal) = app_admission(request) {
                     self.restore_here_routes
                         .refuse_others(request.handle.channel, refusal);

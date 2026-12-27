@@ -471,7 +471,10 @@ async fn only_entorhinal_can_preview_a_memory_pack_over_the_management_wire() {
     );
     // A local caller the daemon has not stamped as the desktop app is refused
     // when it opens the route, before any method is looked at.
-    let error = machine.manage(PROVIDER, method, request).await.unwrap_err();
+    let error = machine
+        .manage_as("alfonso-desktop", PROVIDER, method, request)
+        .await
+        .unwrap_err();
     assert_eq!(
         error.route_open_refusal().map(|body| body.code.as_str()),
         Some("operator_carrier_required"),

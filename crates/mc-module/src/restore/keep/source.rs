@@ -16,6 +16,17 @@ pub(super) enum Kind {
 }
 
 impl Kind {
+    fn open_for_writing(&self, path: &Path) -> rusqlite::Result<Connection> {
+        match self {
+            Self::Context => {
+                sqlite_checkpoint::open_context(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+            }
+            Self::Sessions => {
+                sqlite_checkpoint::open_sessions(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+            }
+        }
+    }
+
     fn version(&self, conn: &Connection) -> rusqlite::Result<i64> {
         match self {
             Self::Context => context_db::live_schema_version(conn),
@@ -141,7 +152,7 @@ pub(super) fn old(
         fs::copy(sidecar, super::super::read_only::sidecar(&copy, suffix))?;
     }
     progress.worked(1, None, What::FILES);
-    let private_conn = Connection::open_with_flags(&copy, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let private_conn = kind.open_for_writing(&copy)?;
     let version = match kind.version(&private_conn) {
         Ok(version) if kind.supported(version) => version,
         Ok(version) => {

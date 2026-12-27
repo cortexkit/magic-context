@@ -1,0 +1,84 @@
+{
+  "schema": "cortexkit.causes/v1",
+  "owner": "magic-context",
+  "causes": [
+    {
+      "code": "answer_too_large",
+      "group": "limit",
+      "about": "An answer or its first row exceeds what the app can receive. There is nothing to retry with the same request."
+    },
+    {
+      "code": "chat_being_deleted",
+      "group": "not_found",
+      "about": "The chat is being deleted from this computer and is no longer served here."
+    },
+    {
+      "code": "chat_not_started",
+      "group": "wait",
+      "about": "The chat has not prepared its transcript for reading. Let the chat run once after startup."
+    },
+    {
+      "code": "chat_not_unique",
+      "group": "defect",
+      "about": "The read found conflicting records for the same chat id and cannot safely pick one. There is nothing the person needs to do."
+    },
+    {
+      "code": "chat_ready_with_next_message",
+      "group": "wait",
+      "about": "The chat is known but the app's read-only copy is not ready. Send a message in that chat to make it available."
+    },
+    {
+      "code": "chat_unknown",
+      "group": "not_found",
+      "about": "The module does not know the requested chat. Choose another chat."
+    },
+    {
+      "code": "chats_unreadable",
+      "group": "disk",
+      "about": "Stored information for the chat could not be read. Try opening the same view again later."
+    },
+    {
+      "code": "function_unknown",
+      "group": "update",
+      "about": "The requested function is not part of this version of the module. Check for an update."
+    },
+    {
+      "code": "head_changed_meanwhile",
+      "group": "wait",
+      "about": "The app requested part of a previously confirmed context view after a replacement was offered. The app reloads the context."
+    },
+    {
+      "code": "memories_unreadable",
+      "group": "disk",
+      "about": "The requested memories or their information could not be read. Try opening the same view again later."
+    },
+    {
+      "code": "memory_gone",
+      "group": "not_found",
+      "about": "The requested memory is no longer available to the app. Return to the memory list."
+    },
+    {
+      "code": "project_without_chats",
+      "group": "not_found",
+      "about": "The module has not set up a chat for this project. If needed, run a chat in this project once.",
+      "values": [
+        {
+          "name": "project",
+          "type": "thing",
+          "of": "project",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "search_unreadable",
+      "group": "disk",
+      "about": "The chat's message search could not read its data. Try searching again later."
+    },
+    {
+      "code": "summary_gone",
+      "group": "not_found",
+      "about": "The requested summary could not be found among this chat's summaries. Return to the chat."
+    }
+  ]
+}

@@ -35,16 +35,25 @@ async fn a_module_serves_after_it_took_over_restored_stores() {
         mc_module::context_db::ContextDb::create_for_tests(&folder.join("mc.db")).unwrap();
         drop(mc_module::store::Store::open(&folder.join("sessions.db")).unwrap());
     }
-    rusqlite::Connection::open(undo.join("mc.db"))
-        .unwrap()
-        .execute(
-            "INSERT INTO memories (id, level, owner_id, category, origin_category, content,
+    let db = rusqlite::Connection::open(undo.join("mc.db")).unwrap();
+    // The search index's triggers call it. It changes only Chinese, Japanese
+    // and Korean text, and this memory has none.
+    db.create_scalar_function(
+        "mc_cjk_split",
+        1,
+        rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+        |call| call.get::<String>(0),
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO memories (id, level, owner_id, category, origin_category, content,
                 normalized_hash, importance, first_seen_at, created_at, updated_at, last_seen_at)
              VALUES (1, 'project', 'pj-restore', 'swe:architecture', 'ARCHITECTURE', ?1,
                 'only-here', 65, 1, 2, 3, 3)",
-            [KEPT],
-        )
-        .unwrap();
+        [KEPT],
+    )
+    .unwrap();
+    drop(db);
     let handoff = Handoff::new(PROVIDER, vec![])
         .with_restore_run("rr_wire")
         .with_undo(undo.to_str().unwrap());

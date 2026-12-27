@@ -149,7 +149,12 @@ fn every_local_level_names_an_unknown_option_and_points_to_help() {
         let lines: Vec<_> = stderr.lines().collect();
         assert_eq!(lines.len(), 2, "{path}: {stderr}");
         assert!(lines[0].contains(message), "{path}: {stderr}");
-        assert_eq!(lines[1], format!("Try `{path} --help`."));
+        if id == Command::Restore {
+            // Every module's program answers a wrong `restore` call alike.
+            assert_eq!(lines[1], cortexkit_restore::call::USAGE);
+        } else {
+            assert_eq!(lines[1], format!("Try `{path} --help`."));
+        }
     };
     for (id, spec) in levels() {
         if spec.kind == Kind::Delegate {
