@@ -31,8 +31,9 @@ use crate::summary::head::Baseline;
 pub(crate) mod chat_rows;
 pub(crate) mod saved_state;
 
-pub(crate) use saved_state::store_failed;
-pub use saved_state::{LoadError, StoreFault};
+pub use crate::storage_values::StoreFault;
+pub(crate) use crate::storage_values::{read_optional_unsigned, read_unsigned, store_failed};
+pub use saved_state::LoadError;
 
 /// A person's run answer, saved with the view decision it reports.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -334,26 +335,6 @@ pub(crate) fn bind_unsigned(
     value
         .try_into()
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
-}
-
-fn unsigned_column<T: TryFrom<i64>>(value: i64, index: usize) -> rusqlite::Result<T> {
-    T::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(index, value))
-}
-
-pub(crate) fn read_unsigned<T: TryFrom<i64>>(
-    row: &rusqlite::Row<'_>,
-    index: usize,
-) -> rusqlite::Result<T> {
-    unsigned_column(row.get(index)?, index)
-}
-
-pub(crate) fn read_optional_unsigned<T: TryFrom<i64>>(
-    row: &rusqlite::Row<'_>,
-    index: usize,
-) -> rusqlite::Result<Option<T>> {
-    row.get::<_, Option<i64>>(index)?
-        .map(|value| unsigned_column(value, index))
-        .transpose()
 }
 
 /// Discover every per-session state table so auxiliary state and future

@@ -143,6 +143,7 @@ fn the_lookups_search_an_index() {
 /// reads or writes a chat's rows there gets the name from `storage_of`.
 const NAMES_THE_TABLES: &[(&str, &str)] = &[
     ("storage_name.rs", "the list of the tables"),
+    ("context_db_message_index.rs", "snapshot coverage and index rows, by StorageId"),
     ("search/messages.rs", "the indexer and the searches, by StorageName"),
     ("search/background.rs", "truncation, by StorageName"),
     ("search/message_row_map.rs", "pairing, by StorageId"),

@@ -90,6 +90,7 @@ use std::time::Duration;
 
 use cortexkit_project_identity::{EnumerateReply, RefKind, RootIdentity};
 use cortexkit_role_compaction::read::SessionRef;
+use rusqlite::OpenFlags;
 use tokio::sync::Notify;
 
 use crate::client::RunnerClient;
@@ -410,6 +411,24 @@ fn described(done: &BTreeMap<String, pool::Rows>) -> String {
         })
         .collect::<Vec<_>>()
         .join("; ")
+}
+
+impl crate::context_db::ContextDb {
+    /// Find the 0.49 project keys (`git:<root commit>`, `dir:<path hash>`)
+    /// that still own rows waiting to move to Entorhinal's `pj-` ids
+    /// ([`crate::legacy_projects`]). One read transaction on a connection of
+    /// its own, so the scan neither holds the shared writer nor takes a
+    /// search reader.
+    pub(crate) fn legacy_project_keys(
+        &self,
+    ) -> rusqlite::Result<std::collections::BTreeSet<String>> {
+        let mut conn = crate::sqlite_checkpoint::open_context(
+            &self.path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        let tx = conn.transaction()?;
+        crate::legacy_projects::keys_with_rows(&tx)
+    }
 }
 
 fn now_ms() -> i64 {

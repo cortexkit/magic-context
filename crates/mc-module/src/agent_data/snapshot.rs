@@ -985,12 +985,7 @@ pub(crate) fn stored(value: &Value) -> SqlValue {
     }
 }
 
-pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
+pub(crate) use crate::byte_text::sha256_hex;
 
 /// A decoded snapshot.
 #[derive(Clone, Debug, PartialEq)]

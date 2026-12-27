@@ -14,39 +14,17 @@ use crate::storage_name::{chat_stored_at, StorageId};
 #[path = "message_row_map_cleanup_tests.rs"]
 mod tests;
 
-pub(crate) const SCAN: &str = "message_fts_rowid_cleanup_scan";
-pub(crate) const RETRY: &str = "message_fts_rowid_cleanup_retry";
-pub(crate) const DEFERRED: &str = "message_fts_rowid_cleanup_deferred:";
+pub(crate) use crate::context_migrations::storage_names_121::{
+    DEFERRED, DEFERRED_END, RETRY, SCAN,
+};
 pub(crate) const REVISION: &str = "message_fts_rowid_cleanup_revision";
-pub(crate) const DEFERRED_END: &str = "message_fts_rowid_cleanup_deferred;";
-const SCANNED: &str = "scanned";
+use crate::context_db::message_index::{meta, SCANNED};
 const PAGE: usize = 32;
 // Cover the ordinary store in one round without making upkeep unbounded.
 const PAGES_PER_ROUND: usize = 160;
 const WALK_ROWS: i64 = 20_000;
 const VALIDATION_ATTEMPTS: usize = 4;
 const WRITE_WINDOW: Duration = Duration::from_millis(20);
-
-/// Rowid at which ordinary discovery must start. The cursor and deferred
-/// keys must be read in the same snapshot as the rows they describe.
-pub(in crate::search) fn unscanned_start(conn: &Connection) -> rusqlite::Result<Option<i64>> {
-    Ok(match meta(conn, SCAN)?.as_deref() {
-        Some(SCANNED) => None,
-        last => match last.and_then(|id| id.parse::<i64>().ok()) {
-            Some(id) => id.checked_add(1),
-            None => Some(i64::MIN),
-        },
-    })
-}
-
-pub(in crate::search) fn deferred_rowids(conn: &Connection) -> rusqlite::Result<Vec<i64>> {
-    conn.prepare_cached(
-        "SELECT CAST(value AS INTEGER) FROM schema_migrations_meta
-         INDEXED BY sqlite_autoindex_schema_migrations_meta_1 WHERE key>?1 AND key<?2",
-    )?
-    .query_map(params![DEFERRED, DEFERRED_END], |row| row.get(0))?
-    .collect()
-}
 
 const WALK_END: &str = "SELECT MAX(id) FROM (
     SELECT id FROM message_history_fts_docsize WHERE id>=?1 ORDER BY id LIMIT ?2)";
@@ -80,12 +58,6 @@ fn run_round(conn: &mut Connection, generation: &IndexGeneration) -> rusqlite::R
         std::thread::sleep(Duration::from_millis(1));
     }
     cleanup_done(conn)
-}
-
-fn meta(conn: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
-    conn.prepare_cached("SELECT value FROM schema_migrations_meta WHERE key=?1")?
-        .query_row([key], |r| r.get(0))
-        .optional()
 }
 
 pub(crate) fn revision(conn: &Connection) -> rusqlite::Result<i64> {

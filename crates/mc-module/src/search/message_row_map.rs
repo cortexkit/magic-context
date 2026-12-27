@@ -5,9 +5,6 @@
 //! versa. Older stores can still contain unmatched rows until upkeep repairs
 //! them.
 
-use std::collections::HashMap;
-use std::sync::Arc;
-
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::storage_name::{chat_stored_at, store_has_names, StorageId};
@@ -16,8 +13,7 @@ use crate::storage_name::{chat_stored_at, store_has_names, StorageId};
 pub(crate) mod cleanup;
 
 /// Every row with a chat id has a map entry once legacy cleanup completes.
-/// Rows with no chat id can remain; a held move or import repairs its own rows.
-pub(crate) const CLEANUP_DONE: &str = "message_fts_rowid_cleanup_done";
+pub(crate) use crate::context_migrations::storage_names_121::CLEANUP_DONE;
 
 pub(crate) fn backfill_complete(conn: &Connection) -> rusqlite::Result<bool> {
     Ok(conn
@@ -30,10 +26,8 @@ pub(crate) fn backfill_complete(conn: &Connection) -> rusqlite::Result<bool> {
         .unwrap_or(false))
 }
 
-pub(crate) fn cleanup_done(conn: &Connection) -> rusqlite::Result<bool> {
-    conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM schema_migrations_meta WHERE key=?1)")?
-        .query_row([CLEANUP_DONE], |row| row.get(0))
-}
+use crate::context_db::message_index::visit_strict_unpaired;
+pub(crate) use crate::context_db::message_index::{cleanup_done, LegacyRows};
 
 pub(crate) fn active_import_destination(
     conn: &Connection,
@@ -134,162 +128,7 @@ pub(in crate::search) fn delete_mapped(
     Ok(text + map > 0)
 }
 
-// FTS5's content table has the chat and message number at c0 and c1. Its
-// integer primary key is the FTS rowid; the query never reads the text column.
-pub(super) const FIND_UNPAIRED: &str = "SELECT c.id, c.c0, CAST(c.c1 AS INTEGER)
-    FROM message_history_fts_docsize d CROSS JOIN message_history_fts_content c
-    WHERE c.id=d.id AND NOT EXISTS (SELECT 1 FROM message_fts_rowid_map m
-        WHERE m.session_id=c.c0 AND m.message_ordinal=CAST(c.c1 AS INTEGER) AND m.fts_rowid=d.id)";
-
-fn visit_strict_unpaired(
-    conn: &Connection,
-    held: bool,
-    limit: i64,
-    mut visit: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<()>,
-) -> rusqlite::Result<i64> {
-    // A move or import with a durable hold can leave a temporary hole below
-    // the cursor between phases. Ordinary writers only remove holes.
-    let first = if held {
-        Some(i64::MIN)
-    } else {
-        cleanup::unscanned_start(conn)?
-    };
-    let mut visited = 0;
-    if let Some(first) = first {
-        let mut tail = conn.prepare_cached(&format!(
-            "{FIND_UNPAIRED} AND d.id>=?1 ORDER BY d.id LIMIT ?2"
-        ))?;
-        let mut rows = tail.query(params![first, limit])?;
-        while let Some(row) = rows.next()? {
-            visit(row)?;
-            visited += 1;
-        }
-    }
-    if !held && visited < limit {
-        let mut probe = conn.prepare_cached(&format!("{FIND_UNPAIRED} AND d.id=?1"))?;
-        for id in cleanup::deferred_rowids(conn)? {
-            if first.is_some_and(|first| id >= first) {
-                continue;
-            }
-            let mut rows = probe.query([id])?;
-            if let Some(row) = rows.next()? {
-                visit(row)?;
-                visited += 1;
-                if visited == limit {
-                    break;
-                }
-            }
-        }
-    }
-    Ok(visited)
-}
-const STILL_UNMAPPED: &str = "rowid=?1 AND session_id=?2 AND CAST(message_ordinal AS INTEGER)=?3
-    AND NOT EXISTS (SELECT 1 FROM message_fts_rowid_map
-        WHERE session_id=?2 AND message_ordinal=?3 AND fts_rowid=?1)";
-
-#[derive(Default)]
-pub(in crate::search) struct LegacyIndex(HashMap<StorageId, LegacyRows>);
-
-impl LegacyIndex {
-    /// Once the paired writers are running, a legacy row can disappear or
-    /// get a map entry. A move or import can temporarily unpair more rows,
-    /// but its hold stays in place until it has paired them again.
-    pub(super) fn read(conn: &Connection) -> rusqlite::Result<Self> {
-        let read = conn.unchecked_transaction()?;
-        let mut sessions: HashMap<String, Vec<(i64, i64)>> = HashMap::new();
-        visit_strict_unpaired(&read, false, i64::MAX, |row| {
-            let id = row.get::<_, i64>(0)?;
-            if let (Ok(session), Some(number)) = (
-                row.get_ref(1)?.as_str(),
-                row.get::<_, Option<i64>>(2)?.filter(|&n| n > 0),
-            ) {
-                sessions
-                    .entry(session.to_owned())
-                    .or_default()
-                    .push((number, id));
-            }
-            Ok(())
-        })?;
-        // A read snapshot publishes no index rows and should not be counted
-        // by the transaction timing probes.
-        read.rollback()?;
-        Ok(Self(
-            sessions
-                .into_iter()
-                .map(|(session, mut rows)| {
-                    rows.sort_unstable();
-                    (StorageId::stored(session), LegacyRows(rows.into()))
-                })
-                .collect(),
-        ))
-    }
-
-    pub(super) fn for_chat(&self, id: &StorageId) -> LegacyRows {
-        self.0.get(id).cloned().unwrap_or_default()
-    }
-}
-
-#[derive(Clone, Default)]
-pub(in crate::search) struct LegacyRows(Arc<[(i64, i64)]>);
-
-impl LegacyRows {
-    /// Ignore stale candidates before truncation uses the count to decide
-    /// whether to queue another batch. The write still rechecks each row.
-    pub(in crate::search) fn truncation_page(
-        &self,
-        conn: &Connection,
-        chat: &StorageId,
-        from: i64,
-        limit: usize,
-    ) -> rusqlite::Result<Self> {
-        let start = self.0.partition_point(|&(number, _)| number < from);
-        if start == self.0.len() {
-            return Ok(Self::default());
-        }
-        let mut check = conn.prepare_cached(&format!(
-            "SELECT EXISTS(SELECT 1 FROM message_history_fts WHERE {STILL_UNMAPPED})"
-        ))?;
-        let mut rows = Vec::new();
-        for &(number, id) in &self.0[start..] {
-            if check.query_row(params![id, chat, number], |r| r.get::<_, bool>(0))? {
-                rows.push((number, id));
-                if rows.len() > limit {
-                    break;
-                }
-            }
-        }
-        Ok(Self(rows.into()))
-    }
-
-    pub(in crate::search) fn has_after(&self, through: i64) -> bool {
-        self.0.last().is_some_and(|&(number, _)| number > through)
-    }
-
-    /// Delete only rows still belonging to this chat and number. A paged
-    /// truncate can carry the rest into its next discovery.
-    pub(in crate::search) fn delete(
-        &self,
-        conn: &Connection,
-        chat: &StorageId,
-        from: i64,
-        through: i64,
-        limit: usize,
-    ) -> rusqlite::Result<(bool, bool)> {
-        let start = self.0.partition_point(|&(number, _)| number < from);
-        let end = self.0.partition_point(|&(number, _)| number <= through);
-        if start == end {
-            return Ok((false, false));
-        }
-        let mut delete = conn.prepare_cached(&format!(
-            "DELETE FROM message_history_fts WHERE {STILL_UNMAPPED}"
-        ))?;
-        let mut changed = false;
-        for &(number, id) in self.0[start..end].iter().take(limit) {
-            changed |= delete.execute(params![id, chat, number])? > 0;
-        }
-        Ok((end - start > limit, changed))
-    }
-}
+pub(super) use crate::context_db::message_index::FIND_UNPAIRED;
 
 pub(crate) fn data_version(conn: &Connection) -> rusqlite::Result<i64> {
     conn.pragma_query_value(None, "data_version", |row| row.get(0))

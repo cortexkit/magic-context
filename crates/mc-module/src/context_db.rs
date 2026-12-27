@@ -17,8 +17,19 @@ use std::time::{Duration, Instant};
 
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 
-use crate::summary::two_pass::turn_one;
-use crate::summary::validate::ValidatedCompartment;
+pub use summary_rows::{ParsedEvent, ValidatedCompartment};
+
+#[path = "context_db_first_turn.rs"]
+pub mod first_turn;
+
+#[path = "context_db_join_history.rs"]
+pub(crate) mod join_history;
+
+#[path = "context_db_message_index.rs"]
+pub mod message_index;
+
+#[path = "context_db_summary_rows.rs"]
+mod summary_rows;
 
 pub use crate::context_migrations::agent_replica_118::{
     check_rollback_context_118, rollback_context_118,
@@ -392,6 +403,42 @@ pub(crate) const CONTEXT_BUSY_TIMEOUT: Duration = Duration::from_millis(250);
 /// next message comes: until then search misses the newest ones.
 const BACKGROUND_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// A change to rows an app page shows, published by the module's writer
+/// that made it. Each is a reload hint: reread this; nothing else changed.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Change {
+    /// A memory of the owner was added, changed, archived, restored, deleted
+    /// or re-ranked; or the owner's pending observations (the person's own
+    /// memories) or candidate facts (a project's) changed.
+    Memories { level: String, owner: String },
+    /// A schedule, the lock or a run of the project changed.
+    Dreamer { project: String },
+    /// A note of the project changed, in `session` when it is one session's.
+    Notes {
+        project: String,
+        session: Option<cortexkit_role_compaction::read::SessionRef>,
+    },
+}
+
+impl Change {
+    pub(crate) fn project_memories(project: &str) -> Self {
+        Self::Memories {
+            level: "project".into(),
+            owner: project.into(),
+        }
+    }
+
+    pub(crate) fn global_memories() -> Self {
+        Self::Memories {
+            level: "global".into(),
+            owner: "self".into(),
+        }
+    }
+}
+
+type ChangeNotifier = Box<dyn Fn(Change) + Send + Sync>;
+type MemoryWake = Box<dyn Fn(&str, &str) + Send + Sync>;
+
 pub struct ContextDb {
     pub(crate) path: std::path::PathBuf,
     connection: Mutex<Connection>,
@@ -404,11 +451,11 @@ pub struct ContextDb {
     /// Where writers say what they changed, for the app reads' watches. Set
     /// once by the module that serves those reads; a store without one (a
     /// test, a tool) tells no one.
-    notifier: std::sync::OnceLock<crate::app_read::Notifier>,
+    notifier: std::sync::OnceLock<ChangeNotifier>,
     /// Where writers' memory changes become bus wakes. Set once by the
     /// module that publishes them ([`crate::memory_changed`]); a store
     /// without one wakes no one.
-    memory_wakes: std::sync::OnceLock<Arc<crate::memory_changed::MemoryWakes>>,
+    memory_wakes: std::sync::OnceLock<MemoryWake>,
     /// Signalled after each commit that stores a new attribution fact, so
     /// its bus event goes out at once ([`crate::attribution`]). Set once by
     /// the module that publishes those events; a store without one wakes no
@@ -419,11 +466,11 @@ pub struct ContextDb {
     /// next timed round ([`crate::replica::live`]). Set once by that task;
     /// a store without one wakes no one.
     replica_wake: std::sync::OnceLock<Arc<tokio::sync::Notify>>,
-    pub(crate) join_history: crate::replica::join_history::Observation,
+    pub(crate) join_history: join_history::Observation,
     /// Read-only connections for searches, opened when first needed.
     readers: readers::Readers,
-    pub(crate) message_index: Arc<crate::search::messages::IndexGeneration>,
-    pub(crate) diagnostics: Arc<crate::diagnostics_findings::Events>,
+    pub(crate) message_index: Arc<crate::context_db::message_index::IndexGeneration>,
+    pub(crate) diagnostics: Arc<crate::log_findings::events::Events>,
     /// The ids of the summary rows already logged as damaged: a session reads
     /// its summaries again after every quiet time.
     damaged_logged: Mutex<BTreeSet<i64>>,
@@ -805,14 +852,17 @@ impl ContextDb {
 
     /// Tell `notifier` about every change a writer reports from now on.
     /// Only the first call takes effect.
-    pub(crate) fn notify(&self, notifier: crate::app_read::Notifier) {
-        let _ = self.notifier.set(notifier);
+    pub(crate) fn notify(&self, notifier: impl Fn(Change) + Send + Sync + 'static) {
+        let _ = self.notifier.set(Box::new(notifier));
     }
 
     /// Signal `wakes` with every memory change a writer reports from now on.
     /// Only the first call takes effect.
-    pub(crate) fn wake_on_memory_changes(&self, wakes: Arc<crate::memory_changed::MemoryWakes>) {
-        let _ = self.memory_wakes.set(wakes);
+    pub(crate) fn wake_on_memory_changes(
+        &self,
+        wakes: impl Fn(&str, &str) + Send + Sync + 'static,
+    ) {
+        let _ = self.memory_wakes.set(Box::new(wakes));
     }
 
     /// Signal `wake` after every commit that stores a new attribution fact
@@ -845,17 +895,16 @@ impl ContextDb {
     /// the transaction commits, so a reload reads the change. A change to an
     /// owner's memories also wakes other modules over the bus, and the
     /// replica task.
-    pub(crate) fn changed(&self, change: crate::app_read::Change) {
-        if let (crate::app_read::Change::Memories { level, owner }, Some(wakes)) =
-            (&change, self.memory_wakes.get())
+    pub(crate) fn changed(&self, change: Change) {
+        if let (Change::Memories { level, owner }, Some(wakes)) = (&change, self.memory_wakes.get())
         {
-            wakes.signal(level, owner);
+            wakes(level, owner);
         }
-        if matches!(&change, crate::app_read::Change::Memories { .. }) {
+        if matches!(&change, Change::Memories { .. }) {
             self.wake_replica();
         }
         if let Some(notifier) = self.notifier.get() {
-            notifier.changed(change);
+            notifier(change);
         }
     }
 
@@ -876,7 +925,7 @@ impl ContextDb {
         &self,
         harness: &str,
         session: &str,
-    ) -> Result<ReadableSummaries, crate::store::StoreFault> {
+    ) -> Result<ReadableSummaries, crate::storage_values::StoreFault> {
         let connection = self.lock();
         let mut statement = connection.prepare_cached(&format!(
             "SELECT {COMPARTMENT_COLUMNS}, id
@@ -893,7 +942,9 @@ impl ContextDb {
                     rows.push(summary);
                     damaged_from = None;
                 }
-                Err(error) if crate::store::store_failed(&error) => return Err(error.into()),
+                Err(error) if crate::storage_values::store_failed(&error) => {
+                    return Err(error.into())
+                }
                 Err(error) => {
                     // A sequence that is no number is in no summary's way.
                     damaged_from = damaged_from.or(row.get(0).ok());
@@ -939,7 +990,7 @@ impl ContextDb {
                 params![session, harness],
                 |row| {
                     Ok(NewestCompartment {
-                        count: crate::store::read_unsigned(row, 0)?,
+                        count: crate::storage_values::read_unsigned(row, 0)?,
                         sequence: row.get(1)?,
                         end_message: row.get(2)?,
                     })
@@ -1029,7 +1080,7 @@ impl ContextDb {
     /// Store a run's summaries. The run's events and its primer candidate
     /// land in the same transaction ([`Recall`]), and so does the
     /// summarizer's `publication` record: the activity ledger, and the facts
-    /// kept as candidates for its second turn ([`turn_one::commit`]), so
+    /// kept as candidates for its second turn ([`first_turn::commit`]), so
     /// summaries never land without the candidates their run found, nor the
     /// other way round. Returns how many candidates landed.
     pub fn publish_summaries(
@@ -1037,7 +1088,7 @@ impl ContextDb {
         harness: &str,
         session: &str,
         compartments: &[ValidatedCompartment],
-        publication: Option<&turn_one::Publication>,
+        publication: Option<&first_turn::Publication>,
         recall: &Recall,
         now_ms: i64,
     ) -> Result<usize, String> {
@@ -1065,7 +1116,7 @@ impl ContextDb {
         harness: &str,
         session: &str,
         compartments: &[ValidatedCompartment],
-        publication: Option<&turn_one::Publication>,
+        publication: Option<&first_turn::Publication>,
         recall: &Recall,
         obsolete: Obsolete,
         now_ms: i64,
@@ -1149,7 +1200,7 @@ impl ContextDb {
                     .iter()
                     .map(|compartment| (compartment.start_message, compartment.end_message))
                     .collect();
-                Some(turn_one::commit(
+                Some(first_turn::commit(
                     &transaction,
                     publication,
                     &ids,
@@ -1172,22 +1223,16 @@ impl ContextDb {
         self.tell_withdrawn(&withdrawn);
         if let Some((publication, committed)) = publication.zip(committed.as_ref()) {
             committed.log_facts(publication);
-            crate::summary::follow::committed(
-                self,
-                &publication.session,
-                &publication.send.stage_key,
-            );
+            first_turn::committed(self, &publication.session, &publication.send.stage_key);
         }
         let candidates = committed.map_or(0, |committed| committed.candidates);
         if let Some(publication) = publication.filter(|publication| {
             candidates > 0 && !crate::memory_levels::is_agent_staging_key(&publication.project)
         }) {
-            self.changed(crate::app_read::Change::project_memories(
-                &publication.project,
-            ));
+            self.changed(Change::project_memories(&publication.project));
         }
         if !recall.observations.is_empty() {
-            self.changed(crate::app_read::Change::global_memories());
+            self.changed(Change::global_memories());
         }
         Ok(PublishedSummaries {
             ids,
@@ -1213,22 +1258,6 @@ impl ContextDb {
         readers::open(path, Duration::ZERO)
     }
 
-    /// Find the 0.49 project keys (`git:<root commit>`, `dir:<path hash>`)
-    /// that still own rows waiting to move to Entorhinal's `pj-` ids
-    /// ([`crate::legacy_projects`]). One read transaction on a connection of
-    /// its own, so the scan neither holds the shared writer nor takes a
-    /// search reader.
-    pub(crate) fn legacy_project_keys(
-        &self,
-    ) -> rusqlite::Result<std::collections::BTreeSet<String>> {
-        let mut conn = crate::sqlite_checkpoint::open_context(
-            &self.path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        let tx = conn.transaction()?;
-        crate::legacy_projects::keys_with_rows(&tx)
-    }
-
     /// Run `read`, a search's reads, on a read-only connection of its own
     /// (see `context_db_readers.rs`), so a long search never holds the
     /// connection every other call uses. `read` runs inside one read
@@ -1238,7 +1267,7 @@ impl ContextDb {
     /// and with a fresh proof.
     pub fn with_search_reader<T>(
         &self,
-        read: impl FnOnce(&Connection, &mut crate::search::messages::Coverage) -> T,
+        read: impl FnOnce(&Connection, &mut crate::context_db::message_index::Coverage) -> T,
     ) -> T {
         self.with_live_search_reader(readers::Wanted::Live, |conn, coverage| read(conn, coverage))
             .expect("only a search that can be stopped goes unanswered")
@@ -1251,7 +1280,7 @@ impl ContextDb {
     pub(crate) fn with_search_reader_until<T>(
         &self,
         stop: impl Fn() -> bool + Clone + Send + 'static,
-        read: impl FnOnce(&Connection, &mut crate::search::messages::Coverage) -> T,
+        read: impl FnOnce(&Connection, &mut crate::context_db::message_index::Coverage) -> T,
     ) -> Option<T> {
         let due = stop.clone();
         self.with_live_search_reader(readers::Wanted::LiveUnless(&due), |conn, coverage| {
@@ -1268,7 +1297,7 @@ impl ContextDb {
     fn with_live_search_reader<T>(
         &self,
         wanted: readers::Wanted<'_>,
-        read: impl FnOnce(&mut Connection, &mut crate::search::messages::Coverage) -> T,
+        read: impl FnOnce(&mut Connection, &mut crate::context_db::message_index::Coverage) -> T,
     ) -> Option<T> {
         if let Some(lease) = self.search_snapshot(wanted) {
             return Some(self.read_snapshot(lease, read));
@@ -1282,7 +1311,10 @@ impl ContextDb {
             let began = conn.is_autocommit() && conn.execute_batch("BEGIN DEFERRED").is_ok();
             #[cfg(test)]
             self.pause_search_read();
-            let value = read(conn, &mut crate::search::messages::Coverage::default());
+            let value = read(
+                conn,
+                &mut crate::context_db::message_index::Coverage::default(),
+            );
             if began {
                 end_read(conn);
             }
@@ -1296,7 +1328,7 @@ impl ContextDb {
     pub(crate) fn with_keeper_search_reader_until<T>(
         &self,
         deadline: Instant,
-        read: impl FnOnce(&mut Connection, &mut crate::search::messages::Coverage) -> T,
+        read: impl FnOnce(&mut Connection, &mut crate::context_db::message_index::Coverage) -> T,
     ) -> Option<T> {
         let lease = self.search_snapshot(readers::Wanted::Keeper(deadline))?;
         Some(self.read_snapshot(lease, read))
@@ -1330,7 +1362,7 @@ impl ContextDb {
     fn read_snapshot<T>(
         &self,
         mut lease: readers::Lease<'_>,
-        read: impl FnOnce(&mut Connection, &mut crate::search::messages::Coverage) -> T,
+        read: impl FnOnce(&mut Connection, &mut crate::context_db::message_index::Coverage) -> T,
     ) -> T {
         let (conn, coverage) = lease.parts();
         #[cfg(test)]
@@ -1609,11 +1641,11 @@ impl ContextDb {
     fn tell_withdrawn(&self, withdrawn: &Withdrawn) {
         for project in &withdrawn.projects {
             if !crate::memory_levels::is_agent_staging_key(project) {
-                self.changed(crate::app_read::Change::project_memories(project));
+                self.changed(Change::project_memories(project));
             }
         }
         if withdrawn.observations > 0 {
-            self.changed(crate::app_read::Change::global_memories());
+            self.changed(Change::global_memories());
         }
     }
 
@@ -1623,7 +1655,7 @@ impl ContextDb {
         session: &str,
         sequence: i64,
     ) -> rusqlite::Result<Withdrawn> {
-        let projects = turn_one::withdraw(tx, harness, session, sequence)?;
+        let projects = first_turn::withdraw(tx, harness, session, sequence)?;
         // An observation names no summary, but it was stored with its summary
         // and names that summary's messages (or its whole run's, which end
         // where the run's last summary does). One the agent left itself has a
@@ -2152,7 +2184,7 @@ mod tests {
 /// read of a project's stored events (the dreamer's reflect task) finds them.
 #[derive(Clone, Debug, Default)]
 pub struct Recall {
-    pub events: Vec<crate::summary::validate::ParsedEvent>,
+    pub events: Vec<ParsedEvent>,
     pub primer: Option<PrimerSource>,
     pub observations: Vec<ObservationSource>,
     /// The session's project id; `None` when its route named no project,
@@ -2237,7 +2269,9 @@ pub(crate) enum PublishFault {
 impl From<rusqlite::Error> for PublishFailed {
     fn from(error: rusqlite::Error) -> Self {
         let fault = match &error {
-            rusqlite::Error::ToSqlConversionFailure(why) if why.is::<turn_one::Unpublishable>() => {
+            rusqlite::Error::ToSqlConversionFailure(why)
+                if why.is::<first_turn::Unpublishable>() =>
+            {
                 PublishFault::Over
             }
             rusqlite::Error::SqliteFailure(code, _)

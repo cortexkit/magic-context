@@ -211,7 +211,8 @@ async fn an_arrival_sends_the_change_notices_of_a_local_write_and_no_epoch_bump(
     a.sync().await;
     b.replica.join().await.unwrap();
     let wakes = Arc::new(crate::memory_changed::MemoryWakes::default());
-    b.db.wake_on_memory_changes(Arc::clone(&wakes));
+    let wake = Arc::clone(&wakes);
+    b.db.wake_on_memory_changes(move |level, owner| wake.signal(level, owner));
     let before =
         b.db.with_connection(|conn| crate::memory_changed::revision(conn))
             .unwrap();

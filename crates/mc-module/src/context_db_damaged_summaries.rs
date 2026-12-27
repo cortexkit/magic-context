@@ -12,7 +12,6 @@
 //! ([`remove`]), and a start deletes the files of chats that are gone
 //! ([`sweep`]).
 
-use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -21,8 +20,7 @@ use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use crate::agent_data::{door::hex, snapshot::sha256_hex, source::chat_gone};
-use crate::retire::move_records::left_for;
+use crate::byte_text::{hex, sha256_hex};
 
 #[derive(Serialize)]
 struct Contents<'a> {
@@ -133,7 +131,7 @@ pub(super) fn copy(
     let contents = Contents {
         harness,
         session,
-        copied_at_ms: crate::app_read::now_ms(),
+        copied_at_ms: crate::wall_clock::app_read_ms(),
         rows,
     };
     let bytes = serde_json::to_vec_pretty(&contents).map_err(|error| failed(error.to_string()))?;
@@ -190,7 +188,7 @@ fn remove_files(folder: &Path, chosen: impl Fn(&str) -> bool) -> io::Result<()> 
 /// Delete the copies of chats this computer no longer has, such as one that
 /// moved to another computer, and what an ended process did not finish writing.
 /// Run it before anything writes.
-pub(crate) fn sweep(context_db: &Path) {
+pub(crate) fn sweep(context_db: &Path, gone: impl Fn(&Connection, &str, &str) -> bool) {
     let folder = folder(context_db);
     if !folder.exists() {
         return;
@@ -206,7 +204,7 @@ pub(crate) fn sweep(context_db: &Path) {
         std::fs::read(folder.join(name))
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Owner>(&bytes).ok())
-            .is_some_and(|chat| gone(&conn, chat))
+            .is_some_and(|chat| gone(&conn, &chat.harness, &chat.session))
     });
     if let Err(error) = swept {
         tracing::warn!(
@@ -214,24 +212,6 @@ pub(crate) fn sweep(context_db: &Path) {
             "ck-mc: copies of damaged summaries of chats that are gone could not be deleted; the next start tries again"
         );
     }
-}
-
-/// Whether nothing is left of the chat here, under the name it had when the
-/// copy was made or one it got since by moving to another harness.
-fn gone(conn: &Connection, chat: Owner) -> bool {
-    let mut name = (chat.harness, chat.session);
-    let mut seen = BTreeSet::new();
-    while seen.insert(name.clone()) {
-        if !chat_gone(conn, &name.0, &name.1) {
-            return false;
-        }
-        match left_for(conn, &name.0, &name.1) {
-            Ok(Some(next)) => name = next,
-            Ok(None) => return true,
-            Err(_) => return false,
-        }
-    }
-    true
 }
 
 #[cfg(test)]

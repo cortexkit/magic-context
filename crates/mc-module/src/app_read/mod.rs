@@ -6,7 +6,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use cortexkit_role_compaction::{read::SessionRef, wire::Refusal};
 use rusqlite::{params, Connection, OpenFlags};
@@ -1818,37 +1817,11 @@ pub(crate) fn version(value: &Value) -> String {
     )
 }
 
-// A test's frozen wall clock for this thread's reads (the app read
-// thread's, set through `AppRead::freeze_clock`), so two reads made one
-// after the other carry the same `as_of_ms`.
+pub(crate) use crate::wall_clock::app_read_ms as now_ms;
 #[cfg(test)]
-thread_local! {
-    static FROZEN_NOW_MS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
-}
-
-/// Scope the existing test clock to synchronous work on the caller's thread.
+pub(crate) use crate::wall_clock::with_frozen_now;
 #[cfg(test)]
-pub(crate) fn with_frozen_now<T>(now: u64, work: impl FnOnce() -> T) -> T {
-    struct Restore(Option<u64>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            FROZEN_NOW_MS.with(|clock| clock.set(self.0));
-        }
-    }
-    let _restore = Restore(FROZEN_NOW_MS.with(|clock| clock.replace(Some(now))));
-    work()
-}
-
-pub(crate) fn now_ms() -> u64 {
-    #[cfg(test)]
-    if let Some(frozen) = FROZEN_NOW_MS.with(std::cell::Cell::get) {
-        return frozen;
-    }
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
+use crate::wall_clock::FROZEN_NOW_MS;
 fn envelope(method: &str, fields: &mut Value) {
     fields["schema"] = json!(1);
     fields["op"] = json!(method);

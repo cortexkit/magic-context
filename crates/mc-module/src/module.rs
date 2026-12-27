@@ -554,7 +554,8 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         // the rows they show, and read the settings and the dreamer's task
         // declarations from the module.
         if let Some(db) = &db {
-            db.notify(app_read.notifier());
+            let notifier = app_read.notifier();
+            db.notify(move |change| notifier.changed(change));
         }
         if let Some(store) = &mut store {
             store.notify_saves(app_read.clone());

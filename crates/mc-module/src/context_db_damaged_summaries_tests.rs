@@ -185,7 +185,7 @@ fn a_start_deletes_only_the_copies_of_chats_that_are_gone() {
         }
     });
 
-    sweep(&db.path);
+    sweep(&db.path, crate::start::damaged_chat_gone);
     assert!(!gone.exists());
     assert!(!unfinished.exists());
     assert!(here.exists());
@@ -198,7 +198,7 @@ fn a_start_deletes_only_the_copies_of_chats_that_are_gone() {
         )
     })
     .unwrap();
-    sweep(&db.path);
+    sweep(&db.path, crate::start::damaged_chat_gone);
     assert!(!moved.exists());
     assert!(here.exists());
 }

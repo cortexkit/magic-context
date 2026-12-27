@@ -45,38 +45,7 @@ impl Subscription {
     }
 }
 
-/// A change to rows an app page shows, published by the module's writer
-/// that made it. Each is a reload hint: reread this; nothing else changed.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum Change {
-    /// A memory of the owner was added, changed, archived, restored, deleted
-    /// or re-ranked; or the owner's pending observations (the person's own
-    /// memories) or candidate facts (a project's) changed.
-    Memories { level: String, owner: String },
-    /// A schedule, the lock or a run of the project changed.
-    Dreamer { project: String },
-    /// A note of the project changed, in `session` when it is one session's.
-    Notes {
-        project: String,
-        session: Option<SessionRef>,
-    },
-}
-
-impl Change {
-    pub(crate) fn project_memories(project: &str) -> Self {
-        Self::Memories {
-            level: "project".into(),
-            owner: project.into(),
-        }
-    }
-
-    pub(crate) fn global_memories() -> Self {
-        Self::Memories {
-            level: "global".into(),
-            owner: "self".into(),
-        }
-    }
-}
+pub(crate) use crate::context_db::Change;
 
 /// What a watch names besides sessions.
 #[derive(Default)]

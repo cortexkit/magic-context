@@ -57,6 +57,7 @@ pub(crate) mod attribution;
 pub(crate) mod build_timing;
 pub mod bus;
 mod bus_subject;
+mod byte_text;
 pub mod calibration;
 pub mod catalog;
 mod catalog_definition;
@@ -107,6 +108,7 @@ pub mod keeper_protect;
 pub mod lanes;
 /// Moving the 0.49 plugin's project rows to Entorhinal's project ids.
 pub(crate) mod legacy_projects;
+mod log_findings;
 mod markup;
 pub mod memory;
 /// The memory categories a session's profile declares.
@@ -225,6 +227,7 @@ pub(crate) mod sql_work;
 mod stopped_reply_tests;
 pub mod storage_name;
 pub mod storage_paths;
+mod storage_values;
 #[cfg(test)]
 pub(crate) mod test_log;
 

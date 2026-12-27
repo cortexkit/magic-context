@@ -638,10 +638,15 @@ async fn an_interrupted_watch_replay_cannot_lose_owner_changes() {
 async fn the_modules_writers_tell_the_watch_what_they_changed() {
     let fixture = Fixture::new();
     let path = fixture.dir.path().join("context.db");
-    let db = crate::context_db::ContextDb::open(&path).unwrap();
-    let app = AppRead::new(None, Some(path));
-    db.notify(app.notifier());
-    let mut watch = app
+    let module = crate::module::Module::new(
+        crate::entorhinal_changes::tests::Client::default(),
+        crate::pass::Settings::default(),
+        Some(crate::context_db::ContextDb::open(&path).unwrap()),
+        None,
+    );
+    let db = module.context_store().unwrap().as_ref();
+    let mut watch = module
+        .app_read()
         .watch(
             "direct".into(),
             json!({"projects":[EMPTY, PROJECT],"global":true}),
@@ -653,14 +658,18 @@ async fn the_modules_writers_tell_the_watch_what_they_changed() {
     let engine = crate::dreamer::engine::Engine::new("ck-mc:test", crate::dreamer::tasks());
     let profile = Arc::new(crate::memory_profile::prompt_profile(None).unwrap());
     engine.see_project(
-        &db,
+        db,
         EMPTY,
         "/nowhere",
         profile,
         &crate::dreamer::engine::Settings::default(),
         1,
     );
-    let notice = watch.recv().await.unwrap().unwrap();
+    let notice = tokio::time::timeout(std::time::Duration::from_secs(5), watch.recv())
+        .await
+        .expect("the module must wire the store's notifier to app watches")
+        .unwrap()
+        .unwrap();
     assert_eq!(
         (notice["kind"].clone(), notice["project"].clone()),
         (json!("dreamer"), json!(EMPTY))
@@ -697,7 +706,11 @@ async fn the_modules_writers_tell_the_watch_what_they_changed() {
     };
     db.publish_summaries("opencode2", "s", &[compartment], None, &recall, T)
         .unwrap();
-    let notice = watch.recv().await.unwrap().unwrap();
+    let notice = tokio::time::timeout(std::time::Duration::from_secs(5), watch.recv())
+        .await
+        .expect("a committed observation must notify app watches")
+        .unwrap()
+        .unwrap();
     assert_eq!(
         (notice["kind"].clone(), notice["owner"].clone()),
         (json!("memories"), json!("self"))

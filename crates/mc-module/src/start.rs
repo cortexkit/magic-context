@@ -85,11 +85,29 @@ pub fn start_with_busy_limit<C: RunnerClient + Router + Send + Sync + 'static>(
     }
     journal.log_held(agent_data);
     crate::agent_data::source::sweep(context_path, &journal);
-    crate::context_db::damaged_summaries::sweep(context_path);
+    crate::context_db::damaged_summaries::sweep(context_path, damaged_chat_gone);
     let module = build(db, journal);
     if let Err(error) = module.hold_closed_chats() {
         tracing::error!(%error, "ck-mc: retire: the module does not serve");
         return Err(error);
     }
     Ok(module)
+}
+
+/// Whether nothing is left of the chat here, under the name it had when the
+/// copy was made or one it got since by moving to another harness.
+pub(crate) fn damaged_chat_gone(conn: &Connection, harness: &str, session: &str) -> bool {
+    let mut name = (harness.to_owned(), session.to_owned());
+    let mut seen = std::collections::BTreeSet::new();
+    while seen.insert(name.clone()) {
+        if !crate::agent_data::source::chat_gone(conn, &name.0, &name.1) {
+            return false;
+        }
+        match crate::retire::move_records::left_for(conn, &name.0, &name.1) {
+            Ok(Some(next)) => name = next,
+            Ok(None) => return true,
+            Err(_) => return false,
+        }
+    }
+    true
 }

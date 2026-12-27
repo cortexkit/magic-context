@@ -35,6 +35,9 @@ const SCAN_ROWS: usize = 200;
 const WRITE_HOLD: Duration = Duration::from_millis(25);
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
+pub(super) use crate::context_db::first_turn::clear_stage;
+use crate::context_db::first_turn::{STAGE_REPLY, STAGE_REQUEST};
+
 /// A JSON column without the named members. Anything but JSON text is left as
 /// it is.
 macro_rules! without {
@@ -55,16 +58,6 @@ macro_rules! without {
     };
 }
 
-/// ck-mc stores only `prompt`; the other members are the plugin's.
-const STAGE_REQUEST: &str = without!(
-    "request_json",
-    "'$.prompt', '$.chunk', '$.system', '$.formatInstruction', '$.toolSurface', '$.checkToolSurface'"
-);
-const STAGE_REPLY: &str = without!(
-    "reply_json",
-    "'$.text', '$.assistantText', '$.reasoning', '$.messages', '$.completedToolCalls',
-     '$.curateMemoryToolCalls', '$.meta'"
-);
 pub(super) const CHECK_REQUEST: &str = without!(
     "request_json",
     "'$.prompt', '$.system', '$.input', '$.operands', '$.pairs'"
@@ -72,16 +65,6 @@ pub(super) const CHECK_REQUEST: &str = without!(
 /// The verdicts stay: a decision asked for again reads them instead of
 /// sending the check once more.
 const CHECK_REPLY: &str = without!("reply_json", "'$.text', '$.reasoning', '$.messages'");
-
-/// The assignments that remove a stage's texts where `when` holds, for the
-/// update that settles it.
-pub(super) fn clear_stage(when: &str) -> String {
-    format!(
-        "request_json = CASE WHEN {when} THEN {STAGE_REQUEST} ELSE request_json END,
-         reply_json = CASE WHEN {when} THEN {STAGE_REPLY} ELSE reply_json END"
-    )
-}
-
 /// One table the walk goes through.
 struct Walk {
     table: &'static str,

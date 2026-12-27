@@ -15,9 +15,7 @@ pub mod text;
 pub mod turn_one;
 pub mod turn_two;
 
-pub(crate) fn join_evidence_parts(parts: &[String]) -> String {
-    parts.join(" / ")
-}
+pub(crate) use crate::context_db::first_turn::join_evidence_parts;
 
 #[cfg(test)]
 mod tests;

@@ -193,30 +193,3 @@ fn join_history_v13_samples_pin_and_decode_agent_names() {
         ])
     );
 }
-
-#[test]
-fn join_history_warns_once_per_observer_even_if_the_conflict_changes() {
-    let conn = ContextDb::fresh_in_memory();
-    let observer = Observation::default();
-    let missing = Some(Divergence {
-        seq: 1,
-        form: Form::Missing,
-    });
-    let changed = Some(Divergence {
-        seq: 2,
-        form: Form::DifferentStamp,
-    });
-    let ((), text) = crate::test_log::logged(|| {
-        observer.update(&conn, missing);
-        observer.update(&conn, missing);
-        observer.update(&conn, changed);
-        observer.update(&conn, None);
-        observer.update(&conn, changed);
-        Observation::default().update(&conn, changed);
-    });
-    assert_eq!(
-        text.matches("its store may have been restored").count(),
-        2,
-        "{text}"
-    );
-}

@@ -309,7 +309,8 @@ pub(crate) async fn run(mut publisher: Publisher, db: Arc<ContextDb>, wakes: Arc
 /// signalled and woken, and one before it predates anything this process
 /// could announce.
 pub(crate) fn publisher_for(db: &ContextDb, bus: Arc<Bus>, wakes: &Arc<MemoryWakes>) -> Publisher {
-    db.wake_on_memory_changes(Arc::clone(wakes));
+    let wake = Arc::clone(wakes);
+    db.wake_on_memory_changes(move |level, owner| wake.signal(level, owner));
     let floor = db.with_connection(|conn| revision(conn)).unwrap_or(0);
     Publisher::new(bus, floor)
 }

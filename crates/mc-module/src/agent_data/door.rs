@@ -741,9 +741,7 @@ fn decode<T: serde::de::DeserializeOwned>(method: &str, answer: Value) -> Result
     })
 }
 
-pub fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
+pub use crate::byte_text::hex;
 
 pub fn unhex(text: &str) -> Option<Vec<u8>> {
     if !text.len().is_multiple_of(2) || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {

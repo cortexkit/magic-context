@@ -5,6 +5,7 @@ use rusqlite::{params, Connection};
 
 use super::*;
 use crate::context_db::ContextDb;
+use std::cmp::Reverse;
 
 const NOW: i64 = 1_800_000_000_000;
 const SECRET: &str = "the user's unredacted prompt";

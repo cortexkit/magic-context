@@ -53,20 +53,7 @@ pub struct Chunk {
     pub(super) marks_mid_turn: bool,
 }
 
-/// A printed block of the chunk. A host-framed entry can print several lines
-/// under the same stored ordinal, but they are admitted as one block.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PrintedBlock {
-    /// `U`, `A`, or `R` for source-labelled relays, never user evidence.
-    pub role: String,
-    pub start: u64,
-    pub end: u64,
-    /// The line's message texts, in order.
-    pub parts: Vec<String>,
-    /// The byte offset in [`Chunk::input`] where the line ends, so a cut of the
-    /// input shows which lines the summarizer saw whole.
-    pub text_end: usize,
-}
+pub use crate::context_db::first_turn::PrintedBlock;
 
 /// How messages become lines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

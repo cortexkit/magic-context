@@ -6,6 +6,7 @@
 //! record a restart leaves behind is. No test waits on real time: the clock
 //! is paused wherever a run polls.
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use cortexkit_role_compaction::part::{Part, PartBody};

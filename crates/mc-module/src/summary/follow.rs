@@ -67,7 +67,7 @@
 //! share a store, the publication guard ([`turn_one::commit`]) would still
 //! let one of them publish, and routing would still count each run once.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -157,28 +157,7 @@ fn relist(db: &ContextDb, chat: Chat, stage: String) {
         .insert(chat, stage);
 }
 
-/// Send records whose followed answer went to the session's publication,
-/// so the commit can say it published a followed run ([`committed`]).
-fn validated() -> &'static Mutex<BTreeSet<(PathBuf, String)>> {
-    static VALIDATED: OnceLock<Mutex<BTreeSet<(PathBuf, String)>>> = OnceLock::new();
-    VALIDATED.get_or_init(Mutex::default)
-}
-
-/// The publication of `stage` committed in `db`: when its answer was
-/// followed after a restart, say so here, where it is stored.
-pub(crate) fn committed(db: &ContextDb, session: &str, stage: &str) {
-    if validated()
-        .lock()
-        .expect("validated follows")
-        .remove(&(db.path.clone(), stage.to_owned()))
-    {
-        tracing::info!(
-            %session,
-            %stage,
-            "ck-mc: historian: published a first turn followed after a restart"
-        );
-    }
-}
+use crate::context_db::first_turn::validated;
 
 /// A first turn an earlier module process sent for this session, which this
 /// process's run follows.

@@ -336,7 +336,7 @@ fn reconcile_reader_pairs_new_rows_with_the_new_coverage_generation() {
         committed.recv_timeout(Duration::from_secs(5)).unwrap();
         // SQLite already exposes this committed row, but a coverage reader
         // must wait because the generation has not advanced yet.
-        let held = reader_generation.generation.try_lock().is_err();
+        let held = reader_generation.write_in_progress();
         let visible = search_hits(&read);
         sampled.send((held, visible)).unwrap();
         reader_generation.snapshot(|| search_hits(&read))

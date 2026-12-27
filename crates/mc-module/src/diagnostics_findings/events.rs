@@ -18,7 +18,7 @@ pub(crate) struct Events {
     views: Mutex<Views>,
     index: Mutex<Ring<Subject>>,
     #[cfg(test)]
-    pub(super) test_now: Option<i64>,
+    pub(crate) test_now: Option<i64>,
 }
 
 impl Default for Events {
@@ -125,7 +125,7 @@ struct Views {
 }
 
 impl Events {
-    pub(super) fn new(started: i64) -> Self {
+    pub(crate) fn new(started: i64) -> Self {
         Self {
             views: Mutex::new(Views {
                 ring: Ring::new(started),
@@ -167,7 +167,7 @@ impl Events {
         self.record_refusal(self.observed_at(), chat, version, refusal);
     }
 
-    pub(super) fn record_refusal(
+    pub(crate) fn record_refusal(
         &self,
         at: i64,
         chat: &SessionRef,
@@ -244,7 +244,7 @@ impl Events {
         self.record_index_failure(self.observed_at(), chat, code);
     }
 
-    pub(super) fn record_index_failure(&self, at: i64, chat: &SessionRef, code: &'static str) {
+    pub(crate) fn record_index_failure(&self, at: i64, chat: &SessionRef, code: &'static str) {
         if let Ok(mut ring) = self.index.lock() {
             ring.push(
                 Entry {
@@ -285,7 +285,7 @@ fn refusal_code(refusal: &ViewRefusal) -> &'static str {
     }
 }
 
-pub(super) fn collect(events: Option<&Events>, reply: &mut Reply) {
+pub(crate) fn collect(events: Option<&Events>, reply: &mut Reply) {
     let now = reply.generated_at_ms;
     let window = reply.window_ms;
     if let Some((coverage, entries)) =

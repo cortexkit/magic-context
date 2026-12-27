@@ -149,143 +149,11 @@ pub struct ParsedCompartment {
     pub episode_type: Option<String>,
 }
 
-/// A fact extracted from the `<facts>` block.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "FactCandidateWire")]
-pub struct FactCandidate {
-    pub category: String,
-    pub content: String,
-    /// Optional forward-compatible anchor. Current TypeScript facts are
-    /// unanchored; when absent and the last compartment is discarded during
-    /// boundary healing, the fact is skipped because its source compartment
-    /// cannot be proven.
-    #[serde(default)]
-    pub origin_compartment_index: Option<u64>,
-    /// The printed `[A]`/`[A-B]` ranges of `<new_messages>` lines the fact cites,
-    /// written as `messages=A-B,C` in its anchor prefix: one to three, in the
-    /// order written. Empty when the historian wrote none; only the two-pass
-    /// historian's first turn asks for them. See [`resolve_fact_anchor`].
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub source_ranges: Vec<FactSourceRange>,
-}
+pub use crate::context_db::first_turn::{
+    resolve_fact_anchor, FactCandidate, FactSourceRange, ResolvedFactAnchor,
+};
 
-/// A [`FactCandidate`] as stored or written by an older parser, which kept
-/// a single cited range under `source_range`.
-#[derive(Deserialize)]
-struct FactCandidateWire {
-    category: String,
-    content: String,
-    #[serde(default)]
-    origin_compartment_index: Option<u64>,
-    #[serde(default)]
-    source_ranges: Vec<FactSourceRange>,
-    #[serde(default)]
-    source_range: Option<FactSourceRange>,
-}
-
-impl From<FactCandidateWire> for FactCandidate {
-    fn from(wire: FactCandidateWire) -> Self {
-        let mut source_ranges = wire.source_ranges;
-        if source_ranges.is_empty() {
-            source_ranges.extend(wire.source_range);
-        }
-        Self {
-            category: wire.category,
-            content: wire.content,
-            origin_compartment_index: wire.origin_compartment_index,
-            source_ranges,
-        }
-    }
-}
-
-/// An inclusive raw-ordinal range a fact anchor cites.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FactSourceRange {
-    pub start: u64,
-    pub end: u64,
-}
-
-/// A fact anchor resolved against the compartments of the same reply that are
-/// published and the `[N]`/`[N-M]` lines the historian was sent.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolvedFactAnchor {
-    /// 1-based position of the anchored compartment among the published ones.
-    pub compartment_index: u64,
-    /// Positions in the printed-line list of the lines that exactly tile the
-    /// cited range, in order.
-    pub block_indexes: Vec<usize>,
-}
-
-/// Resolve a fact's source anchor. Anything that does not resolve exactly is an
-/// unknown anchor; nothing is guessed:
-/// - one to three ranges, and the index must name a published compartment (a
-///   discarded tail does not count);
-/// - no range may be the whole `chunk`, which cannot tell this fact's evidence
-///   from unrelated lines;
-/// - each range must lie inside that compartment, and start at a printed line's
-///   start and end at a printed line's end, so the printed lines inside it tile
-///   it exactly;
-/// - no printed line may serve two ranges.
-///
-/// `compartments`, `printed_blocks` and `chunk` are inclusive `(start, end)`
-/// ordinal ranges, in order. The TypeScript publisher (`resolveTurnOneFactAnchor`
-/// in packages/plugin/src/features/magic-context/memory/turn-one-publication.ts)
-/// applies the same rules; both are pinned by
-/// tests/fixtures/turn-one-anchor-goldens.json and testdata/turn-one-anchor-ranges.json.
-pub fn resolve_fact_anchor(
-    fact: &FactCandidate,
-    compartments: &[(u64, u64)],
-    printed_blocks: &[(u64, u64)],
-    chunk: (u64, u64),
-) -> Option<ResolvedFactAnchor> {
-    let index = fact.origin_compartment_index?;
-    if fact.source_ranges.is_empty() || fact.source_ranges.len() > 3 {
-        return None;
-    }
-    let slot = usize::try_from(index).ok()?.checked_sub(1)?;
-    let &(compartment_start, compartment_end) = compartments.get(slot)?;
-    let mut block_indexes = Vec::new();
-    for range in &fact.source_ranges {
-        if (range.start, range.end) == chunk {
-            return None;
-        }
-        if range.start > range.end || range.start < compartment_start || range.end > compartment_end
-        {
-            return None;
-        }
-        let tiling: Vec<usize> = printed_blocks
-            .iter()
-            .enumerate()
-            .filter(|(_, &(start, end))| start >= range.start && end <= range.end)
-            .map(|(position, _)| position)
-            .collect();
-        let first = printed_blocks.get(*tiling.first()?)?;
-        let last = printed_blocks.get(*tiling.last()?)?;
-        if first.0 != range.start || last.1 != range.end {
-            return None;
-        }
-        block_indexes.extend(tiling);
-    }
-    let distinct: std::collections::BTreeSet<usize> = block_indexes.iter().copied().collect();
-    if distinct.len() != block_indexes.len() {
-        return None;
-    }
-    Some(ResolvedFactAnchor {
-        compartment_index: index,
-        block_indexes,
-    })
-}
-
-/// A historian-extracted event. The event kind is the XML element name; fields
-/// are child element text keyed by element name.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ParsedEvent {
-    pub kind: String,
-    #[serde(default)]
-    pub at_compartment: Option<u64>,
-    #[serde(default)]
-    pub fields: BTreeMap<String, String>,
-}
+pub use crate::context_db::{ParsedEvent, ValidatedCompartment};
 
 /// A durable standing-question candidate for later primer generation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -329,30 +197,6 @@ pub struct ParsedCompartmentOutput {
     pub user_observations: Vec<UserObservationCandidate>,
     #[serde(default)]
     pub primer_candidates: Vec<PrimerCandidate>,
-}
-
-/// A compartment whose raw endpoints have been resolved to provider message ids.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ValidatedCompartment {
-    pub sequence: u64,
-    pub start_message: u64,
-    pub end_message: u64,
-    pub start_message_id: String,
-    pub end_message_id: String,
-    pub title: String,
-    pub content: String,
-    #[serde(default)]
-    pub p1: Option<String>,
-    #[serde(default)]
-    pub p2: Option<String>,
-    #[serde(default)]
-    pub p3: Option<String>,
-    #[serde(default)]
-    pub p4: Option<String>,
-    #[serde(default)]
-    pub importance: Option<u64>,
-    #[serde(default)]
-    pub episode_type: Option<String>,
 }
 
 /// The side-effect-free publish plan produced by validation.

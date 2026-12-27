@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OpenFlags};
 
-use crate::search::messages::Coverage;
+use crate::context_db::message_index::Coverage;
 
 const LIVE_RESERVED: usize = 2;
 const LIVE_LIMIT: usize = 4;
