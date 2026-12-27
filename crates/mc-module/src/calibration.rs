@@ -719,7 +719,33 @@ fn family_seed(provider: &str, model: &str) -> Option<&'static SeedEntry> {
     original.map(|(entry, _)| entry)
 }
 
+/// OpenCode 2's `claude-agent` provider passes on the names of Claude Code's
+/// own list. Beside full names it has short ones without a version, such as
+/// `opus`, `sonnet[1m]` or `default`. Each stands for a model of the current
+/// generation, and a name that names no family is counted as Opus. The plugin
+/// has the same rule (`claudeAgentModel`).
+fn claude_agent_key(key: &str) -> Option<String> {
+    let model = key.strip_prefix("claude-agent/")?;
+    if model.starts_with("claude-") {
+        return None;
+    }
+    let family = ["opus", "sonnet", "haiku", "fable"]
+        .into_iter()
+        .find(|family| model.starts_with(family))
+        .unwrap_or("opus");
+    let newest = seeds()
+        .iter()
+        .filter_map(|seed| lineage(seed.prefix.strip_prefix("anthropic/")?))
+        .filter(|(family, ..)| family.starts_with("claude-"))
+        .filter_map(|(_, version, _)| version.first().copied())
+        .max()?;
+    Some(format!("claude-agent/claude-{family}-{newest}"))
+}
+
 fn selected_seed(key: &str) -> (Option<&'static SeedEntry>, &'static str) {
+    if let Some(full) = claude_agent_key(key) {
+        return selected_seed(&full);
+    }
     let table = seeds();
     let direct = |key: &str| {
         table
@@ -1129,6 +1155,34 @@ mod tests {
             ),
             400000.0
         );
+    }
+
+    #[test]
+    fn the_short_names_of_claude_agent_are_current_claude_models() {
+        let ratios = |key: &str| {
+            let of = DecisionCalibration::for_model(Some(key));
+            (of.system_ratio, of.tools_ratio, of.prose_ratio, of.seeded)
+        };
+        for (short, full) in [
+            ("opus", "claude-opus-5-6"),
+            ("Sonnet", "claude-sonnet-5-6"),
+            ("sonnet[1m]", "claude-sonnet-5-6"),
+            ("haiku", "claude-haiku-5-5"),
+            ("fable", "claude-fable-5-2"),
+            ("default", "claude-opus-5-6"),
+            ("opusplan", "claude-opus-5-6"),
+        ] {
+            let short = ratios(&format!("claude-agent/{short}"));
+            assert_eq!(short, ratios(&format!("anthropic/{full}")), "{full}");
+            assert!(short.3 && short.1 > 1.5, "{full}");
+        }
+        // A full name keeps its own version; other providers' short names stay unknown.
+        assert_eq!(
+            ratios("claude-agent/claude-haiku-4-5"),
+            ratios("anthropic/claude-haiku-4-5")
+        );
+        assert_eq!(seed_source(Some("claude-agent/opus")), "model-id");
+        assert!(!DecisionCalibration::for_model(Some("other-relay/opus")).seeded);
     }
 
     #[test]
