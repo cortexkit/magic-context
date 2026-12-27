@@ -27,7 +27,7 @@ thread_local! {
     pub(crate) static AFTER_ENTRY_JOURNAL: RefCell<Option<MoveHook>> = const { RefCell::new(None) };
 }
 
-pub(crate) const PROGRESS_PREFIX: &str = "mode3_runner_move:";
+pub(crate) use crate::metadata_keys::runner_move::PROGRESS_PREFIX;
 
 #[cfg(test)]
 pub(super) fn before_final_fence() {

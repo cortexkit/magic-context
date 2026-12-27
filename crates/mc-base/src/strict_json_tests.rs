@@ -40,19 +40,3 @@ fn integral_numbers_become_the_exact_integer_and_nothing_else_changes() {
     assert_eq!(value["f"].as_u64(), Some(7));
     assert_eq!(value["g"], json!([0, "3.0"]));
 }
-
-/// The compiled packs read the same through the strict reader and the
-/// integer step as through `serde_json`: neither repeats a key or writes a
-/// number with a fraction.
-#[test]
-fn the_compiled_manifests_read_exactly_as_before() {
-    crate::memory_profile::embedded_packages(|name, ck, _| {
-        let mut strict = from_slice(ck).unwrap();
-        integral_numbers_as_integers(&mut strict);
-        assert_eq!(
-            strict,
-            serde_json::from_slice::<Value>(ck).unwrap(),
-            "{name}"
-        );
-    });
-}

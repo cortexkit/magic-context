@@ -321,8 +321,8 @@ fn not_summarized(session: &str, reaches: Option<&str>, request: &MoveRequest) -
     )
 }
 
-pub(crate) const FENCE_PREFIX: &str = "mode3_move:";
-pub(crate) const REKEY_PROGRESS_PREFIX: &str = "mode3_rekey:";
+pub(crate) use crate::metadata_keys::move_in::FENCE_PREFIX;
+pub(crate) use crate::metadata_keys::move_in::REKEY_PROGRESS_PREFIX;
 pub(crate) use runner::{
     progress_key as runner_progress_key, PROGRESS_PREFIX as RUNNER_PROGRESS_PREFIX,
 };

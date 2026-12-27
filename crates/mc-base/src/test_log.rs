@@ -125,14 +125,14 @@ impl Drop for Entered {
 /// per-session task that handles a session's notices and rides, for one) logs
 /// on this thread and is captured too. Lines logged on other threads (a
 /// `spawn_blocking` closure's, for one) are not.
-pub(crate) struct Capture {
+pub struct Capture {
     sink: Sink,
     /// `None` once the capture is stopped.
     entered: Option<Entered>,
 }
 
 /// Capture every line logged on this thread from here on.
-pub(crate) fn capture() -> Capture {
+pub fn capture() -> Capture {
     install();
     let sink = Sink::default();
     Capture {
@@ -143,42 +143,42 @@ pub(crate) fn capture() -> Capture {
 
 /// A capture sink that a test can pass to a worker and read after its work.
 #[derive(Clone)]
-pub(crate) struct ThreadLog(Sink);
+pub struct ThreadLog(Sink);
 
 impl ThreadLog {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         install();
         Self(Sink::default())
     }
 
-    pub(crate) fn enter(&self) -> impl Drop + use<> {
+    pub fn enter(&self) -> impl Drop + use<> {
         enter(&self.0)
     }
 
-    pub(crate) fn text(&self) -> String {
+    pub fn text(&self) -> String {
         String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
     }
 }
 
 impl Capture {
     /// Stop capturing; what was captured stays readable.
-    pub(crate) fn stop(&mut self) {
+    pub fn stop(&mut self) {
         self.entered = None;
     }
     /// Every line captured so far.
-    pub(crate) fn text(&self) -> String {
+    pub fn text(&self) -> String {
         String::from_utf8(self.sink.lock().unwrap().clone()).unwrap()
     }
 
     /// How many times `needle` occurs in what was captured so far.
-    pub(crate) fn count(&self, needle: &str) -> usize {
+    pub fn count(&self, needle: &str) -> usize {
         self.text().matches(needle).count()
     }
 }
 
 /// Run `body` and return what it returned and the lines it logged on this
 /// thread.
-pub(crate) fn logged<R>(body: impl FnOnce() -> R) -> (R, String) {
+pub fn logged<R>(body: impl FnOnce() -> R) -> (R, String) {
     let capture = capture();
     let result = body();
     (result, capture.text())
@@ -186,7 +186,7 @@ pub(crate) fn logged<R>(body: impl FnOnce() -> R) -> (R, String) {
 
 /// Await `body` and return its output and the lines logged on this thread
 /// while it was being polled, not while other tasks ran between its polls.
-pub(crate) async fn logged_async<F: Future>(body: F) -> (F::Output, String) {
+pub async fn logged_async<F: Future>(body: F) -> (F::Output, String) {
     install();
     let sink = Sink::default();
     let mut body = Box::pin(body);
@@ -202,7 +202,7 @@ pub(crate) async fn logged_async<F: Future>(body: F) -> (F::Output, String) {
 /// `log` with the elapsed milliseconds in Setup's completion line blanked, and
 /// without the lines about slow view builds, which only a busy machine writes:
 /// two runs of the same work log the same, but don't take the same time.
-pub(crate) fn without_timings(log: &str) -> String {
+pub fn without_timings(log: &str) -> String {
     static TIMING: std::sync::OnceLock<[regex::Regex; 2]> = std::sync::OnceLock::new();
     let [slow, setup] = TIMING.get_or_init(|| {
         [
@@ -301,7 +301,8 @@ mod tests {
     fn capture_source_has_no_other_subscriber() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut files = Vec::new();
-        let mut folders = vec![root.join("src"), root.join("tests")];
+        let module = root.join("../mc-module");
+        let mut folders = vec![root.join("src"), module.join("src"), module.join("tests")];
         while let Some(folder) = folders.pop() {
             for entry in std::fs::read_dir(&folder).unwrap() {
                 let path = entry.unwrap().path();

@@ -615,7 +615,7 @@ pub(crate) fn closed_chat(conn: &Connection, session: &str) -> rusqlite::Result<
 /// state of this computer's store: nothing shares, moves or deletes it with
 /// a chat, and the rollback to 113 removes it with the retire's other keys
 /// (`retire_%`).
-pub(crate) const UNKNOWN_MEMBER_KEY: &str = "retire_list_unknown_member";
+pub(crate) use crate::metadata_keys::retire::UNKNOWN_MEMBER_KEY;
 
 /// Record that a read of the list was unknown because of the member at
 /// `path` (its place only, never its value), with when it was first seen.
@@ -674,7 +674,7 @@ pub(crate) fn forget_unknown_member(conn: &Connection) -> rusqlite::Result<()> {
 }
 
 /// The key counting every write of a re-keying plan ([`crate::move_batches`]).
-pub(crate) const PLAN_EPOCH_KEY: &str = "retire_plan_epoch";
+pub(crate) use crate::metadata_keys::retire::PLAN_EPOCH_KEY;
 
 /// Count one write of a re-keying plan, in the plan's own transaction. A
 /// retire reads the count before it looks for a chat's holders and again in

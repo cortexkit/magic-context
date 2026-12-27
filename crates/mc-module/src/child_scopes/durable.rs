@@ -9,7 +9,7 @@ use subc_protocol::scope::{ScopeKind, ScopeRecord};
 
 use super::{Record, ScopeError, ScopeKey};
 
-pub(crate) const KEY_PREFIX: &str = "ck_mc_child_scopes:";
+pub(crate) use crate::metadata_keys::child_scopes::KEY_PREFIX;
 
 pub(super) struct OrdinaryStore {
     path: PathBuf,

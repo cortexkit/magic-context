@@ -3,9 +3,10 @@
 //! what is stored is found under the chat's current name.
 
 use super::*;
+use crate::base_joined_tests::storage_name_chat_tests as twins;
 use crate::search::background::run_indexer;
 use crate::search::messages::{self, IndexGeneration};
-use crate::storage_name::{chat_tests as twins, storage_of, StorageName, TABLES};
+use crate::storage_name::{storage_of, StorageName, TABLES};
 use cortexkit_role_compaction::view::EditOp;
 
 type Name = (&'static str, &'static str);

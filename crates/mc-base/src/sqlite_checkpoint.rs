@@ -25,13 +25,13 @@ pub fn open_context(path: &Path, flags: OpenFlags) -> rusqlite::Result<Connectio
     Ok(conn)
 }
 
-pub(crate) fn open_sessions(path: &Path, flags: OpenFlags) -> rusqlite::Result<Connection> {
+pub fn open_sessions(path: &Path, flags: OpenFlags) -> rusqlite::Result<Connection> {
     open(path, flags, StoreFile::Sessions)
 }
 
 /// A restore can acknowledge a commit before the next checkpoint. Request
 /// a drive-cache flush for the commit itself, then restore the serving policy.
-pub(crate) fn durable_commits<T, E: From<rusqlite::Error>>(
+pub fn durable_commits<T, E: From<rusqlite::Error>>(
     conn: &mut Connection,
     work: impl FnOnce(&mut Connection) -> Result<T, E>,
 ) -> Result<T, E> {
@@ -51,7 +51,7 @@ pub(crate) fn durable_commits<T, E: From<rusqlite::Error>>(
 /// If the backup had no waiting wrap-ups there may be no later write to
 /// sync that WAL, so use the connection's durable checkpoint on macOS.
 #[cfg(target_os = "macos")]
-pub(crate) fn flush_restored_session_upgrade(conn: &Connection) -> rusqlite::Result<()> {
+pub fn flush_restored_session_upgrade(conn: &Connection) -> rusqlite::Result<()> {
     let busy: i32 = conn.query_row("PRAGMA main.wal_checkpoint(FULL)", [], |row| row.get(0))?;
     if busy != 0 {
         return Err(rusqlite::Error::SqliteFailure(
@@ -85,7 +85,7 @@ fn restore_commits_request_full_sync_and_restore_the_serving_policy() {
 
 /// Open a closed database without creating SQLite sidecars. The caller must
 /// account for writers: immutable mode does not take SQLite's read locks.
-pub(crate) fn immutable(path: &Path) -> rusqlite::Result<Connection> {
+pub fn immutable(path: &Path) -> rusqlite::Result<Connection> {
     Connection::open_with_flags(
         immutable_uri(&in_real_folder(path))?,
         OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -126,11 +126,11 @@ fn in_real_folder(path: &Path) -> std::borrow::Cow<'_, Path> {
 
 /// The name [`immutable`] opens `path` under, for a statement that attaches
 /// the database to an open connection.
-pub(crate) fn immutable_uri(path: &Path) -> rusqlite::Result<String> {
+pub fn immutable_uri(path: &Path) -> rusqlite::Result<String> {
     read_uri(path, "immutable=1")
 }
 
-pub(crate) fn wal_reader_uri(path: &Path) -> rusqlite::Result<String> {
+pub fn wal_reader_uri(path: &Path) -> rusqlite::Result<String> {
     read_uri(path, "mode=ro")
 }
 
@@ -174,8 +174,8 @@ fn open(path: &Path, flags: OpenFlags, _store: StoreFile) -> rusqlite::Result<Co
     Ok(connection)
 }
 
-#[cfg(test)]
-pub(crate) fn assert_readback(connection: &Connection, kind: &str) {
+#[cfg(any(test, feature = "test-support"))]
+pub fn assert_readback(connection: &Connection, kind: &str) {
     #[cfg(target_os = "macos")]
     let expected = 1;
     #[cfg(not(target_os = "macos"))]
@@ -189,5 +189,15 @@ pub(crate) fn assert_readback(connection: &Connection, kind: &str) {
 }
 
 #[cfg(test)]
-#[path = "sqlite_checkpoint_tests.rs"]
-pub(crate) mod tests;
+#[test]
+fn checkpoint_policy_adds_exactly_one_statement_on_macos_and_none_elsewhere() {
+    for store in [StoreFile::Context, StoreFile::Sessions] {
+        assert_eq!(
+            checkpoint_pragma_statements("macos", store),
+            ["PRAGMA checkpoint_fullfsync=ON;"]
+        );
+        for os in ["linux", "windows", "freebsd", "ios"] {
+            assert!(checkpoint_pragma_statements(os, store).is_empty(), "{os}");
+        }
+    }
+}

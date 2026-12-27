@@ -132,7 +132,7 @@ pub(super) fn chat_deleted() -> String {
 /// The ids of deleted imported chats whose source was imported again: the
 /// source's record then names only the newer chat, and a late repeat of the
 /// earlier run must still not bring its chat back.
-pub(crate) const DELETED_CHAT_PREFIX: &str = "import_deleted_chat:";
+pub(crate) use crate::metadata_keys::import::DELETED_CHAT_PREFIX;
 
 /// Refuse a run into a chat that was deleted here, and a source whose chat is
 /// not deleted to its end. Otherwise the chat that the record names now, if

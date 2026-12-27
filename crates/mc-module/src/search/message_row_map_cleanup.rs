@@ -14,11 +14,11 @@ use crate::storage_name::{chat_stored_at, StorageId};
 #[path = "message_row_map_cleanup_tests.rs"]
 mod tests;
 
+use crate::context_db::message_index::{meta, SCANNED};
 pub(crate) use crate::context_migrations::storage_names_121::{
     DEFERRED, DEFERRED_END, RETRY, SCAN,
 };
-pub(crate) const REVISION: &str = "message_fts_rowid_cleanup_revision";
-use crate::context_db::message_index::{meta, SCANNED};
+pub(crate) use crate::metadata_keys::row_map_cleanup::REVISION;
 const PAGE: usize = 32;
 // Cover the ordinary store in one round without making upkeep unbounded.
 const PAGES_PER_ROUND: usize = 160;

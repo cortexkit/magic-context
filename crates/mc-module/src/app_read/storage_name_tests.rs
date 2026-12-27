@@ -2,7 +2,7 @@
 
 use super::tests::{fixture, key, replica};
 use super::*;
-use crate::storage_name::chat_tests::{entries, without_clock, Twins, LEFT, NOW};
+use crate::base_joined_tests::storage_name_chat_tests::{entries, without_clock, Twins, LEFT, NOW};
 
 fn replica_of(db: &crate::context_db::ContextDb) -> Replica {
     let conn = Connection::open_with_flags(&db.path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();

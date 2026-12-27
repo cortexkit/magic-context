@@ -8,11 +8,11 @@ use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 
 const PREFIX: &str = "mc-import-snapshot-";
-pub(crate) const SUFFIX: &str = ".db";
-pub(crate) const RANDOM_LEN: usize = 16;
+pub const SUFFIX: &str = ".db";
+pub const RANDOM_LEN: usize = 16;
 const SIDECARS: [&str; 4] = ["", "-journal", "-wal", "-shm"];
 
-pub(crate) fn location(module_path: &Path) -> io::Result<(PathBuf, String)> {
+pub fn location(module_path: &Path) -> io::Result<(PathBuf, String)> {
     let resolved = match module_path.canonicalize() {
         Ok(path) => path,
         Err(error) if error.kind() == io::ErrorKind::NotFound => module_path.to_owned(),
@@ -33,7 +33,7 @@ pub(crate) fn location(module_path: &Path) -> io::Result<(PathBuf, String)> {
 
 /// Whether this connection is open on a copy of an old store rather than on
 /// `mc.db`. The migrations run on both, and only `mc.db`'s are logged.
-pub(crate) fn is_copy(db: &Connection) -> bool {
+pub fn is_copy(db: &Connection) -> bool {
     db.path()
         .and_then(|path| Path::new(path).file_name())
         .and_then(|name| name.to_str())
@@ -41,7 +41,7 @@ pub(crate) fn is_copy(db: &Connection) -> bool {
 }
 
 /// Called once under the serving lock, before any import task can run.
-pub(crate) fn remove_leftovers(module_path: &Path) -> io::Result<()> {
+pub fn remove_leftovers(module_path: &Path) -> io::Result<()> {
     let (dir, prefix) = location(module_path)?;
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,

@@ -787,7 +787,7 @@ mod tests {
     #[test]
     fn differential_golden_matches_typescript_oracle() {
         let cases: Vec<GoldenCase> =
-            serde_json::from_str(include_str!("../testdata/caveman-golden.json"))
+            serde_json::from_str(include_str!("../../mc-module/testdata/caveman-golden.json"))
                 .expect("valid caveman golden");
         for case in cases {
             assert_eq!(
@@ -824,9 +824,10 @@ mod tests {
 
     #[test]
     fn language_neutral_golden_matches_typescript_oracle() {
-        let golden: LanguageGolden =
-            serde_json::from_str(include_str!("../testdata/caveman-language-golden.json"))
-                .expect("valid caveman language golden");
+        let golden: LanguageGolden = serde_json::from_str(include_str!(
+            "../../mc-module/testdata/caveman-language-golden.json"
+        ))
+        .expect("valid caveman language golden");
         assert!(golden.cases.len() > 60);
         for case in golden.cases {
             for level in [CavemanLevel::Lite, CavemanLevel::Full, CavemanLevel::Ultra] {
@@ -847,7 +848,7 @@ mod tests {
     #[test]
     fn english_word_rules_keep_the_english_golden_output() {
         let cases: Vec<GoldenCase> =
-            serde_json::from_str(include_str!("../testdata/caveman-golden.json"))
+            serde_json::from_str(include_str!("../../mc-module/testdata/caveman-golden.json"))
                 .expect("valid caveman golden");
         for case in cases {
             assert_eq!(

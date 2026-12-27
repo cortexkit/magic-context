@@ -29,7 +29,7 @@ pub(super) const KEEP_FAILED_MS: i64 = 14 * 24 * 60 * 60 * 1000;
 
 /// The metadata keys of the walk's position, one for each table: the last row
 /// it passed.
-pub(crate) const CURSOR: &str = "ck_mc_stored_text:";
+pub(crate) use crate::metadata_keys::stored_text::CURSOR;
 
 const SCAN_ROWS: usize = 200;
 const WRITE_HOLD: Duration = Duration::from_millis(25);

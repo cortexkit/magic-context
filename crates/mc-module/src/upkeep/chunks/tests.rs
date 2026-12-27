@@ -819,7 +819,7 @@ async fn upkeep_moves_the_vector_of_a_summary_without_messages_to_its_own_slot()
 /// its earlier name, exactly as its twin is.
 #[tokio::test]
 async fn a_chat_that_switched_harness_is_embedded_as_its_twin() {
-    use crate::storage_name::chat_tests::{Twins, NOW, PROJECT};
+    use crate::base_joined_tests::storage_name_chat_tests::{Twins, NOW, PROJECT};
     let twins = Twins::new();
     let (provider, inputs) = endpoint(Box::new(|| {})).await;
     let mut saved = Vec::new();
@@ -1324,7 +1324,7 @@ pub(crate) async fn embedded(
     name: (&str, &str),
     summaries: i64,
 ) -> (usize, Vec<Vec<String>>, Vec<String>) {
-    use crate::storage_name::chat_tests::PROJECT;
+    use crate::base_joined_tests::storage_name_chat_tests::PROJECT;
     let (provider, inputs) = endpoint(Box::new(|| {})).await;
     let report = run_project_scoped(
         db,

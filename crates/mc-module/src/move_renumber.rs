@@ -1492,7 +1492,7 @@ fn checksum(messages: &[HostMessage]) -> String {
 /// the rewrite moves the ranges of its table (see `Rewrite::ranges`).
 const PARKED_ORDINAL: i64 = 1 << 40;
 
-pub(crate) const PROGRESS_PREFIX: &str = "mode3_renumber:";
+pub(crate) use crate::metadata_keys::move_renumber::PROGRESS_PREFIX;
 
 pub fn record_key(harness: &str, session: &str) -> String {
     format!("{PROGRESS_PREFIX}{harness}:{session}")

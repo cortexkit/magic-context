@@ -66,6 +66,7 @@
     "memory_render_sim_tests": "rest",
     "memory_tool": "rest",
     "memory_writes": "db",
+    "metadata_keys": "db",
     "model_family": "base",
     "module": "rest",
     "move_batches": "rest",

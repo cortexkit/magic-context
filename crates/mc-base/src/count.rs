@@ -29,7 +29,7 @@ impl Counter {
 
     pub fn count(self, text: &str) -> u64 {
         let _timing = crate::notice_cost_timing::span("counter.count");
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         BYTES_COUNTED.set(BYTES_COUNTED.get() + text.len() as u64);
         match self.family {
             Some(family) => cortexkit_tokens::count(family, text)
@@ -60,8 +60,8 @@ impl Counter {
         self.family
     }
 
-    #[cfg(test)]
-    pub(crate) fn estimated_for_model(model_key: Option<&str>) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn estimated_for_model(model_key: Option<&str>) -> Self {
         Self {
             family: None,
             calibration: DecisionCalibration::for_model(model_key),
@@ -69,22 +69,22 @@ impl Counter {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     /// How many bytes of text [`Counter::count`] was given on this thread.
-    pub(crate) static BYTES_COUNTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub static BYTES_COUNTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// A piece's token count and a hash of the text it was counted on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Counted {
+pub struct Counted {
     pub tokens: u64,
     pub text: u64,
 }
 
 /// The hash a count is kept with. Counts live only in memory, so the
 /// standard library's hasher, fixed within a build, is enough.
-pub(crate) fn text_hash(text: &str) -> u64 {
+pub fn text_hash(text: &str) -> u64 {
     use std::hash::Hasher;
     let mut hasher = std::hash::DefaultHasher::new();
     hasher.write(text.as_bytes());
@@ -96,7 +96,7 @@ pub(crate) fn text_hash(text: &str) -> u64 {
 /// and used again only for that same text, so a changed text is counted
 /// afresh, and per token family, since each counts differently.
 #[derive(Debug)]
-pub(crate) struct KeptCounts<K>(Mutex<HashMap<(Option<Family>, K), Counted>>);
+pub struct KeptCounts<K>(Mutex<HashMap<(Option<Family>, K), Counted>>);
 
 impl<K> Default for KeptCounts<K> {
     fn default() -> Self {
@@ -106,7 +106,7 @@ impl<K> Default for KeptCounts<K> {
 
 impl<K: Eq + Hash> KeptCounts<K> {
     /// The tokens of `text`, the text `key` has now.
-    pub(crate) fn count(&self, counter: Counter, key: K, text: &str) -> u64 {
+    pub fn count(&self, counter: Counter, key: K, text: &str) -> u64 {
         let key = (counter.family, key);
         let hash = text_hash(text);
         let kept = self.lock().get(&key).copied();

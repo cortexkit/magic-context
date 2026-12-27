@@ -136,12 +136,12 @@ fn media(file: &FileMedia) -> u64 {
     }
 }
 
-#[cfg(test)]
-mod tests {
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod tests {
     use super::*;
-    use crate::index::Index;
     use cortexkit_role_compaction::part::Delivered;
-    use cortexkit_role_compaction::read::{Entry, Role};
+    #[cfg(test)]
     use cortexkit_role_compaction::tokens::TokenCount;
 
     fn tool(counts: Option<PartTokens>) -> Part {
@@ -191,7 +191,7 @@ mod tests {
         assert_eq!(removed_by_summary(&text), 3);
     }
 
-    fn with_rides(counts: Option<PartTokens>, rides: Vec<Delivered>) -> Part {
+    pub fn with_rides(counts: Option<PartTokens>, rides: Vec<Delivered>) -> Part {
         let mut part = tool(counts);
         let PartBody::Tool(body) = &mut part.body else {
             unreachable!()
@@ -200,7 +200,7 @@ mod tests {
         part
     }
 
-    fn result(part: &Part) -> u64 {
+    pub fn result(part: &Part) -> u64 {
         let PartBody::Tool(body) = &part.body else {
             unreachable!()
         };
@@ -276,37 +276,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn ride_counts_in_another_family_are_estimated() {
-        let part = with_rides(
-            None,
-            vec![Delivered::new("sender", "ride").with_tokens(TokenCount::new(9))],
-        );
-        let mut index = Index::default();
-        index.extend_counted(
-            [Entry::new(1, "m1", Role::Assistant, 0, vec![part])],
-            Some("family-a"),
-        );
-        assert_eq!(result(&index.entries()[0].parts[0]), 1009);
-        index.extend_counted([], Some("family-b"));
-        let part = &index.entries()[0].parts[0];
-        assert_eq!(super::part(part), 1008);
-        assert_eq!(result(part), 1001);
-    }
-
-    #[test]
-    fn ride_counts_without_a_family_are_estimated() {
-        let part = with_rides(
-            None,
-            vec![Delivered::new("sender", "ride").with_tokens(TokenCount::new(9))],
-        );
-        let mut index = Index::default();
-        index.extend([Entry::new(1, "m1", Role::Assistant, 0, vec![part])]);
-        let part = &index.entries()[0].parts[0];
-        assert_eq!(super::part(part), 1008);
-        assert_eq!(result(part), 1001);
     }
 
     #[test]

@@ -13,7 +13,7 @@ fn script() -> &'static Regex {
     })
 }
 
-pub(crate) fn has_cjk_phrase(term: &str) -> bool {
+pub fn has_cjk_phrase(term: &str) -> bool {
     let mut previous_end = None;
     script()
         .find_iter(term)
@@ -22,7 +22,7 @@ pub(crate) fn has_cjk_phrase(term: &str) -> bool {
 
 /// Separate every CJK character, including at a change of script. FTS5 treats
 /// the separator as a token boundary; quoting several tokens makes a phrase.
-pub(crate) fn cjk_split(text: &str) -> Cow<'_, str> {
+pub fn cjk_split(text: &str) -> Cow<'_, str> {
     if text.is_ascii() {
         return Cow::Borrowed(text);
     }
@@ -54,7 +54,7 @@ pub(crate) fn cjk_split(text: &str) -> Cow<'_, str> {
 
 /// Indexed text must not be used for display, hashing or embedding until its
 /// search-only boundaries are removed.
-pub(crate) fn original(text: &str) -> Cow<'_, str> {
+pub fn original(text: &str) -> Cow<'_, str> {
     if text.contains(SEPARATOR) {
         Cow::Owned(text.replace(SEPARATOR, ""))
     } else {
@@ -63,14 +63,14 @@ pub(crate) fn original(text: &str) -> Cow<'_, str> {
 }
 
 // Original U+2063 characters are indistinguishable from inserted separators.
-pub(crate) fn restore(mut text: String) -> String {
+pub fn restore(mut text: String) -> String {
     if text.contains(SEPARATOR) {
         text.retain(|ch| ch != SEPARATOR);
     }
     text
 }
 
-pub(crate) fn register(conn: &Connection) -> rusqlite::Result<()> {
+pub fn register(conn: &Connection) -> rusqlite::Result<()> {
     conn.create_scalar_function(
         "mc_cjk_split",
         1,

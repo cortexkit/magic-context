@@ -391,7 +391,7 @@ pub(crate) fn search_source_rows(
 
 pub(crate) const SEARCH_SKIP_ROWS: &str = "SELECT key,value FROM schema_migrations_meta
     WHERE key>=?1 AND key<?2 ORDER BY key";
-pub(crate) const SEARCH_SKIP_PREFIX: &str = "message_index_skip:";
+pub(crate) use crate::metadata_keys::move_batches::SEARCH_SKIP_PREFIX;
 
 pub(crate) fn search_skip_bounds(session: &str) -> (String, String) {
     let prefix = format!("{SEARCH_SKIP_PREFIX}[{}", serde_json::json!(session));
@@ -1137,7 +1137,7 @@ pub(crate) fn release_progress_names(
     Ok(())
 }
 
-pub(crate) const BATCH_PREFIX: &str = "mode3_batch:";
+pub(crate) use crate::metadata_keys::move_batches::BATCH_PREFIX;
 
 fn batch_key(key: &str, index: usize) -> String {
     format!("{BATCH_PREFIX}{key}:{index:08}")

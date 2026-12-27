@@ -29,7 +29,7 @@ impl PersonFacingTool {
 /// answer is a decision of the person or of the agent's lead. Nothing else in
 /// the chat holds it, and an agent that lost it asks again or, worse, decides
 /// against it.
-pub(crate) fn is_person_facing(tool: &ToolPart) -> bool {
+pub fn is_person_facing(tool: &ToolPart) -> bool {
     PersonFacingTool::named(&tool.name).is_some() || asks_a_question(tool)
 }
 
@@ -46,14 +46,14 @@ fn asks_a_question(tool: &ToolPart) -> bool {
     name.eq_ignore_ascii_case("question") || name.eq_ignore_ascii_case("AskUserQuestion")
 }
 
-pub(crate) enum Format {
+pub enum Format {
     Words,
     Transcript,
 }
 
 /// The words the agent composed, even if sending failed or has not finished.
 /// Only the transcript decorates them with references; search indexes the words.
-pub(crate) fn spoken_text(tool: &ToolPart, format: Format) -> Option<String> {
+pub fn spoken_text(tool: &ToolPart, format: Format) -> Option<String> {
     let kind = PersonFacingTool::named(&tool.name)?;
     let input = tool.input.parse();
     let words = |key| {

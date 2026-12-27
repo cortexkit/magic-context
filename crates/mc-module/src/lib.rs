@@ -53,31 +53,33 @@ pub mod app_read;
 /// What each child session ck-mc starts is for, for Astrocyte's spend
 /// attribution.
 pub(crate) mod attribution;
+#[cfg(test)]
+mod base_joined_tests;
 /// Which stage of a slow view build took how long.
-pub(crate) mod build_timing;
+pub(crate) use mc_base::build_timing;
 pub mod bus;
-mod bus_subject;
-mod byte_text;
-pub mod calibration;
+pub(crate) use mc_base::bus_subject;
+pub(crate) use mc_base::byte_text;
+pub use mc_base::calibration;
 pub mod catalog;
 mod catalog_definition;
 #[cfg(test)]
 mod category_names_tests;
 pub mod causes;
-pub mod caveman;
+pub use mc_base::caveman;
 pub mod child_scopes;
 mod chunk_embedding;
-mod cjk;
+pub(crate) use mc_base::cjk;
 pub mod client;
 pub mod clock_note;
 pub mod config;
-pub mod content_language;
+pub use mc_base::content_language;
 pub mod context_db;
 pub(crate) mod context_migrations;
 pub mod context_read;
 pub mod context_store_startup;
-pub mod count;
-mod cron;
+pub use mc_base::count;
+pub(crate) use mc_base::cron;
 mod diagnostics_findings;
 pub(crate) mod docs_proposals;
 pub mod doctor;
@@ -88,7 +90,7 @@ pub mod embedding;
 /// Following Entorhinal's change markers over the bus.
 pub(crate) mod entorhinal_changes;
 pub mod expand;
-mod git_command;
+pub(crate) use mc_base::git_command;
 /// The `mc-harness-switch/v1` service: prefrontal checks and moves a chat's
 /// memory to another harness on this computer.
 pub mod harness_switch;
@@ -102,14 +104,14 @@ pub mod import;
 pub mod index;
 pub mod injection;
 /// What a panic in work on a task of its own leaves behind.
-mod job_panic;
-pub mod js_text;
+pub(crate) use mc_base::job_panic;
+pub use mc_base::js_text;
 pub mod keeper_protect;
 pub mod lanes;
 /// Moving the 0.49 plugin's project rows to Entorhinal's project ids.
 pub(crate) mod legacy_projects;
-mod log_findings;
-mod markup;
+pub(crate) use mc_base::log_findings;
+pub(crate) use mc_base::markup;
 pub mod memory;
 /// The memory categories a session's profile declares.
 pub mod memory_categories;
@@ -134,16 +136,17 @@ pub(crate) mod memory_render;
 mod memory_render_sim_tests;
 pub mod memory_tool;
 pub mod memory_writes;
-mod model_family;
+mod metadata_keys;
+pub(crate) use mc_base::model_family;
 pub mod module;
 mod move_batches;
 pub mod move_in;
 pub mod move_renumber;
 pub(crate) mod moved_numbers;
 pub mod mural;
-pub mod neutral;
+pub use mc_base::neutral;
 pub mod notes;
-pub mod notice_cost_timing;
+pub use mc_base::notice_cost_timing;
 pub mod nudges;
 pub mod pass;
 pub mod pre_user;
@@ -168,42 +171,42 @@ pub mod run_ends;
 pub mod runner_capabilities;
 pub mod search;
 #[cfg(any(test, feature = "context-db-timing"))]
-pub mod search_write_timing;
+pub use mc_base::search_write_timing;
 /// One module process serves a store pair at a time.
-pub mod serving_lock;
+pub use mc_base::serving_lock;
 pub mod session;
 #[doc(hidden)]
 pub mod spend;
-mod spoken;
-pub(crate) mod sqlite_checkpoint;
+pub(crate) use mc_base::spoken;
+pub(crate) use mc_base::sqlite_checkpoint;
 /// What a module process does, in order, before it serves.
 pub mod start;
 mod stop_session;
 pub mod store;
 mod store_text;
-mod strict_json;
+pub(crate) use mc_base::strict_json;
 pub mod summary;
-mod synapse_catalog;
+pub(crate) use mc_base::synapse_catalog;
 #[cfg(test)]
 mod thalamus_media_samples_tests;
-pub mod thread_protection;
+pub use mc_base::thread_protection;
 #[cfg(test)]
 mod thread_protection_tests;
-mod tls;
-pub mod tokens;
-mod tool_output;
-pub mod tool_timing;
+pub(crate) use mc_base::tls;
+pub use mc_base::tokens;
+pub(crate) use mc_base::tool_output;
+pub use mc_base::tool_timing;
 pub mod transport;
 pub mod upkeep;
 mod user_commands;
 pub mod vault;
 pub mod view_builder;
-mod wall_clock;
+pub(crate) use mc_base::wall_clock;
 #[cfg(windows)]
-mod windows_file;
+pub(crate) use mc_base::windows_file;
 pub mod workspace;
 pub(crate) mod workspace_members;
-mod write_lock_timing;
+pub(crate) use mc_base::write_lock_timing;
 
 /// Magic Context's module id, as runners and core name it.
 pub const MODULE_ID: &str = "magic-context";
@@ -213,24 +216,24 @@ pub const MODULE_ID: &str = "magic-context";
 /// kept here, next to the module id, so a rename touches both.
 pub const MODULE_DISPLAY_NAME: &str = "Context and Memory Manager";
 
-pub mod engram_catalog;
+pub use mc_base::engram_catalog;
 #[cfg(test)]
 mod log_manifest_tests;
 #[cfg(test)]
 mod pre_tool_hook_tests;
-pub mod private_permissions;
+pub use mc_base::private_permissions;
 #[cfg(test)]
 mod sealed_pairs_tests;
-mod snapshot_paths;
+pub(crate) use mc_base::snapshot_paths;
 #[cfg(test)]
 pub(crate) mod sql_work;
 #[cfg(test)]
 mod stopped_reply_tests;
-pub mod storage_name;
-pub mod storage_paths;
-mod storage_values;
+pub use mc_base::storage_name;
+pub use mc_base::storage_paths;
+pub(crate) use mc_base::storage_values;
 #[cfg(test)]
-pub(crate) mod test_log;
+pub(crate) use mc_base::test_log;
 
 /// The version line ck-mc reports: its package version, and the commit it
 /// was built from when the build set `MC_BUILD_SHA`.

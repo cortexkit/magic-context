@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use super::journal::{Contents, MovingState};
 
-pub(crate) const PREFIX: &str = "outgoing_hold:";
+pub(crate) use crate::metadata_keys::outgoing::PREFIX;
 pub(crate) const END: &str = "outgoing_hold;";
 const GROUP: usize = 32;
 const VERSION: u8 = 1;

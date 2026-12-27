@@ -5,10 +5,10 @@ use std::path::{Path, PathBuf};
 
 use cortexkit_paths::{EnvSource, SystemEnv};
 
-pub(crate) const MODULE_DIR: &str = "magic-context";
+pub const MODULE_DIR: &str = "magic-context";
 pub const CONTEXT_DB: &str = "mc.db";
-pub(crate) const PREVIOUS_CONTEXT_DB: &str = "context.db";
-pub(crate) const SESSION_DB: &str = "sessions.db";
+pub const PREVIOUS_CONTEXT_DB: &str = "context.db";
+pub const SESSION_DB: &str = "sessions.db";
 
 pub fn context_db_path() -> Result<PathBuf, String> {
     let path = resolve_context_db_path(&SystemEnv, std::env::home_dir)?;
@@ -53,7 +53,7 @@ fn resolve_old_context_db_path(env: &impl EnvSource) -> Result<PathBuf, String> 
 
 /// Paths can alias even when only their parents canonicalize, or when their
 /// names differ but the filesystem resolves both to the same file.
-pub(crate) fn same_store_file(left: &Path, right: &Path) -> io::Result<bool> {
+pub fn same_store_file(left: &Path, right: &Path) -> io::Result<bool> {
     fn canonical_parent(path: &Path) -> io::Result<Option<PathBuf>> {
         let name = path
             .file_name()
@@ -137,7 +137,7 @@ fn refuse_previous_store(current: &Path) -> Result<(), String> {
 }
 
 // Count a dangling link as present; creating a new store must not hide it.
-pub(crate) fn store_file_exists(path: &Path) -> Result<bool, String> {
+pub fn store_file_exists(path: &Path) -> Result<bool, String> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -246,7 +246,7 @@ fn resolve_context_db_path(
 
 /// The shared data root, if the environment identifies one. Store-specific
 /// overrides do not move the rest of CortexKit's data.
-pub(crate) fn cortexkit_data_root() -> Option<PathBuf> {
+pub fn cortexkit_data_root() -> Option<PathBuf> {
     cortexkit_paths::cortexkit_data_dir().ok()
 }
 

@@ -6,50 +6,50 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 #[path = "diagnostics_findings/events.rs"]
-pub(crate) mod events;
+pub mod events;
 
-pub(crate) const DEFAULT_WINDOW_MS: i64 = 21_600_000;
-pub(crate) const MAX_WINDOW_MS: i64 = 604_800_000;
-pub(crate) const MAX_RESPONSE_BYTES: usize = 65_536;
-pub(crate) const VIEW_REFUSED: &str = "view_refused";
-pub(crate) const INDEX_FAILURES: &str = "index_write_failures";
+pub const DEFAULT_WINDOW_MS: i64 = 21_600_000;
+pub const MAX_WINDOW_MS: i64 = 604_800_000;
+pub const MAX_RESPONSE_BYTES: usize = 65_536;
+pub const VIEW_REFUSED: &str = "view_refused";
+pub const INDEX_FAILURES: &str = "index_write_failures";
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Severity {
+pub enum Severity {
     Warn,
     Error,
 }
 
 #[derive(Serialize)]
-pub(crate) struct Finding {
-    pub(crate) check: &'static str,
-    pub(crate) key: String,
-    pub(crate) severity: Severity,
-    pub(crate) count: usize,
-    pub(crate) first_seen_ms: i64,
-    pub(crate) last_seen_ms: i64,
-    pub(crate) summary: String,
-    pub(crate) samples: Vec<Value>,
-    pub(crate) hint: &'static str,
+pub struct Finding {
+    pub check: &'static str,
+    pub key: String,
+    pub severity: Severity,
+    pub count: usize,
+    pub first_seen_ms: i64,
+    pub last_seen_ms: i64,
+    pub summary: String,
+    pub samples: Vec<Value>,
+    pub hint: &'static str,
 }
 
 #[derive(Serialize)]
-pub(crate) struct Coverage {
-    pub(crate) since_ms: i64,
-    pub(crate) truncated: bool,
+pub struct Coverage {
+    pub since_ms: i64,
+    pub truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) chats_omitted: Option<usize>,
+    pub chats_omitted: Option<usize>,
 }
 
 #[derive(Serialize)]
-pub(crate) struct Reply {
-    pub(crate) generated_at_ms: i64,
-    pub(crate) window_ms: i64,
-    pub(crate) findings: Vec<Finding>,
-    pub(crate) coverage: BTreeMap<&'static str, Coverage>,
+pub struct Reply {
+    pub generated_at_ms: i64,
+    pub window_ms: i64,
+    pub findings: Vec<Finding>,
+    pub coverage: BTreeMap<&'static str, Coverage>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) findings_omitted: Option<usize>,
+    pub findings_omitted: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -58,7 +58,7 @@ struct Body<'a> {
 }
 
 impl Reply {
-    pub(crate) fn new(now: i64, window_ms: i64) -> Self {
+    pub fn new(now: i64, window_ms: i64) -> Self {
         Self {
             generated_at_ms: now,
             window_ms,
@@ -68,7 +68,7 @@ impl Reply {
         }
     }
 
-    pub(crate) fn unavailable(&mut self, check: &'static str, hint: &'static str) {
+    pub fn unavailable(&mut self, check: &'static str, hint: &'static str) {
         self.findings.push(Finding {
             check: "evidence_unavailable",
             key: check.into(),
@@ -85,7 +85,7 @@ impl Reply {
         });
     }
 
-    pub(crate) fn into_bytes(mut self) -> Vec<u8> {
+    pub fn into_bytes(mut self) -> Vec<u8> {
         for finding in &mut self.findings {
             if let Some((cut, _)) = finding.summary.char_indices().nth(400) {
                 finding.summary.truncate(cut);
@@ -129,24 +129,24 @@ impl Reply {
     }
 }
 
-pub(crate) fn now_ms() -> i64 {
+pub fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |time| time.as_millis().min(i64::MAX as u128) as i64)
 }
 
-pub(crate) fn at(ms: i64) -> String {
+pub fn at(ms: i64) -> String {
     chrono::DateTime::from_timestamp_millis(ms).map_or_else(
         || ms.to_string(),
         |time| time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
     )
 }
 
-pub(crate) fn key(parts: &[&str]) -> String {
+pub fn key(parts: &[&str]) -> String {
     serde_json::to_string(parts).expect("string keys serialize")
 }
 
-pub(crate) fn bounded_id(id: &str) -> String {
+pub fn bounded_id(id: &str) -> String {
     use sha2::{Digest, Sha256};
     if id.len() <= 256 {
         id.into()
@@ -156,15 +156,15 @@ pub(crate) fn bounded_id(id: &str) -> String {
 }
 
 #[derive(Default)]
-pub(crate) struct Series {
-    pub(crate) count: usize,
-    pub(crate) first: i64,
-    pub(crate) last: i64,
-    pub(crate) samples: Vec<Value>,
+pub struct Series {
+    pub count: usize,
+    pub first: i64,
+    pub last: i64,
+    pub samples: Vec<Value>,
 }
 
 impl Series {
-    pub(crate) fn add(&mut self, at_ms: i64, sample: impl FnOnce() -> Value) {
+    pub fn add(&mut self, at_ms: i64, sample: impl FnOnce() -> Value) {
         if self.count == 0 {
             self.first = at_ms;
             self.last = at_ms;
@@ -177,7 +177,7 @@ impl Series {
         }
     }
 
-    pub(crate) fn finding(
+    pub fn finding(
         self,
         check: &'static str,
         key: String,
@@ -198,7 +198,7 @@ impl Series {
         }
     }
 
-    pub(crate) fn coverage(&mut self, since_ms: i64) {
+    pub fn coverage(&mut self, since_ms: i64) {
         self.samples[0]["coverage_since_ms"] = json!(since_ms);
     }
 }

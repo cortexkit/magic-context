@@ -1,0 +1,50 @@
+[package]
+name = "mc-base"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[features]
+context-db-timing = []
+notice-cost-timing = ["nix/resource", "nix/time"]
+test-support = ["dep:tracing-subscriber", "tokio/process"]
+
+[dependencies]
+chrono = { workspace = true }
+cortexkit-paths = { workspace = true }
+cortexkit-role-compaction = { workspace = true }
+cortexkit-role-tool-provider = { workspace = true }
+# Asks the computer's own certificate list when the built-in one doesn't know
+# an issuer, and finds the proxy in the computer's network settings (`tls.rs`).
+cortexkit-tls = "=0.1.4"
+cortexkit-tokens = { workspace = true }
+mc-tokenizer = { workspace = true }
+regex = { workspace = true }
+reqwest = { workspace = true }
+rusqlite = { workspace = true, features = ["functions", "hooks"] }
+rustls = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+subc-os = { workspace = true }
+subc-protocol = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { version = "0.3", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true, features = ["time"] }
+
+[target.'cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))'.dependencies]
+sha2 = { workspace = true, features = ["asm"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem", "Win32_System_SystemInformation"] }
+
+[dev-dependencies]
+filetime = { workspace = true }
+futures-util = { workspace = true, features = ["async-await"] }
+tokio = { workspace = true, features = ["process", "test-util"] }
+tracing-subscriber = "0.3"

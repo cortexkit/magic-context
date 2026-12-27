@@ -3,7 +3,7 @@ use std::path::Path;
 
 use rusqlite::Connection;
 
-use super::*;
+use crate::storage_name::*;
 
 fn store() -> Connection {
     crate::context_db::ContextDb::fresh_in_memory()
@@ -210,11 +210,11 @@ fn only_known_files_name_the_tables_that_keep_a_storage_name() {
     let mut seen = BTreeSet::new();
     for file in files {
         let name = crate::embedded_text_tests::relative_name(&root, &file);
-        if crate::sqlite_checkpoint::tests::fixture_source(&name) {
+        if crate::base_joined_tests::sqlite_checkpoint_tests::fixture_source(&name) {
             continue;
         }
         let source = crate::embedded_text_tests::source_text(&file);
-        let texts = crate::sqlite_checkpoint::tests::production_strings(&source);
+        let texts = crate::base_joined_tests::sqlite_checkpoint_tests::production_strings(&source);
         for text in texts.iter().filter(|text| named.is_match(text)) {
             // Argument and reply members called `tags`, not the table.
             if text == "\"tags\""
@@ -256,7 +256,7 @@ fn only_known_files_name_the_tables_that_keep_a_storage_name() {
 /// switch, its rows can't be given to another name.
 #[test]
 fn an_id_two_harnesses_use_is_nobodys_storage_name() {
-    use super::chat_tests::entries;
+    use super::storage_name_chat_tests::entries;
     use crate::search::messages::index;
     let new = ("broca", "new");
     for (first, second) in [(("pi", "a"), ("codex", "a")), (("codex", "a"), ("pi", "a"))] {

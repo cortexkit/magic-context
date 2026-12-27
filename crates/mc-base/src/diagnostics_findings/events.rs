@@ -14,11 +14,11 @@ const MAX_EVENTS: usize = 2_000;
 const VIEW_HINT: &str = "Look for ‘runner refused a view’ or ‘render_failed’ in the Magic Context log for a sampled chat and view version.";
 const INDEX_HINT: &str = "Look for ‘updating the background search index failed’ in the Magic Context log for a sampled chat.";
 
-pub(crate) struct Events {
+pub struct Events {
     views: Mutex<Views>,
     index: Mutex<Ring<Subject>>,
-    #[cfg(test)]
-    pub(crate) test_now: Option<i64>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub test_now: Option<i64>,
 }
 
 impl Default for Events {
@@ -125,28 +125,28 @@ struct Views {
 }
 
 impl Events {
-    pub(crate) fn new(started: i64) -> Self {
+    pub fn new(started: i64) -> Self {
         Self {
             views: Mutex::new(Views {
                 ring: Ring::new(started),
                 ongoing: HashMap::new(),
             }),
             index: Mutex::new(Ring::new(started)),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             test_now: None,
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn at_test_time(now: i64) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn at_test_time(now: i64) -> Self {
         Self {
             test_now: Some(now),
             ..Self::new(now)
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_findings(&self) -> Value {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_findings(&self) -> Value {
         let mut reply = Reply::new(
             self.test_now.expect("fixed diagnostics clock"),
             DEFAULT_WINDOW_MS,
@@ -156,24 +156,18 @@ impl Events {
     }
 
     fn observed_at(&self) -> i64 {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(now) = self.test_now {
             return now;
         }
         now_ms()
     }
 
-    pub(crate) fn view_refused(&self, chat: &SessionRef, version: u64, refusal: &ViewRefusal) {
+    pub fn view_refused(&self, chat: &SessionRef, version: u64, refusal: &ViewRefusal) {
         self.record_refusal(self.observed_at(), chat, version, refusal);
     }
 
-    pub(crate) fn record_refusal(
-        &self,
-        at: i64,
-        chat: &SessionRef,
-        version: u64,
-        refusal: &ViewRefusal,
-    ) {
+    pub fn record_refusal(&self, at: i64, chat: &SessionRef, version: u64, refusal: &ViewRefusal) {
         let Ok(mut views) = self.views.lock() else {
             return;
         };
@@ -207,11 +201,11 @@ impl Events {
         );
     }
 
-    pub(crate) fn view_accepted(&self, chat: &SessionRef) {
+    pub fn view_accepted(&self, chat: &SessionRef) {
         self.recover(chat, None);
     }
 
-    pub(crate) fn view_applied(&self, chat: &SessionRef, version: u64) {
+    pub fn view_applied(&self, chat: &SessionRef, version: u64) {
         self.recover(chat, Some(version));
     }
 
@@ -240,11 +234,11 @@ impl Events {
         views.ongoing.remove(&chat);
     }
 
-    pub(crate) fn index_write_failed(&self, chat: &SessionRef, code: &'static str) {
+    pub fn index_write_failed(&self, chat: &SessionRef, code: &'static str) {
         self.record_index_failure(self.observed_at(), chat, code);
     }
 
-    pub(crate) fn record_index_failure(&self, at: i64, chat: &SessionRef, code: &'static str) {
+    pub fn record_index_failure(&self, at: i64, chat: &SessionRef, code: &'static str) {
         if let Ok(mut ring) = self.index.lock() {
             ring.push(
                 Entry {
@@ -285,7 +279,7 @@ fn refusal_code(refusal: &ViewRefusal) -> &'static str {
     }
 }
 
-pub(crate) fn collect(events: Option<&Events>, reply: &mut Reply) {
+pub fn collect(events: Option<&Events>, reply: &mut Reply) {
     let now = reply.generated_at_ms;
     let window = reply.window_ms;
     if let Some((coverage, entries)) =

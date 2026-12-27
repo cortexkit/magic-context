@@ -226,6 +226,6 @@ fn holder(file: &mut File) -> Option<String> {
     (!pid.is_empty() && pid.bytes().all(|byte| byte.is_ascii_digit())).then(|| pid.to_owned())
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[path = "serving_lock_tests.rs"]
-pub(crate) mod tests;
+pub mod tests;

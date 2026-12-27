@@ -5,16 +5,16 @@ use std::time::{Duration, Instant};
 
 use rusqlite::{hooks::Wal, Connection, TransactionBehavior};
 
-pub(crate) struct Timing {
-    pub(crate) held: Duration,
-    pub(crate) commit: Duration,
+pub struct Timing {
+    pub held: Duration,
+    pub commit: Duration,
     #[cfg(any(test, feature = "context-db-timing"))]
-    pub(crate) search_sample: Option<crate::search_write_timing::Elapsed>,
+    pub search_sample: Option<crate::search_write_timing::Elapsed>,
 }
 
 /// Own an immediate transaction for one write. `commit` includes any automatic
 /// checkpoint I/O; `held` ends when SQLite releases the writer lock.
-pub(crate) fn immediate<T>(
+pub fn immediate<T>(
     conn: &mut Connection,
     write: impl FnOnce(&Connection) -> rusqlite::Result<T>,
 ) -> rusqlite::Result<(T, Timing)> {

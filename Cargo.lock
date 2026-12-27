@@ -2083,6 +2083,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "mc-base"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "cortexkit-paths",
+ "cortexkit-role-compaction",
+ "cortexkit-role-tool-provider",
+ "cortexkit-tls",
+ "cortexkit-tokens",
+ "filetime",
+ "futures-util",
+ "mc-tokenizer",
+ "nix",
+ "regex",
+ "reqwest",
+ "rusqlite",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subc-os",
+ "subc-protocol",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "mc-mock-runner"
 version = "0.1.0"
 dependencies = [
@@ -2136,7 +2166,6 @@ dependencies = [
  "cortexkit-role-tool-provider-conformance",
  "cortexkit-role-user-commands",
  "cortexkit-test-support",
- "cortexkit-tls",
  "cortexkit-tokens",
  "cortexkit-windows-program-info",
  "dhat",
@@ -2144,6 +2173,7 @@ dependencies = [
  "fusiform-protocol",
  "futures-util",
  "iana-time-zone",
+ "mc-base",
  "mc-mock-runner",
  "mc-tokenizer",
  "md5",
@@ -2170,7 +2200,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
- "tracing-subscriber",
  "unicode-normalization",
  "webpki-roots 1.0.12",
  "windows-sys 0.61.2",

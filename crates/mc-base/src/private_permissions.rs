@@ -82,7 +82,7 @@ fn move_flags(replace: bool) -> u32 {
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
-pub(crate) fn rename_write_through(temporary: &Path, path: &Path, replace: bool) -> io::Result<()> {
+pub fn rename_write_through(temporary: &Path, path: &Path, replace: bool) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
 

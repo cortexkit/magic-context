@@ -6,113 +6,8 @@ use std::collections::BTreeMap;
 
 use rusqlite::{params, Connection};
 
-use crate::{move_batches, move_in, move_renumber};
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Class {
-    MoveRecord,
-    Session,
-    IndexSkip,
-    TagOwner,
-    Compartment,
-    Kept,
-    TransientMove,
-    OutgoingHold,
-    Retire,
-    Global,
-}
-
-use Class::*;
-
-// Prefixes end in a colon; other entries are exact singleton keys. Shared
-// store openers in unit-test builds reject unclassified writes. Ad hoc raw
-// connections and CLI subprocesses are outside that guard. The standalone
-// plugin and CLI keys are classed from their known writers, not guarded at
-// runtime: a new family is left untouched and counted by `ck doctor`.
-const FAMILIES: &[(&str, Class)] = &[
-    // The 0.49 plugin and CLI read this as a stand-down marker. They refuse
-    // the module's newer store schema, so the marker can go with the chat.
-    (move_in::FENCE_PREFIX, MoveRecord),
-    (move_in::RUNNER_PROGRESS_PREFIX, MoveRecord),
-    (move_renumber::PROGRESS_PREFIX, MoveRecord),
-    (move_in::REKEY_PROGRESS_PREFIX, MoveRecord),
-    // The harness switch's own record of a move it started, beside the
-    // mover's fence for the same old chat name: the new chat's runner,
-    // harness and session id and the list's checksum, no chat text. It goes
-    // with that fence; one left alone by a crash before the mover's first
-    // write has no fence to own it and stays (counted, never deleted).
-    (crate::harness_switch::RECORD_PREFIX, MoveRecord),
-    ("agent_data_install:", Kept), // Receiver recovery receipt, not chat text.
-    (move_batches::BATCH_PREFIX, TransientMove), // May contain staged chat text.
-    (crate::agent_data::outgoing::PREFIX, OutgoingHold),
-    ("retire_plan:", Retire),
-    ("retire_scrub:", Retire),
-    (super::rows::PLAN_EPOCH_KEY, Retire),
-    (super::rows::UNKNOWN_MEMBER_KEY, Retire),
-    // Ids of an erased chat, for the discard still to ask Engram for.
-    (super::rows::ERASED_DISCARD_PREFIX, Retire),
-    // The id of a deleted chat, which no late import may bring back.
-    (crate::import::DELETED_CHAT_PREFIX, Retire),
-    ("ck_mc_chunk_cursor:", Global),
-    (crate::summary::two_pass::stored_text::CURSOR, Global),
-    (crate::child_scopes::STORE_KEY_PREFIX, Global),
-    (crate::context_migrations::cjk_117::CURSOR, Global),
-    (
-        crate::context_migrations::summary_search_123::CURSOR,
-        Global,
-    ),
-    (crate::search::messages::row_map::CLEANUP_DONE, Global),
-    (crate::search::messages::row_map::cleanup::SCAN, Global),
-    (crate::search::messages::row_map::cleanup::RETRY, Global),
-    (crate::search::messages::row_map::cleanup::REVISION, Global),
-    (crate::search::messages::row_map::cleanup::DEFERRED, Global),
-    ("replica_hub_not_set_up", Global),
-    ("replica_join_history_unreadable", Global),
-    ("replica_routine_skips", Global),
-    // The nightly task kinds of the last memory pack install ck-mc
-    // acknowledged, for the settings it declares. No chat data.
-    (crate::memory_profile::TASK_KINDS_RECORD_KEY, Global),
-    // Standalone plugin keys (including families the Rust mover can update).
-    (move_batches::SEARCH_SKIP_PREFIX, IndexSkip),
-    ("retrospective_activity:", Session),
-    ("pi_rich_text_rows_settled_at:", Session),
-    ("tag_revision:", Session),
-    ("tag_identity_revision:", Session),
-    ("tag_revision_owner:", TagOwner),
-    ("legacy_ck_tag_import:", Session),
-    ("pi_identity_fold_guards:", Session),
-    ("hidden_child:", Session),
-    ("chunk_embed_windows:", Compartment),
-    ("chunk_embed_backoff:", Compartment),
-    ("retrospective_activity_backfill:", Global),
-    ("memory_migration_5cat:", Global),
-    ("tool_definition_measurements:windowed_since", Global),
-    ("v22_legacy_compartment_boundary", Global),
-    ("v22_legacy_memory_backfill", Global),
-    ("v22_legacy_memory_backfill_cursor", Global),
-    ("install_instance_id", Global),
-    ("tag_revision_incarnation", Global),
-    // Store-wide cache stamps from the plugin: random revisions, no chat data.
-    ("chunk_scope_repair_revision", Global),
-    ("chunk_scope_repair_binding_revision", Global),
-    ("chunk_scope_repair_row_revision", Global),
-    ("dreamer_tick_last_failure", Global),
-    ("opencode2_hidden_children:", Global),
-    ("opencode2_hidden_children_cleanup_complete", Global),
-    ("v87_opencode2_relabel", Global),
-];
-
-fn names(class: Class) -> impl Iterator<Item = &'static str> {
-    FAMILIES
-        .iter()
-        .filter_map(move |&(name, kind)| (class == kind).then_some(name))
-}
-
-fn class(key: &str) -> Option<Class> {
-    FAMILIES.iter().find_map(|&(name, class)| {
-        (key == name || (name.ends_with(':') && key.starts_with(name))).then_some(class)
-    })
-}
+use crate::metadata_keys::{class, names, Class::*};
+use crate::move_batches;
 
 pub(crate) fn move_families() -> [&'static str; 5] {
     names(MoveRecord)
@@ -245,5 +140,4 @@ pub(crate) fn erase_range(
 mod tests;
 
 #[cfg(test)]
-#[path = "metadata_test_guard.rs"]
-pub(crate) mod test_guard;
+pub(crate) use crate::metadata_keys::test_guard;

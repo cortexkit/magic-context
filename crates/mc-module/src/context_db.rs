@@ -643,8 +643,7 @@ impl ContextDb {
         let mut connection = connection;
         #[cfg(test)]
         if establish_wal {
-            connection =
-                crate::harness_switch::rehearsal_tests::timing::attach_on_open(connection, path);
+            connection = test_open_hooks::attach_on_open(connection, path);
         }
         let mut found = live_schema_version(&connection)
             .map_err(|error| format!("mc.db {}: {error}", path.display()))?;
@@ -1702,6 +1701,10 @@ impl ContextDb {
         self.timing.recorder()
     }
 }
+
+#[cfg(test)]
+#[path = "context_db_test_open_hooks.rs"]
+pub mod test_open_hooks;
 
 #[cfg(test)]
 mod tests {

@@ -359,7 +359,7 @@ mod tests {
     /// The descriptor's exact published bytes. A change here is a change to what
     /// Engram backs up, so it must be made on purpose and reviewed as such. The
     /// same file is what Engram's `catalog_check` example validates.
-    const PINNED_CATALOG: &str = include_str!("../testdata/engram-catalog.json");
+    const PINNED_CATALOG: &str = include_str!("../../mc-module/testdata/engram-catalog.json");
 
     fn parsed() -> serde_json::Value {
         serde_json::from_slice(&catalog_bytes()).expect("the catalog is valid JSON")

@@ -1,20 +1,7 @@
 use std::path::Path;
 
-use super::{assert_readback, checkpoint_pragma_statements, StoreFile};
 use crate::context_db::ContextDb;
-
-#[test]
-fn checkpoint_policy_adds_exactly_one_statement_on_macos_and_none_elsewhere() {
-    for store in [StoreFile::Context, StoreFile::Sessions] {
-        assert_eq!(
-            checkpoint_pragma_statements("macos", store),
-            ["PRAGMA checkpoint_fullfsync=ON;"]
-        );
-        for os in ["linux", "windows", "freebsd", "ios"] {
-            assert!(checkpoint_pragma_statements(os, store).is_empty(), "{os}");
-        }
-    }
-}
+use crate::sqlite_checkpoint::assert_readback;
 
 #[test]
 fn checkpoint_flush_readback_for_context_openers() {

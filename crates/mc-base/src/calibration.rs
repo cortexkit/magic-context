@@ -599,7 +599,7 @@ fn neutral_ratio() -> f64 {
     1.0
 }
 
-pub(crate) const SEEDS_JSON: &str = include_str!(
+pub const SEEDS_JSON: &str = include_str!(
     "../../../packages/plugin/src/hooks/magic-context/tokenizer-calibration-seeds.json"
 );
 

@@ -7,14 +7,14 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
 };
 
-pub(crate) struct FileInformation {
-    pub(crate) attributes: u32,
-    pub(crate) identity: (u32, u64),
-    pub(crate) len: u64,
+pub struct FileInformation {
+    pub attributes: u32,
+    pub identity: (u32, u64),
+    pub len: u64,
 }
 
 impl FileInformation {
-    pub(crate) fn is_regular(&self) -> bool {
+    pub fn is_regular(&self) -> bool {
         self.attributes
             & (FILE_ATTRIBUTE_DEVICE | FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
             == 0
@@ -22,7 +22,7 @@ impl FileInformation {
 }
 
 #[allow(unsafe_code)]
-pub(crate) fn information(file: &File) -> io::Result<FileInformation> {
+pub fn information(file: &File) -> io::Result<FileInformation> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: the borrowed File keeps the handle live and info is writable for
     // the duration of the call. Query the handle so a rename or replacement

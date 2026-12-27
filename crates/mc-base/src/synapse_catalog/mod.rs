@@ -46,7 +46,7 @@ fn plain_module_id(id: &str) -> bool {
 /// applies; `None` when it is absent or usable.
 /// A value with `{env:}` or `{file:}` in it is checked only once expanded,
 /// by the setting's reader, and is not named here.
-pub(crate) fn module_note(user: &Value, setting: &str) -> Option<String> {
+pub fn module_note(user: &Value, setting: &str) -> Option<String> {
     let value = user.get(setting)?.get("module")?;
     let usable = match value {
         Value::Null => true,
@@ -63,18 +63,18 @@ pub(crate) fn module_note(user: &Value, setting: &str) -> Option<String> {
 }
 
 /// A task default names one lane, not a model family or a backend preference.
-pub(crate) fn default_row<'a>(rows: &'a [Value], task: &str) -> Option<&'a Value> {
+pub fn default_row<'a>(rows: &'a [Value], task: &str) -> Option<&'a Value> {
     let mut defaults = rows.iter().filter(|row| row["default_for_task"] == task);
     let row = defaults.next()?;
     defaults.next().is_none().then_some(row)
 }
 
 /// An empty catalog does not say whether the engine supports default marks.
-pub(crate) fn unmarked(rows: &[Value]) -> bool {
+pub fn unmarked(rows: &[Value]) -> bool {
     !rows.is_empty() && rows.iter().all(|row| !row["default_for_task"].is_string())
 }
 
-pub(crate) fn report_unmarked(module: &str) {
+pub fn report_unmarked(module: &str) {
     static LOGGED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
     if LOGGED
         .lock()
@@ -86,7 +86,7 @@ pub(crate) fn report_unmarked(module: &str) {
 }
 
 /// `models.catalog` diagnostics use a model family ID, not a serving lane ID.
-pub(crate) fn model_family<'a>(lane: &'a str, backends: &[&str]) -> &'a str {
+pub fn model_family<'a>(lane: &'a str, backends: &[&str]) -> &'a str {
     lane.rsplit_once('-')
         .filter(|(_, suffix)| backends.contains(suffix))
         .map_or(lane, |(family, _)| family)
@@ -94,7 +94,7 @@ pub(crate) fn model_family<'a>(lane: &'a str, backends: &[&str]) -> &'a str {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 /// The reason a wanted model has no admitted lane.
-pub(crate) enum Cause {
+pub enum Cause {
     /// No specific cause; carries a runnable lane's self-check state if known.
     General(Option<String>),
     NotInstalled,
@@ -104,7 +104,7 @@ pub(crate) enum Cause {
 /// Explain an answered listing with no admitted lane. Returns `General(None)`
 /// on a refused or timed-out lookup, a deadline already passed, or a reply
 /// without a recognizable entry for the model.
-pub(crate) async fn diagnose<E>(
+pub async fn diagnose<E>(
     request: impl Future<Output = Result<Value, E>>,
     deadline: Instant,
     model: &str,
@@ -160,7 +160,7 @@ fn from_catalog(reply: &Value, model: &str, order: &[&str]) -> Option<Cause> {
 }
 
 /// Compare the full reasons when deduplicating; only the log field is capped.
-pub(crate) fn log_backends(reasons: &str) -> &str {
+pub fn log_backends(reasons: &str) -> &str {
     reasons
         .char_indices()
         .nth(200)
@@ -174,7 +174,7 @@ mod tests {
     #[test]
     fn a_real_not_installed_entry_takes_precedence_over_runnable_backends() {
         let sample: Value = serde_json::from_str(include_str!(
-            "../../testdata/synapse-models-list-v1/macos-models-catalog.json"
+            "../../../mc-module/testdata/synapse-models-list-v1/macos-models-catalog.json"
         ))
         .unwrap();
         assert_eq!(

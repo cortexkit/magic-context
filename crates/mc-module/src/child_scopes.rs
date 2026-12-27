@@ -14,7 +14,8 @@
 //! the scope it was created with, and a sync that omits that scope ends it.
 
 mod durable;
-pub(crate) use durable::KEY_PREFIX as STORE_KEY_PREFIX;
+#[cfg(test)]
+use durable::KEY_PREFIX as STORE_KEY_PREFIX;
 
 use std::collections::BTreeMap;
 use std::path::Path;

@@ -9,11 +9,11 @@ use cortexkit_role_compaction::read::{Entry, Role, SessionRef};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 
-use super::tests::switch;
-use super::*;
+use super::storage_name_tests::switch;
 use crate::context_db::ContextDb;
 use crate::search::messages::{self, IndexGeneration};
 use crate::search::{self, lab, sources::Semantic};
+use crate::storage_name::*;
 
 /// The name the chat had before the switch, and its name now. The apps' test
 /// replica serves the second one.

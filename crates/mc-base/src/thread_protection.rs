@@ -27,7 +27,7 @@ use std::io;
 /// Protect the calling thread (see [`subc_os::protect_current_thread`]).
 /// Call it before the thread does any work.
 pub fn protect_current_thread() -> io::Result<()> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     CALLS.with(|calls| calls.set(calls.get() + 1));
     subc_os::protect_current_thread()
 }
@@ -61,13 +61,13 @@ pub fn protect_or_abort(thread: &str) {
 
 // How many times this thread called `protect_current_thread`: the tests check
 // that each thread a runtime starts makes the call exactly once.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// How many times the calling thread has called [`protect_current_thread`].
-#[cfg(test)]
-pub(crate) fn calls_on_this_thread() -> u32 {
+#[cfg(any(test, feature = "test-support"))]
+pub fn calls_on_this_thread() -> u32 {
     CALLS.with(std::cell::Cell::get)
 }

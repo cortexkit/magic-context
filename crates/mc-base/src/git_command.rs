@@ -6,21 +6,17 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// How long one git command may run before it is killed.
-pub(crate) const GIT_TIMEOUT: Duration = Duration::from_secs(30);
+pub const GIT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Output past this many bytes is a failure, not a truncated answer.
 const GIT_MAX_OUTPUT: usize = 64 * 1024 * 1024;
 
-pub(crate) fn is_commit(text: &str) -> bool {
+pub fn is_commit(text: &str) -> bool {
     text.len() == 40 && text.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 /// Run git in `root` and return what it prints, or why it failed, killing
 /// it after `timeout`.
-pub(crate) fn run_git_within(
-    root: &Path,
-    args: &[&str],
-    timeout: Duration,
-) -> Result<String, String> {
+pub fn run_git_within(root: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
     let output = run_git_output(root, args, timeout)?;
     if output.code != Some(0) {
         return Err(output.stderr.trim().chars().take(500).collect());
@@ -29,7 +25,7 @@ pub(crate) fn run_git_within(
 }
 
 /// What a git command that ran to its end printed, and how it exited.
-pub(crate) struct GitOutput {
+pub struct GitOutput {
     /// Its exit code; `None` when a signal ended it.
     pub code: Option<i32>,
     pub stdout: String,
@@ -40,11 +36,7 @@ pub(crate) struct GitOutput {
 /// started, runs past `timeout` or prints more than [`GIT_MAX_OUTPUT`];
 /// otherwise what it printed and its exit code, whatever that is, for a
 /// command whose exit code is its answer (`git grep -q`).
-pub(crate) fn run_git_output(
-    root: &Path,
-    args: &[&str],
-    timeout: Duration,
-) -> Result<GitOutput, String> {
+pub fn run_git_output(root: &Path, args: &[&str], timeout: Duration) -> Result<GitOutput, String> {
     let output = run_git_raw_output(root, args, timeout)?;
     Ok(GitOutput {
         code: output.code,
@@ -54,7 +46,7 @@ pub(crate) fn run_git_output(
 }
 
 /// A successful git command's stdout without decoding paths as UTF-8.
-pub(crate) fn run_git_bytes(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+pub fn run_git_bytes(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     let output = run_git_raw_output(root, args, GIT_TIMEOUT)?;
     if output.code != Some(0) {
         return Err(output.stderr.trim().chars().take(500).collect());
@@ -66,7 +58,7 @@ pub(crate) fn run_git_bytes(root: &Path, args: &[&str]) -> Result<Vec<u8>, Strin
 /// only its first `max` bytes and one more, which shows the caller that there
 /// was more. An answer over the limit is refused, and holding all of it until
 /// then would cost as much memory as the child cares to print.
-pub(crate) fn keep_output(pipe: &mut impl Read, max: usize) -> Vec<u8> {
+pub fn keep_output(pipe: &mut impl Read, max: usize) -> Vec<u8> {
     let mut kept = Vec::new();
     let _ = pipe.by_ref().take(max as u64 + 1).read_to_end(&mut kept);
     let _ = std::io::copy(pipe, &mut std::io::sink());

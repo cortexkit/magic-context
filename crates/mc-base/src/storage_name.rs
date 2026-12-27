@@ -27,7 +27,7 @@
 use rusqlite::{params, Connection, OptionalExtension};
 
 /// The tables whose rows keep their chat's storage name.
-pub(crate) const TABLES: [&str; 4] = [
+pub const TABLES: [&str; 4] = [
     "message_history_fts",
     "message_fts_rowid_map",
     "message_history_source",
@@ -47,7 +47,7 @@ impl StorageId {
     }
 
     /// An id read from a row of one of [`TABLES`].
-    pub(crate) fn stored(session: String) -> Self {
+    pub fn stored(session: String) -> Self {
         Self(session)
     }
 
@@ -107,11 +107,11 @@ impl StorageName {
     }
 }
 
-pub(crate) const STORAGE_NAMES: &str = "chat_storage_names";
+pub const STORAGE_NAMES: &str = "chat_storage_names";
 
-const MAPPED: &str = "SELECT storage_session_id, storage_harness FROM chat_storage_names
+pub const MAPPED: &str = "SELECT storage_session_id, storage_harness FROM chat_storage_names
     WHERE session_id = ?1 AND harness = ?2";
-const HOLDS_ANOTHER_CHAT: &str =
+pub const HOLDS_ANOTHER_CHAT: &str =
     "SELECT EXISTS(SELECT 1 FROM chat_storage_names WHERE storage_session_id = ?1)";
 
 /// Where the rows of the chat `harness`/`session` are, or `None` when that
@@ -165,7 +165,7 @@ pub fn current_of(
 
 /// [`current_of`] for a row of a table without a harness column. `None` when
 /// no mapping names the id, so its rows belong to the chat of that id.
-pub(crate) fn chat_stored_at(
+pub fn chat_stored_at(
     conn: &Connection,
     id: &StorageId,
 ) -> rusqlite::Result<Option<(String, String)>> {
@@ -181,7 +181,7 @@ pub(crate) fn chat_stored_at(
 /// harness, for the deletes and checks that cover a whole chat id: the
 /// storage id of each of its mappings, and the id itself unless another chat
 /// is stored there.
-pub(crate) fn ids_of_chat(conn: &Connection, session: &str) -> rusqlite::Result<Vec<StorageId>> {
+pub fn ids_of_chat(conn: &Connection, session: &str) -> rusqlite::Result<Vec<StorageId>> {
     let mut ids: Vec<StorageId> = conn
         .prepare_cached(
             "SELECT DISTINCT storage_session_id FROM chat_storage_names WHERE session_id = ?1",
@@ -210,7 +210,7 @@ pub(crate) fn ids_of_chat(conn: &Connection, session: &str) -> rusqlite::Result<
 /// above can name messages the chat no longer has. A harness switch, which
 /// compares a chat with its rows, asks this for every chat; a search or a
 /// date asks [`rows_through`].
-pub(crate) fn clean_through(conn: &Connection, name: &StorageName) -> rusqlite::Result<i64> {
+pub fn clean_through(conn: &Connection, name: &StorageName) -> rusqlite::Result<i64> {
     let dirty: Option<i64> = conn
         .prepare_cached(
             "SELECT dirty_floor_ordinal FROM message_history_index WHERE session_id = ?1",
@@ -231,7 +231,7 @@ pub(crate) fn clean_through(conn: &Connection, name: &StorageName) -> rusqlite::
 /// A chat that never switched has no limit: a mark can stand there for good,
 /// because the old plugin sets it before a write and only opening the chat
 /// again clears it, and its rows are its own messages all the same.
-pub(crate) fn rows_through(conn: &Connection, name: &StorageName) -> rusqlite::Result<i64> {
+pub fn rows_through(conn: &Connection, name: &StorageName) -> rusqlite::Result<i64> {
     if name.switched {
         clean_through(conn, name)
     } else {
@@ -241,7 +241,7 @@ pub(crate) fn rows_through(conn: &Connection, name: &StorageName) -> rusqlite::R
 
 /// [`rows_through`] for a reader that knows only the stored id. Some of them
 /// also read stores that were never upgraded.
-pub(crate) fn rows_through_id(conn: &Connection, id: &StorageId) -> rusqlite::Result<i64> {
+pub fn rows_through_id(conn: &Connection, id: &StorageId) -> rusqlite::Result<i64> {
     if !store_has_names(conn)? {
         return Ok(i64::MAX);
     }
@@ -269,7 +269,7 @@ pub fn store_has_names(conn: &Connection) -> rusqlite::Result<bool> {
     .query_row([], |row| row.get(0))
 }
 
-pub(crate) fn refused(why: String) -> rusqlite::Error {
+pub fn refused(why: String) -> rusqlite::Error {
     rusqlite::Error::SqliteFailure(
         rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT),
         Some(why),
@@ -349,7 +349,7 @@ pub fn set(tx: &Connection, current: (&str, &str), storage: &StorageName) -> rus
 /// harness switch has looked at every row before, in its check
 /// ([`rows_of_another_harness`]). `session_meta` is no evidence: the plugin
 /// can create a chat's row there without saying its harness.
-pub(crate) fn other_harness_at(
+pub fn other_harness_at(
     conn: &Connection,
     current: (&str, &str),
     storage: &StorageName,
@@ -387,10 +387,7 @@ pub(crate) fn other_harness_at(
 
 /// [`other_harness_at`] by reading every message and tag stored under the
 /// name, for a caller that holds no lock.
-pub(crate) fn rows_of_another_harness(
-    conn: &Connection,
-    storage: &StorageName,
-) -> rusqlite::Result<bool> {
+pub fn rows_of_another_harness(conn: &Connection, storage: &StorageName) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM message_history_source WHERE session_id = ?1 AND harness <> ?2)
              OR EXISTS(SELECT 1 FROM tags WHERE session_id = ?1 AND harness <> ?2)",
@@ -411,15 +408,7 @@ pub fn clear(tx: &Connection, current: (&str, &str)) -> rusqlite::Result<()> {
 
 /// Remove every mapping of the chat id `session`, in the transaction that
 /// ends the delete of the whole id. Returns how many there were.
-pub(crate) fn clear_chat_id(tx: &Connection, session: &str) -> rusqlite::Result<usize> {
+pub fn clear_chat_id(tx: &Connection, session: &str) -> rusqlite::Result<usize> {
     tx.prepare_cached("DELETE FROM chat_storage_names WHERE session_id = ?1")?
         .execute([session])
 }
-
-#[cfg(test)]
-#[path = "storage_name_tests.rs"]
-pub(crate) mod tests;
-
-#[cfg(test)]
-#[path = "storage_name_chat_tests.rs"]
-pub(crate) mod chat_tests;

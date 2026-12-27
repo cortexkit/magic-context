@@ -1,5 +1,6 @@
 //! The serving lock's lifetime and contention between real processes.
 
+#[cfg(test)]
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
@@ -25,10 +26,10 @@ async fn serving_lock_holder_child() {
     let _ = parent.read_exact(&mut [0]);
 }
 
-pub(crate) struct Holder(Child);
+pub struct Holder(Child);
 
 impl Holder {
-    pub(crate) fn pid(&self) -> u32 {
+    pub fn pid(&self) -> u32 {
         self.0.id()
     }
 }
@@ -42,7 +43,7 @@ impl Drop for Holder {
 
 /// Start a real lock holder and wait for its acquisition. Keep the returned
 /// connection open until the contender has tried the lock.
-pub(crate) async fn start_holder(db: &std::path::Path) -> (Holder, TcpStream) {
+pub async fn start_holder(db: &std::path::Path) -> (Holder, TcpStream) {
     let ready = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let child = Command::new(std::env::current_exe().unwrap())
         .args([

@@ -753,7 +753,7 @@ fn move_record(
 
 /// The start of the key of the service's own record of a move it started,
 /// in mc.db's `schema_migrations_meta`, beside the mover's records.
-pub const RECORD_PREFIX: &str = "mc_harness_switch:";
+pub use crate::metadata_keys::harness_switch::RECORD_PREFIX;
 
 /// The key of the service's record for the old chat `harness`/`session`,
 /// spelled as the mover's own key for that chat

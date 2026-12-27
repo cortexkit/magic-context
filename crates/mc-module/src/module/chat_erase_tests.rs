@@ -252,7 +252,7 @@ async fn project_removal_goes_by_the_project_a_chat_is_set_up_in_now() {
             conn,
             "opencode",
             "no-summary",
-            &crate::storage_name::chat_tests::entries(1..=3),
+            &crate::base_joined_tests::storage_name_chat_tests::entries(1..=3),
         )
         .unwrap();
     });
@@ -316,7 +316,7 @@ async fn project_removal_goes_by_the_project_a_chat_is_set_up_in_now() {
             .unwrap();
         assert_eq!(kept, ["moves-on", "went-on"]);
         assert_eq!(
-            crate::storage_name::chat_tests::rows_of(conn, "no-summary"),
+            crate::base_joined_tests::storage_name_chat_tests::rows_of(conn, "no-summary"),
             0
         );
     });
@@ -1223,7 +1223,7 @@ fn chat_erase_index_only_evidence_uses_rowids() {
 /// rows stored under that earlier name.
 #[tokio::test(start_paused = true)]
 async fn chat_erase_follows_a_chat_through_its_harness_switch() {
-    use crate::storage_name::chat_tests::{rows_of, Twins, LEFT, NOW};
+    use crate::base_joined_tests::storage_name_chat_tests::{rows_of, Twins, LEFT, NOW};
     let twins = Twins::new();
     twins.moved.with_connection(|conn| {
         conn.execute(
@@ -1277,7 +1277,7 @@ async fn chat_erase_follows_a_chat_through_its_harness_switch() {
 /// harness, and one of the session it left takes none of them.
 #[tokio::test]
 async fn project_removal_follows_a_chat_through_its_harness_switch() {
-    use crate::storage_name::chat_tests::{rows_of, Twins, LEFT, NOW, PROJECT};
+    use crate::base_joined_tests::storage_name_chat_tests::{rows_of, Twins, LEFT, NOW, PROJECT};
     for removed in [NOW, LEFT] {
         let twins = Twins::new();
         let db = &twins.moved;
@@ -1347,7 +1347,7 @@ async fn project_removal_follows_a_chat_through_its_harness_switch() {
 /// a storage name. An erase of either is refused, and both keep their words.
 #[tokio::test(start_paused = true)]
 async fn chat_erase_leaves_two_chats_that_share_an_id_alone() {
-    use crate::storage_name::chat_tests::{entries, rows_of};
+    use crate::base_joined_tests::storage_name_chat_tests::{entries, rows_of};
     use crate::storage_name::{set, StorageName};
     let dir = tempfile::tempdir().unwrap();
     let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();

@@ -62,18 +62,18 @@ fn thread_cpu() -> Option<Duration> {
     None
 }
 
-pub(crate) struct Clock {
+pub struct Clock {
     started: Instant,
     cpu: Option<Duration>,
 }
 
-pub(crate) struct Elapsed {
+pub struct Elapsed {
     held: Duration,
     cpu: Option<Duration>,
 }
 
 impl Clock {
-    pub(crate) fn start() -> Option<Self> {
+    pub fn start() -> Option<Self> {
         RECORDING.with_borrow_mut(|out| {
             let out = out.as_mut()?;
             out.replay_rows = 0;
@@ -85,7 +85,7 @@ impl Clock {
         })
     }
 
-    pub(crate) fn stop(self) -> Elapsed {
+    pub fn stop(self) -> Elapsed {
         Elapsed {
             held: self.started.elapsed(),
             cpu: self
@@ -97,7 +97,7 @@ impl Clock {
 }
 
 impl Elapsed {
-    pub(crate) fn save(self, phase: &'static str, rows: usize, text_bytes: usize) {
+    pub fn save(self, phase: &'static str, rows: usize, text_bytes: usize) {
         let Self { held, cpu } = self;
         RECORDING.with_borrow_mut(|out| {
             out.as_mut().unwrap().samples.push(Sample {
@@ -110,7 +110,7 @@ impl Elapsed {
         });
     }
 
-    pub(crate) fn save_replay(self, phase: &'static str) {
+    pub fn save_replay(self, phase: &'static str) {
         let (rows, bytes) = RECORDING.with_borrow(|out| {
             let out = out.as_ref().unwrap();
             (out.replay_rows, out.replay_bytes)
@@ -119,7 +119,7 @@ impl Elapsed {
     }
 }
 
-pub(crate) fn replay_write(rows: usize, bytes: usize) {
+pub fn replay_write(rows: usize, bytes: usize) {
     RECORDING.with_borrow_mut(|out| {
         if let Some(out) = out {
             out.replay_rows += rows;

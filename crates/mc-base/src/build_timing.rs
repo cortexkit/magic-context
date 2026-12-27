@@ -43,7 +43,7 @@ struct Record {
 
 /// Record the build that `session` starts now on this thread. A record still
 /// held there is of a view nobody saved, and goes.
-pub(crate) fn begin(session: &SessionRef) {
+pub fn begin(session: &SessionRef) {
     RECORD.set(Some(Record {
         session: session.clone(),
         began: Instant::now(),
@@ -55,7 +55,7 @@ pub(crate) fn begin(session: &SessionRef) {
 
 /// The build ended. One without a view is over, and logged when it was slow;
 /// one with a view goes on until the view is saved ([`saved`]).
-pub(crate) fn built(op: &'static str, view: Option<&View>) {
+pub fn built(op: &'static str, view: Option<&View>) {
     let Some(view) = view else {
         if let Some(record) = RECORD.take() {
             record.log(op, Instant::now());
@@ -72,7 +72,7 @@ pub(crate) fn built(op: &'static str, view: Option<&View>) {
 /// `session`'s view `version` was saved, or given up: the time since it was
 /// built is the save's, and the build is logged when it was slow. Without a
 /// version, any view built for `session`.
-pub(crate) fn saved(op: &'static str, session: &SessionRef, version: Option<u64>) {
+pub fn saved(op: &'static str, session: &SessionRef, version: Option<u64>) {
     let record = RECORD.with_borrow_mut(|record| {
         record.take_if(|record| {
             record.session == *session
@@ -91,7 +91,7 @@ pub(crate) fn saved(op: &'static str, session: &SessionRef, version: Option<u64>
 }
 
 /// One stage of a build, until it is dropped.
-pub(crate) struct Stage {
+pub struct Stage {
     name: &'static str,
     /// When the build it belongs to began.
     of: Option<Instant>,
@@ -100,7 +100,7 @@ pub(crate) struct Stage {
 
 /// Time the enclosing block as stage `name` of the build recorded on this
 /// thread, and as a span of the opt-in notice measurement.
-pub(crate) fn stage(name: &'static str) -> Stage {
+pub fn stage(name: &'static str) -> Stage {
     let of = RECORD.with_borrow_mut(|record| {
         let record = record.as_mut().filter(|record| record.built.is_none())?;
         record.open.push((Instant::now(), Duration::ZERO));
@@ -198,8 +198,8 @@ impl Record {
 
 /// Tests only: make the build recorded on this thread look as if it began
 /// `earlier` sooner, so a slow one needs no waiting.
-#[cfg(test)]
-pub(crate) fn begun_earlier(earlier: Duration) {
+#[cfg(any(test, feature = "test-support"))]
+pub fn begun_earlier(earlier: Duration) {
     RECORD.with_borrow_mut(|record| {
         record.as_mut().expect("a recorded build").began -= earlier;
     });
@@ -207,8 +207,8 @@ pub(crate) fn begun_earlier(earlier: Duration) {
 
 /// Tests only: every stage so far of the build whose view waits for its
 /// save, those under a millisecond included, in microseconds.
-#[cfg(test)]
-pub(crate) fn stages_of_the_built_view() -> String {
+#[cfg(any(test, feature = "test-support"))]
+pub fn stages_of_the_built_view() -> String {
     RECORD.with_borrow(|record| {
         let record = record.as_ref().expect("a recorded build");
         let (_, _, built) = record.built.expect("a built view");

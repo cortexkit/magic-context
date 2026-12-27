@@ -4,10 +4,10 @@
 /// itself is damaged.
 #[derive(Clone, Debug)]
 pub struct StoreFault {
-    pub(crate) why: String,
+    pub why: String,
     /// SQLite found the file damaged. Every other fault may pass, so its read
     /// is worth trying again; this one gives the same each time.
-    pub(crate) damaged: bool,
+    pub damaged: bool,
 }
 
 impl From<rusqlite::Error> for StoreFault {
@@ -31,7 +31,7 @@ impl std::fmt::Display for StoreFault {
 
 /// Whether `error` says the store could not answer, rather than that what it
 /// holds is missing or of another type.
-pub(crate) fn store_failed(error: &rusqlite::Error) -> bool {
+pub fn store_failed(error: &rusqlite::Error) -> bool {
     use rusqlite::Error;
     !matches!(
         error,
@@ -47,14 +47,14 @@ fn unsigned_column<T: TryFrom<i64>>(value: i64, index: usize) -> rusqlite::Resul
     T::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(index, value))
 }
 
-pub(crate) fn read_unsigned<T: TryFrom<i64>>(
+pub fn read_unsigned<T: TryFrom<i64>>(
     row: &rusqlite::Row<'_>,
     index: usize,
 ) -> rusqlite::Result<T> {
     unsigned_column(row.get(index)?, index)
 }
 
-pub(crate) fn read_optional_unsigned<T: TryFrom<i64>>(
+pub fn read_optional_unsigned<T: TryFrom<i64>>(
     row: &rusqlite::Row<'_>,
     index: usize,
 ) -> rusqlite::Result<Option<T>> {

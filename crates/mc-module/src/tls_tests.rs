@@ -42,7 +42,7 @@ async fn http_client_prefers_hybrid_tls_with_x25519_fallback() {
 fn authority() -> (String, rustls::ServerConfig) {
     use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 
-    super::ensure_provider();
+    crate::tls::ensure_provider();
     let mut params = CertificateParams::new(vec![]).unwrap();
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     let key = KeyPair::generate().unwrap();
@@ -201,7 +201,7 @@ async fn remote_endpoints_take_the_computers_proxy_and_local_ones_do_not() {
 async fn nats_client_builds_tls_with_both_providers_linked() {
     use cortexkit_bus_nats::{ConnectConfig, NatsConnection};
 
-    super::ensure_provider();
+    crate::tls::ensure_provider();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let url = format!("tls://{}", listener.local_addr().unwrap());
     let connection = NatsConnection::connect(
@@ -227,7 +227,7 @@ fn models_endpoint_negotiates_hybrid_tls() {
     const HOST: &str = "models.cortexkit.io";
     const TIMEOUT: Duration = Duration::from_secs(10);
 
-    super::ensure_provider();
+    crate::tls::ensure_provider();
     let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let config = rustls::ClientConfig::builder()
         .with_root_certificates(roots)

@@ -27,10 +27,10 @@ use serde_json::Value;
 pub const SLOW: Duration = Duration::from_millis(500);
 /// From this the line is a warning, as the slow-answer line is: runners
 /// give ck-mc's per-step hook 1,500 ms before they go on without it.
-pub(crate) const WARN: Duration = Duration::from_millis(1_500);
+pub const WARN: Duration = Duration::from_millis(1_500);
 
 /// The sources a search reads, by the names a call gives them.
-pub(crate) const SOURCES: [&str; 5] = ["memory", "message", "git_commit", "primer", "note"];
+pub const SOURCES: [&str; 5] = ["memory", "message", "git_commit", "primer", "note"];
 
 /// How many stamps a call keeps; later ones are dropped. A search takes
 /// about twenty.
@@ -116,7 +116,7 @@ impl ToolTiming {
     }
 
     /// Stamp the end of `step` at a moment the caller already read.
-    pub(crate) fn mark_at(&mut self, step: &'static str, at: Instant) {
+    pub fn mark_at(&mut self, step: &'static str, at: Instant) {
         self.push(Mark {
             step,
             detail: "",
@@ -181,7 +181,7 @@ impl ToolTiming {
     /// arguments, of which only the query's length, the sources and the
     /// memory action are logged. `jobs` is the session worker's record of the
     /// jobs it ran, which names what ran while the call waited.
-    pub(crate) fn log(&self, op: &str, session: &SessionRef, input: &Value, jobs: &WorkerJobs) {
+    pub fn log(&self, op: &str, session: &SessionRef, input: &Value, jobs: &WorkerJobs) {
         let elapsed = self.arrived.elapsed();
         if elapsed < SLOW {
             return;
@@ -269,7 +269,7 @@ fn known(value: Option<&str>, names: &[&'static str]) -> &'static str {
 /// runs one job at a time and a job's follow-up work (publishing, saving)
 /// belongs to it.
 #[derive(Debug)]
-pub(crate) struct WorkerJobs {
+pub struct WorkerJobs {
     starts: [Option<(&'static str, Instant)>; WORKER_JOBS],
     next: usize,
 }
@@ -285,7 +285,7 @@ impl Default for WorkerJobs {
 
 impl WorkerJobs {
     /// A job of `kind` started at `at`.
-    pub(crate) fn started(&mut self, kind: &'static str, at: Instant) {
+    pub fn started(&mut self, kind: &'static str, at: Instant) {
         self.starts[self.next % WORKER_JOBS] = Some((kind, at));
         self.next += 1;
     }

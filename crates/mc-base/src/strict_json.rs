@@ -16,7 +16,7 @@ use serde_json::{Map, Number, Value};
 /// `bytes` as one JSON value, with nothing but whitespace after it, and no
 /// key repeated in any object. The error names the fault but quotes none of
 /// the document.
-pub(crate) fn from_slice(bytes: &[u8]) -> Result<Value, String> {
+pub fn from_slice(bytes: &[u8]) -> Result<Value, String> {
     let mut deserializer = serde_json::Deserializer::from_slice(bytes);
     let value = Strict
         .deserialize(&mut deserializer)
@@ -31,7 +31,7 @@ pub(crate) fn from_slice(bytes: &[u8]) -> Result<Value, String> {
 /// integers, so this keeps "accepted by the schema" and "read by the code"
 /// the same value. Applied once, to a manifest's body, where the manifest
 /// is read.
-pub(crate) fn integral_numbers_as_integers(value: &mut Value) {
+pub fn integral_numbers_as_integers(value: &mut Value) {
     match value {
         Value::Number(number) if number.is_f64() => {
             if let Some(integer) = number.as_f64().and_then(exact_integer) {

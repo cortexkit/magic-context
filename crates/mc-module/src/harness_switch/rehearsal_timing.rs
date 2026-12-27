@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use rusqlite::trace::{TraceEvent, TraceEventCodes as Events};
 use rusqlite::Connection;
 
+use crate::context_db::test_open_hooks::Registration;
 use crate::{context_db::ContextDb, store::Store};
 
 type Totals = Arc<Mutex<(u64, Duration)>>;
@@ -17,6 +18,7 @@ static METERS: Mutex<BTreeMap<PathBuf, Totals>> = Mutex::new(BTreeMap::new());
 pub(super) struct Meter {
     path: PathBuf,
     totals: Totals,
+    _open_hook: Registration,
 }
 
 impl Meter {
@@ -30,6 +32,7 @@ impl Meter {
         Self {
             path: path.to_owned(),
             totals,
+            _open_hook: Registration::new(path, attach_on_open),
         }
     }
 

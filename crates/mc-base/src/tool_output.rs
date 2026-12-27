@@ -7,7 +7,7 @@ use cortexkit_role_tool_provider::result::{
 
 /// ck-mc also serves consumers without a negotiated result format. Account
 /// for the legacy JSON envelope and escaping as well as the decoded text.
-pub(crate) fn fits(text: &str) -> bool {
+pub fn fits(text: &str) -> bool {
     if text.len() > MAX_MODEL_VISIBLE_BYTES {
         return false;
     }
@@ -25,7 +25,7 @@ pub(crate) fn fits(text: &str) -> bool {
 
 /// Keep both ends of a reply that has no paging operation, such as a tool
 /// error. Tools with a meaningful continuation budget it before reaching here.
-pub(crate) fn bounded(text: String) -> String {
+pub fn bounded(text: String) -> String {
     if fits(&text) {
         return text;
     }
@@ -67,7 +67,7 @@ fn cut_middle(text: &str, limit: usize) -> String {
 
 /// End of the longest UTF-8 prefix that leaves room for a footer (including
 /// any separating newlines). Callers can round this down to a line boundary.
-pub(crate) fn prefix_end(heading: &str, text: &str, footer: &str) -> usize {
+pub fn prefix_end(heading: &str, text: &str, footer: &str) -> usize {
     let mut high = text.len().min(MAX_MODEL_VISIBLE_BYTES);
     let mut low = 0;
     while low < high {
@@ -86,7 +86,7 @@ pub(crate) fn prefix_end(heading: &str, text: &str, footer: &str) -> usize {
 
 /// An oversized read with no cursor keeps a prefix and says how much of the
 /// original didn't fit. `guidance` remains visible even when the body is cut.
-pub(crate) fn read_preview(mut body: String, guidance: &str) -> String {
+pub fn read_preview(mut body: String, guidance: &str) -> String {
     body.push_str(guidance);
     if fits(&body) {
         return body;

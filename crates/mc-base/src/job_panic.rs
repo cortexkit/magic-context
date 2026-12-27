@@ -9,7 +9,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 /// Work whose panic ends only itself; see [`catch`].
-pub(crate) struct Caught<'a, T>(Pin<Box<dyn Future<Output = T> + Send + 'a>>);
+pub struct Caught<'a, T>(Pin<Box<dyn Future<Output = T> + Send + 'a>>);
 
 impl<T> Future for Caught<'_, T> {
     type Output = Option<T>;
@@ -29,12 +29,12 @@ impl<T> Future for Caught<'_, T> {
 /// future keeps its argument beside every place it is moved to. Work that is
 /// caught at several levels would then take several times its size at each of
 /// them, which overflowed a thread's stack. Here it moves to the heap at once.
-pub(crate) fn catch<'a, T>(work: impl Future<Output = T> + Send + 'a) -> Caught<'a, T> {
+pub fn catch<'a, T>(work: impl Future<Output = T> + Send + 'a) -> Caught<'a, T> {
     Caught(Box::pin(work))
 }
 
 /// [`catch`], with a panic logged as the `job` of `owner` it ended.
-pub(crate) fn caught<'a, T: 'a>(
+pub fn caught<'a, T: 'a>(
     job: &'a str,
     owner: &'a str,
     work: impl Future<Output = T> + Send + 'a,
@@ -51,7 +51,7 @@ pub(crate) fn caught<'a, T: 'a>(
 
 /// The panic's own message stays out of the log: it can quote what the job
 /// worked on.
-pub(crate) fn log(job: &str, owner: &str) {
+pub fn log(job: &str, owner: &str) {
     tracing::error!(%job, %owner, "ck-mc: a job panicked; its owner's next job starts afresh");
 }
 

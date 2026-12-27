@@ -10,9 +10,9 @@ description = "Magic Context as a compaction provider for llm-runners (ck-mc)."
 
 [features]
 # Opt-in measurement for the ignored large-store lock-budget test.
-context-db-timing = ["rusqlite/hooks"]
+context-db-timing = ["rusqlite/hooks", "mc-base/context-db-timing"]
 # Opt-in CPU attribution; ordinary builds compile the spans away.
-notice-cost-timing = ["nix/resource", "nix/time"]
+notice-cost-timing = ["mc-base/notice-cost-timing"]
 # Serve agent-data moves by default. Off, a release build never serves
 # them, whatever MAGIC_CONTEXT_AGENT_DATA says; moves the journal already
 # records are enforced either way (see `agent_data::switch`).
@@ -37,19 +37,19 @@ managed-settings = ["dep:subc-config", "dep:subc-jsonc"]
 heap-profile = ["dep:dhat"]
 
 [dependencies]
+mc-base = { workspace = true }
 # The heap profiler behind `heap-profile`.
 dhat = { version = "0.3.3", optional = true }
-# Local midnight for memories that end on a calendar date.
-chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+chrono = { workspace = true }
 # The machine's IANA time zone name, which dreamer schedules run in.
 iana-time-zone = "0.1.65"
 cortexkit-log = { workspace = true }
 cortexkit-causes = "=0.1.3"
 cortexkit-doctor = "=0.4.1"
-cortexkit-paths = "=0.1.3"
+cortexkit-paths = { workspace = true }
 cortexkit-persona = "=0.3.1"
 cortexkit-restore = "0.1.6"
-tracing = "0.1"
+tracing = { workspace = true }
 cortexkit-role-compaction = { workspace = true }
 cortexkit-role-llm-runner = { workspace = true }
 cortexkit-compaction-view = { workspace = true }
@@ -65,11 +65,11 @@ subc-protocol = { workspace = true }
 # Every thread ck-mc starts protects itself first (`thread_protection`); the
 # registration live suite's helper binaries use it directly too.
 subc-os = { workspace = true }
-regex = "1"
+regex = { workspace = true }
 mc-tokenizer = { workspace = true }
 cortexkit-tokens = { workspace = true }
 rusqlite = { workspace = true, features = ["backup", "functions", "hooks"] }
-tempfile = "3"
+tempfile = { workspace = true }
 sha2 = { workspace = true }
 md5 = "0.7"
 base64 = "0.22"
@@ -98,13 +98,8 @@ cortexkit-agent-identity = "=0.2.1"
 cortexkit-project-identity = "=0.1.7"
 # Profile versions compare as semantic versions.
 semver = "1"
-# Keep reqwest's WebPKI roots and use the process's rustls provider. `socks`
-# is for a computer whose network settings name a SOCKS5 proxy.
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots-no-provider", "socks"] }
-rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum"] }
-# Asks the computer's own certificate list when the built-in one doesn't know
-# an issuer, and finds the proxy in the computer's network settings (`tls.rs`).
-cortexkit-tls = "=0.1.4"
+reqwest = { workspace = true }
+rustls = { workspace = true }
 # The module publishes its bus events itself, as Plexus does (`bus.rs`): a
 # NATS credential from ck-bus, a JetStream publish, the fleet's subject names.
 cortexkit-bus-nats = "=0.5.11"
@@ -120,7 +115,7 @@ cortexkit-bus-client = "=0.7.4"
 cortexkit-claustrum-client = "=0.22.3"
 # Used directly for the bus events that carry a payload and replica traffic.
 async-nats = { version = "0.50", default-features = false, features = ["jetstream"] }
-futures-util = { version = "0.3.34", default-features = false }
+futures-util = { workspace = true }
 async-trait = "0.1"
 # Credential tokens are wiped from memory when dropped.
 zeroize = "1"
@@ -130,7 +125,7 @@ fusiform-protocol = { version = "=0.110.0", default-features = false }
 [target.'cfg(unix)'.dependencies]
 # `time`: the monotonic clock a dreamer run reads its role lease's acting
 # window on (`dreamer::lease::monotonic_ms`).
-nix = { version = "0.31.3", features = ["dir", "fs", "signal", "time", "user"] }
+nix = { workspace = true, features = ["dir", "fs", "signal", "time", "user"] }
 
 [target.'cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))'.dependencies]
 # sha2 0.10 uses an Arm chip's SHA-256 instructions only with `asm`; on x86-64
@@ -138,9 +133,10 @@ nix = { version = "0.31.3", features = ["dir", "fs", "signal", "time", "user"] }
 sha2 = { workspace = true, features = ["asm"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "=0.61.2", default-features = false, features = ["Win32_Storage_FileSystem", "Win32_System_SystemInformation"] }
+windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem", "Win32_System_SystemInformation"] }
 
 [dev-dependencies]
+mc-base = { workspace = true, features = ["test-support"] }
 cortexkit-log-manifest = "=0.3.1"
 cortexkit-role-tool-provider-conformance = "=0.15.50"
 rusqlite = { workspace = true, features = ["trace"] }
@@ -148,8 +144,7 @@ tokio = { workspace = true, features = ["test-util"] }
 # The contract's published vectors, for the participant's own tests.
 cortexkit-role-agent-data = { version = "=0.4.2", features = ["test-vectors"] }
 mc-mock-runner = { workspace = true }
-filetime = "0.2"
-tracing-subscriber = "0.3"
+filetime = { workspace = true }
 # The vault's fleet epoch cipher, so the replica tests seal and open as the
 # vault does (XChaCha20-Poly1305) and check its published samples.
 chacha20poly1305 = "0.10"
@@ -179,7 +174,7 @@ cortexkit-doctor-conformance = "=0.4.1"
 [target.'cfg(windows)'.dev-dependencies]
 cortexkit-windows-program-info = "=0.1.1"
 # The thread protection test checks kernel access with SeDebugPrivilege disabled.
-windows-sys = { version = "=0.61.2", default-features = false, features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading"] }
 
 # Cargo builds an example but skips its tests unless they are asked for.
 [[example]]
