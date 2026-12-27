@@ -35,12 +35,13 @@ class InventoryTests(unittest.TestCase):
         (self.directory / name).write_text(text, encoding="utf-8")
 
     def write_selection(self, name, selected):
-        self.write(name + ".json", json.dumps({"rust-suites": {"mc-module": {
+        packages = {"a": "mc-base", "b": "mc-module", "probe": "mc-db"}
+        self.write(name + ".json", json.dumps({"rust-suites": {package: {
             "status": "listed", "testcases": {
                 test: {"ignored": ignored, "filter-match": {"status": "matches" if test in selected else "mismatch"}}
-                for test, ignored in self.names.items()
+                for test, ignored in self.names.items() if packages[test] == package
             },
-        }}}))
+        } for package in ("mc-base", "mc-db", "mc-module")}}))
 
     def test_exact_disjoint_inventory_preserves_ignored_names(self):
         self.write_selection("lib-1", {"a", "probe"})
@@ -341,7 +342,8 @@ def windows_fixture(root, scratch):
     bin_dir.mkdir()
     compiler_dir = scratch / "compiler tools"
     compiler_dir.mkdir()
-    (checkout / "crates/mc-module").mkdir(parents=True)
+    for package in ("mc-base", "mc-db", "mc-module"):
+        (checkout / "crates" / package).mkdir(parents=True)
     (checkout / "scripts").symlink_to(root / "scripts", target_is_directory=True)
 
     def stub(name, text, directory=bin_dir):
@@ -370,6 +372,7 @@ def downloaded_archive_fixture(checkout, env, stub):
     archive.mkdir()
     target = env["MC_WINDOWS_TARGET"]
     stub("mc-module.exe", 'test "$PWD" = "$GITHUB_WORKSPACE/crates/mc-module"\nprintf "running 1 test\\n"\n')
+    stub("mc-db.exe", 'test "$PWD" = "$GITHUB_WORKSPACE/crates/mc-db"\nprintf "running 1 test\\n"\n')
     (archive / "cargo-nextest.exe").write_text('''#!/usr/bin/env bash
 set -euo pipefail
 test "$1" = nextest
@@ -389,7 +392,8 @@ while (( $# > 0 )); do
     shift
 done
 if [[ $subcommand == list ]]; then
-    printf '{"rust-suites":{"mc-module":{"binary-path":"%s"}}}\\n' "$(command -v mc-module.exe)"
+    printf '{"rust-suites":{"mc-base":{},"mc-module":{"binary-path":"%s"},"mc-db":{"binary-path":"%s"}}}\\n' \
+        "$(command -v mc-module.exe)" "$(command -v mc-db.exe)"
 fi
 if [[ $subcommand == run ]]; then
     test -z "${CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER:-}"

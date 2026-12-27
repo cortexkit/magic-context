@@ -12,6 +12,7 @@ esac
 source scripts/ci/rust-windows-record.sh
 source scripts/ci/rust-windows-lib-common.sh
 windows_features "$mode"
+libraries=(-p mc-base -p mc-db -p mc-module --lib)
 workspace=$(windows_lib_path)
 export MC_WINDOWS_TEST_CWD="$workspace/crates/mc-module"
 
@@ -48,15 +49,15 @@ if ! installed_nextest=$(command -v cargo-nextest.exe); then
     exit 1
 fi
 cp -- "$installed_nextest" "$nextest"
-record lib-build bounded 45m "$nextest" nextest archive --locked -p mc-module --lib \
+record lib-build bounded 45m "$nextest" nextest archive --locked "${libraries[@]}" \
     "${features[@]}" --archive-file "$archive/archive.tar.zst"
 if (( status != 0 )); then finish_windows_home "$status"; fi
 printf 'Archive size: %s bytes\n' "$(wc -c < "$archive/archive.tar.zst")"
 
 # The listing uses the same Cargo inputs as nextest archive, so Cargo reuses
 # the already linked executable. Libtest's independent inventory is the oracle.
-record cargo-list bounded 3m cargo test --locked -p mc-module --lib "${features[@]}" -- --list
-record cargo-ignored bounded 3m cargo test --locked -p mc-module --lib "${features[@]}" -- --list --ignored
+record cargo-list bounded 3m cargo test --locked "${libraries[@]}" "${features[@]}" -- --list
+record cargo-ignored bounded 3m cargo test --locked "${libraries[@]}" "${features[@]}" -- --list --ignored
 cp "$logs/cargo-list.log" "$archive/cargo-list.txt"
 cp "$logs/cargo-ignored.log" "$archive/cargo-ignored.txt"
 

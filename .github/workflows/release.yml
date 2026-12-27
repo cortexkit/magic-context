@@ -346,7 +346,7 @@ jobs:
       - name: Clippy (including integration targets)
         run: bash scripts/ci/rust-clippy-clippy-including-integration-targets.sh
       - name: Test mc-module library
-        run: cargo test --locked -p mc-module --lib --no-fail-fast
+        run: cargo test --locked -p mc-base -p mc-db -p mc-module --lib --no-fail-fast
       - name: Test mc-module (integration, binary and doctest targets)
         run: bash scripts/ci/rust-mc-module-integration-test-mc-module-integration-binary-and-doctest-targets.sh
       - name: Test the remaining workspace crates

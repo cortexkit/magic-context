@@ -87,8 +87,9 @@ case "$#:${1:-build}" in
         # Building everything at once compiles the crate and its tests side by
         # side, which takes more memory than a hosted 16 GB machine has. So build
         # the tests of the library alone first.
-        cargo test "${args[@]}" --profile ci-test --lib --no-run
-        cargo test "${args[@]}" --profile ci-test --no-fail-fast
+        test_args=("${args[@]}" -p mc-base -p mc-db --profile ci-test)
+        cargo test "${test_args[@]}" --lib --no-run
+        cargo test "${test_args[@]}" --no-fail-fast
         ;;
     0:build|1:build)
         if [[ $(uname -s) == Darwin ]]; then

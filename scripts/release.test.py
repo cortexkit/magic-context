@@ -163,7 +163,7 @@ class ReleaseTests(unittest.TestCase):
             if name == "rust-module":
                 self.assertNotRegex(block.group(1), r"(?m)^    if:")
                 for command in (
-                    "cargo test --locked -p mc-module --lib --no-fail-fast",
+                    "cargo test --locked -p mc-base -p mc-db -p mc-module --lib --no-fail-fast",
                     "bash scripts/ci/rust-mc-module-integration-test-mc-module-integration-binary-and-doctest-targets.sh",
                     "bash scripts/ci/rust-workspace-crates-test-the-remaining-workspace-crates.sh",
                     "bash scripts/wire-gate.sh",

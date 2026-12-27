@@ -6,7 +6,6 @@ source scripts/ci/rust-windows-record.sh
 source scripts/ci/rust-windows-lib-common.sh
 mode=default
 workspace=$(windows_lib_path)
-export MC_WINDOWS_TEST_CWD="$workspace/crates/mc-module"
 
 windows_lib_remove_compilers
 record verify-archive verify_windows_lib_archive
@@ -21,24 +20,31 @@ extract_executable() {
 }
 record extract-archive extract_executable
 if (( status != 0 )); then finish_windows_home "$status"; fi
-test_exe=$("$python" - "$logs/probe-inventory.json" <<'PY'
+binary_path() {
+    "$python" - "$logs/probe-inventory.json" "$1" <<'PY'
 import json
 import sys
 
 with open(sys.argv[1], encoding="utf-8") as inventory:
     suites = json.load(inventory)["rust-suites"]
-if len(suites) != 1:
-    sys.exit("Expected exactly one mc-module library test executable")
-print(next(iter(suites.values()))["binary-path"])
+if set(suites) != {"mc-base", "mc-db", "mc-module"}:
+    sys.exit("Expected mc-base, mc-db and mc-module library test executables")
+print(suites[sys.argv[2]]["binary-path"])
 PY
-)
-test_exe=${test_exe//$'\r'/}
+}
+module_exe=$(binary_path mc-module)
+db_exe=$(binary_path mc-db)
+module_exe=${module_exe//$'\r'/}
+db_exe=${db_exe//$'\r'/}
 runner="$PWD/scripts/ci/rust-windows-home.sh"
 
 run_probe() (
     local limit=$1
     shift
-    cd crates/mc-module || return
+    local package=mc-module test_exe=$module_exe
+    case "$1" in context_db::*) package=mc-db; test_exe=$db_exe ;; esac
+    export MC_WINDOWS_TEST_CWD="$workspace/crates/$package"
+    cd "crates/$package" || return
     bounded "$limit" bash "$runner" run-test "$test_exe" "$@"
 )
 

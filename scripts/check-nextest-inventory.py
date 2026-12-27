@@ -9,19 +9,21 @@ import unittest
 import xml.etree.ElementTree as ET
 
 
+LIBRARIES = {"mc-base", "mc-db", "mc-module"}
+
+
 def libtest_names(text):
     return sorted(line.removesuffix(": test") for line in text.splitlines() if line.endswith(": test"))
 
 
 def nextest_names(document, selected_only=False, ignored_only=False):
     suites = document["rust-suites"]
-    if len(suites) != 1:
-        raise ValueError("expected exactly one mc-module lib binary")
-    suite = next(iter(suites.values()))
-    if suite["status"] != "listed":
-        raise ValueError("lib binary was not listed")
+    if set(suites) != LIBRARIES:
+        raise ValueError(f"expected lib binaries {sorted(LIBRARIES)}, got {sorted(suites)}")
+    if any(suite["status"] != "listed" for suite in suites.values()):
+        raise ValueError("a lib binary was not listed")
     return sorted(
-        name for name, case in suite["testcases"].items()
+        name for suite in suites.values() for name, case in suite["testcases"].items()
         if (not selected_only or case["filter-match"]["status"] == "matches")
         and (not ignored_only or case["ignored"])
     )
@@ -88,13 +90,20 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(libtest_names("a::b: test\n2 tests, 0 benchmarks\nc: benchmark\n"), ["a::b"])
 
     def test_filters_and_ignored_policy(self):
-        document = {"rust-suites": {"mc-module": {"status": "listed", "testcases": {
-            "a": {"ignored": False, "filter-match": {"status": "matches"}},
-            "b": {"ignored": True, "filter-match": {"status": "mismatch"}},
-        }}}}
-        self.assertEqual(nextest_names(document), ["a", "b"])
-        self.assertEqual(nextest_names(document, selected_only=True), ["a"])
+        document = {"rust-suites": {
+            "mc-base": {"status": "listed", "testcases": {"a": {
+                "ignored": False, "filter-match": {"status": "matches"}}}},
+            "mc-db": {"status": "listed", "testcases": {"b": {
+                "ignored": True, "filter-match": {"status": "mismatch"}}}},
+            "mc-module": {"status": "listed", "testcases": {"c": {
+                "ignored": False, "filter-match": {"status": "matches"}}}},
+        }}
+        self.assertEqual(nextest_names(document), ["a", "b", "c"])
+        self.assertEqual(nextest_names(document, selected_only=True), ["a", "c"])
         self.assertEqual(nextest_names(document, ignored_only=True), ["b"])
+        del document["rust-suites"]["mc-db"]
+        with self.assertRaisesRegex(ValueError, "expected lib binaries"):
+            nextest_names(document)
 
     def test_executed_inventory(self):
         self.assertEqual(assert_executed(["a", "b"], ["b"], ["a"]), 1)

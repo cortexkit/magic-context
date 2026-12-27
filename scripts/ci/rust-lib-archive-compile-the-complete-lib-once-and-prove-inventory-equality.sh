@@ -3,9 +3,10 @@
 set -euo pipefail
 mkdir -p ci-rust-lib
 cargo nextest --version
-cargo nextest archive --locked -p mc-module --lib --cargo-profile ci-test --archive-file ci-rust-lib/archive.tar.zst
-cargo test --locked -p mc-module --lib --profile ci-test -- --list > ci-rust-lib/cargo-list.txt
-cargo test --locked -p mc-module --lib --profile ci-test -- --list --ignored > ci-rust-lib/cargo-ignored.txt
+libraries=(-p mc-base -p mc-db -p mc-module --lib)
+cargo nextest archive --locked "${libraries[@]}" --cargo-profile ci-test --archive-file ci-rust-lib/archive.tar.zst
+cargo test --locked "${libraries[@]}" --profile ci-test -- --list > ci-rust-lib/cargo-list.txt
+cargo test --locked "${libraries[@]}" --profile ci-test -- --list --ignored > ci-rust-lib/cargo-ignored.txt
 cargo nextest list --archive-file ci-rust-lib/archive.tar.zst --run-ignored all --message-format json > ci-rust-lib/all.json
 for shard in 1 2 3 4; do
   cargo nextest list --archive-file ci-rust-lib/archive.tar.zst --run-ignored all --partition "hash:$shard/4" --message-format json > "ci-rust-lib/lib-$shard.json"

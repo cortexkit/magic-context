@@ -13,7 +13,7 @@ log=$logs/nextest.log
 
 start_windows_home x86_64-pc-windows-msvc
 
-command=("$nextest" nextest run --locked -p mc-module --lib --no-fail-fast --color never
+command=("$nextest" nextest run --locked -p mc-base -p mc-db -p mc-module --lib --no-fail-fast --color never
     --show-progress none --status-level pass --final-status-level none --failure-output never)
 printf '\n+ %s\n' "${command[*]}" >> "$log"
 start=$SECONDS
@@ -23,7 +23,7 @@ elapsed=$((SECONDS - start))
 printf 'exit\tseconds\n%s\t%s\n' "$rc" "$elapsed" > "$logs/result.tsv"
 windows_home_after_command nextest
 
-# The pinned Nextest streams completed statuses such as `PASS [ 1.002s] mc-module test::name`.
+# The pinned Nextest streams completed statuses such as `PASS [ 1.002s] mc-db test::name`.
 # Skip threshold notices rather than reporting them as measured durations.
 LC_ALL=C awk '
     match($0, /^[[:space:]]*(PASS|FAIL|ABORT|LEAK|TIMEOUT|EXECFAIL)[[:space:]]+\[[[:space:]]*[0-9]+(\.[0-9]+)?s\][[:space:]]+/) {
