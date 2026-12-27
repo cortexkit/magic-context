@@ -22,6 +22,7 @@
           "maximum": 90,
           "title": "Model execute threshold",
           "description": "The execute threshold for the models this key names, 20 to 90 percent.",
+          "x-ck-guards": false,
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user",
@@ -56,6 +57,7 @@
           "maximum": 2000000,
           "title": "Model execute threshold in tokens",
           "description": "The execute threshold in tokens, 5,000 to 2,000,000.",
+          "x-ck-guards": false,
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user",
@@ -88,6 +90,7 @@
           "maximum": 1000000,
           "title": "Reasoning tokens kept per model",
           "description": "Reasoning tokens kept, 0 to 1,000,000.",
+          "x-ck-guards": false,
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user",
@@ -125,6 +128,7 @@
               "const": "auto",
               "title": "Protection mode",
               "description": "Selects a size derived from the usable window.",
+              "x-ck-guards": false,
               "x-ck-apply": "live",
               "x-ck-layers": [
                 "user",
@@ -156,6 +160,7 @@
               "const": "tokens",
               "title": "Protection mode",
               "description": "Selects a fixed number of tokens.",
+              "x-ck-guards": false,
               "x-ck-apply": "live",
               "x-ck-layers": [
                 "user",
@@ -169,6 +174,7 @@
               "maximum": 1000000,
               "title": "Protected token count",
               "description": "Tokens left alone, 4,000 to 1,000,000.",
+              "x-ck-guards": false,
               "x-ck-apply": "live",
               "x-ck-layers": [
                 "user",
@@ -236,6 +242,7 @@
       "title": "History budget",
       "description": "The history head's budget, as a share of the window up to the execute threshold, 0.05 to 0.5.",
       "x-ck-level": "expert",
+      "x-ck-guards": false,
       "x-ck-apply": "live",
       "x-ck-layers": [
         "user",
@@ -277,9 +284,11 @@
           "type": "integer",
           "default": 4000,
           "minimum": 500,
+          "maximum": 1000000,
           "title": "Memory injection budget",
-          "description": "Tokens for memories in the history head, at least 500. A fixed 4,000 for the user profile is added, and project memories, workspace memories and the user profile share the total. The total never exceeds the history budget's share of the window.",
+          "description": "Tokens for memories in the history head, 500 to 1,000,000. A fixed 4,000 for the user profile is added, and project memories, workspace memories and the user profile share the total. The total never exceeds the history budget's share of the window.",
           "x-ck-level": "advanced",
+          "x-ck-guards": false,
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user",
@@ -316,6 +325,7 @@
                 "equals": true
               },
               "x-ck-level": "expert",
+              "x-ck-guards": false,
               "x-ck-apply": "live",
               "x-ck-layers": [
                 "user",
@@ -440,6 +450,7 @@
           "title": "Enable memory mural",
           "description": "The history head carries an image of the project memories its memory budget left out, on models that read images.",
           "x-ck-level": "advanced",
+          "x-ck-guards": false,
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user",
@@ -514,6 +525,7 @@
           "title": "Enable text compression",
           "description": "Compress older long text, for sessions with a summarizer.",
           "x-ck-level": "advanced",
+          "x-ck-guards": false,
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user",
@@ -533,6 +545,7 @@
             "equals": true
           },
           "x-ck-level": "expert",
+          "x-ck-guards": false,
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user",
@@ -1514,6 +1527,7 @@
       "title": "Summary language",
       "description": "The language the summarizer writes its prose in. English unless you pick another.",
       "x-ck-level": "simple",
+      "x-ck-guards": false,
       "x-ck-apply": "live",
       "x-ck-layers": [
         "user"
@@ -1525,6 +1539,7 @@
       "title": "Keep summary sessions",
       "description": "Keep a summary's child sessions for inspection instead of deleting them once their hold ends.",
       "x-ck-level": "expert",
+      "x-ck-guards": false,
       "x-ck-apply": "live",
       "x-ck-layers": [
         "user"
@@ -1537,6 +1552,7 @@
       "title": "Clock note interval",
       "description": "How often an agent is told the time: \"off\", or a whole number of minutes or hours such as \"30m\" or \"1h\".",
       "x-ck-level": "simple",
+      "x-ck-guards": false,
       "x-ck-apply": "live",
       "x-ck-layers": [
         "user"
@@ -1556,6 +1572,7 @@
           "title": "Default prompt preset",
           "description": "The wording every model gets unless a model key says otherwise.",
           "x-ck-level": "expert",
+          "x-ck-guards": false,
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user",
@@ -1577,6 +1594,7 @@
               ],
               "title": "Model prompt preset",
               "description": "The wording for these models.",
+              "x-ck-guards": false,
               "x-ck-apply": "live",
               "x-ck-layers": [
                 "user",
@@ -2175,6 +2193,7 @@
             "equals": "remote"
           },
           "x-ck-level": "expert",
+          "x-ck-guards": false,
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user"

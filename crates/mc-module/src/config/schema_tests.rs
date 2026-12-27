@@ -35,6 +35,68 @@ fn the_schema_follows_the_daemons_rules() {
     let _: subc_config::Layer = Layer::User;
 }
 
+/// With Settings protection on, the Alfonso app saves a change of an ordinary
+/// setting without asking who is there. Every other setting is named here, so
+/// that a new one gets a decision: it can start paid work or more of it, send
+/// text to another service, change what is remembered, or put free text or a
+/// file into prompts. A number that is ordinary has a maximum, so that a
+/// typing mistake can't make every request huge.
+#[test]
+fn only_settings_that_guard_something_ask_who_is_there() {
+    let schema = subc_client_rs::config::Schema::new(catalog_value().clone()).unwrap();
+    let mut guarding: Vec<String> = schema
+        .settings_without_classification()
+        .into_iter()
+        // When a nightly task runs, and for which projects.
+        .filter(|path| !path.starts_with("/dreamer/tasks/"))
+        .collect();
+    guarding.sort();
+    let mut expected = vec![
+        "/protected_tools/*",
+        "/memory/enabled",
+        "/memory/auto_promote",
+        "/memory/auto_search/enabled",
+        "/memory/auto_search/min_prompt_chars",
+        "/memory/git_commit_indexing/enabled",
+        "/memory/git_commit_indexing/since_days",
+        "/memory/git_commit_indexing/max_commits",
+        "/commit_cluster_trigger/enabled",
+        "/commit_cluster_trigger/min_clusters",
+        "/prompt_surface/tool_descriptions/ctx_reduce",
+        "/prompt_surface/tool_descriptions/ctx_expand",
+        "/prompt_surface/tool_descriptions/ctx_note",
+        "/prompt_surface/tool_descriptions/ctx_memory",
+        "/prompt_surface/tool_descriptions/ctx_search",
+        "/prompt_surface/tool_descriptions/ctx_keep",
+        "/prompt_surface/guidance_override_path",
+        "/prompt_surface/guidance_override_text",
+        "/rerank/enabled",
+        "/rerank/provider",
+        "/rerank/top_n",
+        "/dreamer/enabled",
+        "/dreamer/max_tokens",
+        "/dreamer/maintenance_default",
+        "/dreamer/project_settings/*/maintenance",
+        "/dreamer/project_settings/*/branches",
+    ];
+    expected.sort_unstable();
+    let services =
+        |path: &&String| path.starts_with("/embedding/") || path.starts_with("/rerank_backend/");
+    assert!(guarding.iter().any(|path| services(&path)));
+    guarding.retain(|path| !services(&path));
+    assert_eq!(guarding, expected);
+
+    let mut nodes = Vec::new();
+    walk(catalog_value(), String::new(), &mut nodes);
+    for (path, node) in nodes {
+        if node["x-ck-guards"] == false
+            && matches!(node["type"].as_str(), Some("integer" | "number"))
+        {
+            assert!(node["maximum"].is_number(), "{path} has no maximum");
+        }
+    }
+}
+
 #[test]
 fn module_page_documents_settings_schema() {
     let page = std::fs::read_to_string("../../docs/module/magic-context.md")

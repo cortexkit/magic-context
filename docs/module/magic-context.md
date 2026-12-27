@@ -222,7 +222,7 @@ Default: on. Set by: you, a workspace or a project. Level: Simple.
 
 ### `/memory/injection_budget_tokens`
 
-**Memory injection budget.** How much room memories get at the start of a chat, in tokens, at least 500. More room means that agents know more from the start, and that every request costs a little more; memories left out are still found by search. What was learned about you gets another 4,000 on top, and the whole never takes more than the history budget. The Simulator tab under Memories shows what fits.
+**Memory injection budget.** How much room memories get at the start of a chat, 500 to 1,000,000 tokens. More room means that agents know more from the start, and that every request costs a little more; memories left out are still found by search. What was learned about you gets another 4,000 on top, and the whole never takes more than the history budget. The Simulator tab under Memories shows what fits.
 
 Default: `4000`. Set by: you, a workspace or a project. Level: Advanced.
 

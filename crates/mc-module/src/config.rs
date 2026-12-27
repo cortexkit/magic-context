@@ -63,6 +63,8 @@ pub(crate) use user_tier::UserTier;
 
 /// Every setting ck-mc knows. `rerank_backend` is user-only so a project can
 /// turn reranking off without changing where the backend sends text or a key.
+pub(crate) const MAX_MEMORY_BUDGET_TOKENS: u64 = 1_000_000;
+
 pub(crate) const SETTINGS_SCHEMA_JSON: &str = include_str!("../assets/settings-schema.json");
 
 /// The full settings catalog, including every nightly task a memory pack can
@@ -1131,11 +1133,15 @@ fn resolve_layers(
         {
             settings.auto_promote = promote;
         }
-        // No upper bound: the head limits the memory and profile total to
-        // the history budget's share of the window
-        // (`summary::head::bounded_memory_budgets`).
-        if let Some(budget) = whole_in_range(tier, "/memory/injection_budget_tokens", 500, u64::MAX)
-        {
+        // The upper bound only catches typing mistakes: the head limits the
+        // memory and profile total to the history budget's share of the
+        // window (`summary::head::bounded_memory_budgets`).
+        if let Some(budget) = whole_in_range(
+            tier,
+            "/memory/injection_budget_tokens",
+            500,
+            MAX_MEMORY_BUDGET_TOKENS,
+        ) {
             settings.memory_budget_tokens = budget;
         }
         // A project may turn the mural on or off, as in the plugin: it only
