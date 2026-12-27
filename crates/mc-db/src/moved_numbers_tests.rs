@@ -14,6 +14,10 @@ pub struct Chat {
 }
 
 impl Chat {
+    #[allow(
+        clippy::new_without_default,
+        reason = "Creates and opens a temporary store"
+    )]
     pub fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let db = ContextDb::create_for_tests(&dir.path().join("mc.db")).unwrap();

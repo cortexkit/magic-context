@@ -19,7 +19,7 @@ mc-base = { workspace = true }
 mc-tokenizer = { workspace = true }
 md5 = { workspace = true }
 regex = { workspace = true }
-rusqlite = { workspace = true, features = ["backup", "functions", "hooks"] }
+rusqlite = { workspace = true, features = ["functions", "hooks"] }
 semver = { workspace = true }
 serde = { workspace = true }
 serde_jcs = { workspace = true }
