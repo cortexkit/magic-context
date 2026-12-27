@@ -877,7 +877,7 @@ async fn serve(
     let replica_consumer = client.shared_consumer();
     // API keys the user's file names as `{vault:<credential id>}` are read
     // from the vault over the client's own connection to the daemon.
-    let vault = mc_module::vault::Vault::new(Arc::new(mc_module::vault::Claustrum::over(
+    let vault = mc_module::vault::Vault::new(Arc::new(mc_module::transport::Claustrum::over(
         client.shared_consumer(),
     )));
     let spend = mc_module::spend::Reporter::default();

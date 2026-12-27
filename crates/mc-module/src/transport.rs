@@ -59,6 +59,10 @@ mod project_removal;
 mod session_tool;
 #[path = "transport_spend.rs"]
 mod spend;
+#[path = "transport_vault.rs"]
+mod vault;
+
+pub use vault::Claustrum;
 
 /// A `harness_move.list_page` reply as it travels on the chat's
 /// `compaction-runner` route: the page itself, bare. The compaction
