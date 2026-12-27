@@ -9,8 +9,10 @@ check retired-session-name-self-test python3 scripts/check-retired-session-name.
 check retired-session-name python3 scripts/check-retired-session-name.py
 check shell-exit-guards bash scripts/check-shell-exit-guards.sh
 check shell-exit-guard-tests bash scripts/check-shell-exit-guards.test.sh
-check file-sizes-self-test python3 scripts/check-file-sizes.py --self-test
-check file-sizes python3 scripts/check-file-sizes.py
+check file-sizes-self-test python3 -B scripts/check-file-sizes.py --self-test
+check file-sizes python3 -B scripts/check-file-sizes.py
+check module-layers-self-test python3 -B scripts/check-module-layers-test.py
+check module-layers python3 -B scripts/check-module-layers.py
 check test-timing python3 scripts/check-test-timing.py
 check test-timing-tests python3 scripts/check-test-timing.test.py -v
 check cargo-pins-self-test python3 scripts/cargo-lock-pins.py --self-test
