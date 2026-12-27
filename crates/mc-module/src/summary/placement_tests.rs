@@ -934,6 +934,33 @@ async fn super_summary_replays_stop_charge_no_attempt_and_hold_next_write() {
     .await;
 }
 
+/// The first model failed after the request had cost something. The next
+/// one's changed approval still pauses the chat and doesn't count as a failure.
+#[tokio::test(start_paused = true)]
+async fn a_changed_approval_after_a_paid_failure_pauses_too() {
+    let client = PlacementRunner::new();
+    client.send_answers.lock().unwrap().extend([
+        Ok(SendReply::new(states::ACTIVE).with_run_id("failed-run".to_owned())),
+        Err(direct_refusal()),
+    ]);
+    client
+        .results
+        .lock()
+        .unwrap()
+        .push_back(Ok(RunResult::new("failed-run", states::ERROR).with_error(
+            RunError::new("provider", "first model failed", "provider_error"),
+        )));
+    let error = run(&client, None, &account_wait_send_tests::job())
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&error, SummaryError::NeverRan(wait) if wait.is_placement_changed()),
+        "{error:?}"
+    );
+    assert_eq!(client.sends.lock().unwrap().len(), 2);
+}
+
 pub(crate) fn completed_text_result(text: impl Into<String>) -> RunResult {
     let mut result = RunResult::new("completed-run", states::COMPLETED);
     result.final_message = Some(cortexkit_role_llm_runner::run::FinalMessage {

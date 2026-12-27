@@ -861,6 +861,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(fixture.mirror());
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_keeper_whose_spending_approval_changed_waits_for_its_next_night() {
+        let fixture = KeeperFixture::new(240);
+        let mut client = Client::new(&["p/a", "p/b"], &[]);
+        client.plans = vec!["ra", "rb"];
+        client.catalog = Ok(vec![("read", &["code.read/v1"])]);
+        client
+            .send_errors
+            .get_mut()
+            .unwrap()
+            .push_back(crate::summary::placement_tests::direct_refusal());
+        let client = Arc::new(client);
+        let (outcome, failure_class, error, _) = fixture.run(&client).await;
+        assert_eq!(outcome, "waiting", "{error:?}");
+        assert_eq!(failure_class, None);
+        assert_eq!(error, Some(crate::summary::placement::task_error_text()));
+        assert_eq!(client.sends.lock().unwrap().len(), 1, "no other model");
+        let (schedule, wait_until): (String, i64) = fixture.db.with_connection(|conn| {
+            conn.query_row(
+                "SELECT (SELECT schedule FROM dream_schedules WHERE task LIKE '%:keeper'),
+                        (SELECT json_extract(batches_json, '$[#-1].wait_until')
+                           FROM dream_task_runs ORDER BY id DESC LIMIT 1)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        });
+        assert_eq!(cron::next_due(&schedule, now_ms()), Some(wait_until));
+        let _ = std::fs::remove_dir_all(fixture.mirror());
+    }
+
     /// A run that panics, or fails before its session is finalized, leaves
     /// that session recorded as started, and a project has at most one such
     /// session. It is ended with its run, so the next run judges the memories

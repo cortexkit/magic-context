@@ -500,9 +500,12 @@ async fn a_published_summary_keeps_the_lift_spent() {
     let request = start_lift(&mut session, &settings);
     let runner = SendClient::new(Answer::Completed).with_entries(session.index.entries().to_vec());
     let result = run::run(&runner, Some(&db), &request).await;
+    // A second turn met a changed spending approval while this run went on.
+    session.drain.placement_hold_until_ms = Some(i64::MAX);
     session
         .summary_finished(&client, &settings, result, now_ms())
         .await;
+    assert_eq!(session.drain.placement_hold_until_ms, None);
     assert!(session
         .summarized_through()
         .is_some_and(|through| through > 1));

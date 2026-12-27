@@ -128,6 +128,14 @@ async fn refused_reads() -> Vec<RefusedRead> {
             request(json!({"message_ids":["m1"]})),
             r#"{"code":"store_unavailable","message":"The session store could not be read."}"#,
         ),
+        // Without the summaries nobody can say that this one is gone.
+        R::read(
+            &mut plain,
+            Some("chats_unreadable"),
+            "context.compartment",
+            request(json!({"compartment_id":"1"})),
+            r#"{"code":"compartment_not_found","message":"No compartment matches the id."}"#,
+        ),
         R::read(
             &mut plain,
             Some("search_unreadable"),

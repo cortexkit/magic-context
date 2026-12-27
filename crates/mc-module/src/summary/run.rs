@@ -2544,10 +2544,7 @@ async fn send_and_wait_inner<C: RunnerClient>(
                 }
                 return Err(SummaryError::PackChanged.into());
             }
-            Ok(Err(error))
-                if pending
-                    && (permanent_send_refusal(&error) || placement::is_send_refusal(&error)) =>
-            {
+            Ok(Err(error)) if pending && permanent_send_refusal(&error) => {
                 // The retry was refused, but that says nothing about the
                 // earlier send, which the runner may hold or have started. Do
                 // not retry its body or change IDs.
