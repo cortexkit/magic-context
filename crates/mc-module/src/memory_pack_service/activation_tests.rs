@@ -297,7 +297,7 @@ async fn ready_packs_are_loaded_and_acknowledged_then_seen_active() {
 async fn an_accepted_acknowledgement_records_the_installed_task_kinds() {
     let dir = tempfile::tempdir().unwrap();
     let db = ContextDb::create_for_tests(&dir.path().join("mc.db")).unwrap();
-    let recorded = || db.with_connection(|conn| super::super::task_kinds::recorded(conn));
+    let recorded = || db.with_connection(|conn| task_kinds::recorded(conn));
     let pack = legal(|_| {});
     let closure = json!([pack_entry(&pack)]);
     let script = Script::new([ready(closure.clone()), ack("active", closure)]);
@@ -318,7 +318,7 @@ async fn a_refused_acknowledgement_records_no_task_kinds() {
     let dir = tempfile::tempdir().unwrap();
     let db = ContextDb::create_for_tests(&dir.path().join("mc.db")).unwrap();
     let before = BTreeSet::from(["keeper".to_owned()]);
-    db.with_connection(|conn| super::super::task_kinds::record(conn, &before))
+    db.with_connection(|conn| task_kinds::record(conn, &before))
         .unwrap();
     let pack = legal(|_| {});
     let closure = json!([pack_entry(&pack)]);
@@ -330,7 +330,7 @@ async fn a_refused_acknowledgement_records_no_task_kinds() {
     let loader = Arc::new(Loader::default());
     poll_recording(&script, &mut State::default(), &loader, Some(&db)).await;
     assert_eq!(
-        db.with_connection(|conn| super::super::task_kinds::recorded(conn)),
+        db.with_connection(|conn| task_kinds::recorded(conn)),
         Some(before)
     );
     script.finished();
@@ -363,7 +363,7 @@ async fn after_installing(pack: Built, before: &[&str]) -> State {
     let dir = tempfile::tempdir().unwrap();
     let db = ContextDb::create_for_tests(&dir.path().join("mc.db")).unwrap();
     let before = before.iter().map(|kind| (*kind).to_owned()).collect();
-    db.with_connection(|conn| super::super::task_kinds::record(conn, &before))
+    db.with_connection(|conn| task_kinds::record(conn, &before))
         .unwrap();
     let closure = json!([pack_entry(&pack)]);
     let script = Script::new([ready(closure.clone()), ack("active", closure)]);

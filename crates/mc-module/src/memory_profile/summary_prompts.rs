@@ -12,7 +12,14 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use super::prompt::ReferenceSeed;
+use serde::Deserialize;
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct ReferenceSeed {
+    pub importance: i32,
+    pub block: String,
+}
+
 use crate::memory_profile::{
     prompt_profile, render, render_with_decisions_end, MemoryContext, FRAMES,
 };

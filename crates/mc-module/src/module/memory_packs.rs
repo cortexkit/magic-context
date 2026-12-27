@@ -12,15 +12,17 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         method: &str,
         params: Value,
     ) -> Result<Value, cortexkit_role_compaction::wire::Refusal> {
-        let source = Arc::new(crate::memory_profile::EntorhinalPacks::new(Arc::clone(
-            &self.inner.client,
-        )));
+        let source = Arc::new(
+            crate::memory_pack_service::entorhinal_packs::EntorhinalPacks::new(Arc::clone(
+                &self.inner.client,
+            )),
+        );
         crate::memory_profile::consumer::answer_with_active(
             &self.inner.packs,
             source,
             method,
             params,
-            crate::memory_profile::activation::active_packages(self.inner.client.as_ref()),
+            crate::memory_pack_service::activation::active_packages(self.inner.client.as_ref()),
         )
         .await
     }
@@ -54,9 +56,9 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         &self,
         bus: Arc<crate::bus::Bus>,
         service: Option<subc_client_rs::ModuleHandle>,
-    ) -> crate::memory_profile::ActivationTask {
+    ) -> crate::memory_pack_service::activation::ActivationTask {
         let module = self.clone();
-        crate::memory_profile::activation::spawn(
+        crate::memory_pack_service::activation::spawn(
             Arc::clone(&self.inner.client),
             Arc::clone(&self.inner.packs),
             Arc::clone(&self.inner.pack_activation_wake),

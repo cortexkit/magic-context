@@ -6,7 +6,7 @@ use super::ProjectContext;
 
 /// Hash the decoded project snapshot, not its RPC envelope or transport
 /// formatting. Document text is never read.
-pub(super) fn digest(project: &ProjectContext) -> String {
+pub(crate) fn digest(project: &ProjectContext) -> String {
     let mut snapshot = project.clone();
     // An unset record makes the same choice as an absent one. Keep the
     // established digest for both so a default pack does not change bytes.

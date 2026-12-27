@@ -1187,7 +1187,7 @@ fn consumers(id: &PackId, profile: &Profile) -> Result<(), Failure> {
     inputs_outside_tasks(id, profile)?;
     render_all(profile).map_err(|refusal| Failure::refused_by(id, &refusal))?;
     render_tasks(profile).map_err(|refused| refused.failure(id))?;
-    crate::summary::prompts::SummaryPrompts::from_profile(profile).map_err(|_| {
+    super::summary_prompts::SummaryPrompts::from_profile(profile).map_err(|_| {
         Failure::check(
             "prompt_invalid",
             format!(
@@ -1551,7 +1551,7 @@ fn id_text(name: &str) -> String {
 
 /// Render every prompt document every nightly task `profile` would run
 /// reads, as the task's run renders it. The documents come from the run's
-/// own lookup ([`crate::dreamer::task::run_document`]) for every prompt
+/// own lookup ([`super::task_prompts::run_document`]) for every prompt
 /// role the task's kind has. The system document renders with each other
 /// role's document through the run's own function, with exactly the frame
 /// the kind's run fills for that role ([`super::task_input`]) and the
@@ -1562,7 +1562,7 @@ fn id_text(name: &str) -> String {
 /// fills, or a stray opening bracket refuses the pack here instead of
 /// failing every run after the pack was approved.
 fn render_tasks(profile: &Profile) -> Result<(), TaskDocument> {
-    use crate::dreamer::task::{document_prompts, run_document};
+    use super::task_prompts::{document_prompts, run_document};
     let input_frames = super::input_frames();
     let contracts = super::output_contracts();
     for task in super::list(&profile.body, "tasks") {

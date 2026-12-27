@@ -717,7 +717,7 @@ impl AppRead {
                                 .as_ref()
                                 .ok_or_else(pages::store_unavailable)
                                 .and_then(|conn| {
-                                    crate::memory_profile::pack_change_preview(
+                                    crate::memory_pack_service::preview::pack_change_preview(
                                         conn,
                                         &params,
                                         now_ms(),

@@ -24,7 +24,7 @@ mod persistent_reasoning_corpus;
 #[cfg(test)]
 pub(crate) mod placement_tests;
 pub mod prompt;
-pub mod prompts;
+pub use crate::memory_profile::summary_prompts as prompts;
 pub mod render;
 #[cfg(test)]
 pub(crate) mod render_before_line;

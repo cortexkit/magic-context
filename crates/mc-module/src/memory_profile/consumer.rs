@@ -56,13 +56,13 @@ pub(crate) const MAX_PACKAGES: usize = 32;
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct Package {
     #[serde(flatten)]
-    pub(super) pin: Pin,
+    pub(crate) pin: Pin,
     pub root: bool,
 }
 
 /// The fields that must agree with the active generation before reviewing an update.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
-pub(super) struct Pin {
+pub(crate) struct Pin {
     pub name: String,
     pub version: String,
     pub kind: String,
@@ -165,7 +165,7 @@ pub(crate) async fn answer_with_active(
 }
 
 #[cfg(test)]
-pub(super) async fn answer(
+pub(crate) async fn answer(
     loader: &Arc<Loader>,
     source: Arc<dyn PackSource>,
     method: &str,
@@ -176,7 +176,7 @@ pub(super) async fn answer(
 
 /// Trims the loader's held packs when dropped: the packs a request held
 /// while it answered count towards the limit only while it runs.
-pub(super) struct Trim<'a>(pub(super) &'a Loader);
+pub(crate) struct Trim<'a>(pub(crate) &'a Loader);
 
 impl Drop for Trim<'_> {
     fn drop(&mut self) {
@@ -466,14 +466,14 @@ async fn prefetch(
     })
 }
 
-pub(super) enum HoldError {
+pub(crate) enum HoldError {
     Request(Refusal),
     Packs(Vec<PackRefusal>),
 }
 
 /// Verify and load the exact package versions and hashes from Entorhinal.
 /// Keep the returned holds alive until prefetch or activation reports success.
-pub(super) async fn hold_all(
+pub(crate) async fn hold_all(
     loader: &Arc<Loader>,
     source: Arc<dyn PackSource>,
     packages: &[Package],
@@ -492,9 +492,9 @@ pub(super) async fn hold_all(
 
 /// `{package, reason}` for every package that could not be loaded.
 #[derive(Debug, Serialize)]
-pub(super) struct PackRefusal {
-    pub(super) package: String,
-    pub(super) reason: String,
+pub(crate) struct PackRefusal {
+    pub(crate) package: String,
+    pub(crate) reason: String,
 }
 
 fn refusals(outcomes: &[(Package, Result<Arc<Held>, Failure>)]) -> Vec<PackRefusal> {
@@ -531,7 +531,7 @@ fn effective(held: &Held) -> (Vec<&Value>, Vec<&Value>) {
 }
 
 /// The kinds of the nightly tasks that chats using any of `held` get.
-pub(super) fn task_kinds(held: &[Arc<Held>]) -> BTreeSet<String> {
+pub(crate) fn task_kinds(held: &[Arc<Held>]) -> BTreeSet<String> {
     held.iter()
         .flat_map(|held| effective(held).1)
         .map(|task| text(task, "kind").to_owned())

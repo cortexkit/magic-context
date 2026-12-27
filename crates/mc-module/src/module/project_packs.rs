@@ -9,8 +9,9 @@ use futures_util::stream::{self, StreamExt};
 use tokio::time::Instant;
 
 use crate::memory_context::{self, ContextAnswer, ProjectContext};
+use crate::memory_pack_service::entorhinal_packs::EntorhinalPacks;
 use crate::memory_profile::project::{self, CatalogRequest};
-use crate::memory_profile::{visibility, EntorhinalPacks, MemoryContext};
+use crate::memory_profile::{visibility, MemoryContext};
 
 use super::{Inner, Job, Module, Route, Router, RunnerClient, Session, SessionRef};
 

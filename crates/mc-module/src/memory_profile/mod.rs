@@ -4,21 +4,24 @@
 //! recorded under, and which of its categories a session under another
 //! profile can read regardless of the memory's level.
 
-pub(crate) mod activation;
-mod bundled;
+pub(crate) mod bundled;
 pub(crate) mod consumer;
-mod entorhinal_packs;
+mod context_types;
 pub(crate) mod fetch;
 mod frames;
 mod history;
-mod load;
-mod preview;
+pub(crate) mod load;
 pub(crate) mod project;
 mod render;
 mod resolve;
 mod schema;
+mod snapshot;
+#[cfg(test)]
+pub(crate) use snapshot::digest as snapshot_digest;
 mod stretch_prompts;
-mod task_kinds;
+pub mod summary_prompts;
+pub(crate) mod task_kinds;
+pub(crate) mod task_prompts;
 pub(crate) mod visibility;
 
 #[cfg(test)]
@@ -34,9 +37,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-pub use activation::ActivationTask;
 pub use bundled::{bundled_pack_inventory, BundledPack};
-pub(crate) use entorhinal_packs::{EntorhinalPacks, READ_DEADLINE};
+pub(crate) use context_types::{ContextAnswer, ProjectContext, SessionContext, WorkspaceHead};
 pub(crate) use fetch::Loader;
 pub(crate) use frames::FRAMES;
 pub(crate) use history::history_settings;
@@ -47,13 +49,12 @@ pub(crate) use load::{
     output_contracts, run_frames, task_contract, task_fills, task_input, task_prompt_roles,
     Package, Profile,
 };
-pub use preview::pack_change_preview;
-pub(crate) use preview::PACK_CHANGE_PREVIEW;
 pub(crate) use render::{render, render_with_decisions_end};
 #[cfg(test)]
 pub(crate) use resolve::resolve;
 pub(crate) use resolve::{
-    bundled_identity, chosen_pack_missing, prompt_profile, stored_project_role_refusal,
+    bundled_identity, chosen_pack_missing, prompt_profile, resolve_project_default,
+    stored_project_role_refusal, ProjectDefault,
 };
 pub use resolve::{MemoryContext, ProfilePin};
 pub(crate) use schema::is_category_tag;
@@ -165,19 +166,19 @@ pub(crate) struct Refusal {
     pub detail: String,
 }
 type Result<T> = std::result::Result<T, Refusal>;
-fn refuse(code: &str, detail: impl Into<String>) -> Refusal {
+pub(crate) fn refuse(code: &str, detail: impl Into<String>) -> Refusal {
     Refusal {
         code: code.into(),
         detail: detail.into(),
     }
 }
-fn sha256(bytes: &[u8]) -> String {
+pub(crate) fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
-fn list<'a>(value: &'a Value, key: &str) -> &'a [Value] {
+pub(crate) fn list<'a>(value: &'a Value, key: &str) -> &'a [Value] {
     value[key].as_array().map(Vec::as_slice).unwrap_or_default()
 }
-fn text<'a>(value: &'a Value, key: &str) -> &'a str {
+pub(crate) fn text<'a>(value: &'a Value, key: &str) -> &'a str {
     value[key].as_str().unwrap_or_default()
 }
 
@@ -208,8 +209,6 @@ pub(crate) mod desk_tests;
 #[cfg(test)]
 #[path = "pack_fixtures_tests.rs"]
 pub(crate) mod pack_fixtures;
-#[cfg(test)]
-mod preview_tests;
 #[cfg(test)]
 mod render_tests;
 #[cfg(test)]

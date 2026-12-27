@@ -5,11 +5,7 @@ use serde::Deserialize;
 
 use crate::client::RunnerClient;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct WorkspaceHead {
-    pub agent: String,
-    pub workspace: String,
-}
+use super::WorkspaceHead;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct FleetPlacement {

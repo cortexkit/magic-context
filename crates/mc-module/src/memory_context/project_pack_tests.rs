@@ -5,6 +5,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use super::*;
+use crate::memory_profile::snapshot_digest;
 
 fn exchanges(file: &str) -> Vec<Value> {
     read_exchanges("entorhinal-memory-context-v1.1/recordings", file)

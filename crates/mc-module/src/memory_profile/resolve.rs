@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use super::load::Role;
 use super::{bundled, list, text, Package, Profile};
-use crate::memory_context::{ContextAnswer, ProjectContext, SessionContext};
+use super::{ContextAnswer, ProjectContext, SessionContext, WorkspaceHead};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProfilePin {
@@ -32,7 +32,7 @@ pub struct MemoryContext {
     pub workspace_id: Option<String>,
     /// Own-memory authority comes from this process's Setup, not a saved pack.
     #[serde(skip)]
-    pub(crate) workspace_head: Option<crate::memory_context::WorkspaceHead>,
+    pub(crate) workspace_head: Option<WorkspaceHead>,
     pub domain: Option<String>,
     pub members_digest: Option<String>,
     pub stamp: Value,
@@ -140,7 +140,7 @@ pub(crate) fn resolve(
     context.domain = value["domain"].as_str().map(str::to_owned);
     context.members_digest = value["members_digest"].as_str().map(str::to_owned);
     context.stamp = value["stamp"].clone();
-    context.snapshot_digest = Some(crate::memory_context::snapshot_digest(reply));
+    context.snapshot_digest = Some(super::snapshot::digest(reply));
     let mut pins = vec![];
     if let ContextAnswer::Answer(session) = session {
         context.catalog_generations = serde_json::to_value(&session.catalog_generations)
@@ -258,7 +258,7 @@ pub(crate) fn resolve(
     context
 }
 
-pub(super) enum ProjectDefault<'a> {
+pub(crate) enum ProjectDefault<'a> {
     Chosen {
         profile: Cow<'a, Profile>,
         selected_by: &'static str,
@@ -268,7 +268,7 @@ pub(super) enum ProjectDefault<'a> {
 }
 
 /// Choose the project pack when no stored choice or persona pin applies.
-pub(super) fn resolve_project_default<'a>(
+pub(crate) fn resolve_project_default<'a>(
     domain: Option<&str>,
     installed: &'a [Profile],
 ) -> ProjectDefault<'a> {

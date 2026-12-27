@@ -110,7 +110,7 @@ pub(super) fn version_core_in_bounds(version: &semver::Version) -> bool {
         .all(|part| part <= MAX_SAFE_VERSION)
 }
 
-pub(super) fn validate_manifest(e: &Value) -> Result<()> {
+pub(crate) fn validate_manifest(e: &Value) -> Result<()> {
     let envelope_keys = [
         "schema", "name", "version", "kind", "summary", "license", "source", "requires", "files",
         "body",
@@ -345,7 +345,7 @@ fn validate_size(manifest_bytes: usize, member_bytes: usize, member_count: usize
 
 /// Bound the work on a manifest-only preview before walking the schema or
 /// inventory. An oversized inventory need not even be encoded.
-pub(super) fn validate_preview_size(manifest: &Value) -> Result<usize> {
+pub(crate) fn validate_preview_size(manifest: &Value) -> Result<usize> {
     let member_count = list(manifest, "files").len();
     validate_size(0, 0, member_count)?;
     let manifest_bytes = serde_json::to_vec(manifest)
@@ -357,7 +357,7 @@ pub(super) fn validate_preview_size(manifest: &Value) -> Result<usize> {
 
 /// Check the declared inventory against the archive when supplied, or
 /// against the size cap using the declared byte lengths when it was not.
-pub(super) fn validate_members(
+pub(crate) fn validate_members(
     manifest: &Value,
     files: Option<&BTreeMap<String, Vec<u8>>>,
     manifest_bytes: usize,
@@ -474,7 +474,7 @@ pub(crate) enum Role {
 
 impl Role {
     /// The schema has already validated the optional role.
-    pub(super) fn of(manifest: &Value) -> Option<Self> {
+    pub(crate) fn of(manifest: &Value) -> Option<Self> {
         match manifest["body"]["role"].as_str()? {
             "project" => Some(Self::Project),
             "agent" => Some(Self::Agent),
@@ -538,23 +538,23 @@ pub(crate) fn load_chain(chain: &[Package]) -> Result<Profile> {
     Ok(profile)
 }
 
-pub(super) const MAX_LAYERS: usize = 4;
+pub(crate) const MAX_LAYERS: usize = 4;
 
-pub(super) fn chain_shape_refusal() -> super::Refusal {
+pub(crate) fn chain_shape_refusal() -> super::Refusal {
     refuse(
         "profile_chain_invalid",
         "chain must start at memory-base and have at most four layers",
     )
 }
 
-pub(super) fn parent_matches(parent: &Value, range: &str) -> bool {
+pub(crate) fn parent_matches(parent: &Value, range: &str) -> bool {
     semver::VersionReq::parse(range)
         .ok()
         .zip(semver::Version::parse(text(parent, "version")).ok())
         .is_some_and(|(r, v)| r.matches(&v))
 }
 
-pub(super) fn version_mismatch(parent_name: &str, range: &str) -> super::Refusal {
+pub(crate) fn version_mismatch(parent_name: &str, range: &str) -> super::Refusal {
     refuse(
         "base_version_mismatch",
         format!("base {parent_name} does not satisfy {range}"),
@@ -564,7 +564,7 @@ pub(super) fn version_mismatch(parent_name: &str, range: &str) -> super::Refusal
 /// Merge a base-to-leaf chain. The caller supplies the manifest check so a
 /// caller that already checked each layer while finding its parents needn't
 /// repeat that work. Failures before the final resolved checks name a layer.
-pub(super) fn merge_chain(
+pub(crate) fn merge_chain(
     chain: &[&Value],
     validate: impl Fn(&Value) -> Result<()>,
 ) -> std::result::Result<Value, (usize, super::Refusal)> {
@@ -1297,7 +1297,7 @@ fn frames(body: &Value, profile: Option<&Profile>, doc: &str) -> Result<Option<B
     Ok(Some(out))
 }
 
-pub(super) fn validate_resolved(r: &Value, name: &str, profile: Option<&Profile>) -> Result<()> {
+pub(crate) fn validate_resolved(r: &Value, name: &str, profile: Option<&Profile>) -> Result<()> {
     let cats = list(r, "categories");
     let tasks = list(r, "tasks");
     let events = list(&r["extraction"], "events");

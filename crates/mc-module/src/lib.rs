@@ -124,6 +124,7 @@ mod memory_desk_tests;
 pub(crate) mod memory_legacy;
 pub mod memory_levels;
 pub mod memory_line;
+mod memory_pack_service;
 pub mod memory_profile;
 /// The selection a head's memory blocks show.
 pub(crate) mod memory_render;

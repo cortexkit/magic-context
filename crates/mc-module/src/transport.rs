@@ -1820,7 +1820,7 @@ impl RunnerClient for SubcRunnerClient {
                 BindIdentity::new("magic-context", "catalog"),
                 body,
                 CallOptions {
-                    timeout: crate::memory_profile::READ_DEADLINE,
+                    timeout: crate::memory_pack_service::entorhinal_packs::READ_DEADLINE,
                     ..CallOptions::default()
                 },
             )
@@ -3009,7 +3009,7 @@ impl Handler {
         channel: u16,
         body: &[u8],
     ) -> Option<Result<Value, Refusal>> {
-        use crate::memory_profile::PACK_CHANGE_PREVIEW;
+        use crate::memory_pack_service::preview::PACK_CHANGE_PREVIEW;
         // Only the dedicated route inspects the body here. Session traffic
         // can carry large frames and already has its own decoder.
         if !self

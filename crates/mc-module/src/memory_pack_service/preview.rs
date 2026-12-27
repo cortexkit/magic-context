@@ -2,8 +2,9 @@ use cortexkit_role_compaction::wire::Refusal;
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 
-use super::resolve::{resolve_project_default, ProjectDefault};
-use super::{list, load, refuse, text};
+use crate::memory_profile::{
+    installed, list, load, refuse, resolve_project_default, text, ProjectDefault,
+};
 use crate::{app_read, head_memories};
 
 pub(crate) const PACK_CHANGE_PREVIEW: &str = "memory.pack_change_preview";
@@ -35,7 +36,7 @@ pub fn pack_change_preview(
         }
         (None, Some(clear)) => {
             let domain = clear_domain(clear)?;
-            let installed = super::installed();
+            let installed = installed();
             let selection = resolve_project_default(domain, &installed);
             let (body, default) = match &selection {
                 ProjectDefault::Chosen {
@@ -209,3 +210,6 @@ fn parent_index(manifests: &[Value], child: usize, parent: &str) -> Result<usize
         unreadable(child, reason)
     })
 }
+#[cfg(test)]
+#[path = "preview_tests.rs"]
+mod tests;

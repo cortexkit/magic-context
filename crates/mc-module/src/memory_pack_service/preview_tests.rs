@@ -4,7 +4,8 @@ use cortexkit_role_compaction::wire::Refusal;
 use rusqlite::{params, Connection, OpenFlags};
 use serde_json::{json, Value};
 
-use super::{bundled, install, load_chain, preview::pack_change_preview, Package};
+use super::pack_change_preview;
+use crate::memory_profile::{bundled, install, load_chain, sha256, Package};
 
 const PROJECT: &str = "pj-sample";
 const AS_OF: u64 = 1_800_000_000_000;
@@ -867,7 +868,7 @@ fn pack_change_preview_samples() {
         let record = json!({"request": request, "response": response});
         let bytes = format!("{}\n", serde_json::to_string_pretty(&record).unwrap());
         let name = format!("{name}.json");
-        checksums.insert(name.clone(), super::sha256(bytes.as_bytes()));
+        checksums.insert(name.clone(), sha256(bytes.as_bytes()));
         sample_file(&root, out.as_deref(), &name, &bytes);
     }
     let sums = checksums
@@ -932,7 +933,7 @@ fn pack_change_preview_clear_samples() {
         }
         let bytes = std::fs::read_to_string(&path).unwrap();
         let name = path.file_name().unwrap().to_str().unwrap();
-        checksums.insert(name.to_owned(), super::sha256(bytes.as_bytes()));
+        checksums.insert(name.to_owned(), sha256(bytes.as_bytes()));
         sample_file(&root, out.as_deref(), name, &bytes);
     }
     assert_eq!(checksums.len(), 20);
@@ -944,7 +945,7 @@ fn pack_change_preview_clear_samples() {
         let record = json!({"request": request, "response": response});
         let bytes = format!("{}\n", serde_json::to_string_pretty(&record).unwrap());
         let name = format!("{name}.json");
-        checksums.insert(name.clone(), super::sha256(bytes.as_bytes()));
+        checksums.insert(name.clone(), sha256(bytes.as_bytes()));
         sample_file(&root, out.as_deref(), &name, &bytes);
     }
     let sums = checksums

@@ -87,8 +87,7 @@ use manifest::{parse_manifest, Decision, Verdict};
 use spans::{find_lines, Cited, Confirmation, STORED_KEY};
 
 /// The kinds memory profiles name.
-pub(crate) const VERIFY: &str = "verify";
-pub(crate) const VERIFY_BROAD: &str = "verify-broad";
+pub(crate) use crate::memory_profile::task_prompts::{VERIFY, VERIFY_BROAD};
 /// Magic Context's frame for memories checked by reading code.
 const INPUT_FRAME: &str = "dreamer/verify.input";
 /// Its frame for memories shown with the diff of their files.
@@ -122,10 +121,7 @@ const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 /// How long a memory a verify run decided without confirming it waits
 /// before it is sent again, unless its text or one of its files changes.
 pub(crate) const RECHECK_AFTER_MS: i64 = 7 * DAY_MS;
-/// The metadata key holding the revision a verify run last decided.
-pub(crate) const CHECKED_REVISION_KEY: &str = "dreamerCheckedRevision";
-/// The metadata key holding the revision a model called no code fact.
-pub(crate) const NOT_CODE_KEY: &str = "dreamerNotCode";
+pub(crate) use crate::memory_writes::{CHECKED_REVISION_KEY, NOT_CODE_KEY};
 
 /// One live project memory as the task reads it.
 #[derive(Clone, Debug, PartialEq, Eq)]

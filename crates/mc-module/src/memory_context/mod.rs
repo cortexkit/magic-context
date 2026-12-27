@@ -4,9 +4,8 @@
 //! at `75adf757`).
 
 pub(crate) mod project_registry;
-mod snapshot;
 mod workspace_head;
-pub(crate) use workspace_head::{FleetPlacement, WorkspaceHead};
+pub(crate) use workspace_head::FleetPlacement;
 
 use std::time::Duration;
 
@@ -22,26 +21,12 @@ use crate::client::RunnerClient;
 use crate::memory_profile::resolve;
 use crate::memory_profile::MemoryContext;
 
-pub(crate) type ProjectContext = cortexkit_agent_identity::ContextProjectReply;
-pub(crate) type SessionContext = cortexkit_agent_identity::ContextSessionReply;
+pub(crate) use crate::memory_profile::{
+    ContextAnswer, ProjectContext, SessionContext, WorkspaceHead,
+};
 
 /// How long one Entorhinal read may take, wait for the connection included.
 pub const DEADLINE: Duration = Duration::from_millis(500);
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ContextAnswer<T> {
-    Answer(T),
-    Refused {
-        code: RefusalCode,
-        message: String,
-        detail: Value,
-    },
-    NotAnswering,
-}
-
-pub(crate) fn snapshot_digest(project: &ProjectContext) -> String {
-    snapshot::digest(project)
-}
 
 /// Resolve a session's memory context: the project read for `folder`, the
 /// agent's pins when the route names an agent, then the profile choice.

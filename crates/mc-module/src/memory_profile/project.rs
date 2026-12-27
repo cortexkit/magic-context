@@ -11,7 +11,7 @@ use super::fetch::{Held, PackId, PackRef, PackSource};
 use super::load::Role;
 use super::resolve::{resolve, select};
 use super::{bundled, Loader, MemoryContext, Profile};
-use crate::memory_context::{ContextAnswer, ProjectContext};
+use super::{ContextAnswer, ProjectContext};
 
 pub(super) const RECORD: &str = "project_record";
 pub(crate) const LOADING_REASON: &str = "This chat's memory pack is being read on this computer";

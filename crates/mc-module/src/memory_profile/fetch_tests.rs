@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use tokio::time::Instant;
 
 use super::*;
-use crate::memory_profile::entorhinal_packs::{decode, member_request};
+use crate::memory_pack_service::entorhinal_packs::{decode, member_request};
 use crate::memory_profile::pack_fixtures::{
     build, built_as_is, compiled, compiled_at, far, legal, legal_parts, Built, Fake, NoReads,
 };

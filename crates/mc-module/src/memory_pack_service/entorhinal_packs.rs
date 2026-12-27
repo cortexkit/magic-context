@@ -7,8 +7,8 @@ use std::time::Duration;
 use base64::Engine as _;
 use serde_json::{json, Value};
 
-use super::fetch::{Chunk, PackSource, ReadError};
 use crate::client::RunnerClient;
+use crate::memory_profile::fetch::{Chunk, PackSource, ReadError};
 
 /// How long one read may take, wait for the connection included.
 pub(crate) const READ_DEADLINE: Duration = crate::memory_context::DEADLINE;
@@ -47,6 +47,7 @@ impl<C: RunnerClient + Send + Sync + 'static> PackSource for EntorhinalPacks<C> 
         };
         if matches!(&answer, Err(ReadError::Refused(code)) if code == "catalog_consumer_required") {
             tracing::warn!(
+                target: "mc_module::memory_profile::entorhinal_packs",
                 "ck-mc: memory pack: Entorhinal does not admit this module's catalog reads; the module does not declare the memory-pack consumer capability or its route is not stamped as the module"
             );
         }
@@ -56,7 +57,7 @@ impl<C: RunnerClient + Send + Sync + 'static> PackSource for EntorhinalPacks<C> 
 
 /// The `catalog.read_member` request for `length` bytes of `path` from
 /// `offset`. A first page names neither: Entorhinal then serves from the
-/// start up to its page size, which is [`super::fetch::MAX_FILE_BYTES`], the
+/// start up to its page size, which is [`crate::memory_profile::fetch::MAX_FILE_BYTES`], the
 /// most any file of a pack may have, and the module checks the length it
 /// gets against what it expects either way.
 pub(crate) fn member_request(archive_sha256: &str, path: &str, offset: u64, length: u64) -> Value {

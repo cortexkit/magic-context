@@ -13,8 +13,11 @@ use subc_client_rs::{
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
-use super::consumer::{self, HoldError, Package, Trim, KIND};
-use super::{EntorhinalPacks, Loader, READ_DEADLINE};
+use super::entorhinal_packs::{EntorhinalPacks, READ_DEADLINE};
+use crate::memory_profile::consumer::{self, HoldError, Package, Trim, KIND};
+#[cfg(feature = "managed-settings")]
+use crate::memory_profile::installed_task_kinds;
+use crate::memory_profile::{task_kinds, Loader};
 use crate::bus::Bus;
 use crate::client::{EntorhinalRefusal, RunnerClient};
 use crate::context_db::ContextDb;
@@ -224,7 +227,7 @@ struct Progress {
 impl Progress {
     fn warn(&mut self, generation: &str, package: Option<String>, reason: String) {
         if self.warned.insert((package.clone(), reason.clone())) {
-            tracing::warn!(%generation, package = package.as_deref(), %reason, "ck-mc: memory pack: install generation cannot be held; not acknowledging");
+            tracing::warn!(target: "mc_module::memory_profile::activation", %generation, package = package.as_deref(), %reason, "ck-mc: memory pack: install generation cannot be held; not acknowledging");
         }
     }
 }
@@ -250,6 +253,7 @@ impl State {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 tracing::debug!(
+                    target: "mc_module::memory_profile::activation",
                     code = error.code(),
                     "ck-mc: memory pack: install generation read failed"
                 );
@@ -323,18 +327,18 @@ impl State {
         };
         match service.restart().await {
             Ok(true) => {
-                tracing::info!("ck-mc: memory pack: the installed nightly tasks changed; restarting so that Settings shows them");
+                tracing::info!(target: "mc_module::memory_profile::activation", "ck-mc: memory pack: the installed nightly tasks changed; restarting so that Settings shows them");
             }
             // An old service, or one that won't restart this process: it is
             // about to end, or wasn't started by the service.
             Ok(false) => {
-                tracing::info!("ck-mc: memory pack: the installed nightly tasks changed; Settings shows them from the next start on");
+                tracing::info!(target: "mc_module::memory_profile::activation", "ck-mc: memory pack: the installed nightly tasks changed; Settings shows them from the next start on");
             }
             Err(RestartSelfError::Refused(refusal)) => {
-                tracing::info!(code = %refusal.code, "ck-mc: memory pack: the restart after a change of the nightly tasks was refused; Settings shows them from the next start on");
+                tracing::info!(target: "mc_module::memory_profile::activation", code = %refusal.code, "ck-mc: memory pack: the restart after a change of the nightly tasks was refused; Settings shows them from the next start on");
             }
             Err(error) => {
-                tracing::debug!(%error, "ck-mc: memory pack: the restart after a change of the nightly tasks was not confirmed; asking again");
+                tracing::debug!(target: "mc_module::memory_profile::activation", %error, "ck-mc: memory pack: the restart after a change of the nightly tasks was not confirmed; asking again");
                 return true;
             }
         }
@@ -358,7 +362,7 @@ enum AckOutcome {
 /// service, so a restart would change nothing there.
 fn settings_name_other_tasks(db: &ContextDb) -> bool {
     #[cfg(any(test, feature = "managed-settings"))]
-    return crate::config::review::names_other_tasks(&super::installed_task_kinds(db));
+    return crate::config::review::names_other_tasks(&installed_task_kinds(db));
     #[cfg(not(any(test, feature = "managed-settings")))]
     {
         let _ = db;
@@ -370,8 +374,8 @@ fn settings_name_other_tasks(db: &ContextDb) -> bool {
 /// settings schema lists from the next start on. A failed write keeps the
 /// record before it; the tasks themselves run either way.
 fn record_task_kinds(db: &ContextDb, generation: &str, kinds: &BTreeSet<String>) {
-    if let Err(error) = db.with_connection(|conn| super::task_kinds::record(conn, kinds)) {
-        tracing::warn!(%generation, %error, "ck-mc: memory pack: the installed task kinds could not be recorded; settings keep the list recorded before");
+    if let Err(error) = db.with_connection(|conn| task_kinds::record(conn, kinds)) {
+        tracing::warn!(target: "mc_module::memory_profile::activation", %generation, %error, "ck-mc: memory pack: the installed task kinds could not be recorded; settings keep the list recorded before");
     }
 }
 
@@ -390,7 +394,7 @@ async fn ack_outcome(
                     "ready" | "active" | "degraded"
                 ) =>
         {
-            tracing::info!(%generation, outcome = %reply.generation.state, "ck-mc: memory pack: install acknowledgement accepted");
+            tracing::info!(target: "mc_module::memory_profile::activation", %generation, outcome = %reply.generation.state, "ck-mc: memory pack: install acknowledgement accepted");
             AckOutcome::Accepted
         }
         Err(CallError::Refused(refusal))
@@ -417,17 +421,17 @@ async fn ack_outcome(
                 Ok(_) => ("still_ready", AckOutcome::Retry),
                 Err(_) => ("unconfirmed", AckOutcome::Retry),
             };
-            tracing::info!(%generation, %outcome, code = %refusal.code, "ck-mc: memory pack: install acknowledgement was stale");
+            tracing::info!(target: "mc_module::memory_profile::activation", %generation, %outcome, code = %refusal.code, "ck-mc: memory pack: install acknowledgement was stale");
             next
         }
         // Asked only in case the installation removes a memory pack; it doesn't.
         Err(CallError::Refused(refusal)) if empty && refusal.code == "caller_forbidden" => {
-            tracing::debug!(%generation, "ck-mc: memory pack: the installation neither brings nor removes one");
+            tracing::debug!(target: "mc_module::memory_profile::activation", %generation, "ck-mc: memory pack: the installation neither brings nor removes one");
             AckOutcome::Done
         }
         Err(CallError::Refused(refusal)) => {
             let detail = refusal.detail.as_ref();
-            tracing::info!(%generation, code = %refusal.code, name = detail.and_then(|d| d["name"].as_str()), version = detail.and_then(|d| d["version"].as_str()), reason = detail.and_then(|d| d["reason"].as_str()), "ck-mc: memory pack: install acknowledgement refused");
+            tracing::info!(target: "mc_module::memory_profile::activation", %generation, code = %refusal.code, name = detail.and_then(|d| d["name"].as_str()), version = detail.and_then(|d| d["version"].as_str()), reason = detail.and_then(|d| d["reason"].as_str()), "ck-mc: memory pack: install acknowledgement refused");
             if matches!(
                 refusal.code.as_str(),
                 "activation_blocked" | "caller_forbidden"
@@ -439,7 +443,7 @@ async fn ack_outcome(
         }
         other => {
             let code = other.err().unwrap_or(CallError::InvalidReply);
-            tracing::info!(%generation, code = code.code(), "ck-mc: memory pack: install acknowledgement not confirmed");
+            tracing::info!(target: "mc_module::memory_profile::activation", %generation, code = code.code(), "ck-mc: memory pack: install acknowledgement not confirmed");
             AckOutcome::Retry
         }
     }
