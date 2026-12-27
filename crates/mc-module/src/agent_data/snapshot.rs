@@ -638,6 +638,18 @@ pub(crate) fn table_scope_sql(table: &moved::Table) -> String {
     }
 }
 
+/// The columns of `table` here, for a copy from another store of the same
+/// schema version: a store that an upgrade extended can hold them in another
+/// order than one that was made new.
+pub(crate) fn columns_of(conn: &Connection, table: &str) -> rusqlite::Result<String> {
+    Ok(conn
+        .prepare_cached("SELECT name FROM pragma_table_info(?1, 'main') ORDER BY cid")?
+        .query_map([table], |row| row.get::<_, String>(0))?
+        .map(|column| column.map(|column| quoted(&column)))
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .join(", "))
+}
+
 pub(crate) fn quoted(name: &str) -> String {
     crate::move_batches::quoted(name)
 }

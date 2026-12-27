@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use rusqlite::Connection;
 
-use crate::agent_data::snapshot::quoted;
+use crate::agent_data::snapshot::{columns_of, quoted};
 use crate::store::{saved_state, session_tables};
 
 use super::plan::{chat_row, Chat};
@@ -55,8 +55,8 @@ pub(super) fn chat(conn: &mut Connection, tables: &[String], chat: &Chat, now: i
         return Err("a saved view refers to a missing or different state text".into());
     }
     tx.execute(
-        "INSERT INTO main.state_texts SELECT t.* FROM previous.state_texts t
-         WHERE t.id IN (SELECT id FROM previous.state_text_refs WHERE harness = ?1 AND session = ?2)
+        "INSERT INTO main.state_texts (id, text) SELECT id, text FROM previous.state_texts
+         WHERE id IN (SELECT id FROM previous.state_text_refs WHERE harness = ?1 AND session = ?2)
          ON CONFLICT(id) DO NOTHING",
         args,
     )?;
@@ -64,6 +64,7 @@ pub(super) fn chat(conn: &mut Connection, tables: &[String], chat: &Chat, now: i
         if table == "unreadable_states" {
             tx.execute_batch(saved_state::SCHEMA)?;
         }
+        let columns = columns_of(&tx, table)?;
         let table = quoted(table);
         // The carry-over list excludes all chats from either backup store.
         // A retry can only replace rows it copied itself, including rows
@@ -72,7 +73,13 @@ pub(super) fn chat(conn: &mut Connection, tables: &[String], chat: &Chat, now: i
             &format!("DELETE FROM main.{table} WHERE harness = ?1 AND session = ?2"),
             args,
         )?;
-        tx.execute(&format!("INSERT INTO main.{table} SELECT * FROM previous.{table} WHERE harness = ?1 AND session = ?2"), args)?;
+        tx.execute(
+            &format!(
+                "INSERT INTO main.{table} ({columns}) SELECT {columns} FROM previous.{table}
+                 WHERE harness = ?1 AND session = ?2"
+            ),
+            args,
+        )?;
     }
     super::super::wrapups::stop_in(&tx, now, Some((&chat.harness, &chat.session)))?;
     tx.commit()?;

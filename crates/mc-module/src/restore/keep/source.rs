@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use cortexkit_restore::What;
 use rusqlite::{Connection, OpenFlags};
 
+use crate::agent_data::snapshot::quoted;
 use crate::{context_db, sqlite_checkpoint, store};
 
 use super::{Progress, Result};
@@ -107,7 +108,14 @@ pub(super) fn old(
         match sqlite_checkpoint::immutable(&path).and_then(|conn| Ok((kind.version(&conn)?, conn)))
         {
             Ok((version, conn)) if version == kind.current() => {
-                return checked(&path, conn, path.clone(), None);
+                if let Err(error) = check_readable(&conn, false, progress) {
+                    return Ok(unreadable(&path, error));
+                }
+                return Ok(Some(Old {
+                    conn,
+                    path,
+                    _private: None,
+                }));
             }
             Ok((version, _)) if kind.supported(version) => (),
             Ok((version, _)) => {
@@ -144,7 +152,7 @@ pub(super) fn old(
         }
         Err(error) => return Ok(unreadable(&path, error)),
     };
-    let check = check_readable(&private_conn);
+    let check = check_readable(&private_conn, version != kind.current(), progress);
     if check.is_ok() {
         private_conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
     }
@@ -155,30 +163,37 @@ pub(super) fn old(
     if version != kind.current() {
         kind.upgrade(&copy, progress)?;
     }
-    let conn = sqlite_checkpoint::immutable(&copy)?;
-    checked(&path, conn, copy, Some(private))
+    Ok(Some(Old {
+        conn: sqlite_checkpoint::immutable(&copy)?,
+        path: copy,
+        _private: Some(private),
+    }))
 }
 
-fn check_readable(conn: &Connection) -> Result<()> {
-    let answer: String = conn.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
-    if answer != "ok" {
-        return Err(answer.into());
+/// Whether the tables that are read here are undamaged. A store can hold many
+/// gigabytes, and checking them takes minutes, in which the restore counts as
+/// stuck. So each table is checked by itself, and the search index and the
+/// summaries' vectors, most of the bytes, only before an upgrade reads them.
+fn check_readable(conn: &Connection, upgrades: bool, progress: &Progress<'_>) -> Result<()> {
+    let tables = conn
+        .prepare(
+            "SELECT name FROM sqlite_schema
+             WHERE type = 'table' AND rootpage > 0 AND name NOT GLOB 'sqlite_*'
+               AND (?1 OR NOT (name GLOB '*_fts*' OR name GLOB 'message_history_*'
+                               OR name = 'compartment_chunk_embeddings'))",
+        )?
+        .query_map([upgrades], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (index, table) in tables.iter().enumerate() {
+        let answer: String = conn.query_row(
+            &format!("PRAGMA quick_check({})", quoted(table)),
+            [],
+            |row| row.get(0),
+        )?;
+        if answer != "ok" {
+            return Err(format!("{table}: {answer}").into());
+        }
+        progress.worked(index as u64 + 1, Some(tables.len() as u64), What::RECORDS);
     }
     Ok(())
-}
-
-fn checked(
-    original: &Path,
-    conn: Connection,
-    path: PathBuf,
-    private: Option<tempfile::TempDir>,
-) -> Result<Option<Old>> {
-    if let Err(error) = check_readable(&conn) {
-        return Ok(unreadable(original, error));
-    }
-    Ok(Some(Old {
-        conn,
-        path,
-        _private: private,
-    }))
 }

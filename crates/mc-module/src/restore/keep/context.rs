@@ -102,23 +102,38 @@ pub(super) fn chat(
     let rows = snapshot::read_for_restore(source, &chat.harness, &chat.session)?;
     install::restore_rows(conn, &rows, &chat.harness, &chat.session)?;
     let args = [&chat.harness, &chat.session];
-    conn.prepare_cached("INSERT INTO main.session_agent SELECT * FROM import_source.session_agent WHERE harness = ?1 AND session = ?2")?.execute(args)?;
-    conn.prepare_cached("INSERT INTO main.chat_storage_names SELECT * FROM import_source.chat_storage_names WHERE harness = ?1 AND session_id = ?2")?.execute(args)?;
+    for (table, session) in [
+        ("session_agent", "session"),
+        ("chat_storage_names", "session_id"),
+    ] {
+        let columns = snapshot::columns_of(conn, table)?;
+        conn.prepare_cached(&format!(
+            "INSERT INTO main.{table} ({columns}) SELECT {columns} FROM import_source.{table}
+             WHERE harness = ?1 AND {session} = ?2"
+        ))?
+        .execute(args)?;
+    }
     // A completed import remains complete, but an interrupted import has
     // runner-side work this store cannot safely resume from a restore.
-    conn.prepare_cached(
-        "INSERT INTO main.mc_import_records SELECT * FROM import_source.mc_import_records
+    let columns = snapshot::columns_of(conn, "mc_import_records")?;
+    conn.prepare_cached(&format!(
+        "INSERT INTO main.mc_import_records ({columns})
+         SELECT {columns} FROM import_source.mc_import_records
             WHERE destination_harness = ?1 AND destination_session = ?2 AND state = 'done'
             ON CONFLICT(source_harness, source_session) DO NOTHING",
-    )?
+    ))?
     .execute(args)?;
-    conn.prepare_cached(
-        "INSERT INTO main.mc_import_replies SELECT p.* FROM import_source.mc_import_replies p
-         JOIN main.mc_import_records r ON p.import_id = r.import_id AND p.key_scope = r.source_harness
-            AND p.key_session = r.source_session
-         WHERE p.op = 'import.run' AND r.destination_harness = ?1 AND r.destination_session = ?2 AND r.state = 'done'
+    let columns = snapshot::columns_of(conn, "mc_import_replies")?;
+    conn.prepare_cached(&format!(
+        "INSERT INTO main.mc_import_replies ({columns})
+         SELECT {columns} FROM import_source.mc_import_replies p
+         WHERE op = 'import.run' AND EXISTS (SELECT 1 FROM main.mc_import_records r
+            WHERE p.import_id = r.import_id AND p.key_scope = r.source_harness
+              AND p.key_session = r.source_session AND r.state = 'done'
+              AND r.destination_harness = ?1 AND r.destination_session = ?2)
          ON CONFLICT(op, import_id, key_scope, key_session) DO NOTHING",
-    )?.execute(args)?;
+    ))?
+    .execute(args)?;
     moved_numbers::restore(
         conn,
         source,

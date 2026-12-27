@@ -687,6 +687,87 @@ fn unreadable_undo_store_is_skipped_but_its_other_store_is_kept() {
     assert_eq!(files(&f.undo), before);
 }
 
+/// Overwrite the first page of `table`, as a damaged disk would.
+fn damage(path: &Path, table: &str) {
+    use std::io::{Seek, SeekFrom, Write};
+    let (page, size): (i64, i64) = Connection::open(path)
+        .unwrap()
+        .query_row(
+            "SELECT rootpage, (SELECT page_size FROM pragma_page_size) FROM sqlite_schema WHERE name = ?1",
+            [table],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    let mut file = fs::OpenOptions::new().write(true).open(path).unwrap();
+    file.seek(SeekFrom::Start(((page - 1) * size) as u64))
+        .unwrap();
+    file.write_all(&vec![0xff; size as usize]).unwrap();
+}
+
+/// The search index is made anew, so damage there costs nothing. Damaged
+/// memories would stop the copy in the middle, so that store is left out.
+#[test]
+fn only_damage_in_what_is_copied_leaves_an_undo_store_out() {
+    for (table, kept) in [("message_history_fts_data", 1), ("memories", 0)] {
+        let f = Fixture::new();
+        seed(&f);
+        damage(&f.undo.join("mc.db"), table);
+        let (context, store) = f.finish();
+        context.with_connection(|db| {
+            let summaries: i64 = db
+                .query_row(
+                    "SELECT count(*) FROM compartments WHERE session_id = 'chat-local'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(summaries, kept, "{table}");
+        });
+        assert!(store
+            .load(&SessionRef::new("runner", HARNESS, "chat-local"))
+            .is_some());
+    }
+}
+
+/// An upgrade adds a column at the end, and a new store has it where its
+/// table was written down.
+#[test]
+fn rows_are_copied_by_the_names_of_their_columns() {
+    let f = Fixture::new();
+    seed(&f);
+    Connection::open(f.undo.join("sessions.db"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE other (state TEXT NOT NULL, session TEXT NOT NULL, harness TEXT NOT NULL,
+                 runner TEXT NOT NULL, PRIMARY KEY (runner, harness, session));
+             INSERT INTO other SELECT state, session, harness, runner FROM sessions;
+             DROP TABLE sessions; ALTER TABLE other RENAME TO sessions;",
+        )
+        .unwrap();
+    db(&f.undo)
+        .execute_batch(
+            "CREATE TABLE other (first_seen_at INTEGER, role TEXT, agent_id TEXT, session TEXT, harness TEXT, runner TEXT);
+             INSERT INTO other SELECT first_seen_at, role, agent_id, session, harness, runner FROM session_agent;
+             DROP TABLE session_agent; ALTER TABLE other RENAME TO session_agent;",
+        )
+        .unwrap();
+    let (context, store) = f.finish();
+    let kept = store
+        .load(&SessionRef::new("runner", HARNESS, "chat-local"))
+        .unwrap();
+    assert_eq!(kept.version, state().version);
+    context.with_connection(|db| {
+        let agent: String = db
+            .query_row(
+                "SELECT agent_id FROM session_agent WHERE harness = 'pi' AND session = 'chat-local'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(agent, "fon_alder");
+    });
+}
+
 #[test]
 fn a_keep_write_failure_refuses_and_the_next_start_opens_nothing() {
     let f = Fixture::new();
