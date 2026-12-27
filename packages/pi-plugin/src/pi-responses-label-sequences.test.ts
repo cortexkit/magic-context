@@ -1,8 +1,6 @@
 import { afterAll, afterEach, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { queuePendingOp } from "@magic-context/core/features/magic-context/storage";
 import { copySessionStateForClone } from "@magic-context/core/features/magic-context/storage-clone";
@@ -10,6 +8,7 @@ import {
 	readReplayEnvelope,
 	updateReplayDocument,
 } from "@magic-context/core/features/magic-context/storage-replay-document";
+import { createTestTempDir } from "@magic-context/core/shared/test-temp-dir";
 import { observePiComparison } from "./__tests__/dispatch-comparison-probe";
 import {
 	fixture,
@@ -308,7 +307,7 @@ const sideTail: Message[] = [
 ];
 
 test("100 generated histories keep the same native bytes across pass and session boundaries", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "mc-native-labels-"));
+	const { dir, cleanup } = createTestTempDir("mc-native-labels-");
 	try {
 		for (let seed = 0; seed < 100; seed++) {
 			const session = `native-labels-${seed}`;
@@ -422,6 +421,6 @@ test("100 generated histories keep the same native bytes across pass and session
 		}
 	} finally {
 		runCleanups();
-		rmSync(dir, { recursive: true, force: true });
+		cleanup();
 	}
 }, 120_000);
