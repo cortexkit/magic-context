@@ -147,7 +147,8 @@ async fn copies_all_children_and_remaps_references_in_an_upgraded_snapshot() {
     )
     .await
     .unwrap();
-    assert_eq!((done.memories, done.already_present.memories), (1, 1));
+    // The archived memory comes along, too, but only what was in use counts.
+    assert_eq!((done.memories, done.already_present.memories), (0, 1));
     assert_eq!(
         f.value::<String>(
             "SELECT owner_id || ':' || source_project_id FROM memories WHERE id = 82"
