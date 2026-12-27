@@ -11,7 +11,8 @@ fn saved(store: &crate::store::Store, name: &str) -> Snapshot {
     if !path.exists() {
         crate::context_db::ContextDb::create_for_tests(&path).unwrap();
     }
-    super::tests::insert_summary(&Connection::open(&path).unwrap(), name, 1);
+    let context = crate::sqlite_checkpoint::open_context(&path, OpenFlags::default()).unwrap();
+    super::tests::insert_summary(&context, name, 1);
     snapshot
 }
 
