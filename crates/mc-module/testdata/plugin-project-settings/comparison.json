@@ -602,7 +602,7 @@
   {"comparison":"same","module":{"layers":["user","workspace","project"],"type":"boolean"},"path":"/memory/git_commit_indexing/enabled","plugin":[{"type":"boolean"}]},
   {"comparison":"other shape","module":{"layers":["user","workspace","project"],"maximum":20000,"minimum":100,"type":"integer"},"path":"/memory/git_commit_indexing/max_commits","plugin":[{"maximum":20000,"minimum":100,"type":"number"}],"refused":[{"memory":{"git_commit_indexing":{"max_commits":100.5}}}]},
   {"comparison":"other shape","module":{"layers":["user","workspace","project"],"maximum":3650,"minimum":7,"type":"integer"},"path":"/memory/git_commit_indexing/since_days","plugin":[{"maximum":3650,"minimum":7,"type":"number"}],"refused":[{"memory":{"git_commit_indexing":{"since_days":7.5}}}]},
-  {"comparison":"other shape","module":{"layers":["user","workspace","project"],"minimum":500,"type":"integer"},"path":"/memory/injection_budget_tokens","plugin":[{"maximum":20000,"minimum":500,"type":"number"}],"refused":[{"memory":{"injection_budget_tokens":500.5}}]},
+  {"comparison":"other shape","module":{"layers":["user","workspace","project"],"maximum":1000000,"minimum":500,"type":"integer"},"path":"/memory/injection_budget_tokens","plugin":[{"maximum":20000,"minimum":500,"type":"number"}],"refused":[{"memory":{"injection_budget_tokens":500.5}}]},
   {"comparison":"unknown to the module","module":null,"path":"/memory/retrieval_count_promotion_threshold","plugin":[{"minimum":1,"type":"number"}]},
   {"comparison":"unknown to the module","module":null,"path":"/models","plugin":[{"type":"object"}]},
   {"comparison":"unknown to the module","module":null,"path":"/models/window_overlay_path","plugin":[{"type":"any"}]},

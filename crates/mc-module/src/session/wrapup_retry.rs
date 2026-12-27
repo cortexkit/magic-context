@@ -313,6 +313,8 @@ impl Session {
         let publication = self.has_pending_publication();
         let wait = self.summarizer_wait();
         let spend_limit = self.spend_limit_hold();
+        // Once every summary is written, only the view is left to hand over.
+        let summary_missing = !self.switch_view_pending();
         let Some(retry) = &mut self.wrapup_retry else {
             return;
         };
@@ -321,7 +323,7 @@ impl Session {
         } else if retry.next.is_none() {
             if publication {
                 retry.arm(now, retry.publication_checks, Cause::Publication, None);
-            } else if retry.repeat_cut_off(now) {
+            } else if summary_missing && retry.repeat_cut_off(now) {
                 tracing::info!(
                     session = %self.key.session,
                     "ck-mc: a restart cut off a run of the wrap-up; it is made again now"
