@@ -1543,6 +1543,53 @@ async fn a_code_reading_task_gets_the_reader_tools_through_a_plan() {
     assert!(request.cache.is_none());
 }
 
+/// Code Tools 0.75 gave the runner a tag that it hadn't given Magic Context.
+/// The refused send wrote nothing: it goes out again with that tag, once.
+#[tokio::test(start_paused = true)]
+async fn a_plan_with_other_tool_tags_goes_out_again_with_the_runners() {
+    let refused = || {
+        let mut error = ClientError::refused("plan_stale", "the plan no longer matches");
+        error.detail = Some(json!({"differences": [{
+            "kind": "capabilities", "provider": "aft", "tool": "read",
+            "expected": ["code.read/v1"], "got": ["code.read/v1", "output.read/v1"],
+        }]}));
+        error
+    };
+    let mut client = Client::new(&["p/a"], &[Ends::Reply("ok")]);
+    client.plans = vec!["ra"];
+    client.catalog = Ok(vec![("read", &["code.read/v1"])]);
+    client.send_errors.get_mut().unwrap().push_back(refused());
+    let reply = run(&client, &verify(), &Task { fits: true }).await.unwrap();
+    assert_eq!(reply.text, "ok");
+    {
+        let sends = client.sends.lock().unwrap();
+        let [(first_child, first), (child, again)] = &sends[..] else {
+            panic!("{} sends", sends.len());
+        };
+        assert_eq!(first_child.session, child.session);
+        assert_eq!(first.send_id, again.send_id);
+        assert_eq!(first.prompt, again.prompt);
+        let tags = |request: &SendRequest| {
+            request.plan.as_ref().unwrap()["composition"]["providers"][0]["tools"][0]
+                ["capabilities"]
+                .clone()
+        };
+        assert_eq!(tags(first), json!(["code.read/v1"]));
+        assert_eq!(tags(again), json!(["code.read/v1", "output.read/v1"]));
+    }
+
+    // Refused again with the runner's own tags, it isn't sent a third time.
+    let mut client = Client::new(&["p/a"], &[]);
+    client.plans = vec!["ra"];
+    client.catalog = Ok(vec![("read", &["code.read/v1"])]);
+    let errors = client.send_errors.get_mut().unwrap();
+    errors.extend([refused(), refused()]);
+    run(&client, &verify(), &Task { fits: true })
+        .await
+        .unwrap_err();
+    assert_eq!(client.sends.lock().unwrap().len(), 2);
+}
+
 /// The runner fetches the plan's tool item by itself, so the item must ask
 /// for the reader Magic Context checked: confined for a provider that can,
 /// and as ever for one that can't.

@@ -43,6 +43,7 @@ use super::validate::{
 };
 use crate::client::{Child, ChildRetract, ClientError, RunnerClient};
 use crate::context_db::ContextDb;
+use crate::dreamer::plan::runner_tags;
 use crate::routing::{self, Router};
 use cortexkit_role_compaction::read::StepUsage;
 use cortexkit_role_routing::report::Outcome;
@@ -2465,6 +2466,7 @@ async fn send_and_wait_inner<C: RunnerClient>(
         }
     }
     let mut resent = false;
+    let mut retagged = false;
     let mut reattachments = 0;
     let mut pending = false;
     let mut submission = None;
@@ -2507,6 +2509,19 @@ async fn send_and_wait_inner<C: RunnerClient>(
             }) => sent,
             _ = crate::stop_session::Reading::requested(reading.as_ref()), if pending => continue,
         };
+        // The runner writes nothing for a plan it refuses, so the same send may
+        // come again, once, with the tool tags that the runner got.
+        if let (Ok(Err(error)), Some(plan), false) = (&sent, &request.plan, pending || retagged) {
+            if let Some(plan) = runner_tags::adopted(plan, error) {
+                tracing::warn!(
+                    session = %child.session.session,
+                    "ck-mc: dreamer: a tool provider told the runner other tags than Magic Context; sending the plan again with the runner's"
+                );
+                request.plan = Some(plan);
+                retagged = true;
+                continue;
+            }
+        }
         let reply = match sent {
             Ok(Ok(reply)) => reply,
             Ok(Err(error)) if error.code.as_deref() == Some(crate::client::INPUT_NOT_ADMITTED) => {

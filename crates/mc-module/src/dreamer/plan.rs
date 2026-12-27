@@ -31,6 +31,7 @@
 
 mod provider_wait;
 mod reader;
+pub(crate) mod runner_tags;
 
 pub use reader::Reader;
 
