@@ -2,7 +2,7 @@
 memories_unreadable = The memories can’t be read at the moment.
 
 # The app could not read what was saved for this chat.
-chats_unreadable = What belongs to this chat can’t be read at the moment.
+chats_unreadable = This chat’s details can’t be read at the moment.
 
 # The app could not read the information needed to search the chat’s messages.
 search_unreadable = The chat’s messages can’t be searched at the moment.
@@ -11,7 +11,7 @@ search_unreadable = The chat’s messages can’t be searched at the moment.
 chat_ready_with_next_message = This shows after the next message in the chat.
 
 # The chat hasn’t prepared its transcript for the app since the module started.
-chat_not_started = This shows once the chat has run since the last start.
+chat_not_started = This shows after the next answer in the chat.
 
 # No chat is known for this project. The app can show a project name if one is available.
 project_without_chats = { $project ->
