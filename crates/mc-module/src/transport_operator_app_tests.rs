@@ -94,21 +94,49 @@ fn manifest_requests_operator_app_stamp_in_both_modes() {
     }
 }
 
+/// The service that serves the reads refuses at the bind. The management
+/// surface also counts what is here before a restore, for any local program,
+/// so there every other request gets the same refusal.
 #[tokio::test]
 async fn an_unstamped_direct_bind_is_refused_on_both_surfaces() {
     let handler = handler(None);
-    for target in targets() {
-        let mut request = sampled_bind(UNSTAMPED);
-        request.target = target;
-        assert!(request.peer.operator_app.is_none());
-        let decision = handler.on_bind(&request).await;
+    let [service, management] = targets();
+    let mut request = sampled_bind(UNSTAMPED);
+    assert!(request.peer.operator_app.is_none());
+    request.target = service;
+    assert_eq!(
+        format!("{:?}", handler.on_bind(&request).await),
+        format!("{:?}", BindDecision::reject(REFUSAL_CODE, REFUSAL_MESSAGE)),
+    );
+
+    request.target = management;
+    handler.on_bind(&request).await;
+    assert!(handler.app_bound.lock().unwrap().is_empty());
+    for method in [
+        "memories.stats",
+        "context.watch",
+        "commands.run",
+        "commands.list",
+        "import.scan",
+        "lab.run",
+        "nothing.known",
+    ] {
+        let body = serde_json::to_vec(&json!({"method": method, "params": {}})).unwrap();
+        let answer = handler
+            .routed(
+                request.handle.channel,
+                &body,
+                crate::user_commands::delete_approval::Check::NoRoute,
+            )
+            .await;
+        let Some(HandlerOutcome::Error { code, message, .. }) = answer else {
+            panic!("{method} was not refused: {answer:?}");
+        };
         assert_eq!(
-            format!("{decision:?}"),
-            format!("{:?}", BindDecision::reject(REFUSAL_CODE, REFUSAL_MESSAGE)),
-            "{:?}",
-            request.target
+            (code.as_str(), message.as_str()),
+            (REFUSAL_CODE, REFUSAL_MESSAGE),
+            "{method}"
         );
-        assert!(handler.app_bound.lock().unwrap().is_empty());
     }
 }
 

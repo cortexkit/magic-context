@@ -9,7 +9,15 @@ use subc_protocol::Principal;
 
 /// Local restore calls can count rows but do not get the app's read privileges.
 #[derive(Default)]
-pub(crate) struct HereRoutes(Mutex<HashMap<u16, RouteHandle>>);
+pub(crate) struct HereRoutes(Mutex<HashMap<u16, Bound>>);
+
+struct Bound {
+    handle: RouteHandle,
+    /// Why the route gets nothing but the count, when no other admission let
+    /// it in. A bind does not say which method follows, so an app that would
+    /// have been refused at the bind hears the reason with its first request.
+    otherwise: Option<Refusal>,
+}
 
 impl HereRoutes {
     /// The caller has already checked that this is our management surface.
@@ -20,11 +28,26 @@ impl HereRoutes {
         {
             return false;
         }
-        self.0
+        self.0.lock().expect("restore inventory routes").insert(
+            request.handle.channel,
+            Bound {
+                handle: request.handle,
+                otherwise: None,
+            },
+        );
+        true
+    }
+
+    /// Answer the route's other requests with `refusal`.
+    pub(crate) fn refuse_others(&self, channel: u16, refusal: Refusal) {
+        if let Some(bound) = self
+            .0
             .lock()
             .expect("restore inventory routes")
-            .insert(request.handle.channel, request.handle);
-        true
+            .get_mut(&channel)
+        {
+            bound.otherwise = Some(refusal);
+        }
     }
 
     pub(crate) async fn answer(
@@ -33,15 +56,17 @@ impl HereRoutes {
         body: &[u8],
         paths: impl FnOnce() -> Option<(PathBuf, PathBuf)>,
     ) -> Option<Result<Vec<u8>, Refusal>> {
-        let bound = self
+        let otherwise = self
             .0
             .lock()
             .expect("restore inventory routes")
-            .contains_key(&channel);
-        if bound && crate::user_commands::method(body).as_deref() == Some(METHOD_RESTORE_HERE) {
+            .get(&channel)?
+            .otherwise
+            .clone();
+        if crate::user_commands::method(body).as_deref() == Some(METHOD_RESTORE_HERE) {
             Some(super::here::query(paths(), body).await)
         } else {
-            None
+            otherwise.map(Err)
         }
     }
 
@@ -56,7 +81,7 @@ impl HereRoutes {
         self.0
             .lock()
             .expect("restore inventory routes")
-            .retain(|_, bound| bound != handle);
+            .retain(|_, bound| bound.handle != *handle);
     }
 
     pub(crate) fn clear(&self) {

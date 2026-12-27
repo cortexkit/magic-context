@@ -72,6 +72,8 @@ fn preflight_refusals_leave_both_stores_and_the_marker_byte_for_byte() {
         ("sessions.db", codes::UPDATE_REQUIRED),
         ("corrupt context", STORE_UNREADABLE),
         ("corrupt sessions", STORE_UNREADABLE),
+        ("missing context", STORE_UNREADABLE),
+        ("missing sessions", STORE_UNREADABLE),
     ] {
         let f = Fixture::new();
         let mut entry = FolderEntry::new("magic-context/store", "store");
@@ -92,6 +94,8 @@ fn preflight_refusals_leave_both_stores_and_the_marker_byte_for_byte() {
                 old_context(&f);
                 fs::write(f.sessions(), b"not SQLite").unwrap();
             }
+            "missing context" => fs::remove_file(f.context()).unwrap(),
+            "missing sessions" => fs::remove_file(f.sessions()).unwrap(),
             _ => (),
         }
         let module = if error == "module" { "other" } else { MODULE };
@@ -107,13 +111,14 @@ fn preflight_refusals_leave_both_stores_and_the_marker_byte_for_byte() {
             fs::write(f.marker(), b"{").unwrap();
         }
         let paths = [f.context(), f.sessions(), f.marker()];
-        let before = paths.each_ref().map(|path| fs::read(path).unwrap());
+        // A store that is missing must not be there afterwards, either.
+        let before = paths.each_ref().map(|path| fs::read(path).ok());
         assert!(f
             .start(NOW, |_| panic!("refused {error} opened the stores"))
             .is_err());
         f.refused(expected);
         assert_eq!(
-            paths.each_ref().map(|path| fs::read(path).unwrap()),
+            paths.each_ref().map(|path| fs::read(path).ok()),
             before,
             "{error}"
         );
@@ -132,11 +137,16 @@ fn seed_night(conn: &Connection) {
              ('project', 'p', 'running', '0 * * * *', 2),
              ('project', 'p', 'future', '0 * * * *', 1900000000000),
              ('project', 'p', 'disabled', '', NULL);
+         INSERT INTO dream_schedules (level, owner_id, task, schedule, next_due_at, last_status) VALUES
+             ('project', 'p', 'waiting', '0 * * * *', 1798286490000, 'waiting');
          INSERT INTO dream_locks (level, owner_id, task, holder, acquired_at, expires_at)
              VALUES ('project', 'p', 'running', 'the other computer', 1, 1900000000000);
          INSERT INTO dream_task_runs (level, owner_id, task, kind, profile, started_at, input_tokens, batches_json)
              VALUES ('project', 'p', 'running', 'classify-memories', 'swe', 1, 21,
-              '[{"scheduled_run":{"schedule":"0 * * * *","due_at":2,"holder":"the other computer"}},{"model":"test"}]');"#,
+              '[{"scheduled_run":{"schedule":"0 * * * *","due_at":2,"holder":"the other computer"}},{"model":"test"}]');
+         INSERT INTO dream_task_runs (level, owner_id, task, kind, profile, started_at, ended_at, outcome, batches_json)
+             VALUES ('project', 'p', 'resumes', 'classify-memories', 'swe', 1, 5, 'interrupted',
+              '[{"scheduled_run":{"schedule":"0 * * * *","due_at":2,"resume_at":1798286490000,"disposition":"resume"}}]');"#,
     ).unwrap();
 }
 
@@ -301,6 +311,20 @@ fn restore_upgrades_an_old_store_before_writing_either_takeover() {
 }
 
 #[test]
+fn a_refusal_that_cannot_be_read_still_stops_the_start() {
+    let f = Fixture::new();
+    seed(&f);
+    fs::write(f.dir().join(REFUSED_NAME), b"{").unwrap();
+    let paths = [f.context(), f.sessions(), f.marker()];
+    let before = paths.each_ref().map(|path| fs::read(path).unwrap());
+    assert!(f
+        .start(NOW, |_| panic!("opened the stores behind a refusal"))
+        .is_err());
+    assert_eq!(paths.each_ref().map(|path| fs::read(path).unwrap()), before);
+    assert_eq!(fs::read(f.dir().join(REFUSED_NAME)).unwrap(), b"{");
+}
+
+#[test]
 fn a_run_keeps_its_receipt_and_distinct_manual_documents_get_their_own() {
     let f = Fixture::new();
     seed(&f);
@@ -402,13 +426,23 @@ fn due_and_interrupted_nights_use_the_next_cron_slot_but_other_schedules_stay() 
         let at_next = crate::dreamer::store::due(conn, next).unwrap();
         assert_eq!(
             at_next.into_iter().map(|row| row.task).collect::<Vec<_>>(),
-            ["due", "running"]
+            ["due", "running", "waiting"]
+        );
+        // The restart had saved a time for this run, a minute from now.
+        assert_eq!(
+            dump(
+                conn,
+                "SELECT json_array(ended_at, json_extract(batches_json,'$[0].scheduled_run.disposition'),
+                    json_extract(batches_json,'$[0].scheduled_run.resume_at'))
+                 FROM dream_task_runs WHERE task='resumes'",
+            ),
+            [r#"[5,"not_resumable",null]"#]
         );
         let journal = dump(
             conn,
             "SELECT json_array(outcome,ended_at,error,input_tokens,
                 json_extract(batches_json,'$[0].scheduled_run.disposition'),
-                json_extract(batches_json,'$[1].model')) FROM dream_task_runs",
+                json_extract(batches_json,'$[1].model')) FROM dream_task_runs WHERE task='running'",
         );
         assert_eq!(
             serde_json::from_str::<Value>(&journal[0]).unwrap(),

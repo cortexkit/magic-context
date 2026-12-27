@@ -4412,8 +4412,12 @@ impl ModuleHandler for Handler {
             }
             // An ordinary local program needs only the restore inventory,
             // not an app attestation or any of the app's read privileges.
-            if restore_here && app_admission(request).is_err() {
-                return BindDecision::accept();
+            if restore_here {
+                if let Err(refusal) = app_admission(request) {
+                    self.restore_here_routes
+                        .refuse_others(request.handle.channel, refusal);
+                    return BindDecision::accept();
+                }
             }
             if cortexkit_role_user_commands::check_admission(&principal, false, false).is_ok() {
                 self.bound.lock().expect("bound routes").insert(
