@@ -206,7 +206,6 @@ pub(crate) fn clear_stage(when: &str) -> String {
     )
 }
 
-
 /// Send records whose answers were recovered after a restart and handed to
 /// the session for publication, so [`committed`] can log that recovery.
 pub(crate) fn validated() -> &'static Mutex<BTreeSet<(PathBuf, String)>> {
