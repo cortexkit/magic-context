@@ -31,7 +31,7 @@ use subc_protocol::{
 use tokio::sync::Semaphore;
 
 const SCAN: &[u8] = include_bytes!("../testdata/mc-import-v1/scan.request.json");
-const PROJECTS: &[u8] = include_bytes!("../testdata/mc-import-projects-v2/projects.request.json");
+const PROJECTS: &[u8] = include_bytes!("../testdata/mc-import-projects-v3/projects.request.json");
 const CHECK: &[u8] = include_bytes!("../testdata/mc-import-v1/check.request.json");
 const PROJECT: &[u8] = include_bytes!("../testdata/mc-import-v1/project.request.json");
 const RUN: &[u8] = include_bytes!("../testdata/mc-import-v1/run.request.json");
@@ -274,7 +274,7 @@ impl Backend for Fixture {
 
     async fn projects(&self) -> Result<ProjectsReply, Refusal> {
         let mut reply = parse::<Reply<ProjectsReply>>(include_bytes!(
-            "../testdata/mc-import-projects-v2/projects.reply.json"
+            "../testdata/mc-import-projects-v3/projects.reply.json"
         ))
         .result;
         reply.without_folder.memories = 1 + self.listed_projects.fetch_add(1, SeqCst);

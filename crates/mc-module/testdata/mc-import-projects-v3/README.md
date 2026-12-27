@@ -24,7 +24,7 @@ share the same request and reply envelopes as in `mc-import-v1`.
 | `projects.store_unreadable.reply.json` | There is a file, but it can't be read as an old store. |
 | `projects.empty.reply.json` | A readable old store with nothing left to bring. Both project lists are `[]`. |
 | `project.old_projects.request.json` | An `import.project` request with `folders: []` and two `old_projects` ids taken from `projects_without_folder` in `projects.without_folder.reply.json`. |
-| `project.old_projects.done.reply.json` | What that `import.project` did. It brought 45 project memories, more than the 43 counted in `without_folder`, because archived memories come along too. |
+| `project.old_projects.done.reply.json` | What that `import.project` did. It counts 43 project memories, as `without_folder` did before. Archived and expired memories and dismissed notes come along, too, and are not counted. (Until 1.0.0-alpha1 all copied rows were counted: this sample said 45 in `mc-import-projects-v2`.) |
 
 ## Reading a reply
 

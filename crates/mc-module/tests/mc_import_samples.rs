@@ -14,7 +14,7 @@ fn directory() -> PathBuf {
 
 /// `import.projects` came later and has a folder of its own.
 fn projects_directory() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata/mc-import-projects-v2")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata/mc-import-projects-v3")
 }
 
 fn sample(name: &str) -> String {

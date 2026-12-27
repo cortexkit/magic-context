@@ -1070,7 +1070,7 @@ async fn neither_old_store_is_written_or_given_files_beside_it() {
     assert_eq!((bytes(), names()), before);
 }
 
-/// The replies recorded in `testdata/mc-import-projects-v2`, made by the
+/// The replies recorded in `testdata/mc-import-projects-v3`, made by the
 /// serving code. The folders are real ones below a temporary folder, which
 /// the recorded text calls `/home/anna`.
 #[cfg(unix)]
@@ -1227,7 +1227,7 @@ async fn recorded_samples_match_the_serving_code() {
     files.push(("SHA256SUMS".to_owned(), sums));
 
     let update = std::env::var_os("MC_UPDATE_IMPORT_PROJECTS_SAMPLES").is_some();
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/mc-import-projects-v2");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/mc-import-projects-v3");
     for (name, text) in files {
         if update {
             std::fs::write(dir.join(&name), &text).unwrap();
