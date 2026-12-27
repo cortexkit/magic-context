@@ -23,6 +23,7 @@
 
 ## Fixed
 
+- **A Fonso stayed on "Moving to …" for good** when the computer or the CortexKit service restarted while its summary before the move waited for another try. Now the move goes on by itself.
 - **Memories**
   - The nightly review looked again at memories that nobody had changed: a new importance or a checked date counted as a change. Now only a changed text does.
   - A "no" to a suggestion counts on all your computers.
