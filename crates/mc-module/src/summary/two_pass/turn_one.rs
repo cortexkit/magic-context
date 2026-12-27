@@ -599,5 +599,4 @@ mod tests {
         let wrong_step = text.replace("turn_one", "turn_two");
         assert!(parse_reply(wrong_step.strip_suffix('}').unwrap()).is_none());
     }
-
 }
