@@ -23,6 +23,7 @@ import {
 	responsesModel,
 	signedHistory,
 } from "./__tests__/responses-signed-history";
+import { getPiChannel1Baseline } from "./ctx-reduce-nudge-pi";
 import { userMessage } from "./test-utils.test";
 
 const require = createRequire(import.meta.url);
@@ -219,6 +220,29 @@ test("an obsolete strip cannot make a copied number return beside a hosted item"
 		expect(wireText(wire)).toEqual(["§2§ Prior search answer"]);
 		expect(readReplayEnvelope(f.db, id)).toMatchObject(oldState);
 	}
+});
+
+test("plain Pi keeps the stored items of a chat from Oh My Pi", async () => {
+	const messages = history("§42§ old answer", "newer answer");
+	const f = fixture("labels-plain-pi", messages, responsesModel);
+	const before = nativeBytes(messages);
+	expect(nativeBytes(await f.pass())).toBe(before);
+});
+
+test("the reminder's measurement knows a labelled reply by its session entry", async () => {
+	const id = "labels-measured";
+	const f = fixture(
+		id,
+		history("§42§ old answer", "newer answer"),
+		responsesModel,
+		{},
+		true,
+	);
+	await f.pass();
+	const keys = getPiChannel1Baseline(id)?.baselineParts.map(
+		(part) => part.key.split("\0")[0],
+	);
+	expect(keys?.slice(-4)).toEqual(["entry-1", "entry-2", "entry-3", "entry-4"]);
 });
 
 test("the warm wire replaces a copied number split across native parts", async () => {

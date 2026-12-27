@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { LIFTED_ROWS, items, V } from "./__tests__/lifted-reasoning-rows";
 import {
 	responsesModel,
 	signedHistory,
@@ -79,6 +80,7 @@ test.each([
 	"id",
 	"phase",
 	"ambiguous",
+	"repeated item",
 	"bad signature",
 ])("does not label a doubtful binding: %s", (kind) => {
 	const message = signedHistory();
@@ -87,8 +89,40 @@ test.each([
 	if (kind === "id") message.providerPayload.items[0].id = "wrong";
 	if (kind === "phase") message.providerPayload.items[0].phase = "commentary";
 	if (kind === "ambiguous") message.content.push({ ...message.content[0] });
+	if (kind === "repeated item")
+		message.providerPayload.items.push({ ...message.providerPayload.items[0] });
 	if (kind === "bad signature") message.content[0].textSignature = "";
 	expect(labelPiNativeResponse(message)).toBeUndefined();
+});
+
+test("a placeholder for removed text gets no number", () => {
+	const message = signedHistory("[dropped §2§]");
+	message.content[0].text = "§2§ [dropped §2§]";
+	expect(labelPiNativeResponse(message)).toBeUndefined();
+});
+
+test("an item that two numbered blocks share keeps its text", () => {
+	const row = LIFTED_ROWS.find((r) => r.name === "two spans separated by text");
+	const numbered = (numbers: number[]) => ({
+		...signedHistory(),
+		content: structuredClone(row?.content ?? []).map((block) => {
+			const { type, text } = block as { type: string; text?: string };
+			return type === "text"
+				? { ...(block as object), text: `§${numbers.shift()}§ ${text}` }
+				: block;
+		}),
+		providerPayload: {
+			type: "openaiResponsesHistory",
+			provider: responsesModel.provider,
+			dt: true,
+			items: items(row?.item ?? ""),
+		},
+	});
+	expect(JSON.stringify(labelPiNativeResponse(numbered([3, 3])))).toContain(
+		`"text":${JSON.stringify(`§3§ ${row?.item}`)}`,
+	);
+	expect(row?.item).toEndWith(V);
+	expect(labelPiNativeResponse(numbered([3, 4]))).toBeUndefined();
 });
 
 test("unsigned blocks bind by order only after all text slots agree", () => {
