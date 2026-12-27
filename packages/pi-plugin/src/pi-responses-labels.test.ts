@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { LIFTED_ROWS, items, V } from "./__tests__/lifted-reasoning-rows";
+import { items, LIFTED_ROWS, V } from "./__tests__/lifted-reasoning-rows";
 import {
 	responsesModel,
 	signedHistory,
