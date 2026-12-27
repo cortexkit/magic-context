@@ -947,9 +947,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-budget"
-version = "0.1.21"
+version = "0.1.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "51133265d0a7af5364ecc75cc079b8e8ac7463b5c633fa4ed9e39bd69ccd7073"
+checksum = "1f18736f564f705d0311de85de83fd30096aeddc0028201e768c5c288605e5b2"
 dependencies = [
  "serde",
  "serde_json",
@@ -3280,9 +3280,9 @@ dependencies = [
 
 [[package]]
 name = "subc-client-rs"
-version = "0.52.36"
+version = "0.52.38"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b90fc8d143c13a58506fd1a8bc0557771f1cae87866c7d7bb13ccd69c65f39f3"
+checksum = "a9695b9639ff1dd705a6509b2cf5604eecf01a8e38698b50853b9f9174da62e5"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -3315,9 +3315,9 @@ dependencies = [
 
 [[package]]
 name = "subc-control"
-version = "0.52.28"
+version = "0.52.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "093357a3c2c5b639c7823ef7b6a0ce1bc1c2d9c954f6fc732c45c27f230110a4"
+checksum = "ef3556b75f1518685f05275698952b6cd3907f2ef7e939c1eae5e5c220b9b941"
 dependencies = [
  "serde",
  "serde_json",
@@ -3327,9 +3327,9 @@ dependencies = [
 
 [[package]]
 name = "subc-daemon"
-version = "0.77.2"
+version = "0.78.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9fe3ed531e9c9cb5068e3f2ee99b1ecbe10431e9e519954767fa794694da0d7a"
+checksum = "ad008e1ba35c41a53e03f4224dd6df74a8e5c490d9bf67149f241c6bceb559ca"
 dependencies = [
  "base64 0.22.1",
  "cortexkit-causes",
@@ -3390,9 +3390,9 @@ dependencies = [
 
 [[package]]
 name = "subc-os"
-version = "0.1.96"
+version = "0.1.97"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c7cad694f2d54952682fcfce2414b13d5c6f566f19c141693ee9fc458b69323d"
+checksum = "46b4786a31052732aa1c58ce79cd4ec3f820757b90ec1151e2c405a5857cc19c"
 dependencies = [
  "libc",
  "plist",
@@ -3424,9 +3424,9 @@ dependencies = [
 
 [[package]]
 name = "subc-protocol"
-version = "0.40.19"
+version = "0.40.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c18000b2b297c20f57c8701fc5faad654521be0f4058346f54307a99b0eec4b4"
+checksum = "09681c613f0c5afa6d0f9d51b7ad62ee4dff7773c40a508d7972e16c940ac9bb"
 dependencies = [
  "base64 0.22.1",
  "cortexkit-causes",

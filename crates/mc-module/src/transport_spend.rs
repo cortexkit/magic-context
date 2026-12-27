@@ -70,6 +70,8 @@ fn tracker_of(provider: subc_client_rs::CapabilityProvider) -> Option<CatalogAns
             Some(CatalogAnswer::LimitsKnown)
         }
         CapabilityProvider::NotOffered => Some(CatalogAnswer::CompleteWithoutProvider),
+        // It never lists a stopped tracker, so waiting would never end.
+        CapabilityProvider::OlderService => Some(CatalogAnswer::Legacy),
         _ => None,
     }
 }
@@ -101,6 +103,10 @@ mod tests {
             (
                 CapabilityProvider::NotOffered,
                 Some(CatalogAnswer::CompleteWithoutProvider),
+            ),
+            (
+                CapabilityProvider::OlderService,
+                Some(CatalogAnswer::Legacy),
             ),
             (CapabilityProvider::Unknown, None),
         ] {
