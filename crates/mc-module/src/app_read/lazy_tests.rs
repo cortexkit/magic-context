@@ -218,8 +218,9 @@ fn app_read_lazy_search_refuses_unloaded_cross_harness_collision() {
     lazy.context = None;
     let p = json!({"query":"hello","scope":{"session":snapshot.key}});
     assert_eq!(
-        lazy.read("context.search", &p).unwrap_err().code,
-        "session_ambiguous"
+        json!(lazy.read("context.search", &p).unwrap_err()),
+        json!({"code":"session_ambiguous","message":"The message index has an ambiguous session id.",
+               "detail":{"causes":[{"code":"chat_not_unique","group":"defect"}]}})
     );
     assert!(!lazy.snapshots.contains_key(&other.key));
     lazy.forget_session(&other.key, ForgetScope::Runner);
