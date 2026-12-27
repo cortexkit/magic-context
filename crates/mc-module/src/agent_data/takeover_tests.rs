@@ -7,6 +7,23 @@ use crate::agent_data::{
 use cortexkit_restore::folder::{Handoff, Restored};
 use std::path::Path;
 
+/// Renames a store file of a module that was dropped a moment ago. Its last
+/// tasks may still hold a connection, and Windows refuses to rename a file
+/// that is open. The sleep lets those tasks end.
+async fn rename_closed(from: &Path, to: &Path) {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while let Err(error) = std::fs::rename(from, to) {
+        let still_open = cfg!(windows) && error.raw_os_error() == Some(ERROR_SHARING_VIOLATION);
+        assert!(
+            still_open && std::time::Instant::now() < until,
+            "{}: {error}",
+            from.display()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
 impl Machine {
     /// Place the backup exactly as startup sees it: two stores, no move files.
     async fn take_over(self, undo: Option<&Path>, this_computer: bool) -> Self {
@@ -27,7 +44,7 @@ impl Machine {
         for suffix in ["", "-wal", "-shm", "-journal"] {
             let old = dir.path().join(format!("context.db{suffix}"));
             if old.exists() {
-                std::fs::rename(old, dir.path().join(format!("mc.db{suffix}"))).unwrap();
+                rename_closed(&old, &dir.path().join(format!("mc.db{suffix}"))).await;
             }
         }
         let db = dir.path().join("mc.db");
