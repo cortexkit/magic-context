@@ -339,7 +339,12 @@ def assemble(directory, output, version, revision):
     cause_file = output / CAUSE_LIST
     cause_file.write_bytes(causes)
     (output / CAUSE_LIST_CHECKSUM).write_bytes(sidecar(cause_file, digest(cause_file)))
-    manifest = {"requires_core": REQUIRES_CORE, "binaries": {BIN: {"reports": reports}}, "stores": stores}
+    manifest = {
+        "requires_core": REQUIRES_CORE,
+        "binaries": {BIN: {"reports": reports}},
+        "stores": stores,
+        "restore": {"how": "copy", "after": ["entorhinal"], "replaces": "entries", "aside": ["agent-data"]},
+    }
     (output / MANIFEST).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     print(f"Assembled {len(TARGETS)} probed ZIPs, the module page and causes with checksums, plus the release manifest")
 

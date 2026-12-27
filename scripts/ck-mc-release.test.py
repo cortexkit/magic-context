@@ -166,6 +166,7 @@ esac
             "requires_core": "0.25.37",
             "binaries": {"ck-mc": {"reports": REPORT}},
             "stores": {"mc.db": 401, "sessions.db": 23},
+            "restore": {"how": "copy", "after": ["entorhinal"], "replaces": "entries", "aside": ["agent-data"]},
         })
 
     def test_assembly_attaches_the_module_page_and_its_checksum(self):
