@@ -11,4 +11,5 @@
 - **A spending limit also holds while Spending Tracker is away,** for example while it restarts. Nightly tasks wait and go on by themselves; a summary goes on with the next message in its chat. A search by meaning that would cost money finds by words only and says why. Without a limit, and without Spending Tracker, nothing waits.
 - **Summaries and nightly tasks wait when earlier spending isn't added up yet,** as they do when a limit can't be checked.
 - **Harmless settings are saved without "Verify it's you".** The interval of the note with the time, the language of summaries, how much room memories get, and a few more. Settings that start paid work, send text to another service or put text into prompts still ask.
+- **Claude models with short names, such as `opus` or `haiku`, are counted like the current models that they stand for.** The Claude Agent provider of OpenCode 2 uses such names. Tool output was counted about a third too low for them.
 - **The module starts more reliably on a slow or busy computer.** It gives the CortexKit service 20 seconds to answer, no longer 2.
