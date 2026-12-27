@@ -48,7 +48,7 @@ impl Line {
         if !folder.is_dir() {
             return None;
         }
-        let printed = crate::dreamer::checkout::run_git_within(
+        let printed = crate::git_command::run_git_within(
             folder,
             &["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"],
             timeout,
@@ -57,7 +57,7 @@ impl Line {
         let mut lines = printed.lines().map(str::trim);
         let commit = lines
             .next()
-            .filter(|commit| crate::dreamer::checkout::is_commit(commit))?
+            .filter(|commit| crate::git_command::is_commit(commit))?
             .to_owned();
         // A detached HEAD prints `HEAD` here.
         let branch = lines

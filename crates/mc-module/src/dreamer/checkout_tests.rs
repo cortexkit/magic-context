@@ -349,34 +349,3 @@ fn a_cited_path_is_cleaned_of_line_references() {
     assert_eq!(clean_path("a.rs#L1-L4"), Some("a.rs".into()));
     assert_eq!(clean_path("src//a.rs"), None);
 }
-
-/// A child that prints far more than the limit costs no more memory than one
-/// that prints just over it, and is still read to its end.
-#[test]
-fn a_pipe_is_read_to_its_end_but_kept_only_past_the_limit() {
-    struct Child {
-        left: usize,
-    }
-    impl std::io::Read for Child {
-        fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
-            let read = into.len().min(self.left).min(4096);
-            into[..read].fill(b'x');
-            self.left -= read;
-            Ok(read)
-        }
-    }
-    let max = 10_000;
-    for (printed, kept) in [
-        (0, 0),
-        (max - 1, max - 1),
-        (max, max),
-        (max + 1, max + 1),
-        (max * 500, max + 1),
-    ] {
-        let mut child = Child { left: printed };
-        let output = keep_output(&mut child, max);
-        assert_eq!(output.len(), kept, "{printed} bytes printed");
-        assert!(output.capacity() <= max * 4, "{}", output.capacity());
-        assert_eq!(child.left, 0, "{printed} bytes printed");
-    }
-}
