@@ -510,7 +510,7 @@ pub fn settle(conn: &mut Connection) -> rusqlite::Result<Fence> {
     } else {
         // Tests run many stores in one process, side by side: one store's
         // start must not clear the flag another store's closed chats rely on.
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-support")))]
         retire_seen(false);
         // Normally no trigger of the fence exists: one read finds which do,
         // instead of a check and a drop per trigger at every start.

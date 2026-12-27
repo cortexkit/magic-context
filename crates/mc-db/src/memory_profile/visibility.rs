@@ -192,7 +192,7 @@ impl Reader {
         if let Some(packages) = context.and_then(resolve::checked_packages) {
             return Some(Self::from_packages(packages));
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(profile) = context
             .filter(|context| context.profile.state == "resolved")
             .and_then(|context| resolve::installed_pack(&context.profile))
