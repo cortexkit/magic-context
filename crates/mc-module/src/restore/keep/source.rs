@@ -211,10 +211,7 @@ pub(super) fn old(
                     progress,
                 )
             })?;
-            let conn = Connection::open_with_flags(
-                &copy,
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-            )?;
+            let conn = sqlite_checkpoint::read_only(&copy)?;
             conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
             match kind.version(&conn) {
                 Ok(version) if version == kind.current() => {

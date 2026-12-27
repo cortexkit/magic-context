@@ -3,7 +3,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 
 pub(super) fn read<T>(
     path: &Path,
@@ -12,26 +12,16 @@ pub(super) fn read<T>(
     if !file_exists(path)? {
         return Ok(None);
     }
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    // Resolve directory aliases such as macOS's /var without following a
-    // link in the database itself.
-    let path = parent.canonicalize()?.join(path.file_name().unwrap());
-    let in_use = file_exists(&sidecar(&path, "-wal"))? || file_exists(&sidecar(&path, "-journal"))?;
+    let in_use = file_exists(&sidecar(path, "-wal"))? || file_exists(&sidecar(path, "-journal"))?;
     let conn = if in_use {
         // A live or interrupted store can hold committed pages in the WAL.
         // Read under SQLite's shared locks, without holding up a busy writer.
-        let conn = Connection::open_with_flags(
-            &path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )?;
+        let conn = crate::sqlite_checkpoint::read_only(path)?;
         conn.busy_timeout(Duration::from_millis(50))?;
         conn
     } else {
         // A cleanly stopped store needs neither a lock nor any sidecar files.
-        crate::sqlite_checkpoint::immutable(&path)?
+        crate::sqlite_checkpoint::immutable(path)?
     };
     Ok(Some(query(&conn)?))
 }

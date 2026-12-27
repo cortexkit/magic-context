@@ -87,11 +87,41 @@ fn restore_commits_request_full_sync_and_restore_the_serving_policy() {
 /// account for writers: immutable mode does not take SQLite's read locks.
 pub(crate) fn immutable(path: &Path) -> rusqlite::Result<Connection> {
     Connection::open_with_flags(
-        immutable_uri(path)?,
+        immutable_uri(&in_real_folder(path))?,
         OpenFlags::SQLITE_OPEN_READ_ONLY
             | OpenFlags::SQLITE_OPEN_URI
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
+}
+
+/// Open a database that may have a log beside it for reading. A link in the
+/// file's place is refused.
+pub(crate) fn read_only(path: &Path) -> rusqlite::Result<Connection> {
+    Connection::open_with_flags(
+        in_real_folder(path),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+}
+
+/// `path` with the links in its folder resolved. SQLite's NOFOLLOW refuses a
+/// link anywhere in a name, so without this it would refuse a data folder that
+/// was moved to another disk, and everything under macOS's /var. The file's own
+/// name stays, so a link in its place is still refused.
+fn in_real_folder(path: &Path) -> std::borrow::Cow<'_, Path> {
+    // On Windows SQLite doesn't look for links, and a resolved name has a
+    // prefix that not every reader takes.
+    if cfg!(windows) {
+        return path.into();
+    }
+    let folder = match path.parent() {
+        Some(folder) if !folder.as_os_str().is_empty() => folder,
+        _ => Path::new("."),
+    };
+    match (folder.canonicalize(), path.file_name()) {
+        (Ok(folder), Some(name)) => folder.join(name).into(),
+        // SQLite's own error says what is wrong with this name.
+        _ => path.into(),
+    }
 }
 
 /// The name [`immutable`] opens `path` under, for a statement that attaches

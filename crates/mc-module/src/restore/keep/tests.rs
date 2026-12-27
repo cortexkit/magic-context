@@ -28,11 +28,26 @@ struct Fixture {
     undo: PathBuf,
 }
 
+/// A folder that is reached through a link, like macOS's temporary folder and
+/// a data folder that was moved to another disk.
+fn behind_a_link(dir: &Path) -> PathBuf {
+    let real = dir.join("real");
+    fs::create_dir(&real).unwrap();
+    #[cfg(unix)]
+    let real = {
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        link
+    };
+    real
+}
+
 impl Fixture {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let undo = dir.path().join("undo");
-        let backup = dir.path().join("backup");
+        let root = behind_a_link(dir.path());
+        let undo = root.join("undo");
+        let backup = root.join("backup");
         for folder in [&backup, &undo] {
             fs::create_dir(folder).unwrap();
             drop(ContextDb::create_for_tests(&folder.join("mc.db")).unwrap());
