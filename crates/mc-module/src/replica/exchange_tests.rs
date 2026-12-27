@@ -7,6 +7,56 @@ use super::hub::InMemoryHub;
 use super::test_support::{memory, Computer};
 use super::wire;
 
+#[tokio::test]
+async fn a_restored_joined_store_sends_its_pending_changes_as_the_new_computer() {
+    use cortexkit_restore::folder::{Handoff, Restored};
+    let hub = InMemoryHub::new();
+    let lost = Computer::new(&hub, 1);
+    let peer = Computer::new(&hub, 3);
+    memory(&lost, "pj-a", "Already shared.");
+    lost.sync().await;
+    peer.sync().await;
+    let old_id = lost.store_id();
+    lost.execute("UPDATE memories SET content = 'An unsent change.'");
+    memory(&lost, "pj-a", "An unsent new memory.");
+    assert_eq!(outbox(&lost).len(), 2);
+
+    let backup = lost.copy();
+    let context = backup.path().join("mc.db");
+    let sessions = backup.path().join("sessions.db");
+    drop(crate::store::Store::open(&sessions).unwrap());
+    Restored::write(backup.path(), &Handoff::new(crate::MODULE_ID, vec![]), 1).unwrap();
+    drop(crate::restore::open_at_test(&context, sessions, 2).unwrap());
+    let restored = Computer::open(&hub, 2, backup);
+    assert_eq!(restored.store_id(), old_id);
+    let sent_before = hub.messages().len();
+
+    restored.sync().await;
+    peer.follow_all().await;
+    let new_id = restored.store_id();
+    assert_ne!(new_id, old_id);
+    assert_eq!(
+        restored.value::<String>("SELECT box_id FROM replica_state"),
+        super::test_support::box_of(2)
+    );
+    let messages = hub.messages();
+    assert_eq!(messages.len() - sent_before, 2);
+    for message in &messages[sent_before..] {
+        assert_eq!(
+            message
+                .message_id
+                .as_deref()
+                .unwrap()
+                .rsplit_once('/')
+                .unwrap()
+                .1,
+            new_id
+        );
+    }
+    assert_eq!(peer.live(), ["An unsent change.", "An unsent new memory."]);
+    assert!(outbox(&restored).is_empty());
+}
+
 fn contents(computer: &Computer) -> Vec<String> {
     computer.texts("SELECT content FROM memories ORDER BY content")
 }

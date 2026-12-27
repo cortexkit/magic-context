@@ -18,6 +18,7 @@ macro_rules! without_values {
         const LIST: StaticCauseList = StaticCauseList::new(crate::MODULE_ID, &[
             $(Definition::new(stringify!($code), $group, $about),)*
             PROJECT_WITHOUT_CHATS,
+            RESTORED_STORE_UNREADABLE,
         ]);
 
         $(pub(crate) fn $code() -> Entry {
@@ -46,6 +47,12 @@ const PROJECT_WITHOUT_CHATS: Definition = Definition::new(
     "project_without_chats", "not_found",
     "The module has not set up a chat for this project. If needed, run a chat in this project once.",
 ).with_values(&[StaticValueSpec::thing("project", "project").optional()]);
+
+const RESTORED_STORE_UNREADABLE: Definition = Definition::new(
+    crate::restore::STORE_UNREADABLE,
+    "disk",
+    "The restored stores could not be opened or taken over. The restore did not start using them.",
+);
 
 pub(crate) fn project_without_chats(project: Option<&str>) -> Entry {
     let Entry(mut cause) = entry(PROJECT_WITHOUT_CHATS);

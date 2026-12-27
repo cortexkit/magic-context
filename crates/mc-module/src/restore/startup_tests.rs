@@ -1,0 +1,577 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use cortexkit_restore::answer::codes;
+use cortexkit_restore::folder::{
+    FolderEntry, Handoff, Restored, RestoredStatus, REFUSED_NAME, RESTORED_NAME,
+};
+use cortexkit_role_compaction::read::SessionRef;
+use rusqlite::{params, Connection};
+use serde_json::{json, Value};
+
+use super::startup::{open_at, Boundary, STORE_UNREADABLE};
+use crate::context_db::ContextDb;
+use crate::store::{Durable, Store};
+
+const NOW: i64 = 1_798_286_430_000;
+const MODULE: &str = crate::MODULE_ID;
+
+pub(super) struct Fixture(tempfile::TempDir);
+
+impl Fixture {
+    pub(super) fn new() -> Self {
+        let fixture = Self(tempfile::tempdir().unwrap());
+        drop(ContextDb::create_for_tests(&fixture.context()).unwrap());
+        drop(Store::open(&fixture.sessions()).unwrap());
+        fixture
+    }
+
+    pub(super) fn dir(&self) -> &Path {
+        self.0.path()
+    }
+
+    pub(super) fn context(&self) -> PathBuf {
+        self.dir().join("mc.db")
+    }
+
+    pub(super) fn sessions(&self) -> PathBuf {
+        self.dir().join("sessions.db")
+    }
+
+    fn marker(&self) -> PathBuf {
+        self.dir().join(RESTORED_NAME)
+    }
+
+    fn handoff(&self) {
+        // A restore made by hand uses the digest of the bytes, not a run id.
+        Restored::write(self.dir(), &Handoff::new(MODULE, vec![]), 1).unwrap();
+    }
+
+    fn start(&self, now: i64, at: impl Fn(Boundary)) -> Result<(ContextDb, Store), String> {
+        open_at(&self.context(), || Ok(self.sessions()), MODULE, || now, at)
+    }
+
+    fn refused(&self, expected: &str) {
+        assert_eq!(
+            Restored::status(self.dir()).unwrap(),
+            RestoredStatus::Refused {
+                code: expected.to_owned()
+            }
+        );
+        assert!(self.marker().exists());
+    }
+}
+
+#[test]
+fn preflight_refusals_leave_both_stores_and_the_marker_byte_for_byte() {
+    for (error, expected) in [
+        ("format", codes::FOLDER_UNREADABLE),
+        ("module", codes::OTHER_MODULE),
+        ("malformed", codes::FOLDER_UNREADABLE),
+        ("mc.db", codes::UPDATE_REQUIRED),
+        ("sessions.db", codes::UPDATE_REQUIRED),
+        ("corrupt context", STORE_UNREADABLE),
+        ("corrupt sessions", STORE_UNREADABLE),
+    ] {
+        let f = Fixture::new();
+        let mut entry = FolderEntry::new("magic-context/store", "store");
+        match error {
+            "mc.db" => {
+                entry.formats.insert(
+                    error.into(),
+                    u64::from(crate::context_db::SCHEMA_VERSION) + 1,
+                );
+            }
+            "sessions.db" => {
+                entry
+                    .formats
+                    .insert(error.into(), u64::from(crate::store::SCHEMA_VERSION) + 1);
+            }
+            "corrupt context" => fs::write(f.context(), b"not SQLite").unwrap(),
+            "corrupt sessions" => {
+                old_context(&f);
+                fs::write(f.sessions(), b"not SQLite").unwrap();
+            }
+            _ => (),
+        }
+        let module = if error == "module" { "other" } else { MODULE };
+        Restored::write(f.dir(), &Handoff::new(module, vec![entry]), 1).unwrap();
+        if error == "format" {
+            let text = fs::read_to_string(f.marker()).unwrap();
+            fs::write(
+                f.marker(),
+                text.replace("engram-restore/v1", "engram-restore/v2"),
+            )
+            .unwrap();
+        } else if error == "malformed" {
+            fs::write(f.marker(), b"{").unwrap();
+        }
+        let paths = [f.context(), f.sessions(), f.marker()];
+        let before = paths.each_ref().map(|path| fs::read(path).unwrap());
+        assert!(f
+            .start(NOW, |_| panic!("refused {error} opened the stores"))
+            .is_err());
+        f.refused(expected);
+        assert_eq!(
+            paths.each_ref().map(|path| fs::read(path).unwrap()),
+            before,
+            "{error}"
+        );
+        for path in &paths[..2] {
+            for suffix in ["-wal", "-shm"] {
+                assert!(!super::read_only::sidecar(path, suffix).exists());
+            }
+        }
+    }
+}
+
+fn seed_night(conn: &Connection) {
+    conn.execute_batch(
+        r#"INSERT INTO dream_schedules (level, owner_id, task, schedule, next_due_at) VALUES
+             ('project', 'p', 'due', '0 * * * *', 1),
+             ('project', 'p', 'running', '0 * * * *', 2),
+             ('project', 'p', 'future', '0 * * * *', 1900000000000),
+             ('project', 'p', 'disabled', '', NULL);
+         INSERT INTO dream_locks (level, owner_id, task, holder, acquired_at, expires_at)
+             VALUES ('project', 'p', 'running', 'the other computer', 1, 1900000000000);
+         INSERT INTO dream_task_runs (level, owner_id, task, kind, profile, started_at, input_tokens, batches_json)
+             VALUES ('project', 'p', 'running', 'classify-memories', 'swe', 1, 21,
+              '[{"scheduled_run":{"schedule":"0 * * * *","due_at":2,"holder":"the other computer"}},{"model":"test"}]');"#,
+    ).unwrap();
+}
+
+fn seed_chat(store: &Store, name: &str, wrapup: bool) -> SessionRef {
+    use crate::app_read::summarizer::{Saved, Wrapup};
+    use crate::session::wrapup::Target;
+    let key = SessionRef::new("runner", "opencode2", name);
+    let mut state = Durable {
+        version: 44,
+        ..Default::default()
+    };
+    if wrapup {
+        state.wrapup_target = Some(Target {
+            until: 11,
+            last_mid: "m10".into(),
+            switch: false,
+        });
+        state.wrapup_retry = Some(Default::default());
+        state.summarizer_status = Some(Saved {
+            wrapup: Some(Wrapup::new(1, 1, 10)),
+            ..Default::default()
+        });
+    }
+    store.save(&key, &state).unwrap();
+    key
+}
+
+fn seed(f: &Fixture) {
+    seed_night(&Connection::open(f.context()).unwrap());
+    let store = Store::open(&f.sessions()).unwrap();
+    seed_chat(&store, "waits", true);
+    seed_chat(&store, "sleeps", false);
+    f.handoff();
+}
+
+fn dump(conn: &Connection, sql: &str) -> Vec<String> {
+    conn.prepare(sql)
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+fn taken_over_rows(f: &Fixture) -> Vec<Vec<String>> {
+    let context = Connection::open(f.context()).unwrap();
+    let sessions = Connection::open(f.sessions()).unwrap();
+    vec![
+        dump(&context, "SELECT json_array(task, next_due_at,last_status,last_error) FROM dream_schedules ORDER BY task"),
+        dump(&context, "SELECT json_array(id,ended_at,outcome,error,input_tokens,batches_json) FROM dream_task_runs ORDER BY id"),
+        dump(&context, "SELECT holder FROM dream_locks ORDER BY holder"),
+        dump(&context, "SELECT json_array(key,value) FROM context_store_meta ORDER BY key"),
+        dump(&sessions, "SELECT state FROM sessions ORDER BY session"),
+    ]
+}
+
+#[test]
+fn restart_after_each_restore_boundary_matches_an_uninterrupted_takeover() {
+    let reference = Fixture::new();
+    seed(&reference);
+    drop(reference.start(NOW, |_| ()).unwrap());
+    let expected = taken_over_rows(&reference);
+    for boundary in [
+        Boundary::ContextOpened,
+        Boundary::StoresOpened,
+        Boundary::ContextTakenOver,
+        Boundary::SessionsTakenOver,
+    ] {
+        let f = Fixture::new();
+        seed(&f);
+        let cut = std::panic::catch_unwind(|| {
+            let _ = f.start(NOW, |reached| {
+                if boundary == reached {
+                    std::panic::panic_any(boundary);
+                }
+            });
+        })
+        .unwrap_err();
+        assert_eq!(cut.downcast_ref::<Boundary>(), Some(&boundary));
+        let progress = match Restored::status(f.dir()).unwrap() {
+            RestoredStatus::Pending { progress } => progress,
+            other => panic!("cut at {boundary:?} reported {other:?}"),
+        };
+        assert_eq!(
+            progress.is_some(),
+            matches!(
+                boundary,
+                Boundary::ContextTakenOver | Boundary::SessionsTakenOver
+            )
+        );
+        drop(f.start(NOW, |_| ()).unwrap());
+        assert_eq!(
+            Restored::status(f.dir()).unwrap(),
+            RestoredStatus::TakenOver
+        );
+        assert_eq!(taken_over_rows(&f), expected, "cut at {boundary:?}");
+    }
+}
+
+#[test]
+fn a_second_start_does_not_skip_the_cron_slot_chosen_by_the_first_start() {
+    let f = Fixture::new();
+    seed(&f);
+    let cut = std::panic::catch_unwind(|| {
+        f.start(NOW, |reached| {
+            if reached == Boundary::ContextTakenOver {
+                std::panic::panic_any(reached);
+            }
+        })
+    });
+    assert!(cut.is_err());
+    let before = taken_over_rows(&f);
+    drop(f.start(NOW + 7_200_000, |_| ()).unwrap());
+    assert_eq!(taken_over_rows(&f)[..4], before[..4]);
+}
+
+fn old_context(f: &Fixture) {
+    // Build the old store from the base schema rather than just relabeling
+    // a current store that already has the tables the migrations would add.
+    let version = 106;
+    fs::remove_file(f.context()).unwrap();
+    let mut conn =
+        crate::sqlite_checkpoint::open_context(&f.context(), Default::default()).unwrap();
+    conn.execute_batch(&crate::context_db::FRESH_SCHEMA.replace(":applied_at", "0"))
+        .unwrap();
+    crate::context_migrations::upgrade_through(
+        &mut conn,
+        i64::from(crate::context_db::PLUGIN_SCHEMA_VERSION),
+        version,
+    )
+    .unwrap();
+    assert!(conn.prepare("SELECT * FROM dream_schedules").is_err());
+}
+
+#[test]
+fn restore_upgrades_an_old_store_before_writing_either_takeover() {
+    let f = Fixture::new();
+    old_context(&f);
+    Connection::open(f.sessions())
+        .unwrap()
+        .pragma_update(None, "user_version", 7)
+        .unwrap();
+    f.handoff();
+    let (db, _store) = f
+        .start(NOW, |step| {
+            if matches!(step, Boundary::ContextOpened | Boundary::StoresOpened) {
+                assert!(matches!(
+                    Restored::status(f.dir()).unwrap(),
+                    RestoredStatus::Pending { progress: Some(_) }
+                ));
+            }
+        })
+        .unwrap();
+    assert_eq!(
+        db.with_connection(|db| crate::context_db::live_schema_version(db).unwrap()),
+        i64::from(crate::context_db::SCHEMA_VERSION)
+    );
+    assert_eq!(
+        Restored::status(f.dir()).unwrap(),
+        RestoredStatus::TakenOver
+    );
+}
+
+#[test]
+fn a_run_keeps_its_receipt_and_distinct_manual_documents_get_their_own() {
+    let f = Fixture::new();
+    seed(&f);
+    let run = Handoff::new(MODULE, vec![]).with_restore_run("rr_same_run");
+    Restored::write(f.dir(), &run, 1).unwrap();
+    drop(f.start(NOW, |_| ()).unwrap());
+    let expected = taken_over_rows(&f);
+    Restored::write(f.dir(), &run, 2).unwrap();
+    drop(f.start(NOW + 7_200_000, |_| ()).unwrap());
+    assert_eq!(taken_over_rows(&f), expected);
+
+    let by_hand = Handoff::new(MODULE, vec![]);
+    Restored::write(f.dir(), &by_hand, 3).unwrap();
+    drop(f.start(NOW + 7_200_000, |_| ()).unwrap());
+    let after_first = taken_over_rows(&f);
+    assert_ne!(after_first[0], expected[0]);
+    Restored::write(f.dir(), &by_hand, 4).unwrap();
+    drop(f.start(NOW + 14_400_000, |_| ()).unwrap());
+    assert_ne!(taken_over_rows(&f)[0], after_first[0]);
+}
+
+#[test]
+fn a_failed_takeover_stays_refused_on_the_next_start_even_if_the_fault_is_gone() {
+    let f = Fixture::new();
+    seed(&f);
+    Connection::open(f.sessions())
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER refuse_wrapups BEFORE UPDATE ON sessions
+           BEGIN SELECT RAISE(ABORT, 'sessions cannot be written'); END;",
+        )
+        .unwrap();
+    let marker = fs::read(f.marker()).unwrap();
+    assert!(f
+        .start(NOW, |boundary| assert_ne!(
+            boundary,
+            Boundary::SessionsTakenOver
+        ))
+        .is_err());
+    f.refused(STORE_UNREADABLE);
+    assert_eq!(fs::read(f.marker()).unwrap(), marker);
+
+    // The failed transaction could succeed now, but this process is no
+    // longer free to retry: CortexKit needs to put the old state back.
+    Connection::open(f.sessions())
+        .unwrap()
+        .execute_batch("DROP TRIGGER refuse_wrapups")
+        .unwrap();
+    let paths = [
+        f.context(),
+        f.sessions(),
+        f.marker(),
+        f.dir().join(REFUSED_NAME),
+    ];
+    let before = paths.each_ref().map(|path| fs::read(path).unwrap());
+    let error = open_at(
+        &f.context(),
+        || panic!("a refused restore tried to resolve the session store"),
+        MODULE,
+        || NOW + 7_200_000,
+        |_| panic!("a refused restore tried to open a store"),
+    )
+    .err()
+    .expect("a refused restore cannot serve");
+    assert!(error.contains(STORE_UNREADABLE), "{error}");
+    f.refused(STORE_UNREADABLE);
+    assert_eq!(paths.each_ref().map(|path| fs::read(path).unwrap()), before);
+    assert_eq!(Store::saved_wrapups(&f.sessions()).unwrap().len(), 1);
+}
+
+#[test]
+fn a_refusal_is_honored_even_without_a_handoff_document() {
+    let f = Fixture::new();
+    f.handoff();
+    Restored::take(f.dir())
+        .unwrap()
+        .unwrap()
+        .refuse(codes::UPDATE_REQUIRED)
+        .unwrap();
+    fs::remove_file(f.marker()).unwrap();
+    let error = f
+        .start(NOW, |_| panic!("a refused restore opened the stores"))
+        .err()
+        .expect("the refusal alone stops startup");
+    assert!(error.contains(codes::UPDATE_REQUIRED), "{error}");
+    assert!(!f.marker().exists());
+}
+
+#[test]
+fn due_and_interrupted_nights_use_the_next_cron_slot_but_other_schedules_stay() {
+    let f = Fixture::new();
+    seed(&f);
+    let (db, _store) = f.start(NOW, |_| ()).unwrap();
+    db.with_connection(|conn| {
+        assert!(crate::dreamer::store::due(conn, NOW + 120_000)
+            .unwrap()
+            .is_empty());
+        let next = crate::dreamer::cron::next_due("0 * * * *", NOW).unwrap();
+        let at_next = crate::dreamer::store::due(conn, next).unwrap();
+        assert_eq!(
+            at_next.into_iter().map(|row| row.task).collect::<Vec<_>>(),
+            ["due", "running"]
+        );
+        let journal = dump(
+            conn,
+            "SELECT json_array(outcome,ended_at,error,input_tokens,
+                json_extract(batches_json,'$[0].scheduled_run.disposition'),
+                json_extract(batches_json,'$[1].model')) FROM dream_task_runs",
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&journal[0]).unwrap(),
+            json!([
+                "interrupted",
+                NOW,
+                "Interrupted when this computer restored a backup.",
+                21,
+                "not_resumable",
+                "test",
+            ])
+        );
+        let future: i64 = conn
+            .query_row(
+                "SELECT next_due_at FROM dream_schedules WHERE task='future'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(future, 1_900_000_000_000);
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM dream_locks", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        let off: Option<i64> = conn
+            .query_row(
+                "SELECT next_due_at FROM dream_schedules WHERE task='disabled'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(off, None);
+    });
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restored_wrapup_does_not_start_but_the_same_wrapup_on_ordinary_start_does() {
+    use crate::app_read::summarizer::Projection;
+    use std::sync::Arc;
+    let key = SessionRef::new("runner", "opencode2", "waits");
+    for restored in [false, true] {
+        let f = Fixture::new();
+        seed(&f);
+        if !restored {
+            fs::remove_file(f.marker()).unwrap();
+        }
+        let (db, store) = f.start(NOW, |_| ()).unwrap();
+        if restored {
+            let saved = store.load(&key).unwrap();
+            assert!(saved.wrapup_target.is_none());
+            assert!(saved.wrapup_retry.is_none());
+            let projection = Projection {
+                saved: saved.summarizer_status.unwrap(),
+                ..Default::default()
+            };
+            let answer = projection.row(NOW);
+            assert_eq!(answer["summarizer"]["wrapup"]["ended"], "stopped");
+            assert_eq!(answer["summarizer"]["wrapup"]["reason"], "backup_restored");
+        }
+        let client = crate::transport::SubcRunnerClient::new(
+            f.dir().join("not-a-daemon"),
+            Arc::new(crate::child_scopes::ChildScopes::new(MODULE)),
+        );
+        let module = crate::module::Module::new(
+            client,
+            crate::pass::Settings::default(),
+            Some(db),
+            Some(store),
+        );
+        module.resume_saved_wrapups().await;
+        assert_eq!(module.has_worker(&key.harness, &key.session), !restored);
+        assert!(!module.has_worker(&key.harness, "sleeps"));
+    }
+}
+
+#[test]
+fn a_waiting_wrapup_without_saved_progress_still_records_why_it_stopped() {
+    let f = Fixture::new();
+    let store = Store::open(&f.sessions()).unwrap();
+    let key = seed_chat(&store, "old-wrapup", true);
+    let mut old = store.load(&key).unwrap();
+    old.summarizer_status = None;
+    store.save(&key, &old).unwrap();
+    drop(store);
+    f.handoff();
+    let (_, store) = f.start(NOW, |_| ()).unwrap();
+    let saved = store.load(&key).unwrap();
+    let projection = crate::app_read::summarizer::Projection {
+        saved: saved.summarizer_status.unwrap(),
+        ..Default::default()
+    };
+    assert_eq!(
+        projection.row(NOW)["summarizer"]["wrapup"]["reason"],
+        "backup_restored"
+    );
+}
+
+#[test]
+fn a_summary_already_under_way_stays_in_the_store_for_its_chat() {
+    let f = Fixture::new();
+    let conn = Connection::open(f.context()).unwrap();
+    conn.execute(
+        "INSERT INTO memory_stage_attempts(stage_key, project_path, publication_id, run_attempt,
+            stage, session_id, harness, carrier, state, request_json, started_at)
+          VALUES (?1, 'p', 'p1', 1, 'turn_one', 'sleeps', 'opencode2', 'any', 'dispatched', '{}', 1)",
+        params!["in-flight"],
+    ).unwrap();
+    let read =
+        "SELECT json_array(stage_key, state, request_json, started_at) FROM memory_stage_attempts";
+    let before = dump(&conn, read);
+    drop(conn);
+    f.handoff();
+    let (db, _) = f.start(NOW, |_| ()).unwrap();
+    assert_eq!(db.with_connection(|conn| dump(conn, read)), before);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_already_approved_deletion_finishes_in_the_first_round_after_restore() {
+    use std::sync::Arc;
+    let f = Fixture::new();
+    let key = seed_chat(&Store::open(&f.sessions()).unwrap(), "approved", false);
+    let conn = Connection::open(f.context()).unwrap();
+    conn.execute(
+        "INSERT INTO session_agent(runner,harness,session,agent_id,role,first_seen_at)
+           VALUES (?1,?2,?3,'old-agent','head',1)",
+        params![key.runner, key.harness, key.session],
+    )
+    .unwrap();
+    assert!(crate::retire::rows::begin_delete(&conn, &key.session, "old-agent", 1).unwrap());
+    drop(conn);
+    f.handoff();
+    let (db, store) = f.start(NOW, |_| ()).unwrap();
+    assert!(store.load(&key).is_some());
+    let client = crate::transport::SubcRunnerClient::new(
+        f.dir().join("not-a-daemon"),
+        Arc::new(crate::child_scopes::ChildScopes::new(MODULE)),
+    );
+    let module = crate::start::start(db, &f.context(), false, |db, journal| {
+        crate::module::Module::with_journal(
+            client,
+            crate::pass::Settings::default(),
+            Some(db),
+            Some(store),
+            journal,
+            false,
+        )
+    })
+    .unwrap();
+    let host = module.retire_host().unwrap();
+    let round =
+        crate::retire::Retire::new(crate::retire::tests::support_tests::nothing_listed(), host);
+    round.check().await;
+    let state = module
+        .store_db()
+        .unwrap()
+        .with_connection(|db| crate::retire::rows::decided(db, &key.session).unwrap());
+    assert_eq!(state.unwrap().0, "deleted");
+    let sessions = Connection::open(f.sessions()).unwrap();
+    assert!(dump(
+        &sessions,
+        "SELECT state FROM sessions WHERE session='approved'"
+    )
+    .is_empty());
+}

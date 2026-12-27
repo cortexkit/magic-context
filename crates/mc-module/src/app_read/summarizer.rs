@@ -43,6 +43,7 @@ pub(crate) enum Ending {
     Finished { through_message_id: String },
     HistoryChanged,
     SummarizerOff,
+    BackupRestored,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -108,6 +109,10 @@ impl Wrapup {
                 Ending::SummarizerOff => {
                     row["ended"] = json!("stopped");
                     row["reason"] = json!("summarizer_off");
+                }
+                Ending::BackupRestored => {
+                    row["ended"] = json!("stopped");
+                    row["reason"] = json!(crate::restore::WRAPUP_STOP_REASON);
                 }
             }
         }

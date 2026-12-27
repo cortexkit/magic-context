@@ -686,7 +686,7 @@ pub(crate) async fn publish_pending(
     heads: &ProjectHeads,
 ) -> Result<usize, String> {
     let rows = db
-        .with_connection(|conn| proposals::unpublished(conn, BATCH))
+        .with_connection(|conn| proposals::unpublished(conn, BATCH, now_ms()))
         .map_err(|error| format!("reading unsent notices: {error}"))?;
     let mut published = 0;
     for row in rows {
@@ -721,7 +721,7 @@ async fn publish_keeper_pending(
     heads: &ProjectHeads,
 ) -> Result<(), String> {
     let rows = db
-        .with_connection(|conn| daily_list::unpublished(conn, BATCH))
+        .with_connection(|conn| daily_list::unpublished(conn, BATCH, now_ms()))
         .map_err(|error| format!("reading unsent keeper lists: {error}"))?;
     for row in rows {
         let key = row.key();
@@ -1329,7 +1329,7 @@ impl DocsNotices {
     ) {
         let result = async {
             let has_work = db
-                .with_connection(|conn| daily_list::unpublished(conn, 1))
+                .with_connection(|conn| daily_list::unpublished(conn, 1, now_ms()))
                 .map_err(|error| format!("reading unsent keeper lists: {error}"))?;
             if has_work.is_empty() {
                 return Ok(());
@@ -1358,7 +1358,7 @@ impl DocsNotices {
         lookup: impl Future<Output = Result<ProjectHeads, String>>,
     ) {
         let has_work = db
-            .with_connection(|conn| proposals::unpublished(conn, 1))
+            .with_connection(|conn| proposals::unpublished(conn, 1, now_ms()))
             .map(|rows| !rows.is_empty())
             .unwrap_or(false);
         if !has_work {

@@ -1,0 +1,34 @@
+//! First start after a file restore, and the read-only inventory before one.
+
+mod dreams;
+mod here;
+mod keeper;
+mod notices;
+mod read_only;
+mod routes;
+mod startup;
+mod wrapups;
+
+pub use here::cli;
+pub(crate) use notices::held_before;
+pub(crate) use routes::HereRoutes;
+pub use startup::open;
+pub(crate) use startup::STORE_UNREADABLE;
+pub(crate) use wrapups::{stop as stop_saved_wrapups, REASON as WRAPUP_STOP_REASON};
+
+#[cfg(test)]
+mod startup_tests;
+#[cfg(test)]
+pub(crate) fn open_at_test(
+    context: &std::path::Path,
+    sessions: std::path::PathBuf,
+    now: i64,
+) -> Result<(crate::context_db::ContextDb, crate::store::Store), String> {
+    startup::open_at(context, || Ok(sessions), crate::MODULE_ID, || now, |_| ())
+}
+#[cfg(test)]
+mod here_tests;
+#[cfg(test)]
+mod keeper_tests;
+#[cfg(test)]
+mod notice_tests;

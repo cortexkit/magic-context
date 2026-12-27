@@ -1314,6 +1314,10 @@ impl Store {
         rows.collect()
     }
 
+    pub(crate) fn stop_restored_wrapups(&self, now: i64) -> rusqlite::Result<usize> {
+        crate::restore::stop_saved_wrapups(&mut self.lock(), now)
+    }
+
     pub fn save(&self, key: &SessionRef, state: &Durable) -> Result<(), String> {
         self.save_with_decisions(key, state, &[]).map(|_| ())
     }

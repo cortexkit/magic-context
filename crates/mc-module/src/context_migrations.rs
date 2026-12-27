@@ -599,7 +599,15 @@ fn check_rollback_113(conn: &Connection) -> Result<(), String> {
 /// the store is at afterwards. A store below the fresh schema or
 /// above [`SCHEMA_VERSION`] is refused untouched.
 pub(crate) fn upgrade(connection: &mut Connection, found: i64) -> Result<i64, String> {
-    upgrade_through(connection, found, SCHEMA_VERSION)
+    upgrade_reporting(connection, found, &|_| ())
+}
+
+pub(crate) fn upgrade_reporting(
+    connection: &mut Connection,
+    found: i64,
+    progress: &dyn Fn(u32),
+) -> Result<i64, String> {
+    upgrade_through_reporting(connection, found, SCHEMA_VERSION, progress)
 }
 
 /// The legacy catch-up is allowed only on the import op's private backup.
@@ -624,13 +632,28 @@ pub(crate) fn upgrade_snapshot(connection: &mut Connection, found: i64) -> Resul
 /// [`upgrade`], stopping after migration `last`. A test brings a store to an
 /// earlier version this way, fills it through that version's writers, and
 /// then applies the next migration to rows as they really were.
-fn upgrade_through(connection: &mut Connection, found: i64, last: u32) -> Result<i64, String> {
+#[cfg(test)]
+pub(crate) fn upgrade_through(
+    connection: &mut Connection,
+    found: i64,
+    last: u32,
+) -> Result<i64, String> {
+    upgrade_through_reporting(connection, found, last, &|_| ())
+}
+
+fn upgrade_through_reporting(
+    connection: &mut Connection,
+    found: i64,
+    last: u32,
+    progress: &dyn Fn(u32),
+) -> Result<i64, String> {
     migrate(connection, found, last, |migration| {
         tracing::info!(
             version = %migration.version,
             migration = %migration.description,
             "ck-mc: mc.db migrated to a new schema version"
         );
+        progress(migration.version);
     })
 }
 

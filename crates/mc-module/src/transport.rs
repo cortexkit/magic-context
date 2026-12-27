@@ -301,6 +301,7 @@ fn build_manifest(
                     .copied(),
             )
             .chain(std::iter::once(crate::attribution::read::METHOD))
+            .chain(std::iter::once(cortexkit_restore::run::METHOD_RESTORE_HERE))
             .chain(std::iter::once(crate::module::chat_erase::METHOD))
             .map(|method| subc_protocol::manifest::ManagementOperation {
                 name: method.into(),
@@ -2327,6 +2328,7 @@ pub struct Handler {
     /// Routes bound to the catalog consumer service, by Entorhinal only.
     catalog_consumer_bound: Mutex<HashSet<u16>>,
     local_lab_routes: Mutex<std::collections::HashSet<u16>>,
+    restore_here_routes: crate::restore::HereRoutes,
     context_bound: Mutex<std::collections::HashSet<u16>>,
     /// Every bound `agent-data` route, by channel, with the caller the
     /// daemon stamped on it.
@@ -3052,6 +3054,13 @@ impl Handler {
         body: &[u8],
         check: crate::user_commands::delete_approval::Check<'_>,
     ) -> Option<HandlerOutcome> {
+        if let Some(answer) = self
+            .restore_here_routes
+            .answer(channel, body, || self.module.store_paths())
+            .await
+        {
+            return Some(answer.map_or_else(refusal_outcome, HandlerOutcome::Response));
+        }
         if let Some(answer) = self.import_request(channel, body).await {
             return Some(answer);
         }
@@ -3155,6 +3164,7 @@ impl Handler {
             pack_preview_bound: Mutex::default(),
             catalog_consumer_bound: Mutex::default(),
             local_lab_routes: Mutex::default(),
+            restore_here_routes: Default::default(),
             context_bound: Mutex::default(),
             agent_data_bound: Mutex::default(),
             switch_bound: Mutex::default(),
@@ -4283,6 +4293,7 @@ impl ModuleHandler for Handler {
             .lock()
             .expect("lab command routes")
             .remove(&request.handle.channel);
+        self.restore_here_routes.rebind(request.handle.channel);
         self.flow_bound
             .lock()
             .expect("flow routes")
@@ -4373,6 +4384,7 @@ impl ModuleHandler for Handler {
         }
         if matches!(&request.target, RouteTarget::ManagementSurface { module_id } if module_id == crate::MODULE_ID)
         {
+            let restore_here = self.restore_here_routes.bind(request);
             // Bind before command and discovery admission: this connection
             // may preview a pack, not exercise any other management privilege.
             if cortexkit_role_agent_data::caller_admitted(&principal_text(
@@ -4394,8 +4406,13 @@ impl ModuleHandler for Handler {
                     .lock()
                     .expect("lab command routes")
                     .insert(request.handle.channel);
-                // This bind admits only the hidden lab command. It does not
-                // create a session or bypass the other command admissions.
+                // Admitting a local test command neither creates a session
+                // nor bypasses the other command admissions.
+                return BindDecision::accept();
+            }
+            // An ordinary local program needs only the restore inventory,
+            // not an app attestation or any of the app's read privileges.
+            if restore_here && app_admission(request).is_err() {
                 return BindDecision::accept();
             }
             if cortexkit_role_user_commands::check_admission(&principal, false, false).is_ok() {
@@ -4621,6 +4638,7 @@ impl ModuleHandler for Handler {
     }
 
     async fn on_route_gone(&self, handle: &RouteHandle) {
+        self.restore_here_routes.gone(handle);
         let mut routes = self.program_routes.lock().expect("program routes");
         if routes
             .get(&handle.channel)
@@ -4636,6 +4654,7 @@ impl ModuleHandler for Handler {
     ) -> Result<(), subc_client_rs::ResumeRefused> {
         // A new daemon connection has no live routes from the old connection.
         self.program_routes.lock().expect("program routes").clear();
+        self.restore_here_routes.clear();
         Ok(())
     }
 
@@ -5599,6 +5618,8 @@ mod app_read_tests {
                 ("project.removal_review".into(), "query".into()),
                 ("project.removal_status".into(), "query".into()),
                 ("projects.list".into(), "query".into()),
+                // The local pre-restore inventory, not an app read.
+                ("restore.here".into(), "query".into()),
                 ("session_data.read".into(), "query".into()),
                 ("sessions.page".into(), "query".into()),
             ]
@@ -5688,6 +5709,53 @@ mod user_commands_tests {
         );
         request.principal = Some(principal);
         request
+    }
+
+    #[tokio::test]
+    async fn restore_inventory_is_a_local_management_query_without_app_privileges() {
+        use cortexkit_restore::run::HereReply;
+        let handler = handler();
+        let body = br#"{"method":"restore.here","params":{}}"#;
+        let direct = route(Principal::Direct).with_call_mode(CallMode::Classic);
+        let channel = direct.handle.channel;
+        assert_eq!(
+            format!("{:?}", handler.on_bind(&direct).await),
+            format!("{:?}", BindDecision::accept())
+        );
+        assert!(!handler.app_bound.lock().unwrap().contains_key(&channel));
+        let response = handler
+            .routed(
+                channel,
+                body,
+                crate::user_commands::delete_approval::Check::NoRoute,
+            )
+            .await;
+        let Some(HandlerOutcome::Response(bytes)) = response else {
+            panic!("the inventory query did not answer");
+        };
+        assert_eq!(HereReply::read(&bytes).unwrap().here_now.len(), 3);
+        handler.on_route_gone(&direct.handle).await;
+        assert!(handler
+            .routed(
+                channel,
+                body,
+                crate::user_commands::delete_approval::Check::NoRoute
+            )
+            .await
+            .is_none());
+
+        let reserved = route(Principal::Reserved {
+            module_id: "another-module".into(),
+        });
+        handler.on_bind(&reserved).await;
+        assert!(handler
+            .routed(
+                channel,
+                body,
+                crate::user_commands::delete_approval::Check::NoRoute
+            )
+            .await
+            .is_none());
     }
 
     #[tokio::test]

@@ -296,6 +296,11 @@ commands! {
         notes: "The inventory includes ck.json in the file and byte counts. No store or daemon is needed.",
         ..Spec::level("list", Command::Packs, "List the memory packs compiled into this binary.")
     },
+    Restore => Spec {
+        synopsis: "--here [--run <id>] --json",
+        options: &[("--here", "Count what is here without changing the stores."), ("--run <id>", "The restore run, if supplied by CortexKit."), JSON_OPTION],
+        ..Spec::level("restore", Command::Root, "Show what is here before restoring a backup.")
+    },
     Serve => Spec {
         kind: Kind::Serve,
         synopsis: "<connection-file>",

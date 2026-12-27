@@ -60,12 +60,21 @@ pub(crate) fn by_key(conn: &Connection, key: &str) -> rusqlite::Result<Option<Ev
     .optional()
 }
 
-pub(crate) fn unpublished(conn: &Connection, limit: usize) -> rusqlite::Result<Vec<Event>> {
+pub(crate) fn unpublished(
+    conn: &Connection,
+    limit: usize,
+    now: i64,
+) -> rusqlite::Result<Vec<Event>> {
+    // Lists record the day, not the time they were made ready to send. A new
+    // list on the restore day also waits, but remains readable meanwhile.
+    let cutoff = crate::restore::held_before(conn, now)?;
     conn.prepare_cached(&format!(
         "SELECT {EVENT_COLUMNS} FROM keeper_daily_lists
-        WHERE publication_state='pending' ORDER BY list_date, project_id LIMIT ?1"
+        WHERE publication_state='pending'
+          AND (?2 IS NULL OR list_date > date(?2 / 1000, 'unixepoch', 'localtime'))
+        ORDER BY list_date, project_id LIMIT ?1"
     ))?
-    .query_map([limit as i64], event)?
+    .query_map(params![limit as i64, cutoff], event)?
     .collect()
 }
 

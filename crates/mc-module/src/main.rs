@@ -133,6 +133,7 @@ fn run_cli(mut args: &[OsString], started: tokio::time::Instant) -> CliResult {
 
     match command {
         Command::Root => unreachable!("root arguments resolve to a probe or serving mode"),
+        Command::Restore => return mc_module::restore::cli(args),
         Command::Lab => {
             return Ok(usage_error(
                 command,
@@ -790,7 +791,6 @@ async fn serve(
     let connection_file = subc_arg().ok_or("missing --subc <connection-file>")?;
     let module_id = module_id_from_environment();
     let context_path = context_db_path().map_err(CliPathRefusal)?;
-    let sessions_path = store_path(&context_path).map_err(CliPathRefusal)?;
     // One process serves these stores: taken before either is opened, held
     // until this process ends ([`mc_module::serving_lock`]).
     let _serving = mc_module::serving_lock::acquire(&context_path, mc_module::serving_lock::WAIT_BOUND)
@@ -803,7 +803,8 @@ async fn serve(
             }
             error
         })?;
-    let db = mc_module::context_store_startup::open(&context_path).map_err(CliPathRefusal)?;
+    let (db, store) =
+        mc_module::restore::open(&context_path, &module_id).map_err(CliPathRefusal)?;
     // The settings schema names the nightly tasks of the installed memory
     // packs, as last recorded. The daemon takes the schema once per
     // connection, so a pack change needs a restart to show in Settings.
@@ -819,7 +820,6 @@ async fn serve(
     // fits the schema ck-mc declares.
     #[cfg(feature = "managed-settings")]
     let settings = Loader::from_environment().start_managed(&data_dir(&context_path));
-    let store = Store::open(&sessions_path).map_err(CliPathRefusal)?;
     // Moves are enforced in every build: the journal is read before any
     // session is served, so a session a move holds is refused from the
     // first request on. Serving new moves is a separate switch.
@@ -1316,6 +1316,7 @@ mod tests {
             "--manifest",
             "rekey-runner",
             "move-in",
+            "restore",
         ];
         let found: std::collections::BTreeSet<String> = super::commands::COMMANDS
             .iter()
@@ -1361,10 +1362,17 @@ mod tests {
         let lock = serve
             .find("serving_lock::acquire")
             .expect("serve takes the lock");
-        for open in ["context_store_startup::open(", "Store::open("] {
+        let open = serve
+            .find("restore::open(")
+            .expect("serve opens both stores");
+        assert!(
+            lock < open,
+            "the restore-aware store open precedes the serving lock"
+        );
+        for direct_open in ["context_store_startup::open(", "Store::open("] {
             assert!(
-                lock < serve.find(open).unwrap(),
-                "{open} before the serving lock"
+                !serve.contains(direct_open),
+                "{direct_open} bypasses restore validation"
             );
         }
         assert_eq!(

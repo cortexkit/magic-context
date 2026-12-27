@@ -526,19 +526,23 @@ impl ContextDb {
     /// Open an existing module store, applying any pending module migrations.
     /// Refuses a missing file or a schema outside the supported range.
     pub fn open(path: &Path) -> Result<Self, String> {
-        Self::open_writable(path, true, false)
+        Self::open_writable(path, true, false, &|_| ())
+    }
+
+    pub(crate) fn open_reporting(path: &Path, progress: &dyn Fn(u32)) -> Result<Self, String> {
+        Self::open_writable(path, true, false, progress)
     }
 
     /// Open the exact schema the translated mover expects without migrating
     /// or changing the database's journal mode.
     pub fn open_for_move(path: &Path) -> Result<Self, String> {
-        Self::open_writable(path, false, true)
+        Self::open_writable(path, false, true, &|_| ())
     }
 
     /// The background indexer must never change the shared store's mode. Its
     /// foreground owner establishes WAL first; a legacy mode stays retryable.
     pub(crate) fn open_background(path: &Path) -> Result<Self, String> {
-        let db = Self::open_writable(path, false, false)?;
+        let db = Self::open_writable(path, false, false, &|_| ())?;
         db.with_connection(|conn| {
             conn.busy_timeout(BACKGROUND_BUSY_TIMEOUT)
                 .map_err(|error| error.to_string())
@@ -546,7 +550,12 @@ impl ContextDb {
         Ok(db)
     }
 
-    fn open_writable(path: &Path, establish_wal: bool, offline_move: bool) -> Result<Self, String> {
+    fn open_writable(
+        path: &Path,
+        establish_wal: bool,
+        offline_move: bool,
+        progress: &dyn Fn(u32),
+    ) -> Result<Self, String> {
         let connection = crate::sqlite_checkpoint::open_context(
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -569,7 +578,7 @@ impl ContextDb {
         // Only the foreground owner migrates; the background indexer waits
         // for it and retries.
         if establish_wal && found != i64::from(SCHEMA_VERSION) {
-            found = crate::context_migrations::upgrade(&mut connection, found)
+            found = crate::context_migrations::upgrade_reporting(&mut connection, found, progress)
                 .map_err(|error| format!("mc.db {}: {error}", path.display()))?;
         }
         if found != i64::from(SCHEMA_VERSION) {

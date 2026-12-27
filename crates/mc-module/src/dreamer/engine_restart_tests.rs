@@ -60,6 +60,40 @@ fn spend(db: &ContextDb) -> Vec<Spend> {
     .unwrap()
 }
 
+#[tokio::test(start_paused = true)]
+async fn the_first_dreamer_round_starts_due_work_only_after_an_ordinary_start() {
+    use cortexkit_restore::folder::{Handoff, Restored};
+    const NOW: i64 = 1_798_286_430_000;
+    for restored in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let context = dir.path().join("mc.db");
+        let sessions = dir.path().join("sessions.db");
+        let db = ContextDb::create_for_tests(&context).unwrap();
+        drop(crate::store::Store::open(&sessions).unwrap());
+        let engine = engine(1);
+        let settings = Settings::default();
+        engine.see_project(&db, PROJECT, FOLDER, profile(), &settings, NOW);
+        db.with_connection(|conn| {
+            conn.execute(
+                "UPDATE dream_schedules SET schedule = '0 * * * *', next_due_at = 1",
+                [],
+            )
+            .unwrap()
+        });
+        drop(db);
+        if restored {
+            Restored::write(dir.path(), &Handoff::new(crate::MODULE_ID, vec![]), 1).unwrap();
+        }
+        let (db, _store) = crate::restore::open_at_test(&context, sessions, NOW).unwrap();
+        let db = Arc::new(db);
+        let client = Arc::new(Client::new(&["p/a"], &[Ends::Spent("ok", 1)]));
+        DispatchFence::tick(&engine, &db, &client, &settings, NOW + 120_000)
+            .settled(&engine)
+            .await;
+        assert_eq!(client.children().len(), usize::from(!restored));
+    }
+}
+
 #[test]
 fn restart_same_pid_does_not_mean_same_lock_holder() {
     let first = process_holder(1);

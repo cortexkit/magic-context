@@ -13,9 +13,13 @@ use crate::storage_paths::{store_file_exists, PREVIOUS_CONTEXT_DB};
 
 /// Open or create the resolved module store. The caller holds its serving lock.
 pub fn open(path: &Path) -> Result<ContextDb, String> {
+    open_reporting(path, &|_| ())
+}
+
+pub(crate) fn open_reporting(path: &Path, progress: &dyn Fn(u32)) -> Result<ContextDb, String> {
     crate::import::snapshot::remove_leftovers(path)
         .map_err(|error| format!("ck-mc: cannot remove leftover import snapshots: {error}"))?;
-    open_with_boundary(path, |_| Ok(()))
+    open_with_boundary_reporting(path, |_| Ok(()), progress)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -24,9 +28,18 @@ enum Boundary {
     Renamed,
 }
 
+#[cfg(test)]
 fn open_with_boundary(
     path: &Path,
     boundary: impl Fn(Boundary) -> io::Result<()>,
+) -> Result<ContextDb, String> {
+    open_with_boundary_reporting(path, boundary, &|_| ())
+}
+
+fn open_with_boundary_reporting(
+    path: &Path,
+    boundary: impl Fn(Boundary) -> io::Result<()>,
+    progress: &dyn Fn(u32),
 ) -> Result<ContextDb, String> {
     let previous = path.with_file_name(PREVIOUS_CONTEXT_DB);
     if store_file_exists(path)? {
@@ -38,7 +51,7 @@ fn open_with_boundary(
                     .into(),
             );
         }
-        return ContextDb::open(path);
+        return ContextDb::open_reporting(path, progress);
     }
 
     if store_file_exists(&previous)? {
@@ -53,7 +66,7 @@ fn open_with_boundary(
                 )
             })?;
             tracing::info!(from = %previous.display(), path = %path.display(), "ck-mc: adopted the previous module store as mc.db");
-            return ContextDb::open(path);
+            return ContextDb::open_reporting(path, progress);
         }
     }
 

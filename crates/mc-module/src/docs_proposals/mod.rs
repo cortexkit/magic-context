@@ -194,12 +194,18 @@ pub(crate) fn pending_of(conn: &Connection, project: &str) -> rusqlite::Result<O
 }
 
 /// The pending proposals whose notice isn't on the bus yet, oldest first.
-pub(crate) fn unpublished(conn: &Connection, limit: usize) -> rusqlite::Result<Vec<Proposal>> {
+pub(crate) fn unpublished(
+    conn: &Connection,
+    limit: usize,
+    now: i64,
+) -> rusqlite::Result<Vec<Proposal>> {
+    let held_before = crate::restore::held_before(conn, now)?;
     conn.prepare(&format!(
         "SELECT {COLUMNS} FROM docs_proposals
-          WHERE published_at IS NULL AND status = 'pending' ORDER BY id LIMIT ?1"
+          WHERE published_at IS NULL AND status = 'pending'
+            AND (?2 IS NULL OR created_at > ?2) ORDER BY id LIMIT ?1"
     ))?
-    .query_map(params![limit as i64], row)?
+    .query_map(params![limit as i64, held_before], row)?
     .collect()
 }
 

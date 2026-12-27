@@ -150,6 +150,7 @@ pub mod reduce;
 mod rehearsal_test_support;
 pub mod rekey;
 pub mod replica;
+pub mod restore;
 /// Deleting a retired agent's chat data.
 pub(crate) mod retire;
 pub mod route;
