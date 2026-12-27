@@ -163,6 +163,13 @@ fn summary_words_use_current_chat_scope_cutoff_dates_and_rendered_tier() {
     )
     .unwrap();
     assert!(reply.hits.is_empty() && reply.pool.is_empty());
+    // A quick session's history is no search source, by meaning or by words.
+    conn.execute(
+        "INSERT INTO session_meta(harness,session_id,is_subagent) VALUES ('mock','main',?1)",
+        [crate::preset::HistorySource::CleanSlate.column_value()],
+    )
+    .unwrap();
+    assert!(ids(&scope, None).is_empty());
 }
 
 /// Two summaries match by their words, the first one better. Messages match
