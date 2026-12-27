@@ -134,6 +134,11 @@ test("pieces and copy give the results of JSON.stringify and JSON.parse for each
             ],
             fast: true,
         },
+        "a number object that carries a text": {
+            // JSON writes the number and not its fields.
+            parts: () => [file(), Object.assign(Object(5), { data: picture })],
+            fast: true,
+        },
         "a hidden text": { parts: () => [file(), hidden("data", picture)], fast: true },
         "a hidden container": { parts: () => [file(), hidden("value", [file()])], fast: true },
         "a toJSON that gets its key": {
