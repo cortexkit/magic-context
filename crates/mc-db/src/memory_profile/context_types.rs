@@ -3,11 +3,11 @@
 use cortexkit_project_identity::RefusalCode;
 use serde_json::Value;
 
-pub(crate) type ProjectContext = cortexkit_agent_identity::ContextProjectReply;
-pub(crate) type SessionContext = cortexkit_agent_identity::ContextSessionReply;
+pub type ProjectContext = cortexkit_agent_identity::ContextProjectReply;
+pub type SessionContext = cortexkit_agent_identity::ContextSessionReply;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ContextAnswer<T> {
+pub enum ContextAnswer<T> {
     Answer(T),
     Refused {
         code: RefusalCode,
@@ -17,7 +17,7 @@ pub(crate) enum ContextAnswer<T> {
     NotAnswering,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct WorkspaceHead {
+pub struct WorkspaceHead {
     pub agent: String,
     pub workspace: String,
 }

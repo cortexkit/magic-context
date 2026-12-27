@@ -44,7 +44,7 @@ impl Line {
         Self::of_folder_with_timeout(folder, LINE_TIMEOUT)
     }
 
-    fn of_folder_with_timeout(folder: &Path, timeout: Duration) -> Option<Self> {
+    pub fn of_folder_with_timeout(folder: &Path, timeout: Duration) -> Option<Self> {
         if !folder.is_dir() {
             return None;
         }
@@ -74,7 +74,7 @@ impl Line {
 
 /// Read `folder`'s line on a blocking thread, for a caller on the async
 /// runtime. `None` when there is no folder or no line.
-pub(crate) async fn of_folder_async(folder: Option<String>) -> Option<Line> {
+pub async fn of_folder_async(folder: Option<String>) -> Option<Line> {
     let folder = folder?;
     tokio::task::spawn_blocking(move || Line::of_folder(Path::new(&folder)))
         .await
@@ -83,7 +83,7 @@ pub(crate) async fn of_folder_async(folder: Option<String>) -> Option<Line> {
 }
 
 /// Record `line` as memory `id`'s line; `None` clears it.
-pub(crate) fn stamp(conn: &Connection, id: i64, line: Option<&Line>) -> rusqlite::Result<()> {
+pub fn stamp(conn: &Connection, id: i64, line: Option<&Line>) -> rusqlite::Result<()> {
     conn.execute(
         "UPDATE memories SET source_branch = ?2, source_commit = ?3 WHERE id = ?1",
         params![
@@ -96,7 +96,7 @@ pub(crate) fn stamp(conn: &Connection, id: i64, line: Option<&Line>) -> rusqlite
 }
 
 /// Memory `id`'s line; `None` when it records none.
-pub(crate) fn of_memory(conn: &Connection, id: i64) -> rusqlite::Result<Option<Line>> {
+pub fn of_memory(conn: &Connection, id: i64) -> rusqlite::Result<Option<Line>> {
     Ok(conn
         .query_row(
             "SELECT source_branch, source_commit FROM memories WHERE id = ?1",
@@ -115,7 +115,7 @@ pub(crate) fn of_memory(conn: &Connection, id: i64) -> rusqlite::Result<Option<L
 /// The line memories `ids` share: their branch when every one names the same
 /// branch, with their commit when that is shared too. `None` when one names
 /// no branch or two name different ones.
-pub(crate) fn shared(conn: &Connection, ids: &[i64]) -> rusqlite::Result<Option<Line>> {
+pub fn shared(conn: &Connection, ids: &[i64]) -> rusqlite::Result<Option<Line>> {
     let mut lines = Vec::with_capacity(ids.len());
     for id in ids {
         match of_memory(conn, *id)? {
@@ -140,6 +140,6 @@ pub(crate) fn shared(conn: &Connection, ids: &[i64]) -> rusqlite::Result<Option<
     }))
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[path = "memory_line_tests.rs"]
-mod tests;
+pub mod tests;

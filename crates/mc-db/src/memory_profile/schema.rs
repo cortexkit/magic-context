@@ -6,8 +6,8 @@ use serde_json::Value;
 
 use super::{compile_regex, refuse, Result};
 
-pub(crate) const SCHEMA_JSON: &str =
-    include_str!("../../profiles/schema/mc-memory-profile-v1.schema.json");
+pub const SCHEMA_JSON: &str =
+    include_str!("../../../mc-module/profiles/schema/mc-memory-profile-v1.schema.json");
 
 /// Validate the frozen schema without network references or implicit coercion.
 pub(super) fn validate(body: &Value) -> Result<()> {
@@ -30,7 +30,7 @@ pub(super) fn validate(body: &Value) -> Result<()> {
 /// allows as a category's `tag`. Any profile's tag, and any older name, has
 /// this form, so a memory row under it can be told from a corrupt one
 /// without knowing which profile wrote it.
-pub(crate) fn is_category_tag(tag: &str) -> bool {
+pub fn is_category_tag(tag: &str) -> bool {
     schema()["$defs"]["categoryTag"]["pattern"]
         .as_str()
         .and_then(|pattern| pattern_regex(pattern).ok())

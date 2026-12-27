@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use rusqlite::{params_from_iter, Connection};
 
-pub(crate) struct Dates {
+pub struct Dates {
     pub created_at: i64,
     pub text_changed_at: Option<i64>,
 }
@@ -23,7 +23,7 @@ fn sql(count: usize) -> String {
     )
 }
 
-pub(crate) fn read(
+pub fn read(
     conn: &Connection,
     ids: impl ExactSizeIterator<Item = i64>,
 ) -> rusqlite::Result<HashMap<i64, Dates>> {

@@ -28,7 +28,7 @@ use rusqlite::Transaction;
 ///   lines, by project-relative path), the reflect task's `source`, and
 ///   `keeper_kept`, so that no computer's memory keeper asks again about a
 ///   text that somebody kept.
-pub(crate) const LOCAL_METADATA_KEYS: [&str; 6] = [
+pub const LOCAL_METADATA_KEYS: [&str; 6] = [
     // The id the row had in the user-memory table migration 106 removed.
     "user_memory_id",
     // Ids of observations or primer candidates on this computer.
@@ -44,7 +44,7 @@ pub(crate) const LOCAL_METADATA_KEYS: [&str; 6] = [
 ];
 
 /// One replicated table.
-pub(crate) struct Table {
+pub struct Table {
     /// The outbox and wire kind.
     pub kind: &'static str,
     pub name: &'static str,
@@ -60,9 +60,9 @@ pub(crate) struct Table {
 /// snapshot fields: the row's global id, and the revision a message names.
 /// Listed for the schema test.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) const WIRE: [&str; 2] = ["global_id", "revision"];
+pub const WIRE: [&str; 2] = ["global_id", "revision"];
 
-pub(crate) const MEMORIES: Table = Table {
+pub const MEMORIES: Table = Table {
     kind: "memory",
     name: "memories",
     replicated: &[
@@ -129,7 +129,7 @@ pub(crate) const MEMORIES: Table = Table {
     ],
 };
 
-pub(crate) const OBSERVATIONS: Table = Table {
+pub const OBSERVATIONS: Table = Table {
     kind: "observation",
     name: "memory_observations",
     replicated: &[
@@ -156,7 +156,7 @@ pub(crate) const OBSERVATIONS: Table = Table {
     ],
 };
 
-pub(crate) const PRIMERS: Table = Table {
+pub const PRIMERS: Table = Table {
     kind: "primer",
     name: "primers",
     replicated: &[
@@ -185,18 +185,18 @@ pub(crate) const PRIMERS: Table = Table {
 };
 
 /// The replicated tables, in the order their kinds are listed.
-pub(crate) const TABLES: [&Table; 3] = [&MEMORIES, &OBSERVATIONS, &PRIMERS];
+pub const TABLES: [&Table; 3] = [&MEMORIES, &OBSERVATIONS, &PRIMERS];
 
 /// A table whose rows travel inside the snapshot of the memory that owns
 /// them, and the column naming that memory. A change to one of its rows is
 /// a change of that memory.
-pub(crate) struct Child {
+pub struct Child {
     pub name: &'static str,
     pub owner: &'static str,
     pub replicated: &'static [&'static str],
 }
 
-pub(crate) const CHILDREN: [Child; 3] = [
+pub const CHILDREN: [Child; 3] = [
     // The files a memory is backed by (the map task's file mappings).
     Child {
         name: "memory_verifications",
@@ -284,7 +284,7 @@ fn memory_role(level: &str, owner: &str) -> String {
 /// person's, like global memories; a primer belongs to its project. A
 /// receiver names a change's role by the same rule, from the subject the
 /// change came on ([`super::apply`]).
-pub(crate) fn row_role(table: &Table, row: &str) -> String {
+pub fn row_role(table: &Table, row: &str) -> String {
     match table.kind {
         "memory" => memory_role(&format!("{row}.level"), &format!("{row}.owner_id")),
         "observation" => "'dreamer.global'".to_owned(),
@@ -358,7 +358,7 @@ fn hold(id: &str, revision: &str, base: &str) -> String {
 /// raise the revision themselves do. Rows already there stay. The capture
 /// triggers' own raise and an applied arrival ([`super::apply`]) both carry
 /// it through this statement.
-pub(crate) fn carry_evidence(id: &str, from: &str, to: &str, condition: &str) -> String {
+pub fn carry_evidence(id: &str, from: &str, to: &str, condition: &str) -> String {
     format!(
         "INSERT OR IGNORE INTO memory_clause_evidence
              (memory_id, revision, clause_ordinal, text_hash, evidence_json)
@@ -708,7 +708,7 @@ pub(crate) fn replace_memory_triggers(
 /// Migration 112's replication tables and capture triggers. Existing rows
 /// are not queued: a computer publishes its rows when it first joins the
 /// stream ([`super::join`]).
-pub(crate) fn install(tx: &Transaction) -> rusqlite::Result<()> {
+pub fn install(tx: &Transaction) -> rusqlite::Result<()> {
     tx.execute_batch(
         "ALTER TABLE memories ADD COLUMN global_id TEXT;
          CREATE UNIQUE INDEX idx_memories_global_id ON memories(global_id)

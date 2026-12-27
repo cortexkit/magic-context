@@ -18,7 +18,7 @@ pub fn open(path: &Path) -> Result<ContextDb, String> {
     open_reporting(path, &|_| ())
 }
 
-pub(crate) fn open_reporting(path: &Path, progress: &dyn Fn(u32)) -> Result<ContextDb, String> {
+pub fn open_reporting(path: &Path, progress: &dyn Fn(u32)) -> Result<ContextDb, String> {
     crate::snapshot_paths::remove_leftovers(path)
         .map_err(|error| format!("ck-mc: cannot remove leftover import snapshots: {error}"))?;
     open_with_boundary_reporting(path, |_| Ok(()), progress)

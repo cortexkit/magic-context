@@ -4,7 +4,7 @@ use std::path::Path;
 use serde_json::{json, Value};
 
 use super::*;
-use crate::memory_context::{ContextAnswer, ProjectContext, SessionContext};
+use crate::memory_profile::{ContextAnswer, ProjectContext, SessionContext};
 
 const BASE_MANIFEST_SHA256: &str =
     "73664eea4721db0cfdd5be7165450392e401456ce7541d68be04766f9d2bbd20";
@@ -12,8 +12,8 @@ const SWE_MANIFEST_SHA256: &str =
     "f761d5abf435d4e45d14ad417553b5842f55910e8d66db32115f1a8c13f2629f";
 
 fn legal_package() -> Package {
-    let root =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/memory_profile/acme-memory-legal");
+    let root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../mc-module"))
+        .join("testdata/memory_profile/acme-memory-legal");
     let ck = std::fs::read(root.join("ck.json")).unwrap();
     let env: Value = serde_json::from_slice(&ck).unwrap();
     let files = list(&env, "files")
@@ -32,9 +32,9 @@ fn legal() -> Profile {
 
 #[test]
 fn compiled_packs_keep_their_turn_two_prompt_bytes() {
-    use crate::summary::prompts::SummaryPrompts;
+    use crate::memory_profile::summary_prompts::SummaryPrompts;
 
-    let before = include_bytes!("../../testdata/two-pass/turn-two-default.md");
+    let before = include_bytes!("../../../mc-module/testdata/two-pass/turn-two-default.md");
     // memory-base is abstract, so render its inherited turn-two document
     // through a project pack that supplies no turn-two sections.
     for (name, profile) in [
@@ -69,7 +69,7 @@ fn legal_with_decision_checks(id: &str, position: Value) -> Result<Profile> {
 
 #[test]
 fn decision_checks_replace_only_the_domain_checks() {
-    use crate::summary::prompts::{SummaryPrompts, WorkspaceRule};
+    use crate::memory_profile::summary_prompts::{SummaryPrompts, WorkspaceRule};
 
     let default = SummaryPrompts::from_profile(&legal()).unwrap();
     let expected = |prompt: String| {
@@ -132,7 +132,7 @@ fn decision_checks_are_refused_if_the_frame_slot_is_missing() {
 
 #[test]
 fn historian_system_has_one_own_messages_rule_after_boundary_rules() {
-    use crate::summary::prompts::SummaryPrompts;
+    use crate::memory_profile::summary_prompts::SummaryPrompts;
 
     let general = r#"Each compartment describes only what happens in its own messages, from its first message to its last. The chunk often shows what happens next: a decision, a result, an approval, a delivery, a reply. That belongs to the compartment whose messages contain it, never to an earlier one, even when both serve the same objective.
 
@@ -181,7 +181,7 @@ pub(super) const ATTEMPTS_RULE: &str = r#"**Attempts are not outcomes.** A tool 
 
 #[test]
 fn historian_system_has_one_attempts_rule_after_the_u_line_rule() {
-    use crate::summary::prompts::SummaryPrompts;
+    use crate::memory_profile::summary_prompts::SummaryPrompts;
 
     // The base is abstract; a project profile that inherits its voice section renders it.
     let inherited = SummaryPrompts::from_profile(&legal()).unwrap();
@@ -220,7 +220,7 @@ fn vendored_bytes_match_every_checksum() {
         }
     }
     for dir in ["profiles", "frames", "testdata/memory_profile"] {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join(dir);
+        let root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../mc-module")).join(dir);
         let mut covered = BTreeSet::new();
         for line in std::fs::read_to_string(root.join("SHA256SUMS"))
             .unwrap()
@@ -270,7 +270,7 @@ fn bundled_folders_hold_publish_members_and_only_the_named_legacy_prompts() {
         }
     }
 
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("profiles");
+    let root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../mc-module")).join("profiles");
     let identities = [
         ("memory-base", "1.2.2", BASE_MANIFEST_SHA256),
         ("memory-swe", "1.3.2", SWE_MANIFEST_SHA256),
@@ -675,8 +675,10 @@ fn a_bad_forked_from_is_refused() {
 /// `3c266612...6d39`).
 #[test]
 fn amendment_14_forked_from_vectors_decode_like_the_catalog() {
-    let vectors: Value =
-        serde_json::from_str(include_str!("../../testdata/ck-catalog-v1/manifest.json")).unwrap();
+    let vectors: Value = serde_json::from_str(include_str!(
+        "../../../mc-module/testdata/ck-catalog-v1/manifest.json"
+    ))
+    .unwrap();
     let cases = vectors["cases"].as_array().unwrap();
     let forked: Vec<&Value> = cases
         .iter()
@@ -837,7 +839,7 @@ fn negative(index: usize, base: &mut Value, swe: &mut Value) {
 #[test]
 fn all_28_generated_negative_variants_refuse_with_authored_detail() {
     let table: Vec<Value> = serde_json::from_str(include_str!(
-        "../../testdata/memory_profile/negative-to-code.json"
+        "../../../mc-module/testdata/memory_profile/negative-to-code.json"
     ))
     .unwrap();
     assert_eq!(table.len(), 28);
@@ -883,7 +885,7 @@ fn third_party_profile_cannot_claim_foreign_default() {
 
 fn project(domain: Option<&str>) -> ContextAnswer<ProjectContext> {
     let records: Vec<Value> = serde_json::from_str(include_str!(
-        "../../testdata/entorhinal-memory/pre-1.4/memory-context-v1/context-project.json"
+        "../../../mc-module/testdata/entorhinal-memory/pre-1.4/memory-context-v1/context-project.json"
     ))
     .unwrap();
     let mut value = records[0]["reply"]["result"].clone();
@@ -893,7 +895,7 @@ fn project(domain: Option<&str>) -> ContextAnswer<ProjectContext> {
 
 fn session(pins: Vec<Value>) -> ContextAnswer<SessionContext> {
     let records: Vec<Value> = serde_json::from_str(include_str!(
-        "../../testdata/entorhinal-memory/pre-1.4/memory-context-v1/context-session-populated.json"
+        "../../../mc-module/testdata/entorhinal-memory/pre-1.4/memory-context-v1/context-session-populated.json"
     ))
     .unwrap();
     let mut value = records[0]["reply"]["result"].clone();
@@ -1046,7 +1048,8 @@ fn both_bundled_packages_load_at_their_declared_roles() {
 
 #[test]
 fn all_roleless_fixture_packs_validate() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/memory_profile");
+    let root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../mc-module"))
+        .join("testdata/memory_profile");
     for dir in std::fs::read_dir(root).unwrap() {
         let dir = dir.unwrap().path();
         if dir.is_dir() {

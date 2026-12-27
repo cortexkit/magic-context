@@ -85,6 +85,6 @@ fn restore_capture(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[path = "context_migrations_118_tests.rs"]
-mod tests;
+pub mod tests;

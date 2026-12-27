@@ -70,17 +70,18 @@ const IF_MARKER: &str = "⟦if ";
 const TURN_TWO: &str = "historian/turn-two";
 const DECISIONS_FRAME: &str = "historian/turn-two.decisions";
 const DECISION_CHECKS: &str = "decision-checks";
-pub(crate) const DEFAULT_DECISION_CHECKS: &str = include_str!("decision-checks.default.md");
+pub const DEFAULT_DECISION_CHECKS: &str =
+    include_str!("../../../mc-module/src/memory_profile/decision-checks.default.md");
 
 /// Render `document` of `profile`, splicing MC frames from `frames` (name and
 /// file text, as in [`super::frames::FRAMES`]).
-pub(crate) fn render(profile: &Profile, document: &str, frames: &[(&str, &str)]) -> Result<String> {
+pub fn render(profile: &Profile, document: &str, frames: &[(&str, &str)]) -> Result<String> {
     render_with_decisions_end(profile, document, frames).map(|(text, _)| text)
 }
 
 /// Also report where the decisions frame ends, before its trailing newline,
 /// so the summarizer can insert the workspace rule there.
-pub(crate) fn render_with_decisions_end(
+pub fn render_with_decisions_end(
     profile: &Profile,
     document: &str,
     frames: &[(&str, &str)],

@@ -138,12 +138,12 @@ fn checked() -> Arc<Checked> {
         .clone()
 }
 
-pub(crate) fn generation() -> u64 {
+pub fn generation() -> u64 {
     checked().generation
 }
 
 /// A version counter only has meaning within the process that checked the packs.
-pub(crate) fn process_token() -> &'static str {
+pub fn process_token() -> &'static str {
     static TOKEN: LazyLock<String> = LazyLock::new(|| {
         use std::hash::{BuildHasher, RandomState};
         format!(
@@ -157,7 +157,7 @@ pub(crate) fn process_token() -> &'static str {
 }
 
 /// A namespaced row the apps can show, whose pack has not been checked here.
-pub(crate) fn pack_not_checked(category: &str) -> bool {
+pub fn pack_not_checked(category: &str) -> bool {
     category.split_once(':').is_some_and(|(namespace, _)| {
         namespace != "mc" && !checked().namespaces.contains_key(namespace)
     })
@@ -184,11 +184,11 @@ pub(crate) fn background_move_allowed(prior: &str, sensitive: bool, next: &str) 
 pub struct Reader(String);
 
 impl Reader {
-    pub(crate) fn for_session(context: Option<&MemoryContext>) -> Self {
+    pub fn for_session(context: Option<&MemoryContext>) -> Self {
         Self::checked_for_session(context).unwrap_or_default()
     }
 
-    pub(crate) fn checked_for_session(context: Option<&MemoryContext>) -> Option<Self> {
+    pub fn checked_for_session(context: Option<&MemoryContext>) -> Option<Self> {
         if let Some(packages) = context.and_then(resolve::checked_packages) {
             return Some(Self::from_packages(packages));
         }
@@ -204,7 +204,7 @@ impl Reader {
         None
     }
 
-    pub(crate) fn for_profile(profile: &Profile) -> Self {
+    pub fn for_profile(profile: &Profile) -> Self {
         Self::from_packages(&profile.packages)
     }
 
@@ -219,12 +219,12 @@ impl Reader {
         )
     }
 
-    pub(crate) fn sql_arg(&self) -> &str {
+    pub fn sql_arg(&self) -> &str {
         &self.0
     }
 }
 
-pub(crate) fn install_sql(conn: &Connection) -> rusqlite::Result<()> {
+pub fn install_sql(conn: &Connection) -> rusqlite::Result<()> {
     conn.create_scalar_function(
         "mc_memory_visible",
         3,

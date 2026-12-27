@@ -1,12 +1,15 @@
 //! Migration 106 on a populated store at the plugin's last version.
 
-use rusqlite::{params, Connection};
+#[cfg(test)]
+use rusqlite::params;
+use rusqlite::Connection;
 
+#[cfg(test)]
 use super::*;
 
-const PLUGIN_SCHEMA: &str = include_str!("../testdata/context-schema.sql");
+const PLUGIN_SCHEMA: &str = include_str!("../../mc-module/testdata/context-schema.sql");
 
-fn plugin_store() -> Connection {
+pub fn plugin_store() -> Connection {
     let connection =
         crate::sqlite_checkpoint::open_context(":memory:".as_ref(), Default::default()).unwrap();
     connection
@@ -18,18 +21,7 @@ fn plugin_store() -> Connection {
     connection
 }
 
-#[test]
-fn plugin_store_upgrade_preserves_pi_settled_at_rows() {
-    use crate::retire::tests::fixture_tests::{pi_settled_at_rows, seed_pi_settled_at};
-
-    let mut conn = plugin_store();
-    let from = i64::from(PLUGIN_SCHEMA_VERSION);
-    assert_eq!(version(&conn), from);
-    let expected = seed_pi_settled_at(&conn, "pi-chat");
-    assert_eq!(upgrade(&mut conn, from).unwrap(), i64::from(SCHEMA_VERSION));
-    assert_eq!(pi_settled_at_rows(&conn), expected);
-}
-
+#[cfg(test)]
 fn insert_memory(
     connection: &Connection,
     id: i64,
@@ -49,10 +41,11 @@ fn insert_memory(
         .unwrap();
 }
 
-fn version(connection: &Connection) -> i64 {
+pub fn version(connection: &Connection) -> i64 {
     crate::context_db::live_schema_version(connection).unwrap()
 }
 
+#[cfg(test)]
 fn populate(connection: &Connection) {
     insert_memory(
         connection,
@@ -137,6 +130,7 @@ fn populate(connection: &Connection) {
         .unwrap();
 }
 
+#[cfg(test)]
 #[test]
 fn migration_106_retires_live_category_aliases_into_the_lowest_live_id() {
     let mut connection = plugin_store();
@@ -239,6 +233,7 @@ fn migration_106_retires_live_category_aliases_into_the_lowest_live_id() {
     assert_eq!(actual, expected);
 }
 
+#[cfg(test)]
 #[test]
 fn a_plugin_store_migrates_to_the_leveled_memory_schema() {
     let mut connection = plugin_store();
@@ -419,6 +414,7 @@ fn a_plugin_store_migrates_to_the_leveled_memory_schema() {
     assert_eq!(epoch, 4);
 }
 
+#[cfg(test)]
 #[test]
 fn search_after_the_migration_finds_the_same_memories() {
     let mut connection = plugin_store();
@@ -463,6 +459,7 @@ fn search_after_the_migration_finds_the_same_memories() {
     assert_eq!(matches(&connection, "lexer"), vec![1]);
 }
 
+#[cfg(test)]
 #[test]
 fn migration_106_archives_live_alias_duplicates_without_deleting_rows() {
     let mut conn = plugin_store();
@@ -522,6 +519,7 @@ fn migration_106_archives_live_alias_duplicates_without_deleting_rows() {
     }
 }
 
+#[cfg(test)]
 #[test]
 fn only_live_memories_are_unique_for_their_owner_and_category() {
     let mut connection = plugin_store();
@@ -544,6 +542,7 @@ fn only_live_memories_are_unique_for_their_owner_and_category() {
     );
 }
 
+#[cfg(test)]
 #[test]
 fn a_store_outside_the_migrated_range_is_refused_untouched() {
     let mut connection = plugin_store();
@@ -553,6 +552,7 @@ fn a_store_outside_the_migrated_range_is_refused_untouched() {
     assert_eq!(version(&connection), i64::from(PLUGIN_SCHEMA_VERSION));
 }
 
+#[cfg(test)]
 #[test]
 fn foreign_keys_are_on_again_after_the_rebuild() {
     let mut connection = plugin_store();
@@ -579,6 +579,7 @@ fn foreign_keys_are_on_again_after_the_rebuild() {
 /// readers before migration 106 selected them: the plugin's columns, the
 /// workspace predicate on `project_path` and `category`, and the head's
 /// filter on the old placement sidecar.
+#[cfg(test)]
 fn old_project_memories(conn: &Connection, project: &str) -> Vec<String> {
     let workspace = crate::workspace::Workspace::resolve(conn, project).unwrap();
     let [all, own, categories] = workspace.bindings();
@@ -608,6 +609,7 @@ fn old_project_memories(conn: &Connection, project: &str) -> Vec<String> {
     rows(conn, &sql, params![all, own, categories, PROOF_NOW])
 }
 
+#[cfg(test)]
 fn new_project_memories(conn: &Connection, project: &str) -> Vec<String> {
     let workspace = crate::workspace::Workspace::resolve(conn, project).unwrap();
     workspace
@@ -633,6 +635,7 @@ fn new_project_memories(conn: &Connection, project: &str) -> Vec<String> {
         .collect()
 }
 
+#[cfg(test)]
 fn rows(conn: &Connection, sql: &str, params: impl rusqlite::Params) -> Vec<String> {
     let mut statement = conn.prepare(sql).unwrap();
     let columns = statement.column_count();
@@ -661,6 +664,7 @@ fn rows(conn: &Connection, sql: &str, params: impl rusqlite::Params) -> Vec<Stri
 
 /// Memory ids full-text search returns for `query` in `project`, before
 /// migration 106 (old predicate) or after it (the module's predicate).
+#[cfg(test)]
 fn fts_ids(conn: &Connection, project: &str, query: &str, migrated: bool) -> Vec<String> {
     let workspace = crate::workspace::Workspace::resolve(conn, project).unwrap();
     let [all, own, categories] = workspace.bindings();
@@ -686,6 +690,7 @@ fn fts_ids(conn: &Connection, project: &str, query: &str, migrated: bool) -> Vec
 }
 
 /// A fixed time, so expiry reads the same on both sides.
+#[cfg(test)]
 const PROOF_NOW: i64 = 1_794_500_000_000;
 
 /// Migration 106 changes nothing a session is sent: on a copy of a real
@@ -695,6 +700,7 @@ const PROOF_NOW: i64 = 1_794_500_000_000;
 /// `MC_MIGRATION_PROOF_SOURCE=<context.db> cargo test -p mc-module --lib
 /// migration_106_is_invisible -- --ignored`. The source is attached
 /// read-only.
+#[cfg(test)]
 #[test]
 #[ignore = "needs a real context.db; run locally with MC_MIGRATION_PROOF_SOURCE"]
 fn migration_106_is_invisible_on_a_real_store() {
@@ -846,14 +852,17 @@ fn migration_106_is_invisible_on_a_real_store() {
 
 /// The 0.49 line's last schema, which a store the released plugin left
 /// behind is at.
-const PLUGIN_95_SCHEMA: &str = include_str!("../testdata/context-schema-95.sql");
+#[cfg(test)]
+const PLUGIN_95_SCHEMA: &str = include_str!("../../mc-module/testdata/context-schema-95.sql");
 
 /// The projects the removed Rust transform mode still guards in
 /// [`guarded_store`]: one it managed and one it was repairing.
+#[cfg(test)]
 const GUARDED: [&str; 2] = ["pj-held", "pj-repairing"];
 
 /// The guard tables and triggers the removed Rust transform mode left, as
 /// `type name`.
+#[cfg(test)]
 fn guard_objects(conn: &Connection) -> Vec<String> {
     conn.prepare(
         "SELECT type || ' ' || name FROM sqlite_master
@@ -872,6 +881,7 @@ fn guard_objects(conn: &Connection) -> Vec<String> {
 /// guards both [`GUARDED`] projects, each of which holds a note and a
 /// memory from before. The guards are checked to be live: neither project
 /// takes a note or a memory write.
+#[cfg(test)]
 fn guarded_store(path: &std::path::Path, schema: &str) {
     let conn = Connection::open(path).unwrap();
     conn.execute_batch(&schema.replace(":applied_at", "0"))
@@ -928,6 +938,7 @@ fn guarded_store(path: &std::path::Path, schema: &str) {
 /// After the upgrade the guards are gone and both projects take note and
 /// memory writes again: a new note, a new memory, and an edit and a delete
 /// of each.
+#[cfg(test)]
 fn guards_are_gone_and_writes_succeed(path: &std::path::Path) {
     let db = crate::context_db::ContextDb::open(path).unwrap();
     for project in GUARDED {
@@ -1019,6 +1030,7 @@ fn guards_are_gone_and_writes_succeed(path: &std::path::Path) {
 /// A store the released 0.49 plugin left at 95, with projects the removed
 /// Rust transform mode still guards, takes their note and memory writes
 /// after the upgrade.
+#[cfg(test)]
 #[test]
 fn a_0_49_store_with_guarded_projects_takes_their_writes_after_the_upgrade() {
     let dir = tempfile::tempdir().unwrap();
@@ -1029,6 +1041,7 @@ fn a_0_49_store_with_guarded_projects_takes_their_writes_after_the_upgrade() {
 }
 
 /// The same from the plugin's last version, 105.
+#[cfg(test)]
 #[test]
 fn a_105_store_with_guarded_projects_takes_their_writes_after_the_upgrade() {
     let dir = tempfile::tempdir().unwrap();
@@ -1037,6 +1050,7 @@ fn a_105_store_with_guarded_projects_takes_their_writes_after_the_upgrade() {
     guards_are_gone_and_writes_succeed(&path);
 }
 
+#[cfg(test)]
 #[test]
 fn a_new_store_has_no_write_guards() {
     let dir = tempfile::tempdir().unwrap();

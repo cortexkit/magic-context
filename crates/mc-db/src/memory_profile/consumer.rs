@@ -34,16 +34,16 @@ use super::{list, text};
 
 /// The capability whose declaration makes Entorhinal send this module
 /// every memory-pack install.
-pub(crate) const CAPABILITY: &str = "ck-catalog-consumer-memory-profile/v1";
-pub(crate) const REPLACES_CAPABILITY: &str = "ck-catalog-consumer-check-replaces/v1";
+pub const CAPABILITY: &str = "ck-catalog-consumer-memory-profile/v1";
+pub const REPLACES_CAPABILITY: &str = "ck-catalog-consumer-check-replaces/v1";
 /// The internal service Entorhinal calls the two operations on.
-pub(crate) const SERVICE_ID: &str = "catalog-consumer";
-pub(crate) const CHECK: &str = "catalog_consumer.check";
-pub(crate) const PREFETCH: &str = "catalog_consumer.prefetch";
+pub const SERVICE_ID: &str = "catalog-consumer";
+pub const CHECK: &str = "catalog_consumer.check";
+pub const PREFETCH: &str = "catalog_consumer.prefetch";
 /// The operations of [`SERVICE_ID`].
-pub(crate) const OPS: [&str; 2] = [CHECK, PREFETCH];
+pub const OPS: [&str; 2] = [CHECK, PREFETCH];
 /// The package kind the capability is for.
-pub(crate) const KIND: &str = "memory-profile";
+pub const KIND: &str = "memory-profile";
 /// How long the loads inside one call may take. Entorhinal gives up on a
 /// call after 20 seconds and refuses the whole install; ending earlier lets
 /// the answer say why.
@@ -54,15 +54,15 @@ pub(crate) const MAX_PACKAGES: usize = 32;
 /// One package of a plan or generation, as Entorhinal sends it. Members
 /// this module does not read are left out and ignored.
 #[derive(Clone, Debug, Deserialize)]
-pub(crate) struct Package {
+pub struct Package {
     #[serde(flatten)]
-    pub(crate) pin: Pin,
+    pub pin: Pin,
     pub root: bool,
 }
 
 /// The fields that must agree with the active generation before reviewing an update.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
-pub(crate) struct Pin {
+pub struct Pin {
     pub name: String,
     pub version: String,
     pub kind: String,
@@ -117,7 +117,7 @@ pub(crate) struct PrefetchParams {
 
 /// Answer `method` with `params`, reading pack bytes from `source`. The active
 /// generation is read only when a check has a replacement to verify.
-pub(crate) async fn answer_with_active(
+pub async fn answer_with_active(
     loader: &Arc<Loader>,
     source: Arc<dyn PackSource>,
     method: &str,
@@ -164,8 +164,8 @@ pub(crate) async fn answer_with_active(
     }
 }
 
-#[cfg(test)]
-pub(crate) async fn answer(
+#[cfg(any(test, feature = "test-support"))]
+pub async fn answer(
     loader: &Arc<Loader>,
     source: Arc<dyn PackSource>,
     method: &str,
@@ -176,7 +176,7 @@ pub(crate) async fn answer(
 
 /// Trims the loader's held packs when dropped: the packs a request held
 /// while it answered count towards the limit only while it runs.
-pub(crate) struct Trim<'a>(pub(crate) &'a Loader);
+pub struct Trim<'a>(pub &'a Loader);
 
 impl Drop for Trim<'_> {
     fn drop(&mut self) {
@@ -466,14 +466,14 @@ async fn prefetch(
     })
 }
 
-pub(crate) enum HoldError {
+pub enum HoldError {
     Request(Refusal),
     Packs(Vec<PackRefusal>),
 }
 
 /// Verify and load the exact package versions and hashes from Entorhinal.
 /// Keep the returned holds alive until prefetch or activation reports success.
-pub(crate) async fn hold_all(
+pub async fn hold_all(
     loader: &Arc<Loader>,
     source: Arc<dyn PackSource>,
     packages: &[Package],
@@ -492,9 +492,9 @@ pub(crate) async fn hold_all(
 
 /// `{package, reason}` for every package that could not be loaded.
 #[derive(Debug, Serialize)]
-pub(crate) struct PackRefusal {
-    pub(crate) package: String,
-    pub(crate) reason: String,
+pub struct PackRefusal {
+    pub package: String,
+    pub reason: String,
 }
 
 fn refusals(outcomes: &[(Package, Result<Arc<Held>, Failure>)]) -> Vec<PackRefusal> {
@@ -531,7 +531,7 @@ fn effective(held: &Held) -> (Vec<&Value>, Vec<&Value>) {
 }
 
 /// The kinds of the nightly tasks that chats using any of `held` get.
-pub(crate) fn task_kinds(held: &[Arc<Held>]) -> BTreeSet<String> {
+pub fn task_kinds(held: &[Arc<Held>]) -> BTreeSet<String> {
     held.iter()
         .flat_map(|held| effective(held).1)
         .map(|task| text(task, "kind").to_owned())

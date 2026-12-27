@@ -5,12 +5,12 @@ use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 use super::{live_schema_version, open_rollback_store, removal_120};
 
 /// Rows with no chat id can remain; a held move or import repairs its own rows.
-pub(crate) const CLEANUP_DONE: &str = "message_fts_rowid_cleanup_done";
+pub const CLEANUP_DONE: &str = "message_fts_rowid_cleanup_done";
 
-pub(crate) const SCAN: &str = "message_fts_rowid_cleanup_scan";
-pub(crate) const RETRY: &str = "message_fts_rowid_cleanup_retry";
-pub(crate) const DEFERRED: &str = "message_fts_rowid_cleanup_deferred:";
-pub(crate) const DEFERRED_END: &str = "message_fts_rowid_cleanup_deferred;";
+pub const SCAN: &str = "message_fts_rowid_cleanup_scan";
+pub const RETRY: &str = "message_fts_rowid_cleanup_retry";
+pub const DEFERRED: &str = "message_fts_rowid_cleanup_deferred:";
+pub const DEFERRED_END: &str = "message_fts_rowid_cleanup_deferred;";
 
 pub(crate) const VERSION: i64 = 121;
 
@@ -97,6 +97,6 @@ pub fn rollback_context_121(path: &Path) -> Result<(), String> {
     tx.commit().map_err(|error| error.to_string())
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[path = "context_migrations_121_tests.rs"]
-mod tests;
+pub mod tests;

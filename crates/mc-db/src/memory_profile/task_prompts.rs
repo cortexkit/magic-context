@@ -4,8 +4,8 @@ use serde_json::Value;
 
 use super::{render, Profile, FRAMES};
 
-pub(crate) const VERIFY: &str = "verify";
-pub(crate) const VERIFY_BROAD: &str = "verify-broad";
+pub const VERIFY: &str = "verify";
+pub const VERIFY_BROAD: &str = "verify-broad";
 
 /// A task's system prompt and message, rendered from `profile`: the
 /// documents [`run_document`] names for the system role and for prompt role
@@ -19,7 +19,7 @@ pub(crate) const VERIFY_BROAD: &str = "verify-broad";
 /// marker afterwards is refused: a model is never sent an unfilled slot.
 /// The check runs before the inputs go in, so a memory whose own text
 /// contains `⟦` is sent as written.
-pub(crate) fn task_prompts(
+pub fn task_prompts(
     profile: &Profile,
     kind: &str,
     task_id: &str,
@@ -50,12 +50,7 @@ pub(crate) fn task_prompts(
 /// its declaration names. `None` for a role a verify task does not declare.
 /// A memory pack's check asks this same lookup which documents a task
 /// reads.
-pub(crate) fn run_document(
-    kind: &str,
-    task_id: &str,
-    prompts: &Value,
-    role: &str,
-) -> Option<String> {
+pub fn run_document(kind: &str, task_id: &str, prompts: &Value, role: &str) -> Option<String> {
     if kind == VERIFY || kind == VERIFY_BROAD {
         prompts[role].as_str().map(str::to_owned)
     } else {
@@ -67,7 +62,7 @@ pub(crate) fn run_document(
 /// declaration names prompt documents of another task (`swe:verify-broad`
 /// runs under `dreamer/swe:verify/system`). `role` is the prompt role of
 /// `user`.
-pub(crate) fn document_prompts(
+pub fn document_prompts(
     profile: &Profile,
     kind: &str,
     role: &str,

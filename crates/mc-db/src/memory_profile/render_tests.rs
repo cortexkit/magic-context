@@ -12,7 +12,7 @@ use super::render::{render, GENERATORS};
 use super::{bundled, list, load_chain, Profile, Result};
 
 fn testdata(rel: &str) -> String {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let path = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../mc-module"))
         .join("testdata")
         .join(rel);
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
@@ -242,7 +242,9 @@ fn legacy_standalone(profile: &Profile, frame: &str) -> String {
     // with, before the module changed its bundled memory examples.
     const LEGACY_MEMORY_FRAME: (&str, &str) = (
         "main-agent/ctx_memory.description.full",
-        include_str!("../../testdata/memory_profile/ctx_memory.description.full.1.2.1.md"),
+        include_str!(
+            "../../../mc-module/testdata/memory_profile/ctx_memory.description.full.1.2.1.md"
+        ),
     );
     let frames = if frame == LEGACY_MEMORY_FRAME.0 {
         std::slice::from_ref(&LEGACY_MEMORY_FRAME)
@@ -564,7 +566,7 @@ fn diff_blocks_are_exact_and_minimal() {
 
 #[test]
 fn frames_directory_holds_exactly_the_registered_frames() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("frames");
+    let root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../mc-module")).join("frames");
     fn walk(root: &Path, dir: &Path, out: &mut BTreeSet<String>) {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();

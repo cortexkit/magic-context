@@ -1,9 +1,9 @@
 use super::*;
 use serde_json::json;
 
-pub(crate) const PROJECT: &str = "pj-pack-report";
+pub const PROJECT: &str = "pj-pack-report";
 
-pub(crate) fn context(state: &str, project: &str) -> MemoryContext {
+pub fn context(state: &str, project: &str) -> MemoryContext {
     let profile = match state {
         "chosen" => json!({"state":"resolved","name":"@cortexkit/memory-swe","version":"1.1.0"}),
         "blocked" | "unavailable" => {
@@ -14,7 +14,7 @@ pub(crate) fn context(state: &str, project: &str) -> MemoryContext {
     serde_json::from_value(json!({"profile":profile,"project_id":project,"stamp":null})).unwrap()
 }
 
-pub(crate) fn reports() -> [(&'static str, Value); 5] {
+pub fn reports() -> [(&'static str, Value); 5] {
     [
         (
             "chosen",
@@ -39,6 +39,7 @@ pub(crate) fn reports() -> [(&'static str, Value); 5] {
     ]
 }
 
+#[cfg(test)]
 #[test]
 fn pack_state_describes_the_usable_pack_or_the_original_refusal() {
     let [(_, chosen), ..] = reports();

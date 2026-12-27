@@ -155,11 +155,7 @@ fn joined<T: ToString>(numbers: &[T]) -> String {
 
 /// Delete the copies of an erased chat, under `harness` or, without one,
 /// under every harness.
-pub(crate) fn remove(
-    context_db: &Path,
-    harness: Option<&str>,
-    session: &str,
-) -> Result<(), String> {
+pub fn remove(context_db: &Path, harness: Option<&str>, session: &str) -> Result<(), String> {
     let prefix = prefix(harness, session);
     remove_files(&folder(context_db), |name| {
         // A write a crash cut short left the text under the file's name
@@ -188,7 +184,7 @@ fn remove_files(folder: &Path, chosen: impl Fn(&str) -> bool) -> io::Result<()> 
 /// Delete the copies of chats this computer no longer has, such as one that
 /// moved to another computer, and what an ended process did not finish writing.
 /// Run it before anything writes.
-pub(crate) fn sweep(context_db: &Path, gone: impl Fn(&Connection, &str, &str) -> bool) {
+pub fn sweep(context_db: &Path, gone: impl Fn(&Connection, &str, &str) -> bool) {
     let folder = folder(context_db);
     if !folder.exists() {
         return;
@@ -214,6 +210,6 @@ pub(crate) fn sweep(context_db: &Path, gone: impl Fn(&Connection, &str, &str) ->
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[path = "context_db_damaged_summaries_tests.rs"]
-pub(crate) mod tests;
+pub mod tests;

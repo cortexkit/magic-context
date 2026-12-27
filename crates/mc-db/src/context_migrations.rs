@@ -15,45 +15,45 @@ use rusqlite::{
     params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
 };
 
-use crate::context_db::{live_schema_version, CONTEXT_BUSY_TIMEOUT};
+pub use crate::context_db::{live_schema_version, CONTEXT_BUSY_TIMEOUT};
 use crate::memory_writes::normalized_hash;
 
 #[path = "context_migrations_118.rs"]
-pub(crate) mod agent_replica_118;
+pub mod agent_replica_118;
 #[path = "context_catch_up.rs"]
 mod catch_up;
 #[path = "context_migrations_117.rs"]
-pub(crate) mod cjk_117;
+pub mod cjk_117;
 #[path = "import/tables.rs"]
 mod import_tables;
 #[path = "context_migrations_122.rs"]
-pub(crate) mod moved_numbers_122;
+pub mod moved_numbers_122;
 #[path = "context_migrations_119.rs"]
 pub(crate) mod removal_119;
 #[path = "context_migrations_120.rs"]
-pub(crate) mod removal_120;
+pub mod removal_120;
 #[path = "replica/schema.rs"]
 pub mod replica_schema;
 #[path = "context_migrations_121.rs"]
-pub(crate) mod storage_names_121;
+pub mod storage_names_121;
 #[path = "context_migrations_123.rs"]
-pub(crate) mod summary_search_123;
+pub mod summary_search_123;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[path = "context_migrations_117_tests.rs"]
-mod cjk_117_tests;
+pub mod cjk_117_tests;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[path = "context_catch_up_tests.rs"]
-pub(crate) mod catch_up_tests;
+pub mod catch_up_tests;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[path = "context_migrations_keeper_tests.rs"]
-mod keeper_tests;
+pub mod keeper_tests;
 
 /// The last schema version the plugin's migrations produced.
 pub const PLUGIN_SCHEMA_VERSION: u32 = crate::context_db::PLUGIN_SCHEMA_VERSION;
-pub(crate) use catch_up::RELEASED_PLUGIN_VERSION as OLDEST_PLUGIN_SCHEMA;
+pub use catch_up::RELEASED_PLUGIN_VERSION as OLDEST_PLUGIN_SCHEMA;
 
 /// First migration that distinguishes the old module store from a plugin store.
 pub(crate) const FIRST_MODULE_VERSION: u32 = 106;
@@ -64,7 +64,7 @@ pub const SCHEMA_VERSION: u32 = summary_search_123::VERSION as u32;
 const HISTORY_STRETCHES_VERSION: i64 = 113;
 const SESSION_AGENT_VERSION: i64 = 114;
 const IMPORT_BOOKKEEPING_VERSION: i64 = 115;
-const KEEPER_VERSION: i64 = 116;
+pub const KEEPER_VERSION: i64 = 116;
 const IMPORT_TABLES_115: [&str; 4] = [
     "mc_import_decisions",
     "mc_import_origins",
@@ -72,7 +72,7 @@ const IMPORT_TABLES_115: [&str; 4] = [
     "mc_import_replies",
 ];
 // Children precede their parents so the downgrade also works with foreign keys on.
-pub(crate) const KEEPER_TABLES: [&str; 12] = [
+pub const KEEPER_TABLES: [&str; 12] = [
     "keeper_list_item_memories",
     "keeper_list_items",
     "keeper_daily_lists",
@@ -602,7 +602,7 @@ fn check_rollback_113(conn: &Connection) -> Result<(), String> {
 /// Apply every pending migration to a store at `found`. Returns the version
 /// the store is at afterwards. A store below the fresh schema or
 /// above [`SCHEMA_VERSION`] is refused untouched.
-pub(crate) fn upgrade(connection: &mut Connection, found: i64) -> Result<i64, String> {
+pub fn upgrade(connection: &mut Connection, found: i64) -> Result<i64, String> {
     upgrade_reporting(connection, found, &|_| ())
 }
 
@@ -618,7 +618,7 @@ pub(crate) fn upgrade_reporting(
 /// Normal module opens still go straight to `upgrade` and refuse these versions.
 /// The migrations' log lines are about mc.db, so the whole upgrade of a backup
 /// gets one line of its own instead.
-pub(crate) fn upgrade_snapshot(connection: &mut Connection, found: i64) -> Result<i64, String> {
+pub fn upgrade_snapshot(connection: &mut Connection, found: i64) -> Result<i64, String> {
     let mut from = found;
     if (OLDEST_PLUGIN_SCHEMA..i64::from(PLUGIN_SCHEMA_VERSION)).contains(&found) {
         catch_up::catch_up(connection, found, now_ms())?;
@@ -636,12 +636,8 @@ pub(crate) fn upgrade_snapshot(connection: &mut Connection, found: i64) -> Resul
 /// [`upgrade`], stopping after migration `last`. A test brings a store to an
 /// earlier version this way, fills it through that version's writers, and
 /// then applies the next migration to rows as they really were.
-#[cfg(test)]
-pub(crate) fn upgrade_through(
-    connection: &mut Connection,
-    found: i64,
-    last: u32,
-) -> Result<i64, String> {
+#[cfg(any(test, feature = "test-support"))]
+pub fn upgrade_through(connection: &mut Connection, found: i64, last: u32) -> Result<i64, String> {
     upgrade_through_reporting(connection, found, last, &|_| ())
 }
 
@@ -1040,7 +1036,7 @@ const KEPT_COLUMNS: &str = "id, content, normalized_hash, importance, scope, sha
 /// be unique for their owner, category and text: mapping twelve tags onto
 /// five categories makes some archived history rows repeat, and every writer
 /// looks a row up before it adds one.
-pub(crate) const LIVE: &str = "(status IS NULL OR status IN ('active', 'permanent'))";
+pub const LIVE: &str = "(status IS NULL OR status IN ('active', 'permanent'))";
 
 /// Rows in tables that reference `memories(id)` whose memory doesn't exist.
 /// An old store may already hold some, written while foreign keys were off,
@@ -1382,13 +1378,9 @@ fn move_observations(tx: &Transaction) -> rusqlite::Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[path = "context_migrations_tests.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "context_migrations_108_tests.rs"]
-mod tests_108;
+pub mod tests;
 
 #[cfg(test)]
 #[path = "context_migrations_109_tests.rs"]
@@ -1402,9 +1394,9 @@ mod tests_110;
 #[path = "context_migrations_111_tests.rs"]
 mod tests_111;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[path = "context_migrations_112_tests.rs"]
-mod tests_112;
+pub mod tests_112;
 
 /// The module's dreamer state, replacing the 0.49 plugin's.
 ///
@@ -1771,16 +1763,16 @@ fn history_stretches_113(tx: &Transaction) -> rusqlite::Result<()> {
 }
 
 #[path = "context_migrations_114.rs"]
-pub(crate) mod retire_114;
+pub mod retire_114;
 use retire_114::session_agent_114;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[path = "context_migrations_114_tests.rs"]
-pub(crate) mod tests_114;
+pub mod tests_114;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[path = "context_migrations_115_tests.rs"]
-pub(crate) mod tests_115;
+pub mod tests_115;
 
 #[cfg(test)]
 mod tests_113 {

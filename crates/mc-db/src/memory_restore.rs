@@ -96,7 +96,7 @@ fn archive_decision(
 
 /// Restore memory `id` in the write transaction the caller found it in, and
 /// commit it.
-pub(crate) fn restore(
+pub fn restore(
     tx: Transaction<'_>,
     project: &str,
     id: i64,
@@ -212,6 +212,6 @@ pub(crate) fn restore(
     tx.commit().map_err(store)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[path = "memory_restore_tests.rs"]
-pub(crate) mod tests;
+pub mod tests;

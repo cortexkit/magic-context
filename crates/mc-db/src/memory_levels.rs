@@ -22,11 +22,11 @@ const AGENT_STAGE_PREFIX: &str = "agent:";
 /// Summary staging predates agent memory and requires a project key. Keep
 /// agent work in a separate namespace; only verified fleet placement, never
 /// this key, authorizes reads or writes for the agent.
-pub(crate) fn agent_staging_key(agent: &str) -> String {
+pub fn agent_staging_key(agent: &str) -> String {
     format!("{AGENT_STAGE_PREFIX}{agent}")
 }
 
-pub(crate) fn is_agent_staging_key(key: &str) -> bool {
+pub fn is_agent_staging_key(key: &str) -> bool {
     key.starts_with(AGENT_STAGE_PREFIX)
 }
 
@@ -34,7 +34,7 @@ pub(crate) fn is_agent_staging_key(key: &str) -> bool {
 /// status. An import brings both before a chat of the project is set up here,
 /// and the person's other computers share memories. An agent's staged work is
 /// stored like a project's, but is none.
-pub(crate) fn holds_project(conn: &rusqlite::Connection, project: &str) -> rusqlite::Result<bool> {
+pub fn holds_project(conn: &rusqlite::Connection, project: &str) -> rusqlite::Result<bool> {
     if is_agent_staging_key(project) {
         return Ok(false);
     }
@@ -84,7 +84,7 @@ pub struct Authority {
 }
 
 impl Authority {
-    pub(crate) fn from_context(context: &MemoryContext) -> Option<Self> {
+    pub fn from_context(context: &MemoryContext) -> Option<Self> {
         let categories = Categories::of_context(context);
         let category_ids = match context.category_ids.clone() {
             Some(ids) => ids,
@@ -148,23 +148,23 @@ impl Authority {
     /// from. Until Entorhinal has answered once, the session works under the
     /// coding pack without knowing its project's own, so a private pack's
     /// fact would count as the coding pack's, which every pack may read.
-    pub(crate) fn may_observe(&self) -> bool {
+    pub fn may_observe(&self) -> bool {
         self.state != "entorhinal_not_answering"
     }
 
-    pub(crate) fn own_agent(&self) -> Option<&str> {
+    pub fn own_agent(&self) -> Option<&str> {
         self.agent_id
             .as_deref()
             .filter(|_| self.project_id.is_none())
     }
 
-    pub(crate) fn staged_agent(&self, key: &str) -> Option<&str> {
+    pub fn staged_agent(&self, key: &str) -> Option<&str> {
         self.own_agent()
             .filter(|agent| agent_staging_key(agent) == key)
     }
 }
 
-pub(crate) fn default_owner(project: &str, agent: Option<&str>) -> Owner {
+pub fn default_owner(project: &str, agent: Option<&str>) -> Owner {
     match agent {
         Some(agent) => Owner {
             kind: "agent".into(),
@@ -356,7 +356,7 @@ impl Expiry {
     /// calls it with what [`Self::replacing_rows`] gives for all of them,
     /// inside the change its undo history records, so an undo brings the old
     /// end back.
-    pub(crate) fn write(self, conn: &Connection, id: i64) -> rusqlite::Result<()> {
+    pub fn write(self, conn: &Connection, id: i64) -> rusqlite::Result<()> {
         conn.execute(
             "UPDATE memories SET expires_at = ?2 WHERE id = ?1",
             rusqlite::params![id, self.at(crate::memory_writes::now_ms())],
@@ -467,7 +467,7 @@ mod tests {
 
     use super::*;
     use crate::context_db::ContextDb;
-    use crate::memory_context::ContextAnswer;
+    use crate::memory_profile::ContextAnswer;
     use crate::memory_writes::{self, Change, Operation, Writer};
 
     fn database(name: &str) -> ContextDb {
@@ -486,7 +486,7 @@ mod tests {
     /// it: the bundled software profile.
     fn context() -> MemoryContext {
         let records: Vec<serde_json::Value> = serde_json::from_str(include_str!(
-            "../testdata/entorhinal-memory/pre-1.4/memory-context-v1/context-project.json"
+            "../../mc-module/testdata/entorhinal-memory/pre-1.4/memory-context-v1/context-project.json"
         ))
         .unwrap();
         let mut result = records[0]["reply"]["result"].clone();

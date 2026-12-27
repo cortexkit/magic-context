@@ -9,6 +9,6 @@ pub const PROTECTED: &str = "(COALESCE(m.safety_critical, 0) = 1 OR m.status = '
                WHERE h.memory_id = m.id AND j.operation LIKE 'person\\_%' ESCAPE '\\'
                  AND j.operation NOT IN ('person_undo', 'person_undo_run')))";
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[path = "keeper_protect_tests.rs"]
-mod tests;
+pub mod tests;

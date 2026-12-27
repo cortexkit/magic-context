@@ -18,13 +18,13 @@ use super::{list, sha256, text};
 /// A pack as Entorhinal would hold it: the reference a pin gives, and its
 /// archive's files, `ck.json` among them.
 #[derive(Clone, Debug)]
-pub(crate) struct Built {
+pub struct Built {
     pub pack: PackRef,
     pub files: BTreeMap<String, Vec<u8>>,
 }
 
 impl Built {
-    pub(crate) fn id(&self) -> &PackId {
+    pub fn id(&self) -> &PackId {
         &self.pack.id
     }
 }
@@ -32,7 +32,7 @@ impl Built {
 /// Build a pack from its manifest and files: the inventory in `files` is
 /// recomputed from the files, `ck.json` is the manifest's compact JSON, and
 /// the pin names its hash.
-pub(crate) fn build(mut env: Value, files: BTreeMap<String, Vec<u8>>) -> Built {
+pub fn build(mut env: Value, files: BTreeMap<String, Vec<u8>>) -> Built {
     env["files"] = files
         .iter()
         .map(|(path, bytes)| json!({"path": path, "sha256": sha256(bytes), "bytes": bytes.len()}))
@@ -41,7 +41,7 @@ pub(crate) fn build(mut env: Value, files: BTreeMap<String, Vec<u8>>) -> Built {
 }
 
 /// Build a pack whose manifest is kept exactly as given, inventory included.
-pub(crate) fn built_as_is(env: Value, mut files: BTreeMap<String, Vec<u8>>) -> Built {
+pub fn built_as_is(env: Value, mut files: BTreeMap<String, Vec<u8>>) -> Built {
     let ck = serde_json::to_vec(&env).unwrap();
     let pack = PackRef {
         id: PackId {
@@ -57,19 +57,19 @@ pub(crate) fn built_as_is(env: Value, mut files: BTreeMap<String, Vec<u8>>) -> B
 
 /// The `@acme/memory-legal` fixture: another publisher's pack with one
 /// category and no nightly task, extending `@cortexkit/memory-base`.
-pub(crate) fn legal_parts() -> (Value, BTreeMap<String, Vec<u8>>) {
+pub fn legal_parts() -> (Value, BTreeMap<String, Vec<u8>>) {
     parts("acme-memory-legal")
 }
 
 /// The `@test/memory-desk` fixture: a pack for a project without code, whose
 /// nightly tasks include one the bundled packs don't have (`verify`).
-pub(crate) fn desk() -> Built {
+pub fn desk() -> Built {
     let (env, files) = parts("test-memory-desk");
     build(env, files)
 }
 
 fn parts(folder: &str) -> (Value, BTreeMap<String, Vec<u8>>) {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../mc-module"))
         .join("testdata/memory_profile")
         .join(folder);
     let env: Value = serde_json::from_slice(&std::fs::read(root.join("ck.json")).unwrap()).unwrap();
@@ -84,7 +84,7 @@ fn parts(folder: &str) -> (Value, BTreeMap<String, Vec<u8>>) {
 }
 
 /// The fixture as a pack, after `edit` changed its manifest.
-pub(crate) fn legal(edit: impl FnOnce(&mut Value)) -> Built {
+pub fn legal(edit: impl FnOnce(&mut Value)) -> Built {
     let (mut env, files) = legal_parts();
     edit(&mut env);
     build(env, files)
@@ -131,7 +131,7 @@ pub(crate) fn stacked_tagged(
 }
 
 /// A compiled pack (0 base, 1 software) under another version.
-pub(crate) fn compiled_at(at: usize, version: &str) -> Built {
+pub fn compiled_at(at: usize, version: &str) -> Built {
     let package = &bundled::packages()[at];
     let mut env = package.env.clone();
     env["version"] = json!(version);
@@ -139,7 +139,7 @@ pub(crate) fn compiled_at(at: usize, version: &str) -> Built {
 }
 
 /// The compiled pack at `at` exactly as compiled.
-pub(crate) fn compiled(at: usize) -> PackRef {
+pub fn compiled(at: usize) -> PackRef {
     let package = &bundled::packages()[at];
     PackRef {
         id: PackId {
@@ -153,7 +153,7 @@ pub(crate) fn compiled(at: usize) -> PackRef {
 
 /// When a read was made, and of what.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Read {
+pub struct Read {
     pub path: String,
     pub at: Instant,
 }
@@ -161,7 +161,7 @@ pub(crate) struct Read {
 /// A fake Entorhinal: serves the files of the archives it holds, refuses a
 /// read when told to, and records every read.
 #[derive(Default)]
-pub(crate) struct Fake {
+pub struct Fake {
     archives: Mutex<HashMap<String, BTreeMap<String, Vec<u8>>>>,
     /// Errors served, in order, before a file's bytes are.
     queued: Mutex<HashMap<String, VecDeque<ReadError>>>,
@@ -181,7 +181,7 @@ pub(crate) struct Fake {
 }
 
 impl Fake {
-    pub(crate) fn serving(packs: &[&Built]) -> Arc<Self> {
+    pub fn serving(packs: &[&Built]) -> Arc<Self> {
         let fake = Arc::new(Self::default());
         for pack in packs {
             fake.add(pack);
@@ -196,7 +196,7 @@ impl Fake {
             .insert(pack.pack.archive_sha256.clone(), pack.files.clone());
     }
 
-    pub(crate) fn queue(&self, path: &str, errors: impl IntoIterator<Item = ReadError>) {
+    pub fn queue(&self, path: &str, errors: impl IntoIterator<Item = ReadError>) {
         self.queued
             .lock()
             .unwrap()
@@ -205,20 +205,20 @@ impl Fake {
             .extend(errors);
     }
 
-    pub(crate) fn always(&self, path: &str, error: ReadError) {
+    pub fn always(&self, path: &str, error: ReadError) {
         self.always.lock().unwrap().insert(path.to_owned(), error);
     }
 
-    pub(crate) fn heal(&self, path: &str) {
+    pub fn heal(&self, path: &str) {
         self.always.lock().unwrap().remove(path);
         self.replaced.lock().unwrap().remove(path);
     }
 
-    pub(crate) fn replace(&self, path: &str, bytes: Vec<u8>) {
+    pub fn replace(&self, path: &str, bytes: Vec<u8>) {
         self.replaced.lock().unwrap().insert(path.to_owned(), bytes);
     }
 
-    pub(crate) fn reads_of(&self, path: &str) -> Vec<Instant> {
+    pub fn reads_of(&self, path: &str) -> Vec<Instant> {
         self.reads
             .lock()
             .unwrap()
@@ -228,7 +228,7 @@ impl Fake {
             .collect()
     }
 
-    pub(crate) fn read_count(&self) -> usize {
+    pub fn read_count(&self) -> usize {
         self.reads.lock().unwrap().len()
     }
 }
@@ -293,7 +293,7 @@ impl PackSource for Fake {
 }
 
 /// A source no test may read from.
-pub(crate) struct NoReads;
+pub struct NoReads;
 
 #[async_trait::async_trait]
 impl PackSource for NoReads {
@@ -303,6 +303,6 @@ impl PackSource for NoReads {
 }
 
 /// A deadline no test reaches.
-pub(crate) fn far() -> Instant {
+pub fn far() -> Instant {
     Instant::now() + Duration::from_secs(24 * 60 * 60)
 }

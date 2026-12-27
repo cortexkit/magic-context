@@ -8,7 +8,7 @@ use rusqlite::{hooks::Wal, Connection, TransactionBehavior};
 pub struct Timing {
     pub held: Duration,
     pub commit: Duration,
-    #[cfg(any(test, feature = "context-db-timing"))]
+    #[cfg(any(test, feature = "test-support", feature = "context-db-timing"))]
     pub search_sample: Option<crate::search_write_timing::Elapsed>,
 }
 
@@ -67,13 +67,13 @@ impl<'a> ReleaseHook<'a> {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         // A busy writer's wait is not time spent owning the lock.
         let began = Instant::now();
-        #[cfg(any(test, feature = "context-db-timing"))]
+        #[cfg(any(test, feature = "test-support", feature = "context-db-timing"))]
         let search_clock = crate::search_write_timing::Clock::start();
         let result = write(&tx)?;
         let committing = Instant::now();
         tx.commit()?;
         let returned = Instant::now();
-        #[cfg(any(test, feature = "context-db-timing"))]
+        #[cfg(any(test, feature = "test-support", feature = "context-db-timing"))]
         let search_sample = search_clock.map(crate::search_write_timing::Clock::stop);
         // A no-op COMMIT or rollback-journal commit has no WAL callback.
         let released = self.released.lock().expect("WAL timestamp").take();
@@ -82,7 +82,7 @@ impl<'a> ReleaseHook<'a> {
             Timing {
                 held: released.unwrap_or(returned).duration_since(began),
                 commit: returned.duration_since(committing),
-                #[cfg(any(test, feature = "context-db-timing"))]
+                #[cfg(any(test, feature = "test-support", feature = "context-db-timing"))]
                 search_sample,
             },
         ))

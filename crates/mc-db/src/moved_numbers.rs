@@ -28,11 +28,11 @@ use crate::context_db::NoteScope;
 use crate::memory_profile::visibility::Reader;
 use crate::memory_writes::{get_agent_memory, MemoryRow, Writer};
 
-pub(crate) use crate::context_migrations::moved_numbers_122::TABLE;
+pub use crate::context_migrations::moved_numbers_122::TABLE;
 
 /// The first store version with [`TABLE`]. A snapshot of an older store
 /// carries no numbers.
-pub(crate) const SINCE: i64 = crate::context_migrations::moved_numbers_122::VERSION;
+pub const SINCE: i64 = crate::context_migrations::moved_numbers_122::VERSION;
 
 /// Whose memories a chat can name, as far as `mc.db` doesn't say.
 #[derive(Clone, Debug, Default)]
@@ -54,14 +54,14 @@ pub enum Workspace {
 
 /// The old numbers of one chat.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Numbers {
+pub struct Numbers {
     memories: Vec<(i64, Option<String>)>,
     notes: Vec<(i64, Option<i64>)>,
 }
 
 // Store ids are lowercase hexadecimal; a shared memory's id starts with
 // its store id. The colon separates this local-only meaning from that space.
-const LOCAL: &str = "local:";
+pub const LOCAL: &str = "local:";
 
 enum MemoryName<'a> {
     Global(&'a str),
@@ -81,7 +81,7 @@ impl<'a> From<Option<&'a str>> for MemoryName<'a> {
     }
 }
 
-fn restored_name(id: i64, global: Option<String>) -> String {
+pub fn restored_name(id: i64, global: Option<String>) -> String {
     global.unwrap_or_else(|| format!("{LOCAL}{id}"))
 }
 
@@ -94,11 +94,7 @@ fn json<T: serde::Serialize>(pairs: &T) -> String {
 }
 
 /// The chat's old numbers, or `None` when every number means what it says.
-pub(crate) fn load(
-    conn: &Connection,
-    harness: &str,
-    session: &str,
-) -> rusqlite::Result<Option<Numbers>> {
+pub fn load(conn: &Connection, harness: &str, session: &str) -> rusqlite::Result<Option<Numbers>> {
     let stored: Option<(String, String)> = conn
         .prepare_cached(
             "SELECT memories, notes FROM session_moved_numbers
@@ -121,7 +117,7 @@ pub(crate) fn load(
 /// number with its text in front of the model calls this, and only for texts
 /// that were not cut off: a pair too many makes the chat ask once more, a pair
 /// too few lets it change the wrong memory.
-pub(crate) fn shown(
+pub fn shown(
     conn: &Connection,
     harness: &str,
     session: &str,
@@ -161,7 +157,7 @@ pub(crate) fn shown(
 
 /// [`shown`] after an answer is settled. The answer stands whatever happens
 /// here: a pair that stays only makes the chat ask once more.
-pub(crate) fn shown_in_answer(
+pub fn shown_in_answer(
     conn: &Connection,
     harness: &str,
     session: &str,
@@ -179,7 +175,7 @@ pub(crate) fn shown_in_answer(
 
 /// Delete a chat's row once it holds no pair, on `?1` (session id) and `?2`
 /// (harness).
-pub(crate) const DELETE_EMPTY: &str = "DELETE FROM session_moved_numbers
+pub const DELETE_EMPTY: &str = "DELETE FROM session_moved_numbers
       WHERE session_id = ?1 AND harness = ?2 AND memories = '[]' AND notes = '[]'";
 
 /// The id this store's unsent memories will be shared under: the store id
@@ -207,7 +203,7 @@ fn future_global_id(store: &str, number: i64) -> String {
 /// that was not sent yet carries the global id it will get. A note is
 /// carried as its position among the notes the move takes, since the
 /// receiver gives each a new number. The project's smart notes stay here.
-pub(crate) fn carried(
+pub fn carried(
     conn: &Connection,
     harness: &str,
     session: &str,
@@ -297,7 +293,7 @@ pub(crate) fn carried(
 }
 
 /// Check the lists of a snapshot whose body holds `notes` notes.
-pub(crate) fn check_carried(
+pub fn check_carried(
     memories: Option<&str>,
     positions: Option<&str>,
     notes: usize,
@@ -325,7 +321,7 @@ pub(crate) fn check_carried(
 
 /// The carried `memories` without the pairs whose number means the same
 /// memory in this store.
-pub(crate) fn unclear_here(conn: &Connection, memories: &str) -> rusqlite::Result<String> {
+pub fn unclear_here(conn: &Connection, memories: &str) -> rusqlite::Result<String> {
     let mut left: Vec<(i64, Option<String>)> = serde_json::from_str(memories).map_err(malformed)?;
     let store = joined_store(conn)?;
     let mut failed = None;
@@ -345,8 +341,7 @@ pub(crate) fn unclear_here(conn: &Connection, memories: &str) -> rusqlite::Resul
 /// Turns the carried `notes`, bound to the first `?`, into pairs with the
 /// numbers the installed notes got, on `?` (session id) and `?` (harness).
 /// Runs once the chat's notes are installed, in the order they were carried.
-pub(crate) const INSTALL_NOTES: &str =
-    "(SELECT json_group_array(json_array(was.number, here.id)) FROM
+pub const INSTALL_NOTES: &str = "(SELECT json_group_array(json_array(was.number, here.id)) FROM
      (SELECT json_extract(value, '$[0]') AS number, json_extract(value, '$[1]') AS position
         FROM json_each(?)) was
      LEFT JOIN (SELECT id, ROW_NUMBER() OVER (ORDER BY rowid) - 1 AS position FROM notes
@@ -384,7 +379,7 @@ fn memory_here(
 
 /// Keep meanings for the same runner, whose already-applied view still has
 /// the old numbers. Use local identity only for a row this restore kept.
-pub(crate) fn restore(
+pub fn restore(
     conn: &Connection,
     source: &Connection,
     harness: &str,
@@ -480,7 +475,7 @@ pub(crate) fn restore(
 
 /// One old meaning of a number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Meaning {
+pub enum Meaning {
     /// The row with this number here.
     Here(i64),
     /// A row that isn't here.
@@ -489,7 +484,7 @@ enum Meaning {
     Unnamed,
 }
 
-fn memory_meanings(
+pub fn memory_meanings(
     conn: &Connection,
     old: &Numbers,
     number: i64,
@@ -514,7 +509,7 @@ fn memory_meanings(
 /// The numbers a query of bare memory numbers may mean, each as its number
 /// here, with a sentence for every one that had another meaning. `known`
 /// says which rows the search can show.
-pub(crate) fn searched(
+pub fn searched(
     conn: &Connection,
     old: &Numbers,
     ids: &[i64],
@@ -544,16 +539,16 @@ pub(crate) fn searched(
 
 /// What the sentences call a row.
 #[derive(Clone, Copy)]
-pub(crate) struct Noun {
+pub struct Noun {
     one: &'static str,
     several: &'static str,
 }
 
-pub(crate) const MEMORY: Noun = Noun {
+pub const MEMORY: Noun = Noun {
     one: "memory",
     several: "memories",
 };
-pub(crate) const NOTE: Noun = Noun {
+pub const NOTE: Noun = Noun {
     one: "note",
     several: "notes",
 };
@@ -672,7 +667,7 @@ fn judge(
 
 /// The numbers of a call, each as the row it means here.
 #[derive(Debug, Default)]
-pub(crate) struct Resolved {
+pub struct Resolved {
     /// In the order of the call, each row once.
     pub ids: Vec<i64>,
     /// The numbers that mean a row with another number here.
@@ -683,7 +678,7 @@ pub(crate) struct Resolved {
 
 impl Resolved {
     /// The numbers of a chat that has no old ones.
-    pub(crate) fn as_named(ids: Vec<i64>) -> Self {
+    pub fn as_named(ids: Vec<i64>) -> Self {
         Self {
             ids,
             ..Self::default()
@@ -693,14 +688,14 @@ impl Resolved {
 
 /// Why a call can't go on: a number in it means more than one thing.
 #[derive(Debug)]
-pub(crate) struct Refusal {
+pub struct Refusal {
     pub text: String,
     /// The numbers the text explains. The caller forgets their old meaning
     /// ([`shown`]), so the next call with one of them goes through.
     pub shown: Vec<i64>,
 }
 
-pub(crate) type Outcome = rusqlite::Result<Result<Resolved, Refusal>>;
+pub type Outcome = rusqlite::Result<Result<Resolved, Refusal>>;
 
 /// The most numbers one refusal explains.
 const EXPLAINED: usize = 100;
@@ -809,7 +804,7 @@ fn memory_verdict(
 }
 
 /// The memories a call that changes them names, or why it can't go on.
-pub(crate) fn memories(
+pub fn memories(
     conn: &Connection,
     old: &Numbers,
     who: &Writer<'_>,
@@ -821,7 +816,7 @@ pub(crate) fn memories(
 
 /// What a number that is only read means: the rows to show, and a sentence
 /// when one of them isn't simply the row with that number.
-pub(crate) fn memory_read(
+pub fn memory_read(
     conn: &Connection,
     old: &Numbers,
     who: &Writer<'_>,
@@ -872,12 +867,12 @@ fn note_verdict(
 }
 
 /// [`memories`] for notes.
-pub(crate) fn notes(conn: &Connection, old: &Numbers, scope: &NoteScope, ids: &[i64]) -> Outcome {
+pub fn notes(conn: &Connection, old: &Numbers, scope: &NoteScope, ids: &[i64]) -> Outcome {
     resolve(ids, |id| note_verdict(conn, old, scope, id, true))
 }
 
 /// [`memory_read`] for notes.
-pub(crate) fn note_read(
+pub fn note_read(
     conn: &Connection,
     old: &Numbers,
     scope: &NoteScope,
@@ -888,7 +883,7 @@ pub(crate) fn note_read(
 
 /// Says which row each old number of a call was, for its answer. Empty when
 /// every number was the row's own.
-pub(crate) fn renamed(renamed: &[(i64, i64)], noun: Noun) -> String {
+pub fn renamed(renamed: &[(i64, i64)], noun: Noun) -> String {
     renamed
         .iter()
         .map(|(old, new)| {
@@ -901,15 +896,15 @@ pub(crate) fn renamed(renamed: &[(i64, i64)], noun: Noun) -> String {
         .join(" ")
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[path = "moved_numbers_tests.rs"]
-mod tests;
+pub mod tests;
 /// Characters of a memory's text a row shows.
 const PREVIEW_CHARS: usize = 200;
 
 /// A memory's text as one row shows it: on one line, cut to its first
 /// [`PREVIEW_CHARS`] characters.
-pub(crate) fn preview(content: &str) -> String {
+pub fn preview(content: &str) -> String {
     let one_line: String = content
         .replace("\r\n", " ")
         .chars()

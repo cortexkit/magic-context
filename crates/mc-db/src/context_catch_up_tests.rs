@@ -1,18 +1,24 @@
 //! A store the released 0.49 plugin wrote (version 95) must end up with
 //! exactly the schema of a store the module creates, and keep its data.
 
+#[cfg(test)]
 use std::collections::BTreeMap;
 use std::path::Path;
 
 use rusqlite::Connection;
 
-use super::{catch_up, SCHEMA_VERSION};
+use super::catch_up;
+#[cfg(test)]
+use super::SCHEMA_VERSION;
+#[cfg(test)]
 use crate::context_db::{live_schema_version, ContextDb};
 use catch_up::RELEASED_PLUGIN_VERSION;
 
 /// The fresh schema the 0.49 line's plugin migration chain produces.
-const PLUGIN_95_SCHEMA: &str = include_str!("../testdata/context-schema-95.sql");
+#[cfg(test)]
+const PLUGIN_95_SCHEMA: &str = include_str!("../../mc-module/testdata/context-schema-95.sql");
 
+#[cfg(test)]
 fn store_at_95(path: &Path) {
     let connection = Connection::open(path).unwrap();
     connection
@@ -24,7 +30,7 @@ fn store_at_95(path: &Path) {
     );
 }
 
-pub(crate) fn catch_up_fixture(path: &Path) {
+pub fn catch_up_fixture(path: &Path) {
     let mut connection = Connection::open(path).unwrap();
     catch_up::catch_up(&mut connection, RELEASED_PLUGIN_VERSION, 0).unwrap();
 }
@@ -32,6 +38,7 @@ pub(crate) fn catch_up_fixture(path: &Path) {
 /// Every table's columns, and every index, trigger and view, with SQL
 /// whitespace collapsed. Shadow tables of full-text indexes and SQLite's own
 /// tables are left out: they follow from the rest.
+#[cfg(test)]
 fn schema(path: &Path) -> BTreeMap<String, String> {
     let connection = Connection::open(path).unwrap();
     let shadows: Vec<String> = connection

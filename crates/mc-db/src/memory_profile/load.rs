@@ -49,7 +49,7 @@ const RESERVED: &[&str] = &[
 ];
 
 #[derive(Clone, Debug)]
-pub(crate) struct Package {
+pub struct Package {
     pub env: Value,
     pub ck_bytes: Vec<u8>,
     pub files: BTreeMap<String, Vec<u8>>,
@@ -110,7 +110,7 @@ pub(super) fn version_core_in_bounds(version: &semver::Version) -> bool {
         .all(|part| part <= MAX_SAFE_VERSION)
 }
 
-pub(crate) fn validate_manifest(e: &Value) -> Result<()> {
+pub fn validate_manifest(e: &Value) -> Result<()> {
     let envelope_keys = [
         "schema", "name", "version", "kind", "summary", "license", "source", "requires", "files",
         "body",
@@ -345,7 +345,7 @@ fn validate_size(manifest_bytes: usize, member_bytes: usize, member_count: usize
 
 /// Bound the work on a manifest-only preview before walking the schema or
 /// inventory. An oversized inventory need not even be encoded.
-pub(crate) fn validate_preview_size(manifest: &Value) -> Result<usize> {
+pub fn validate_preview_size(manifest: &Value) -> Result<usize> {
     let member_count = list(manifest, "files").len();
     validate_size(0, 0, member_count)?;
     let manifest_bytes = serde_json::to_vec(manifest)
@@ -357,7 +357,7 @@ pub(crate) fn validate_preview_size(manifest: &Value) -> Result<usize> {
 
 /// Check the declared inventory against the archive when supplied, or
 /// against the size cap using the declared byte lengths when it was not.
-pub(crate) fn validate_members(
+pub fn validate_members(
     manifest: &Value,
     files: Option<&BTreeMap<String, Vec<u8>>>,
     manifest_bytes: usize,
@@ -466,7 +466,7 @@ fn referenced_files(body: &Value) -> BTreeSet<String> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Role {
+pub enum Role {
     Project,
     Agent,
     Base,
@@ -474,7 +474,7 @@ pub(crate) enum Role {
 
 impl Role {
     /// The schema has already validated the optional role.
-    pub(crate) fn of(manifest: &Value) -> Option<Self> {
+    pub fn of(manifest: &Value) -> Option<Self> {
         match manifest["body"]["role"].as_str()? {
             "project" => Some(Self::Project),
             "agent" => Some(Self::Agent),
@@ -485,7 +485,7 @@ impl Role {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct Profile {
+pub struct Profile {
     pub name: String,
     pub version: String,
     pub digest: String,
@@ -519,7 +519,7 @@ impl Profile {
     }
 }
 
-pub(crate) fn load_chain(chain: &[Package]) -> Result<Profile> {
+pub fn load_chain(chain: &[Package]) -> Result<Profile> {
     #[cfg(test)]
     CHAIN_LOADS.with(|loads| loads.set(loads.get() + 1));
     let manifests: Vec<_> = chain.iter().map(|p| &p.env).collect();
@@ -538,23 +538,23 @@ pub(crate) fn load_chain(chain: &[Package]) -> Result<Profile> {
     Ok(profile)
 }
 
-pub(crate) const MAX_LAYERS: usize = 4;
+pub const MAX_LAYERS: usize = 4;
 
-pub(crate) fn chain_shape_refusal() -> super::Refusal {
+pub fn chain_shape_refusal() -> super::Refusal {
     refuse(
         "profile_chain_invalid",
         "chain must start at memory-base and have at most four layers",
     )
 }
 
-pub(crate) fn parent_matches(parent: &Value, range: &str) -> bool {
+pub fn parent_matches(parent: &Value, range: &str) -> bool {
     semver::VersionReq::parse(range)
         .ok()
         .zip(semver::Version::parse(text(parent, "version")).ok())
         .is_some_and(|(r, v)| r.matches(&v))
 }
 
-pub(crate) fn version_mismatch(parent_name: &str, range: &str) -> super::Refusal {
+pub fn version_mismatch(parent_name: &str, range: &str) -> super::Refusal {
     refuse(
         "base_version_mismatch",
         format!("base {parent_name} does not satisfy {range}"),
@@ -564,7 +564,7 @@ pub(crate) fn version_mismatch(parent_name: &str, range: &str) -> super::Refusal
 /// Merge a base-to-leaf chain. The caller supplies the manifest check so a
 /// caller that already checked each layer while finding its parents needn't
 /// repeat that work. Failures before the final resolved checks name a layer.
-pub(crate) fn merge_chain(
+pub fn merge_chain(
     chain: &[&Value],
     validate: impl Fn(&Value) -> Result<()>,
 ) -> std::result::Result<Value, (usize, super::Refusal)> {
@@ -1159,12 +1159,12 @@ fn interface(kind: &str) -> Option<Interface> {
 
 /// The runtime markers a run of task kind `kind` fills in its prompt
 /// documents, or `None` for a kind no profile may declare.
-pub(crate) fn task_fills(kind: &str) -> Option<&'static [&'static str]> {
+pub fn task_fills(kind: &str) -> Option<&'static [&'static str]> {
     interface(kind).map(|interface| interface.fills)
 }
 
 /// Every task kind a profile may declare.
-pub(crate) const TASK_KINDS: [&str; 13] = [
+pub const TASK_KINDS: [&str; 13] = [
     "map-memories",
     "verify",
     "verify-broad",
@@ -1181,7 +1181,7 @@ pub(crate) const TASK_KINDS: [&str; 13] = [
 ];
 
 /// Every frame some task kind's run fills with its input.
-pub(crate) fn input_frames() -> BTreeSet<&'static str> {
+pub fn input_frames() -> BTreeSet<&'static str> {
     TASK_KINDS
         .iter()
         .filter_map(|kind| interface(kind))
@@ -1192,7 +1192,7 @@ pub(crate) fn input_frames() -> BTreeSet<&'static str> {
 /// The Magic Context frame a run of task kind `kind` fills with its input
 /// when it renders the system document with the document of prompt role
 /// `role`, or `None` when no run of the kind renders that role.
-pub(crate) fn task_input(kind: &str, role: &str) -> Option<&'static str> {
+pub fn task_input(kind: &str, role: &str) -> Option<&'static str> {
     interface(kind)?
         .inputs
         .iter()
@@ -1202,7 +1202,7 @@ pub(crate) fn task_input(kind: &str, role: &str) -> Option<&'static str> {
 
 /// The output contract a run of task kind `kind` sends its model, or `None`
 /// for a kind no profile may declare.
-pub(crate) fn task_contract(kind: &str) -> Option<&'static str> {
+pub fn task_contract(kind: &str) -> Option<&'static str> {
     interface(kind).map(|interface| interface.contract)
 }
 
@@ -1210,7 +1210,7 @@ pub(crate) fn task_contract(kind: &str) -> Option<&'static str> {
 const HISTORIAN_CONTRACT: &str = "historian/output-contract";
 
 /// Every output contract: each task kind's and the summarizer's.
-pub(crate) fn output_contracts() -> BTreeSet<&'static str> {
+pub fn output_contracts() -> BTreeSet<&'static str> {
     TASK_KINDS
         .iter()
         .filter_map(|kind| task_contract(kind))
@@ -1222,7 +1222,7 @@ pub(crate) fn output_contracts() -> BTreeSet<&'static str> {
 /// fills a nightly task's input, so none of these may place an input frame.
 /// Every other document of a profile is one a task declares: a document
 /// nothing renders is refused when the profile loads.
-pub(crate) fn documents_outside_tasks() -> impl Iterator<Item = &'static str> {
+pub fn documents_outside_tasks() -> impl Iterator<Item = &'static str> {
     MAIN.iter()
         .copied()
         .chain(HISTORIAN.iter().map(|(document, _)| *document))
@@ -1231,7 +1231,7 @@ pub(crate) fn documents_outside_tasks() -> impl Iterator<Item = &'static str> {
 /// The frames a document may place when no nightly-task run renders it:
 /// every frame but the tasks' input frames, whose sample text holds
 /// markers only a task's run fills.
-pub(crate) fn frames_outside_tasks() -> Vec<(&'static str, &'static str)> {
+pub fn frames_outside_tasks() -> Vec<(&'static str, &'static str)> {
     let inputs = input_frames();
     super::FRAMES
         .iter()
@@ -1245,7 +1245,7 @@ pub(crate) fn frames_outside_tasks() -> Vec<(&'static str, &'static str)> {
 /// but the input frames of other runs and the output contracts of other
 /// kinds (and the summarizer's). `None` for a kind no profile may declare
 /// or a role no run of the kind renders.
-pub(crate) fn run_frames(kind: &str, role: &str) -> Option<Vec<(&'static str, &'static str)>> {
+pub fn run_frames(kind: &str, role: &str) -> Option<Vec<(&'static str, &'static str)>> {
     let input = task_input(kind, role)?;
     let contract = task_contract(kind)?;
     let inputs = input_frames();
@@ -1264,13 +1264,13 @@ pub(crate) fn run_frames(kind: &str, role: &str) -> Option<Vec<(&'static str, &'
 
 /// The Magic Context frames a profile's document `document` places, by
 /// name, without the `dreamer/` prefix the frames' own names carry.
-pub(crate) fn document_frames(profile: &Profile, document: &str) -> Result<BTreeSet<String>> {
+pub fn document_frames(profile: &Profile, document: &str) -> Result<BTreeSet<String>> {
     Ok(frames(&profile.body, Some(profile), document)?.unwrap_or_default())
 }
 
 /// Every prompt role a task of kind `kind` may declare, the required ones
 /// first, or `None` for a kind no profile may declare.
-pub(crate) fn task_prompt_roles(kind: &str) -> Option<Vec<&'static str>> {
+pub fn task_prompt_roles(kind: &str) -> Option<Vec<&'static str>> {
     interface(kind).map(|interface| [interface.roles, interface.optional].concat())
 }
 
@@ -1297,7 +1297,7 @@ fn frames(body: &Value, profile: Option<&Profile>, doc: &str) -> Result<Option<B
     Ok(Some(out))
 }
 
-pub(crate) fn validate_resolved(r: &Value, name: &str, profile: Option<&Profile>) -> Result<()> {
+pub fn validate_resolved(r: &Value, name: &str, profile: Option<&Profile>) -> Result<()> {
     let cats = list(r, "categories");
     let tasks = list(r, "tasks");
     let events = list(&r["extraction"], "events");

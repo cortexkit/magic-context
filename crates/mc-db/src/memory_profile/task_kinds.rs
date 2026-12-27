@@ -19,7 +19,7 @@ use crate::context_db::ContextDb;
 /// The `schema_migrations_meta` key of the record: a JSON array of task
 /// kinds. One record for the whole computer, written over at each accepted
 /// acknowledgement.
-pub(crate) const RECORD_KEY: &str = "ck_mc_installed_task_kinds";
+pub const RECORD_KEY: &str = "ck_mc_installed_task_kinds";
 
 /// The kinds of the tasks in a profile body that run: the nightly engine
 /// never runs a task declared with `enabled: false`.
@@ -40,7 +40,7 @@ pub fn bundled_task_kinds() -> BTreeSet<String> {
 }
 
 /// Write `kinds` as the record, replacing the one before.
-pub(crate) fn record(conn: &Connection, kinds: &BTreeSet<String>) -> rusqlite::Result<()> {
+pub fn record(conn: &Connection, kinds: &BTreeSet<String>) -> rusqlite::Result<()> {
     let value = serde_json::to_string(kinds).expect("a set of strings serializes");
     conn.execute(
         "INSERT INTO schema_migrations_meta (key, value) VALUES (?1, ?2)
@@ -52,7 +52,7 @@ pub(crate) fn record(conn: &Connection, kinds: &BTreeSet<String>) -> rusqlite::R
 
 /// The recorded kinds, or `None` when nothing was recorded yet or the record
 /// can't be read.
-pub(crate) fn recorded(conn: &Connection) -> Option<BTreeSet<String>> {
+pub fn recorded(conn: &Connection) -> Option<BTreeSet<String>> {
     let saved: String = conn
         .query_row(
             "SELECT value FROM schema_migrations_meta WHERE key = ?1",

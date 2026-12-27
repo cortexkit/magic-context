@@ -4,22 +4,28 @@
 //! every prompt document rendered once. Every wait runs on tokio's paused
 //! clock.
 
+#[cfg(test)]
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use serde_json::{json, Value};
+use serde_json::json;
+#[cfg(test)]
+use serde_json::Value;
 
 use super::*;
 use crate::memory_profile::consumer;
-use crate::memory_profile::pack_fixtures::{build, far, legal_parts, Built, Fake};
+use crate::memory_profile::pack_fixtures::{build, Built, Fake};
+#[cfg(test)]
+use crate::memory_profile::pack_fixtures::{far, legal_parts};
 
 /// The software pack republished at 9.9.9, with `line` added as the last
 /// line of its member `file`.
+#[cfg(test)]
 fn swe_with_line(file: &str, line: &str) -> Built {
     with_line(&bundled::packages()[1], file, line)
 }
 
-fn with_line(swe: &Package, file: &str, line: &str) -> Built {
+pub fn with_line(swe: &Package, file: &str, line: &str) -> Built {
     let mut env = swe.env.clone();
     env["version"] = json!("9.9.9");
     let mut files = swe.files.clone();
@@ -30,7 +36,7 @@ fn with_line(swe: &Package, file: &str, line: &str) -> Built {
 }
 
 /// A check of `pack` alone: its refusal reasons, empty when accepted.
-async fn checked(pack: &Built) -> Vec<String> {
+pub async fn checked(pack: &Built) -> Vec<String> {
     let loader: Arc<Loader> = Arc::default();
     let answer = consumer::answer(
         &loader,
@@ -59,16 +65,20 @@ async fn checked(pack: &Built) -> Vec<String> {
         .collect()
 }
 
+#[cfg(test)]
 const KEEPER_SYSTEM: &str = "prompts/dreamer/keeper/system.md";
+#[cfg(test)]
 const REVIEW_USER: &str = "prompts/dreamer/review-user-memories/user.swe-categories.md";
 /// The reason a check of the software pack at 9.9.9 gives when the
 /// document `document` of its nightly task `task` does not render.
+#[cfg(test)]
 fn unrendered(task: &str, document: &str) -> String {
     format!(
         "@cortexkit/memory-swe 9.9.9: its nightly task {task}: the prompt document {document} does not render"
     )
 }
 
+#[cfg(test)]
 #[tokio::test(start_paused = true)]
 async fn a_nightly_task_document_holding_a_marker_its_run_does_not_fill_is_refused_at_check() {
     let keeper = unrendered("swe:keeper", "dreamer/swe:keeper/system");
@@ -112,6 +122,7 @@ async fn a_nightly_task_document_holding_a_marker_its_run_does_not_fill_is_refus
 
 /// The software pack republished at 9.9.9 after `edit` changed its
 /// manifest.
+#[cfg(test)]
 fn swe_edited(swe: &Package, edit: impl FnOnce(&mut Value)) -> Built {
     let mut env = swe.env.clone();
     env["version"] = json!("9.9.9");
@@ -120,6 +131,7 @@ fn swe_edited(swe: &Package, edit: impl FnOnce(&mut Value)) -> Built {
 }
 
 /// The task of `env` whose id is `id`.
+#[cfg(test)]
 fn task<'a>(env: &'a mut Value, id: &str) -> &'a mut Value {
     env["body"]["tasks"]
         .as_array_mut()
@@ -129,6 +141,7 @@ fn task<'a>(env: &'a mut Value, id: &str) -> &'a mut Value {
         .unwrap()
 }
 
+#[cfg(test)]
 #[tokio::test(start_paused = true)]
 async fn a_task_kind_that_reads_documents_named_after_its_id_is_checked_on_those() {
     // Every kind but the verify kinds reads `dreamer/<task id>/system` and
@@ -151,6 +164,7 @@ async fn a_task_kind_that_reads_documents_named_after_its_id_is_checked_on_those
     );
 }
 
+#[cfg(test)]
 #[tokio::test(start_paused = true)]
 async fn a_verify_task_is_checked_on_every_document_its_declaration_names_for_its_run() {
     // The verify kinds read the documents their declaration names, the
@@ -168,6 +182,7 @@ async fn a_verify_task_is_checked_on_every_document_its_declaration_names_for_it
     );
 }
 
+#[cfg(test)]
 #[tokio::test(start_paused = true)]
 async fn a_prompt_document_no_other_step_renders_is_rendered_at_load() {
     // A main agent's guidance document: no nightly task and no summarizer
@@ -201,83 +216,9 @@ async fn a_prompt_document_no_other_step_renders_is_rendered_at_load() {
     );
 }
 
-/// The software pack republished at 9.9.9 with `line` added to the last
-/// file of the document task `task_id`'s run reads for prompt role `role`.
-fn swe_with_task_line(task_id: &str, role: &str, line: &str) -> Built {
-    let swe = if task_id == "swe:verify" {
-        &crate::memory_profile::legacy_swe_packages()[1]
-    } else {
-        &bundled::packages()[1]
-    };
-    let task = super::super::list(&swe.env["body"], "tasks")
-        .iter()
-        .find(|task| task["id"] == task_id)
-        .unwrap();
-    let document =
-        crate::dreamer::task::run_document(text(task, "kind"), task_id, &task["prompts"], role)
-            .unwrap();
-    let file = super::super::list(&swe.env["body"]["prompts"][&document], "sections")
-        .iter()
-        .filter_map(|section| section["file"].as_str())
-        .next_back()
-        .unwrap()
-        .to_owned();
-    with_line(swe, &file, line)
-}
-
-/// A task document that places another run's input frame passes every
-/// other check and would fail every run of its task, which fills only its
-/// own input frame: the check renders each document with exactly the frame
-/// the run fills, and refuses it naming the task and the frame.
-#[tokio::test(start_paused = true)]
-async fn a_task_document_placing_a_frame_its_run_does_not_fill_is_refused_at_check() {
-    let refused = |task: &str, frame: &str| {
-        vec![format!(
-            "@cortexkit/memory-swe 9.9.9: its nightly task {task} places the frame {frame}, which its run does not fill"
-        )]
-    };
-    for (task, role, frame, expected) in [
-        (
-            "swe:keeper",
-            "system",
-            "verify.input",
-            refused("swe:keeper", "dreamer/verify.input"),
-        ),
-        (
-            "swe:keeper",
-            "user",
-            "classify-memories.input",
-            refused("swe:keeper", "dreamer/classify-memories.input"),
-        ),
-        // A memory with a diff: its message must not place the frame of a
-        // memory without one.
-        (
-            "swe:verify",
-            "user",
-            "verify.input",
-            refused("swe:verify", "dreamer/verify.input"),
-        ),
-        (
-            "swe:verify",
-            "user_without_diff",
-            "verify.input.with-diff",
-            refused("swe:verify", "dreamer/verify.input.with-diff"),
-        ),
-        // Its own output contract is static text: no run fills it, and none
-        // needs to.
-        ("swe:keeper", "system", "keeper.output-contract", vec![]),
-    ] {
-        let line = format!("\u{27e6}mc:{frame}\u{27e7}");
-        assert_eq!(
-            checked(&swe_with_task_line(task, role, &line)).await,
-            expected,
-            "{task} {role}: {frame}"
-        );
-    }
-}
-
 /// The legal fixture with `line` added to its summarizer persona, which its
 /// `historian/system` document places.
+#[cfg(test)]
 fn legal_with_persona_line(line: &str) -> Built {
     let (env, mut files) = legal_parts();
     let persona = files.get_mut("prompts/historian/persona.md").unwrap();
@@ -288,6 +229,7 @@ fn legal_with_persona_line(line: &str) -> Built {
 
 /// The legal fixture with a main agent's guidance document of its own whose
 /// text is `text`.
+#[cfg(test)]
 fn legal_with_guidance(text: &str) -> Built {
     let (mut env, mut files) = legal_parts();
     env["body"]["prompts"]["main-agent/system.memory-guidance.light"] = json!({
@@ -303,6 +245,7 @@ fn legal_with_guidance(text: &str) -> Built {
 /// A summarizer or main-agent document that places a nightly task's input
 /// frame is refused at check: no task's run renders it, so the frame's
 /// sample text, with its runtime markers unfilled, would reach the model.
+#[cfg(test)]
 #[tokio::test(start_paused = true)]
 async fn a_summarizer_or_main_agent_document_placing_a_task_input_is_refused_at_check() {
     let refused = |pack: &Built, document: &str, frame: &str| {
@@ -359,15 +302,17 @@ async fn a_summarizer_or_main_agent_document_placing_a_task_input_is_refused_at_
 /// The summarizer itself renders without the tasks' input frames: a profile
 /// whose summarizer document places one, however it got there, is refused
 /// when the summarizer builds its prompts, not sent with the sample text.
+#[cfg(test)]
 #[test]
 fn the_summarizer_refuses_a_document_placing_a_task_input() {
     let mut profile = load_chain(&bundled::packages()[..=1]).unwrap();
-    assert!(crate::summary::prompts::SummaryPrompts::from_profile(&profile).is_ok());
+    assert!(crate::memory_profile::summary_prompts::SummaryPrompts::from_profile(&profile).is_ok());
     profile.body["prompts"]["historian/system"]["sections"]
         .as_array_mut()
         .unwrap()
         .push(json!({"id": "probe", "mc": "dreamer/curate.input"}));
-    let Err(error) = crate::summary::prompts::SummaryPrompts::from_profile(&profile) else {
+    let Err(error) = crate::memory_profile::summary_prompts::SummaryPrompts::from_profile(&profile)
+    else {
         panic!("the summarizer rendered a document placing a task's input frame");
     };
     assert!(
@@ -376,51 +321,10 @@ fn the_summarizer_refuses_a_document_placing_a_task_input() {
     );
 }
 
-/// A task document that places another kind's output contract, or the
-/// summarizer's, is refused at check: it would ask the task's model for a
-/// reply its run's parser does not read.
-#[tokio::test(start_paused = true)]
-async fn a_task_document_placing_another_kinds_output_contract_is_refused_at_check() {
-    let refused = |task: &str, frame: &str| {
-        vec![format!(
-            "@cortexkit/memory-swe 9.9.9: its nightly task {task} places the output contract {frame}, which is not its own"
-        )]
-    };
-    for (task, role, placed, expected) in [
-        (
-            "swe:curate",
-            "user",
-            "classify-memories.output-contract",
-            refused("swe:curate", "dreamer/classify-memories.output-contract"),
-        ),
-        (
-            "swe:keeper",
-            "system",
-            "verify.output-contract",
-            refused("swe:keeper", "dreamer/verify.output-contract"),
-        ),
-        (
-            "swe:keeper",
-            "system",
-            "historian/output-contract",
-            refused("swe:keeper", "historian/output-contract"),
-        ),
-        // Its own contract placed once more is the module's own text, and
-        // what its parser reads.
-        ("swe:curate", "user", "curate.output-contract", vec![]),
-    ] {
-        let line = format!("\u{27e6}mc:{placed}\u{27e7}");
-        assert_eq!(
-            checked(&swe_with_task_line(task, role, &line)).await,
-            expected,
-            "{task} {role}: {placed}"
-        );
-    }
-}
-
 /// No built-in pack is refused by the check: each compiled chain that is a
 /// profile passes every step the check runs, and each pack republished at
 /// another version is accepted (the abstract base pack as a parent).
+#[cfg(test)]
 #[tokio::test(start_paused = true)]
 async fn every_built_in_pack_passes_the_check() {
     let packages = bundled::packages();
@@ -454,6 +358,7 @@ async fn every_built_in_pack_passes_the_check() {
 }
 
 /// The legal fixture built on `parent`, a republished base pack.
+#[cfg(test)]
 fn stacked_on(parent: &Built) -> Built {
     let version = parent.id().version.clone();
     crate::memory_profile::pack_fixtures::legal(|env| {

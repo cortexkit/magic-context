@@ -22,21 +22,21 @@ use serde_json::{json, Map, Value};
 use crate::memory_levels::Owner;
 
 /// The metadata key holding the revision a verify run last decided.
-pub(crate) const CHECKED_REVISION_KEY: &str = "dreamerCheckedRevision";
+pub const CHECKED_REVISION_KEY: &str = "dreamerCheckedRevision";
 /// The metadata key holding the revision a model called no code fact.
-pub(crate) const NOT_CODE_KEY: &str = "dreamerNotCode";
+pub const NOT_CODE_KEY: &str = "dreamerNotCode";
 
 /// The metadata key that holds a confirmation's evidence.
-pub(crate) const STORED_KEY: &str = "dreamerVerifiedSpans";
+pub const STORED_KEY: &str = "dreamerVerifiedSpans";
 
 /// The metadata key that keeps the end a memory had before the keeper gave it
 /// a dated one, so that a later condition without a date can put it back.
-pub(crate) const PRIOR_EXPIRY: &str = "until_prior_expires_at";
+pub const PRIOR_EXPIRY: &str = "until_prior_expires_at";
 
 #[path = "memory_writes_person.rs"]
-pub(crate) mod person;
+pub mod person;
 #[path = "memory_restore.rs"]
-pub(crate) mod restore;
+pub mod restore;
 
 /// Whether JavaScript's `\s` matches `ch`. It differs from
 /// `char::is_whitespace` in two code points: U+FEFF counts here and U+0085
@@ -140,7 +140,7 @@ pub fn get_memory(conn: &Connection, id: i64) -> rusqlite::Result<Option<MemoryR
 }
 
 /// A tool lookup sees a private id in the same way it sees a missing id.
-pub(crate) fn get_agent_memory(
+pub fn get_agent_memory(
     conn: &Connection,
     id: i64,
     reader: &crate::memory_profile::visibility::Reader,
@@ -158,7 +158,7 @@ pub(crate) fn get_agent_memory(
 /// in the memory block, which drops low importance first when it is over
 /// budget. Every writer that sets importance keeps a safety-critical memory
 /// at or above this.
-pub(crate) const SAFETY_CRITICAL_MIN_IMPORTANCE: i64 = 80;
+pub const SAFETY_CRITICAL_MIN_IMPORTANCE: i64 = 80;
 
 /// The SQL text of [`PERSON_WRITTEN`], in a macro so that [`PROTECTED`] is
 /// built from the same text.
@@ -174,12 +174,12 @@ macro_rules! person_written {
 /// The person's own writes record their journal operation as
 /// `person_<what>`, and a memory the person created from the apps names
 /// `person` as its source.
-pub(crate) const PERSON_WRITTEN: &str = concat!("(", person_written!(), ")");
+pub const PERSON_WRITTEN: &str = concat!("(", person_written!(), ")");
 
 /// Whether a memory row is protected from the dreamer's archives and merges,
 /// as SQL over `memories m`: safety-critical, permanent, a policy, or written
 /// or edited by the person ([`PERSON_WRITTEN`]).
-pub(crate) const PROTECTED: &str = concat!(
+pub const PROTECTED: &str = concat!(
     "(COALESCE(m.safety_critical, 0) = 1 OR m.status = 'permanent'
     OR m.authority = 'policy' OR ",
     person_written!(),
@@ -189,7 +189,7 @@ pub(crate) const PROTECTED: &str = concat!(
 /// The memory of `owner` filed under `category_id` with this text. A live
 /// row comes first: archived history rows may repeat a text, live ones never
 /// do.
-pub(crate) fn memory_by_hash_at(
+pub fn memory_by_hash_at(
     conn: &Connection,
     owner: &Owner,
     category_id: &str,
@@ -198,7 +198,7 @@ pub(crate) fn memory_by_hash_at(
     memory_by_hash_as(conn, owner, category_id, hash, None)
 }
 
-pub(crate) fn memory_by_hash_as(
+pub fn memory_by_hash_as(
     conn: &Connection,
     owner: &Owner,
     category_id: &str,
@@ -283,7 +283,7 @@ fn agent_key_conflict(error: rusqlite::Error, has_reader: bool) -> rusqlite::Err
 
 /// A derived row keeps every source's sensitivity, including when a source
 /// survives the rewrite. Run before recording the new row in undo history.
-pub(crate) fn inherit_sensitivity(
+pub fn inherit_sensitivity(
     tx: &Transaction<'_>,
     target: i64,
     sources: &[i64],
@@ -306,11 +306,7 @@ pub(crate) fn inherit_sensitivity(
 /// safety-critical one keeps at least [`SAFETY_CRITICAL_MIN_IMPORTANCE`]; any
 /// other keeps its own importance. `target` may be one of `sources`. Run
 /// before recording it in undo history.
-pub(crate) fn inherit_safety(
-    tx: &Transaction<'_>,
-    target: i64,
-    sources: &[i64],
-) -> rusqlite::Result<()> {
+pub fn inherit_safety(tx: &Transaction<'_>, target: i64, sources: &[i64]) -> rusqlite::Result<()> {
     let mut flags: Vec<Option<i64>> = Vec::new();
     for id in sources {
         flags.push(tx.query_row(
@@ -335,7 +331,7 @@ pub(crate) fn inherit_safety(
     Ok(())
 }
 
-pub(crate) fn background_category_allowed(
+pub fn background_category_allowed(
     tx: &Transaction<'_>,
     sources: &[i64],
     category: &str,
@@ -404,7 +400,7 @@ fn project_owner(project: &str) -> Owner {
 
 /// The memory row as undo history stores it: the shared field set, or
 /// nothing when the row holds a value history cannot restore.
-pub(crate) fn history_snapshot(conn: &Connection, id: i64) -> rusqlite::Result<Option<Value>> {
+pub fn history_snapshot(conn: &Connection, id: i64) -> rusqlite::Result<Option<Value>> {
     const TEXT: [&str; 12] = [
         "projectPath",
         "level",
@@ -526,7 +522,7 @@ pub(crate) fn history_snapshot(conn: &Connection, id: i64) -> rusqlite::Result<O
 }
 
 /// Recursively key-sorted JSON, the bytes both writers persist.
-pub(crate) fn history_json(value: &Value) -> String {
+pub fn history_json(value: &Value) -> String {
     // serde_json's map keeps keys sorted, so plain serialization sorts them.
     serde_json::to_string(value).unwrap_or_default()
 }
@@ -541,14 +537,14 @@ pub struct Receipt {
     pub superseded_ids: Vec<i64>,
 }
 
-pub(crate) fn now_ms() -> i64 {
+pub fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_millis() as i64)
 }
 
 /// A fresh decision key, unique per write.
-fn decision_key() -> String {
+pub fn decision_key() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     format!(
@@ -584,7 +580,7 @@ fn record_receipt(
     Ok(())
 }
 
-pub(crate) fn table_exists(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
+pub fn table_exists(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
         params![name],
@@ -594,7 +590,7 @@ pub(crate) fn table_exists(conn: &Connection, name: &str) -> rusqlite::Result<bo
 
 /// What a classification, verification, share decision or embedding said
 /// about the old text no longer holds for the new one.
-pub(crate) fn clear_derived(tx: &Transaction, id: i64) -> rusqlite::Result<()> {
+pub fn clear_derived(tx: &Transaction, id: i64) -> rusqlite::Result<()> {
     tx.execute(
         "UPDATE memories SET shareable = 0, classified_at = NULL WHERE id = ?1",
         params![id],
@@ -612,7 +608,7 @@ pub(crate) fn clear_derived(tx: &Transaction, id: i64) -> rusqlite::Result<()> {
     Ok(())
 }
 
-pub(crate) fn update_content(
+pub fn update_content(
     tx: &Transaction,
     id: i64,
     content: &str,
@@ -661,11 +657,7 @@ pub(super) fn update_text_and_category(
     Ok(())
 }
 
-pub(crate) fn archive(
-    tx: &Transaction,
-    memory: &MemoryRow,
-    reason: Option<&str>,
-) -> rusqlite::Result<()> {
+pub fn archive(tx: &Transaction, memory: &MemoryRow, reason: Option<&str>) -> rusqlite::Result<()> {
     match reason.map(str::trim).filter(|reason| !reason.is_empty()) {
         None => tx.execute(
             "UPDATE memories SET status = 'archived', updated_at = ?2 WHERE id = ?1",
@@ -690,7 +682,7 @@ pub(crate) fn archive(
 /// Insert a live memory written under `category` (a tag) in `project`, filed
 /// where `new_row` says, ending when its [`NewRow::expiry`] says.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn insert_memory(
+pub fn insert_memory(
     tx: &Transaction,
     new_row: &crate::memory_levels::NewRow,
     project: &str,
@@ -765,7 +757,7 @@ impl Writer<'_> {
         self.authority?.workspace_id.as_deref()
     }
 
-    pub(crate) fn own_agent(&self) -> Option<&str> {
+    pub fn own_agent(&self) -> Option<&str> {
         self.project.is_empty().then_some(())?;
         self.authority?.own_agent()
     }
@@ -815,13 +807,13 @@ pub enum SaveLevel {
     Agent,
 }
 
-pub(crate) fn immediate(conn: &mut Connection) -> rusqlite::Result<Transaction<'_>> {
+pub fn immediate(conn: &mut Connection) -> rusqlite::Result<Transaction<'_>> {
     conn.transaction_with_behavior(TransactionBehavior::Immediate)
 }
 
 /// Whether memory `id` has passed its end date: every read leaves it out,
 /// though its row is still live and holds its text's place in the category.
-pub(crate) fn has_ended(conn: &Connection, id: i64) -> rusqlite::Result<bool> {
+pub fn has_ended(conn: &Connection, id: i64) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT COALESCE(expires_at <= ?2, 0) FROM memories WHERE id = ?1",
         params![id, now_ms()],
@@ -836,7 +828,7 @@ pub(crate) fn has_ended(conn: &Connection, id: i64) -> rusqlite::Result<bool> {
 /// the reader that the memory waits for something that is over. A condition
 /// that never set an end stays while the memory has not ended, because it can
 /// still be ahead.
-pub(crate) fn renew_end(
+pub fn renew_end(
     conn: &Connection,
     id: i64,
     expiry: crate::memory_levels::Expiry,
@@ -885,7 +877,7 @@ pub fn save_at(
     save_at_as(conn, who, level, category, content, None)
 }
 
-pub(crate) fn save_at_as(
+pub fn save_at_as(
     conn: &mut Connection,
     who: &Writer,
     level: SaveLevel,
@@ -1157,7 +1149,7 @@ pub(crate) fn mutate_as(
 /// [`mutate_as`] in a write transaction the caller began, so that what it
 /// read there about the targets still holds. Commits it, or drops it when
 /// nothing is to be recorded.
-pub(crate) fn mutate_in(
+pub fn mutate_in(
     tx: Transaction<'_>,
     who: &Writer,
     change: &Change,
@@ -1462,7 +1454,7 @@ pub(crate) fn mutate_in(
 
 /// One decision for the memories' undo history: the rows before and after
 /// it, index for index (`before` may hold `None` for a row it created).
-pub(crate) struct History<'a> {
+pub struct History<'a> {
     pub key: &'a str,
     pub project: &'a str,
     /// Who decided, as the dashboard's undo history shows it: `ctx_memory`
@@ -1483,7 +1475,7 @@ pub(crate) struct History<'a> {
 /// the shape the plugin's history applier writes and restores
 /// (`makeMemoryHistoryDecision`, `recordMemoryHistoryDecision`), and return
 /// the decision for the journal.
-pub(crate) fn record_history(tx: &Transaction, history: &History<'_>) -> rusqlite::Result<Value> {
+pub fn record_history(tx: &Transaction, history: &History<'_>) -> rusqlite::Result<Value> {
     let multiple = history.after.len() > 1;
     let rows: Vec<Value> = history
         .after
@@ -1566,10 +1558,6 @@ mod merge_end_tests;
 mod merge_safety_tests;
 
 #[path = "memory_writes_mapping.rs"]
-pub(crate) mod mapping;
-#[cfg(test)]
-#[path = "memory_save_ended_tests.rs"]
-pub(crate) mod save_ended_tests;
-
+pub mod mapping;
 #[path = "memory_writes_replica_ids.rs"]
 pub mod replica_ids;

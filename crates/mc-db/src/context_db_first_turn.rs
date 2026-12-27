@@ -162,7 +162,7 @@ pub struct PrintedBlock {
     pub text_end: usize,
 }
 
-pub(crate) fn join_evidence_parts(parts: &[String]) -> String {
+pub fn join_evidence_parts(parts: &[String]) -> String {
     parts.join(" / ")
 }
 
@@ -187,11 +187,11 @@ macro_rules! without {
 }
 
 /// ck-mc stores only `prompt`; the other members are the plugin's.
-pub(crate) const STAGE_REQUEST: &str = without!(
+pub const STAGE_REQUEST: &str = without!(
     "request_json",
     "'$.prompt', '$.chunk', '$.system', '$.formatInstruction', '$.toolSurface', '$.checkToolSurface'"
 );
-pub(crate) const STAGE_REPLY: &str = without!(
+pub const STAGE_REPLY: &str = without!(
     "reply_json",
     "'$.text', '$.assistantText', '$.reasoning', '$.messages', '$.completedToolCalls',
      '$.curateMemoryToolCalls', '$.meta'"
@@ -199,7 +199,7 @@ pub(crate) const STAGE_REPLY: &str = without!(
 
 /// The assignments that remove a stage's texts where `when` holds, for the
 /// update that settles it.
-pub(crate) fn clear_stage(when: &str) -> String {
+pub fn clear_stage(when: &str) -> String {
     format!(
         "request_json = CASE WHEN {when} THEN {STAGE_REQUEST} ELSE request_json END,
          reply_json = CASE WHEN {when} THEN {STAGE_REPLY} ELSE reply_json END"
@@ -208,7 +208,7 @@ pub(crate) fn clear_stage(when: &str) -> String {
 
 /// Send records whose answers were recovered after a restart and handed to
 /// the session for publication, so [`committed`] can log that recovery.
-pub(crate) fn validated() -> &'static Mutex<BTreeSet<(PathBuf, String)>> {
+pub fn validated() -> &'static Mutex<BTreeSet<(PathBuf, String)>> {
     static VALIDATED: OnceLock<Mutex<BTreeSet<(PathBuf, String)>>> = OnceLock::new();
     VALIDATED.get_or_init(Mutex::default)
 }

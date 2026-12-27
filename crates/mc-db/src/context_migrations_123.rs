@@ -6,12 +6,12 @@ use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 
 use super::{live_schema_version, moved_numbers_122, open_rollback_store};
 
-pub(crate) const VERSION: i64 = 123;
-pub(crate) const CURSOR: &str = "compartments_fts_backfill";
+pub const VERSION: i64 = 123;
+pub const CURSOR: &str = "compartments_fts_backfill";
 
 /// Old flat summaries have `content` instead of `p1`. A partly populated row
 /// may have neither but still carry a shorter tier.
-pub(crate) fn body(row: &str) -> String {
+pub fn body(row: &str) -> String {
     let columns = ["p1", "content", "p2", "p3", "p4"]
         .map(|column| format!("NULLIF(trim({row}.{column}), '')"));
     format!("COALESCE({}, '')", columns.join(", "))
@@ -19,9 +19,9 @@ pub(crate) fn body(row: &str) -> String {
 
 // Match the chat inside FTS, not after reading hits for every other chat.
 // The separators are outside hex; the final digit prevents Porter stemming.
-pub(crate) const SCOPE: &str = "'h' || hex(%h) || 'x' || hex(%s) || '0'";
+pub const SCOPE: &str = "'h' || hex(%h) || 'x' || hex(%s) || '0'";
 
-pub(crate) fn insert_values(row: &str) -> String {
+pub fn insert_values(row: &str) -> String {
     let scope = SCOPE
         .replace("%h", &format!("{row}.harness"))
         .replace("%s", &format!("{row}.session_id"));
@@ -129,8 +129,5 @@ pub fn rollback_context_123(path: &Path) -> Result<(), String> {
     tx.commit().map_err(|error| error.to_string())
 }
 
-#[cfg(test)]
-#[path = "context_migrations_123_tests.rs"]
-mod tests;
 /// A separate slot so revising the summary cannot renumber raw windows.
-pub(crate) const SUMMARY_WINDOW: usize = i32::MAX as usize;
+pub const SUMMARY_WINDOW: usize = i32::MAX as usize;

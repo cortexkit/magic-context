@@ -361,9 +361,10 @@ async fn an_integer_written_with_a_fraction_of_zero_is_read_as_that_integer() {
         .get(fake, &pack.pack, &[], far())
         .await
         .unwrap();
-    let prompts =
-        crate::summary::prompts::SummaryPrompts::from_profile(held.profile.as_ref().unwrap())
-            .unwrap();
+    let prompts = crate::memory_profile::summary_prompts::SummaryPrompts::from_profile(
+        held.profile.as_ref().unwrap(),
+    )
+    .unwrap();
     assert_eq!(prompts.seeds_per_call, 3);
 }
 

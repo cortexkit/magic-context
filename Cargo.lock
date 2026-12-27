@@ -2113,6 +2113,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "mc-db"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "cortexkit-agent-identity",
+ "cortexkit-project-identity",
+ "cortexkit-role-compaction",
+ "mc-base",
+ "mc-tokenizer",
+ "md5",
+ "regex",
+ "rusqlite",
+ "semver",
+ "serde",
+ "serde_jcs",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "mc-mock-runner"
 version = "0.1.0"
 dependencies = [
@@ -2174,6 +2198,7 @@ dependencies = [
  "futures-util",
  "iana-time-zone",
  "mc-base",
+ "mc-db",
  "mc-mock-runner",
  "mc-tokenizer",
  "md5",

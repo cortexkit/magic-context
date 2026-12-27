@@ -1,15 +1,19 @@
 use std::sync::Arc;
 
+#[cfg(test)]
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 
 use super::pack_fixtures::{build, far, legal_parts, stacked, Built, Fake};
-use super::{desk_tests, project, visibility::Reader, Loader, MemoryContext};
+#[cfg(test)]
+use super::visibility::Reader;
+use super::{desk_tests, project, Loader, MemoryContext};
+#[cfg(test)]
 use crate::context_db::ContextDb;
-use crate::memory_context::{ContextAnswer, ProjectContext};
+use crate::memory_profile::{ContextAnswer, ProjectContext};
 
-pub(crate) const PRIVATE: &str = "acme.read-visibility:matter-rules";
-pub(crate) const OPEN: &str = "acme.read-visibility:open-facts";
+pub const PRIVATE: &str = "acme.read-visibility:matter-rules";
+pub const OPEN: &str = "acme.read-visibility:open-facts";
 
 fn pack(short: &str) -> Built {
     let (mut env, mut files) = legal_parts();
@@ -39,7 +43,7 @@ fn pack(short: &str) -> Built {
     build(env, files)
 }
 
-pub(crate) async fn check_late_pack() -> MemoryContext {
+pub async fn check_late_pack() -> MemoryContext {
     context(&pack("read-visibility-head-late"), &[]).await
 }
 
@@ -49,7 +53,7 @@ fn identity(pack: &Built) -> Value {
         "publisher":{"scope":"acme"}})
 }
 
-pub(crate) fn coding_context() -> MemoryContext {
+pub fn coding_context() -> MemoryContext {
     let (mut context, _) = project::prepare(ContextAnswer::NotAnswering, None);
     context.project_id = Some("own".into());
     context.workspace_id = Some("visibility-workspace".into());
@@ -82,7 +86,7 @@ async fn context(root: &Built, dependencies: &[&Built]) -> MemoryContext {
         .await
 }
 
-pub(crate) async fn declaring_context() -> MemoryContext {
+pub async fn declaring_context() -> MemoryContext {
     let context = context(&pack("read-visibility"), &[]).await;
     assert_eq!(
         context.profile.state, "resolved",
@@ -92,7 +96,7 @@ pub(crate) async fn declaring_context() -> MemoryContext {
     context
 }
 
-pub(crate) async fn coding_child_context() -> MemoryContext {
+pub async fn coding_child_context() -> MemoryContext {
     let mut child = stacked(
         "visibility-coding-child",
         "1.0.0",
@@ -110,6 +114,7 @@ pub(crate) async fn coding_child_context() -> MemoryContext {
     context
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn namespace_collision_refuses_the_second_name_and_names_both() {
     let first = pack("visibility-alias-refusal");
@@ -131,6 +136,7 @@ async fn namespace_collision_refuses_the_second_name_and_names_both() {
     );
 }
 
+#[cfg(test)]
 fn allows(conn: &Connection, reader: &Reader, id: &str, sensitive: bool) -> bool {
     conn.prepare_cached("SELECT mc_memory_visible(?1, ?2, ?3)")
         .unwrap()
@@ -138,6 +144,7 @@ fn allows(conn: &Connection, reader: &Reader, id: &str, sensitive: bool) -> bool
         .unwrap()
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn a_checked_parent_grants_access_but_a_stored_leaf_does_not() {
     let parent = pack("read-visibility");
@@ -156,6 +163,7 @@ async fn a_checked_parent_grants_access_but_a_stored_leaf_does_not() {
     assert!(!allows(&conn, &reader, OPEN, true));
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn loaded_namespaces_open_only_declared_open_categories() {
     let conn = ContextDb::fresh_in_memory();

@@ -162,6 +162,6 @@ pub fn class(key: &str) -> Option<Class> {
     })
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[path = "retire/metadata_test_guard.rs"]
 pub mod test_guard;

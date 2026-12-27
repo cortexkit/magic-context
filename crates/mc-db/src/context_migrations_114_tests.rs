@@ -1,7 +1,9 @@
 //! Migration 114 (`session_agent`) and its offline rollback.
 
 use super::*;
-use crate::context_db::{live_schema_version, ContextDb, FRESH_SCHEMA};
+#[cfg(test)]
+use crate::context_db::ContextDb;
+use crate::context_db::{live_schema_version, FRESH_SCHEMA};
 
 #[test]
 fn checkpoint_flush_readback_for_context_schema_rollback_openers() {
@@ -19,7 +21,7 @@ fn checkpoint_flush_readback_for_context_schema_rollback_openers() {
 
 /// A store at schema version 113, made as the module made one before
 /// migration 114.
-pub(crate) fn store_at_113(path: &std::path::Path) -> Connection {
+pub fn store_at_113(path: &std::path::Path) -> Connection {
     let mut conn = Connection::open(path).unwrap();
     conn.execute_batch(&FRESH_SCHEMA.replace(":applied_at", "0"))
         .unwrap();
@@ -28,7 +30,7 @@ pub(crate) fn store_at_113(path: &std::path::Path) -> Connection {
     conn
 }
 
-pub(crate) fn store_at_114(path: &Path) -> Connection {
+pub fn store_at_114(path: &Path) -> Connection {
     let mut conn = store_at_113(path);
     upgrade_113_to_114(&mut conn);
     conn
@@ -39,7 +41,7 @@ fn upgrade_113_to_114(conn: &mut Connection) {
 }
 
 /// Keep the seeded data while preparing a schema-114 rollback fixture.
-pub(crate) fn discard_empty_import_tables(path: &Path) {
+pub fn discard_empty_import_tables(path: &Path) {
     crate::context_db::rollback_context_123(path).unwrap();
     crate::context_db::rollback_context_122(path).unwrap();
     crate::context_db::rollback_context_121(path).unwrap();
@@ -50,11 +52,12 @@ pub(crate) fn discard_empty_import_tables(path: &Path) {
     Connection::open(path)
         .unwrap()
         .execute_batch(include_str!(
-            "../tests/fixtures/context-114-from-current.sql"
+            "../../mc-module/tests/fixtures/context-114-from-current.sql"
         ))
         .unwrap();
 }
 
+#[cfg(test)]
 fn has_table(conn: &Connection) -> bool {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'session_agent')",
@@ -66,6 +69,7 @@ fn has_table(conn: &Connection) -> bool {
 
 /// A store shaped like a long-lived one: several sessions with summaries,
 /// tags and searchable messages, and project memories.
+#[cfg(test)]
 fn populate(conn: &Connection, sessions: i64, tags_per_session: i64) {
     conn.execute(
         "WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < ?1),
@@ -89,6 +93,7 @@ fn populate(conn: &Connection, sessions: i64, tags_per_session: i64) {
     .unwrap();
 }
 
+#[cfg(test)]
 fn rows(conn: &Connection) -> Vec<String> {
     conn.prepare(
         "SELECT json_array('c', id, session_id, harness, sequence, title, content) FROM compartments
@@ -104,6 +109,7 @@ fn rows(conn: &Connection) -> Vec<String> {
     .unwrap()
 }
 
+#[cfg(test)]
 fn schema(conn: &Connection) -> Vec<String> {
     conn.prepare("SELECT type || ' ' || name FROM sqlite_schema ORDER BY 1")
         .unwrap()
@@ -386,38 +392,11 @@ fn rollback_114_refuses_the_wrong_version_or_a_missing_table() {
     assert_eq!(live_schema_version(&conn).unwrap(), 114);
 }
 
-#[test]
-fn rollback_114_clears_the_retire_mark_from_the_stored_memory_contexts() {
-    use cortexkit_role_compaction::read::SessionRef;
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("sessions.db");
-    let store = crate::store::Store::open(&path).unwrap();
-    let marked = SessionRef::new("r", "pi", "gone");
-    let plain = SessionRef::new("r", "pi", "live");
-    let mut context: crate::memory_profile::MemoryContext = serde_json::from_value(
-        serde_json::json!({"profile": {"state": "resolved"}, "stamp": null}),
-    )
-    .unwrap();
-    store.keep_memory_context(&plain, context.clone());
-    context.agent_gone = true;
-    store.keep_memory_context(&marked, context);
-    drop(store);
-    assert_eq!(crate::store::rollback_agent_gone(&path).unwrap(), 1);
-    let store = crate::store::Store::open(&path).unwrap();
-    assert!(!store.memory_context(&marked).unwrap().agent_gone);
-    assert!(!store.memory_context(&plain).unwrap().agent_gone);
-    // A missing store is nothing to roll back.
-    assert_eq!(
-        crate::store::rollback_agent_gone(&dir.path().join("absent.db")).unwrap(),
-        0
-    );
-}
-
 /// The tables of later versions that the fence of this build (the triggers
 /// that keep writes off chats a retire is deleting) reads or covers. A store
 /// at 114 with a fence got it from the build of its time, whose fence did not
 /// know them; they let this build raise its own fence there in a test.
-pub(crate) fn add_later_tables(conn: &Connection) {
+pub fn add_later_tables(conn: &Connection) {
     conn.execute_batch(
         "CREATE TABLE session_moved_numbers (session_id TEXT, harness TEXT, memories TEXT, notes TEXT)",
     )

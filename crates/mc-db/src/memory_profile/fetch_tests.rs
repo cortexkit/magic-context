@@ -4,27 +4,36 @@
 //! wait runs on tokio's paused clock, so no test depends on elapsed time.
 
 use std::sync::Arc;
+#[cfg(test)]
 use std::time::Duration;
 
+#[cfg(test)]
 use serde_json::{json, Value};
+#[cfg(test)]
 use tokio::time::Instant;
 
 use super::*;
-use crate::memory_pack_service::entorhinal_packs::{decode, member_request};
+#[cfg(test)]
 use crate::memory_profile::pack_fixtures::{
-    build, built_as_is, compiled, compiled_at, far, legal, legal_parts, Built, Fake, NoReads,
+    build, built_as_is, compiled, compiled_at, legal, legal_parts, NoReads,
 };
+use crate::memory_profile::pack_fixtures::{far, Built, Fake};
 
-fn loader() -> Arc<Loader> {
+pub fn loader() -> Arc<Loader> {
     Arc::default()
 }
 
-async fn load(loader: &Arc<Loader>, fake: &Arc<Fake>, pack: &Built, closure: &[&Built]) -> Outcome {
+pub async fn load(
+    loader: &Arc<Loader>,
+    fake: &Arc<Fake>,
+    pack: &Built,
+    closure: &[&Built],
+) -> Outcome {
     let closure: Vec<PackRef> = closure.iter().map(|built| built.pack.clone()).collect();
     loader.get(fake.clone(), &pack.pack, &closure, far()).await
 }
 
-fn failure(outcome: Outcome) -> Failure {
+pub fn failure(outcome: Outcome) -> Failure {
     match outcome {
         Ok(_) => panic!("the pack loaded"),
         Err(failure) => failure,
@@ -32,11 +41,13 @@ fn failure(outcome: Outcome) -> Failure {
 }
 
 /// The first prompt file of the legal fixture, and its bytes.
+#[cfg(test)]
 fn legal_file() -> (String, Vec<u8>) {
     let (_, files) = legal_parts();
     files.into_iter().next().unwrap()
 }
 
+#[cfg(test)]
 #[tokio::test(start_paused = true)]
 async fn another_publishers_pack_loads_whole_from_its_bytes() {
     let pack = legal(|_| {});
@@ -52,6 +63,7 @@ async fn another_publishers_pack_loads_whole_from_its_bytes() {
     assert!(loader.held(pack.id()).is_some());
 }
 
+#[cfg(test)]
 #[tokio::test(start_paused = true)]
 async fn a_compiled_pack_is_never_read() {
     let loader = loader();
@@ -68,6 +80,7 @@ async fn a_compiled_pack_is_never_read() {
     }
 }
 
+#[cfg(test)]
 #[tokio::test(start_paused = true)]
 async fn every_failed_check_keeps_nothing_and_names_what_failed() {
     let (path, bytes) = legal_file();
@@ -183,6 +196,7 @@ async fn every_failed_check_keeps_nothing_and_names_what_failed() {
     }
 }
 
+#[cfg(test)]
 #[tokio::test(start_paused = true)]
 async fn a_load_cut_after_any_file_keeps_nothing_and_the_next_starts_clean() {
     for pack in [legal(|_| {}), compiled_at(1, "1.3.0")] {
@@ -217,6 +231,7 @@ async fn a_load_cut_after_any_file_keeps_nothing_and_the_next_starts_clean() {
 }
 
 /// A pack whose manifest lists `sizes` as files, with no other change.
+#[cfg(test)]
 fn declaring(sizes: &[u64]) -> Built {
     let (mut env, files) = legal_parts();
     env["files"] = sizes
@@ -227,6 +242,7 @@ fn declaring(sizes: &[u64]) -> Built {
     built_as_is(env, files)
 }
 
+#[cfg(test)]
 #[tokio::test(start_paused = true)]
 async fn limits_are_refused_one_past_and_not_at_the_limit_before_any_file_is_read() {
     let mib = 1024 * 1024;
@@ -266,6 +282,7 @@ async fn limits_are_refused_one_past_and_not_at_the_limit_before_any_file_is_rea
     }
 }
 
+#[cfg(test)]
 #[tokio::test(start_paused = true)]
 async fn an_oversized_manifest_is_refused_at_its_first_page() {
     let pack = legal(|_| {});
@@ -276,6 +293,7 @@ async fn an_oversized_manifest_is_refused_at_its_first_page() {
     assert_eq!(fake.read_count(), 1);
 }
 
+#[cfg(test)]
 #[tokio::test(start_paused = true)]
 async fn files_are_read_in_pages_by_offset() {
     let pack = legal(|_| {});
@@ -286,6 +304,7 @@ async fn files_are_read_in_pages_by_offset() {
     assert_eq!(fake.reads_of(&path).len(), bytes.len().div_ceil(100));
 }
 
+#[cfg(test)]
 #[tokio::test(start_paused = true)]
 async fn at_most_eight_files_are_read_at_a_time() {
     let pack = compiled_at(1, "1.3.0");
@@ -300,6 +319,7 @@ async fn at_most_eight_files_are_read_at_a_time() {
     );
 }
 
+#[cfg(test)]
 #[tokio::test(start_paused = true)]
 async fn one_load_per_pack_and_a_later_caller_joins_it() {
     let pack = legal(|_| {});
@@ -314,6 +334,7 @@ async fn one_load_per_pack_and_a_later_caller_joins_it() {
     assert_eq!(fake.reads_of("ck.json").len(), 1);
 }
 
+#[cfg(test)]
 #[tokio::test(start_paused = true)]
 async fn a_parent_comes_from_the_compiled_packs_then_from_the_packs_sent_along() {
     let loader = loader();
@@ -352,82 +373,7 @@ async fn a_parent_comes_from_the_compiled_packs_then_from_the_packs_sent_along()
     );
 }
 
-fn recorded(case: &str) -> Value {
-    let records: Vec<Value> = serde_json::from_str(include_str!(
-        "../../testdata/entorhinal-catalog/catalog-member-v1/records.json"
-    ))
-    .unwrap();
-    records.into_iter().find(|r| r["case"] == case).unwrap()
-}
-
-#[test]
-fn entorhinals_recorded_member_replies_decode() {
-    let reply = |case| {
-        recorded(case)["reply_bytes"]
-            .as_str()
-            .unwrap()
-            .as_bytes()
-            .to_vec()
-    };
-    assert_eq!(
-        decode(&reply("whole_member")),
-        Ok(Chunk {
-            bytes: b"Read me.\n".to_vec(),
-            offset: 0,
-            total: 9
-        })
-    );
-    assert_eq!(
-        decode(&reply("member_chunk")),
-        Ok(Chunk {
-            bytes: b"me".to_vec(),
-            offset: 5,
-            total: 9
-        })
-    );
-    for code in ["member_not_found", "catalog_consumer_required"] {
-        assert_eq!(decode(&reply(code)), Err(ReadError::Refused(code.into())));
-    }
-    // The module's request for a page is the recorded one, byte for byte.
-    let chunk = recorded("member_chunk");
-    let request = chunk["request_bytes"].as_str().unwrap();
-    let params: Value = serde_json::from_str(request).unwrap();
-    let ours = member_request(
-        params["params"]["archive_sha256"].as_str().unwrap(),
-        "guides/brief.md",
-        5,
-        2,
-    );
-    assert_eq!(serde_json::to_string(&ours).unwrap(), request);
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_final_refusal_is_not_retried_and_a_new_load_waits_a_minute() {
-    let from_samples =
-        |case| decode(recorded(case)["reply_bytes"].as_str().unwrap().as_bytes()).unwrap_err();
-    for error in [
-        from_samples("member_not_found"),
-        from_samples("catalog_consumer_required"),
-        ReadError::Refused("version_tombstoned".into()),
-        ReadError::Refused("blob_corrupt".into()),
-        ReadError::Refused("a_code_this_build_does_not_know".into()),
-    ] {
-        let pack = legal(|_| {});
-        let fake = Fake::serving(&[&pack]);
-        fake.always("ck.json", error.clone());
-        let loader = loader();
-        let failure = failure(load(&loader, &fake, &pack, &[]).await);
-        assert!(!failure.retried, "{error:?}");
-        assert_eq!(fake.read_count(), 1, "{error:?}: tried once");
-        tokio::time::sleep(REFUSED_FOR - Duration::from_millis(1)).await;
-        assert_eq!(load(&loader, &fake, &pack, &[]).await.unwrap_err(), failure);
-        assert_eq!(fake.read_count(), 1, "{error:?}: remembered for a minute");
-        tokio::time::sleep(Duration::from_millis(1)).await;
-        fake.heal("ck.json");
-        load(&loader, &fake, &pack, &[]).await.unwrap();
-    }
-}
-
+#[cfg(test)]
 #[tokio::test(start_paused = true)]
 async fn a_read_that_may_succeed_later_is_retried_with_growing_pauses() {
     for error in [
@@ -445,6 +391,7 @@ async fn a_read_that_may_succeed_later_is_retried_with_growing_pauses() {
     }
 }
 
+#[cfg(test)]
 #[tokio::test(start_paused = true)]
 async fn a_retried_load_stops_once_nobody_waits_and_leaves_no_refusal() {
     let pack = legal(|_| {});
@@ -473,6 +420,7 @@ async fn a_retried_load_stops_once_nobody_waits_and_leaves_no_refusal() {
     assert_eq!(fake.reads_of("ck.json").len(), 3);
 }
 
+#[cfg(test)]
 #[tokio::test(start_paused = true)]
 async fn a_caller_waits_no_longer_than_its_deadline() {
     let pack = legal(|_| {});
@@ -496,6 +444,7 @@ async fn a_caller_waits_no_longer_than_its_deadline() {
 /// Own parts and chains count together towards the limit. A pack built on
 /// the compiled base holds two entries: its own part and its chain, which
 /// keeps the part in memory while it is held.
+#[cfg(test)]
 #[tokio::test(start_paused = true)]
 async fn the_least_recently_used_pack_goes_first_but_never_one_in_use() {
     let loader = loader();
@@ -518,6 +467,7 @@ async fn the_least_recently_used_pack_goes_first_but_never_one_in_use() {
     }
     drop(in_use);
 }
+#[cfg(test)]
 #[tokio::test(start_paused = true)]
 async fn a_pack_with_a_title_loads_like_the_pack_without_one() {
     let loader = loader();
@@ -538,6 +488,7 @@ async fn a_pack_with_a_title_loads_like_the_pack_without_one() {
     }
 }
 
+#[cfg(test)]
 #[tokio::test(start_paused = true)]
 async fn a_pack_with_a_bad_title_is_refused() {
     let loader = loader();
@@ -551,6 +502,7 @@ async fn a_pack_with_a_bad_title_is_refused() {
         assert_eq!(failed.code, "profile_schema_invalid", "{name}");
     }
 }
+#[cfg(test)]
 #[tokio::test(start_paused = true)]
 async fn a_pack_with_a_version_past_the_safe_integer_is_refused() {
     // The pin's shape is checked before anything is read, so a version
@@ -563,6 +515,7 @@ async fn a_pack_with_a_version_past_the_safe_integer_is_refused() {
     assert_eq!(failed.code, "identity_invalid");
     assert_eq!(fake.read_count(), 0);
 }
+#[cfg(test)]
 #[tokio::test(start_paused = true)]
 async fn a_pack_with_a_forked_from_loads_like_the_pack_without_one() {
     let loader = loader();
@@ -582,6 +535,7 @@ async fn a_pack_with_a_forked_from_loads_like_the_pack_without_one() {
     assert_eq!(profile.body, body);
 }
 
+#[cfg(test)]
 #[tokio::test(start_paused = true)]
 async fn a_pack_with_a_bad_forked_from_is_refused() {
     let loader = loader();

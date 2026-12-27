@@ -6,7 +6,7 @@ use rusqlite::{params, Connection};
 
 use super::*;
 
-const PLUGIN_SCHEMA: &str = include_str!("../testdata/context-schema.sql");
+const PLUGIN_SCHEMA: &str = include_str!("../../mc-module/testdata/context-schema.sql");
 
 /// The store as the module left it at 110, with a memory and a docs
 /// proposal in it.

@@ -4,14 +4,19 @@
 //! map gets its index on `fts_rowid`, every row stays as it was, and
 //! nothing already in the store is queued to send.
 
-use rusqlite::{params, Connection};
+#[cfg(test)]
+use rusqlite::params;
+use rusqlite::Connection;
 
+#[cfg(test)]
 use super::*;
 
-const PLUGIN_SCHEMA: &str = include_str!("../testdata/context-schema.sql");
+#[cfg(test)]
+const PLUGIN_SCHEMA: &str = include_str!("../../mc-module/testdata/context-schema.sql");
 
 /// The store as the module left it at 111: memories, an observation, a
 /// primer, file mappings and links, and the Engram sync's rows.
+#[cfg(test)]
 fn populated_store_at_111() -> Connection {
     let mut conn =
         crate::sqlite_checkpoint::open_context(":memory:".as_ref(), Default::default()).unwrap();
@@ -55,7 +60,7 @@ fn populated_store_at_111() -> Connection {
     conn
 }
 
-fn objects(conn: &Connection) -> Vec<(String, String)> {
+pub fn objects(conn: &Connection) -> Vec<(String, String)> {
     conn.prepare(
         "SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name",
     )
@@ -68,6 +73,7 @@ fn objects(conn: &Connection) -> Vec<(String, String)> {
 
 /// Every row of `table` as quoted values, without the columns migration
 /// 112 adds.
+#[cfg(test)]
 fn rows(conn: &Connection, table: &str) -> Vec<String> {
     let columns: Vec<String> = conn
         .prepare(&format!(
@@ -93,6 +99,7 @@ fn rows(conn: &Connection, table: &str) -> Vec<String> {
         .unwrap()
 }
 
+#[cfg(test)]
 #[test]
 fn migration_112_adds_replication_drops_the_engram_sync_and_keeps_every_row() {
     let mut conn = populated_store_at_111();
@@ -215,6 +222,7 @@ fn migration_112_adds_replication_drops_the_engram_sync_and_keeps_every_row() {
     );
 }
 
+#[cfg(test)]
 #[test]
 fn after_migration_112_a_change_to_an_existing_row_is_captured_once() {
     let mut conn = populated_store_at_111();
@@ -234,41 +242,4 @@ fn after_migration_112_a_change_to_an_existing_row_is_captured_once() {
         .unwrap();
     // Never sent, so still creates at the revisions the rows had.
     assert_eq!(queued, ["memory:1@3:create", "primer:1@1:create"]);
-}
-
-#[test]
-fn a_store_ck_mc_creates_has_the_replication_tables_and_no_engram_sync() {
-    let dir = tempfile::tempdir().unwrap();
-    let db =
-        crate::context_db::ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
-    let (version, names) = db.with_connection(|conn| {
-        (
-            crate::context_db::live_schema_version(conn).unwrap(),
-            objects(conn)
-                .into_iter()
-                .map(|(_, name)| name)
-                .collect::<Vec<_>>(),
-        )
-    });
-    assert_eq!(version, i64::from(SCHEMA_VERSION));
-    assert!(names.iter().any(|name| name == "replica_outbox"));
-    assert!(names
-        .iter()
-        .any(|name| name == "idx_message_fts_rowid_map_fts_rowid"));
-    assert!(names.iter().any(|name| name == "memories_replica_au"));
-    assert!(!names
-        .iter()
-        .any(|name| name == "memory_ops" || name == "memory_sync_state"));
-    // Each store ck-mc creates forms its global ids under a store id of its own.
-    let other = tempfile::tempdir().unwrap();
-    let second =
-        crate::context_db::ContextDb::create_for_tests(&other.path().join("context.db")).unwrap();
-    let ids: Vec<String> = [&db, &second]
-        .iter()
-        .map(|db| {
-            db.with_connection(|conn| crate::replica::store_id(conn))
-                .unwrap()
-        })
-        .collect();
-    assert_ne!(ids[0], ids[1]);
 }

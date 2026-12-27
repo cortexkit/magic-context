@@ -2,7 +2,7 @@ use super::*;
 use crate::context_db::ContextDb;
 
 /// The files in the folder of copies beside `context_db`, with what is in them.
-pub(crate) fn copies(context_db: &Path) -> Vec<Value> {
+pub fn copies(context_db: &Path) -> Vec<Value> {
     let Ok(entries) = std::fs::read_dir(folder(context_db)) else {
         return Vec::new();
     };
@@ -15,16 +15,16 @@ pub(crate) fn copies(context_db: &Path) -> Vec<Value> {
 }
 
 /// Make every copy fail until [`allow`].
-pub(crate) fn refuse(context_db: &Path) {
+pub fn refuse(context_db: &Path) {
     std::fs::write(folder(context_db), "a file where the folder has to be").unwrap();
 }
 
-pub(crate) fn allow(context_db: &Path) {
+pub fn allow(context_db: &Path) {
     std::fs::remove_file(folder(context_db)).unwrap();
 }
 
 /// The file of a copy of one summary of the chat, whose row is gone again.
-pub(crate) fn copy_of(db: &ContextDb, harness: &str, session: &str) -> PathBuf {
+pub fn copy_of(db: &ContextDb, harness: &str, session: &str) -> PathBuf {
     db.with_connection(|conn| {
         conn.execute(
             "INSERT INTO compartments (session_id, harness, sequence, start_message, end_message,
@@ -43,14 +43,14 @@ pub(crate) fn copy_of(db: &ContextDb, harness: &str, session: &str) -> PathBuf {
     })
 }
 
-fn store() -> (tempfile::TempDir, ContextDb) {
+pub fn store() -> (tempfile::TempDir, ContextDb) {
     let dir = tempfile::tempdir().unwrap();
     let db = ContextDb::create_for_tests(&dir.path().join("mc.db")).unwrap();
     (dir, db)
 }
 
 /// Give the chat a row in `mc.db`, so that it is not gone.
-fn known(db: &ContextDb, harness: &str, session: &str) {
+pub fn known(db: &ContextDb, harness: &str, session: &str) {
     db.with_connection(|conn| {
         conn.execute(
             "INSERT INTO session_projects (session_id, harness, project_path, updated_at)
@@ -61,6 +61,7 @@ fn known(db: &ContextDb, harness: &str, session: &str) {
     .unwrap();
 }
 
+#[cfg(test)]
 #[test]
 fn a_copy_holds_every_value_with_the_type_the_store_has() {
     let (_dir, db) = store();
@@ -100,6 +101,7 @@ fn a_copy_holds_every_value_with_the_type_the_store_has() {
 }
 
 #[cfg(unix)]
+#[cfg(test)]
 #[test]
 fn only_the_owner_can_read_a_copy() {
     use std::os::unix::fs::PermissionsExt;
@@ -113,6 +115,7 @@ fn only_the_owner_can_read_a_copy() {
 
 /// A copied summary whose replacement was not stored is copied again by the
 /// next try. A later damage of the same chat is another event.
+#[cfg(test)]
 #[test]
 fn a_second_try_writes_the_same_file_and_a_second_damage_another() {
     let (_dir, db) = store();
@@ -137,6 +140,7 @@ fn a_second_try_writes_the_same_file_and_a_second_damage_another() {
     });
 }
 
+#[cfg(test)]
 #[test]
 fn removing_a_chats_copies_leaves_those_of_others() {
     let (_dir, db) = store();
@@ -156,49 +160,4 @@ fn removing_a_chats_copies_leaves_those_of_others() {
     remove(&db.path, None, "s-2").unwrap();
     assert!(!folder(&db.path).exists(), "an empty folder goes too");
     remove(&db.path, None, "s-2").unwrap();
-}
-
-#[test]
-fn a_start_deletes_only_the_copies_of_chats_that_are_gone() {
-    let (_dir, db) = store();
-    let gone = copy_of(&db, "pi", "gone");
-    let here = copy_of(&db, "pi", "here");
-    known(&db, "pi", "here");
-    let unfinished = here.with_file_name(".unfinished.json.1.2.0.tmp");
-    std::fs::write(&unfinished, "words of the chat").unwrap();
-    // The rows of a chat that went on under another harness have its new name.
-    let moved = copy_of(&db, "pi", "before");
-    known(&db, "broca", "after");
-    let record = json!({
-        "version": 3, "state": "moved", "source_runner_entries": true,
-        "source_harness": "pi", "source_session": "before",
-        "runner": "broca", "harness": "broca", "session": "after",
-    })
-    .to_string();
-    db.with_connection(|conn| {
-        for (harness, session) in [("pi", "before"), ("broca", "after")] {
-            conn.execute(
-                "INSERT INTO schema_migrations_meta(key, value) VALUES (?1, ?2)",
-                [crate::move_in::fence_key(harness, session), record.clone()],
-            )
-            .unwrap();
-        }
-    });
-
-    sweep(&db.path, crate::start::damaged_chat_gone);
-    assert!(!gone.exists());
-    assert!(!unfinished.exists());
-    assert!(here.exists());
-    assert!(moved.exists(), "the chat goes on");
-
-    db.with_connection(|conn| {
-        conn.execute(
-            "DELETE FROM session_projects WHERE session_id = 'after'",
-            [],
-        )
-    })
-    .unwrap();
-    sweep(&db.path, crate::start::damaged_chat_gone);
-    assert!(!moved.exists());
-    assert!(here.exists());
 }

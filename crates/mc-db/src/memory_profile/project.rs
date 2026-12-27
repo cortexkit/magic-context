@@ -20,7 +20,7 @@ pub(crate) const NOT_HERE: &str = "This session's memory pack is not on this com
 /// A checked chain, retained while a chat or a run uses it. Compare the
 /// merged profile's digest rather than which cache entry supplied its bytes.
 #[derive(Clone, Debug)]
-pub(crate) struct Loaded(Arc<Held>);
+pub struct Loaded(Arc<Held>);
 
 impl Loaded {
     pub(crate) fn profile(&self) -> Option<&Profile> {
@@ -36,7 +36,7 @@ impl PartialEq for Loaded {
 
 impl Eq for Loaded {}
 
-pub(crate) struct CatalogRequest {
+pub struct CatalogRequest {
     pack: PackRef,
     parents: Vec<PackRef>,
 }
@@ -44,7 +44,7 @@ pub(crate) struct CatalogRequest {
 impl CatalogRequest {
     /// Until the full chain is available, this context does not admit new
     /// memories. Neither the loading label nor the checked bytes are stored.
-    pub(crate) async fn finish(
+    pub async fn finish(
         &self,
         mut context: MemoryContext,
         loader: &Arc<Loader>,
@@ -68,7 +68,7 @@ impl CatalogRequest {
 
 /// Construct the compiled/default or provisional outcome without any I/O.
 /// Only a matching stamped project may apply the folder record.
-pub(crate) fn prepare(
+pub fn prepare(
     project: ContextAnswer<ProjectContext>,
     stamped_project: Option<&str>,
 ) -> (MemoryContext, Option<CatalogRequest>) {
@@ -147,7 +147,7 @@ fn is_record(context: &MemoryContext) -> bool {
     context.profile.resolution.as_deref() == Some(RECORD)
 }
 
-pub(crate) fn origin(context: &MemoryContext) -> Option<&str> {
+pub fn origin(context: &MemoryContext) -> Option<&str> {
     is_record(context).then_some(())?;
     context.profile.pin.as_ref()?.get("origin")?.as_str()
 }
@@ -193,7 +193,7 @@ fn apply_loaded(context: &mut MemoryContext, held: Arc<Held>) {
 /// Hydrate a resolved row from the exact checked chain in this process only.
 /// The manifest hash identifies the catalog root; the merged profile digest
 /// also identifies the version of every parent that was used in the row.
-pub(crate) fn attach_loaded(context: &mut MemoryContext, loader: &Loader) {
+pub fn attach_loaded(context: &mut MemoryContext, loader: &Loader) {
     if origin(context) != Some("catalog") || context.profile.state != "resolved" {
         return;
     }

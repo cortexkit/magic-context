@@ -72,7 +72,7 @@ pub fn transactions() -> Transactions {
 /// One write transaction of the mover's write loop, which changed `rows`
 /// rows and held the write lock for `elapsed`.
 #[track_caller]
-pub(crate) fn transaction(phase: &str, rows: u64, elapsed: Duration) {
+pub fn transaction(phase: &str, rows: u64, elapsed: Duration) {
     if let Some(recorder) = TRANSACTIONS.lock().unwrap().as_ref() {
         recorder.0.lock().unwrap().push(Transaction {
             phase: phase.to_owned(),
@@ -87,7 +87,7 @@ pub(crate) fn transaction(phase: &str, rows: u64, elapsed: Duration) {
 }
 
 impl Timing {
-    pub(super) fn install(connection: &mut Connection) -> rusqlite::Result<Self> {
+    pub fn install(connection: &mut Connection) -> rusqlite::Result<Self> {
         let completions = Arc::new(AtomicU64::new(0));
         let commits = completions.clone();
         connection.commit_hook(Some(move || {

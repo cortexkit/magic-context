@@ -1,6 +1,6 @@
 use super::*;
 
-pub(crate) const TABLES: [&str; 4] = [
+pub const TABLES: [&str; 4] = [
     "mc_import_decisions",
     "mc_import_origins",
     "mc_import_records",
@@ -9,7 +9,7 @@ pub(crate) const TABLES: [&str; 4] = [
 
 pub(super) type SchemaRow = (String, String, String, Option<String>, i64);
 
-pub(super) fn schema(conn: &Connection) -> Vec<SchemaRow> {
+pub fn schema(conn: &Connection) -> Vec<SchemaRow> {
     conn.prepare("SELECT type, tbl_name, name, sql, rootpage FROM sqlite_schema ORDER BY name")
         .unwrap()
         .query_map([], |row| {
@@ -26,7 +26,7 @@ pub(super) fn schema(conn: &Connection) -> Vec<SchemaRow> {
         .unwrap()
 }
 
-pub(super) fn read_rows(conn: &Connection, sql: &str) -> Vec<Vec<rusqlite::types::Value>> {
+pub fn read_rows(conn: &Connection, sql: &str) -> Vec<Vec<rusqlite::types::Value>> {
     let mut statement = conn.prepare(sql).unwrap();
     let columns = statement.column_count();
     statement
@@ -36,6 +36,7 @@ pub(super) fn read_rows(conn: &Connection, sql: &str) -> Vec<Vec<rusqlite::types
         .unwrap()
 }
 
+#[cfg(test)]
 #[test]
 fn migration_115_only_adds_import_tables_and_its_ledger_row() {
     let dir = tempfile::tempdir().unwrap();
@@ -88,6 +89,7 @@ fn migration_115_only_adds_import_tables_and_its_ledger_row() {
     }
 }
 
+#[cfg(test)]
 #[test]
 fn import_keys_are_unique_and_the_replica_does_not_capture_import_rows() {
     let dir = tempfile::tempdir().unwrap();
@@ -139,6 +141,7 @@ fn import_keys_are_unique_and_the_replica_does_not_capture_import_rows() {
     assert_eq!(queued, 0);
 }
 
+#[cfg(test)]
 #[test]
 fn import_completion_time_is_set_with_done() {
     let dir = tempfile::tempdir().unwrap();
@@ -175,17 +178,18 @@ fn import_completion_time_is_set_with_done() {
     );
 }
 
-pub(crate) fn upgrade_114_to_115(conn: &mut Connection) -> Result<(), String> {
+pub fn upgrade_114_to_115(conn: &mut Connection) -> Result<(), String> {
     assert_eq!(upgrade_through(conn, 114, 115)?, 115);
     Ok(())
 }
 
-pub(super) fn store_at_115(path: &Path) -> Connection {
+pub fn store_at_115(path: &Path) -> Connection {
     let mut conn = tests_114::store_at_114(path);
     upgrade_114_to_115(&mut conn).unwrap();
     conn
 }
 
+#[cfg(test)]
 #[test]
 fn rollback_115_restores_the_114_schema_and_keeps_imported_rows() {
     for imported in [false, true] {
@@ -255,6 +259,7 @@ fn rollback_115_restores_the_114_schema_and_keeps_imported_rows() {
     }
 }
 
+#[cfg(test)]
 #[test]
 fn rollback_115_names_all_non_done_records_even_with_consent() {
     let dir = tempfile::tempdir().unwrap();
@@ -292,6 +297,7 @@ fn rollback_115_names_all_non_done_records_even_with_consent() {
     assert_eq!(read_rows(&conn, "SELECT * FROM mc_import_records").len(), 4);
 }
 
+#[cfg(test)]
 #[test]
 fn rollback_115_requires_consent_for_bookkeeping_without_chat_records() {
     for sql in [
@@ -313,6 +319,7 @@ fn rollback_115_requires_consent_for_bookkeeping_without_chat_records() {
     }
 }
 
+#[cfg(test)]
 #[test]
 fn rollback_115_failure_after_drop_leaves_a_usable_115_store() {
     let dir = tempfile::tempdir().unwrap();
@@ -339,6 +346,7 @@ fn rollback_115_failure_after_drop_leaves_a_usable_115_store() {
     assert_eq!(read_rows(&conn, "SELECT * FROM mc_import_replies"), replies);
 }
 
+#[cfg(test)]
 #[test]
 fn rollback_115_write_refuses_a_serving_module_or_a_sqlite_writer() {
     let dir = tempfile::tempdir().unwrap();
@@ -363,6 +371,7 @@ fn rollback_115_write_refuses_a_serving_module_or_a_sqlite_writer() {
     rollback_context_115(&path).unwrap();
 }
 
+#[cfg(test)]
 #[test]
 fn rollback_115_refuses_the_wrong_version_or_an_incomplete_schema() {
     let dir = tempfile::tempdir().unwrap();

@@ -150,7 +150,7 @@ const CAP: &str = "Uploads are capped at 10 MB.";
 fn sources_and_an_ended_repeat(conn: &mut Connection) -> ([i64; 2], i64) {
     let sources = ["The size cap is 5 MB.", "There is a size cap."].map(|text| memory(conn, text));
     let ended = memory(conn, CAP);
-    crate::memory_writes::save_ended_tests::keeper_ends(
+    crate::db_joined_tests::save_ended_tests::keeper_ends(
         conn,
         ended,
         "The new gateway ships",
@@ -180,7 +180,8 @@ fn a_revision_that_repeats_an_ended_memory_shows_it_in_place_of_the_sources() {
         );
         assert_eq!(end(&conn, ended), None, "{action}");
         assert_eq!(stored(&conn, ended), (CAP.into(), "active".into(), 3));
-        let read = crate::memory_writes::save_ended_tests::shown(&conn, PROJECT, "uploads capped");
+        let read =
+            crate::db_joined_tests::save_ended_tests::shown(&conn, PROJECT, "uploads capped");
         assert_eq!(read.matches(CAP).count(), 2, "{action}: {read}");
         assert!(!read.contains("until:"), "{action}: {read}");
         assert!(!read.contains("The size cap is 5 MB."), "{action}: {read}");
@@ -437,7 +438,7 @@ fn a_fact_whose_memory_has_ended_shows_it_again() {
 /// again holds without the condition, also when it states an end of its own.
 #[test]
 fn a_fact_shown_again_no_longer_names_the_end_that_passed() {
-    use crate::memory_writes::save_ended_tests::{keeper_ends, shown};
+    use crate::db_joined_tests::save_ended_tests::{keeper_ends, shown};
     let text = "Uploads are capped at 5 MB.";
     for date in [None, Some("2090-05-01")] {
         let mut conn = crate::context_db::ContextDb::fresh_in_memory();

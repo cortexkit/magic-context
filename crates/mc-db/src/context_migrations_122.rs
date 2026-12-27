@@ -8,12 +8,12 @@ use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 use super::{live_schema_version, open_rollback_store, storage_names_121};
 
 pub(crate) const VERSION: i64 = 122;
-pub(crate) const TABLE: &str = "session_moved_numbers";
+pub const TABLE: &str = "session_moved_numbers";
 
 /// One key for each Engram session ref to discard after an erase, in the
 /// shared metadata table: a project removal or `chat.erase` has no
 /// `retire_chats` row to keep them in.
-pub(crate) const ERASED_DISCARD_PREFIX: &str = "engram_discard:";
+pub const ERASED_DISCARD_PREFIX: &str = "engram_discard:";
 
 pub(super) fn upgrade(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch(&format!(
@@ -102,6 +102,6 @@ pub fn rollback_context_122(path: &Path) -> Result<GivenUp, String> {
     Ok(given_up)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[path = "context_migrations_122_tests.rs"]
-mod tests;
+pub mod tests;

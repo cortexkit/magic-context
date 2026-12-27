@@ -10,7 +10,7 @@ description = "Magic Context as a compaction provider for llm-runners (ck-mc)."
 
 [features]
 # Opt-in measurement for the ignored large-store lock-budget test.
-context-db-timing = ["rusqlite/hooks", "mc-base/context-db-timing"]
+context-db-timing = ["rusqlite/hooks", "mc-base/context-db-timing", "mc-db/context-db-timing"]
 # Opt-in CPU attribution; ordinary builds compile the spans away.
 notice-cost-timing = ["mc-base/notice-cost-timing"]
 # Serve agent-data moves by default. Off, a release build never serves
@@ -31,13 +31,14 @@ memory-replica = []
 # nothing. No build turns it on yet: it waits until the daemon supports
 # converting old settings files, and then turns on in one build together with
 # ck-mc's own conversion.
-managed-settings = ["dep:subc-config", "dep:subc-jsonc"]
+managed-settings = ["dep:subc-config", "dep:subc-jsonc", "mc-db/managed-settings"]
 # Opt-in heap attribution for the `heap_profile` test (allocation sites with
 # backtraces). Only that test target requires it; no build of ck-mc turns it on.
 heap-profile = ["dep:dhat"]
 
 [dependencies]
 mc-base = { workspace = true }
+mc-db = { workspace = true }
 # The heap profiler behind `heap-profile`.
 dhat = { version = "0.3.3", optional = true }
 chrono = { workspace = true }
@@ -71,15 +72,14 @@ cortexkit-tokens = { workspace = true }
 rusqlite = { workspace = true, features = ["backup", "functions", "hooks"] }
 tempfile = { workspace = true }
 sha2 = { workspace = true }
-md5 = "0.7"
+md5 = { workspace = true }
 base64 = "0.22"
 # The memory mural's PNG encoding (zlib), pure Rust.
 miniz_oxide = "0.8"
 # The memory mural draws a cue character its font lacks as the character's
 # compatibility decomposition (an accented letter as its base letter).
 unicode-normalization = "0.1.24"
-# tool.catalog answers are RFC 8785 canonical JSON, byte for byte.
-serde_jcs = "0.2"
+serde_jcs = { workspace = true }
 # Model tool calls and the edit to a person's message come through these
 # published contracts, each on a route of its own.
 cortexkit-role-tool-provider = { workspace = true }
@@ -92,12 +92,9 @@ cortexkit-role-budget = "=0.1.23"
 cortexkit-role-agent-data = "=0.4.2"
 cortexkit-role-user-commands = "=0.1.8"
 # Search query embeddings: one HTTPS POST per explicit search, no redirects.
-# A session's memory context comes from Entorhinal, in these
-# published request and reply types.
-cortexkit-agent-identity = "=0.2.1"
-cortexkit-project-identity = "=0.1.7"
-# Profile versions compare as semantic versions.
-semver = "1"
+cortexkit-agent-identity = { workspace = true }
+cortexkit-project-identity = { workspace = true }
+semver = { workspace = true }
 reqwest = { workspace = true }
 rustls = { workspace = true }
 # The module publishes its bus events itself, as Plexus does (`bus.rs`): a
@@ -116,7 +113,7 @@ cortexkit-claustrum-client = "=0.22.3"
 # Used directly for the bus events that carry a payload and replica traffic.
 async-nats = { version = "0.50", default-features = false, features = ["jetstream"] }
 futures-util = { workspace = true }
-async-trait = "0.1"
+async-trait = { workspace = true }
 # Credential tokens are wiped from memory when dropped.
 zeroize = "1"
 # Catalog and rate reply types without enabling serde_json's arbitrary_precision feature.
@@ -137,6 +134,7 @@ windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem", "Win32
 
 [dev-dependencies]
 mc-base = { workspace = true, features = ["test-support"] }
+mc-db = { workspace = true, features = ["test-support"] }
 cortexkit-log-manifest = "=0.3.1"
 cortexkit-role-tool-provider-conformance = "=0.15.50"
 rusqlite = { workspace = true, features = ["trace"] }

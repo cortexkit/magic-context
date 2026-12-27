@@ -28,27 +28,27 @@ const SAMPLES: [(&str, &str, bool); 4] = [
 fn sample(file: &str) -> Value {
     let text = match file {
         "check.json" => {
-            include_str!("../../testdata/entorhinal-catalog/catalog-consumer-v1/check.json")
+            include_str!("../../../mc-module/testdata/entorhinal-catalog/catalog-consumer-v1/check.json")
         }
         "check-agent.json" => {
-            include_str!("../../testdata/entorhinal-catalog/catalog-consumer-v1/check-agent.json")
+            include_str!("../../../mc-module/testdata/entorhinal-catalog/catalog-consumer-v1/check-agent.json")
         }
         "prefetch.json" => {
-            include_str!("../../testdata/entorhinal-catalog/catalog-consumer-v1/prefetch.json")
+            include_str!("../../../mc-module/testdata/entorhinal-catalog/catalog-consumer-v1/prefetch.json")
         }
         "prefetch-agent.json" => {
             include_str!(
-                "../../testdata/entorhinal-catalog/catalog-consumer-v1/prefetch-agent.json"
+                "../../../mc-module/testdata/entorhinal-catalog/catalog-consumer-v1/prefetch-agent.json"
             )
         }
         "check-memory-dependency.json" => include_str!(
-            "../../testdata/entorhinal-catalog/catalog-consumer-v1/check-memory-dependency.json"
+            "../../../mc-module/testdata/entorhinal-catalog/catalog-consumer-v1/check-memory-dependency.json"
         ),
         "prefetch-memory-dependency.json" => include_str!(
-            "../../testdata/entorhinal-catalog/catalog-consumer-v1/prefetch-memory-dependency.json"
+            "../../../mc-module/testdata/entorhinal-catalog/catalog-consumer-v1/prefetch-memory-dependency.json"
         ),
         "prefetch-refused.json" => include_str!(
-            "../../testdata/entorhinal-catalog/catalog-consumer-v1/prefetch-refused.json"
+            "../../../mc-module/testdata/entorhinal-catalog/catalog-consumer-v1/prefetch-refused.json"
         ),
         other => panic!("no sample {other}"),
     };

@@ -2,13 +2,12 @@ use std::path::Path;
 
 use rusqlite::{Connection, OpenFlags};
 
+#[cfg(test)]
 use super::{check_rollback_context_118, rollback_context_118};
+#[cfg(test)]
 use crate::context_db::ContextDb;
 
-#[path = "rehearsal_migration_118_tests.rs"]
-mod rehearsal;
-
-fn store_117(path: &Path) -> Connection {
+pub fn store_117(path: &Path) -> Connection {
     use super::super::{upgrade_through, PLUGIN_SCHEMA_VERSION};
     let mut conn = crate::sqlite_checkpoint::open_context(path, OpenFlags::default()).unwrap();
     conn.execute_batch(&crate::context_db::FRESH_SCHEMA.replace(":applied_at", "0"))
@@ -20,7 +19,7 @@ fn store_117(path: &Path) -> Connection {
     conn
 }
 
-fn insert(conn: &Connection, level: &str, owner: &str) -> i64 {
+pub fn insert(conn: &Connection, level: &str, owner: &str) -> i64 {
     conn.execute(
         "INSERT INTO memories (level, owner_id, category, origin_category, content,
              normalized_hash, first_seen_at, created_at, updated_at, last_seen_at)
@@ -31,6 +30,7 @@ fn insert(conn: &Connection, level: &str, owner: &str) -> i64 {
     conn.last_insert_rowid()
 }
 
+#[cfg(test)]
 fn queued(conn: &Connection) -> Vec<(i64, String)> {
     conn.prepare(
         "SELECT local_id, change FROM replica_outbox WHERE state <> 'published' ORDER BY id",
@@ -42,6 +42,7 @@ fn queued(conn: &Connection) -> Vec<(i64, String)> {
     .unwrap()
 }
 
+#[cfg(test)]
 #[test]
 fn a_fresh_store_captures_agent_memories() {
     let conn = ContextDb::fresh_in_memory();
@@ -61,6 +62,7 @@ fn a_fresh_store_captures_agent_memories() {
     assert_eq!(queued(&conn), [(agent, "create".into())]);
 }
 
+#[cfg(test)]
 #[test]
 fn schema_118_backfills_agent_memories_without_rejoining_or_requeuing_other_owners() {
     let dir = tempfile::tempdir().unwrap();
@@ -101,6 +103,7 @@ fn schema_118_backfills_agent_memories_without_rejoining_or_requeuing_other_owne
     }
 }
 
+#[cfg(test)]
 #[test]
 fn rollback_118_drops_only_queued_agent_sends_and_restores_the_117_capture_rules() {
     let dir = tempfile::tempdir().unwrap();

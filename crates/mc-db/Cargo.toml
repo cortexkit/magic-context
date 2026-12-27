@@ -1,0 +1,44 @@
+[package]
+name = "mc-db"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[features]
+context-db-timing = ["mc-base/context-db-timing"]
+managed-settings = []
+test-support = ["dep:tempfile", "mc-base/test-support", "rusqlite/trace"]
+
+[dependencies]
+async-trait = { workspace = true }
+cortexkit-agent-identity = { workspace = true }
+cortexkit-project-identity = { workspace = true }
+cortexkit-role-compaction = { workspace = true }
+mc-base = { workspace = true }
+mc-tokenizer = { workspace = true }
+md5 = { workspace = true }
+regex = { workspace = true }
+rusqlite = { workspace = true, features = ["backup", "functions", "hooks"] }
+semver = { workspace = true }
+serde = { workspace = true }
+serde_jcs = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { workspace = true, optional = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[target.'cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))'.dependencies]
+# sha2 0.10 uses an Arm chip's SHA-256 instructions only with `asm`; on x86-64
+# it finds them by itself. Windows can't assemble the feature's sources.
+sha2 = { workspace = true, features = ["asm"] }
+
+[dev-dependencies]
+mc-base = { workspace = true, features = ["test-support"] }
+rusqlite = { workspace = true, features = ["trace"] }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem"] }

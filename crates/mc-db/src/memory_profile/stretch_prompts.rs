@@ -1,16 +1,19 @@
 use std::sync::LazyLock;
 
-pub(crate) const SYSTEM: &str = include_str!("stretch-prompts/system.md");
-pub(crate) const FIRST: &str = include_str!("stretch-prompts/first-message.md");
-pub(crate) const SHORTEN: &str = include_str!("stretch-prompts/shorten.md");
+pub const SYSTEM: &str =
+    include_str!("../../../mc-module/src/memory_profile/stretch-prompts/system.md");
+pub const FIRST: &str =
+    include_str!("../../../mc-module/src/memory_profile/stretch-prompts/first-message.md");
+pub const SHORTEN: &str =
+    include_str!("../../../mc-module/src/memory_profile/stretch-prompts/shorten.md");
 
 /// Raise this when a prompt change should write every stored stretch text again once.
 /// Leave it alone for wording fixes that should only affect future writes.
-pub(crate) const STRETCH_PROMPT_EPOCH: u64 = 2;
+pub const STRETCH_PROMPT_EPOCH: u64 = 2;
 
 /// The base profile's stretch prompts are bundled privately by ck-mc, not
 /// read from installed memory profile packages.
-pub(crate) fn stretch_prompts() -> (&'static str, &'static str, &'static str) {
+pub fn stretch_prompts() -> (&'static str, &'static str, &'static str) {
     static USER: LazyLock<(String, String)> = LazyLock::new(|| {
         (
             FIRST.replace("{{ summaries }}", "⟦summaries⟧"),

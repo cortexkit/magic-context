@@ -61,7 +61,7 @@ pub(crate) const MAX_FILES: usize = 256;
 pub(crate) const MAX_TOTAL_BYTES: u64 = 4 * 1024 * 1024;
 /// Most bytes one file of a pack may hold. Entorhinal also serves at most
 /// this many bytes per read.
-pub(crate) const MAX_FILE_BYTES: u64 = 1024 * 1024;
+pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
 /// Most file reads of one load in flight at a time.
 pub(crate) const PARALLEL_READS: usize = 8;
 /// Most loads reading at a time in the whole module. A load waiting for its
@@ -85,7 +85,7 @@ pub(crate) const MAX_RETRY: Duration = Duration::from_secs(60);
 pub(crate) const REPORT_AFTER: Duration = Duration::from_secs(5 * 60);
 /// How long a final failure is remembered: a new load of the same pack starts
 /// only after it.
-pub(crate) const REFUSED_FOR: Duration = Duration::from_secs(60);
+pub const REFUSED_FOR: Duration = Duration::from_secs(60);
 
 /// Whether `name` is a package name: `@scope/name`, both parts lowercase
 /// kebab-case, at most [`MAX_NAME_BYTES`].
@@ -162,7 +162,7 @@ fn bounded(mut reason: String) -> String {
 
 /// A pack's exact identity, as Entorhinal pins it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(crate) struct PackId {
+pub struct PackId {
     pub name: String,
     pub version: String,
     pub manifest_sha256: String,
@@ -181,7 +181,7 @@ impl PackId {
 
 /// Where a pack's bytes are: its identity and the archive its files are in.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct PackRef {
+pub struct PackRef {
     pub id: PackId,
     pub archive_sha256: String,
 }
@@ -199,7 +199,7 @@ impl PackRef {
 
 /// One piece of a file, as Entorhinal serves it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Chunk {
+pub struct Chunk {
     pub bytes: Vec<u8>,
     pub offset: u64,
     /// The whole file's length.
@@ -208,7 +208,7 @@ pub(crate) struct Chunk {
 
 /// Why a read got no bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ReadError {
+pub enum ReadError {
     /// Entorhinal answered with a refusal code.
     Refused(String),
     /// Nothing usable came back: the link is down, the call timed out, or
@@ -249,7 +249,7 @@ impl ReadError {
 /// Where the loader reads pack bytes from: Entorhinal in the module, a fake
 /// in tests.
 #[async_trait::async_trait]
-pub(crate) trait PackSource: Send + Sync {
+pub trait PackSource: Send + Sync {
     /// At most `length` bytes of the file at `path` in the archive
     /// `archive_sha256`, from `offset`. `ck.json` is read this way too.
     async fn member(
@@ -265,7 +265,7 @@ pub(crate) trait PackSource: Send + Sync {
 /// sentence for a person, naming the pack, the file or the limit concerned,
 /// and quoting only names that passed their grammar.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Failure {
+pub struct Failure {
     pub code: String,
     pub reason: String,
     /// The load ended on a read that may succeed later.
@@ -374,7 +374,7 @@ impl Failure {
 /// profile that chain loads to. The own parts of the read packs stay held
 /// while it is.
 #[derive(Debug)]
-pub(crate) struct Held {
+pub struct Held {
     pub chain: Vec<Package>,
     pub profile: Option<Profile>,
     /// The own parts of the read packs in the chain, kept in memory with it
@@ -592,7 +592,7 @@ impl State {
 /// it was itself sent with, and runs the checks of the whole chain. So what
 /// a request is answered depends only on its own pack and what it was sent
 /// with, never on another request that ran before or beside it.
-pub(crate) struct Loader {
+pub struct Loader {
     state: Mutex<State>,
     /// One place per load reading at a time, in the whole module.
     slots: Arc<Semaphore>,
@@ -628,7 +628,7 @@ impl Loader {
     /// no checks of its own chain. A caller that treats every package of
     /// `closure` as checked must call `get` for each of them itself, as
     /// `consumer::load_all` does for every package of a request.
-    pub(crate) async fn get(
+    pub async fn get(
         self: &Arc<Self>,
         source: Arc<dyn PackSource>,
         pack: &PackRef,
@@ -673,8 +673,8 @@ impl Loader {
 
     /// The chain of `pack` held for exactly this pin, the most recently
     /// used if several are. Compiled packs are never held.
-    #[cfg(test)]
-    pub(crate) fn held(&self, id: &PackId) -> Option<Arc<Held>> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn held(&self, id: &PackId) -> Option<Arc<Held>> {
         self.held_matching(id, None)
     }
 
@@ -714,7 +714,7 @@ impl Loader {
     /// lets go of what it held while it answered, so once no request runs
     /// the loader holds at most [`MAX_HELD`] entries besides those a chat
     /// still uses.
-    pub(crate) fn trim(&self) {
+    pub fn trim(&self) {
         evict(&mut self.lock().held);
     }
 
@@ -1639,9 +1639,9 @@ fn render_tasks(profile: &Profile) -> Result<(), TaskDocument> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[path = "fetch_tests.rs"]
-mod tests;
+pub mod tests;
 
 #[cfg(test)]
 #[path = "fetch_bounds_tests.rs"]
@@ -1651,6 +1651,6 @@ mod bounds_tests;
 #[path = "fetch_loop_tests.rs"]
 mod loop_tests;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[path = "fetch_render_tests.rs"]
-mod render_tests;
+pub mod render_tests;

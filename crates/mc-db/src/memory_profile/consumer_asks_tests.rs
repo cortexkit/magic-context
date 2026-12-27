@@ -275,46 +275,46 @@ const PACK: &str = "@example/memory-project-pack";
 const REPLACES_SAMPLES: [(&str, &str, Option<&str>, &[bool]); 7] = [
     (
         "first-install",
-        include_str!("../../testdata/mc-memory-pack-asks-v1/upstream/first-install.json"),
+        include_str!("../../../mc-module/testdata/mc-memory-pack-asks-v1/upstream/first-install.json"),
         None,
         &[true],
     ),
     (
         "update",
-        include_str!("../../testdata/mc-memory-pack-asks-v1/upstream/update.json"),
+        include_str!("../../../mc-module/testdata/mc-memory-pack-asks-v1/upstream/update.json"),
         None,
         &[false],
     ),
     (
         "present-dependency",
-        include_str!("../../testdata/mc-memory-pack-asks-v1/upstream/present-dependency.json"),
+        include_str!("../../../mc-module/testdata/mc-memory-pack-asks-v1/upstream/present-dependency.json"),
         None,
         &[true],
     ),
     (
         "update-without-capability",
         include_str!(
-            "../../testdata/mc-memory-pack-asks-v1/upstream/update-without-capability.json"
+            "../../../mc-module/testdata/mc-memory-pack-asks-v1/upstream/update-without-capability.json"
         ),
         None,
         &[true],
     ),
     (
         "null-update",
-        include_str!("../../testdata/mc-memory-pack-asks-v1/upstream/null-update.json"),
+        include_str!("../../../mc-module/testdata/mc-memory-pack-asks-v1/upstream/null-update.json"),
         None,
         &[false],
     ),
     (
         "replaces-mismatch",
-        include_str!("../../testdata/mc-memory-pack-asks-v1/upstream/replaces-mismatch.json"),
+        include_str!("../../../mc-module/testdata/mc-memory-pack-asks-v1/upstream/replaces-mismatch.json"),
         Some("replaces_mismatch"),
         &[],
     ),
     (
         "replaced-package-unavailable",
         include_str!(
-            "../../testdata/mc-memory-pack-asks-v1/upstream/replaced-package-unavailable.json"
+            "../../../mc-module/testdata/mc-memory-pack-asks-v1/upstream/replaced-package-unavailable.json"
         ),
         Some("replaced_package_unavailable"),
         &[],
@@ -469,7 +469,7 @@ async fn asks_check_replays_the_direct_entorhinal_replaces_requests() {
 
 fn automatic_example(old: &Built, new: &Built) -> (Value, String) {
     let sample = exchange(include_str!(
-        "../../testdata/mc-memory-pack-asks-v1/upstream/memory-profile-package-asks.json"
+        "../../../mc-module/testdata/mc-memory-pack-asks-v1/upstream/memory-profile-package-asks.json"
     ));
     assert_eq!(sample["case"], "consumer-automatic");
     let mut req = request(&sample);
@@ -561,7 +561,7 @@ async fn asks_check_recorded_exchanges() {
     let bytes = format!("{}\n", serde_json::to_string_pretty(&samples).unwrap());
     if std::env::var_os("MC_WRITE_PACK_ASKS_VECTORS").is_some() {
         std::fs::write(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../mc-module"))
                 .join(SAMPLES)
                 .join("exchanges.json"),
             bytes,
@@ -570,7 +570,7 @@ async fn asks_check_recorded_exchanges() {
     } else {
         assert_eq!(
             bytes,
-            include_str!("../../testdata/mc-memory-pack-asks-v1/exchanges.json")
+            include_str!("../../../mc-module/testdata/mc-memory-pack-asks-v1/exchanges.json")
         );
     }
 }

@@ -8,7 +8,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use crate::context_migrations::storage_names_121::{CLEANUP_DONE, DEFERRED, DEFERRED_END, SCAN};
 use crate::storage_name::StorageId;
 
-pub(crate) const SCANNED: &str = "scanned";
+pub const SCANNED: &str = "scanned";
 
 /// One generation for a single ck-mc process's index writers and readers.
 /// The schema fence keeps older plugin hosts from writing the store. A local
@@ -18,18 +18,18 @@ pub(crate) const SCANNED: &str = "scanned";
 /// Pair commits that can change that set with the reader's first SQLite
 /// read, so a WAL snapshot cannot cache coverage for a different generation.
 #[derive(Default)]
-pub(crate) struct IndexGeneration {
+pub struct IndexGeneration {
     generation: std::sync::Mutex<u64>,
     legacy: std::sync::Mutex<Option<LegacyIndex>>,
 }
 
 impl IndexGeneration {
-    #[cfg(test)]
-    pub(crate) fn write_in_progress(&self) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn write_in_progress(&self) -> bool {
         self.generation.try_lock().is_err()
     }
 
-    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, u64> {
+    pub fn lock(&self) -> std::sync::MutexGuard<'_, u64> {
         self.generation
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -37,11 +37,7 @@ impl IndexGeneration {
 
     /// Load the store's legacy rowids once, independently of the lock used
     /// to pair readers' generations with write commits.
-    pub(crate) fn legacy_rows(
-        &self,
-        conn: &Connection,
-        id: &StorageId,
-    ) -> rusqlite::Result<LegacyRows> {
+    pub fn legacy_rows(&self, conn: &Connection, id: &StorageId) -> rusqlite::Result<LegacyRows> {
         if cleanup_done(conn)? {
             return Ok(LegacyRows::default());
         }
@@ -56,12 +52,12 @@ impl IndexGeneration {
         Ok(index.for_chat(id))
     }
 
-    pub(crate) fn snapshot<T>(&self, read_first: impl FnOnce() -> T) -> (u64, T) {
+    pub fn snapshot<T>(&self, read_first: impl FnOnce() -> T) -> (u64, T) {
         let generation = self.lock();
         (*generation, read_first())
     }
 
-    pub(crate) fn commit(
+    pub fn commit(
         &self,
         tx: rusqlite::Transaction<'_>,
         coverage_changed: bool,
@@ -79,7 +75,7 @@ impl IndexGeneration {
 /// Above this many unmapped full-text rows the coverage proof gives up and
 /// every session keeps the unscreened query. Finding a row's session reads
 /// its stored row, and an older store can have millions of unmapped rows.
-pub(crate) const UNMAPPED_LIMIT: usize = 10_000;
+pub const UNMAPPED_LIMIT: usize = 10_000;
 
 /// Which full-text rows of the store are missing from
 /// `message_fts_rowid_map`, and whose they are, as last proven on one
@@ -118,7 +114,7 @@ enum Incomplete {
 }
 
 impl Coverage {
-    pub(crate) fn for_snapshot(&mut self, generation: u64) {
+    pub fn for_snapshot(&mut self, generation: u64) {
         self.generation = Some(generation);
     }
 
@@ -239,12 +235,12 @@ fn unmapped_sessions(conn: &Connection) -> rusqlite::Result<Incomplete> {
 
 // FTS5's content table has the chat and message number at c0 and c1. Its
 // integer primary key is the FTS rowid; the query never reads the text column.
-pub(crate) const FIND_UNPAIRED: &str = "SELECT c.id, c.c0, CAST(c.c1 AS INTEGER)
+pub const FIND_UNPAIRED: &str = "SELECT c.id, c.c0, CAST(c.c1 AS INTEGER)
     FROM message_history_fts_docsize d CROSS JOIN message_history_fts_content c
     WHERE c.id=d.id AND NOT EXISTS (SELECT 1 FROM message_fts_rowid_map m
         WHERE m.session_id=c.c0 AND m.message_ordinal=CAST(c.c1 AS INTEGER) AND m.fts_rowid=d.id)";
 
-pub(crate) fn visit_strict_unpaired(
+pub fn visit_strict_unpaired(
     conn: &Connection,
     held: bool,
     limit: i64,
@@ -291,13 +287,13 @@ const STILL_UNMAPPED: &str = "rowid=?1 AND session_id=?2 AND CAST(message_ordina
         WHERE session_id=?2 AND message_ordinal=?3 AND fts_rowid=?1)";
 
 #[derive(Default)]
-pub(crate) struct LegacyIndex(HashMap<StorageId, LegacyRows>);
+pub struct LegacyIndex(HashMap<StorageId, LegacyRows>);
 
 impl LegacyIndex {
     /// Once the paired writers are running, a legacy row can disappear or
     /// get a map entry. A move or import can temporarily unpair more rows,
     /// but its hold stays in place until it has paired them again.
-    pub(crate) fn read(conn: &Connection) -> rusqlite::Result<Self> {
+    pub fn read(conn: &Connection) -> rusqlite::Result<Self> {
         let read = conn.unchecked_transaction()?;
         let mut sessions: HashMap<String, Vec<(i64, i64)>> = HashMap::new();
         visit_strict_unpaired(&read, false, i64::MAX, |row| {
@@ -333,12 +329,12 @@ impl LegacyIndex {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct LegacyRows(Arc<[(i64, i64)]>);
+pub struct LegacyRows(Arc<[(i64, i64)]>);
 
 impl LegacyRows {
     /// Ignore stale candidates before truncation uses the count to decide
     /// whether to queue another batch. The write still rechecks each row.
-    pub(crate) fn truncation_page(
+    pub fn truncation_page(
         &self,
         conn: &Connection,
         chat: &StorageId,
@@ -364,13 +360,13 @@ impl LegacyRows {
         Ok(Self(rows.into()))
     }
 
-    pub(crate) fn has_after(&self, through: i64) -> bool {
+    pub fn has_after(&self, through: i64) -> bool {
         self.0.last().is_some_and(|&(number, _)| number > through)
     }
 
     /// Delete only rows still belonging to this chat and number. A paged
     /// truncate can carry the rest into its next discovery.
-    pub(crate) fn delete(
+    pub fn delete(
         &self,
         conn: &Connection,
         chat: &StorageId,
@@ -394,7 +390,7 @@ impl LegacyRows {
     }
 }
 
-pub(crate) fn cleanup_done(conn: &Connection) -> rusqlite::Result<bool> {
+pub fn cleanup_done(conn: &Connection) -> rusqlite::Result<bool> {
     conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM schema_migrations_meta WHERE key=?1)")?
         .query_row([CLEANUP_DONE], |row| row.get(0))
 }
@@ -420,7 +416,7 @@ pub(crate) fn deferred_rowids(conn: &Connection) -> rusqlite::Result<Vec<i64>> {
     .collect()
 }
 
-pub(crate) fn meta(conn: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
+pub fn meta(conn: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
     conn.prepare_cached("SELECT value FROM schema_migrations_meta WHERE key=?1")?
         .query_row([key], |r| r.get(0))
         .optional()

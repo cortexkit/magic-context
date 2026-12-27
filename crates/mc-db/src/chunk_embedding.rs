@@ -4,11 +4,11 @@
 
 use sha2::{Digest, Sha256};
 
-pub(crate) use crate::context_migrations::summary_search_123::SUMMARY_WINDOW;
+pub use crate::context_migrations::summary_search_123::SUMMARY_WINDOW;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct Window {
+pub struct Window {
     pub window_index: usize,
     pub start_ordinal: i64,
     pub end_ordinal: i64,
@@ -17,7 +17,7 @@ pub(crate) struct Window {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
-pub(crate) struct FtsRow {
+pub struct FtsRow {
     pub ordinal: i64,
     pub role: String,
     pub content: String,
@@ -33,7 +33,7 @@ fn trim(text: &str) -> &str {
     text.trim_matches(js_space)
 }
 
-pub(crate) fn canonical_text(rows: &[FtsRow]) -> String {
+pub fn canonical_text(rows: &[FtsRow]) -> String {
     let mut lines = Vec::new();
     let mut current: Option<(char, i64, i64, Vec<String>)> = None;
     let flush = |current: &mut Option<(char, i64, i64, Vec<String>)>, lines: &mut Vec<String>| {
@@ -75,7 +75,7 @@ pub(crate) fn canonical_text(rows: &[FtsRow]) -> String {
     lines.join("\n")
 }
 
-pub(crate) fn summary_fallback(title: &str, p1: &str, content: &str) -> String {
+pub fn summary_fallback(title: &str, p1: &str, content: &str) -> String {
     let body = if trim(p1).is_empty() { content } else { p1 };
     [trim(title), trim(body)]
         .into_iter()
@@ -110,7 +110,7 @@ fn window(text: String, start: i64, end: i64, index: usize) -> Window {
 
 /// Fit the title and body into one window. Summary text can quote numbered
 /// lines, but those aren't ordinal boundaries of this window.
-pub(crate) fn summary_window(
+pub fn summary_window(
     text: &str,
     start: i64,
     end: i64,
@@ -146,7 +146,7 @@ pub(crate) fn summary_window(
     (!prefix.is_empty()).then(|| window(prefix.to_owned(), start, end, index))
 }
 
-pub(crate) fn windows(text: &str, start: i64, end: i64, max_tokens: u64) -> Option<Vec<Window>> {
+pub fn windows(text: &str, start: i64, end: i64, max_tokens: u64) -> Option<Vec<Window>> {
     use mc_tokenizer::estimate_tokens as tokens;
     let lines: Vec<_> = text
         .split('\n')

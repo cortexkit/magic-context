@@ -19,8 +19,11 @@ use std::time::Instant;
 
 use rusqlite::Connection;
 
-use super::{check_rollback_context_118, insert, rollback_context_118, store_117};
 use crate::context_db::live_schema_version;
+use crate::context_migrations::agent_replica_118::{
+    check_rollback_context_118, rollback_context_118,
+    tests::{insert, store_117},
+};
 use crate::rehearsal_test_support::{guarded_copy, plain_file, sidecar_of, SIDECARS};
 use crate::sqlite_checkpoint::immutable;
 

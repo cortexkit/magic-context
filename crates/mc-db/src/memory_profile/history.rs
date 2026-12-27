@@ -2,11 +2,11 @@ use std::sync::LazyLock;
 
 use serde::Deserialize;
 
-pub(crate) const BUNDLED: &str = include_str!("history.json");
+pub const BUNDLED: &str = include_str!("../../../mc-module/src/memory_profile/history.json");
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct HistorySettings {
+pub struct HistorySettings {
     pub target_tokens: u64,
     pub threshold: f64,
     pub title_weight: f64,
@@ -18,7 +18,7 @@ pub(crate) struct HistorySettings {
 /// History's product defaults. The profile package format is a published
 /// contract; these numbers are not part of it, so ck-mc bundles them with
 /// its profile loader instead of accepting them from installed profiles.
-pub(crate) fn history_settings() -> &'static HistorySettings {
+pub fn history_settings() -> &'static HistorySettings {
     static SETTINGS: LazyLock<HistorySettings> =
         LazyLock::new(|| parse(BUNDLED).expect("invalid bundled history profile defaults"));
     &SETTINGS

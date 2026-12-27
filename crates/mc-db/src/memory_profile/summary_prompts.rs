@@ -61,7 +61,7 @@ impl WorkspaceRule {
 
 /// The text of one of Magic Context's own frames (`frames/`), without the
 /// newline that ends its file.
-pub(crate) fn frame(name: &str) -> &'static str {
+pub fn frame(name: &str) -> &'static str {
     let (_, text) = FRAMES
         .iter()
         .find(|(full, _)| *full == name)
@@ -71,7 +71,7 @@ pub(crate) fn frame(name: &str) -> &'static str {
 
 /// Replace each runtime marker `⟦name⟧` in `template` with its value, in one
 /// pass, so a value that looks like a marker stays as written.
-pub(crate) fn fill(template: &str, values: &[(&str, &str)]) -> String {
+pub fn fill(template: &str, values: &[(&str, &str)]) -> String {
     let mut out = String::with_capacity(template.len());
     let mut rest = template;
     while let Some(start) = rest.find('⟦') {
@@ -101,7 +101,7 @@ pub(crate) fn fill(template: &str, values: &[(&str, &str)]) -> String {
 /// The stretch child uses the same base system text in both turns. Its
 /// messages substitute either the exact stretch input or the over-limit list.
 #[allow(dead_code)] // Used by the background stretch writer.
-pub(crate) struct StretchPrompts {
+pub struct StretchPrompts {
     pub system: &'static str,
     first: &'static str,
     shorten: &'static str,
@@ -109,7 +109,7 @@ pub(crate) struct StretchPrompts {
 
 #[allow(dead_code)]
 impl StretchPrompts {
-    pub(crate) fn bundled() -> Self {
+    pub fn bundled() -> Self {
         let (system, first, shorten) = crate::memory_profile::stretch_prompts();
         Self {
             system,
@@ -118,18 +118,18 @@ impl StretchPrompts {
         }
     }
 
-    pub(crate) fn first(&self, input: &str) -> String {
+    pub fn first(&self, input: &str) -> String {
         fill(self.first, &[("summaries", input)])
     }
 
-    pub(crate) fn shorten(&self, over: &str) -> String {
+    pub fn shorten(&self, over: &str) -> String {
         fill(self.shorten, &[("over", over)])
     }
 }
 
 #[derive(Debug, PartialEq, Eq)]
 // Tests change a copy of the texts to show what a changed text changes.
-#[cfg_attr(test, derive(Clone))]
+#[cfg_attr(any(test, feature = "test-support"), derive(Clone))]
 pub struct SummaryPrompts {
     /// The profile digest the texts were rendered from.
     pub digest: String,
@@ -231,26 +231,28 @@ impl SummaryPrompts {
 
     /// The bundled coding profile's texts, which every test without a memory
     /// context runs with.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn bundled() -> Arc<Self> {
         Self::for_context(None).expect("the bundled profile renders")
     }
 
     /// The 0.49 plugin's texts, which the tests ported from the plugin
     /// compare against.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn plugin() -> Self {
-        let turn_two = include_str!("../../testdata/two-pass/turn-two.md")
+        let turn_two = include_str!("../../../mc-module/testdata/two-pass/turn-two.md")
             .replace("{{ALLOWED_FACT_IDS}}", ALLOWED_FACT_IDS);
         Self {
             digest: "plugin".into(),
-            system: include_str!("../../testdata/two-pass/system.md").into(),
-            turn_one: include_str!("../../testdata/two-pass/turn-one.md").into(),
+            system: include_str!("../../../mc-module/testdata/two-pass/system.md").into(),
+            turn_one: include_str!("../../../mc-module/testdata/two-pass/turn-one.md").into(),
             decisions_end: turn_two.len(),
             workspace_head: false,
             turn_two,
-            seeds: serde_json::from_str(include_str!("../../testdata/reference-seeds.json"))
-                .expect("parse reference-seeds.json"),
+            seeds: serde_json::from_str(include_str!(
+                "../../../mc-module/testdata/reference-seeds.json"
+            ))
+            .expect("parse reference-seeds.json"),
             seeds_per_call: 3,
             // The plugin's texts are the coding profile's, so are its categories.
             categories: crate::memory_categories::Categories::bundled().clone(),
@@ -348,8 +350,8 @@ mod tests {
         let first = SummaryPrompts::bundled();
         assert!(Arc::ptr_eq(&first, &SummaryPrompts::bundled()));
         let mut context = crate::memory_profile::resolve(
-            &crate::memory_context::ContextAnswer::NotAnswering,
-            &crate::memory_context::ContextAnswer::NotAnswering,
+            &crate::memory_profile::ContextAnswer::NotAnswering,
+            &crate::memory_profile::ContextAnswer::NotAnswering,
             &[],
         );
         assert!(Arc::ptr_eq(

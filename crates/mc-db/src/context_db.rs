@@ -23,7 +23,7 @@ pub use summary_rows::{ParsedEvent, ValidatedCompartment};
 pub mod first_turn;
 
 #[path = "context_db_join_history.rs"]
-pub(crate) mod join_history;
+pub mod join_history;
 
 #[path = "context_db_message_index.rs"]
 pub mod message_index;
@@ -59,9 +59,9 @@ pub use crate::context_migrations::{
 };
 pub use crate::sqlite_checkpoint::open_context as open_connection;
 
-pub(crate) const STORAGE_SOURCE: &str =
+pub const STORAGE_SOURCE: &str =
     include_str!("../../../packages/plugin/src/features/magic-context/storage-db.ts");
-pub(crate) const MIGRATION_SOURCE: &str =
+pub const MIGRATION_SOURCE: &str =
     include_str!("../../../packages/plugin/src/features/magic-context/migrations.ts");
 
 /// The last schema version the plugin's migrations produced: its
@@ -82,7 +82,7 @@ const FORK_VERSION_FLOOR: u32 = declared_number(
 /// The fresh schema at [`PLUGIN_SCHEMA_VERSION`], generated from the plugin's
 /// migration chain. A store ck-mc creates starts from it, then applies the
 /// module's own migrations on top.
-pub(crate) const FRESH_SCHEMA: &str = include_str!("../testdata/context-schema.sql");
+pub const FRESH_SCHEMA: &str = include_str!("../../mc-module/testdata/context-schema.sql");
 
 #[cfg(test)]
 #[path = "context_db_creation_probe.rs"]
@@ -187,23 +187,23 @@ pub struct StoredCompartment {
 
 /// The summaries a session works with: every row of it that can be decoded.
 #[derive(Debug, Default)]
-pub(crate) struct ReadableSummaries {
+pub struct ReadableSummaries {
     /// Oldest first.
-    pub(crate) rows: Vec<StoredCompartment>,
+    pub rows: Vec<StoredCompartment>,
     /// The first sequence of rows after the newest of `rows` that cannot be
     /// decoded. The session's next summary takes a sequence they hold, so
     /// storing it has to delete them.
-    pub(crate) damaged_from: Option<i64>,
+    pub damaged_from: Option<i64>,
 }
 
 /// The summaries of a session that its next one replaces: those from the
 /// given sequences on.
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Obsolete {
+pub struct Obsolete {
     /// A revert took these, and their delete failed then.
-    pub(crate) reverted_from: Option<i64>,
+    pub reverted_from: Option<i64>,
     /// These can't be decoded ([`ReadableSummaries::damaged_from`]).
-    pub(crate) damaged_from: Option<i64>,
+    pub damaged_from: Option<i64>,
 }
 
 /// A project memory, as the summarizer prompt and the history head read it.
@@ -262,12 +262,12 @@ fn shared_body(content: String, p1: Option<String>) -> (Arc<str>, Option<Arc<str
 }
 
 /// The columns [`compartment_row`] reads, in its order.
-pub(crate) const COMPARTMENT_COLUMNS: &str =
+pub const COMPARTMENT_COLUMNS: &str =
     "sequence, start_message, end_message, COALESCE(start_message_id, ''),
         COALESCE(end_message_id, ''), title, content, p1, p2, p3, p4,
         importance, episode_type, legacy, created_at";
 
-pub(crate) fn compartment_row(row: &rusqlite::Row) -> rusqlite::Result<StoredCompartment> {
+pub fn compartment_row(row: &rusqlite::Row) -> rusqlite::Result<StoredCompartment> {
     let (content, p1) = shared_body(row.get(6)?, row.get(7)?);
     Ok(StoredCompartment {
         sequence: row.get(0)?,
@@ -319,7 +319,7 @@ const NOTE_COLUMNS: &str =
     content, created_at, updated_at, anchor_ordinal, surface_condition, ready_reason, check_status";
 
 /// [`ContextDb::note_in_scope`] on a connection the caller already has.
-pub(crate) fn note_in_scope_on(
+pub fn note_in_scope_on(
     conn: &Connection,
     id: i64,
     scope: &NoteScope,
@@ -337,7 +337,7 @@ pub(crate) fn note_in_scope_on(
 }
 
 /// [`ContextDb::dismiss_notes`] in the caller's transaction.
-pub(crate) fn dismiss_notes_on(
+pub fn dismiss_notes_on(
     tx: &Connection,
     ids: &[i64],
     scope: &NoteScope,
@@ -358,7 +358,7 @@ pub(crate) fn dismiss_notes_on(
 }
 
 /// Replace a note's text. False when the scope may not change it.
-pub(crate) fn update_note_on(
+pub fn update_note_on(
     conn: &Connection,
     id: i64,
     scope: &NoteScope,
@@ -396,7 +396,7 @@ fn placeholders(count: usize) -> String {
 }
 
 /// How long a mc.db statement waits for another process's write lock.
-pub(crate) const CONTEXT_BUSY_TIMEOUT: Duration = Duration::from_millis(250);
+pub const CONTEXT_BUSY_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// The same wait for the background writer. It has a thread of its own, so
 /// nobody waits with it, and a chat whose batch fails is indexed only when its
@@ -406,7 +406,7 @@ const BACKGROUND_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// A change to rows an app page shows, published by the module's writer
 /// that made it. Each is a reload hint: reread this; nothing else changed.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum Change {
+pub enum Change {
     /// A memory of the owner was added, changed, archived, restored, deleted
     /// or re-ranked; or the owner's pending observations (the person's own
     /// memories) or candidate facts (a project's) changed.
@@ -421,14 +421,14 @@ pub(crate) enum Change {
 }
 
 impl Change {
-    pub(crate) fn project_memories(project: &str) -> Self {
+    pub fn project_memories(project: &str) -> Self {
         Self::Memories {
             level: "project".into(),
             owner: project.into(),
         }
     }
 
-    pub(crate) fn global_memories() -> Self {
+    pub fn global_memories() -> Self {
         Self::Memories {
             level: "global".into(),
             owner: "self".into(),
@@ -440,14 +440,14 @@ type ChangeNotifier = Box<dyn Fn(Change) + Send + Sync>;
 type MemoryWake = Box<dyn Fn(&str, &str) + Send + Sync>;
 
 pub struct ContextDb {
-    pub(crate) path: std::path::PathBuf,
+    pub path: std::path::PathBuf,
     connection: Mutex<Connection>,
     /// Project pack reads can finish out of order across different chats.
     /// Order only the project's turn-two releases, not each chat's pack adoption.
-    pub(crate) turn_two_pack_reads: Mutex<HashMap<String, u64>>,
+    pub turn_two_pack_reads: Mutex<HashMap<String, u64>>,
     /// In-memory startup decision: rewrite only when this build owns the marks.
     /// An unknown or newer epoch forbids rewrites: they spend money and clear marks they cannot restore.
-    pub(crate) stretch_rewrite_admission: std::sync::OnceLock<bool>,
+    pub stretch_rewrite_admission: std::sync::OnceLock<bool>,
     /// Where writers say what they changed, for the app reads' watches. Set
     /// once by the module that serves those reads; a store without one (a
     /// test, a tool) tells no one.
@@ -466,17 +466,17 @@ pub struct ContextDb {
     /// next timed round ([`crate::replica::live`]). Set once by that task;
     /// a store without one wakes no one.
     replica_wake: std::sync::OnceLock<Arc<tokio::sync::Notify>>,
-    pub(crate) join_history: join_history::Observation,
+    pub join_history: join_history::Observation,
     /// Read-only connections for searches, opened when first needed.
     readers: readers::Readers,
-    pub(crate) message_index: Arc<crate::context_db::message_index::IndexGeneration>,
-    pub(crate) diagnostics: Arc<crate::log_findings::events::Events>,
+    pub message_index: Arc<crate::context_db::message_index::IndexGeneration>,
+    pub diagnostics: Arc<crate::log_findings::events::Events>,
     /// The ids of the summary rows already logged as damaged: a session reads
     /// its summaries again after every quiet time.
     damaged_logged: Mutex<BTreeSet<i64>>,
     #[cfg(feature = "context-db-timing")]
     timing: timing::Timing,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     search_pause: Mutex<Option<SearchPausePoint>>,
 }
 
@@ -484,19 +484,19 @@ pub struct ContextDb {
 mod readers;
 
 #[path = "context_db_damaged_summaries.rs"]
-pub(crate) mod damaged_summaries;
+pub mod damaged_summaries;
 
 /// Where a test holds the next search read, inside its read transaction:
 /// the read signals `reached`, then waits for `release`.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 type SearchPausePoint = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
 
 /// A test's handle on a held search read: `reached` gets a message when the
 /// read is held, and a message on `release` (or dropping it) lets it go on.
-#[cfg(test)]
-pub(crate) struct SearchPause {
-    pub(crate) reached: std::sync::mpsc::Receiver<()>,
-    pub(crate) release: std::sync::mpsc::Sender<()>,
+#[cfg(any(test, feature = "test-support"))]
+pub struct SearchPause {
+    pub reached: std::sync::mpsc::Receiver<()>,
+    pub release: std::sync::mpsc::Sender<()>,
 }
 
 /// Start a read transaction and take its snapshot with a first read, which
@@ -522,7 +522,7 @@ const STEPS_BETWEEN_STOP_CHECKS: std::ffi::c_int = 1_000;
 /// it returned can be incomplete, and a search cut short must not pass for
 /// one that found nothing. The connection has no handler left afterwards,
 /// not even when `work` panics, and serves its next user normally.
-pub(crate) fn interrupt_when<T>(
+pub fn interrupt_when<T>(
     conn: &mut Connection,
     stop: impl Fn() -> bool + Clone + Send + 'static,
     work: impl FnOnce(&Connection) -> T,
@@ -562,7 +562,7 @@ pub mod timing;
 /// schema this build reads, so they don't count. Opening a store compares the
 /// result with [`SCHEMA_VERSION`], and a move records it in the snapshot it
 /// reads, inside the same read transaction.
-pub(crate) fn live_schema_version(connection: &Connection) -> rusqlite::Result<i64> {
+pub fn live_schema_version(connection: &Connection) -> rusqlite::Result<i64> {
     connection.query_row(
         "SELECT COALESCE(MAX(version), 0) FROM schema_migrations WHERE version < ?1",
         params![FORK_VERSION_FLOOR],
@@ -602,7 +602,7 @@ impl ContextDb {
         Self::open_writable(path, true, false, &|_| ())
     }
 
-    pub(crate) fn open_reporting(path: &Path, progress: &dyn Fn(u32)) -> Result<Self, String> {
+    pub fn open_reporting(path: &Path, progress: &dyn Fn(u32)) -> Result<Self, String> {
         Self::open_writable(path, true, false, progress)
     }
 
@@ -614,7 +614,7 @@ impl ContextDb {
 
     /// The background indexer must never change the shared store's mode. Its
     /// foreground owner establishes WAL first; a legacy mode stays retryable.
-    pub(crate) fn open_background(path: &Path) -> Result<Self, String> {
+    pub fn open_background(path: &Path) -> Result<Self, String> {
         let db = Self::open_writable(path, false, false, &|_| ())?;
         db.with_connection(|conn| {
             conn.busy_timeout(BACKGROUND_BUSY_TIMEOUT)
@@ -641,7 +641,7 @@ impl ContextDb {
             .busy_timeout(CONTEXT_BUSY_TIMEOUT)
             .map_err(|error| error.to_string())?;
         let mut connection = connection;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if establish_wal {
             connection = test_open_hooks::attach_on_open(connection, path);
         }
@@ -735,8 +735,8 @@ impl ContextDb {
                 timing::Timing::install(&mut connection).map_err(|error| error.to_string())?;
             (connection, timing)
         };
-        #[cfg(test)]
-        crate::retire::metadata::test_guard::install(&connection);
+        #[cfg(any(test, feature = "test-support"))]
+        crate::metadata_keys::test_guard::install(&connection);
         Ok(Self {
             path: path.to_owned(),
             connection: Mutex::new(connection),
@@ -753,18 +753,18 @@ impl ContextDb {
             damaged_logged: Mutex::default(),
             #[cfg(feature = "context-db-timing")]
             timing,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             search_pause: Mutex::new(None),
         })
     }
 
     /// An in-memory store at [`SCHEMA_VERSION`]: the plugin's fresh schema
     /// with the module's migrations applied, as a migrated store has it.
-    #[cfg(test)]
-    pub(crate) fn fresh_in_memory() -> Connection {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fresh_in_memory() -> Connection {
         let connection = Self::in_memory_connection().expect("in-memory store");
         crate::memory_profile::visibility::install_sql(&connection).expect("memory visibility");
-        crate::retire::metadata::test_guard::install(&connection);
+        crate::metadata_keys::test_guard::install(&connection);
         connection
     }
 
@@ -778,7 +778,7 @@ impl ContextDb {
     }
 
     /// A disposable store for bench publications, with no app or bus writers.
-    pub(crate) fn in_memory_lab() -> Result<Self, String> {
+    pub fn in_memory_lab() -> Result<Self, String> {
         Self::from_connection(Path::new(":memory:"), Self::in_memory_connection()?)
     }
 
@@ -822,6 +822,7 @@ impl ContextDb {
 
     /// Create a store with the fresh schema, for tests and throwaway runs.
     /// Refuses a path that already exists.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn create_for_tests(path: &Path) -> Result<Self, String> {
         if path.exists() {
             return Err(format!("{} already exists", path.display()));
@@ -838,27 +839,24 @@ impl ContextDb {
 
     /// Tell `notifier` about every change a writer reports from now on.
     /// Only the first call takes effect.
-    pub(crate) fn notify(&self, notifier: impl Fn(Change) + Send + Sync + 'static) {
+    pub fn notify(&self, notifier: impl Fn(Change) + Send + Sync + 'static) {
         let _ = self.notifier.set(Box::new(notifier));
     }
 
     /// Signal `wakes` with every memory change a writer reports from now on.
     /// Only the first call takes effect.
-    pub(crate) fn wake_on_memory_changes(
-        &self,
-        wakes: impl Fn(&str, &str) + Send + Sync + 'static,
-    ) {
+    pub fn wake_on_memory_changes(&self, wakes: impl Fn(&str, &str) + Send + Sync + 'static) {
         let _ = self.memory_wakes.set(Box::new(wakes));
     }
 
     /// Signal `wake` after every commit that stores a new attribution fact
     /// from now on. Only the first call takes effect.
-    pub(crate) fn wake_on_attribution_facts(&self, wake: Arc<tokio::sync::Notify>) {
+    pub fn wake_on_attribution_facts(&self, wake: Arc<tokio::sync::Notify>) {
         let _ = self.attribution_wake.set(wake);
     }
 
     /// A commit stored a new attribution fact: wake its event's publisher.
-    pub(crate) fn attribution_recorded(&self) {
+    pub fn attribution_recorded(&self) {
         if let Some(wake) = self.attribution_wake.get() {
             wake.notify_one();
         }
@@ -866,12 +864,12 @@ impl ContextDb {
 
     /// Signal `wake` with every memory change a writer reports from now on.
     /// Only the first call takes effect.
-    pub(crate) fn wake_replica_on_memory_changes(&self, wake: Arc<tokio::sync::Notify>) {
+    pub fn wake_replica_on_memory_changes(&self, wake: Arc<tokio::sync::Notify>) {
         let _ = self.replica_wake.set(wake);
     }
 
     /// A committed change can unblock a replica round without editing a memory.
-    pub(crate) fn wake_replica(&self) {
+    pub fn wake_replica(&self) {
         if let Some(wake) = self.replica_wake.get() {
             wake.notify_one();
         }
@@ -881,7 +879,7 @@ impl ContextDb {
     /// the transaction commits, so a reload reads the change. A change to an
     /// owner's memories also wakes other modules over the bus, and the
     /// replica task.
-    pub(crate) fn changed(&self, change: Change) {
+    pub fn changed(&self, change: Change) {
         if let (Change::Memories { level, owner }, Some(wakes)) = (&change, self.memory_wakes.get())
         {
             wakes(level, owner);
@@ -907,7 +905,7 @@ impl ContextDb {
     /// The session's summaries for its worker, which must not stop at one
     /// damaged row: such a row is left out and named once in the log. `Err`
     /// only when the store could not answer.
-    pub(crate) fn readable_summaries(
+    pub fn readable_summaries(
         &self,
         harness: &str,
         session: &str,
@@ -956,7 +954,7 @@ impl ContextDb {
     /// message (by ordinal) of its newest one: one indexed read, for what a
     /// command preview of a chat not in memory shows without loading every
     /// summary.
-    pub(crate) fn newest_compartment(
+    pub fn newest_compartment(
         &self,
         harness: &str,
         session: &str,
@@ -986,7 +984,7 @@ impl ContextDb {
     }
 
     /// Read stored summaries on the caller's connection and transaction.
-    pub(crate) fn read_compartments(
+    pub fn read_compartments(
         connection: &Connection,
         harness: &str,
         session: &str,
@@ -1020,7 +1018,7 @@ impl ContextDb {
 
     /// [`Self::compartments_with_sequences`] on the caller's connection and
     /// transaction.
-    pub(crate) fn read_compartments_with_sequences(
+    pub fn read_compartments_with_sequences(
         connection: &Connection,
         harness: &str,
         session: &str,
@@ -1097,7 +1095,7 @@ impl ContextDb {
     /// stay, and since a session has each sequence once, new summaries with
     /// their sequences are then not stored.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn publish_summaries_with_receipt(
+    pub fn publish_summaries_with_receipt(
         &self,
         harness: &str,
         session: &str,
@@ -1235,11 +1233,11 @@ impl ContextDb {
         apply(&mut connection)
     }
 
-    pub(crate) fn stretch_rewrites_allowed(&self) -> bool {
+    pub fn stretch_rewrites_allowed(&self) -> bool {
         self.stretch_rewrite_admission.get() == Some(&true)
     }
 
-    pub(crate) fn diagnostics_reader(path: &Path) -> Result<Connection, String> {
+    pub fn diagnostics_reader(path: &Path) -> Result<Connection, String> {
         // Unlike search, diagnoses must not fall back to the shared writer.
         readers::open(path, Duration::ZERO)
     }
@@ -1263,7 +1261,7 @@ impl ContextDb {
     /// is interrupted as soon as `stop` says so, and the connection is free
     /// again; while it still waits for a connection, it gives up its place.
     /// `None` when the search was cut short: that is not an empty result.
-    pub(crate) fn with_search_reader_until<T>(
+    pub fn with_search_reader_until<T>(
         &self,
         stop: impl Fn() -> bool + Clone + Send + 'static,
         read: impl FnOnce(&Connection, &mut crate::context_db::message_index::Coverage) -> T,
@@ -1295,7 +1293,7 @@ impl ContextDb {
         }
         Some(self.with_connection(|conn| {
             let began = conn.is_autocommit() && conn.execute_batch("BEGIN DEFERRED").is_ok();
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             self.pause_search_read();
             let value = read(
                 conn,
@@ -1311,7 +1309,7 @@ impl ContextDb {
     /// Wait until `deadline` for a search reader within the memory keeper's
     /// quota, without falling back to the shared connection. The caller bounds
     /// its SQL separately.
-    pub(crate) fn with_keeper_search_reader_until<T>(
+    pub fn with_keeper_search_reader_until<T>(
         &self,
         deadline: Instant,
         read: impl FnOnce(&mut Connection, &mut crate::context_db::message_index::Coverage) -> T,
@@ -1320,11 +1318,11 @@ impl ContextDb {
         Some(self.read_snapshot(lease, read))
     }
 
-    pub(crate) fn keeper_session_started(&self) {
+    pub fn keeper_session_started(&self) {
         self.readers.keeper_session_started();
     }
 
-    pub(crate) fn keeper_session_stopped(&self) {
+    pub fn keeper_session_stopped(&self) {
         self.readers.keeper_session_stopped();
     }
 
@@ -1351,7 +1349,7 @@ impl ContextDb {
         read: impl FnOnce(&mut Connection, &mut crate::context_db::message_index::Coverage) -> T,
     ) -> T {
         let (conn, coverage) = lease.parts();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         self.pause_search_read();
         let value = read(conn, coverage);
         if !end_read(conn) {
@@ -1361,8 +1359,8 @@ impl ContextDb {
     }
 
     /// Hold the next search read until the returned handle releases it.
-    #[cfg(test)]
-    pub(crate) fn pause_next_search_read(&self) -> SearchPause {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn pause_next_search_read(&self) -> SearchPause {
         let (reached_tx, reached) = std::sync::mpsc::channel();
         let (release, release_rx) = std::sync::mpsc::channel();
         *self
@@ -1372,7 +1370,7 @@ impl ContextDb {
         SearchPause { reached, release }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fn pause_search_read(&self) {
         let pause = self
             .search_pause
@@ -1702,7 +1700,7 @@ impl ContextDb {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[path = "context_db_test_open_hooks.rs"]
 pub mod test_open_hooks;
 
@@ -1810,7 +1808,7 @@ mod tests {
             episode_type: None,
         };
         let recall = Recall {
-            events: vec![crate::summary::validate::ParsedEvent {
+            events: vec![crate::context_db::ParsedEvent {
                 kind: "decision".into(),
                 at_compartment: Some(2),
                 fields: std::collections::BTreeMap::from([("what".into(), "ship".into())]),
@@ -1973,7 +1971,7 @@ mod tests {
 
     #[test]
     fn reverting_a_summary_removes_only_its_linked_events_before_republication() {
-        use crate::summary::validate::ParsedEvent;
+        use crate::context_db::ParsedEvent;
 
         let dir = tempfile::tempdir().unwrap();
         let db = ContextDb::create_for_tests(&dir.path().join("mc.db")).unwrap();
@@ -2094,6 +2092,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let db = ContextDb::create_for_tests(&dir.join("mc.db")).unwrap();
+        for connection in [None, Some(ContextDb::fresh_in_memory())] {
+            let try_unclassified_key = |conn: &mut Connection| {
+                let error = conn.execute(
+                    "INSERT INTO schema_migrations_meta(key, value) VALUES ('unknown-test-key', '{}')",
+                    [],
+                ).unwrap_err();
+                assert!(error.to_string().contains("unclassified"), "{error}");
+            };
+            match connection {
+                None => db.with_connection(try_unclassified_key),
+                Some(mut conn) => try_unclassified_key(&mut conn),
+            }
+        }
         let compartment = ValidatedCompartment {
             sequence: 1,
             start_message: 1,
@@ -2212,7 +2223,7 @@ pub struct PrimerSource {
 /// A primer question normalized as the plugin's `normalizePrimerQuestion`.
 /// Primer promotion normalizes a primer's own question the same way to
 /// match it against these.
-pub(crate) fn normalize_primer_question(question: &str) -> String {
+pub fn normalize_primer_question(question: &str) -> String {
     let lowered = question
         .trim()
         .to_lowercase()
@@ -2237,14 +2248,14 @@ struct Withdrawn {
 
 /// Why a run's summaries were not stored.
 #[derive(Debug)]
-pub(crate) struct PublishFailed {
-    pub(crate) error: String,
-    pub(crate) fault: PublishFault,
+pub struct PublishFailed {
+    pub error: String,
+    pub fault: PublishFault,
 }
 
 /// What a failed store of a run's summaries says about the next try.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PublishFault {
+pub enum PublishFault {
     /// The next try may succeed: the disk was full, or the store busy.
     Passing,
     /// Rows with their numbers are there already. After a commit that took
@@ -2278,9 +2289,9 @@ impl From<rusqlite::Error> for PublishFailed {
     }
 }
 
-pub(crate) struct PublishedSummaries {
-    pub(crate) ids: Vec<i64>,
-    pub(crate) events: usize,
+pub struct PublishedSummaries {
+    pub ids: Vec<i64>,
+    pub events: usize,
     candidates: usize,
 }
 

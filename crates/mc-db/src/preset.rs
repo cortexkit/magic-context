@@ -4,19 +4,19 @@
 /// name so the store needs no migration. A clean-slate chat is never indexed,
 /// embedded or read by the dreamer.
 #[repr(i64)]
-pub(crate) enum HistorySource {
+pub enum HistorySource {
     Primary = 0,
     Subagent = 1,
     CleanSlate = 2,
 }
 
 impl HistorySource {
-    pub(crate) const fn column_value(self) -> i64 {
+    pub const fn column_value(self) -> i64 {
         self as i64
     }
 
     /// Correlated predicate for a query on session-owned rows, using its SQL alias.
-    pub(crate) fn is_clean_slate(alias: &str) -> String {
+    pub fn is_clean_slate(alias: &str) -> String {
         let value = Self::CleanSlate.column_value();
         format!(
             "EXISTS (SELECT 1 FROM session_meta clean_slate
@@ -155,37 +155,43 @@ mod tests {
             "dreamer/guidance.rs",
             "retire/rows.rs",
         ];
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let crate_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut offenders = Vec::new();
-        let mut folders = vec![root.clone()];
-        while let Some(folder) = folders.pop() {
-            for entry in std::fs::read_dir(&folder).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    folders.push(path);
-                    continue;
-                }
-                let relative = path.strip_prefix(&root).unwrap();
-                let allowed = relative.starts_with("catalog")
-                    || ALLOWED
-                        .iter()
-                        .any(|file| relative == std::path::Path::new(file));
-                let name = relative.to_string_lossy();
-                if !name.ends_with(".rs") || name.ends_with("_tests.rs") || allowed {
-                    continue;
-                }
-                let text = std::fs::read_to_string(&path).unwrap();
-                for (number, line) in text.lines().enumerate() {
-                    if ["\"head\"", "\"worker\"", "\"reader\""]
-                        .iter()
-                        .any(|preset| line.contains(preset))
-                    {
-                        offenders.push(format!(
-                            "{}:{}: {}",
-                            relative.display(),
-                            number + 1,
-                            line.trim()
-                        ));
+        for root in [
+            crate_root.join("src"),
+            crate_root.join("../mc-base/src"),
+            crate_root.join("../mc-module/src"),
+        ] {
+            let mut folders = vec![root.clone()];
+            while let Some(folder) = folders.pop() {
+                for entry in std::fs::read_dir(&folder).unwrap() {
+                    let path = entry.unwrap().path();
+                    if path.is_dir() {
+                        folders.push(path);
+                        continue;
+                    }
+                    let relative = path.strip_prefix(&root).unwrap();
+                    let allowed = relative.starts_with("catalog")
+                        || ALLOWED
+                            .iter()
+                            .any(|file| relative == std::path::Path::new(file));
+                    let name = relative.to_string_lossy();
+                    if !name.ends_with(".rs") || name.ends_with("_tests.rs") || allowed {
+                        continue;
+                    }
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    for (number, line) in text.lines().enumerate() {
+                        if ["\"head\"", "\"worker\"", "\"reader\""]
+                            .iter()
+                            .any(|preset| line.contains(preset))
+                        {
+                            offenders.push(format!(
+                                "{}:{}: {}",
+                                relative.display(),
+                                number + 1,
+                                line.trim()
+                            ));
+                        }
                     }
                 }
             }

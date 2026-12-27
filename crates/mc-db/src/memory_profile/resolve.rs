@@ -32,7 +32,7 @@ pub struct MemoryContext {
     pub workspace_id: Option<String>,
     /// Own-memory authority comes from this process's Setup, not a saved pack.
     #[serde(skip)]
-    pub(crate) workspace_head: Option<WorkspaceHead>,
+    pub workspace_head: Option<WorkspaceHead>,
     pub domain: Option<String>,
     pub members_digest: Option<String>,
     pub stamp: Value,
@@ -51,17 +51,17 @@ pub struct MemoryContext {
     /// The agent's metadata could not be read. A stored row with no marker
     /// counts as answered; the folder's pack still has its own read cadence.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) session_read_incomplete: bool,
+    pub session_read_incomplete: bool,
     /// Checked catalog bytes stay with the chat or run that uses them. A
     /// stored row can name them, but cannot supply them after a restart.
     #[serde(skip)]
-    pub(crate) loaded: Option<super::project::Loaded>,
+    pub loaded: Option<super::project::Loaded>,
     /// A loading indicator is local to this process. The stored outcome
     /// remains unavailable until the complete pack is checked.
     #[serde(skip)]
-    pub(crate) loading: bool,
+    pub loading: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) ignored_project_pins: Vec<String>,
+    pub ignored_project_pins: Vec<String>,
 }
 
 impl MemoryContext {
@@ -69,12 +69,12 @@ impl MemoryContext {
         self.profile.state != "entorhinal_not_answering" && !self.session_read_incomplete
     }
 
-    pub(crate) fn needs_resolve(&self) -> bool {
+    pub fn needs_resolve(&self) -> bool {
         self.lacks_pack() || (self.profile.state != "blocked" && !self.reads_answered())
     }
 
     /// A pack was chosen, and its text isn't here.
-    pub(crate) fn lacks_pack(&self) -> bool {
+    pub fn lacks_pack(&self) -> bool {
         self.profile.state != "blocked"
             && (self.profile.state == "unavailable" || chosen_pack_missing(self))
     }
@@ -82,7 +82,7 @@ impl MemoryContext {
     /// An unrelated registry commit changes the stamp and snapshot digest.
     /// Neither changes the pack, its write authority, or where the chat files
     /// memories, so neither should make the stored row more recent.
-    pub(crate) fn same_outcome(&self, other: &Self) -> bool {
+    pub fn same_outcome(&self, other: &Self) -> bool {
         self.profile == other.profile
             && self.category_ids == other.category_ids
             && self.project_id == other.project_id
@@ -95,7 +95,7 @@ impl MemoryContext {
     }
 }
 
-pub(crate) fn resolve(
+pub fn resolve(
     project: &ContextAnswer<ProjectContext>,
     session: &ContextAnswer<SessionContext>,
     installed: &[Profile],
@@ -258,7 +258,7 @@ pub(crate) fn resolve(
     context
 }
 
-pub(crate) enum ProjectDefault<'a> {
+pub enum ProjectDefault<'a> {
     Chosen {
         profile: Cow<'a, Profile>,
         selected_by: &'static str,
@@ -268,7 +268,7 @@ pub(crate) enum ProjectDefault<'a> {
 }
 
 /// Choose the project pack when no stored choice or persona pin applies.
-pub(crate) fn resolve_project_default<'a>(
+pub fn resolve_project_default<'a>(
     domain: Option<&str>,
     installed: &'a [Profile],
 ) -> ProjectDefault<'a> {
@@ -330,7 +330,7 @@ fn installed_pin<'a>(pin: &Value, installed: &'a [Profile]) -> Option<&'a Profil
 /// build ships. This does not admit writes under a fresh refusal.
 ///
 /// [`installed`]: super::installed
-pub(crate) fn prompt_profile(context: Option<&MemoryContext>) -> super::Result<Profile> {
+pub fn prompt_profile(context: Option<&MemoryContext>) -> super::Result<Profile> {
     let Some(context) = context else {
         return bundled::swe();
     };
@@ -381,7 +381,7 @@ fn bundled_position(name: &str) -> Option<usize> {
 
 /// The bundled pack's identity in this build. Like the prompt selection, a
 /// stored bundled name uses the version shipped now, not the old pin version.
-pub(crate) fn bundled_identity(name: Option<&str>) -> Option<(&'static str, &'static str)> {
+pub fn bundled_identity(name: Option<&str>) -> Option<(&'static str, &'static str)> {
     let packages = bundled::packages();
     let package = match name {
         Some(name) => &packages[bundled_position(name)?],
@@ -406,7 +406,7 @@ pub(super) fn installed_pack(pin: &ProfilePin) -> Option<Profile> {
     })
 }
 
-pub(crate) fn stored_project_role_refusal(context: &MemoryContext) -> Option<&'static str> {
+pub fn stored_project_role_refusal(context: &MemoryContext) -> Option<&'static str> {
     match installed_pack(&context.profile)?.role? {
         Role::Project => None,
         Role::Agent => Some("This session's stored memory pack has role agent and cannot be a project's memory pack"),
@@ -429,7 +429,7 @@ pub(crate) fn stored_project_role_refusal(context: &MemoryContext) -> Option<&'s
 /// A bundled pack is always on this computer, at the version this build
 /// ships, so a context naming one is never missing it, with or without its
 /// lookup.
-pub(crate) fn chosen_pack_missing(context: &MemoryContext) -> bool {
+pub fn chosen_pack_missing(context: &MemoryContext) -> bool {
     let pin = &context.profile;
     let Some(name) = pin.name.as_deref() else {
         return false;

@@ -23,14 +23,14 @@ pub(crate) const WRITER: &str = "person";
 
 /// The memories a write may change: one level and its owner.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct OwnerRef {
+pub struct OwnerRef {
     pub level: String,
     pub owner_id: String,
 }
 
 /// A memory a write targets, at the revision the preview read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Target {
+pub struct Target {
     pub id: i64,
     pub revision: i64,
 }
@@ -39,7 +39,7 @@ pub(crate) struct Target {
 /// preview. In particular, applying a replica link can change a memory's
 /// successor without changing its local revision.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct DeleteTarget {
+pub struct DeleteTarget {
     target: Target,
     status: String,
     successor: Option<i64>,
@@ -75,7 +75,7 @@ impl DeleteTarget {
 }
 
 #[derive(Debug)]
-pub(crate) enum PersonError {
+pub enum PersonError {
     /// A target changed, left the owner or disappeared after the preview.
     Stale,
     /// The change would give the owner two live memories with one text in
@@ -122,7 +122,7 @@ fn bump(tx: &Transaction, target: Target) -> Result<(), PersonError> {
 
 /// Another live memory of the owner that already holds this text in this
 /// category. Live rows are unique per owner, category and text.
-pub(crate) fn live_duplicate(
+pub fn live_duplicate(
     conn: &Connection,
     owner: &OwnerRef,
     category_id: &str,
@@ -142,12 +142,7 @@ pub(crate) fn live_duplicate(
 
 /// Clause evidence is kept per revision. When a write keeps the text, the
 /// evidence for the text moves to the new revision with it.
-pub(super) fn carry_evidence(
-    tx: &Transaction,
-    id: i64,
-    from: i64,
-    to: i64,
-) -> rusqlite::Result<()> {
+pub fn carry_evidence(tx: &Transaction, id: i64, from: i64, to: i64) -> rusqlite::Result<()> {
     tx.execute(
         "INSERT OR IGNORE INTO memory_clause_evidence(memory_id, revision, clause_ordinal, text_hash, evidence_json)
          SELECT memory_id, ?3, clause_ordinal, text_hash, evidence_json
@@ -204,7 +199,7 @@ fn record(
 
 /// What a person's edit changes. `None` keeps the field.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Edit {
+pub struct Edit {
     pub content: Option<String>,
     /// The profile category id and its tag.
     pub category: Option<(String, String)>,
@@ -213,7 +208,7 @@ pub(crate) struct Edit {
 
 /// The importance a write may give a memory: a safety-critical one never
 /// drops below [`SAFETY_CRITICAL_MIN_IMPORTANCE`].
-pub(crate) fn kept_importance(importance: i64, safety_critical: bool) -> i64 {
+pub fn kept_importance(importance: i64, safety_critical: bool) -> i64 {
     if safety_critical {
         importance.max(SAFETY_CRITICAL_MIN_IMPORTANCE)
     } else {
@@ -222,7 +217,7 @@ pub(crate) fn kept_importance(importance: i64, safety_critical: bool) -> i64 {
 }
 
 /// Edit one live memory's text, category or importance.
-pub(crate) fn edit(
+pub fn edit(
     conn: &mut Connection,
     owner: &OwnerRef,
     target: Target,
@@ -293,7 +288,7 @@ pub(crate) fn edit(
 
 /// Archive a live memory, or restore an archived one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Status {
+pub enum Status {
     Archive,
     Restore,
 }
@@ -302,7 +297,7 @@ impl Status {
     /// Whether the memory is one this change applies to: archiving takes a
     /// live memory, restoring an archived one that no merge replaced (that
     /// one comes back only through undoing the merge).
-    pub(crate) fn applies(self, memory: &MemoryRow) -> bool {
+    pub fn applies(self, memory: &MemoryRow) -> bool {
         match self {
             Status::Archive => memory.is_mutable(),
             Status::Restore => {
@@ -341,7 +336,7 @@ pub(crate) fn restored_status(conn: &Connection, id: i64) -> rusqlite::Result<&'
 }
 
 /// Archive or restore every target, as one decision.
-pub(crate) fn set_status(
+pub fn set_status(
     conn: &mut Connection,
     owner: &OwnerRef,
     targets: &[Target],
@@ -481,12 +476,12 @@ fn purge(tx: &Transaction, id: i64) -> rusqlite::Result<()> {
     Ok(())
 }
 
-pub(crate) fn purge_replica_tombstone(tx: &Transaction, id: i64) -> rusqlite::Result<()> {
+pub fn purge_replica_tombstone(tx: &Transaction, id: i64) -> rusqlite::Result<()> {
     purge(tx, id)
 }
 
 /// A yes may be used only for the memory owner, rows, and request id it named.
-pub(crate) struct Approval<'a> {
+pub struct Approval<'a> {
     owner: &'a OwnerRef,
     request_id: &'a str,
     rows: &'a [DeleteTarget],
@@ -494,7 +489,7 @@ pub(crate) struct Approval<'a> {
 
 impl<'a> Approval<'a> {
     /// Call only after `operator.confirm` approves the delete for the owner's level.
-    pub(crate) fn approved_by_operator_confirm(
+    pub fn approved_by_operator_confirm(
         owner: &'a OwnerRef,
         request_id: &'a str,
         rows: &'a [DeleteTarget],
@@ -513,7 +508,7 @@ impl<'a> Approval<'a> {
 
 /// Delete every target for good. The journal keeps one entry naming the ids,
 /// with no text, so the delete itself stays on record.
-pub(crate) fn delete(
+pub fn delete(
     conn: &mut Connection,
     owner: &OwnerRef,
     targets: &[DeleteTarget],
@@ -548,7 +543,7 @@ pub(crate) fn delete(
 /// One entry of a memory's history: the row before and after it, and the
 /// decision it belongs to.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Entry {
+pub struct Entry {
     /// `None` when the decision created the memory.
     pub before: Option<Value>,
     pub after: Value,
@@ -558,7 +553,7 @@ pub(crate) struct Entry {
 /// The history entry that produced `revision` of the memory: the one whose
 /// row after the change has that revision. `None` when there is none, or it
 /// was written before history kept whole rows.
-pub(crate) fn entry(conn: &Connection, id: i64, revision: i64) -> rusqlite::Result<Option<Entry>> {
+pub fn entry(conn: &Connection, id: i64, revision: i64) -> rusqlite::Result<Option<Entry>> {
     let rows: Vec<(Option<String>, Option<String>, String)> = conn
         .prepare(
             "SELECT before_json, after_json, decision_key FROM memory_history
@@ -591,13 +586,13 @@ pub(crate) fn entry(conn: &Connection, id: i64, revision: i64) -> rusqlite::Resu
 /// What restoring `to` would make of the memory: its category id and text
 /// hash, and whether it would be live. `to` is `None` for a memory a decision
 /// created; restoring that archives it.
-pub(crate) struct Restored {
+pub struct Restored {
     pub category_id: String,
     pub hash: String,
     pub live: bool,
 }
 
-pub(crate) fn restored(memory: &MemoryRow, to: Option<&Value>) -> Restored {
+pub fn restored(memory: &MemoryRow, to: Option<&Value>) -> Restored {
     match to {
         None => Restored {
             category_id: memory.category_id.clone(),
@@ -620,7 +615,7 @@ pub(crate) fn restored(memory: &MemoryRow, to: Option<&Value>) -> Restored {
 /// `flag` now. A snapshot taken before history recorded the flag leaves it as
 /// it is, and a memory that is safety-critical afterwards never drops below
 /// [`SAFETY_CRITICAL_MIN_IMPORTANCE`].
-pub(crate) fn restored_scores(to: &Value, flag: Option<i64>) -> (Option<i64>, Option<i64>) {
+pub fn restored_scores(to: &Value, flag: Option<i64>) -> (Option<i64>, Option<i64>) {
     let flag = match to.get("safetyCritical") {
         Some(recorded) => recorded.as_i64(),
         None => flag,
@@ -634,7 +629,7 @@ pub(crate) fn restored_scores(to: &Value, flag: Option<i64>) -> (Option<i64>, Op
 
 /// Whether `to` can be restored onto the memory in place: it belongs to the
 /// same level and owner, and holds the fields a restore writes.
-pub(crate) fn restorable(memory: &MemoryRow, to: Option<&Value>) -> bool {
+pub fn restorable(memory: &MemoryRow, to: Option<&Value>) -> bool {
     let Some(to) = to else { return true };
     to["level"].as_str() == Some(memory.level.as_str())
         && to["projectPath"].as_str() == Some(memory.owner_id.as_str())
@@ -816,7 +811,7 @@ fn restore_all(
 
 /// Undo one history entry of a memory: put back the row as it was before
 /// `entry`.
-pub(crate) fn undo(
+pub fn undo(
     conn: &mut Connection,
     owner: &OwnerRef,
     target: Target,
@@ -840,7 +835,7 @@ pub(crate) fn undo(
 
 /// Why undoing a dreamer run leaves a memory as it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LeftAlone {
+pub enum LeftAlone {
     /// Something changed the memory again after the run.
     ChangedAfter,
     /// The memory was deleted.
@@ -855,7 +850,7 @@ pub(crate) enum LeftAlone {
 /// revision with the row it held before the run, the mappings it puts back,
 /// and the memories it leaves.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct RunUndo {
+pub struct RunUndo {
     pub restore: Vec<(Target, Option<Value>)>,
     pub mappings: Vec<MappingUndo>,
     pub left: Vec<(i64, LeftAlone)>,
@@ -865,7 +860,7 @@ pub(crate) struct RunUndo {
 /// the memory's row, so it keeps no history entry of its own: the run's
 /// journal holds it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct MappingUndo {
+pub struct MappingUndo {
     pub id: i64,
     /// The mapping the run left, which must still be in place.
     pub from: Vec<MappingRow>,
@@ -876,11 +871,7 @@ pub(crate) struct MappingUndo {
 /// Plan undoing every memory change dreamer run `run` made. A memory the
 /// run changed several times goes back to its row before the first change,
 /// and only while it still holds what the last change wrote.
-pub(crate) fn plan_run_undo(
-    conn: &Connection,
-    owner: &OwnerRef,
-    run: i64,
-) -> rusqlite::Result<RunUndo> {
+pub fn plan_run_undo(conn: &Connection, owner: &OwnerRef, run: i64) -> rusqlite::Result<RunUndo> {
     let decisions: Vec<Option<String>> = conn
         .prepare(
             "SELECT before_json FROM memory_journal
@@ -990,7 +981,7 @@ pub(crate) fn plan_run_undo(
 }
 
 /// Undo a dreamer run's changes as `plan` lists them, as one decision.
-pub(crate) fn undo_run(
+pub fn undo_run(
     conn: &mut Connection,
     owner: &OwnerRef,
     run: i64,
@@ -1035,7 +1026,7 @@ pub(crate) fn undo_run(
 
 /// A pending observation about the person.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Observation {
+pub struct Observation {
     pub id: i64,
     pub content: String,
     pub session: String,
@@ -1043,10 +1034,7 @@ pub(crate) struct Observation {
 }
 
 /// The observations among `ids` no review has taken yet.
-pub(crate) fn pending_observations(
-    conn: &Connection,
-    ids: &[i64],
-) -> rusqlite::Result<Vec<Observation>> {
+pub fn pending_observations(conn: &Connection, ids: &[i64]) -> rusqlite::Result<Vec<Observation>> {
     let mut found = Vec::new();
     for id in ids {
         let row = conn
@@ -1070,7 +1058,7 @@ pub(crate) fn pending_observations(
 }
 
 /// The global level: the person's own memories, owned by `self`.
-pub(crate) fn global() -> OwnerRef {
+pub fn global() -> OwnerRef {
     OwnerRef {
         level: "global".into(),
         owner_id: "self".into(),
@@ -1080,7 +1068,7 @@ pub(crate) fn global() -> OwnerRef {
 /// Promote a pending observation to a global memory under `category` (the
 /// profile category id and its tag). The observation leaves the review queue
 /// in the same transaction. Returns the new memory's id.
-pub(crate) fn promote(
+pub fn promote(
     conn: &mut Connection,
     observation: i64,
     category: (&str, &str),
@@ -1137,7 +1125,7 @@ pub(crate) fn promote(
 
 /// Take pending observations out of the review queue without a memory.
 /// Returns how many left it.
-pub(crate) fn dismiss_observations(conn: &mut Connection, ids: &[i64]) -> rusqlite::Result<usize> {
+pub fn dismiss_observations(conn: &mut Connection, ids: &[i64]) -> rusqlite::Result<usize> {
     let tx = immediate(conn)?;
     let now = now_ms();
     let mut dismissed = 0;

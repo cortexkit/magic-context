@@ -16,9 +16,9 @@ use serde_json::Value;
 use crate::memory_profile::{MemoryContext, Profile};
 
 /// The task kind whose categories come from the memory pack.
-pub(crate) const KEEPER_KIND: &str = "keeper";
+pub const KEEPER_KIND: &str = "keeper";
 
-pub(crate) fn keeper_declaration(profile: &Profile) -> Option<&Value> {
+pub fn keeper_declaration(profile: &Profile) -> Option<&Value> {
     profile.body["tasks"].as_array()?.iter().find(|task| {
         task["kind"].as_str() == Some(KEEPER_KIND) && task["enabled"].as_bool().unwrap_or(true)
     })
@@ -28,7 +28,7 @@ pub(crate) fn keeper_declaration(profile: &Profile) -> Option<&Value> {
 /// when the pack has no such task. Read them once and pass them on: a pass, a
 /// restart recovery and an answer to a proposal each check many memories. The
 /// read gate separately checks which of those categories the project may see.
-pub(crate) fn keeper_categories(profile: &Profile) -> Vec<String> {
+pub fn keeper_categories(profile: &Profile) -> Vec<String> {
     keeper_declaration(profile)
         .and_then(|task| task["categories"].as_array())
         .into_iter()
@@ -38,7 +38,7 @@ pub(crate) fn keeper_categories(profile: &Profile) -> Vec<String> {
 }
 
 /// How the line that names a session's categories begins (`Categories::guide`).
-pub(crate) const GUIDE_START: &str = "Categories for `ctx_memory`";
+pub const GUIDE_START: &str = "Categories for `ctx_memory`";
 
 /// What a category's memories are about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,7 +100,7 @@ struct View {
 
 impl Categories {
     /// The categories `profile` declares.
-    pub(crate) fn of_profile(profile: &Profile) -> Self {
+    pub fn of_profile(profile: &Profile) -> Self {
         Self::declared(profile, None)
     }
 
@@ -171,7 +171,7 @@ impl Categories {
     }
 
     /// The categories of a session with this memory context.
-    pub(crate) fn of_context(context: &MemoryContext) -> Self {
+    pub fn of_context(context: &MemoryContext) -> Self {
         let refused = refusal(context);
         match crate::memory_profile::prompt_profile(Some(context)) {
             Ok(profile) => Self::declared(&profile, refused),
@@ -212,15 +212,15 @@ impl Categories {
     }
 
     /// Whether `other` is this very view, not a copy of it.
-    #[cfg(test)]
-    pub(crate) fn same_view(&self, other: &Self) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn same_view(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
     /// The line that tells the agent which categories a write may name. They
     /// are the profile's, so no tool text can list them. Shown only to a
     /// session that may write memories (`Session::guide_at`).
-    pub(crate) fn guide(&self) -> Option<String> {
+    pub fn guide(&self) -> Option<String> {
         let one_line = |text: &str| {
             crate::markup::escape_content(&text.split_whitespace().collect::<Vec<_>>().join(" "))
         };
@@ -272,7 +272,7 @@ impl Categories {
 
     /// The ids of the categories whose memories the memory keeper reviews;
     /// none when the profile has no keeper task.
-    pub(crate) fn keeper(&self) -> &[String] {
+    pub fn keeper(&self) -> &[String] {
         &self.0.keeper
     }
 
@@ -334,7 +334,7 @@ impl Categories {
 }
 
 #[derive(Debug, Serialize)]
-pub(crate) struct PackState<'a> {
+pub struct PackState<'a> {
     pub state: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<&'a str>,
@@ -350,7 +350,7 @@ pub(crate) struct PackState<'a> {
 
 /// The apps show the stored choice, not whether this process has fetched it
 /// yet. Admission and nightly work still require a usable local chain.
-pub(crate) fn app_pack_state(context: Option<&MemoryContext>) -> PackState<'_> {
+pub fn app_pack_state(context: Option<&MemoryContext>) -> PackState<'_> {
     let Some(context) = context.filter(|context| {
         crate::memory_profile::project::origin(context) == Some("catalog")
             && context.profile.state == "resolved"
@@ -375,7 +375,7 @@ pub(crate) fn app_pack_state(context: Option<&MemoryContext>) -> PackState<'_> {
 
 /// Describe the pack used for writes, not the pack used to render prompts.
 /// A refused choice must not report the coding pack that renders in its place.
-pub(crate) fn pack_state(context: Option<&MemoryContext>) -> PackState<'_> {
+pub fn pack_state(context: Option<&MemoryContext>) -> PackState<'_> {
     use crate::memory_profile::project::{self, LOADING_REASON};
 
     let pin = context.map(|context| &context.profile);
@@ -447,7 +447,7 @@ fn state(context: Option<&MemoryContext>) -> (&'static str, Option<&'static str>
 }
 
 /// The refusal reason, before the tool appends the outcome of the call.
-pub(crate) fn refusal(context: &MemoryContext) -> Option<&'static str> {
+pub fn refusal(context: &MemoryContext) -> Option<&'static str> {
     state(Some(context)).1
 }
 
@@ -478,8 +478,8 @@ fn rgb(value: &Value) -> Option<[u8; 3]> {
     Some([channel(0)?, channel(1)?, channel(2)?])
 }
 
-#[cfg(test)]
-pub(crate) mod pack_state_tests;
+#[cfg(any(test, feature = "test-support"))]
+pub mod pack_state_tests;
 
 #[cfg(test)]
 mod tests {

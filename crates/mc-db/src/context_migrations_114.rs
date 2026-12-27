@@ -26,10 +26,10 @@ use rusqlite::{Connection, OptionalExtension, Transaction};
 /// other query that spells the states itself. A parked chat counts as closed
 /// because part of its data may still be stored, and none of it may reach a
 /// model or a kept memory again.
-pub(crate) const CLOSED_STATES: &str = "('deleting', 'deleted', 'parked')";
+pub const CLOSED_STATES: &str = "('deleting', 'deleted', 'parked')";
 
 /// An SQL condition that holds when the chat id in `column` is closed.
-pub(crate) fn closed_sql(column: &str) -> String {
+pub fn closed_sql(column: &str) -> String {
     format!(
         "EXISTS (SELECT 1 FROM retire_chats retire_closed WHERE retire_closed.session = {column} AND retire_closed.state IN {CLOSED_STATES})"
     )
@@ -42,17 +42,17 @@ pub(crate) fn closed_sql(column: &str) -> String {
 /// that was already running for the parked chat must still find it closed.
 /// While it is clear the message indexer makes no retire statement at all,
 /// so indexing costs nothing extra when nobody is retired.
-pub(crate) static RETIRE_SEEN: AtomicBool = AtomicBool::new(false);
+pub static RETIRE_SEEN: AtomicBool = AtomicBool::new(false);
 
 /// Record whether a retire has closed a chat in this process since start.
-pub(crate) fn retire_seen(seen: bool) {
+pub fn retire_seen(seen: bool) {
     RETIRE_SEEN.store(seen, Ordering::SeqCst);
 }
 
 /// How a fenced table's rows name their chat. The fence is keyed by the
 /// chat id alone, across every runner and harness, as a retire is.
 #[derive(Clone, Copy)]
-pub(crate) enum Keyed {
+pub enum Keyed {
     /// `session_id` (with or without a harness column).
     Session,
     /// `session_id` of a message table, which holds the name the chat's rows
@@ -68,7 +68,7 @@ pub(crate) enum Keyed {
 
 /// The fenced tables at schema 114, with an extra row filter where only
 /// some of a chat's rows are deleted (smart notes stay).
-pub(crate) const FENCED: &[(&str, Keyed, &str)] = &[
+pub const FENCED: &[(&str, Keyed, &str)] = &[
     ("memory_fact_block_links", Keyed::FactLink, ""),
     ("memory_pending_facts", Keyed::Publication, ""),
     ("memory_fact_blocks", Keyed::Publication, ""),
@@ -152,7 +152,7 @@ const UNCOUNTED: &[&str] = &[
 ];
 
 /// The name of the fence trigger on `table`.
-pub(crate) fn fence_trigger(table: &str) -> String {
+pub fn fence_trigger(table: &str) -> String {
     format!("retire_fence_{table}")
 }
 
@@ -251,7 +251,7 @@ fn excerpt_fence_sql(name: &str, on: &str) -> String {
 }
 
 /// The tables migration 114 creates, which its rollback drops.
-pub(crate) const TABLES: &[&str] = &["session_agent", "retire_chats", "retire_refs"];
+pub const TABLES: &[&str] = &["session_agent", "retire_chats", "retire_refs"];
 
 /// `session_agent`, the agent each chat was started under; `retire_chats`,
 /// what a retire decided for a chat id; and `retire_refs`. The fence is not
@@ -340,7 +340,7 @@ pub(crate) fn drop_stored_fence(conn: &Connection) -> rusqlite::Result<()> {
 
 /// Create the fence's triggers that are missing, in the caller's
 /// transaction.
-pub(crate) fn create_fence(conn: &Connection) -> rusqlite::Result<()> {
+pub fn create_fence(conn: &Connection) -> rusqlite::Result<()> {
     let missing = missing_fence(conn)?;
     // The trigger predicates read the chat's current state themselves. Once
     // the fence is complete, closing another chat needs no schema changes or
@@ -429,7 +429,7 @@ fn rekey_fence_sql(
 /// Drop every trigger of the fence that exists, unless a chat is still
 /// being deleted, in the caller's transaction. Returns whether it dropped
 /// them. A parked delete calls this: see [`crate::retire::rows::park`].
-pub(crate) fn drop_fence_unless_deleting(conn: &Connection) -> rusqlite::Result<bool> {
+pub fn drop_fence_unless_deleting(conn: &Connection) -> rusqlite::Result<bool> {
     let deleting: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM retire_chats WHERE state = 'deleting')",
         [],
@@ -452,8 +452,8 @@ pub(crate) fn drop_fence_unless_deleting(conn: &Connection) -> rusqlite::Result<
 }
 
 /// Drop every trigger of the fence that exists.
-#[cfg(test)]
-pub(crate) fn drop_fence(conn: &Connection) -> rusqlite::Result<()> {
+#[cfg(any(test, feature = "test-support"))]
+pub fn drop_fence(conn: &Connection) -> rusqlite::Result<()> {
     for name in triggers() {
         conn.execute_batch(&format!("DROP TRIGGER IF EXISTS \"{name}\""))?;
     }
@@ -461,7 +461,7 @@ pub(crate) fn drop_fence(conn: &Connection) -> rusqlite::Result<()> {
 }
 
 /// The fence's triggers the store does not have.
-pub(crate) fn missing_fence(conn: &Connection) -> rusqlite::Result<Vec<String>> {
+pub fn missing_fence(conn: &Connection) -> rusqlite::Result<Vec<String>> {
     // SQLite cannot seek sqlite_schema by name. Read it once, not once for
     // every expected trigger, then compare the exact names.
     let present: HashSet<String> = conn
@@ -490,7 +490,7 @@ pub enum Fence {
 /// the fence; with one, make sure every trigger exists (a restored or
 /// edited store must not leave a chat being deleted unfenced). Never
 /// called by a process that may still run jobs from before a delete.
-pub(crate) fn settle(conn: &mut Connection) -> rusqlite::Result<Fence> {
+pub fn settle(conn: &mut Connection) -> rusqlite::Result<Fence> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let deleting: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM retire_chats WHERE state = 'deleting')",
@@ -557,7 +557,7 @@ pub(crate) fn settle(conn: &mut Connection) -> rusqlite::Result<Fence> {
 }
 
 /// The names of every trigger of the fence.
-pub(crate) fn triggers() -> Vec<String> {
+pub fn triggers() -> Vec<String> {
     FENCED
         .iter()
         .map(|(table, ..)| fence_trigger(table))
@@ -579,7 +579,7 @@ pub(crate) fn triggers() -> Vec<String> {
 /// schema check of the upgrade rehearsal (a trial upgrade of copies of real
 /// stores) reads, so a store copied between a retire and the next start is
 /// accepted there.
-pub(crate) fn triggers_with_tables() -> Vec<(String, String)> {
+pub fn triggers_with_tables() -> Vec<(String, String)> {
     let mut all: Vec<(String, String)> = FENCED
         .iter()
         .map(|(table, ..)| (fence_trigger(table), (*table).to_owned()))

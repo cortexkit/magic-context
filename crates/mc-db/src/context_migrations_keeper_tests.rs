@@ -1,22 +1,8 @@
+#[cfg(test)]
 use super::tests_115::{read_rows, schema, store_at_115};
 use super::*;
 
-const TABLES: [&str; 12] = [
-    "keeper_daily_lists",
-    "keeper_daily_slot_counts",
-    "keeper_daily_slots",
-    "keeper_list_item_memories",
-    "keeper_list_items",
-    "keeper_memory_state",
-    "keeper_passes",
-    "keeper_proposals",
-    "keeper_receipts",
-    "keeper_session_memories",
-    "keeper_sessions",
-    "keeper_verdicts",
-];
-
-fn populate_115(conn: &Connection) {
+pub fn populate_115(conn: &Connection) {
     conn.execute_batch(
         "INSERT INTO memories (id, level, owner_id, category, origin_category, content,
               normalized_hash, first_seen_at, created_at, updated_at, last_seen_at, status, revision)
@@ -41,120 +27,22 @@ fn populate_115(conn: &Connection) {
     .unwrap();
 }
 
-#[test]
-fn keeper_migration_round_trips_a_populated_store_copy() {
-    let dir = tempfile::tempdir().unwrap();
-    let source = store_at_115(&dir.path().join("source.db"));
-    populate_115(&source);
-    let path = dir.path().join("mc.db");
-    source
-        .execute("VACUUM INTO ?1", [path.to_str().unwrap()])
-        .unwrap();
-    let mut conn = Connection::open(&path).unwrap();
-    let before = schema(&conn);
-    let old_data: Vec<_> = before
-        .iter()
-        .filter(|(kind, _, _, ddl, _)| {
-            kind == "table"
-                && !ddl
-                    .as_ref()
-                    .is_some_and(|ddl| ddl.starts_with("CREATE VIRTUAL TABLE"))
-        })
-        .map(|(_, table, _, _, _)| {
-            let mut query = format!("SELECT * FROM {}", crate::move_batches::quoted(table));
-            if table == "schema_migrations" {
-                query.push_str(" WHERE version != 116");
-            }
-            (read_rows(&conn, &query), query)
-        })
-        .collect();
+pub const TABLES: [&str; 12] = [
+    "keeper_daily_lists",
+    "keeper_daily_slot_counts",
+    "keeper_daily_slots",
+    "keeper_list_item_memories",
+    "keeper_list_items",
+    "keeper_memory_state",
+    "keeper_passes",
+    "keeper_proposals",
+    "keeper_receipts",
+    "keeper_session_memories",
+    "keeper_sessions",
+    "keeper_verdicts",
+];
 
-    assert_eq!(upgrade_through(&mut conn, 115, 116).unwrap(), 116);
-    let after = schema(&conn);
-    assert_eq!(
-        after
-            .iter()
-            .filter(|(kind, table, _, _, _)| kind == "table" && table.starts_with("keeper_"))
-            .map(|(_, table, _, _, _)| table.as_str())
-            .collect::<Vec<_>>(),
-        TABLES
-    );
-    let memory_triggers = ["memories_keeper_purge", "memories_keeper_supersede"];
-    for trigger in memory_triggers {
-        assert!(
-            after.iter().any(|(kind, table, name, _, _)| {
-                kind == "trigger" && table == "memories" && name == trigger
-            }),
-            "missing migration trigger {trigger}"
-        );
-    }
-    assert_eq!(
-        after
-            .into_iter()
-            .filter(|(_, table, name, _, _)| !table.starts_with("keeper_")
-                && !memory_triggers.contains(&name.as_str()))
-            .collect::<Vec<_>>(),
-        before
-    );
-    for (rows, query) in &old_data {
-        assert_eq!(&read_rows(&conn, query), rows, "upgrading changed {query}");
-    }
-    for table in TABLES {
-        assert!(
-            read_rows(&conn, &format!("SELECT * FROM {table}")).is_empty(),
-            "{table}"
-        );
-    }
-    drop(conn);
-
-    // The operator can optionally point the test at a ck-mc built before 116.
-    if let Some(binary) = std::env::var_os("MC_KEEPER_PRE_MIGRATION_BINARY") {
-        let run = || {
-            std::process::Command::new(&binary)
-                .arg("rollback-context-115")
-                .arg("--check")
-                .arg("--give-up-imports")
-                .arg("--db")
-                .arg(&path)
-                .output()
-                .unwrap()
-        };
-        let refused = run();
-        assert!(!refused.status.success(), "{refused:?}");
-        assert!(
-            String::from_utf8_lossy(&refused.stderr)
-                .contains("expected schema version 115, found 116"),
-            "{refused:?}"
-        );
-        check_rollback_context_116(&path, false).unwrap();
-        rollback_context_116(&path, false).unwrap();
-        let opened = run();
-        assert!(opened.status.success(), "{opened:?}");
-        assert!(
-            String::from_utf8_lossy(&opened.stdout).contains("would downgrade schema 115 to 114"),
-            "{opened:?}"
-        );
-        eprintln!(
-            "pre-migration ck-mc: {}",
-            String::from_utf8_lossy(&opened.stdout).trim()
-        );
-    } else {
-        check_rollback_context_116(&path, false).unwrap();
-        rollback_context_116(&path, false).unwrap();
-    }
-    let conn = Connection::open(&path).unwrap();
-    assert_eq!(live_schema_version(&conn).unwrap(), 115);
-    assert_eq!(schema(&conn), before);
-    for (rows, query) in old_data {
-        assert_eq!(
-            read_rows(&conn, &query),
-            rows,
-            "downgrading changed {query}"
-        );
-    }
-    assert_eq!(live_schema_version(&source).unwrap(), 115);
-}
-
+#[cfg(test)]
 fn populate_116(conn: &Connection) {
     conn.execute_batch(
         "INSERT INTO keeper_passes (run_id, project_id, pass_date, project_folder)
@@ -186,6 +74,7 @@ fn populate_116(conn: &Connection) {
     .unwrap();
 }
 
+#[cfg(test)]
 fn constraint(conn: &Connection, sql: &str) {
     assert_eq!(
         conn.execute(sql, []).unwrap_err().sqlite_error_code(),
@@ -193,6 +82,7 @@ fn constraint(conn: &Connection, sql: &str) {
     );
 }
 
+#[cfg(test)]
 #[test]
 fn keeper_migration_guards_receipts_proposals_and_slot_charges() {
     let dir = tempfile::tempdir().unwrap();
@@ -252,6 +142,7 @@ fn keeper_migration_guards_receipts_proposals_and_slot_charges() {
     );
 }
 
+#[cfg(test)]
 #[test]
 fn keeper_migration_purges_memory_references_without_releasing_a_charged_slot() {
     let dir = tempfile::tempdir().unwrap();
@@ -308,6 +199,7 @@ fn keeper_migration_purges_memory_references_without_releasing_a_charged_slot() 
     );
 }
 
+#[cfg(test)]
 #[test]
 fn keeper_rollback_with_data_is_guarded_and_atomic() {
     let dir = tempfile::tempdir().unwrap();

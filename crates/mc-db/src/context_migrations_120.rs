@@ -118,8 +118,8 @@ pub fn rollback_context_120(path: &Path) -> Result<(), String> {
 
 /// [`check_rollback_context_120`] for a store of the current schema, asked
 /// of a copy taken back to 120 first.
-#[cfg(test)]
-pub(crate) fn check_rollback_on_a_copy(path: &Path) -> Result<(), String> {
+#[cfg(any(test, feature = "test-support"))]
+pub fn check_rollback_on_a_copy(path: &Path) -> Result<(), String> {
     let dir = tempfile::tempdir().unwrap();
     let copy = dir.path().join("mc.db");
     Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)

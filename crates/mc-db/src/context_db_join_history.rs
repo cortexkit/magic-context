@@ -9,14 +9,14 @@ const DIVERGENCE_KEY: &str = "hub_join_history_divergence";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Form {
+pub enum Form {
     Missing,
     DifferentStamp,
 }
 
 impl Form {
     /// The form as `ck doctor` names it in its evidence.
-    pub(crate) fn code(self) -> &'static str {
+    pub fn code(self) -> &'static str {
         match self {
             Self::Missing => "missing",
             Self::DifferentStamp => "different_stamp",
@@ -32,23 +32,23 @@ impl Form {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-pub(crate) struct Divergence {
+pub struct Divergence {
     pub seq: i64,
     pub form: Form,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-pub(crate) struct DivergenceReport {
+pub struct DivergenceReport {
     #[serde(flatten)]
     pub conflict: Divergence,
     pub observed_at_ms: i64,
 }
 
 #[derive(Default)]
-pub(crate) struct Observation {
+pub struct Observation {
     // A gate read cannot look older than an applied record from a concurrent
     // mover read. Serialize reading and comparing, not the move itself.
-    pub(crate) reading: tokio::sync::Mutex<()>,
+    pub reading: tokio::sync::Mutex<()>,
     state: Mutex<Observed>,
 }
 
@@ -60,7 +60,7 @@ struct Observed {
 }
 
 impl Observation {
-    pub(crate) fn conflict(&self) -> Option<Divergence> {
+    pub fn conflict(&self) -> Option<Divergence> {
         self.state
             .lock()
             .expect("join history observation")
@@ -68,7 +68,7 @@ impl Observation {
             .flatten()
     }
 
-    pub(crate) fn update(&self, conn: &Connection, observed: Option<Divergence>) {
+    pub fn update(&self, conn: &Connection, observed: Option<Divergence>) {
         let mut state = self.state.lock().expect("join history observation");
         if state.last == Some(observed) {
             return;
@@ -115,7 +115,7 @@ fn persist(conn: &Connection, observed: Option<Divergence>) -> rusqlite::Result<
     Ok(())
 }
 
-pub(crate) fn last_observed(conn: &Connection) -> rusqlite::Result<Option<DivergenceReport>> {
+pub fn last_observed(conn: &Connection) -> rusqlite::Result<Option<DivergenceReport>> {
     conn.query_row(
         "SELECT value FROM context_store_meta WHERE key = ?1",
         [DIVERGENCE_KEY],

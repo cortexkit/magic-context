@@ -55,6 +55,8 @@ pub mod app_read;
 pub(crate) mod attribution;
 #[cfg(test)]
 mod base_joined_tests;
+#[cfg(test)]
+mod db_joined_tests;
 /// Which stage of a slow view build took how long.
 pub(crate) use mc_base::build_timing;
 pub mod bus;
@@ -68,18 +70,18 @@ mod category_names_tests;
 pub mod causes;
 pub use mc_base::caveman;
 pub mod child_scopes;
-mod chunk_embedding;
 pub(crate) use mc_base::cjk;
+pub(crate) use mc_db::chunk_embedding;
 pub mod client;
 pub mod clock_note;
 pub mod config;
 pub use mc_base::content_language;
-pub mod context_db;
-pub(crate) mod context_migrations;
+pub use mc_db::context_db;
+pub(crate) use mc_db::context_migrations;
 pub mod context_read;
-pub mod context_store_startup;
 pub use mc_base::count;
 pub(crate) use mc_base::cron;
+pub use mc_db::context_store_startup;
 mod diagnostics_findings;
 pub(crate) mod docs_proposals;
 pub mod doctor;
@@ -106,7 +108,7 @@ pub mod injection;
 /// What a panic in work on a task of its own leaves behind.
 pub(crate) use mc_base::job_panic;
 pub use mc_base::js_text;
-pub mod keeper_protect;
+pub use mc_db::keeper_protect;
 pub mod lanes;
 /// Moving the 0.49 plugin's project rows to Entorhinal's project ids.
 pub(crate) mod legacy_projects;
@@ -114,11 +116,11 @@ pub(crate) use mc_base::log_findings;
 pub(crate) use mc_base::markup;
 pub mod memory;
 /// The memory categories a session's profile declares.
-pub mod memory_categories;
+pub use mc_db::memory_categories;
 /// The bus wake sent after memories a history head can show changed.
 pub(crate) mod memory_changed;
 pub(crate) mod memory_context;
-pub(crate) mod memory_dates;
+pub(crate) use mc_db::memory_dates;
 /// A simulation of the head's memory selection over a store copy, run only
 /// when asked (`--ignored`), and its tests on synthetic stores.
 #[cfg(test)]
@@ -126,23 +128,23 @@ mod memory_desk_tests;
 /// The 0.49 head's memory selection, which tests compare against.
 #[cfg(test)]
 pub(crate) mod memory_legacy;
-pub mod memory_levels;
-pub mod memory_line;
+pub use mc_db::memory_levels;
+pub use mc_db::memory_line;
 mod memory_pack_service;
-pub mod memory_profile;
+pub use mc_db::memory_profile;
 /// The selection a head's memory blocks show.
 pub(crate) mod memory_render;
 #[cfg(test)]
 mod memory_render_sim_tests;
 pub mod memory_tool;
-pub mod memory_writes;
-mod metadata_keys;
 pub(crate) use mc_base::model_family;
+pub use mc_db::memory_writes;
+pub(crate) use mc_db::metadata_keys;
 pub mod module;
 mod move_batches;
 pub mod move_in;
 pub mod move_renumber;
-pub(crate) mod moved_numbers;
+pub(crate) use mc_db::moved_numbers;
 pub mod mural;
 pub use mc_base::neutral;
 pub mod notes;
@@ -151,7 +153,7 @@ pub mod nudges;
 pub mod pass;
 pub mod pre_user;
 pub(crate) mod prefrontal;
-pub mod preset;
+pub use mc_db::preset;
 pub mod project_docs;
 pub mod prompt_notes;
 pub mod reads;
@@ -204,7 +206,7 @@ pub mod view_builder;
 pub(crate) use mc_base::wall_clock;
 #[cfg(windows)]
 pub(crate) use mc_base::windows_file;
-pub mod workspace;
+pub use mc_db::workspace;
 pub(crate) mod workspace_members;
 pub(crate) use mc_base::write_lock_timing;
 

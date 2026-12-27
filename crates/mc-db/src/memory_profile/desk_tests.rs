@@ -10,21 +10,21 @@ use std::sync::OnceLock;
 use serde_json::Value;
 
 use super::*;
-use crate::memory_context::{ContextAnswer, ProjectContext};
+use crate::memory_profile::{ContextAnswer, ProjectContext};
 
 /// The domain the desk profile serves and is the default for.
-pub(crate) const DOMAIN: &str = "@test/domain-desk";
+pub const DOMAIN: &str = "@test/domain-desk";
 /// How long a commitment lives, as the profile says.
-pub(crate) const COMMITMENT_TTL_MS: i64 = 14 * 86_400_000;
+pub const COMMITMENT_TTL_MS: i64 = 14 * 86_400_000;
 
 /// The desk profile, read from `testdata/memory_profile/test-memory-desk`
 /// and loaded by the real loader on the bundled base package, and installed
 /// for this test process.
-pub(crate) fn desk() -> Profile {
+pub fn desk() -> Profile {
     static DESK: OnceLock<Profile> = OnceLock::new();
     let profile = DESK
         .get_or_init(|| {
-            let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            let root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../mc-module"))
                 .join("testdata/memory_profile/test-memory-desk");
             let ck = std::fs::read(root.join("ck.json")).unwrap();
             let env: Value = serde_json::from_slice(&ck).unwrap();
@@ -45,7 +45,7 @@ pub(crate) fn desk() -> Profile {
 
 /// The desk profile with a keeper task over its places, but not its people
 /// or commitments: what the nightly keeper gets as a project's pack.
-pub(crate) fn desk_with_keeper() -> Profile {
+pub fn desk_with_keeper() -> Profile {
     let mut profile = desk();
     profile.body["tasks"]
         .as_array_mut()
@@ -59,9 +59,9 @@ pub(crate) fn desk_with_keeper() -> Profile {
 
 /// Entorhinal's recorded answer for a project, with its domain set to
 /// `domain`: the reply a project of that domain gets.
-pub(crate) fn project_reply(domain: &str) -> Value {
+pub fn project_reply(domain: &str) -> Value {
     let records: Vec<Value> = serde_json::from_str(include_str!(
-        "../../testdata/entorhinal-memory/pre-1.4/memory-context-v1/context-project.json"
+        "../../../mc-module/testdata/entorhinal-memory/pre-1.4/memory-context-v1/context-project.json"
     ))
     .unwrap();
     let mut reply = records[0]["reply"].clone();
@@ -71,7 +71,7 @@ pub(crate) fn project_reply(domain: &str) -> Value {
 
 /// The memory context of a project of the desk domain, chosen among the
 /// installed profiles as the module's own read chooses.
-pub(crate) fn context() -> MemoryContext {
+pub fn context() -> MemoryContext {
     desk();
     let project: ProjectContext =
         serde_json::from_value(project_reply(DOMAIN)["result"].clone()).unwrap();
@@ -82,6 +82,7 @@ pub(crate) fn context() -> MemoryContext {
     )
 }
 
+#[cfg(test)]
 #[test]
 fn the_desk_profile_passes_the_loader_and_is_chosen_for_its_domain() {
     let desk = desk();
@@ -121,7 +122,7 @@ fn the_desk_profile_passes_the_loader_and_is_chosen_for_its_domain() {
 /// has no lookup at all, or it names a version of the pack this computer
 /// doesn't have. Each must write nothing, and never fall back to the bundled
 /// coding pack.
-pub(crate) fn unwritable_contexts() -> [(&'static str, MemoryContext); 3] {
+pub fn unwritable_contexts() -> [(&'static str, MemoryContext); 3] {
     let mut partial = context();
     partial
         .category_ids
@@ -140,6 +141,7 @@ pub(crate) fn unwritable_contexts() -> [(&'static str, MemoryContext); 3] {
     ]
 }
 
+#[cfg(test)]
 #[test]
 fn a_desk_context_that_cant_be_written_with_is_refused_as_not_on_this_computer() {
     for (shape, context) in unwritable_contexts() {

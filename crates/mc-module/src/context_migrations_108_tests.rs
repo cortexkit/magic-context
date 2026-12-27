@@ -4,7 +4,7 @@
 
 use rusqlite::{params, Connection};
 
-use super::*;
+use crate::context_migrations::{upgrade, upgrade_through};
 use crate::embedding::encode;
 use crate::search::sources::{search_commits, Semantic};
 

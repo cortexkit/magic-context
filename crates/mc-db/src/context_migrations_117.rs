@@ -4,8 +4,8 @@ use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 
 use super::{live_schema_version, open_rollback_store, KEEPER_VERSION};
 
-pub(crate) const VERSION: i64 = 117;
-pub(crate) const CURSOR: &str = "cjk_reindex";
+pub const VERSION: i64 = 117;
+pub const CURSOR: &str = "cjk_reindex";
 
 const DROP_SMALL_INDEXES: &str = "DROP TRIGGER memories_ai;
     DROP TRIGGER memories_ad;

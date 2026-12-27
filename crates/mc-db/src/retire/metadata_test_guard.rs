@@ -50,7 +50,7 @@ fn enable(conn: &Connection) {
 }
 
 /// Called only after the open and schema validation have succeeded.
-pub(crate) fn install(conn: &Connection) {
+pub fn install(conn: &Connection) {
     if applies(conn).expect("checking the test metadata write guard on a validated store") {
         enable(conn);
     }
@@ -58,13 +58,13 @@ pub(crate) fn install(conn: &Connection) {
 
 /// SQLite can open a file without reading its schema. If that first read
 /// fails, leave it to the caller's own query to report the database error.
-pub(crate) fn install_after_lazy_open(conn: &Connection) {
+pub fn install_after_lazy_open(conn: &Connection) {
     if let Ok(true) = applies(conn) {
         enable(conn);
     }
 }
 
-pub(crate) fn open(path: impl AsRef<Path>) -> rusqlite::Result<Connection> {
+pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Connection> {
     let conn =
         crate::sqlite_checkpoint::open_context(path.as_ref(), rusqlite::OpenFlags::default())?;
     install_after_lazy_open(&conn);
@@ -73,7 +73,7 @@ pub(crate) fn open(path: impl AsRef<Path>) -> rusqlite::Result<Connection> {
 
 /// Seed an intentionally unclassed fixture row without disabling the guard
 /// for any other write. The temporary trigger is restored before returning.
-pub(crate) fn insert_unclassified_fixture(
+pub fn insert_unclassified_fixture(
     conn: &Connection,
     key: &str,
     value: &str,

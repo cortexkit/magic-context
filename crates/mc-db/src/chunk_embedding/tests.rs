@@ -2,8 +2,10 @@ use super::*;
 
 #[test]
 fn chunk_text_and_windows_match_plugin_generated_fixture() {
-    let fixture: serde_json::Value =
-        serde_json::from_str(include_str!("../../tests/fixtures/chunk-embedding.json")).unwrap();
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../mc-module/tests/fixtures/chunk-embedding.json"
+    ))
+    .unwrap();
     let rows: Vec<FtsRow> = serde_json::from_value(fixture["rows"].clone()).unwrap();
     assert_eq!(canonical_text(&rows), fixture["canonical"]);
     assert_eq!(

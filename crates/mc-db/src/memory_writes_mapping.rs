@@ -4,18 +4,18 @@ use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 
 /// The origin of a mapping the model chose.
-pub(crate) const MAPPER: &str = "mapper";
+pub const MAPPER: &str = "mapper";
 
-pub(crate) const ATTEMPT_KEY: &str = "dreamerMappingAttempt";
+pub const ATTEMPT_KEY: &str = "dreamerMappingAttempt";
 
-pub(crate) const METADATA_OBJECT: &str = "CASE WHEN json_valid(metadata_json)
+pub const METADATA_OBJECT: &str = "CASE WHEN json_valid(metadata_json)
     THEN CASE WHEN json_type(metadata_json) = 'object' THEN metadata_json ELSE '{}' END
     ELSE '{}' END";
 
 /// One row of a memory's mapping, as `memory_verifications` holds it. The
 /// file-independent mark is the row with the empty path.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct MappingRow {
+pub struct MappingRow {
     pub file_path: String,
     pub mapping_origin: String,
     /// When verify last checked the memory against the file; 0 when mapped
@@ -25,7 +25,7 @@ pub(crate) struct MappingRow {
 }
 
 /// Memory `id`'s mapping rows, by path.
-pub(crate) fn mapping_rows(conn: &Connection, id: i64) -> rusqlite::Result<Vec<MappingRow>> {
+pub fn mapping_rows(conn: &Connection, id: i64) -> rusqlite::Result<Vec<MappingRow>> {
     conn.prepare_cached(
         "SELECT file_path, mapping_origin, verified_at, mapped_at FROM memory_verifications
           WHERE memory_id = ?1 ORDER BY file_path",
@@ -42,7 +42,7 @@ pub(crate) fn mapping_rows(conn: &Connection, id: i64) -> rusqlite::Result<Vec<M
 }
 
 /// Replace memory `id`'s mapping with `rows`; none leaves it unmapped.
-pub(crate) fn put_mapping(conn: &Connection, id: i64, rows: &[MappingRow]) -> rusqlite::Result<()> {
+pub fn put_mapping(conn: &Connection, id: i64, rows: &[MappingRow]) -> rusqlite::Result<()> {
     conn.execute(
         "DELETE FROM memory_verifications WHERE memory_id = ?1",
         params![id],
@@ -65,7 +65,7 @@ pub(crate) fn put_mapping(conn: &Connection, id: i64, rows: &[MappingRow]) -> ru
 
 /// Whether two mappings name the same files with the same origins. When
 /// verify last checked them doesn't count.
-pub(crate) fn same_mapping(a: &[MappingRow], b: &[MappingRow]) -> bool {
+pub fn same_mapping(a: &[MappingRow], b: &[MappingRow]) -> bool {
     let key = |rows: &[MappingRow]| {
         let mut key: Vec<(String, String)> = rows
             .iter()
@@ -78,7 +78,7 @@ pub(crate) fn same_mapping(a: &[MappingRow], b: &[MappingRow]) -> bool {
 }
 
 /// A mapping as the journal records it.
-pub(crate) fn mapping_json(rows: &[MappingRow]) -> Value {
+pub fn mapping_json(rows: &[MappingRow]) -> Value {
     Value::Array(
         rows.iter()
             .map(|row| {
@@ -94,7 +94,7 @@ pub(crate) fn mapping_json(rows: &[MappingRow]) -> Value {
 }
 
 /// A mapping the journal recorded; `None` when `value` isn't one.
-pub(crate) fn mapping_of_json(value: &Value) -> Option<Vec<MappingRow>> {
+pub fn mapping_of_json(value: &Value) -> Option<Vec<MappingRow>> {
     value
         .as_array()?
         .iter()
@@ -109,7 +109,7 @@ pub(crate) fn mapping_of_json(value: &Value) -> Option<Vec<MappingRow>> {
         .collect()
 }
 
-pub(crate) fn clear_attempt(conn: &Connection, id: i64) -> rusqlite::Result<()> {
+pub fn clear_attempt(conn: &Connection, id: i64) -> rusqlite::Result<()> {
     conn.execute(
         &format!(
             "UPDATE memories SET metadata_json = json_remove(metadata_json, '$.{ATTEMPT_KEY}')

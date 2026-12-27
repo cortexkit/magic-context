@@ -11,12 +11,15 @@
 
 macro_rules! frame {
     ($name:literal) => {
-        ($name, include_str!(concat!("../../frames/", $name, ".md")))
+        (
+            $name,
+            include_str!(concat!("../../../mc-module/frames/", $name, ".md")),
+        )
     };
 }
 
 /// Every MC frame, by name. A package cannot add a name.
-pub(crate) const FRAMES: &[(&str, &str)] = &[
+pub const FRAMES: &[(&str, &str)] = &[
     frame!("dreamer/agent-registration.system"),
     frame!("dreamer/classify-memories.input"),
     frame!("dreamer/classify-memories.output-contract"),
@@ -68,7 +71,7 @@ pub(crate) const FRAMES: &[(&str, &str)] = &[
 /// The full name of the frame `name` refers to in `frames`: the name itself,
 /// or, for a name without a `/`, the one frame whose last path segment it is
 /// (dreamer prompts write `⟦mc:verify.input⟧` for `dreamer/verify.input`).
-pub(crate) fn resolve<'a, 'b>(
+pub fn resolve<'a, 'b>(
     frames: &'a [(&'b str, &'b str)],
     name: &str,
 ) -> Option<&'a (&'b str, &'b str)> {

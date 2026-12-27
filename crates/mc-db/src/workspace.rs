@@ -243,18 +243,18 @@ impl Workspace {
     }
 }
 
-#[cfg(test)]
-mod tests {
+#[cfg(any(test, feature = "test-support"))]
+pub mod tests {
     use super::*;
 
-    fn database() -> Connection {
+    pub fn database() -> Connection {
         let conn = crate::context_db::ContextDb::fresh_in_memory();
         conn.execute_batch("INSERT INTO workspaces(id,name,created_at,updated_at) VALUES(1,'Workspace',0,0);
             INSERT INTO workspace_members VALUES(1,'pj-a','Alpha','/a',0),(1,'pj-b','Beta & Co','/b',0),(1,'pj-c','Gamma','/c',0);").unwrap();
         conn
     }
 
-    fn insert(conn: &Connection, id: i64, project: &str, category: &str) {
+    pub fn insert(conn: &Connection, id: i64, project: &str, category: &str) {
         conn.execute(
             "INSERT INTO memories(id,level, owner_id,category, origin_category,content,normalized_hash,
             shareable,scope,first_seen_at,created_at,updated_at,last_seen_at)
@@ -264,47 +264,13 @@ mod tests {
         .unwrap();
     }
 
-    fn ids(memories: Vec<StoredMemory>) -> Vec<i64> {
+    pub fn ids(memories: Vec<StoredMemory>) -> Vec<i64> {
         let mut ids: Vec<_> = memories.iter().map(|memory| memory.id).collect();
         ids.sort();
         ids
     }
 
-    #[test]
-    fn a_single_member_keeps_project_order_and_does_not_expand_aliases() {
-        let conn = database();
-        conn.execute_batch(
-            "DELETE FROM workspace_members WHERE project_path <> 'pj-a';
-            INSERT INTO v22_identity_rekey_map VALUES('git:old-a','pj-a',0);",
-        )
-        .unwrap();
-        insert(&conn, 1, "pj-a", "PROJECT_RULES");
-        insert(&conn, 2, "pj-a", "CONSTRAINTS");
-        insert(&conn, 3, "git:old-a", "CONSTRAINTS");
-        let workspace = Workspace::resolve(&conn, "pj-a").unwrap();
-        assert!(!workspace.is_workspaced());
-        assert_eq!(workspace.expanded, ["pj-a"]);
-        assert_eq!(workspace.share_categories, None);
-        let memories = workspace.memories(&conn, 1).unwrap();
-        assert_eq!(
-            memories.iter().map(|memory| memory.id).collect::<Vec<_>>(),
-            [1, 2]
-        );
-        assert_eq!(
-            crate::memory_legacy::trim_workspace_to_budget(
-                memories.clone(),
-                30,
-                &workspace,
-                crate::count::Counter::for_model(None)
-            ),
-            crate::memory_legacy::trim_to_budget(
-                memories,
-                30,
-                crate::count::Counter::for_model(None)
-            )
-        );
-    }
-
+    #[cfg(test)]
     #[test]
     fn aliases_name_foreign_rows_but_raw_paths_and_alias_chains_stay_unresolved() {
         let conn = database();
@@ -326,6 +292,7 @@ mod tests {
         assert_eq!(standalone.expanded, ["git:old-a"]);
     }
 
+    #[cfg(test)]
     #[test]
     fn categories_default_normalize_or_fail_closed_and_legacy_columns_are_supported() {
         let conn = database();
@@ -371,6 +338,7 @@ mod tests {
         assert_eq!(workspace.members, ["pj-a"]);
     }
 
+    #[cfg(test)]
     #[test]
     fn pool_enforces_foreign_visibility_but_only_head_excludes_nonproject_placements() {
         let conn = database();
@@ -415,86 +383,6 @@ mod tests {
         assert_eq!(
             ids(workspace.memories(&conn, 10).unwrap()),
             [1, 2, 4, 5, 10, 11]
-        );
-    }
-
-    #[test]
-    fn plugin_workspace_trim_and_render_vectors_match_byte_for_byte() {
-        let conn = database();
-        let fixture: serde_json::Value =
-            serde_json::from_str(include_str!("../testdata/workspace-memory-vectors.json"))
-                .unwrap();
-        for input in fixture["inputs"].as_array().unwrap() {
-            let row = input.as_array().unwrap();
-            insert(
-                &conn,
-                row[0].as_i64().unwrap(),
-                row[1].as_str().unwrap(),
-                row[2].as_str().unwrap(),
-            );
-            conn.execute(
-                "UPDATE memories SET content=?1,importance=?2,status=?3 WHERE id=?4",
-                params![
-                    row[3].as_str().unwrap(),
-                    row[4].as_i64().unwrap(),
-                    row[5].as_str().unwrap(),
-                    row[0].as_i64().unwrap()
-                ],
-            )
-            .unwrap();
-        }
-        let workspace = Workspace::resolve(&conn, "pj-a").unwrap();
-        let memories = workspace.memories(&conn, 1).unwrap();
-        assert_eq!(
-            serde_json::json!(memories.iter().map(|memory| memory.id).collect::<Vec<_>>()),
-            fixture["pool"]
-        );
-        for vector in fixture["vectors"].as_array().unwrap() {
-            let selected = crate::memory_legacy::trim_workspace_to_budget(
-                memories.clone(),
-                vector["budget"].as_u64().unwrap(),
-                &workspace,
-                crate::count::Counter::for_model(None),
-            );
-            assert_eq!(
-                serde_json::json!(selected.iter().map(|memory| memory.id).collect::<Vec<_>>()),
-                vector["selected"],
-                "budget {}",
-                vector["budget"]
-            );
-            assert_eq!(
-                crate::memory_legacy::render_workspace_block(
-                    &selected,
-                    "project-memory",
-                    Some(&workspace)
-                ),
-                vector["rendered"].as_str().unwrap(),
-                "budget {}",
-                vector["budget"]
-            );
-        }
-    }
-}
-
-#[cfg(test)]
-mod memory_line_tests {
-    #[test]
-    fn memory_update_lines_name_their_level_and_escape_text() {
-        assert_eq!(
-            crate::memory::added_line(1, "workspace", Some("CONSTRAINTS"), "x < y"),
-            "  <added id=\"1\" level=\"workspace\" category=\"CONSTRAINTS\">x &lt; y</added>"
-        );
-        assert_eq!(
-            crate::memory::updated_line(1, "global", None, "x"),
-            "  <updated id=\"1\" level=\"global\">x</updated>"
-        );
-        assert_eq!(
-            crate::memory::removed_line(1, "global"),
-            "  <removed id=\"1\" level=\"global\"/>"
-        );
-        assert_eq!(
-            crate::memory::superseded_line(1, "project", 2),
-            "  <superseded id=\"1\" level=\"project\" by=\"2\"/>"
         );
     }
 }
