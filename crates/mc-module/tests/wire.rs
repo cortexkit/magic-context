@@ -72,8 +72,26 @@ struct Root(PathBuf);
 
 impl Drop for Root {
     fn drop(&mut self) {
-        if !std::thread::panicking() {
+        if std::thread::panicking() {
+            print_module_log(&self.0);
+        } else {
             let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+/// The end of ck-mc's log. A CI machine is gone before anybody can look at
+/// the files that a failed test leaves.
+fn print_module_log(root: &Path) {
+    let logs = root.join("data/cortexkit/magic-context/logs");
+    for entry in fs::read_dir(&logs).into_iter().flatten().flatten() {
+        let Ok(text) = fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        let lines: Vec<_> = text.lines().collect();
+        println!("--- {}", entry.path().display());
+        for line in &lines[lines.len().saturating_sub(200)..] {
+            println!("{line}");
         }
     }
 }
