@@ -542,6 +542,28 @@ fn a_waiting_wrapup_without_saved_progress_still_records_why_it_stopped() {
     );
 }
 
+/// It ended before the backup, for a reason of its own.
+#[test]
+fn a_wrapup_that_had_stopped_before_the_backup_keeps_its_state() {
+    let f = Fixture::new();
+    let store = Store::open(&f.sessions()).unwrap();
+    let key = seed_chat(&store, "gave-up", true);
+    let mut saved = store.load(&key).unwrap();
+    saved.wrapup_retry.as_mut().unwrap().stop();
+    store.save(&key, &saved).unwrap();
+    drop(store);
+    f.handoff();
+    let state = || {
+        dump(
+            &Connection::open(f.sessions()).unwrap(),
+            "SELECT state FROM sessions",
+        )
+    };
+    let before = state();
+    drop(f.start(NOW, |_| ()).unwrap());
+    assert_eq!(state(), before);
+}
+
 #[test]
 fn a_summary_already_under_way_stays_in_the_store_for_its_chat() {
     let f = Fixture::new();

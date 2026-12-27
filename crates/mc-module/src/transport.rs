@@ -5748,18 +5748,31 @@ mod user_commands_tests {
             .await
             .is_none());
 
+        // Each of these takes the channel over while the direct route still
+        // stands, and none may count: neither another module nor a call that
+        // comes out of a chat.
         let reserved = route(Principal::Reserved {
             module_id: "another-module".into(),
         });
-        handler.on_bind(&reserved).await;
-        assert!(handler
-            .routed(
-                channel,
-                body,
-                crate::user_commands::delete_approval::Check::NoRoute
-            )
-            .await
-            .is_none());
+        let mut from_a_chat = route(Principal::Direct).with_call_mode(CallMode::Classic);
+        from_a_chat.scope = Some(subc_protocol::scope::ScopeStamp::new(
+            Principal::Direct,
+            "scope",
+            1,
+            subc_protocol::scope::ScopeKind::Head,
+        ));
+        for other in [reserved, from_a_chat] {
+            handler.on_bind(&direct).await;
+            handler.on_bind(&other).await;
+            assert!(handler
+                .routed(
+                    channel,
+                    body,
+                    crate::user_commands::delete_approval::Check::NoRoute
+                )
+                .await
+                .is_none());
+        }
     }
 
     #[tokio::test]

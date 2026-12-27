@@ -131,8 +131,15 @@ fn here_counts_an_empty_folder_and_names_an_unreadable_store_without_ids() {
         cli_at(folder.path()),
         [json!({"what":"unreadable"}), counts(0, 0, 0)[2].clone()]
     );
-    assert_eq!(fs::read(context).unwrap(), b"not SQLite");
+    assert_eq!(fs::read(&context).unwrap(), b"not SQLite");
     assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 1);
+
+    fs::rename(&context, folder.path().join("sessions.db")).unwrap();
+    let [memories, notes, _] = counts(0, 0, 0);
+    assert_eq!(
+        cli_at(folder.path()),
+        [memories, notes, json!({"what":"unreadable"})]
+    );
 }
 
 #[test]
