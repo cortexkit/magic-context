@@ -4,7 +4,7 @@
 - **Moving a Fonso between computers:** update both first. A computer with the version before refuses a chat that comes from this one.
 - **The first nights can use more of your plan.** Nightly tasks finish work that was stuck: one unusable answer no longer ends the whole night.
 - **An agent that works for a whole workspace** now finds its own memories by meaning. For that, their texts go to the embedding service that you chose, like all other memories. With a local model they stay on your computer.
-- **The summaries of your chats get a search index.** Words are ready about a minute after the update. For search by meaning, each summary is sent once to the embedding service that you chose; in large projects that takes some hours in the background.
+- **The summaries of your chats get a search index.** Words start about a minute after the update and take a few minutes in a very large store. For search by meaning, each summary is sent once to the embedding service that you chose; in large projects that takes some hours in the background.
 
 ## New
 
