@@ -33,6 +33,11 @@ pub const REF_KINDS: &[(&str, &str)] = &[
     ("antigravity-session", "thalamus-harness"),
 ];
 
+/// The modules that own a ref kind, each once.
+pub fn owners() -> std::collections::BTreeSet<&'static str> {
+    REF_KINDS.iter().map(|(_, owner)| *owner).collect()
+}
+
 /// The module that owns a ref kind, if the kind is one a move can name.
 pub fn owner(kind: &str) -> Option<&'static str> {
     REF_KINDS

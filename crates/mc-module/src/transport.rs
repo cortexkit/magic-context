@@ -983,6 +983,19 @@ impl SubcRunnerClient {
         Ok(catalog.modules)
     }
 
+    /// The catalog's entry of one module, if it's listed.
+    async fn catalog_module(
+        &self,
+        id: &'static str,
+    ) -> Result<Vec<subc_client_rs::CatalogEntry>, String> {
+        let consumer = self.consumer().await?;
+        let catalog = consumer
+            .on_wire(move |consumer| async move { consumer.catalog_snapshot(Some(id)).await })
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        Ok(catalog.modules)
+    }
+
     /// Runner discovery and Thalamus's import lists live on the management
     /// surface before the installed chat has a serving plan.
     pub(crate) async fn import_management(
@@ -1824,7 +1837,18 @@ impl RunnerClient for SubcRunnerClient {
     /// ready and nonce-verified. `resolve_providers` matches the claim
     /// alone, and would list a module the daemon would not open a route to.
     async fn ready_participants(&self, capability: &str) -> Result<Vec<String>, String> {
-        let modules = self.catalog_modules().await?;
+        let modules = if capability == cortexkit_role_agent_data::PROVIDES {
+            // Entorhinal asks `describe` several times a minute, and the whole
+            // catalog is half a megabyte. Only the modules that own a kind of
+            // session matter there, so only their entries are read.
+            let mut modules = Vec::new();
+            for owner in crate::agent_data::resolve::owners() {
+                modules.extend(self.catalog_module(owner).await?);
+            }
+            modules
+        } else {
+            self.catalog_modules().await?
+        };
         Ok(crate::agent_data::service::ready_participants(
             &modules, capability,
         ))
