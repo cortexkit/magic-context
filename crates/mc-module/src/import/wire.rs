@@ -487,6 +487,10 @@ pub enum RunningState {
     Running,
 }
 
+/// `memories`, `notes` and `user_memories` count the rows that were in use, as
+/// `import.projects` counts them before the import. Archived and expired
+/// memories and dismissed notes are copied, too, but not counted: a person
+/// would see two different numbers for the same project.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectDone {

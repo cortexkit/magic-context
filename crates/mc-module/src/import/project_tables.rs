@@ -7,6 +7,7 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 use super::origins::SourceKey;
 use super::project::{batches, BATCH_LIMIT};
+use super::projects::NOTE_IN_USE;
 use super::wire::{ProjectDone, ProjectParams};
 
 #[derive(Clone, Copy)]
@@ -17,6 +18,8 @@ struct Table {
     rewritten: &'static [(&'static str, &'static str)],
     source_filter: &'static str,
     insert_filter: &'static str,
+    /// The rows that the answer counts. All rows of `source_filter` are copied.
+    counted: &'static str,
 }
 
 impl Table {
@@ -28,6 +31,7 @@ impl Table {
             rewritten: &[],
             source_filter: "1",
             insert_filter: "1",
+            counted: "1",
         }
     }
 }
@@ -35,6 +39,7 @@ impl Table {
 const ID: &str = "CAST(id AS TEXT)";
 const NOTES: Table = Table {
     source_filter: "type IS NOT 'session'",
+    counted: NOTE_IN_USE,
     ..Table::new(
         "notes",
         ID,
@@ -234,6 +239,7 @@ fn copy_table(
         rewritten,
         source_filter,
         insert_filter,
+        counted,
     } = table;
     let (mut into, mut from) = (format!("project_path, {columns}"), format!("?1, {columns}"));
     for (column, value) in rewritten {
@@ -243,7 +249,7 @@ fn copy_table(
         from.push_str(value);
     }
     let select = format!(
-        "SELECT rowid, {key} FROM import_source.{name}
+        "SELECT rowid, {key}, {counted} FROM import_source.{name}
           WHERE project_path = ?1 AND rowid >= ?2 AND ({source_filter})
           ORDER BY rowid LIMIT ?3",
     );
@@ -257,14 +263,15 @@ fn copy_table(
     // same destination key, the first insert wins without updating live rows.
     for project_key in keys {
         batches(conn, |tx, after| {
-            let rows: Vec<(i64, String)> = tx
+            let rows: Vec<(i64, String, bool)> = tx
                 .prepare_cached(&select)?
                 .query_map(params![project_key, after, BATCH_LIMIT], |row| {
-                    Ok((row.get(0)?, row.get(1)?))
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
                 })?
                 .collect::<rusqlite::Result<_>>()?;
             let mut statement = tx.prepare_cached(&insert)?;
-            for (rowid, key) in &rows {
+            for (rowid, key, counted) in &rows {
+                let counted = u64::from(*counted);
                 let origin = SourceKey {
                     namespace: &request.project_id,
                     table: name,
@@ -272,9 +279,9 @@ fn copy_table(
                 };
                 if let Some(old) = origin.find(tx)? {
                     if old.import_id == request.import_id {
-                        counts.copied += 1;
+                        counts.copied += counted;
                     } else {
-                        counts.skipped += 1;
+                        counts.skipped += counted;
                     }
                 } else if let Some(destination) = statement
                     .query_row(params![request.project_id, rowid], |row| {
@@ -283,12 +290,12 @@ fn copy_table(
                     .optional()?
                 {
                     origin.record(tx, &destination, &request.import_id)?;
-                    counts.copied += 1;
+                    counts.copied += counted;
                 } else {
-                    counts.skipped += 1;
+                    counts.skipped += counted;
                 }
             }
-            Ok(rows.last().and_then(|(id, _)| id.checked_add(1)))
+            Ok(rows.last().and_then(|(id, ..)| id.checked_add(1)))
         })?;
     }
     Ok(counts)

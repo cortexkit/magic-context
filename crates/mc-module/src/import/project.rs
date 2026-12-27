@@ -11,6 +11,7 @@ use rusqlite::{
 use serde_json::json;
 
 use super::copies::{Copies, PreparedCopy};
+use super::projects::MEMORY_IN_USE;
 use super::wire::{ProjectCounts, ProjectDone, ProjectParams};
 use super::{origins::SourceKey, project_tables};
 use crate::context_db::ContextDb;
@@ -188,6 +189,7 @@ struct MemorySource {
     namespace: String,
     table: String,
     key: String,
+    in_use: bool,
 }
 
 impl MemorySource {
@@ -207,20 +209,23 @@ fn copy_memories(
 ) -> rusqlite::Result<()> {
     let table = memories::ImportMemoryTable::load(conn)?;
     let now = crate::memory_writes::now_ms();
+    let select = format!(
+        "SELECT s.id, source_owner, namespace, source_table, source_key, {MEMORY_IN_USE}
+           FROM temp.import_memory_sources AS s JOIN import_source.memories AS m USING (id)
+          WHERE s.id > ?2 ORDER BY s.id LIMIT ?3"
+    );
     let mut own = BTreeMap::new();
     batches(conn, |tx, after| {
         let rows: Vec<MemorySource> = tx
-            .prepare_cached(
-                "SELECT id, source_owner, namespace, source_table, source_key
-               FROM temp.import_memory_sources WHERE id > ?1 ORDER BY id LIMIT ?2",
-            )?
-            .query_map(params![after, BATCH_LIMIT], |row| {
+            .prepare_cached(&select)?
+            .query_map(params![now, after, BATCH_LIMIT], |row| {
                 Ok(MemorySource {
                     id: row.get(0)?,
                     owner: row.get(1)?,
                     namespace: row.get(2)?,
                     table: row.get(3)?,
                     key: row.get(4)?,
+                    in_use: row.get(5)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -240,9 +245,10 @@ fn copy_memories(
                     &mut done.already_present.memories,
                 )
             };
+            let counted = u64::from(row.in_use);
             match row.origin().find(tx)? {
-                Some(origin) if origin.import_id != params.import_id => *skipped += 1,
-                Some(_) => *copied += 1,
+                Some(origin) if origin.import_id != params.import_id => *skipped += counted,
+                Some(_) => *copied += counted,
                 None => {
                     let own = match own.entry((level, row.owner.clone())) {
                         std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
@@ -253,7 +259,7 @@ fn copy_memories(
                     let copy = table.copy(tx, row.id, &row.owner, to, own, now)?;
                     row.origin()
                         .record(tx, &copy.to_string(), &params.import_id)?;
-                    *copied += 1;
+                    *copied += counted;
                 }
             }
         }

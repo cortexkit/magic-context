@@ -190,14 +190,9 @@ struct Old {
 impl Old {
     fn read(conn: &Connection, now_ms: i64) -> rusqlite::Result<Self> {
         let mut rows = BTreeMap::<String, Rows>::new();
-        // A 0.49 agent was shown active and permanent memories that had not
-        // expired. The plugin had the same conditions in getMemoriesByProject
-        // (packages/plugin/src/features/magic-context/memory/storage-memory.ts).
-        let mut memories = conn.prepare(
-            "SELECT project_path, id FROM memories
-              WHERE status IN ('active', 'permanent')
-                AND (expires_at IS NULL OR expires_at > ?1)",
-        )?;
+        let mut memories = conn.prepare(&format!(
+            "SELECT project_path, id FROM memories WHERE {MEMORY_IN_USE}"
+        ))?;
         let mut found = memories.query([now_ms])?;
         while let Some(row) = found.next()? {
             rows.entry(row.get(0)?)
@@ -205,12 +200,10 @@ impl Old {
                 .memories
                 .push(row.get(1)?);
         }
-        // Dismissing is how 0.49 ends a note; every other status is in use.
-        let mut notes = conn.prepare(
+        let mut notes = conn.prepare(&format!(
             "SELECT project_path, id FROM notes
-              WHERE type IS NOT 'session' AND status IN ('active', 'pending', 'ready')
-                AND project_path IS NOT NULL",
-        )?;
+              WHERE type IS NOT 'session' AND {NOTE_IN_USE} AND project_path IS NOT NULL"
+        ))?;
         let mut found = notes.query([])?;
         while let Some(row) = found.next()? {
             rows.entry(row.get(0)?).or_default().notes.push(row.get(1)?);
@@ -228,6 +221,14 @@ impl Old {
         Ok(Self { rows, bindings })
     }
 }
+
+/// A 0.49 memory row that an agent was shown: active or permanent, and not
+/// expired at `?1`. The plugin had the same conditions in getMemoriesByProject
+/// (packages/plugin/src/features/magic-context/memory/storage-memory.ts).
+pub(super) const MEMORY_IN_USE: &str =
+    "status IN ('active', 'permanent') AND (expires_at IS NULL OR expires_at > ?1)";
+/// Dismissing is how 0.49 ends a note; every other status is in use.
+pub(super) const NOTE_IN_USE: &str = "status IN ('active', 'pending', 'ready')";
 
 /// How many rows of each key no import has copied. Keys with none are left
 /// out. An import into any project counts, because the person has the row,

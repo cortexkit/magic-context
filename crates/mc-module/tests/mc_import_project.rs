@@ -522,7 +522,8 @@ async fn old_projects_with_empty_folders_copy_all_memories_notes_and_children_on
     legacy_memory(&old, 10, &key_b, "Memory B", "hb");
     old.execute(
         "INSERT INTO notes (id, project_path, type, status, content, created_at, updated_at)
-         VALUES (100, ?1, 'smart', 'dismissed', 'Dismissed note still copied', 1, 1),
+         VALUES (99, ?1, 'smart', 'active', 'Open note', 1, 1),
+                (100, ?1, 'smart', 'dismissed', 'Dismissed note still copied', 1, 1),
                 (101, ?1, 'session', 'active', 'Session note left out', 1, 1)",
         params![key_a],
     )
@@ -538,9 +539,9 @@ async fn old_projects_with_empty_folders_copy_all_memories_notes_and_children_on
     params.old_projects = vec![key_a.clone(), key_a.clone()];
     let done = project(params, &f.old, f.module.clone()).await.unwrap();
     // `import.project` copies every project memory of the id, even archived
-    // or expired ones, and every non-session note, even dismissed ones.
-    assert_eq!(done.memories, 3, "{done:?}");
-    assert_eq!(done.notes, 1);
+    // or expired ones, and every non-session note, even dismissed ones. It
+    // counts those in use, as `import.projects` did before.
+    assert_eq!((done.memories, done.notes), (1, 1), "{done:?}");
     assert_eq!(done.primers, 1);
     assert_eq!(done.already_present.memories, 0);
     assert_eq!(
@@ -549,7 +550,7 @@ async fn old_projects_with_empty_folders_copy_all_memories_notes_and_children_on
     );
     assert_eq!(
         f.value::<i64>("SELECT count(*) FROM notes WHERE project_path = 'pj-target'"),
-        1
+        2
     );
     assert_eq!(
         f.value::<i64>(
@@ -568,7 +569,7 @@ async fn old_projects_with_empty_folders_copy_all_memories_notes_and_children_on
     let mixed_done = project(mixed, &f.old, f.module.clone()).await.unwrap();
     assert_eq!(
         (mixed_done.memories, mixed_done.already_present.memories),
-        (3, 0)
+        (1, 0)
     );
     assert_eq!(
         f.value::<i64>("SELECT count(*) FROM memories WHERE owner_id = 'pj-mixed'"),
