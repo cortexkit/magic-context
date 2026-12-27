@@ -23,7 +23,7 @@ use rusqlite::{params, params_from_iter, Connection, ToSql, TransactionBehavior}
 use serde_json::{json, Map, Value};
 
 use super::moved::{self, Install, Mark, Reassigned, Scope, SessionKey, Table, MOVED, NOT_MOVED};
-use super::snapshot::{quoted, scope_sql, stored, table_scope_sql, BaselineForm, Snapshot};
+use super::snapshot::{quoted, scope_sql, stored, table_scope_sql, BaselineForm, Rows, Snapshot};
 use crate::move_batches::{self, Plan};
 use crate::moved_numbers;
 use crate::storage_name::StorageId;
@@ -494,7 +494,27 @@ fn plan_steps(
             }
         }
     }
-    for (table, rows) in MOVED.iter().zip(&incoming.rows.tables) {
+    steps.extend(insert_steps(
+        conn,
+        &incoming.rows,
+        harness,
+        session,
+        cut,
+        aliases,
+    )?);
+    Ok(steps)
+}
+
+fn insert_steps(
+    conn: &Connection,
+    rows: &Rows,
+    harness: &str,
+    session: &str,
+    cut: &str,
+    aliases: &HashMap<String, String>,
+) -> Result<Vec<Step>, String> {
+    let mut steps = Vec::new();
+    for (table, rows) in MOVED.iter().zip(&rows.tables) {
         for row in rows {
             if table.name == moved_numbers::TABLE {
                 steps.extend(numbers(conn, table, row, harness, session, cut, aliases)?);

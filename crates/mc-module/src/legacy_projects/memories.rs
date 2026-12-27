@@ -661,16 +661,7 @@ impl ImportMemoryTable {
         own: &Own,
         now: i64,
     ) -> rusqlite::Result<i64> {
-        let source = conn
-            .prepare_cached("SELECT * FROM import_source.memories WHERE id = ?1")?
-            .query_row([source_id], |row| {
-                self.0
-                    .columns
-                    .iter()
-                    .map(|name| Ok((name.clone(), row.get(name.as_str())?)))
-                    .collect::<rusqlite::Result<_>>()
-                    .map(Row)
-            })?;
+        let source = self.source(conn, source_id)?;
         let (copy, _) = copy_one(
             conn,
             &self.0,
@@ -684,6 +675,18 @@ impl ImportMemoryTable {
             },
         )?;
         Ok(copy)
+    }
+
+    fn source(&self, conn: &Connection, source_id: i64) -> rusqlite::Result<Row> {
+        conn.prepare_cached("SELECT * FROM import_source.memories WHERE id = ?1")?
+            .query_row([source_id], |row| {
+                self.0
+                    .columns
+                    .iter()
+                    .map(|name| Ok((name.clone(), row.get(name.as_str())?)))
+                    .collect::<rusqlite::Result<_>>()
+                    .map(Row)
+            })
     }
 }
 
