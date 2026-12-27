@@ -15,7 +15,7 @@ use tokio::task::JoinHandle;
 
 use super::entorhinal_packs::{EntorhinalPacks, READ_DEADLINE};
 use crate::memory_profile::consumer::{self, HoldError, Package, Trim, KIND};
-#[cfg(feature = "managed-settings")]
+#[cfg(any(test, feature = "managed-settings"))]
 use crate::memory_profile::installed_task_kinds;
 use crate::memory_profile::{task_kinds, Loader};
 use crate::bus::Bus;
