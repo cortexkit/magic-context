@@ -418,6 +418,32 @@ async fn startup_tries_an_interrupted_wrapup_again_until_its_chat_can_be_read() 
     module.idle(&source()).await.unwrap();
 }
 
+/// The module that knows the chat's memory pack may start later than this one,
+/// or the pack may be gone. The wrap-up waits for it a few tries, its timer as
+/// well, and then goes on, because a harness switch can be waiting for it.
+#[tokio::test]
+async fn startup_waits_a_few_tries_for_a_chats_memory_pack() {
+    let _serial = SERIAL.lock().await;
+    let fixture = cold_chat_with_a_due_retry().await;
+    let module = &fixture.module;
+    let mut context = crate::memory_profile::desk_tests::context();
+    context.profile.name = Some("@acme/not-on-this-computer".into());
+    let store = crate::store::Store::open(&fixture.path("sessions.db")).unwrap();
+    assert!(store.write_project_context(&source(), &context));
+
+    let mut waiting = module.resume_saved_wrapups().await;
+    for tries in 1..=4 {
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].tries, tries);
+        module.idle(&source()).await.unwrap();
+        assert_eq!(fixture.lists.selects.load(Ordering::SeqCst), 0);
+        waiting = module.resume_wrapups(waiting).await;
+    }
+    assert!(waiting.is_empty());
+    wait_for_selects(&fixture, 1).await;
+    module.idle(&source()).await.unwrap();
+}
+
 /// The task that starts with the module keeps asking by itself.
 #[tokio::test]
 async fn startup_goes_on_with_a_wrapup_by_itself_once_the_vault_opens() {
@@ -433,9 +459,26 @@ async fn startup_goes_on_with_a_wrapup_by_itself_once_the_vault_opens() {
     tokio::time::pause();
     let started = tokio::time::Instant::now();
     let clock = (crate::summary::account_wait::now_ms(), started);
-    crate::summary::account_wait::TEST_CLOCK
-        .scope(clock, fixture.module.go_on_with_saved_wrapups())
-        .await;
+    let going_on = crate::summary::account_wait::TEST_CLOCK
+        .scope(clock, fixture.module.go_on_with_saved_wrapups());
+    // The worker reads its chat on real threads. If the paused clock ran on
+    // meanwhile, hours would pass and the wrap-up would expire. So a minute
+    // passes only when the worker has nothing left to do.
+    let minutes = async {
+        loop {
+            match fixture.module.idle(&source()).await {
+                Ok(()) => tokio::time::advance(Duration::from_secs(60)).await,
+                Err(_) => tokio::task::yield_now().await,
+            }
+        }
+    };
+    crate::embedding::circuit_tests::without_auto_advance("the tries", async {
+        tokio::select! {
+            () = going_on => {}
+            () = minutes => {}
+        }
+    })
+    .await;
     assert!(started.elapsed() >= Duration::from_secs(180));
     tokio::time::resume();
 

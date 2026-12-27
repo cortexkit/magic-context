@@ -377,8 +377,9 @@ pub(super) fn load_saved<C: RunnerClient + Send + Sync + 'static>(
     }
 }
 
-/// Whether the text of the chat's memory pack is here, loading it if it isn't.
-/// A chat that a start brought back by itself has only the pack's name.
+/// Whether the text of the chat's memory pack is here, asking for it if not. A
+/// chat that a start brought back by itself has only the pack's name, and the
+/// modules that know the rest may start later than this one.
 pub(super) async fn bring_text<C: RunnerClient + Send + Sync + 'static>(
     inner: &Inner<C>,
     session: &mut Session,
@@ -387,7 +388,7 @@ pub(super) async fn bring_text<C: RunnerClient + Send + Sync + 'static>(
     let missing = |session: &Session| {
         session
             .current_memory_context()
-            .is_some_and(crate::memory_profile::chosen_pack_missing)
+            .is_some_and(MemoryContext::lacks_pack)
     };
     if missing(session) {
         let (route, features) = (session.saved_route(), session.features());

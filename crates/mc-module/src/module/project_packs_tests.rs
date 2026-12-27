@@ -401,13 +401,12 @@ async fn a_quiet_chat_brought_back_gets_the_text_of_its_pack_first() {
         let mut chat = Session::restore_cold(key, saved, None, inner.db.clone(), store);
         super::project_packs::load_saved(inner, fixture.route.agent_id.as_deref(), &mut chat);
         chat.memory_context_not_read_yet();
-        let missing = |chat: &Session| {
-            crate::memory_profile::chosen_pack_missing(chat.current_memory_context().unwrap())
-        };
-        assert!(missing(&chat));
+        let lacks_pack = |chat: &Session| chat.current_memory_context().unwrap().lacks_pack();
+        assert!(lacks_pack(&chat));
         let (worker, _jobs) = tokio::sync::mpsc::unbounded_channel();
         let brought = super::project_packs::bring_text(inner, &mut chat, &worker.downgrade()).await;
-        assert_eq!((brought, missing(&chat)), (served, !served));
+        assert_eq!(brought, served);
+        assert_eq!(lacks_pack(&chat), !served);
     }
 }
 

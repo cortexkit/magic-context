@@ -5,6 +5,10 @@ use crate::session::wrapup_retry::Resumed;
 
 /// How long one round of [`Module::resume_wrapups`] waits for the workers.
 const RESUME_ANSWER: Duration = Duration::from_secs(120);
+/// After so many tries, about twelve minutes, a wrap-up goes on without its
+/// chat's memory pack, as a chat's Setup does. The pack may be gone for good,
+/// and a harness switch can be waiting for this wrap-up.
+const TRIES_FOR_PACK: u32 = 4;
 
 /// A saved wrap-up that could not go on yet.
 #[derive(Debug)]
@@ -175,7 +179,12 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             if let Ok(slot) = self.worker_slot(&mut workers, &key) {
                 if let Ok(worker) = self.running(slot, &key) {
                     let (reply, answer) = oneshot::channel();
-                    if worker.send(Job::ResumeWrapup(reply)).is_ok() {
+                    let without_pack = wrapup.tries >= TRIES_FOR_PACK;
+                    let job = Job::ResumeWrapup {
+                        reply,
+                        without_pack,
+                    };
+                    if worker.send(job).is_ok() {
                         answers.push((wrapup, answer));
                     }
                 }

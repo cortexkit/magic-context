@@ -317,7 +317,11 @@ enum Job {
     RetrySummaryRoutes(summary_route_retry::Hint),
     /// Go on with a wrap-up that a restart interrupted, and say whether it has
     /// to be tried again.
-    ResumeWrapup(oneshot::Sender<crate::session::wrapup_retry::Resumed>),
+    ResumeWrapup {
+        reply: oneshot::Sender<crate::session::wrapup_retry::Resumed>,
+        /// Go on also when the chat's memory pack can't be had.
+        without_pack: bool,
+    },
     WrapupStop(crate::stop_session::WrapupStop, Option<oneshot::Sender<()>>),
     /// Boxed: a summary result is much larger than any other job. The guard
     /// keeps the run counted for the session until the worker has handled
@@ -1249,7 +1253,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         | Job::Tool { .. }
                         | Job::Command { .. }
                         | Job::SwitchWrapup(_)
-                        | Job::ResumeWrapup(_)
+                        | Job::ResumeWrapup { .. }
                         | Job::RetrySummaryRoutes(_)
                         | Job::SummaryFinished(..)
                         | Job::AccountWait(_)
@@ -1299,7 +1303,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     && matches!(
                         &job,
                         Job::SwitchWrapup(_)
-                            | Job::ResumeWrapup(_)
+                            | Job::ResumeWrapup { .. }
                             | Job::Command { .. }
                             | Job::Recent { .. }
                     )
@@ -1585,7 +1589,10 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             }
                         }
                     }
-                    Job::ResumeWrapup(reply) => {
+                    Job::ResumeWrapup {
+                        reply,
+                        without_pack,
+                    } => {
                         let mut resumed = crate::session::wrapup_retry::Resumed::Settled;
                         if let Some(session) = &mut session {
                             let gate = inner.journal.gate();
@@ -1598,7 +1605,9 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                 // Only the chat's own memory pack tells which
                                 // run is this chat's, and writes its summary.
                                 // After a start its text isn't loaded yet.
-                                if !project_packs::bring_text(&inner, session, &own).await {
+                                if !project_packs::bring_text(&inner, session, &own).await
+                                    && !without_pack
+                                {
                                     resumed = session.wrapup_without_pack(now);
                                 } else if let Some(work) =
                                     inner.stop_sessions.register_wrapup_retry(&held_key)
@@ -2384,7 +2393,7 @@ fn hold(
             held.push_back(job);
             None
         }
-        Job::Stretch(_) | Job::StretchOrdinaryEnded | Job::ResumeWrapup(_) => None,
+        Job::Stretch(_) | Job::StretchOrdinaryEnded | Job::ResumeWrapup { .. } => None,
         Job::Ride(_, reply) => {
             let _ = reply.send(Ok(None));
             None
@@ -2458,7 +2467,7 @@ fn job_kind(job: &Job) -> &'static str {
         Job::AppCheckpoint { .. } => "app_checkpoint",
         Job::WrapupRetry(..) => "wrapup_retry",
         Job::RetrySummaryRoutes(_) => "summary_route_retry",
-        Job::ResumeWrapup(_) => "resume_wrapup",
+        Job::ResumeWrapup { .. } => "resume_wrapup",
         Job::WrapupStop(..) => "wrapup_stop",
         Job::SummaryFinished(..) => "summary_finished",
         Job::Stretch(_) => "history_stretch",

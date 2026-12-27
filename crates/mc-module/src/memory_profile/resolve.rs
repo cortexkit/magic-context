@@ -70,10 +70,13 @@ impl MemoryContext {
     }
 
     pub(crate) fn needs_resolve(&self) -> bool {
+        self.lacks_pack() || (self.profile.state != "blocked" && !self.reads_answered())
+    }
+
+    /// A pack was chosen, and its text isn't here.
+    pub(crate) fn lacks_pack(&self) -> bool {
         self.profile.state != "blocked"
-            && (!self.reads_answered()
-                || self.profile.state == "unavailable"
-                || chosen_pack_missing(self))
+            && (self.profile.state == "unavailable" || chosen_pack_missing(self))
     }
 
     /// An unrelated registry commit changes the stamp and snapshot digest.
