@@ -47,6 +47,7 @@ use crate::client::{Child, ChildCancel, RunnerClient};
 use crate::routing::{self, DreamDemand, Router, DREAM_OUTPUT_TOKENS};
 use crate::summary::account_wait::{AccountWait, Reselect, SendKind};
 use crate::summary::fit::{routed_window, RoutedWindow, Window};
+use crate::summary::hold::Hold;
 use crate::summary::run::{
     now_ms, send_and_wait_guarded, send_and_wait_recorded, Ended, Model, ObservedSend, PlanRun,
     Reply, SendFence, SummaryError,
@@ -226,6 +227,9 @@ impl std::fmt::Display for TaskError {
                 Some(_) => write!(f, "waiting for a person: {}", wait.code),
                 None if wait.code == crate::summary::run::CATALOG_WITHDRAWN => {
                     write!(f, "waiting for a trusted model list: {}", wait.code)
+                }
+                None if Hold::of(&wait.code) == Some(Hold::SpendCheck) => {
+                    write!(f, "the spending limits can't be checked: {}", wait.code)
                 }
                 None if wait.spend_limit().is_some() => {
                     write!(f, "held back by a spending limit: {}", wait.code)
@@ -1367,8 +1371,7 @@ async fn run_inner<C: RunnerClient + Router>(
                             Some(limit) => limit.or_sooner(Some(wait)),
                             None => wait,
                         };
-                        let keep_wait =
-                            rerouting || wait.code == crate::summary::run::CATALOG_WITHDRAWN;
+                        let keep_wait = rerouting || Hold::of(&wait.code).is_some();
                         return Err(waiting(
                             wait,
                             if keep_wait { None } else { paid_failure },

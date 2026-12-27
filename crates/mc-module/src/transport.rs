@@ -525,6 +525,9 @@ pub struct SubcRunnerClient {
 #[derive(Clone)]
 pub struct SharedConsumer {
     connection_file: PathBuf,
+    /// The options of every call to the Spending Tracker. Calls whose options
+    /// are clones of each other share one route.
+    spend: CallOptions,
     cell: Arc<OnceCell<Arc<SubcConsumer>>>,
     runtime: crate::dreamer::runtime::OnRuntime,
 }
@@ -534,6 +537,9 @@ impl SharedConsumer {
     pub fn to(connection_file: PathBuf) -> Self {
         Self {
             connection_file,
+            spend: CallOptions::default()
+                .with_consumer_capability(crate::spend::LIMITS_KNOWN)
+                .expect("a valid capability"),
             cell: Arc::new(OnceCell::new()),
             runtime: Default::default(),
         }
@@ -552,6 +558,7 @@ impl SharedConsumer {
     #[doc(hidden)]
     pub fn start_spend_reports(&self, reporter: crate::spend::Reporter, db: PathBuf) {
         reporter.bind_budget(self.clone());
+        tokio::spawn(reporter.clone().keep_limits(db.clone()));
         tokio::spawn(reporter.clone().refresh_catalog(self.clone(), db));
         tokio::spawn(reporter.drain(self.clone()));
     }
@@ -577,7 +584,7 @@ impl SharedConsumer {
             body,
             CallOptions {
                 timeout,
-                ..CallOptions::default()
+                ..self.spend.clone()
             },
         )
         .await
@@ -653,6 +660,24 @@ impl crate::spend::BudgetRoute for SharedConsumer {
                 RouteFailure::Unavailable
             }
         })
+    }
+
+    async fn tracker(&self) -> Option<crate::spend::Tracker> {
+        use subc_client_rs::CapabilityProvider;
+
+        let provider = self
+            .get()
+            .await
+            .ok()?
+            .find_provider(crate::spend::PROVIDES_LIMITS_KNOWN)
+            .await;
+        match provider.ok()? {
+            CapabilityProvider::Running(_) | CapabilityProvider::Away(_) => {
+                Some(crate::spend::Tracker::Installed)
+            }
+            CapabilityProvider::NotOffered => Some(crate::spend::Tracker::Missing),
+            _ => None,
+        }
     }
 }
 

@@ -33,74 +33,19 @@ pub(in crate::session) fn keep_dispatched_as(
     wrapup: bool,
     floor_lift: Option<turn_one::FloorLift>,
 ) {
-    let prompts =
-        crate::summary::prompts::SummaryPrompts::for_context(session.memory_context.as_ref())
-            .unwrap();
-    let shape = turn_one::Shape {
-        chunk_tokens: 10_000,
-        memory_enabled: true,
-        route_key: "test/model".into(),
-        child_harness: session.key.harness.clone(),
-        context_window: 400_000,
-        output_tokens: 32_000,
-        memory_pack: prompts.categories.pack().map(str::to_owned),
-        memory_pack_digest: Some(prompts.digest.clone()),
-        source_digest: "digest".into(),
+    turn_one::fixture::keep_dispatched(
+        session.db.as_ref().unwrap(),
+        &session.writable_memory_level().unwrap(),
+        &session.key,
+        session.memory_context.as_ref(),
+        (1, 4),
         wrapup,
         floor_lift,
-        ..turn_one::Shape::default()
-    };
-    session
-        .db
-        .as_ref()
-        .unwrap()
-        .with_connection(|conn| -> rusqlite::Result<()> {
-            let send = turn_one::allocate(
-                conn,
-                &turn_one::SendInput {
-                    project: &session.writable_memory_level().unwrap(),
-                    session: &session.key.session,
-                    harness: &session.key.harness,
-                    carrier: &format!("ck-mc:{}", session.key.runner),
-                    chunk: (1, 4),
-                    model: serde_json::json!({"provider": "test", "model": "model", "variant": null, "decision": "d"}),
-                    child: "child",
-                    shape: &shape,
-                },
-                run::now_ms(),
-            )?;
-            turn_one::dispatched(
-                conn,
-                &send.stage_key,
-                "child",
-                "run-1",
-                "identity",
-                &turn_one::Sent::default(),
-            )?;
-            conn.execute(
-                "UPDATE memory_stage_attempts SET request_json = json_set(request_json, '$.moduleRun', 'an earlier process')",
-                [],
-            )?;
-            Ok(())
-        })
-        .unwrap();
-    // A new process starts: it reads which chats have one open.
-    crate::summary::follow::read_at_start(session.db.as_ref().unwrap());
+    );
 }
 
 fn visits(session: &Session) -> Option<i64> {
-    session
-        .db
-        .as_ref()
-        .unwrap()
-        .with_connection(|conn| {
-            conn.query_row(
-                "SELECT json_extract(request_json, '$.recoveryVisits') FROM memory_stage_attempts",
-                [],
-                |row| row.get(0),
-            )
-        })
-        .unwrap()
+    turn_one::fixture::visits(session.db.as_ref().unwrap())
 }
 
 #[test]
@@ -691,6 +636,56 @@ async fn six_charged_timer_runs_with_a_restart_among_them_allow_no_seventh() {
     }
 }
 
+/// Nothing says that a run failed which a restart cut off, so it is made
+/// again at once. But in case the summary itself ends the program, the third
+/// time in a row waits like a failure.
+#[tokio::test(start_paused = true)]
+async fn a_try_that_a_restart_cut_off_is_made_again_at_once_but_not_for_ever() {
+    let client = Client::new(Answer::RefuseSend);
+    crate::summary::account_wait::TEST_NOW_MS
+        .scope(NOW, async {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut chat, settings) = session(dir.path());
+            with_wrapup(&mut chat);
+            let failed = || Err(run::SummaryError::Failed("no answer".into()));
+            let _ = chat.begin_summary(&settings, 1, 5, false, false);
+            chat.wrapup_attempt = true;
+            chat.summary_finished(&client, &settings, failed(), NOW)
+                .await;
+            let mut deadline = chat.wrapup_retry_deadline().unwrap();
+            let mut cut_off = async |chat: &mut Session| {
+                let now = deadline.at_ms;
+                assert!(chat.fire_wrapup_retry(&settings, deadline, now).is_some());
+                // What the store keeps is all that the next process has.
+                chat.wrapup_retry =
+                    serde_json::from_value(serde_json::to_value(&chat.wrapup_retry).unwrap())
+                        .unwrap();
+                chat.summarizing = false;
+                chat.wrapup_attempt = false;
+                chat.wrapup_charged_retry = false;
+                chat.reservation = None;
+                chat.run_start = None;
+                chat.restore_wrapup_retry_schedule(now);
+                deadline = chat.wrapup_retry_deadline().unwrap();
+                deadline.at_ms - now
+            };
+            assert_eq!(cut_off(&mut chat).await, 0);
+            assert_eq!(cut_off(&mut chat).await, 0);
+            // Each was a try, for the model may have worked on it.
+            assert_eq!(cut_off(&mut chat).await, 30 * 60_000);
+            let now = deadline.at_ms;
+            assert!(chat.fire_wrapup_retry(&settings, deadline, now).is_some());
+            chat.summary_finished(&client, &settings, failed(), now)
+                .await;
+            deadline = chat.wrapup_retry_deadline().unwrap();
+            assert_eq!(deadline.at_ms - now, 60 * 60_000);
+            // That one ended by itself, so the next one is the first again.
+            assert_eq!(cut_off(&mut chat).await, 0);
+            assert!(chat.wrapup_retry_deadline().is_some());
+        })
+        .await;
+}
+
 /// The names of every field of the chat's in-memory state ([`Session`]) that
 /// differs between `before` and `after`. The pattern names every field
 /// without `..`, so a field added to [`Session`] does not compile here until
@@ -750,7 +745,7 @@ fn changed_fields(before: &Session, after: &Session) -> Vec<&'static str> {
             refused_once, transcript_retry, head_stale, marker_possible, lost_view_due,
             lost_view_offers, lost_view_offer, nudges, reduce_reminder_plan, clock_note, cut,
             pruned_turns, tools_only, no_progress, floor_lifted_for, floor_pending_for, floor_lift_short, drain,
-             reservation, image_outputs, media_texts, memory_context, memory_context_agent, fleet_placement, last_memory_context_read, app_memory_packs, setup_pack_state,
+             reservation, image_outputs, media_texts, memory_context, memory_context_agent, fleet_placement, last_memory_context_read, memory_context_saved_only, app_memory_packs, setup_pack_state,
             workspace_write_pending, project_context_write_pending, last_project_read,
             authority, memory_categories, head_classes, unconfirmed,
             mural_image, move_floor, move_floor_unplaced_logged, move_floor_held,

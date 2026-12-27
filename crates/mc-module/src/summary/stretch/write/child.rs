@@ -294,7 +294,7 @@ async fn write<C: RunnerClient + Router>(
                 continue;
             }
         };
-        let mut catalog_hold = false;
+        let mut held = false;
         let mut placement_hold = None;
         let (forms, over) = match reply::parse(
             &raw,
@@ -344,7 +344,7 @@ async fn write<C: RunnerClient + Router>(
                         _ => None,
                     })
                     .map(|wait| wait.until_ms);
-                catalog_hold = matches!(&rewritten, Some(Err(CallError::Summary(error))) if error.catalog_hold());
+                held = matches!(&rewritten, Some(Err(CallError::Summary(error))) if error.hold().is_some());
                 let forms = initial.finish(text).map_err(|_| {
                     if matches!(rewritten, Some(Err(ref error)) if error.is_stopped()) {
                         Ending::Stopped
@@ -399,8 +399,8 @@ async fn write<C: RunnerClient + Router>(
                 }
                 ending = end;
                 // If shortening was required, wait rather than send the
-                // day again to another route while the catalog is withdrawn.
-                if catalog_hold {
+                // day again to another route that is held for the same reason.
+                if held {
                     break;
                 }
                 tried.push(route);

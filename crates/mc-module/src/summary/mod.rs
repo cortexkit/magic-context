@@ -13,6 +13,7 @@ pub mod fit;
 pub(crate) mod follow;
 pub mod hashes;
 pub mod head;
+pub(crate) mod hold;
 pub mod index;
 pub(crate) mod line;
 pub(crate) mod no_model;

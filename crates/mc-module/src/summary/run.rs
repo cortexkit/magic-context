@@ -27,8 +27,8 @@ use tokio::time::{timeout_at, Instant};
 
 use super::account_wait::{
     caller_next_ms, refusal_retry_after_secs, AccountWait, Reselect, SendKind, MAX_RETRY_HINT,
-    UNTRUSTED_LIST_WAIT,
 };
+use super::hold::Hold;
 use super::no_model::NoModel;
 use super::placement;
 use super::two_pass::turn_one;
@@ -68,12 +68,6 @@ const LIMITED_RUN_LEFT: &str =
 pub(crate) const CATALOG_WITHDRAWN: &str = "catalog_withdrawn";
 /// In the runner contract since 0.10.56.
 const CREDENTIAL_VAULT_UNAVAILABLE: &str = "credential_vault_unavailable";
-/// The runner could not read the newly trusted list yet.
-const MODEL_LIST_REFRESH_FAILED: &str = "model_list_refresh_failed";
-/// The run was prepared under a different list than the currently trusted one.
-const MODEL_LIST_REPLACED: &str = "model_list_replaced";
-/// Neither the trust record nor the catalog could say whether the list is trusted.
-const TRUST_RECORD_UNREADABLE: &str = "trust_record_unreadable";
 /// What a child session's id adds to its parent's: each summarizer attempt
 /// runs in a child of its own, `<parent session>:mc-summary:<attempt>`, so
 /// the summarizer sees exactly its system prompt and one user message, and a
@@ -605,11 +599,17 @@ async fn run_inner<C: RunnerClient + Router>(
                 spend_limit = Some(wait.or_sooner(spend_limit));
                 continue;
             }
+            Err(Failure::AccountWait(wait)) if Hold::of(&wait.code).is_some() => {
+                return Err(match paid_failure {
+                    Some(error) => SummaryError::PaidThenWait { error, wait },
+                    None => SummaryError::AccountWait(wait),
+                });
+            }
             Err(Failure::AccountWait(wait)) => (wait, None),
             Err(Failure::NeverRan(wait)) if wait.is_placement_changed() => {
                 return Err(SummaryError::NeverRan(wait));
             }
-            Err(Failure::NeverRan(wait)) if wait.code == CATALOG_WITHDRAWN => {
+            Err(Failure::NeverRan(wait)) if Hold::of(&wait.code).is_some() => {
                 return Err(match paid_failure {
                     Some(error) => SummaryError::PaidThenWait { error, wait },
                     None => SummaryError::NeverRan(wait),
@@ -890,9 +890,13 @@ impl SummaryError {
         }
     }
 
-    pub(super) fn catalog_hold(&self) -> bool {
-        matches!(self.bookkeeping(), Self::NeverRan(wait) | Self::PaidThenWait { wait, .. }
-            if wait.code == CATALOG_WITHDRAWN)
+    pub(super) fn hold(&self) -> Option<Hold> {
+        match self.bookkeeping() {
+            Self::NeverRan(wait) | Self::AccountWait(wait) | Self::PaidThenWait { wait, .. } => {
+                Hold::of(&wait.code)
+            }
+            _ => None,
+        }
     }
 
     pub(crate) fn retry_delay(&self, retry: usize) -> Option<Duration> {
@@ -2948,8 +2952,8 @@ pub(super) async fn follow_named_run<C: RunnerClient>(
             );
             return Err(never_ran(class, send).into());
         }
-        if let Some(error) = catalog_error(&result) {
-            let wait = catalog_wait(error.cause.as_deref(), send);
+        if let Some((hold, error)) = Hold::ended(&result) {
+            let wait = hold.wait(error.cause.as_deref(), send);
             // An error alone does not prove that the queued words never ran.
             // Only the matching send receipt can establish non-delivery.
             if run_usage.is_none()
@@ -2959,7 +2963,7 @@ pub(super) async fn follow_named_run<C: RunnerClient>(
                         client.child_send_status(child, SendStatusRequest::new(send_id)),
                     ).await,
                     Ok(Some(Ok(reply))) if reply.state == send_states::NOT_DELIVERED
-                        && reply.reason.as_deref() == Some(CATALOG_WITHDRAWN)
+                        && reply.reason.as_deref() == Some(hold.code())
                         && reply.run_id.as_deref() == Some(run_id.as_str())
                 )
             {
@@ -2968,8 +2972,14 @@ pub(super) async fn follow_named_run<C: RunnerClient>(
                 }
                 return Err(SummaryError::NeverRan(wait).into());
             }
+            // A runner that asks only after the words are in the chat gives them
+            // the ordinary receipt. Without a model step nothing failed or was
+            // paid, but the same words must not go into that chat again.
+            if hold == Hold::SpendCheck && run_usage.is_none() {
+                return Err(SummaryError::AccountWait(wait).into());
+            }
             return Err(SummaryError::PaidThenWait {
-                error: "the model catalog was withdrawn before the run could continue".into(),
+                error: hold.cut_short().into(),
                 wait,
             }
             .into());
@@ -3402,7 +3412,7 @@ pub(crate) fn unsent_wait(code: &str, floor: Duration) -> AccountWait {
     runner_wait(code, SendKind::Dream, delay)
 }
 
-fn runner_wait(code: &str, send: SendKind, delay: Duration) -> AccountWait {
+pub(super) fn runner_wait(code: &str, send: SendKind, delay: Duration) -> AccountWait {
     let at_ms = now_ms();
     AccountWait {
         code: code.to_owned(),
@@ -3417,27 +3427,10 @@ fn runner_wait(code: &str, send: SendKind, delay: Duration) -> AccountWait {
     }
 }
 
-fn catalog_wait(cause: Option<&str>, send: SendKind) -> AccountWait {
-    // A verified replacement may be usable on the next send. An unverified
-    // list can stay untrusted for hours, including for a cause we don't recognize.
-    let delay = match cause.unwrap_or(TRUST_RECORD_UNREADABLE) {
-        MODEL_LIST_REFRESH_FAILED | MODEL_LIST_REPLACED => backoff(MAX_RETRIES - 1),
-        _ => UNTRUSTED_LIST_WAIT,
-    };
-    runner_wait(CATALOG_WITHDRAWN, send, delay)
-}
-
-fn catalog_error(result: &RunResult) -> Option<&RunError> {
-    result
-        .error
-        .as_ref()
-        .filter(|error| result.state == states::ERROR && error.provider_code == CATALOG_WITHDRAWN)
-}
-
 /// Why a send was never delivered, where that names a wait.
 #[derive(Clone, Copy)]
 enum NotDelivered {
-    CatalogWithdrawn,
+    Hold(Hold),
     SpendLimit,
 }
 
@@ -3445,9 +3438,8 @@ impl NotDelivered {
     fn of(reply: &SendReply) -> Option<Self> {
         match reply.reason.as_deref()? {
             _ if reply.state != send_states::NOT_DELIVERED => None,
-            CATALOG_WITHDRAWN => Some(Self::CatalogWithdrawn),
             REASON_SPEND_LIMIT_REACHED => Some(Self::SpendLimit),
-            _ => None,
+            reason => Hold::of(reason).map(Self::Hold),
         }
     }
 
@@ -3474,13 +3466,13 @@ impl NotDelivered {
             None
         };
         match self {
-            Self::CatalogWithdrawn => SummaryError::NeverRan(catalog_wait(
-                result
-                    .as_ref()
-                    .and_then(catalog_error)
-                    .and_then(|error| error.cause.as_deref()),
-                send,
-            )),
+            Self::Hold(hold) => {
+                let ended = result.as_ref().and_then(Hold::ended);
+                let cause = ended
+                    .filter(|(ended, _)| *ended == hold)
+                    .and_then(|(_, error)| error.cause.as_deref());
+                SummaryError::NeverRan(hold.wait(cause, send))
+            }
             Self::SpendLimit => {
                 let error = result.as_ref().and_then(|result| result.error.as_ref());
                 let detail = error
@@ -3517,6 +3509,10 @@ pub(crate) mod never_ran_tests;
 #[cfg(test)]
 #[path = "catalog_withdrawn_tests.rs"]
 pub(crate) mod catalog_withdrawn_tests;
+
+#[cfg(test)]
+#[path = "hold_tests.rs"]
+mod hold_tests;
 
 #[cfg(test)]
 #[path = "harness_tests.rs"]
@@ -3691,12 +3687,12 @@ fn send_refused(error: &crate::client::ClientError, send: SendKind) -> SummaryEr
         if let Some(code @ ("module_reloading" | "target_unavailable")) = error.code.as_deref() {
             return never_ran(code, send);
         }
-        if error.code.as_deref() == Some(CATALOG_WITHDRAWN) {
+        if let Some(hold) = error.code.as_deref().and_then(Hold::of) {
             let cause = error
                 .detail
                 .as_ref()
                 .and_then(|detail| detail["cause"].as_str());
-            return SummaryError::NeverRan(catalog_wait(cause, send));
+            return SummaryError::NeverRan(hold.wait(cause, send));
         }
     }
     let wait = error.code.as_deref().and_then(|code| {

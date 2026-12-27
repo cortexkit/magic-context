@@ -58,6 +58,8 @@ The Alfonso app offers the last two as **Flush context** and **Summarize history
 
 If a model runner refuses a summary because the spending approval it started with no longer covers it (for example after a key or price change), Magic Context stops that summary instead of trying another model or repeating it under the old approval. The chat's summary state shows why and holds automatic summaries for ten minutes; after that, the next occasion starts a new request checked at today's cost. Running `/ctx-wrapup` yourself during those ten minutes starts that new request right away. A nightly task that meets the same refusal stops its run and continues at its next scheduled run.
 
+**Spending limits.** A limit that you set in Spending Tracker also holds while Spending Tracker is away, for example during an update. Summaries and nightly tasks then wait and go on by themselves. A search by meaning that costs money finds by words only, and says so. Without a limit, or without Spending Tracker, nothing waits.
+
 **What agents do with it.** Agents get these tools and use them without being asked:
 
 | Tool | What the agent uses it for |
@@ -815,6 +817,7 @@ Magic Context's commands are run in a chat or in the Alfonso app; it adds none t
 - *No dreamer tasks run for a project.* Check that [`/dreamer/enabled`](#/dreamer/enabled) is on, and that maintenance is on for the project: its own setting is [`/dreamer/project_settings/maintenance`](#/dreamer/project_settings/maintenance), and a project without one follows [`/dreamer/maintenance_default`](#/dreamer/maintenance_default).
 - *A dreamer task changed a memory wrongly.* Undo the run, or undo the one change in the memory's history.
 - *Search finds exact words but not related ones.* Search by meaning needs an embedding model. With the Local AI Engine, download it once: `ck synapse models download qwen3-embedding-0.6b`. Without a supported graphics card, use a hosted endpoint in [`/embedding/provider`](#/embedding/provider). With `off`, search is by words only.
+- *Search says that the spending limits can't be checked.* Spending Tracker doesn't answer, and you have a limit, so a search that costs money finds by words only. It ends by itself when Spending Tracker is back. If it lasts, run `ck doctor`. While Spending Tracker is switched off, work goes on without limits.
 - *Older history was summarized and the agent lost a detail.* Ask the agent to look it up: it can search the history and expand the original messages.
 - *A request was refused as too large.* Magic Context refuses a request that is proven not to fit instead of sending it. Run `/ctx-flush`, or `/ctx-wrapup` to summarize older history, and send the message again.
 - *The cost of a chat jumped once.* A rebuild rewrote the cached prompt. The chat's Cache pane says when and why.

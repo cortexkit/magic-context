@@ -11,11 +11,12 @@ use cortexkit_role_budget::{
 use serde_json::Value;
 use tokio::time::Instant;
 
+use super::away::{says_no_limit, Away, Rule, Tracker};
 use super::{catalog::Catalog, Report, PUSH_TIMEOUT, RETRY_FIRST, RETRY_MAX};
 
 const VERDICT_TIMEOUT: Duration = Duration::from_millis(300);
 
-/// The limit that refused a paid call, as far as a search's note names it.
+/// Why a paid call isn't made, as far as a search's note names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Limit {
     Project,
@@ -24,10 +25,12 @@ pub(crate) enum Limit {
     /// Any other limit, such as one for the credential that pays, or one this
     /// build doesn't know. The note must not call it the project's.
     Other,
+    /// There may be a limit, but the Spending Tracker is away.
+    Unchecked,
 }
 
 impl Limit {
-    pub(crate) const ALL: [Self; 3] = [Self::Project, Self::Overall, Self::Other];
+    pub(crate) const ALL: [Self; 4] = [Self::Project, Self::Overall, Self::Other, Self::Unchecked];
 
     fn of(limit: &SpendLimit) -> Self {
         match limit.scope {
@@ -43,6 +46,7 @@ impl Limit {
             Self::Project => "project_spending_limit",
             Self::Overall => "overall_spending_limit",
             Self::Other => "spending_limit",
+            Self::Unchecked => "spending_check",
         }
     }
 
@@ -63,6 +67,9 @@ impl Limit {
             }
             Self::Other => {
                 "Matched by words only: meaning search was skipped because of a spending limit."
+            }
+            Self::Unchecked => {
+                "Matched by words only: meaning search was skipped because the spending limits can't be checked at the moment."
             }
         }
     }
@@ -113,6 +120,10 @@ impl Retrieval<'_> {
 #[async_trait::async_trait]
 pub(crate) trait Route: Send + Sync + 'static {
     async fn call(&self, body: Vec<u8>, timeout: Duration) -> Result<Vec<u8>, RouteFailure>;
+
+    /// Whether a tracker that says if limits exist is installed; `None` when
+    /// the service can't say it now.
+    async fn tracker(&self) -> Option<Tracker>;
 }
 
 pub(crate) enum RouteFailure {
@@ -173,6 +184,7 @@ pub(super) struct Budget {
     /// A tracker that restarts gives no answer for a while, and what it had
     /// stopped must not spend then.
     answers: Mutex<Answers>,
+    pub(super) away: Away,
 }
 
 /// Whose spending on what an answer is about.
@@ -276,11 +288,19 @@ impl std::fmt::Debug for Budget {
     }
 }
 
+/// Why the tracker gave no verdict.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoAnswer {
+    NotInstalled,
+    TooOld(TooOld),
+    Silent,
+}
+
 /// Why a paid call isn't made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Blocked {
     Refused(Limit),
-    /// The tracker gave no usable answer. Only background work waits for one.
+    /// The tracker gave no usable answer.
     Unavailable,
 }
 
@@ -288,7 +308,7 @@ impl Blocked {
     pub(crate) const fn reason(self) -> &'static str {
         match self {
             Self::Refused(limit) => limit.reason(),
-            Self::Unavailable => "spending_check",
+            Self::Unavailable => Limit::Unchecked.reason(),
         }
     }
 }
@@ -313,13 +333,13 @@ impl Budget {
             silent: AtomicBool::new(false),
             background: Mutex::default(),
             answers: Mutex::default(),
+            away: Away::default(),
         }
     }
 
-    /// Ask before a paid call. Only a limit that says no stops a search: when
-    /// the tracker is silent the search goes ahead, as it does without a
-    /// tracker, unless a limit that covers it refused before and still holds.
-    /// Background work can wait, so it waits for the answer.
+    /// Ask before a paid call. While the tracker is silent, the person's
+    /// limits still hold ([`Away`]): a search that one could stop finds by
+    /// words instead, at once, and background work waits.
     pub(super) async fn check(
         &self,
         report: &Report,
@@ -371,39 +391,56 @@ impl Budget {
                 cortexkit_role_compaction::wire::encode(wire::VERDICT, &request)
             }
         };
+        let number = self.away.asks();
         let result =
             tokio::time::timeout(VERDICT_TIMEOUT, self.route.call(body, VERDICT_TIMEOUT)).await;
-        let verdict = match result {
+        let answer = match result {
             Ok(Ok(bytes)) => {
-                match decode(&bytes).inspect(|verdict| log_verdict(&request_id, verdict)) {
+                let decoded = decode(&bytes).inspect(|verdict| log_verdict(&request_id, verdict));
+                // Only a permission can say that no limit applies; every other
+                // verdict shows one.
+                if decoded.is_ok() || withheld(&bytes) {
+                    let no_limit =
+                        matches!(decoded, Ok(Verdict::Allow { .. })) && says_no_limit(&bytes);
+                    self.away.heard(question.kind, number, no_limit);
+                }
+                match decoded {
                     Ok(Verdict::Allow { hold_id, .. }) => {
                         self.allowed(&question);
-                        Ok(Some(Allow {
+                        Ok(Ok(Some(Allow {
                             request_id: request_id.clone(),
                             hold: hold_id.map(|id| Hold {
                                 route: self.route.clone(),
                                 id: Some(id),
                             }),
-                        }))
+                        })))
                     }
                     // A tracker that files a card anyway has still found a
                     // limit in the way, and nobody waits here for the card.
                     Ok(Verdict::Refuse { limit } | Verdict::Pending { limit, .. }) => {
-                        Err(self.refused(&question, Refusal::of(&limit)))
+                        Ok(Err(self.refused(&question, Refusal::of(&limit))))
                     }
-                    Ok(_) => Err(self.refused(&question, Refusal::UNNAMED)),
+                    Ok(_) => Ok(Err(self.refused(&question, Refusal::UNNAMED))),
+                    Err(_) if withheld(&bytes) => {
+                        Ok(Err(self.refused(&question, Refusal::UNNAMED)))
+                    }
                     Err(ReplyDecodeError::Refused { code, detail, .. }) => {
-                        self.old_tracker(too_old(&code, detail.as_ref()), &question, background)
+                        Err(too_old(&code, detail.as_ref())
+                            .map_or(NoAnswer::Silent, NoAnswer::TooOld))
                     }
-                    Err(_) if withheld(&bytes) => Err(self.refused(&question, Refusal::UNNAMED)),
-                    Err(_) => Err(self.no_answer(background)),
+                    Err(_) => Err(NoAnswer::Silent),
                 }
             }
-            Ok(Err(RouteFailure::NotInstalled)) => Ok(None),
-            Ok(Err(RouteFailure::TooOld(what))) => {
-                self.old_tracker(Some(what), &question, background)
+            Ok(Err(RouteFailure::NotInstalled)) => Err(NoAnswer::NotInstalled),
+            Ok(Err(RouteFailure::TooOld(what))) => Err(NoAnswer::TooOld(what)),
+            Ok(Err(RouteFailure::Unavailable)) | Err(_) => Err(NoAnswer::Silent),
+        };
+        let verdict = match answer {
+            Ok(verdict) => verdict,
+            Err(why) => {
+                self.without_answer(&question, request_id, background, why)
+                    .await
             }
-            _ => Err(self.no_answer(background)),
         };
         if background {
             let mut retries = self.background.lock().expect("budget backoff");
@@ -434,21 +471,7 @@ impl Budget {
                 retries.remove(project);
             }
         }
-        match verdict {
-            Err(Blocked::Unavailable) if !background => {
-                if let Some(limit) = self.refused_before(&question) {
-                    return Err(Blocked::Refused(limit));
-                }
-                // The tracker may have placed a hold and only its answer got
-                // lost. A usage report that names the request settles that
-                // hold; without the name the call could count twice.
-                Ok(Some(Allow {
-                    request_id,
-                    hold: None,
-                }))
-            }
-            verdict => verdict,
-        }
+        verdict
     }
 
     /// An allow lifts the refusals before it, for this question.
@@ -481,40 +504,67 @@ impl Budget {
             .holding(question, crate::clock_note::now_ms())
     }
 
-    fn no_answer(&self, background: bool) -> Blocked {
-        if !background && !self.silent.swap(true, Ordering::Relaxed) {
-            tracing::warn!("ck-mc: Spending Tracker did not answer a spending check; until it does, paid searches go ahead unchecked unless its last answer refused them");
+    async fn without_answer(
+        &self,
+        question: &Question,
+        request_id: String,
+        background: bool,
+        why: NoAnswer,
+    ) -> Result<Option<Allow>, Blocked> {
+        let tracker = tokio::time::timeout(VERDICT_TIMEOUT, self.route.tracker()).await;
+        let rule = self.away.rule(question.kind, tracker.ok().flatten());
+        let goes_ahead = match rule {
+            Rule::NoLimit => true,
+            // As before trackers said whether limits exist: background work
+            // can wait for one that is installed, and a search doesn't.
+            Rule::Unguarded => {
+                !background || !matches!(why, NoAnswer::Silent | NoAnswer::TooOld(TooOld::Card))
+            }
+            Rule::Hold => false,
+        };
+        self.log_no_answer(why, goes_ahead, background);
+        // Without a tracker, or with its word that no limit applies, an
+        // earlier refusal is over.
+        let outdated =
+            rule == Rule::NoLimit || (rule == Rule::Unguarded && why == NoAnswer::NotInstalled);
+        if let Some(limit) = self.refused_before(question).filter(|_| !outdated) {
+            return Err(Blocked::Refused(limit));
         }
-        Blocked::Unavailable
+        if !goes_ahead {
+            return Err(Blocked::Unavailable);
+        }
+        Ok(match why {
+            NoAnswer::NotInstalled | NoAnswer::TooOld(TooOld::NoEstimate) => None,
+            // The tracker may have placed a hold and only its answer got
+            // lost. A usage report that names the request settles that
+            // hold; without the name the call could count twice.
+            NoAnswer::Silent | NoAnswer::TooOld(TooOld::Card) => Some(Allow {
+                request_id,
+                hold: None,
+            }),
+        })
     }
 
-    /// What a refusal that names a member of our request means for the call.
-    fn old_tracker(
-        &self,
-        what: Option<TooOld>,
-        question: &Question,
-        background: bool,
-    ) -> Result<Option<Allow>, Blocked> {
-        match what {
-            Some(TooOld::Card) => {
+    fn log_no_answer(&self, why: NoAnswer, goes_ahead: bool, background: bool) {
+        match why {
+            NoAnswer::NotInstalled => {}
+            NoAnswer::TooOld(TooOld::Card) => {
                 if !self.card_logged.swap(true, Ordering::Relaxed) {
                     tracing::warn!("ck-mc: Spending Tracker rejected card=never; paid searches go ahead unchecked unless its last answer refused them, and background embedding waits for a compatible tracker");
                 }
-                Err(Blocked::Unavailable)
             }
-            // The contract treats a tracker that can't take a request without
-            // an estimate like a missing one: the call goes ahead, unless an
-            // earlier refusal holds.
-            Some(TooOld::NoEstimate) => {
+            NoAnswer::TooOld(TooOld::NoEstimate) => {
                 if !self.no_estimate_logged.swap(true, Ordering::Relaxed) {
                     tracing::warn!("ck-mc: Spending Tracker is too old for a request without a price; metered retrieval goes ahead unchecked");
                 }
-                match self.refused_before(question) {
-                    Some(limit) => Err(Blocked::Refused(limit)),
-                    None => Ok(None),
-                }
             }
-            None => Err(self.no_answer(background)),
+            NoAnswer::Silent if background || self.silent.swap(true, Ordering::Relaxed) => {}
+            NoAnswer::Silent if goes_ahead => {
+                tracing::warn!("ck-mc: Spending Tracker did not answer a spending check; until it does, paid searches go ahead unchecked unless its last answer refused them");
+            }
+            NoAnswer::Silent => {
+                tracing::warn!("ck-mc: Spending Tracker did not answer a spending check, and a limit may be set; until it does, searches find by words only");
+            }
         }
     }
 }

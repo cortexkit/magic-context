@@ -78,6 +78,7 @@ use cortexkit_role_routing::report::Outcome;
 use serde_json::Value;
 
 use super::account_wait::SendKind;
+use super::hold::Hold;
 use super::placement;
 use super::prompts::SummaryPrompts;
 use super::run::{
@@ -883,12 +884,12 @@ pub(super) async fn run<C: RunnerClient + Router>(
     };
     let reply = match result.and_then(|ended| ended.completed().map_err(CallError::from)) {
         Ok(reply) => reply,
-        Err(CallError::Summary(error)) if error.catalog_hold() => {
+        Err(CallError::Summary(error)) if error.hold().is_some() => {
             if supersede(
                 db,
                 session,
                 stage,
-                run::CATALOG_WITHDRAWN,
+                error.hold().map_or("hold", Hold::code),
                 Ending::Follow(&record.run_id),
             ) {
                 let outcome = if matches!(error.bookkeeping(), SummaryError::NeverRan(_)) {
