@@ -1,0 +1,31 @@
+{
+  "awaits": {
+    "party": "caller",
+    "since_ms": 1060000
+  },
+  "error": {
+    "class": "transient",
+    "message": "spending limits cannot be checked right now",
+    "provider_code": "spend_check_unavailable"
+  },
+  "final_step_finish_reason": "stop",
+  "finish": "stop",
+  "state": "error",
+  "undelivered_steers": [],
+  "usage": {
+    "by_model": [
+      {
+        "input_tokens": 100,
+        "model": "opus",
+        "output_tokens": 20,
+        "provider": "anthropic",
+        "steps": 1,
+        "unreported_steps": 0
+      }
+    ],
+    "input_tokens": 100,
+    "output_tokens": 20,
+    "steps": 1,
+    "unreported_steps": 0
+  }
+}

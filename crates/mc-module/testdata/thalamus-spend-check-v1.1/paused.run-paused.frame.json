@@ -1,0 +1,19 @@
+{
+  "cursor": {
+    "session": "00e01c18b76c0892",
+    "sub_index": 0,
+    "wal_seq": 5
+  },
+  "event": {
+    "awaits": {
+      "party": "runner",
+      "reason": "spend_check",
+      "since_ms": 1000000
+    },
+    "reason": "spend_check",
+    "run_id": "run_3e23cafd5945de8e60b80dbb",
+    "type": "run_paused"
+  },
+  "kind": "control",
+  "seq": 9
+}

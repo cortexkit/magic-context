@@ -6,7 +6,7 @@
 use super::never_ran_tests::{active, child, direct_model, Client};
 use super::*;
 
-/// What Model Runner answers for a paid run that it gave up for one cause.
+/// What a runner answers for a paid run that it gave up for one cause.
 struct Case {
     hold: Hold,
     /// The words were queued and stay so while the runner asks.
@@ -20,15 +20,28 @@ struct Case {
 }
 
 macro_rules! recorded {
-    ($set:literal, $hold:expr, $says:literal) => {
+    ($set:literal, $hold:expr, $says:literal, [$queued:literal, $receipt:literal, $unstarted:literal, $started:literal]) => {
         Case {
             hold: $hold,
-            queued: recorded!($set, "queued.session.send"),
-            receipt: recorded!($set, "unstarted.session.send_status"),
-            unstarted: recorded!($set, "unstarted.run.result"),
-            started: recorded!($set, "started.run.result"),
+            queued: recorded!($set, $queued),
+            receipt: recorded!($set, $receipt),
+            unstarted: recorded!($set, $unstarted),
+            started: recorded!($set, $started),
             says: $says,
         }
+    };
+    ($set:literal, $hold:expr, $says:literal) => {
+        recorded!(
+            $set,
+            $hold,
+            $says,
+            [
+                "queued.session.send",
+                "unstarted.session.send_status",
+                "unstarted.run.result",
+                "started.run.result"
+            ]
+        )
     };
     ($set:literal, $name:literal) => {
         serde_json::from_str(include_str!(concat!(
@@ -42,13 +55,38 @@ macro_rules! recorded {
     };
 }
 
-fn cases() -> [Case; 2] {
+/// Model Runner's answers, then those of Third-Party Harnesses, which name
+/// their causes, too.
+fn cases() -> [Case; 4] {
     [
         recorded!("broca-spend-check-v1", Hold::SpendCheck, "spending limits"),
         recorded!(
             "broca-spending-unsettled-v1",
             Hold::Unsettled,
             "earlier spending"
+        ),
+        recorded!(
+            "thalamus-spend-check-v1.1",
+            Hold::SpendCheck,
+            "spending limits",
+            [
+                "queued.session-send.reply",
+                "unstarted.session-send-status.reply",
+                "unstarted.run-result.reply",
+                "started.run-result.reply"
+            ]
+        ),
+        // Here `unstarted.run-result` is a run whose words are in the chat.
+        recorded!(
+            "thalamus-spending-unsettled-v1.1",
+            Hold::Unsettled,
+            "earlier spending",
+            [
+                "queued.session-send.reply",
+                "unstarted.session-send-status.reply",
+                "undelivered.run-result.reply",
+                "started.run-result.reply"
+            ]
         ),
     ]
 }
@@ -91,12 +129,15 @@ async fn a_send_that_was_not_taken_counts_as_never_run() {
             // The run says it first, and the receipt proves it.
             let mut proven = Client::new(vec![started(run)], vec![run.clone()]);
             proven.child_send_status_answer = Some(receipt.clone());
-            // Queued meanwhile: the same send is asked about, no other one.
-            let queued = Client::new(
+            // Queued meanwhile: the same send is asked about, no other one. A
+            // runner that names the run at once is asked for its end instead.
+            let mut queued = Client::new(
                 vec![case.queued.clone(), receipt.clone()],
                 vec![run.clone()],
             );
-            for (client, asked) in [(refused, 1), (given_back, 1), (proven, 1), (queued, 2)] {
+            queued.child_send_status_answer = Some(receipt.clone());
+            let sent = if case.queued.run_id.is_some() { 1 } else { 2 };
+            for (client, asked) in [(refused, 1), (given_back, 1), (proven, 1), (queued, sent)] {
                 let error = send(&client, kind).await;
                 let SummaryError::NeverRan(wait) = &error else {
                     panic!("{:?} {kind:?}: {error:?}", case.hold);

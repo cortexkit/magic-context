@@ -1,0 +1,35 @@
+{
+  "awaits": {
+    "deadline_ms": 1030000,
+    "party": "runner",
+    "reason": "spending_unsettled",
+    "since_ms": 1000000
+  },
+  "causes": [
+    {
+      "code": "spending_unsettled",
+      "group": "wait",
+      "module": "llm-runner",
+      "started": "yes"
+    }
+  ],
+  "deadline_ms": 1030000,
+  "reason": "spending_unsettled",
+  "state": "paused",
+  "usage": {
+    "by_model": [
+      {
+        "input_tokens": 100,
+        "model": "opus",
+        "output_tokens": 20,
+        "provider": "anthropic",
+        "steps": 1,
+        "unreported_steps": 0
+      }
+    ],
+    "input_tokens": 100,
+    "output_tokens": 20,
+    "steps": 1,
+    "unreported_steps": 0
+  }
+}

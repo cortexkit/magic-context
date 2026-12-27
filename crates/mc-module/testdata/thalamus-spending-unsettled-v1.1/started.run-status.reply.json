@@ -1,0 +1,41 @@
+{
+  "awaits": {
+    "party": "caller",
+    "since_ms": 1030000
+  },
+  "error": {
+    "class": "transient",
+    "detail": {
+      "causes": [
+        {
+          "code": "spending_unsettled",
+          "group": "wait",
+          "module": "llm-runner",
+          "started": "yes"
+        }
+      ]
+    },
+    "message": "earlier spending could not be checked in time",
+    "provider_code": "spending_unsettled"
+  },
+  "final_step_finish_reason": "stop",
+  "finish": "stop",
+  "state": "error",
+  "undelivered_steers": [],
+  "usage": {
+    "by_model": [
+      {
+        "input_tokens": 100,
+        "model": "opus",
+        "output_tokens": 20,
+        "provider": "anthropic",
+        "steps": 1,
+        "unreported_steps": 0
+      }
+    ],
+    "input_tokens": 100,
+    "output_tokens": 20,
+    "steps": 1,
+    "unreported_steps": 0
+  }
+}

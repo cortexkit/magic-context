@@ -1,0 +1,28 @@
+{
+  "awaits": {
+    "party": "caller",
+    "since_ms": 1030000
+  },
+  "error": {
+    "class": "transient",
+    "detail": {
+      "causes": [
+        {
+          "code": "spending_unsettled",
+          "group": "wait",
+          "module": "llm-runner",
+          "started": "unknown"
+        }
+      ]
+    },
+    "message": "earlier spending could not be checked in time",
+    "provider_code": "spending_unsettled"
+  },
+  "state": "error",
+  "undelivered_steers": [],
+  "usage": {
+    "by_model": [],
+    "steps": 0,
+    "unreported_steps": 0
+  }
+}

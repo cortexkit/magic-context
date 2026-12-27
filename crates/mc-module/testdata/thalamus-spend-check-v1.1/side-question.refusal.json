@@ -1,0 +1,4 @@
+{
+  "code": "spend_check_unavailable",
+  "message": "spending limits cannot be checked right now"
+}

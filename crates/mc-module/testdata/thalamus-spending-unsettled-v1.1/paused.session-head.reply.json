@@ -1,0 +1,75 @@
+{
+  "first_ordinal": 1,
+  "head": {
+    "session": "00e01c18b76c0892",
+    "sub_index": 0,
+    "wal_seq": 5
+  },
+  "history_version": 0,
+  "incarnation": "inc_9775cdec534a4a7d8220b82c2a315ac5",
+  "input": {
+    "attachments": "unknown"
+  },
+  "last_ordinal": 2,
+  "last_run_causes": [
+    {
+      "code": "spending_unsettled",
+      "group": "wait",
+      "module": "llm-runner",
+      "started": "yes"
+    }
+  ],
+  "last_run_state": {
+    "awaits": {
+      "deadline_ms": 1030000,
+      "party": "runner",
+      "reason": "spending_unsettled",
+      "since_ms": 1000000
+    },
+    "reason": "spending_unsettled",
+    "run_id": "run_3e23cafd5945de8e60b80dbb",
+    "state": "paused"
+  },
+  "model": {
+    "model": "opus",
+    "provider": "anthropic"
+  },
+  "retention_policy": {
+    "archive_after_days": 0,
+    "backup": false,
+    "keep": "forever",
+    "request_dumps": false
+  },
+  "retention_state": {
+    "source": "runner"
+  },
+  "sender": {
+    "interrupt": true,
+    "modes": [
+      "tool_result",
+      "turn_system_cleared",
+      "steer",
+      "idle_start"
+    ],
+    "owner": true
+  },
+  "service_tier": "standard",
+  "updated_at": 1000000,
+  "usage": {
+    "by_model": [
+      {
+        "input_tokens": 100,
+        "model": "opus",
+        "output_tokens": 20,
+        "provider": "anthropic",
+        "steps": 1,
+        "unreported_steps": 0
+      }
+    ],
+    "input_tokens": 100,
+    "output_tokens": 20,
+    "since": "run_3e23cafd5945de8e60b80dbb",
+    "steps": 1,
+    "unreported_steps": 0
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "code": "spending_unsettled",
+  "detail": {
+    "causes": [
+      {
+        "code": "spending_unsettled",
+        "group": "wait",
+        "module": "llm-runner",
+        "started": "unknown"
+      }
+    ]
+  },
+  "message": "earlier spending could not be checked in time"
+}

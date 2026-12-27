@@ -1,0 +1,41 @@
+{
+  "baseline": {
+    "accepted_generation": 0,
+    "applied_generation": 0,
+    "items": [],
+    "rungs": {
+      "system_text": [
+        "on_prefix_rebuild",
+        "on_system_rebuild",
+        "on_history_rebuild",
+        "on_next_view",
+        "immediately"
+      ],
+      "tools": [
+        "on_prefix_rebuild",
+        "on_system_rebuild",
+        "on_history_rebuild",
+        "on_next_view",
+        "immediately"
+      ]
+    },
+    "tool_names": []
+  },
+  "run_id": "run_3e23cafd5945de8e60b80dbb",
+  "send_awaits": {
+    "causes": [
+      {
+        "code": "spending_unsettled",
+        "group": "wait",
+        "module": "llm-runner",
+        "started": "no"
+      }
+    ],
+    "deadline_ms": 1030000,
+    "party": "runner",
+    "reason": "spending_unsettled",
+    "since_ms": 1000000
+  },
+  "state": "pending",
+  "submission_id": "[\"prefrontal-core\",\"first\"]"
+}

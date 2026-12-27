@@ -1,0 +1,41 @@
+{
+  "baseline": {
+    "accepted_generation": 0,
+    "applied_generation": 0,
+    "items": [],
+    "rungs": {
+      "system_text": [
+        "on_prefix_rebuild",
+        "on_system_rebuild",
+        "on_history_rebuild",
+        "on_next_view",
+        "immediately"
+      ],
+      "tools": [
+        "on_prefix_rebuild",
+        "on_system_rebuild",
+        "on_history_rebuild",
+        "on_next_view",
+        "immediately"
+      ]
+    },
+    "tool_names": []
+  },
+  "causes": [
+    {
+      "code": "message_not_delivered",
+      "group": "other",
+      "module": "llm-runner",
+      "started": "no",
+      "values": {
+        "program": {
+          "id": "opencode2"
+        }
+      }
+    }
+  ],
+  "reason": "spend_check_unavailable",
+  "run_id": "run_3e23cafd5945de8e60b80dbb",
+  "state": "not_delivered",
+  "submission_id": "[\"prefrontal-core\",\"first\"]"
+}
