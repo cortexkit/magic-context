@@ -687,6 +687,107 @@ fn unreadable_undo_store_is_skipped_but_its_other_store_is_kept() {
     assert_eq!(files(&f.undo), before);
 }
 
+/// The backup knows that this shared memory was deleted, on whichever
+/// computer that was.
+#[test]
+fn a_memory_that_the_backup_knows_as_deleted_stays_deleted() {
+    let f = Fixture::new();
+    seed(&f);
+    db(&f.undo)
+        .execute("UPDATE memories SET global_id = 'abc-1' WHERE id = 1", [])
+        .unwrap();
+    db(&f.backup)
+        .execute(
+            "INSERT INTO replica_ids (kind, global_id, deleted_at) VALUES ('memory', 'abc-1', 5)",
+            [],
+        )
+        .unwrap();
+    let (context, _store) = f.finish();
+    context.with_connection(|db| {
+        let texts: Vec<String> = db
+            .prepare("SELECT content FROM memories ORDER BY content")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            texts,
+            [
+                "Common memory",
+                "Unrelated backup memory",
+                "Workspace memory"
+            ]
+        );
+    });
+}
+
+/// The service can stop the module at any moment of a long restore. That says
+/// nothing against the backup, so the next start goes on with it.
+#[test]
+fn a_stopped_restore_is_not_refused_and_goes_on_at_the_next_start() {
+    let f = Fixture::new();
+    seed(&f);
+    let mut stops = 0;
+    let (_context, store) = loop {
+        let asked = std::cell::Cell::new(0);
+        let pending = crate::restore::pending(&f.backup.join("mc.db"), crate::MODULE_ID)
+            .unwrap()
+            .expect("the restore is still open");
+        let finished = pending.finish(&f.backup.join("mc.db"), BTreeSet::new(), || {
+            asked.set(asked.get() + 1);
+            asked.get() > stops
+        });
+        match finished {
+            Ok(stores) => break stores,
+            Err(error) => assert!(error.contains("the next start can continue"), "{error}"),
+        }
+        assert!(matches!(
+            Restored::status(&f.backup).unwrap(),
+            RestoredStatus::Pending { .. }
+        ));
+        stops += 1;
+        assert!(stops < 50, "the restore never ends");
+    };
+    assert!(stops > 8, "stopped only {stops} times");
+    assert!(store
+        .load(&SessionRef::new("runner", HARNESS, "chat-local"))
+        .is_some());
+}
+
+/// Taking the backup itself for the previous stores would copy it into itself.
+#[test]
+fn a_backup_that_names_itself_as_the_previous_stores_is_refused_untouched() {
+    let f = Fixture::new();
+    seed(&f);
+    Restored::write(
+        &f.backup,
+        &Handoff::new(crate::MODULE_ID, vec![])
+            .with_restore_run("rr_keep_fixture")
+            .with_undo(f.backup.to_str().unwrap()),
+        NOW as u64,
+    )
+    .unwrap();
+    let stores = || {
+        let mut all = files(&f.backup);
+        all.retain(|name, _| name.contains(".db"));
+        all
+    };
+    let before = stores();
+    let error = f
+        .open(&BTreeSet::new(), |_| panic!("opened a store"))
+        .err()
+        .unwrap();
+    assert!(error.contains("overlap"), "{error}");
+    assert_eq!(stores(), before);
+    assert_eq!(
+        Restored::status(&f.backup).unwrap(),
+        RestoredStatus::Refused {
+            code: "kept_not_written".into()
+        }
+    );
+}
+
 /// Overwrite the first page of `table`, as a damaged disk would.
 fn damage(path: &Path, table: &str) {
     use std::io::{Seek, SeekFrom, Write};
