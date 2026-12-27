@@ -87,6 +87,7 @@ fn available(folder: &Path) -> io::Result<u64> {
 }
 
 #[cfg(windows)]
+#[allow(unsafe_code)]
 fn available(folder: &Path) -> io::Result<u64> {
     use std::{os::windows::ffi::OsStrExt, ptr};
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
@@ -98,7 +99,8 @@ fn available(folder: &Path) -> io::Result<u64> {
         .chain([0])
         .collect();
     let mut free = 0;
-    // The string is NUL terminated; only the caller-available byte count is requested.
+    // SAFETY: the folder's name ends with NUL and lives through the call, and
+    // `free` is writable. The other two counts are optional and not asked for.
     if unsafe { GetDiskFreeSpaceExW(folder.as_ptr(), &mut free, ptr::null_mut(), ptr::null_mut()) }
         == 0
     {
